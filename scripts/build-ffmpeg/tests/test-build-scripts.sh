@@ -233,10 +233,11 @@ else
   fail "build-windows.sh: missing configMS.h -> config.h copy before LAME nmake"
 fi
 if grep -qF 'gsub(/\/GL/, "")' "$WINDOWS" &&
-   grep -qF 'gsub(/\/MT/, "/MD")' "$WINDOWS"; then
-  pass "build-windows.sh: strips /GL and aligns LAME CRT to /MD"
+   ! grep -qF 'gsub(/\/MT/, "/MD")' "$WINDOWS" &&
+   grep -qF -- '-DOPUS_STATIC_RUNTIME=ON' "$WINDOWS"; then
+  pass "build-windows.sh: strips /GL and aligns LAME and Opus to static /MT CRT"
 else
-  fail "build-windows.sh: missing /GL strip or /MT -> /MD CRT alignment"
+  fail "build-windows.sh: missing /GL strip or static /MT CRT alignment for LAME/Opus"
 fi
 if grep -qF -- '-G "NMake Makefiles"' "$WINDOWS" &&
    ! grep -qF 'Visual Studio 17 2022' "$WINDOWS"; then

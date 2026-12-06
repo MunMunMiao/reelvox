@@ -114,7 +114,7 @@ LAME_NMAKE_ARGS=(MSVCVER=Win64 ASM=NO COMP=MS)
 LAME_SIGNATURE=$(printf '%s\n' \
   "version=$LAME_VERSION" \
   "sha256=$LAME_SHA256" \
-  "mode=msvc-nmake-no-mpglib-x64-md-nogl" \
+  "mode=msvc-nmake-no-mpglib-x64-mt-nogl" \
   "${LAME_NMAKE_ARGS[@]}")
 
 CONFIG_STAMP="$FFMPEG_BUILD_DIR/.configure-args"
@@ -309,7 +309,8 @@ patch_lame_no_mpglib() {
   # - drop mpglib_sources, empty HIP_OBJ, drop libB and -Impglib
   # - strip /DHAVE_MPGLIB, /DDECODE_ON_THE_FLY, and /GL / /LTCG (so dumpbin
   #   /SYMBOLS reads COFF symbol tables instead of LTCG IR)
-  # - align CRT to /MD to match FFmpeg (--toolchain=msvc) and Opus
+  # - preserve upstream /MT static CRT to match FFmpeg (--toolchain=msvc) and
+  #   Opus (-DOPUS_STATIC_RUNTIME=ON)
   awk '
     BEGIN { skip_mpg = 0 }
     { sub(/\r$/, "") }
@@ -339,7 +340,6 @@ patch_lame_no_mpglib() {
       gsub(/[[:space:]]*-Impglib/, "")
       gsub(/\/GL/, "")
       gsub(/\/LTCG/, "")
-      gsub(/\/MT/, "/MD")
       print
     }
   ' "$src/Makefile.MSVC" >"$src/Makefile.MSVC.patched"
@@ -386,7 +386,7 @@ build_lame() {
 # ---------------------------------------------------------------------------
 
 build_opus() {
-  local stamp="$PREFIX/.opus-$OPUS_VERSION.stamp"
+  local stamp="$PREFIX/.opus-$OPUS_VERSION-mt.stamp"
   local win_opus_src win_opus_build
   if [ -f "$stamp" ] && [ -f "$PREFIX/lib/opus.lib" ] && [ -f "$PREFIX/lib/pkgconfig/opus.pc" ]; then
     log "Opus $OPUS_VERSION already built for $TRIPLE"
@@ -401,6 +401,7 @@ build_opus() {
     -G "NMake Makefiles" \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_INSTALL_PREFIX="$WIN_PREFIX" \
+    -DOPUS_STATIC_RUNTIME=ON \
     -DOPUS_BUILD_SHARED_LIBRARY=OFF \
     -DOPUS_BUILD_TESTING=OFF \
     -DOPUS_BUILD_PROGRAMS=OFF \
