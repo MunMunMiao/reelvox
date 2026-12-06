@@ -79,7 +79,7 @@ else
   done
 fi
 
-LICENSE_OUT=$("$FF" -L 2>&1 | tr '\r\n' '  ')
+LICENSE_OUT=$("$FF" -L 2>&1 | tr -d '\r' | tr '\n' ' ')
 if printf '%s' "$LICENSE_OUT" | grep -q 'GNU Lesser General Public License'; then
   pass "license banner names GNU Lesser General Public License"
 else
@@ -349,7 +349,7 @@ transcode_roundtrip() {
     return
   fi
   if ! "$FF" -hide_banner -nostdin -v error -i "$output" -f null - 2>"$TMP/decode.err"; then
-    fail "$label: decode roundtrip failed: $(head -3 "$TMP/decode.err" | tr '\r\n' '  ')"
+    fail "$label: decode roundtrip failed: $(head -3 "$TMP/decode.err" | tr -d '\r' | tr '\n' ' ')"
     return
   fi
   pass "$label: ffprobe=$got + decode roundtrip ok ($(stat -c%s "$output") bytes)"

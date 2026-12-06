@@ -271,6 +271,12 @@ if grep -qF 'win_bin=$(cygpath -m "$binary")' "$VERIFY_WINDOWS" &&
 else
   fail "verify-windows.sh: missing cygpath -m + MSYS2_ARG_CONV_EXCL dumpbin verification"
 fi
+if grep -qF 'LICENSE_OUT=$("$FF" -L 2>&1 | tr -d '\''\r'\'' | tr '\''\n'\'' '\'' '\'')' "$VERIFY_WINDOWS" &&
+   ! grep -qF "tr '\\r\\n' '  '" "$VERIFY_WINDOWS"; then
+  pass "verify-windows.sh: strips CR before replacing LF so wrapped license text keeps single spaces"
+else
+  fail "verify-windows.sh: must strip CR before replacing LF (tr '\\r\\n' '  ' doubles spaces)"
+fi
 
 # ---------------------------------------------------------------------------
 # Both build scripts: the configure stamp is written only after make and the
