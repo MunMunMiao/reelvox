@@ -1,9 +1,9 @@
-//! Monochrome Pro point-anchored overlay menu host built on `deferred`
+//! Point-anchored overlay menu host built on `deferred`
 //! + `anchored()` + `POPUP_PRIORITY`.
 //!
 //! Replaces hand-rolled `deferred(anchored()...)` blocks across library context
 //! menus, header column menus, dock tab menus, and project worklist menus while
-//! supporting both Monochrome Pro custom menu surfaces (`MonoMenuRow`) and
+//! supporting both custom menu surfaces (`MonoMenuRow`) and
 //! `gpui_kit::component::menu::PopupMenu`.
 
 use super::focus_scope::FocusScope;
@@ -75,7 +75,7 @@ impl std::fmt::Debug for ContextPopup {
 }
 
 impl ContextPopup {
-    /// Creates a point-anchored Monochrome Pro context menu host (`surface = true`, `Role::Menu`).
+    /// Creates a point-anchored context menu host (`surface = true`, `Role::Menu`).
     pub fn new(id: impl Into<ElementId>, position: Point<Pixels>, theme: MonoTheme) -> Self {
         Self {
             id: id.into(),
@@ -141,7 +141,7 @@ impl ContextPopup {
         self
     }
 
-    /// Paints Monochrome Pro menu panel chrome (`bg_elev`, `border_strong`, `radius_lg`, shadow).
+    /// Paints the menu panel chrome (`bg_elev`, `border_strong`, `radius_lg`, shadow).
     /// Disable (`false`) for multi-column submenu layers or `PopupMenu` wrappers.
     pub fn surface(mut self, surface: bool) -> Self {
         self.surface = surface;
@@ -349,7 +349,7 @@ impl RenderOnce for ContextPopup {
                 this.flex()
                     .flex_col()
                     .gap(metrics::SPACE_2)
-                    .p_1()
+                    .p(metrics::SPACE_4)
                     .bg(theme.bg_elev)
                     .border_1()
                     .border_color(theme.border_strong)

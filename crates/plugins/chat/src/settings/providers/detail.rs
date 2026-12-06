@@ -1,5 +1,7 @@
 //! Provider detail card, edit form, model catalog, and reasoning controls.
+use rv_ui_kit::components::MonoSwitch;
 use rv_ui_kit::components::{FieldLabel, InlineConfirm, MonoButton, SectionHeader};
+use rv_ui_kit::components::{MonoInput, MonoInputSize};
 
 use super::reasoning::reasoning_section;
 use super::*;
@@ -84,7 +86,7 @@ pub(super) fn provider_detail(
                 if test_busy {
                     AlertTone::Info
                 } else {
-                    AlertTone::Cue
+                    AlertTone::Ok
                 },
                 message,
                 "",
@@ -146,6 +148,7 @@ pub(super) fn provider_detail(
                     provider,
                     busy,
                     text,
+                    theme,
                     cx,
                 )),
         )
@@ -219,11 +222,11 @@ fn delete_section(
         .flex_col()
         .flex_shrink_0()
         .gap_1()
-        .child(SectionHeader::new(
+        .child(div().mx(-metrics::SPACE_24).child(SectionHeader::new(
             "provider-delete-title",
             text("providers.delete.title"),
             *theme,
-        ))
+        )))
         .child(
             div()
                 .flex_row_dir(cx)
@@ -329,13 +332,8 @@ fn edit_form(
         .gap_2()
         .child(FieldLabel::new(text("providers.form.name.label"), *theme))
         .child(
-            Input::new(&name)
-                .small()
-                .h(metrics::CONTROL_H_MD)
-                .bg(theme.bg_subtle)
-                .border_1()
-                .border_color(theme.border)
-                .rounded(px(theme.radius_md))
+            MonoInput::new(&name, *theme)
+                .size(MonoInputSize::Lg)
                 .id("provider-edit-name")
                 .aria_label(text("providers.form.name.label")),
         )
@@ -344,25 +342,15 @@ fn edit_form(
             *theme,
         ))
         .child(
-            Input::new(&url)
-                .small()
-                .h(metrics::CONTROL_H_MD)
-                .bg(theme.bg_subtle)
-                .border_1()
-                .border_color(theme.border)
-                .rounded(px(theme.radius_md))
+            MonoInput::new(&url, *theme)
+                .size(MonoInputSize::Lg)
                 .id("provider-edit-url")
                 .aria_label(text("providers.form.baseUrl.label")),
         )
         .child(FieldLabel::new(text("providers.form.model.label"), *theme))
         .child(
-            Input::new(&model)
-                .small()
-                .h(metrics::CONTROL_H_MD)
-                .bg(theme.bg_subtle)
-                .border_1()
-                .border_color(theme.border)
-                .rounded(px(theme.radius_md))
+            MonoInput::new(&model, *theme)
+                .size(MonoInputSize::Lg)
                 .id("provider-edit-model")
                 .aria_label(text("providers.form.model.label")),
         )
@@ -371,7 +359,7 @@ fn edit_form(
             this.child(dialect_chips(dialect, text, theme, cx))
         })
         .child(
-            Switch::new("provider-edit-insecure")
+            MonoSwitch::new("provider-edit-insecure", *theme)
                 .checked(allow)
                 .label(text("providers.form.allowInsecureHttp"))
                 .on_click(cx.listener(|this, checked, _window, cx| {
@@ -410,13 +398,8 @@ fn edit_form(
                 })),
         )
         .child(
-            Input::new(&custom)
-                .small()
-                .h(metrics::CONTROL_H_MD)
-                .bg(theme.bg_subtle)
-                .border_1()
-                .border_color(theme.border)
-                .rounded(px(theme.radius_md))
+            MonoInput::new(&custom, *theme)
+                .size(MonoInputSize::Lg)
                 .id("provider-custom-model")
                 .aria_label(text("providers.models.addPlaceholder")),
         )
@@ -506,13 +489,8 @@ fn key_section(
                 .child(text("providers.form.key.hintEdit")),
         )
         .child(
-            Input::new(&key)
-                .small()
-                .h(metrics::CONTROL_H_MD)
-                .bg(theme.bg_subtle)
-                .border_1()
-                .border_color(theme.border)
-                .rounded(px(theme.radius_md))
+            MonoInput::new(&key, *theme)
+                .size(MonoInputSize::Lg)
                 .id("provider-key-input")
                 .aria_label(text("providers.form.key.label"))
                 .mask_toggle(),
@@ -664,13 +642,8 @@ fn models_section(
             ))
         })
         .child(
-            Input::new(&model_filter)
-                .small()
-                .h(metrics::CONTROL_H_MD)
-                .bg(theme.bg_subtle)
-                .border_1()
-                .border_color(theme.border)
-                .rounded(px(theme.radius_md))
+            MonoInput::new(&model_filter, *theme)
+                .size(MonoInputSize::Lg)
                 .id("provider-model-filter")
                 .aria_label(text("providers.models.sectionTitle")),
         )
@@ -736,9 +709,10 @@ fn models_section(
                                 )),
                             )
                             .child(
-                                Switch::new(SharedString::from(format!(
-                                    "provider-model-visible-{slug}"
-                                )))
+                                MonoSwitch::new(
+                                    SharedString::from(format!("provider-model-visible-{slug}")),
+                                    *theme,
+                                )
                                 .checked(shown)
                                 .disabled(busy || starred)
                                 .accessibility_label(format!(

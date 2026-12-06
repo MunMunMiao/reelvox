@@ -16,7 +16,7 @@
 
 | Job | Runner | `needs` | 检查内容 |
 | :--- | :--- | :--- | :--- |
-| `checks` | `ubuntu-latest` | 无 | `bash scripts/guardrails.sh --selftest`、`bash scripts/guardrails.sh`（快速门禁已包含 `cargo fmt --check` 与 `actionlint`）、`cargo deny check`、`cargo machete`、两种 `rv-ui` feature 组合的严格 Clippy、rustdoc 与两个 FFmpeg 构建脚本检查 |
+| `checks` | `ubuntu-latest` | 无 | `bash scripts/guardrails.sh --selftest`、`bash scripts/guardrails.sh`（快速门禁已包含 `cargo fmt --check` 与 `actionlint`）、`cargo deny check`、`cargo machete`、两种 `rv-ui` feature 组合的严格 Clippy、rustdoc、两个 FFmpeg 构建脚本检查与 `licenses/check-bundle-resources.py` |
 | `lint` | `macos-latest`、`ubuntu-latest`、`windows-latest` | `checks` | `cargo clippy --workspace --all-targets` 与 `cargo clippy --workspace --lib --bins`，只传 `-D warnings` |
 | `test` | `macos-latest`、`ubuntu-latest`、`windows-latest` | `checks` | nextest、doctests、macOS/Linux 离屏 GPU 测试，以及构建后的 clean-tree 断言 |
 | `msrv` | `ubuntu-latest` | 无 | 从 `rv-core` 的 Cargo metadata 读取继承的工作区 `rust-version`，安装对应工具链，执行 `cargo check --workspace --locked`，覆盖整个工作区 |
@@ -29,7 +29,7 @@ cargo clippy -p rv-ui --all-targets --features test-support -- $CLIPPY_FLAGS
 cargo clippy -p rv-ui --all-targets --no-default-features --features devtools,test-support -- $CLIPPY_FLAGS
 ```
 
-所有 Clippy 步骤共用 `CLIPPY_FLAGS`，其值只有 `-D warnings`：lint 只在根 `Cargo.toml` 的 `[workspace.lints]` 与 `clippy.toml` 中定义一次（决策 #32），`scripts/guardrails.sh` 传同一个参数。`-D warnings` 把其中 warn 级的 lint（如 `unreachable_pub`、`missing_debug_implementations`、`clippy::allow_attributes`）变为错误，含义见 AGENTS.md §5。工具版本固定：`cargo-deny@0.22.2`、`cargo-machete@0.10.1`、`cargo-nextest@0.9.152`，actionlint `1.7.12` 按版本与 SHA-256 校验下载。`checks` 还运行 `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace`、`bash scripts/build-ffmpeg/tests/test-build-scripts.sh` 和 `bash scripts/build-ffmpeg/tests/test-configure-stamp.sh`。
+所有 Clippy 步骤共用 `CLIPPY_FLAGS`，其值只有 `-D warnings`：lint 只在根 `Cargo.toml` 的 `[workspace.lints]` 与 `clippy.toml` 中定义一次（决策 #32），`scripts/guardrails.sh` 传同一个参数。`-D warnings` 把其中 warn 级的 lint（如 `unreachable_pub`、`missing_debug_implementations`、`clippy::allow_attributes`）变为错误，含义见 AGENTS.md §5。工具版本固定：`cargo-deny@0.22.2`、`cargo-machete@0.10.1`、`cargo-nextest@0.9.152`，actionlint `1.7.12` 按版本与 SHA-256 校验下载。`checks` 还运行 `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace`、`bash scripts/build-ffmpeg/tests/test-build-scripts.sh`、`bash scripts/build-ffmpeg/tests/test-configure-stamp.sh` 与 `python3 licenses/check-bundle-resources.py`。
 
 `test` 的可移植测试与 doctest 命令分别为：
 
@@ -75,11 +75,11 @@ cargo build --locked -p xtask
 
 | 目标 Triple | Runner | 构建脚本 | 产物校验 |
 | :--- | :--- | :--- | :--- |
-| `aarch64-apple-darwin` | `macos-latest` | `scripts/build-ffmpeg/build.sh` | `scripts/build-ffmpeg/verify.sh`（Mach-O arm64 架构、动态库依赖、LAME 解码符号剔除与编解码冒烟验证） |
-| `x86_64-pc-windows-msvc` | `windows-latest` | `scripts/build-ffmpeg/build-windows.sh`（MSVC + MSYS2 `MINGW64` `path-type: inherit`） | 执行 `-version` 冒烟并断言包含 `--disable-gpl` |
+| `aarch64-apple-darwin` | `macos-latest` | `scripts/build-ffmpeg/build.sh` | `scripts/build-ffmpeg/verify.sh`、`tests/check-build.sh` 与 `tests/test-verify-negative.sh`（Mach-O arm64 架构、动态库依赖、`components.env` 组件一致、LAME 解码符号剔除与编解码及负向验证） |
+| `x86_64-pc-windows-msvc` | `windows-latest` | `scripts/build-ffmpeg/build-windows.sh`（MSVC + MSYS2 `MINGW64` `path-type: inherit`，裁剪 LAME `mpglib` 并校验 `mp3lame.lib`） | `scripts/build-ffmpeg/tests/verify-windows.sh`（LGPL 策略、`components.env` 组件一致、`dumpbin` PE x64 与系统/CRT DLL 依赖校验、`SHA256SUMS` 与 8 预设编解码回环验证） |
 
 - **触发条件**：`workflow_dispatch`、`scripts/build-ffmpeg/**` 变更的 `pull_request` / 默认分支 `push`，以及 `workflow_call`（供 `bundle.yml` 复用）。
-- **缓存边界**：仅缓存 `scripts/build-ffmpeg/work`（上游归档、LAME/Opus 前缀与中间编译树），缓存键绑定 `versions.env`、`build.sh`、`build-windows.sh` 的哈希；**严禁缓存 `scripts/build-ffmpeg/out/`**，工作流在构建前显式断言 `out/` 不存在，确保上传的 `ffmpeg-<triple>` artifact 必由当次运行生成并校验。
+- **缓存边界**：仅缓存 `scripts/build-ffmpeg/work`（上游归档、LAME/Opus 前缀与中间编译树），缓存键绑定 `versions.env`、`components.env`、`build.sh`、`build-windows.sh` 的哈希；**严禁缓存 `scripts/build-ffmpeg/out/`**，工作流在构建前显式断言 `out/` 不存在，确保上传的 `ffmpeg-<triple>` artifact 必由当次运行生成并校验。
 
 ---
 
@@ -89,9 +89,9 @@ cargo build --locked -p xtask
 
 | Job | Runner | 打包内容与输出 Artifact |
 | :--- | :--- | :--- |
-| `macos` (`aarch64-apple-darwin`) | `macos-latest` | `cargo build --release --locked` 生成 `target/release/reelvox`；组装 `Reelvox.app`（含 `Contents/Resources/binaries` 与 `Contents/MacOS/resources/binaries` 软链、`icon.icns`、`assets/skills`、`licenses`、`CC0-1.0.txt`、`PUBLIC-DOMAIN.md` 及 `scripts/build-ffmpeg` 源码要约材料）；可选 Developer ID 签名后生成 `bundle-aarch64-apple-darwin`（`.dmg`） |
-| `windows` (`x86_64-pc-windows-msvc`) | `windows-latest` | 构建 `target/release/reelvox.exe`；组装含 `resources/binaries`、`resources/icons/icon.ico`、`assets/skills`、许可与 FFmpeg 构建脚本材料的目录并压缩为 `bundle-x86_64-pc-windows-msvc`（`.zip`） |
-| `linux` (`x86_64-unknown-linux-gnu`) | `ubuntu-latest` | 构建 `target/release/reelvox`；组装应用目录（Linux 运行时默认解析系统 `PATH` 或 `RV_FFMPEG_PATH` 下的 `ffmpeg`/`ffprobe`）并打包为 `bundle-x86_64-unknown-linux-gnu`（`.tar.gz`） |
+| `macos` (`aarch64-apple-darwin`) | `macos-latest` | `cargo build --release --locked` 生成 `target/release/reelvox`；调用 `scripts/bundle-macos.sh --release --no-build --require-sidecars` 组装 `Reelvox.app`（从 `Cargo.toml` 读取版本，含 `Contents/Resources/binaries` 与软链、`icon.icns`、`assets/skills`、`licenses/taglib`、`CC0-1.0.txt`、`PUBLIC-DOMAIN.md` 及 `scripts/build-ffmpeg` 源码要约材料，并执行 `check-bundle-resources.py --stage`）；可选 Developer ID 签名后生成 `bundle-aarch64-apple-darwin`（`.dmg`） |
+| `windows` (`x86_64-pc-windows-msvc`) | `windows-latest` | 构建 `target/release/reelvox.exe`；组装含 `resources/binaries`、`resources/icons/icon.ico`、`assets/skills`、`licenses/taglib`、`CC0-1.0.txt`、`PUBLIC-DOMAIN.md` 与 `scripts/build-ffmpeg`（含 `components.env`）材料的目录，运行 `check-bundle-resources.py --stage --platform windows --require-sidecars` 后压缩为 `bundle-x86_64-pc-windows-msvc`（`.zip`） |
+| `linux` (`x86_64-unknown-linux-gnu`) | `ubuntu-latest` | 构建 `target/release/reelvox`；组装应用目录（含 `assets/skills`、`licenses/taglib`、`CC0-1.0.txt`、`PUBLIC-DOMAIN.md`；Linux 运行时使用系统 `PATH` 或 `RV_FFMPEG_PATH` 下的 `ffmpeg`/`ffprobe`，**不随包分发** FFmpeg sidecar 或 `scripts/build-ffmpeg/`），运行 `check-bundle-resources.py --stage --platform linux` 后打包为 `bundle-x86_64-unknown-linux-gnu`（`.tar.gz`） |
 
 ---
 
@@ -130,9 +130,10 @@ cargo build --locked -p xtask
 # 1. 快速结构反漂移门禁 + 规则变异自测（首次编译 xtask）
 bash scripts/guardrails.sh --selftest
 
-# 2. FFmpeg 构建脚本结构与 configure 戳行为回归测试（支持 /bin/bash 3.2 与 Homebrew bash 5）
+# 2. FFmpeg 构建脚本与打包许可校验（支持 /bin/bash 3.2 与 Homebrew bash 5）
 bash scripts/build-ffmpeg/tests/test-build-scripts.sh
 bash scripts/build-ffmpeg/tests/test-configure-stamp.sh
+python3 licenses/check-bundle-resources.py
 
 # 3. 推送前门禁（pre-push 钩子运行的同一命令）：所有严格 Clippy 组合，含 x86_64-pc-windows-gnu 交叉检查，以及 cargo machete
 bash scripts/guardrails.sh --lint
@@ -198,4 +199,4 @@ setpriv --bounding-set=-dac_override,-dac_read_search \
 
 公开分发安装包前，请确保随包附带与实际二进制一致的第三方许可及源码获取说明：
 - TagLib 2.3.2（MPL 1.1）与 utfcpp（BSL 1.0）：见 `licenses/taglib/`（`NOTICE.txt`、`MPL-1.1.txt`、`UTFCPP-LICENSE.txt`）。
-- 纯音频 FFmpeg 9.0.2（LGPL 2.1+）、LAME 3.100（macOS 关闭内嵌 `mpglib` 解码器）与 Opus 1.6.1：固定版本与校验和见 `scripts/build-ffmpeg/versions.env`，随包源码说明见 `scripts/build-ffmpeg/LICENSES/SOURCE_OFFER.md`。
+- 纯音频 FFmpeg 9.0.2（LGPL 2.1+）、LAME 3.100（macOS 与 Windows `build-windows.sh` 均剔除内嵌 `mpglib` 解码器；Windows 路径仍需在 `windows-latest` 上通过 `ffmpeg.yml` 实测确认）与 Opus 1.6.1：固定版本与校验和见 `scripts/build-ffmpeg/versions.env`，组件白名单见 `scripts/build-ffmpeg/components.env`，随包源码说明见 `scripts/build-ffmpeg/LICENSES/SOURCE_OFFER.md`（仅 macOS/Windows 安装包附带；Linux 使用系统 FFmpeg）。

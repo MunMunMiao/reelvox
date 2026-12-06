@@ -2,16 +2,16 @@
 
 use crate::state::WorkbenchState;
 use gpui_kit::base::{LogicalStyledExt as _, TestSupportExt, TestTextExt};
-use gpui_kit::component::progress::Progress;
-use gpui_kit::component::slider::{Slider, SliderState};
-use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Disableable, Sizable};
+use gpui_kit::component::Disableable;
+use gpui_kit::component::slider::SliderState;
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, Entity, IntoElement, Window, div, px};
 use rv_audio::CoverCacheStatus;
 use rv_core::{CacheStatus, PlaybackMode, PlaybackSettings, SettingsPatch};
+use rv_ui_kit::components::MonoSwitch;
 use rv_ui_kit::components::badges::{BadgeVariant, StatusBadge};
-use rv_ui_kit::components::{FieldRow, MonoButton, Panel, SectionHeader, ToastTone};
+use rv_ui_kit::components::{FieldRow, MonoButton, Panel, SectionHeader, ToastTone, TrackSlider};
+use rv_ui_kit::components::{MonoProgress, MonoProgressSize};
 use rv_ui_kit::theme::metrics;
 use rv_ui_kit::theme::{MonoTheme, tabular_font_features};
 
@@ -21,7 +21,8 @@ use rv_plugin_api::settings::{retry_banner, segmented_tabs_control};
 use rv_ui_kit::format::{format_bytes, format_bytes_u64};
 
 /// Width of the default-volume slider.
-const VOLUME_SLIDER_W: gpui_kit::Pixels = px(180.);
+const VOLUME_SLIDER_W: gpui_kit::Pixels = px(196.);
+const VOLUME_READOUT_W: gpui_kit::Pixels = px(36.);
 
 /// Playback controls owned by the dialog.
 pub(super) struct PlaybackPane {
@@ -213,7 +214,6 @@ pub(super) fn render_rows(
         .map(|mode| (mode_id(mode), text(mode_key(mode)), mode)),
         playback.mode,
         &theme,
-        cx,
         move |mode, cx| mode_state.update(cx, |state, cx| state.set_playback_mode(mode, cx)),
     );
     rows.push(
@@ -238,13 +238,21 @@ pub(super) fn render_rows(
                     .items_center()
                     .gap_2()
                     .child(
-                        Slider::new(&volume)
-                            .horizontal()
-                            .accessibility_label(volume_label.clone()),
+                        TrackSlider::new(
+                            "settings-volume-track",
+                            &volume,
+                            volume_label.clone(),
+                            theme,
+                        )
+                        .always_show_thumb(true)
+                        .flex_1(),
                     )
                     .child(
                         div()
                             .id("settings-volume-value")
+                            .min_w(VOLUME_READOUT_W)
+                            .flex_shrink_0()
+                            .text_end(cx)
                             .font_features(tabular_font_features())
                             .text_size(metrics::FONT_SIZE_SM)
                             .text_color(theme.fg)
@@ -263,7 +271,7 @@ pub(super) fn render_rows(
             .hint(Some(text("settings.playback.transcodeHint").into()))
             .highlighted(mark("transcode"))
             .control(
-                Switch::new("settings-transcode-fallback")
+                MonoSwitch::new("settings-transcode-fallback", theme)
                     .checked(playback.transcode_fallback)
                     .accessibility_label(text("settings.playback.transcode"))
                     .on_click(move |checked, _window, cx| {
@@ -298,40 +306,44 @@ pub(super) fn render_rows(
             .any(|(_, _, preset)| *preset == Some(*bytes))
     });
     view.reveal_row(&view.scroll, "cache", rows.len());
-    let cache_choices = div().flex_row_dir(cx).flex_wrap().gap_1().children({
-        let cache_state = state.clone();
-        let mut chips = vec![segmented_tabs_control(
-            (
-                "settings-cache-limit-options",
-                text("settings.playback.cacheLimitOption.label"),
-            ),
-            CACHE_PRESETS.map(|(id, key, bytes)| (id, text(key), bytes)),
-            playback.cache_limit_bytes,
-            &theme,
-            cx,
-            move |bytes, cx| {
-                let mut next = cache_state.read(cx).settings().playback;
-                next.cache_limit_bytes = bytes;
-                patch_playback(&cache_state, next, cx);
-            },
-        )];
-        if let Some(bytes) = custom {
-            let label = state.read(cx).t_args(
-                "settings.playback.cacheLimitOption.custom",
-                &[("size", &format_bytes(bytes))],
-            );
-            chips.push(
-                StatusBadge::new(
-                    "settings-cache-limit-custom",
-                    label,
-                    BadgeVariant::Cue,
-                    theme,
-                )
-                .into_any_element(),
-            );
-        }
-        chips
-    });
+    let cache_choices = div()
+        .flex_row_dir(cx)
+        .items_center()
+        .flex_wrap()
+        .gap_1()
+        .children({
+            let cache_state = state.clone();
+            let mut chips = vec![segmented_tabs_control(
+                (
+                    "settings-cache-limit-options",
+                    text("settings.playback.cacheLimitOption.label"),
+                ),
+                CACHE_PRESETS.map(|(id, key, bytes)| (id, text(key), bytes)),
+                playback.cache_limit_bytes,
+                &theme,
+                move |bytes, cx| {
+                    let mut next = cache_state.read(cx).settings().playback;
+                    next.cache_limit_bytes = bytes;
+                    patch_playback(&cache_state, next, cx);
+                },
+            )];
+            if let Some(bytes) = custom {
+                let label = state.read(cx).t_args(
+                    "settings.playback.cacheLimitOption.custom",
+                    &[("size", &format_bytes(bytes))],
+                );
+                chips.push(
+                    StatusBadge::new(
+                        "settings-cache-limit-custom",
+                        label,
+                        BadgeVariant::Cue,
+                        theme,
+                    )
+                    .into_any_element(),
+                );
+            }
+            chips
+        });
     rows.push(
         FieldRow::new(
             "cache",
@@ -584,8 +596,8 @@ fn cache_status_row(
                 .child(limit_text.clone().test_text(limit_text)),
         )
         .child(
-            Progress::new("settings-cache-usage")
-                .small()
+            MonoProgress::new("settings-cache-usage", *theme)
+                .size(MonoProgressSize::Xs)
                 .value(ratio * 100.0)
                 .color(theme.accent)
                 .accessibility_label(usage_label)

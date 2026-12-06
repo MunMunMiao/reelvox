@@ -291,7 +291,7 @@ fn path_validation_wal_and_memory_pragmas() {
 fn fresh_schema_inventory(db: &LibraryDatabase) {
     assert_eq!(CORE_TABLES_DDL.len(), 12);
     assert_eq!(FTS_SCHEMA.len(), 4);
-    assert_eq!(LIBRARY_INDEXES_DDL.len(), 40);
+    assert_eq!(LIBRARY_INDEXES_DDL.len(), 35);
     let tables = names(
         db,
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
@@ -353,13 +353,9 @@ fn fresh_schema_inventory(db: &LibraryDatabase) {
         "tracks_album_desc_id",
         "tracks_album_group_cover",
         "tracks_album_id",
-        "tracks_album_key_page",
         "tracks_artist_desc_id",
-        "tracks_artist_fields",
         "tracks_artist_group_cover",
-        "tracks_artist_id",
         "tracks_artist_idx",
-        "tracks_artist_key_idx",
         "tracks_container_desc_id",
         "tracks_container_id",
         "tracks_container_path_id",
@@ -373,7 +369,6 @@ fn fresh_schema_inventory(db: &LibraryDatabase) {
         "tracks_missing_idx",
         "tracks_path_desc_id",
         "tracks_path_id",
-        "tracks_summary_cover",
         "tracks_title_desc_id",
         "tracks_title_id",
         "tracks_track_no_desc_id",
@@ -2252,13 +2247,12 @@ fn migrations_set_user_version_and_fast_path_skips_redundant_writes() {
     assert_eq!(user_version, CURRENT_SCHEMA_VERSION);
     fresh_schema_inventory(&reopened);
 
-    // Simulating an existing v1 database without `tracks_summary_cover` or v2 without
-    // `tracks_id_facet_cover` must migrate cleanly to the current version.
+    // Simulating an existing v1 database (pre-`tracks_id_facet_cover`) or v2 database (with
+    // legacy `tracks_summary_cover` present) must migrate cleanly to the current v5 schema.
     reopened
         .with_conn_mut(|conn| {
             conn.execute_batch(
-                r#"DROP INDEX IF EXISTS "tracks_summary_cover";
-                   DROP INDEX IF EXISTS "tracks_id_facet_cover";
+                r#"DROP INDEX IF EXISTS "tracks_id_facet_cover";
                    PRAGMA user_version = 1;"#,
             )?;
             Ok(())
@@ -2275,7 +2269,9 @@ fn migrations_set_user_version_and_fast_path_skips_redundant_writes() {
     upgraded_v1
         .with_conn_mut(|conn| {
             conn.execute_batch(
-                r#"DROP INDEX IF EXISTS "tracks_id_facet_cover"; PRAGMA user_version = 2;"#,
+                r#"CREATE INDEX "tracks_summary_cover" ON "tracks" ("missing", "scan_error");
+                   DROP INDEX IF EXISTS "tracks_id_facet_cover";
+                   PRAGMA user_version = 2;"#,
             )?;
             Ok(())
         })

@@ -391,7 +391,7 @@ fn moving_an_active_tab_selects_its_neighbour_in_the_source_group(cx: &mut TestA
 }
 
 #[gpui_kit::test]
-fn only_the_top_group_of_a_vertical_side_dock_has_a_titlebar_header(cx: &mut TestAppContext) {
+fn split_dock_layout_headers_are_uniform_without_drag_spacers(cx: &mut TestAppContext) {
     let Boot { window, state, .. } = boot(cx);
     let (top, bottom) = cx.update(|cx| {
         let zone = DockZoneId::Left;
@@ -409,7 +409,7 @@ fn only_the_top_group_of_a_vertical_side_dock_has_a_titlebar_header(cx: &mut Tes
                 .bounds()
                 .size
                 .height,
-            px(40.)
+            px(34.)
         );
         assert_eq!(
             window
@@ -421,8 +421,8 @@ fn only_the_top_group_of_a_vertical_side_dock_has_a_titlebar_header(cx: &mut Tes
         );
         assert!(
             window
-                .find(format!("dock-group-{top}-drag-spacer"))
-                .visible()
+                .try_find(format!("dock-group-{top}-drag-spacer"))
+                .is_none()
         );
         assert!(
             window
@@ -815,6 +815,173 @@ fn empty_bottom_dock_scrolls_and_keeps_launchers_accessible(cx: &mut TestAppCont
                 );
                 assert_no_unexpected_text_overlap(window, Some("dock-bottom-empty"));
             }
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn dock_strip_empty_right_click_opens_new_tab_plugin_menu(cx: &mut TestAppContext) {
+    let Boot { window, state, .. } = boot(cx);
+    cx.update(|cx| {
+        state.update(cx, |state, cx| {
+            state.set_dock_open(DockZoneId::Left, true, cx)
+        })
+    });
+    // DismissEvent subscribers flush after the input update, like native PopupMenu hosts.
+    for target in ["dock-left-header", "dock-left-tabs"] {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.right_click(target, cx);
+            let entries = crate::plugins::PluginRegistry::global(cx).new_tab_entries();
+            assert_eq!(entries.len(), 8);
+            for (plugin, _) in entries {
+                assert!(window.find(format!("dock-menu-{plugin}")).visible());
+            }
+            assert!(window.try_find("dock-menu-properties").is_none());
+            assert_eq!(window.find("popup-menu").focused(), Some(true));
+            window.press("escape", cx);
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("dock-menu-chat").is_none());
+        })
+        .unwrap();
+    }
+    cx.update_window(window, |_, window, cx| {
+        window.right_click("dock-left-tabs", cx);
+        window.click("dock-menu-chat", cx);
+    })
+    .unwrap();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("dock-menu-chat").is_none());
+        let chat = state
+            .read(cx)
+            .active_tab(DockZoneId::Left)
+            .unwrap()
+            .id
+            .clone();
+        let group = state
+            .read(cx)
+            .workspace()
+            .docks
+            .locate(&chat)
+            .unwrap()
+            .group_id;
+        assert_eq!(state.read(cx).workspace().tabs[&chat].plugin, "chat");
+        let strip = window.find(format!("dock-group-{group}-tabs")).bounds();
+        let at = point(strip.right() - px(4.), strip.center().y);
+        window.dispatch_event(
+            PlatformInput::MouseDown(MouseDownEvent {
+                position: at,
+                button: MouseButton::Right,
+                click_count: 1,
+                ..Default::default()
+            }),
+            cx,
+        );
+        window.render_frame(cx);
+        window.click("dock-menu-transcode", cx);
+    })
+    .unwrap();
+    cx.update_window(window, |_, _, cx| {
+        let group = state
+            .read(cx)
+            .workspace()
+            .docks
+            .left
+            .active_group_id
+            .clone()
+            .unwrap();
+        let current = state.read(cx).active_tab_in_group(&group).unwrap();
+        assert_eq!(current.plugin, "transcode");
+        assert_eq!(
+            state
+                .read(cx)
+                .workspace()
+                .docks
+                .group_tabs(&group)
+                .unwrap()
+                .len(),
+            2
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn dock_tab_right_click_includes_open_panel_submenu(cx: &mut TestAppContext) {
+    let Boot { window, state, .. } = boot(cx);
+    let (group, first, _) = cx.update(|cx| tabs(&state, ZONE, cx));
+    cx.update_window(window, |_, window, cx| {
+        window.right_click(format!("dock-tab-{first}"), cx);
+        window.click("dock-menu-open-panel", cx);
+        for (plugin, _) in crate::plugins::PluginRegistry::global(cx).new_tab_entries() {
+            assert!(window.find(format!("dock-menu-{plugin}")).visible());
+        }
+        window.press("escape", cx);
+        assert!(window.try_find("dock-menu-chat").is_none());
+        assert!(window.find("dock-menu-close").visible());
+        window.click("dock-menu-open-panel", cx);
+        window.click("dock-menu-chat", cx);
+        assert!(window.try_find("dock-menu-close").is_none());
+    })
+    .unwrap();
+    cx.update_window(window, |_, _, cx| {
+        let current = state.read(cx).active_tab_in_group(&group).unwrap();
+        assert_eq!(current.plugin, "chat");
+        assert_eq!(state.read(cx).zone_of_tab(&current.id), Some(ZONE));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn dock_tab_overlay_close_preserves_short_dirty_titles_and_width(cx: &mut TestAppContext) {
+    let Boot { window, state, .. } = boot(cx);
+    let ids = crate::test_support::seed_tracks(&state, cx);
+    for locale in [Locale::EnUs, Locale::Ar] {
+        let tab = cx.update(|cx| {
+            state.update(cx, |state, cx| {
+                state.set_locale(locale, cx);
+                let tab = state.open_plugin_tab(
+                    "properties",
+                    ZONE,
+                    Some("AI".into()),
+                    serde_json::json!({"trackIds": [ids[0]]}),
+                    cx,
+                );
+                let mut value = state.workspace().tabs[&tab].state.clone();
+                value["draft"] =
+                    serde_json::json!({"trackId": ids[0], "fields": {"TITLE": "Unsaved"}});
+                state.update_tab_state(&tab, value, cx);
+                tab
+            })
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.hover("top-titlebar", cx);
+            let chip = format!("dock-tab-{tab}");
+            let bounds = window.find(chip.clone()).bounds();
+            let dot = window.find(format!("dock-tab-dirty-{tab}")).bounds();
+            assert!(state.read(cx).tab_dirty(&tab, cx));
+            assert_eq!(dot.size, size(px(6.), px(6.)));
+            assert!(dot.left() >= bounds.left() && dot.right() <= bounds.right());
+            assert!(
+                gpui_kit::base::test_support::texts(window)
+                    .iter()
+                    .any(|text| text.visible() && text.text() == "AI")
+            );
+            window.hover(chip.clone(), cx);
+            assert_eq!(
+                window.find(chip.clone()).bounds().size.width,
+                bounds.size.width
+            );
+            window.click(format!("dock-tab-close-{tab}"), cx);
+            assert!(window.find("dirty-tab-close-dialog").visible());
+            window.click("dirty-tab-close-confirm", cx);
+            assert!(window.try_find(chip).is_none());
         })
         .unwrap();
     }

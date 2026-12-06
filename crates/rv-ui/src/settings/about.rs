@@ -11,7 +11,7 @@ use rv_app::AppService;
 use rv_core::{AppInfo, DiagnosticSettings, LogLevel, LogsStatus, SettingsPatch};
 use rv_ui_kit::components::disclosure::Disclosure;
 use rv_ui_kit::components::{
-    FieldRow, MonoButton, MonoButtonSize, MonoButtonVariant, SectionHeader, ToastTone,
+    BrandMark, FieldRow, MonoButton, MonoButtonSize, MonoButtonVariant, SectionHeader, ToastTone,
 };
 use rv_ui_kit::theme::{MonoTheme, tabular_font_features};
 
@@ -22,6 +22,7 @@ use rv_ui_kit::format::format_bytes;
 
 /// Tallest an expanded licence text grows before it scrolls.
 const LICENCE_TEXT_MAX_H: gpui_kit::Pixels = px(240.);
+const ABOUT_BRAND_SIZE: gpui_kit::Pixels = px(48.);
 
 /// Lazy about-page data. Version probes run off the GPUI thread.
 pub(super) struct AboutPane {
@@ -135,7 +136,7 @@ fn version_row(
         })
         .child(
             div()
-                .id("version-label")
+                .id(format!("{id}-label"))
                 .test_support()
                 .role(Role::Label)
                 .aria_label(label.clone())
@@ -210,6 +211,8 @@ fn reveal_row(
                         .min_w(px(0.))
                         .overflow_hidden()
                         .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_end(cx)
                         .text_size(metrics::FONT_SIZE_SM)
                         .text_color(theme.fg)
                         .child(value_for_button.clone().test_text(value_for_button)),
@@ -264,6 +267,48 @@ pub(super) fn render_rows(
     let export_status = view.about.export_status.clone();
     let mut rows = Vec::new();
 
+    let version = match &view.about.info {
+        Probe::Ready(info) => info.app_version.as_str(),
+        _ => env!("CARGO_PKG_VERSION"),
+    };
+    rows.push(
+        div()
+            .id("about-brand-header")
+            .test_support()
+            .flex_row_dir(cx)
+            .items_center()
+            .gap(metrics::SPACE_16)
+            .px(metrics::SPACE_24)
+            .py(metrics::SPACE_16)
+            .border_b(px(1.))
+            .border_color(theme.border)
+            .child(
+                BrandMark::new(ABOUT_BRAND_SIZE, theme)
+                    .id("about-brand-mark")
+                    .tile(true),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .text_start(cx)
+                    .child(
+                        div()
+                            .text_size(metrics::FONT_SIZE_2XL)
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(theme.fg)
+                            .child("Reelvox"),
+                    )
+                    .child(
+                        div()
+                            .text_size(metrics::FONT_SIZE_SM)
+                            .text_color(theme.fg_2)
+                            .font_features(tabular_font_features())
+                            .child(version.to_owned().test_text(version.to_owned())),
+                    ),
+            )
+            .into_any_element(),
+    );
     view.reveal_row(&view.scroll, "versions", rows.len());
     view.reveal_row(&view.scroll, "about", rows.len());
     rows.push(
@@ -391,6 +436,7 @@ pub(super) fn render_rows(
                     cx.notify();
                 }),
             )
+            .mx(metrics::SPACE_24)
             .into_any_element(),
         );
     } else {
@@ -444,7 +490,6 @@ pub(super) fn render_rows(
         ],
         level,
         &theme,
-        cx,
         move |level, cx| {
             level_state.update(cx, |state, cx| {
                 state.patch_settings(
@@ -511,6 +556,7 @@ pub(super) fn render_rows(
                     cx.notify();
                 }),
             )
+            .mx(metrics::SPACE_24)
             .into_any_element(),
         ],
         Probe::Idle | Probe::Loading => vec![probe_notice(
@@ -639,7 +685,7 @@ fn licence_rows(
                     .trigger_style(
                         gpui_kit::StyleRefinement::default()
                             .h(metrics::CONTROL_H_LG)
-                            .px_2(),
+                            .px(metrics::SPACE_0),
                     )
                     .on_toggle({
                         let view_entity = view_entity.clone();
@@ -660,12 +706,14 @@ fn licence_rows(
                                     div()
                                         .text_size(metrics::FONT_SIZE_XS)
                                         .text_color(theme.fg_2)
-                                        .px_2()
                                         .child(text(key))
                                 }))
                                 .child(
                                     div()
                                         .id(format!("about-licence-text-{id}"))
+                                        .mb_3()
+                                        .font_family(rv_ui_kit::theme::mono_font_family(cx))
+                                        .text_color(theme.fg_2)
                                         .test_support()
                                         .role(Role::Document)
                                         .aria_label(name)
@@ -693,7 +741,7 @@ fn licence_rows(
 fn probe_notice(id: &'static str, message: String, theme: &MonoTheme) -> AnyElement {
     div()
         .id(id)
-        .px_3()
+        .px(metrics::SPACE_24)
         .py_2()
         .text_size(metrics::FONT_SIZE_SM)
         .text_color(theme.fg_2)

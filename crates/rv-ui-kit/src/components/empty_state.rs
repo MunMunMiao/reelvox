@@ -10,6 +10,8 @@ use gpui_kit::component::empty::{
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, IntoElement, ParentElement, RenderOnce, SharedString, Styled, div, px};
 
+const EMPTY_ICON_PANEL: gpui_kit::Pixels = px(24.);
+
 /// How much vertical room the empty state is given.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EmptyDensity {
@@ -90,12 +92,14 @@ impl RenderOnce for EmptyState {
                     .header(
                         EmptyHeader::new()
                             .gap(gap)
-                            .media(
-                                EmptyMedia::new()
-                                    .mb_0()
-                                    .text_color(self.theme.fg_3)
-                                    .child(self.icon),
-                            )
+                            .media(EmptyMedia::new().mb_0().text_color(self.theme.fg_3).child(
+                                gpui_kit::component::Icon::new(self.icon).size(
+                                    match self.density {
+                                        EmptyDensity::Compact => metrics::ICON_SIZE_LG,
+                                        EmptyDensity::Panel => EMPTY_ICON_PANEL,
+                                    },
+                                ),
+                            ))
                             .title(
                                 EmptyTitle::new()
                                     .text_size(metrics::FONT_SIZE_SM)

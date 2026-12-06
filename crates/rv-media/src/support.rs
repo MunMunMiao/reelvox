@@ -18,6 +18,82 @@ static YEAR_RE: LazyLock<Regex> =
 
 pub use rv_core::{dedup_ids, now_iso};
 
+/// Small bounded LRU map for process-wide binary/probe caches.
+#[derive(Debug)]
+pub(crate) struct BoundedLru<K, V> {
+    cap: usize,
+    tick: u64,
+    entries: std::collections::HashMap<K, (V, u64)>,
+}
+
+impl<K, V> BoundedLru<K, V>
+where
+    K: Eq + std::hash::Hash + Clone,
+{
+    pub(crate) fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            tick: 0,
+            entries: std::collections::HashMap::new(),
+        }
+    }
+
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.wrapping_add(1);
+        if self.tick == 0 {
+            let mut order: Vec<(K, u64)> = self
+                .entries
+                .iter()
+                .map(|(k, (_, stamp))| (k.clone(), *stamp))
+                .collect();
+            order.sort_by_key(|(_, stamp)| *stamp);
+            for (idx, (key, _)) in order.into_iter().enumerate() {
+                if let Some(entry) = self.entries.get_mut(&key) {
+                    entry.1 = (idx as u64) + 1;
+                }
+            }
+            self.tick = (self.entries.len() as u64) + 1;
+        }
+        self.tick
+    }
+
+    pub(crate) fn get(&mut self, key: &K) -> Option<&V> {
+        if !self.entries.contains_key(key) {
+            return None;
+        }
+        let stamp = self.next_tick();
+        self.entries.get_mut(key).map(|(value, last_used)| {
+            *last_used = stamp;
+            &*value
+        })
+    }
+
+    pub(crate) fn insert(&mut self, key: K, value: V) {
+        let stamp = self.next_tick();
+        if let Some(existing) = self.entries.get_mut(&key) {
+            *existing = (value, stamp);
+            return;
+        }
+        while self.entries.len() >= self.cap {
+            let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, last_used))| *last_used)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.entries.remove(&oldest_key);
+        }
+        self.entries.insert(key, (value, stamp));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 /// Hashes the primary picture TagLib streams while it reads `path`. The callback borrows
 /// TagLib's buffer, so the artwork bytes are never copied; each file is hashed once per read,
 /// and the tracks of a CUE sheet share their backing file's hash instead of re-hashing it.
@@ -782,5 +858,34 @@ mod tests {
         let time = UNIX_EPOCH - std::time::Duration::from_millis(250);
         file.set_modified(time).unwrap();
         assert_eq!(mtime_unix_secs(&file.metadata().unwrap()), -1);
+    }
+
+    #[test]
+    fn bounded_lru_refreshes_hits_updates_in_place_and_evicts_oldest() {
+        let mut cache = BoundedLru::new(2);
+        cache.insert("a", 1);
+        cache.insert("b", 2);
+        assert_eq!(cache.len(), 2);
+        // Touch "a" so "b" becomes the LRU victim.
+        assert_eq!(cache.get(&"a"), Some(&1));
+        cache.insert("c", 3);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.get(&"b"), None);
+        assert_eq!(cache.get(&"a"), Some(&1));
+        assert_eq!(cache.get(&"c"), Some(&3));
+
+        // Updating an existing key in place does not evict its sibling.
+        cache.insert("a", 10);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.get(&"a"), Some(&10));
+        assert_eq!(cache.get(&"c"), Some(&3));
+
+        // Capacity 0 clamps to 1 and keeps only the most recent entry.
+        let mut single = BoundedLru::new(0);
+        single.insert("x", 1);
+        single.insert("y", 2);
+        assert_eq!(single.len(), 1);
+        assert_eq!(single.get(&"x"), None);
+        assert_eq!(single.get(&"y"), Some(&2));
     }
 }

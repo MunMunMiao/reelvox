@@ -592,18 +592,6 @@ impl WorkbenchState {
         self.set_dock_width(DockZoneId::Bottom, height, cx);
     }
 
-    pub(crate) fn dock_track_widths(&self, in_drawer: bool) -> rv_core::ResolvedDockTrackWidths {
-        let left = &self.workspace.docks.left;
-        let right = &self.workspace.docks.right;
-        resolve_workbench_dock_widths(
-            self.viewport.0,
-            left.open && !in_drawer,
-            left.size as f64,
-            right.open && (in_drawer || !self.right_drawer_open()),
-            right.size as f64,
-        )
-    }
-
     pub fn commit_dock_sizes(&mut self, cx: &mut Context<Self>) {
         let ((left, right, bottom), was_active) =
             self.dock_layout.update(cx, |layout, cx| layout.commit(cx));

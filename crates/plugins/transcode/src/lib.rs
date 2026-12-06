@@ -53,13 +53,11 @@ pub fn plugin() -> Rc<dyn Plugin> {
                 order: 20,
                 label_key: |_| "transcode.menu.transcodeAs",
                 enabled: |ctx| !ctx.track_ids.is_empty(),
-                action: MenuItemAction::Submenu(|_, host, cx| {
-                    host.services()
-                        .app(cx)
-                        .transcode_presets_list()
+                action: MenuItemAction::Submenu(|_, _, _| {
+                    TranscodePresetId::ALL
                         .into_iter()
                         .map(|preset| {
-                            let id = SharedString::from(preset.id.as_str());
+                            let id = SharedString::from(preset.as_str());
                             SubmenuItem {
                                 label: id.clone(),
                                 arg: Some(id.clone()),

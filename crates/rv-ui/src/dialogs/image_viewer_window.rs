@@ -5,7 +5,6 @@ use crate::state::{Modal, WorkbenchState};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{LogicalStyledExt, TestSupportExt, TestTextExt};
 use gpui_kit::component::Icon;
-use gpui_kit::component::button::{ButtonCustomVariant, ButtonVariants as _};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     BoxShadow, Context, Entity, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
@@ -453,6 +452,8 @@ impl ImageViewerWindow {
                             .child(
                                 div()
                                     .id("image-viewer-zoom")
+                                    .text_size(metrics::FONT_SIZE_SM)
+                                    .text_center()
                                     .min_w(ZOOM_LABEL_MIN_W)
                                     .font_features(tabular_font_features())
                                     .text_color(white)
@@ -526,23 +527,19 @@ fn viewer_tool(
     icon: IconName,
     label: &'static str,
     theme: &rv_ui_kit::theme::MonoTheme,
-    cx: &gpui_kit::App,
+    _cx: &gpui_kit::App,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
 ) -> impl IntoElement {
     let white = theme.viewer_fg;
     let scrim = theme.viewer_surface;
+    let theme = *theme;
     MonoButton::icon_only(id, icon, label)
-        .build(theme, cx)
-        .rounded(gpui_kit::component::button::ButtonRounded::Size(
-            CORNER_TOOL_RADIUS,
-        ))
-        .custom(
-            ButtonCustomVariant::new(cx)
-                .color(scrim.opacity(0.80))
-                .foreground(white)
-                .hover(theme.viewer_control_hover.opacity(0.86))
-                .active(theme.viewer_control_active.opacity(0.92)),
-        )
+        .build_base(&theme)
+        .rounded(CORNER_TOOL_RADIUS)
+        .bg(scrim.opacity(0.80))
+        .text_color(white)
+        .hover(move |style| style.bg(theme.viewer_control_hover.opacity(0.86)))
+        .active(move |style| style.bg(theme.viewer_control_active.opacity(0.92)))
         .border_1()
         .border_color(white.opacity(0.16))
         .on_click(on_click)
@@ -553,23 +550,18 @@ fn viewer_toolbar_tool(
     icon: IconName,
     label: &'static str,
     theme: &rv_ui_kit::theme::MonoTheme,
-    cx: &gpui_kit::App,
+    _cx: &gpui_kit::App,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
 ) -> impl IntoElement {
     let white = theme.viewer_fg;
     let fg = white.opacity(0.86);
     MonoButton::icon_only(id, icon, label)
-        .build(theme, cx)
-        .rounded(gpui_kit::component::button::ButtonRounded::Size(
-            metrics::RADIUS_LG,
-        ))
-        .custom(
-            ButtonCustomVariant::new(cx)
-                .color(gpui_kit::transparent_black())
-                .foreground(fg)
-                .hover(white.opacity(0.15))
-                .active(white.opacity(0.22)),
-        )
+        .build_base(theme)
+        .rounded(metrics::RADIUS_LG)
+        .bg(gpui_kit::transparent_black())
+        .text_color(fg)
+        .hover(move |style| style.bg(white.opacity(0.15)))
+        .active(move |style| style.bg(white.opacity(0.22)))
         .on_click(on_click)
 }
 
@@ -662,7 +654,7 @@ fn stage_image(
         };
         frame.child(
             div()
-                .text_color(theme.fg_3)
+                .text_color(theme.viewer_fg.opacity(0.55))
                 .child(Icon::new(icon).size(PLACEHOLDER_ICON_SIZE)),
         )
     };

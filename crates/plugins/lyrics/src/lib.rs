@@ -192,16 +192,7 @@ impl Plugin for LyricsPlugin {
             host.services().focus_tab(&id, cx);
             return;
         }
-        let title = host
-            .services()
-            .app(cx)
-            .get_tracks(&rv_core::TrackIdsParams {
-                ids: vec![track_id],
-            })
-            .ok()
-            .and_then(|tracks| tracks.into_iter().next()?.row.title)
-            .filter(|title| !title.trim().is_empty())
-            .unwrap_or_else(|| host.t("lyrics.untitledTrack", cx));
+        let title = host.services().cached_track_title(track_id, cx);
         open_tab(
             host,
             LyricsTabState {
@@ -210,7 +201,7 @@ impl Plugin for LyricsPlugin {
                 mode,
                 ..LyricsTabState::default()
             },
-            Some(title),
+            title,
             cx,
         );
     }

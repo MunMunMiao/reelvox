@@ -1,9 +1,10 @@
 //! Raw LRC / plain-text editing surface and the shared bottom save bar.
 
+use rv_ui_kit::components::MonoTextarea;
 use std::rc::Rc;
 
 use gpui_kit::base::{Disableable as _, LogicalStyledExt};
-use gpui_kit::component::input::{Textarea, TextareaState};
+use gpui_kit::component::input::TextareaState;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, Entity, IntoElement, ParentElement, SharedString, Styled, Window, div, px,
@@ -109,10 +110,8 @@ pub(crate) fn render_text_editor(
         .flex_col()
         .child(toolbar)
         .child(
-            Textarea::new(textarea)
-                .appearance(false)
-                .bordered(false)
-                .accessibility_id("lyrics-editor-textarea")
+            MonoTextarea::new(textarea, *theme)
+                .id("lyrics-editor-textarea")
                 .aria_label(host.t("lyrics.name", cx))
                 .flex_1()
                 .min_h(TEXTAREA_MIN_H)
@@ -153,7 +152,14 @@ pub(crate) fn render_save_bar(
     let target_label = if target.is_empty() {
         host.t("lyrics.editor.targetClear", cx)
     } else {
-        format!("\u{2192} {target}")
+        format!(
+            "{} {target}",
+            if gpui_kit::base::LayoutDirection::global(cx).is_rtl() {
+                "←"
+            } else {
+                "→"
+            }
+        )
     };
 
     let mut bar = div()
@@ -240,7 +246,7 @@ pub(crate) fn render_save_bar(
     }
 }
 
-fn block_reason_key(reason: LyricsSaveBlockReason) -> &'static str {
+pub(crate) fn block_reason_key(reason: LyricsSaveBlockReason) -> &'static str {
     match reason {
         LyricsSaveBlockReason::MissingTimestamps => "lyrics.editor.blockMissingTimestamps",
         LyricsSaveBlockReason::SidecarRequiresSynced => "lyrics.editor.blockSidecarRequiresSynced",

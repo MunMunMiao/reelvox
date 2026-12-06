@@ -1,0 +1,658 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <title>04 主工作台架构 — Reelvox Design System</title>
+  <link rel="stylesheet" href="tokens.css">
+  <script src="shell.js"></script>
+  <style>
+    .wb-frame {
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-lg);
+      overflow: hidden;
+      background: var(--bg);
+      box-shadow: 0 18px 48px var(--shadow-deep);
+      display: flex;
+      flex-direction: column;
+      height: 760px;
+      min-height: 640px;
+    }
+
+    /* 40px Top Titlebar */
+    .wb-titlebar {
+      height: var(--top-bar-h);
+      background: var(--bg-chrome);
+      border-bottom: 1px solid var(--border);
+      display: grid;
+      grid-template-columns: 1fr minmax(240px, 420px) 1fr;
+      align-items: center;
+      padding-inline: 12px;
+      gap: 12px;
+      flex-shrink: 0;
+    }
+    .wb-traffic {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      margin-inline-end: 10px;
+    }
+    .wb-dot { width: 11px; height: 11px; border-radius: 9999px; border: 1px solid rgba(0,0,0,0.12); }
+    .wb-dot.r { background: #ff5f57; }
+    .wb-dot.y { background: #febc2e; }
+    .wb-dot.g { background: #28c840; }
+
+    .wb-cmd-trigger {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      width: 100%;
+      height: var(--ctrl-md);
+      padding-inline: 10px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--input-fill);
+      color: var(--fg-3);
+      font-size: var(--font-sm);
+      cursor: pointer;
+    }
+    .wb-cmd-trigger:hover { border-color: var(--border-strong); color: var(--fg-2); }
+    .wb-cmd-trigger:focus-visible { outline: none; border-color: var(--focus); }
+
+    /* Middle workspace */
+    .wb-body {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      overflow: hidden;
+    }
+    .wb-center {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .wb-left-dock {
+      width: 224px;
+      background: var(--bg-panel);
+      border-inline-end: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      flex-shrink: 0;
+    }
+    .wb-right-dock {
+      width: 312px;
+      background: var(--bg-panel);
+      border-inline-start: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      flex-shrink: 0;
+    }
+    .wb-bottom-dock {
+      height: 196px;
+      background: var(--bg-panel);
+      border-top: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      flex-shrink: 0;
+    }
+    .wb-dock-hidden { display: none !important; }
+
+    .wb-dock-head {
+      height: var(--tabs-bar-h);
+      background: var(--bg-chrome);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding-inline: 8px;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+
+    /* Elastic Track Table (uniform typography, state-aware hover) */
+    .wb-table-wrap {
+      flex: 1;
+      min-height: 0;
+      overflow: auto;
+      background: var(--bg);
+    }
+    .wb-table {
+      width: 100%;
+      border-collapse: collapse;
+      table-layout: fixed;
+      font-size: var(--font-sm);
+    }
+    .wb-table thead th {
+      position: sticky;
+      top: 0;
+      z-index: 2;
+      height: 30px;
+      padding-inline: 10px;
+      background: var(--bg-panel);
+      border-bottom: 1px solid var(--border);
+      color: var(--fg-3);
+      font-size: var(--font-xs);
+      font-weight: 500;
+      text-align: start;
+      user-select: none;
+    }
+    .wb-table tbody tr {
+      height: 36px;
+      border-bottom: 1px solid var(--border);
+      color: var(--fg);
+      font-weight: 400; /* Uniform NORMAL weight across Title & metadata */
+      cursor: pointer;
+    }
+    .wb-table tbody tr:nth-child(even) { background: var(--bg-row-alt); }
+    .wb-table tbody tr:hover { background: var(--bg-hover); }
+    .wb-table tbody tr.is-playing { background: var(--bg-play); }
+    .wb-table tbody tr.is-playing:hover { background: color-mix(in srgb, var(--accent) 12%, var(--bg)); }
+    .wb-table tbody tr.is-selected { background: var(--bg-sel); }
+    .wb-table tbody tr.is-selected:hover { background: color-mix(in srgb, var(--accent) 18%, var(--bg)); }
+    .wb-table td {
+      padding-inline: 10px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    /* Right AI Chat inside dock */
+    .chat-feed {
+      flex: 1;
+      min-height: 0;
+      overflow: auto;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      font-size: var(--font-reading);
+      line-height: var(--lh-reading);
+    }
+    .chat-bubble-user {
+      align-self: flex-end;
+      max-width: 88%;
+      padding: 8px 11px;
+      border-radius: var(--radius-md);
+      background: var(--surface-bubble);
+      border: 1px solid var(--border);
+      font-size: var(--font-sm);
+    }
+    .chat-tool-card {
+      padding: 8px 10px;
+      border-radius: var(--radius-md);
+      background: var(--surface-code);
+      border: 1px solid var(--border);
+      font-size: var(--font-xs);
+      color: var(--fg-2);
+    }
+    .chat-composer {
+      padding: 10px;
+      border-top: 1px solid var(--border);
+      background: var(--bg-panel);
+    }
+    .chat-composer-box {
+      display: flex;
+      align-items: flex-end;
+      gap: 6px;
+      padding: 6px 6px 6px 10px;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--input-border);
+      background: var(--input-fill);
+    }
+    .chat-composer-box:focus-within { border-color: var(--fg-3); }
+    .chat-composer-box:has(input:focus-visible) { border-color: var(--focus); }
+    .chat-composer-box input {
+      flex: 1;
+      min-width: 0;
+      height: 28px;
+      border: 0;
+      background: transparent;
+      color: var(--fg);
+      font-size: var(--font-sm);
+      outline: none;
+    }
+
+    /* 72px Flush Unified Footer */
+    .wb-footer {
+      height: var(--footer-h);
+      background: var(--bg-chrome);
+      border-top: 1px solid var(--border);
+      display: grid;
+      grid-template-columns: minmax(210px, 1fr) minmax(300px, 480px) minmax(180px, 1fr);
+      align-items: center;
+      padding-inline: 14px;
+      gap: 16px;
+      flex-shrink: 0;
+    }
+    .wb-play-btn {
+      width: var(--ctrl-xl);
+      height: var(--ctrl-xl);
+      border-radius: var(--radius-full);
+      border: 1px solid transparent;
+      background: var(--accent-fill);
+      color: var(--accent-fill-fg);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+    }
+    .wb-play-btn:hover { background: var(--accent-fill-hover); }
+    .wb-play-btn:focus-visible { outline: 1px solid var(--focus); outline-offset: 2px; }
+  </style>
+</head>
+<body>
+  <div id="doc-header"></div>
+
+  <main class="doc-main wide">
+    <div class="doc-hero">
+      <div>
+        <div class="doc-kicker">04 · Desktop Workbench Shell Architecture</div>
+        <h1 class="doc-h1">主工作台 1:1 交互原型</h1>
+        <p class="doc-lead">
+          完整还原 40px 标题栏、34px 无统计噪声工作列表标签条、全宽弹性曲目表、左/下/右三向停靠面板与 72px 齐平底部播放栏。点击右上角停靠按钮、切换曲目、点击播放或按 <span class="rv-kbd">⌘</span><span class="rv-kbd">K</span> 体验命令中心。
+        </p>
+      </div>
+      <div class="doc-row">
+        <span class="rv-badge neutral mono">Titlebar 40px</span>
+        <span class="rv-badge neutral mono">Tabs 34px</span>
+        <span class="rv-badge neutral mono">Footer 72px</span>
+      </div>
+    </div>
+
+    <!-- Live Interactive Desktop Workbench -->
+    <section class="doc-section">
+      <div class="wb-frame" aria-label="Reelvox 桌面主工作台原型">
+        <!-- 40px Top Titlebar -->
+        <div class="wb-titlebar">
+          <div class="flex items-center gap-6">
+            <span class="wb-traffic" aria-hidden="true">
+              <span class="wb-dot r"></span><span class="wb-dot y"></span><span class="wb-dot g"></span>
+            </span>
+            <button id="wb-toggle-left" class="rv-chip toolbar" type="button" aria-pressed="true" title="切换左侧停靠栏">
+              <span data-rv-icon="panel-left" data-size="14"></span>
+            </button>
+          </div>
+
+          <button id="wb-cmd-btn" class="wb-cmd-trigger" type="button" data-open-dialog="cmd-center-dlg">
+            <span class="flex items-center gap-6">
+              <span data-rv-icon="search" data-size="13"></span>
+              <span>搜索曲目，或输入 &gt; 运行命令…</span>
+            </span>
+            <span class="flex items-center gap-4">
+              <span class="rv-kbd">⌘</span><span class="rv-kbd">K</span>
+            </span>
+          </button>
+
+          <div class="flex items-center gap-4" style="justify-self:end">
+            <button id="wb-toggle-bottom" class="rv-chip toolbar" type="button" aria-pressed="true" title="切换底部停靠栏">
+              <span data-rv-icon="panel-bottom" data-size="14"></span>
+            </button>
+            <button id="wb-toggle-right" class="rv-chip toolbar" type="button" aria-pressed="true" title="切换右侧 AI 停靠栏">
+              <span data-rv-icon="panel-right" data-size="14"></span>
+            </button>
+            <a class="rv-btn ghost sm icon-only" href="05-settings-and-dialogs.html" title="打开设置规范页" aria-label="设置">
+              <span data-rv-icon="settings" data-size="14"></span>
+            </a>
+          </div>
+        </div>
+
+        <!-- Middle Multi-Dock Workspace -->
+        <div class="wb-body">
+          <!-- Left Dock: Cover Viewer -->
+          <aside id="wb-left" class="wb-left-dock" aria-label="左侧停靠面板">
+            <div class="wb-dock-head">
+              <div class="rv-strip-tab" role="tab" aria-selected="true"><span>封面预览</span></div>
+              <button class="rv-btn ghost xs icon-only" type="button" title="收起" onclick="document.getElementById('wb-toggle-left').click()">
+                <span data-rv-icon="x" data-size="12"></span>
+              </button>
+            </div>
+            <div class="flex-col items-center gap-12" style="padding:14px">
+              <div class="rv-cover rv-cover-art-1" style="width:192px;height:192px;border-radius:var(--radius-md)">
+                <div style="width:72px;height:72px;opacity:0.9" data-rv-brand="mark" data-spin="false"></div>
+              </div>
+              <div class="w-full">
+                <div id="wb-side-title" style="font-weight:600;font-size:13px">夜曲 (Nocturne)</div>
+                <div id="wb-side-sub" style="font-size:12px;color:var(--fg-2);margin-top:2px">周杰伦 · 十一月的萧邦</div>
+                <div class="flex gap-6 mt-8" style="flex-wrap:wrap">
+                  <span class="rv-badge neutral mono">1400×1400 JPG</span>
+                  <span class="rv-badge neutral mono">482 KB</span>
+                </div>
+              </div>
+            </div>
+          </aside>
+
+          <!-- Center Column: Tabs + Track Table + Bottom Dock -->
+          <div class="wb-center">
+            <!-- 34px Worklist Tab Strip (NO stats summary text) -->
+            <div class="rv-tab-strip" role="tablist" aria-label="工作列表">
+              <div class="rv-strip-tab" role="tab" aria-selected="true" tabindex="0">
+                <span>Default List</span>
+                <span class="rv-strip-tab-close"><span class="rv-strip-tab-fade"></span><button class="rv-strip-tab-x" type="button" aria-label="关闭"><span data-rv-icon="x" data-size="11"></span></button></span>
+              </div>
+              <div class="rv-strip-tab" role="tab" aria-selected="false" tabindex="0">
+                <span>华语无损 FLAC 典藏</span>
+                <span class="rv-strip-tab-close"><span class="rv-strip-tab-fade"></span><button class="rv-strip-tab-x" type="button" aria-label="关闭"><span data-rv-icon="x" data-size="11"></span></button></span>
+              </div>
+              <div class="rv-strip-tab" role="tab" aria-selected="false" tabindex="0">
+                <span>坂本龙一 · CUE 整轨</span>
+                <span class="rv-strip-tab-close"><span class="rv-strip-tab-fade"></span><button class="rv-strip-tab-x" type="button" aria-label="关闭"><span data-rv-icon="x" data-size="11"></span></button></span>
+              </div>
+              <button class="rv-btn ghost xs icon-only" type="button" aria-label="新建工作列表" onclick="window.rvToast('已新建空白工作列表')">
+                <span data-rv-icon="plus" data-size="12"></span>
+              </button>
+            </div>
+
+            <!-- Elastic 100%-width Track Table -->
+            <div class="wb-table-wrap">
+              <table class="wb-table" aria-label="曲目列表">
+                <colgroup>
+                  <col style="width:42px">
+                  <col style="width:30%">
+                  <col style="width:18%">
+                  <col style="width:22%">
+                  <col style="width:74px">
+                  <col style="width:94px">
+                  <col style="width:68px">
+                </colgroup>
+                <thead>
+                  <tr>
+                    <th>#</th>
+                    <th>曲名</th>
+                    <th>艺术家</th>
+                    <th>专辑</th>
+                    <th>格式</th>
+                    <th>标签状态</th>
+                    <th style="text-align:end">时长</th>
+                  </tr>
+                </thead>
+                <tbody id="wb-tbody"></tbody>
+              </table>
+            </div>
+
+            <!-- Bottom Dock: Properties & Transcode -->
+            <section id="wb-bottom" class="wb-bottom-dock" aria-label="底部停靠面板">
+              <div class="wb-dock-head">
+                <div class="flex items-center gap-4">
+                  <div class="rv-strip-tab" role="tab" aria-selected="true" data-bdock="props"><span>曲目属性</span></div>
+                  <div class="rv-strip-tab" role="tab" aria-selected="false" data-bdock="transcode"><span>批量转码</span></div>
+                </div>
+                <button class="rv-btn ghost xs icon-only" type="button" title="收起底部面板" onclick="document.getElementById('wb-toggle-bottom').click()">
+                  <span data-rv-icon="x" data-size="12"></span>
+                </button>
+              </div>
+              <div id="bdock-props" style="padding:12px 14px;display:grid;grid-template-columns:repeat(3,1fr);gap:10px;overflow:auto">
+                <div>
+                  <label class="rv-field-label">曲名 Title</label>
+                  <div class="rv-input-wrap md"><input id="prop-title" type="text" value="夜曲 (Nocturne)"></div>
+                </div>
+                <div>
+                  <label class="rv-field-label">艺术家 Artist</label>
+                  <div class="rv-input-wrap md"><input id="prop-artist" type="text" value="周杰伦"></div>
+                </div>
+                <div>
+                  <label class="rv-field-label">专辑 Album</label>
+                  <div class="rv-input-wrap md"><input id="prop-album" type="text" value="十一月的萧邦"></div>
+                </div>
+                <div>
+                  <label class="rv-field-label">年份 Year</label>
+                  <div class="rv-input-wrap md"><input type="text" value="2005" class="mono"></div>
+                </div>
+                <div>
+                  <label class="rv-field-label">流派 Genre</label>
+                  <div class="rv-input-wrap md"><input type="text" value="Mandopop / R&amp;B"></div>
+                </div>
+                <div class="flex items-center gap-8" style="align-self:end;justify-content:flex-end">
+                  <button class="rv-btn secondary sm" type="button">撤销变更</button>
+                  <button class="rv-btn primary sm" type="button" onclick="window.rvToast('已写入标签至 FLAC 文件')">保存标签</button>
+                </div>
+              </div>
+              <div id="bdock-transcode" class="flex-col gap-10" hidden style="padding:12px 14px">
+                <div class="flex items-center justify-between gap-12">
+                  <div class="flex items-center gap-8">
+                    <span class="rv-badge neutral mono">FLAC 24-bit · 压缩 5</span>
+                    <span class="rv-badge neutral">已选 3 首 · 目标 ~/Music/Export</span>
+                  </div>
+                  <button class="rv-btn primary sm" type="button" onclick="window.rvToast('开始批量转码（3 首）')">开始转码</button>
+                </div>
+                <div class="rv-progress sm"><div class="rv-progress-bar" style="width:66%"></div></div>
+                <div class="doc-note">正在处理：02 · 晴天.flac → 02 · 晴天 (FLAC 16/44.1) · 66%</div>
+              </div>
+            </section>
+          </div>
+
+          <!-- Right Dock: AI Chat -->
+          <aside id="wb-right" class="wb-right-dock" aria-label="AI 助手停靠面板">
+            <div class="wb-dock-head">
+              <div class="rv-strip-tab" role="tab" aria-selected="true"><span>AI 聊天</span></div>
+              <div class="flex items-center gap-4">
+                <button class="rv-btn ghost xs icon-only" type="button" title="新对话"><span data-rv-icon="plus" data-size="12"></span></button>
+                <button class="rv-btn ghost xs icon-only" type="button" title="收起" onclick="document.getElementById('wb-toggle-right').click()"><span data-rv-icon="x" data-size="12"></span></button>
+              </div>
+            </div>
+            <div class="chat-feed">
+              <div class="chat-bubble-user">帮我检查当前列表中缺失专辑年份或包含 CUE 分轨的曲目</div>
+              <div class="chat-tool-card">
+                <div class="flex items-center justify-between">
+                  <span style="font-weight:600;color:var(--fg)">inspect_worklist_tracks</span>
+                  <span class="rv-badge ok">完成</span>
+                </div>
+                <div class="mono" style="margin-top:4px;font-size:11px;color:var(--fg-3)">scanned=6 · cue=1 · readonly=1</div>
+              </div>
+              <div style="font-size:var(--font-reading);color:var(--fg)">
+                已检查当前 <span class="doc-code">Default List</span> 的 6 首曲目：
+                <ul style="margin:6px 0 0;padding-inline-start:18px;font-size:12.5px;color:var(--fg-2)">
+                  <li><strong>#05 Merry Christmas Mr. Lawrence</strong> 为 CUE 分轨（只读）</li>
+                  <li><strong>#06 江南 (Live)</strong> 文件权限为只读，无法直接写入内嵌标签</li>
+                </ul>
+              </div>
+            </div>
+            <div class="chat-composer">
+              <div class="chat-composer-box">
+                <input type="text" placeholder="向 AI 助手提问或整理曲库…">
+                <button class="rv-btn accent sm icon-only" type="button" aria-label="发送消息" onclick="window.rvToast('消息已发送')">
+                  <span data-rv-icon="arrow-up" data-size="14"></span>
+                </button>
+              </div>
+            </div>
+          </aside>
+        </div>
+
+        <!-- 72px Flush Unified Footer -->
+        <footer class="wb-footer" aria-label="底部播放控制栏">
+          <div class="flex items-center gap-10" style="min-width:0">
+            <div class="rv-brand-tile" style="width:44px;height:44px;border-radius:10px">
+              <div id="wb-footer-mark" style="width:44px;height:44px" data-rv-brand="mark" data-spin="true"></div>
+            </div>
+            <div style="min-width:0">
+              <div id="wb-now-title" style="font-weight:600;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">夜曲 (Nocturne)</div>
+              <div id="wb-now-artist" style="font-size:12px;color:var(--fg-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">周杰伦 · 十一月的萧邦</div>
+            </div>
+          </div>
+
+          <div class="flex-col items-center gap-4">
+            <div class="flex items-center gap-8">
+              <button class="rv-btn ghost sm icon-only" type="button" aria-label="上一曲"><span data-rv-icon="skip-back" data-size="14"></span></button>
+              <button id="wb-play-toggle" class="wb-play-btn" type="button" aria-label="暂停"><span data-rv-icon="pause" data-size="15"></span></button>
+              <button class="rv-btn ghost sm icon-only" type="button" aria-label="停止" id="wb-stop-btn"><span data-rv-icon="square" data-size="12"></span></button>
+              <button class="rv-btn ghost sm icon-only" type="button" aria-label="下一曲"><span data-rv-icon="skip-forward" data-size="14"></span></button>
+              <button class="rv-btn ghost sm icon-only" type="button" aria-label="列表循环"><span data-rv-icon="repeat" data-size="14"></span></button>
+            </div>
+            <div class="flex items-center gap-8 w-full">
+              <span class="mono" style="font-size:11px;color:var(--fg-3)">01:42</span>
+              <div class="rv-slider">
+                <input type="range" min="0" max="226" value="102" aria-label="播放进度">
+                <div class="rv-slider-track"><div class="rv-slider-fill"></div><div class="rv-slider-thumb"></div></div>
+              </div>
+              <span class="mono" style="font-size:11px;color:var(--fg-3)">03:46</span>
+            </div>
+          </div>
+
+          <div class="flex items-center gap-8" style="justify-self:end">
+            <span class="rv-badge neutral">已选 1 项</span>
+            <button class="rv-btn ghost xs icon-only" type="button" aria-label="静音"><span data-rv-icon="volume-2" data-size="14"></span></button>
+            <div class="rv-slider" style="width:96px">
+              <input type="range" min="0" max="100" value="82" data-output="wb-vol-out" aria-label="音量">
+              <div class="rv-slider-track"><div class="rv-slider-fill"></div><div class="rv-slider-thumb"></div></div>
+            </div>
+            <span id="wb-vol-out" class="mono" style="font-size:11px;color:var(--fg-3);min-width:30px;text-align:end">82%</span>
+          </div>
+        </footer>
+      </div>
+    </section>
+
+    <!-- Layout Rules Summary -->
+    <section class="doc-section">
+      <div class="doc-section-head">
+        <h2 class="doc-h2">主工作台核心结构契约</h2>
+        <span class="doc-source">crates/rv-ui/src/workbench/ · crates/rv-ui/src/library/</span>
+      </div>
+      <div class="doc-grid cols-3">
+        <div class="doc-card">
+          <div class="doc-h3">1. 标签条去噪与恒定字重</div>
+          <p class="doc-note">Worklist <span class="doc-code">HorizontalTabStrip</span> 不显示右侧曲目数/总时长汇总，避免挤压多标签空间；激活与非激活标签保持相同 <span class="doc-code">FontWeight::MEDIUM</span>，切换零抖动；关闭按钮以 0px 占位 + 10px 渐变遮罩在悬停时显现。</p>
+        </div>
+        <div class="doc-card">
+          <div class="doc-h3">2. 弹性表格与统一排版</div>
+          <p class="doc-note">表格启用 <span class="doc-code">auto_size_columns = true</span> 始终铺满 100% 宽度，无右侧死区；曲名列与元数据列统一 <span class="doc-code">fg</span> + <span class="doc-code">NORMAL</span> 字重；悬停态感知播放中/选中态而不覆盖原有底色。</p>
+        </div>
+        <div class="doc-card">
+          <div class="doc-h3">3. 齐平 72px Footer 与 5 键传输</div>
+          <p class="doc-note">移除冗余定位按钮与格式徽章；保留 5 枚实心传输控制（上一曲、播放/暂停、停止 <span class="doc-code">■</span>、下一曲、播放模式）；无封面播放时展示旋转 <span class="doc-code">BrandMark</span>。</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- Command Center <dialog> -->
+    <dialog id="cmd-center-dlg" class="rv-dialog wide" aria-label="命令中心">
+      <div style="padding:12px 14px;border-bottom:1px solid var(--border)">
+        <div class="rv-input-wrap lg">
+          <span class="rv-input-icon" data-rv-icon="search" data-size="14"></span>
+          <input type="text" placeholder="搜索曲目、专辑，或输入 > 执行命令…" autofocus>
+          <span class="rv-kbd">Esc</span>
+        </div>
+      </div>
+      <div style="padding:8px;max-height:320px;overflow:auto">
+        <div class="rv-menu-section">快捷命令</div>
+        <button class="rv-menu-row" type="button" data-close-dialog><span class="rv-menu-row-left"><span data-rv-icon="folder" data-size="13"></span><span>导入本地音乐文件夹…</span></span><span class="rv-kbd">⌘O</span></button>
+        <button class="rv-menu-row" type="button" data-close-dialog><span class="rv-menu-row-left"><span data-rv-icon="settings" data-size="13"></span><span>打开设置</span></span><span class="rv-kbd">⌘,</span></button>
+        <button class="rv-menu-row" type="button" data-close-dialog><span class="rv-menu-row-left"><span data-rv-icon="sparkles" data-size="13"></span><span>AI 批量修复缺失标签</span></span><span class="rv-badge neutral">AI</span></button>
+        <div class="rv-menu-sep"></div>
+        <div class="rv-menu-section">匹配曲目</div>
+        <button class="rv-menu-row" type="button" data-close-dialog><span class="rv-menu-row-left"><span data-rv-icon="music" data-size="13"></span><span>夜曲 (Nocturne) — 周杰伦</span></span><span class="mono" style="font-size:11px;color:var(--fg-3)">FLAC · 03:46</span></button>
+        <button class="rv-menu-row" type="button" data-close-dialog><span class="rv-menu-row-left"><span data-rv-icon="music" data-size="13"></span><span>Merry Christmas Mr. Lawrence — 坂本龙一</span></span><span class="rv-badge cue">CUE</span></button>
+      </div>
+    </dialog>
+  </main>
+
+  <script>
+    document.addEventListener("DOMContentLoaded", () => {
+      const TRACKS = [
+        { n: "01", title: "夜曲 (Nocturne)", artist: "周杰伦", album: "十一月的萧邦", fmt: "FLAC", status: ["ok", "正常"], dur: "03:46", playing: true },
+        { n: "02", title: "晴天", artist: "周杰伦", album: "叶惠美", fmt: "FLAC", status: ["ok", "正常"], dur: "04:29" },
+        { n: "03", title: "富士山下", artist: "陈奕迅", album: "What's Going On...?", fmt: "FLAC", status: ["ok", "正常"], dur: "04:19" },
+        { n: "04", title: "浮夸", artist: "陈奕迅", album: "U87", fmt: "ALAC", status: ["ok", "正常"], dur: "04:43" },
+        { n: "05", title: "Merry Christmas Mr. Lawrence", artist: "坂本龙一", album: "Playing the Piano", fmt: "FLAC", status: ["cue", "CUE"], dur: "04:48" },
+        { n: "06", title: "江南 (Live)", artist: "林俊杰", album: "第二天堂 Live", fmt: "MP3", status: ["warn", "只读"], dur: "04:28" }
+      ];
+
+      let selectedIdx = 0;
+      let playingIdx = 0;
+      let isPlaying = true;
+
+      const tbody = document.getElementById("wb-tbody");
+      function renderRows() {
+        tbody.innerHTML = TRACKS.map((t, i) => `
+          <tr class="${i === selectedIdx ? "is-selected" : ""}${i === playingIdx ? " is-playing" : ""}" data-ix="${i}">
+            <td class="mono" style="color:${i === playingIdx ? "var(--accent)" : "var(--fg-3)"}">${i === playingIdx && isPlaying ? "▶" : t.n}</td>
+            <td>${t.title}</td>
+            <td style="color:var(--fg-2)">${t.artist}</td>
+            <td style="color:var(--fg-2)">${t.album}</td>
+            <td class="mono" style="font-size:11px;color:var(--fg-2)">${t.fmt}</td>
+            <td><span class="rv-badge ${t.status[0]}"><span class="rv-dot"></span>${t.status[1]}</span></td>
+            <td class="mono" style="text-align:end;color:var(--fg-2)">${t.dur}</td>
+          </tr>
+        `).join("");
+        tbody.querySelectorAll("tr").forEach((tr) => {
+          tr.addEventListener("click", () => {
+            selectedIdx = +tr.dataset.ix;
+            const t = TRACKS[selectedIdx];
+            document.getElementById("wb-side-title").textContent = t.title;
+            document.getElementById("wb-side-sub").textContent = `${t.artist} · ${t.album}`;
+            document.getElementById("prop-title").value = t.title;
+            document.getElementById("prop-artist").value = t.artist;
+            document.getElementById("prop-album").value = t.album;
+            renderRows();
+          });
+          tr.addEventListener("dblclick", () => {
+            playingIdx = +tr.dataset.ix;
+            isPlaying = true;
+            syncPlayState();
+            renderRows();
+          });
+        });
+      }
+
+      function syncPlayState() {
+        const t = TRACKS[playingIdx];
+        document.getElementById("wb-now-title").textContent = t.title;
+        document.getElementById("wb-now-artist").textContent = `${t.artist} · ${t.album}`;
+        const playBtn = document.getElementById("wb-play-toggle");
+        playBtn.innerHTML = `<span data-rv-icon="${isPlaying ? "pause" : "play"}" data-size="15"></span>`;
+        window.rvHydrateIcons(playBtn);
+        const reel = document.querySelector("#wb-footer-mark .rv-brand-reel");
+        if (reel) reel.classList.toggle("rv-brand-spin", isPlaying);
+      }
+
+      renderRows();
+
+      document.getElementById("wb-play-toggle").addEventListener("click", () => {
+        isPlaying = !isPlaying;
+        syncPlayState();
+        renderRows();
+      });
+      document.getElementById("wb-stop-btn").addEventListener("click", () => {
+        isPlaying = false;
+        syncPlayState();
+        renderRows();
+      });
+
+      // Dock toggles
+      [
+        ["wb-toggle-left", "wb-left"],
+        ["wb-toggle-bottom", "wb-bottom"],
+        ["wb-toggle-right", "wb-right"]
+      ].forEach(([btnId, paneId]) => {
+        const btn = document.getElementById(btnId);
+        const pane = document.getElementById(paneId);
+        btn.addEventListener("click", () => {
+          const open = pane.classList.toggle("wb-dock-hidden");
+          btn.setAttribute("aria-pressed", String(!open));
+        });
+      });
+
+      // Bottom dock tabs
+      document.querySelectorAll("[data-bdock]").forEach((tab) => {
+        tab.addEventListener("click", () => {
+          document.querySelectorAll("[data-bdock]").forEach((t) => t.setAttribute("aria-selected", String(t === tab)));
+          const key = tab.dataset.bdock;
+          document.getElementById("bdock-props").hidden = key !== "props";
+          document.getElementById("bdock-transcode").hidden = key !== "transcode";
+        });
+      });
+
+      // Cmd/Ctrl+K shortcut
+      window.addEventListener("keydown", (e) => {
+        if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+          e.preventDefault();
+          const dlg = document.getElementById("cmd-center-dlg");
+          if (dlg && !dlg.open) dlg.showModal();
+        }
+      });
+    });
+  </script>
+</body>
+</html>

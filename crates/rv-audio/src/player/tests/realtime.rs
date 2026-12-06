@@ -5,9 +5,10 @@
 use assert_no_alloc::{assert_no_alloc, reset_violation_count, violation_count};
 
 use super::super::feed::RING_SECONDS;
-use super::super::render::PlaybackControl;
+use super::super::render::{DspStage, PlaybackControl, RingReader, Voice};
 use super::*;
-use crate::dsp::{DspError, EqPlan, MAX_EQ_BANDS};
+use crate::dsp::{DEFAULT_SMOOTH_FRAMES, DspError, EqPlan, MAX_EQ_BANDS};
+use std::sync::atomic::AtomicU32;
 
 /// 10 ms of 48 kHz stereo, one device period.
 const PERIOD_FRAMES: usize = 480;
@@ -387,4 +388,135 @@ fn ending_a_voice_and_requesting_a_seek_ring_cannot_both_win() {
     let retired = PlaybackControl::new(true, false, 0, channels, sample_rate);
     retired.end();
     assert_eq!(retired.request_swap(), None);
+}
+
+#[test]
+fn voice_render_smooths_live_gain_snaps_when_muted_or_paused_and_sanitizes_bits() {
+    let dir = tempfile::tempdir().unwrap();
+    let wav = two_level_wav(dir.path());
+    let player = headless_player();
+    // Starting muted must produce exact silence from sample 0 (no ramp-down transient).
+    player.set_muted(true);
+    let (mut engine, mut device) = manual_engine(&player);
+    engine.backend.as_mut().unwrap().device_format = Some(stereo_48k());
+    assert!(engine.start_playback(
+        &source_for(&wav, 1, 2.0),
+        PlaybackStart::LoadAt(0.0),
+        true,
+        false
+    ));
+    let mut period = vec![0.0f32; PERIOD_FRAMES * 2];
+    device.render(&mut period);
+    assert!(
+        period.iter().all(|&sample| sample == 0.0),
+        "starting muted must output exact silence from frame 0"
+    );
+
+    // Unmute while playing: gain ramps monotonically from 0.0 to 1.0 over DEFAULT_SMOOTH_FRAMES.
+    player.set_muted(false);
+    engine.apply_gain();
+    device.render(&mut period);
+    let ramp_frames = DEFAULT_SMOOTH_FRAMES as usize;
+    assert!(
+        period[0] > 0.0 && period[0] < 0.05,
+        "first ramp sample {}",
+        period[0]
+    );
+    for frame in 1..ramp_frames {
+        assert!(
+            period[frame * 2] > period[(frame - 1) * 2],
+            "ramp frame {frame} did not increase: {} vs {}",
+            period[frame * 2],
+            period[(frame - 1) * 2]
+        );
+    }
+    assert!(
+        (period[ramp_frames * 2] - 0.5).abs() < 1.0e-5,
+        "post-ramp sample should reach steady 0.5, got {}",
+        period[ramp_frames * 2]
+    );
+
+    // Pause, change volume to 0.25, render while paused (snaps smoother), then resume:
+    // first resumed frame is already at 0.5 * 0.25 = 0.125 with no burst.
+    engine.pause();
+    player.set_volume(0.25);
+    engine.apply_gain();
+    device.render(&mut period);
+    assert!(period.iter().all(|&sample| sample == 0.0));
+    engine.resume();
+    device.render(&mut period);
+    assert!(
+        (period[0] - 0.125).abs() < 1.0e-5,
+        "paused volume change must snap cleanly before resume, got {}",
+        period[0]
+    );
+
+    // Subnormal and NaN gain bits are safely sanitized (subnormal -> 0.0, NaN -> 1.0).
+    let channels = rodio::ChannelCount::new(12).unwrap();
+    let sample_rate = rodio::SampleRate::new(48_000).unwrap();
+    let (mut pcm_tx, pcm_rx) = rtrb::RingBuffer::new(4096 * 12);
+    for _ in 0..(2048 * 12) {
+        pcm_tx.push(0.5).unwrap();
+    }
+    let control = Arc::new(PlaybackControl::new(false, false, 0, channels, sample_rate));
+    let dsp = DspStage::new(
+        BiquadEqBank::new(48_000.0, 12, &[]).unwrap(),
+        None,
+        false,
+        Arc::new(AtomicU64::new(0)),
+        12,
+    );
+    let gain_bits = Arc::new(AtomicU32::new(1.0e-35_f32.to_bits()));
+    let (mut voice, _rings) = Voice::new(
+        control,
+        RingReader::new(pcm_rx),
+        dsp,
+        Arc::clone(&gain_bits),
+        Arc::new(AtomicU64::new(0)),
+    );
+    let mut out_12ch = vec![1.0f32; 256 * 12];
+    voice.render(&mut out_12ch, None);
+    assert!(out_12ch.iter().all(|&sample| sample == 0.0));
+
+    gain_bits.store(f32::NAN.to_bits(), Ordering::Relaxed);
+    voice.render(&mut out_12ch, None);
+    assert!(out_12ch.iter().all(|sample| sample.is_finite()));
+    assert!((out_12ch[255 * 12] - 0.5).abs() < 1.0e-5);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn voice_render_gain_smoothing_allocates_zero_for_stereo_and_12_channels() {
+    let channels = rodio::ChannelCount::new(12).unwrap();
+    let sample_rate = rodio::SampleRate::new(48_000).unwrap();
+    let (mut pcm_tx, pcm_rx) = rtrb::RingBuffer::new(4096 * 12);
+    for _ in 0..(2048 * 12) {
+        pcm_tx.push(0.5).unwrap();
+    }
+    let control = Arc::new(PlaybackControl::new(false, false, 0, channels, sample_rate));
+    let dsp = DspStage::new(
+        BiquadEqBank::new(48_000.0, 12, &[]).unwrap(),
+        None,
+        false,
+        Arc::new(AtomicU64::new(0)),
+        12,
+    );
+    let gain_bits = Arc::new(AtomicU32::new(1.0_f32.to_bits()));
+    let (mut voice, _rings) = Voice::new(
+        control,
+        RingReader::new(pcm_rx),
+        dsp,
+        Arc::clone(&gain_bits),
+        Arc::new(AtomicU64::new(0)),
+    );
+    let mut out = vec![0.0f32; 256 * 12];
+    reset_violation_count();
+    assert_no_alloc(|| {
+        voice.render(&mut out, None);
+        gain_bits.store(0.25_f32.to_bits(), Ordering::Relaxed);
+        voice.render(&mut out, None);
+        gain_bits.store(0.0_f32.to_bits(), Ordering::Relaxed);
+        voice.render(&mut out, None);
+    });
+    assert_eq!(violation_count(), 0, "12-channel smoothed render allocated");
 }

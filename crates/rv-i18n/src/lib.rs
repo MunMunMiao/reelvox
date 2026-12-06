@@ -127,7 +127,7 @@ mod tests {
     #[test]
     fn every_english_key_exists_in_every_locale() {
         let english = catalogs().get(&Locale::EnUs).expect("en-US");
-        assert_eq!(english.len(), 1203, "message count");
+        assert_eq!(english.len(), 1205, "message count");
         for locale in SUPPORTED_LOCALES {
             for key in english.keys() {
                 let value =

@@ -365,3 +365,89 @@ fn gallery_layout_holds_in_rtl_and_narrow_pane(cx: &mut TestAppContext) {
     })
     .expect("workbench");
 }
+
+#[gpui_kit::test]
+fn follow_viewer_recovers_missing_on_covers_changed_and_updates_same_track_hash(
+    cx: &mut TestAppContext,
+) {
+    let boot = boot(cx);
+    let make_image = |width: u32, height: u32, cx: &mut TestAppContext| {
+        cx.update_window(boot.window, |_, window, cx| {
+            let source = sized_image_source(width, height);
+            let ImageSource::Custom(load) = source(&"fixture".into()) else {
+                unreachable!("sized test image source");
+            };
+            load(window, cx)
+                .expect("sized image")
+                .expect("render image")
+        })
+        .expect("workbench")
+    };
+
+    // Case 1: same-track `cover_hash` change via `PlayerChanged` reloads without `LibraryChanged`.
+    let [wide_id, _, _] = seed(&boot, cx);
+    open_follow(&boot, cx);
+    let viewer = active_viewer(&boot, cx);
+    let image_id = format!("{viewer}-image");
+    play(&boot, wide_id, cx);
+    wait_visible(&boot, &image_id, cx);
+    cx.update_window(boot.window, |_, window, cx| {
+        window.render_frame(cx);
+        let bounds = window.find(image_id.clone()).bounds();
+        assert!(bounds.size.width > bounds.size.height);
+    })
+    .expect("workbench");
+
+    let tall_image = make_image(40, 100, cx);
+    cx.update(|cx| {
+        boot.state.update(cx, |state, cx| {
+            state.seed_cover_image(wide_id, Some("hash-v2"), tall_image, cx);
+            let mut row = state.track_by_id(wide_id).expect("track").clone();
+            row.cover_hash = Some("hash-v2".to_owned());
+            state.set_playback_preview(
+                PlayerStateSnapshot {
+                    track_id: Some(wide_id),
+                    // Transition status so WorkbenchState emits HostEvent::PlayerChanged for the
+                    // same `track_id` with the updated `cover_hash` (without `LibraryChanged`).
+                    status: PlayerStatus::Paused,
+                    title: row.title.clone().unwrap_or_default(),
+                    has_cover: true,
+                    cover_hash: Some("hash-v2".to_owned()),
+                    ..Default::default()
+                },
+                Some(row),
+                cx,
+            );
+        });
+    });
+    until(cx, |cx| {
+        cx.update_window(boot.window, |_, window, cx| {
+            window.render_frame(cx);
+            window
+                .try_find(image_id.clone())
+                .is_some_and(|el| el.bounds().size.height > el.bounds().size.width)
+        })
+        .expect("workbench")
+    });
+
+    // Case 2: `CoverLoad::Missing` recovers when `HostEvent::CoversChanged` fires later.
+    let late_id = cx.update(|cx| {
+        boot.state.update(cx, |state, cx| {
+            let mut track = sample_track(9, "LateCover");
+            track.has_cover = true;
+            track.cover_hash = Some("late-hash".to_owned());
+            seed_one_track(state, cx, track)
+        })
+    });
+    play(&boot, late_id, cx);
+    // Initial full cover load fails (no file on disk) and settles on Missing -> placeholder.
+    wait_visible(&boot, &format!("{viewer}-placeholder"), cx);
+
+    let late_image = make_image(100, 40, cx);
+    cx.update(|cx| {
+        boot.state.update(cx, |state, cx| {
+            state.seed_cover_image(late_id, Some("late-hash"), late_image, cx);
+        });
+    });
+    wait_visible(&boot, &image_id, cx);
+}

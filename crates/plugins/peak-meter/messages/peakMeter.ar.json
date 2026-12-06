@@ -4,6 +4,7 @@
   "peakMeter.bar.smooth": "سلس",
   "peakMeter.canvas.a11y": "مقياس الذروة",
   "peakMeter.channel.all": "كل القنوات",
+  "peakMeter.channel.midSide": "وسط / جانب",
   "peakMeter.channel.monoMix": "دمج أحادي",
   "peakMeter.channel.stereoLr": "ستيريو يسار/يمين",
   "peakMeter.clip": "قص",

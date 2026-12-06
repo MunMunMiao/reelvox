@@ -102,7 +102,9 @@ impl SettingsDialogView {
                             .px(metrics::SPACE_10)
                             .py_1p5()
                             .rounded(px(theme.radius_md))
-                            .hover(|style| style.bg(theme.bg_hover))
+                            .when(index != cursor, |row| {
+                                row.hover(|style| style.bg(theme.tab_hover_bg))
+                            })
                             .on_click(cx.listener(move |this, _event, window, cx| {
                                 this.activate_entry(entry.clone(), window, cx);
                             }))

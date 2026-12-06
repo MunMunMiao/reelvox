@@ -6,7 +6,6 @@ use std::sync::Arc;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use gpui_kit::base::test_support::sized_image_source;
-use gpui_kit::component::ActiveTheme;
 use gpui_kit::test::{ElementSnapshot, TestQueryExt, TestWindowExt};
 use gpui_kit::{
     AppContext, Entity, ExternalPaths, FileDropEvent, ImageSource, Keystroke, PlatformInput, Role,
@@ -957,6 +956,44 @@ fn track_common_grid_follows_the_width_of_its_dock(cx: &mut TestAppContext) {
             let title = field("TITLE");
             let artist = field("ARTIST");
             let album = field("ALBUM");
+            let numeric = [
+                "DATE",
+                "TRACKNUMBER",
+                "TRACKTOTAL",
+                "DISCNUMBER",
+                "DISCTOTAL",
+            ];
+            let numeric_cols = if width >= 520. {
+                5
+            } else if width >= 360. {
+                3
+            } else {
+                2
+            };
+            let year = field(numeric[0]);
+            for (index, key) in numeric.iter().enumerate() {
+                let position = field(key);
+                assert_eq!(position.y == year.y, index < numeric_cols);
+                assert_eq!(position.x == year.x, index % numeric_cols == 0);
+            }
+            let bounds = |key| window.find(format!("track-field-{tab}-{key}")).bounds();
+            let comment = bounds("COMMENT");
+            let primary_right = ["TITLE", "ARTIST", "ALBUM"]
+                .map(|key| bounds(key).right())
+                .into_iter()
+                .max()
+                .expect("primary fields");
+            assert_eq!(comment.left(), title.x);
+            assert!((comment.right() - primary_right).abs() <= px(1.));
+            assert!(comment.top() > bounds("BPM").bottom());
+            assert_eq!(
+                window
+                    .find(format!("track-cover-replace-{tab}"))
+                    .bounds()
+                    .size
+                    .width,
+                cover.size.width,
+            );
             if cols == 1 {
                 assert!(title.y > cover.bottom() && title.x == artist.x && artist.y > title.y);
             } else {
@@ -1263,21 +1300,17 @@ fn multi_properties_summary_rules_preview_and_apply(cx: &mut TestAppContext) {
         let cover_tab = SharedString::from(format!("multi-sub-cover-{tab}"));
         window.click(cover_tab.clone(), cx);
         let theme = state.read(cx).mono_theme();
-        let primary = cx.theme().tokens.button_primary.background;
         let assert_cover_modes = |window: &Window, active| {
             for mode in ["keep", "copy", "clear"] {
-                assert!(
-                    has_fill(
-                        window,
-                        format!("multi-cover-{mode}-{tab}"),
-                        if mode == active {
-                            primary
-                        } else {
-                            theme.surface_button.into()
-                        },
-                    ),
-                    "cover mode {mode} when {active} is active",
-                );
+                let id = format!("multi-cover-{mode}-{tab}");
+                assert_eq!(window.find(id.clone()).role(), Some(Role::Tab));
+                assert_eq!(window.find(id.clone()).selected(), Some(mode == active));
+                if mode == active {
+                    assert!(
+                        has_fill(window, id, theme.tab_active_bg),
+                        "active cover mode {mode}"
+                    );
+                }
             }
         };
         let status = SharedString::from(format!("multi-cover-status-{tab}"));
@@ -1319,7 +1352,7 @@ fn multi_properties_summary_rules_preview_and_apply(cx: &mut TestAppContext) {
     .unwrap();
     edit_text(cx, pane_window, &png.to_string_lossy());
     cx.update_window(pane_window, |_, window, cx| {
-        let primary = cx.theme().tokens.button_primary.background;
+        let active_fill = state.read(cx).mono_theme().tab_active_bg;
         let status = SharedString::from(format!("multi-cover-status-{tab}"));
         window.click(SharedString::from(format!("multi-cover-use-{tab}")), cx);
         assert_eq!(
@@ -1329,7 +1362,7 @@ fn multi_properties_summary_rules_preview_and_apply(cx: &mut TestAppContext) {
         assert!(has_fill(
             window,
             format!("multi-cover-choose-{tab}"),
-            primary
+            active_fill
         ));
         window.click(SharedString::from(format!("multi-cover-keep-{tab}")), cx);
         assert!(window.try_find(status).is_none());
@@ -3856,6 +3889,18 @@ fn arabic_properties_plugin_mirrors_actions_forms_checkboxes_and_previews(cx: &m
                     format!("track-field-{tab}-BPM"),
                 ],
             );
+            assert_mirrored_order(
+                window,
+                rtl,
+                &[
+                    "DATE",
+                    "TRACKNUMBER",
+                    "TRACKTOTAL",
+                    "DISCNUMBER",
+                    "DISCTOTAL",
+                ]
+                .map(|key| format!("track-field-{tab}-{key}")),
+            );
             let cover = window.find(format!("track-cover-drop-{tab}")).bounds();
             let field = window.find(format!("track-field-{tab}-TITLE")).bounds();
             assert!(if rtl {
@@ -5298,4 +5343,128 @@ fn successful_save_keeps_the_replacement_properties_draft(cx: &mut TestAppContex
 #[gpui_kit::test]
 fn failed_save_after_peer_discard_leaves_no_unguarded_properties_edit(cx: &mut TestAppContext) {
     replace_draft_during_save(cx, None);
+}
+
+#[gpui_kit::test]
+fn batch_preview_table_virtualizes_large_selection_and_preserves_filter_and_rtl(
+    cx: &mut TestAppContext,
+) {
+    let boot = boot_properties_plugin(cx);
+    let ids = seed_tracks(&boot.state, cx);
+    open_properties_command(&boot, cx, &ids[..2], "edit");
+    let tab = active_properties_tab(&boot, cx).id;
+    let (pane_window, pane) = open_pane::<BatchView>(cx, &boot.state, &tab);
+    render(cx, pane_window);
+
+    // Build a 1,000-row batch preview (500 changed + 500 unchanged) to prove virtualization.
+    let items = (1..=1_000_i64)
+        .map(|index| rv_core::EditBatchDiffItem {
+            track_id: index,
+            path: format!("/music/track-{index:04}.flac"),
+            diffs: if index % 2 == 1 {
+                vec![rv_core::FieldDiff {
+                    key: "ARTIST".into(),
+                    before: vec!["Old".into()],
+                    after: vec!["New".into()],
+                }]
+            } else {
+                Vec::new()
+            },
+            cover_changed: false,
+            title: None,
+        })
+        .collect();
+    let preview = rv_core::BatchEditPreview {
+        items,
+        warnings: Vec::new(),
+    };
+
+    cx.update(|cx| {
+        pane.update(cx, |pane, cx| pane.seed_preview_for_test(preview, cx));
+    });
+    render(cx, pane_window);
+
+    let table_id = format!("multi-preview-table-{tab}");
+    let row_count_changed = cx
+        .update_window(pane_window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.find(table_id.clone()).visible());
+            window
+                .within(table_id.clone())
+                .find_all_by_role(Role::Row)
+                .len()
+        })
+        .expect("batch preview table");
+    assert!(
+        row_count_changed > 1 && row_count_changed < 40,
+        "virtualized 500-row filtered preview must mount only visible rows, got {row_count_changed}"
+    );
+
+    // Unchecking "Only changed" shows all 1,000 rows while remaining strictly virtualized.
+    cx.update_window(pane_window, |_, window, cx| {
+        window.click(format!("multi-only-changed-{tab}"), cx);
+        window.render_frame(cx);
+    })
+    .expect("toggle only changed");
+    let row_count_all = cx
+        .update_window(pane_window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.find(format!("multi-diff-{tab}-2")).visible());
+            window
+                .within(table_id.clone())
+                .find_all_by_role(Role::Row)
+                .len()
+        })
+        .expect("batch preview table");
+    assert!(
+        row_count_all > 1 && row_count_all < 40,
+        "virtualized 1,000-row preview must mount only visible rows, got {row_count_all}"
+    );
+
+    // RTL preserves mirrored column order in both sticky headings and virtualized rows.
+    cx.update(|cx| {
+        boot.state
+            .update(cx, |state, cx| state.set_locale(Locale::Ar, cx));
+    });
+    cx.update_window(pane_window, |_, window, cx| {
+        window.render_frame(cx);
+        let first_row = format!("multi-diff-{tab}-1");
+        let track_cell = window.within(first_row.clone()).find("track").bounds();
+        let diff_cell = window.within(first_row).find("diff").bounds();
+        assert!(
+            track_cell.left() > diff_cell.left(),
+            "RTL preview row places track column to the right of diff column"
+        );
+        assert_within_viewport(window, &[table_id.as_str()]);
+    })
+    .expect("rtl preview audit");
+}
+
+#[gpui_kit::test]
+fn single_properties_uncached_track_title_backfills_asynchronously(cx: &mut TestAppContext) {
+    let boot = boot_properties_plugin(cx);
+    let track_id = cx.read(|cx| {
+        let track = sample_track(77, "Off-Page Properties Title");
+        let key = track.track_key.clone();
+        let repo = boot.state.read(cx).app().repo();
+        let ids = repo.upsert_tracks(&[track]).expect("insert uncached track");
+        ids.track_ids_by_key[&key]
+    });
+    assert!(cx.read(|cx| boot.state.read(cx).track_by_id(track_id).is_none()));
+
+    open_properties_command(&boot, cx, &[track_id], "edit");
+    let tab = active_properties_tab(&boot, cx).id;
+    assert_eq!(
+        cx.read(|cx| boot.state.read(cx).workspace().tabs[&tab].title.clone()),
+        None,
+        "uncached track opens with title=None instead of blocking the UI thread"
+    );
+
+    until(cx, |cx| {
+        render(cx, boot.window);
+        cx.read(|cx| {
+            boot.state.read(cx).workspace().tabs[&tab].title.as_deref()
+                == Some("Off-Page Properties Title")
+        })
+    });
 }

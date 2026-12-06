@@ -28,6 +28,9 @@ use gpui_kit::{
 };
 use std::rc::Rc;
 
+mod horizontal;
+pub use horizontal::{HorizontalTabStrip, HorizontalTabStripState};
+
 type SelectHandler = Rc<dyn Fn(usize, &mut Window, &mut App)>;
 /// The rendered tab-list element (wrapped by `test_support` in test builds).
 pub type TabListElement = ObservedElement<Stateful<Div>>;
@@ -175,23 +178,23 @@ impl NavTabs {
             .gap(metrics::SPACE_10)
             .rounded(px(theme.radius_md))
             .border_1()
-            .border_color(gpui_kit::transparent_black())
-            .focus_visible(move |style| style.border_color(theme.accent))
+            .border_color(if active {
+                theme.tab_active_border
+            } else {
+                gpui_kit::transparent_black()
+            })
+            .focus_visible(move |style| style.border_color(theme.focus))
             .bg(if active {
-                theme.bg_sel
+                theme.tab_active_bg
             } else {
                 gpui_kit::transparent_black()
             })
             .text_color(if active { theme.fg } else { theme.fg_2 })
             .when(!active, |this| {
-                this.hover(move |style| style.bg(theme.bg_hover).text_color(theme.fg))
+                this.hover(move |style| style.bg(theme.tab_hover_bg).text_color(theme.fg))
             })
             .text_size(metrics::FONT_SIZE_MD)
-            .font_weight(if active {
-                FontWeight::MEDIUM
-            } else {
-                FontWeight::NORMAL
-            })
+            .font_weight(FontWeight::MEDIUM)
             .accessibility_label(tab.label.clone())
             .aria_selected(active)
             .when_some(on_select, |this, on_select| {
@@ -286,6 +289,92 @@ pub fn tab_strip(id: impl Into<ElementId>, label: Option<SharedString>) -> TabLi
         .when_some(label, |this, label| this.aria_label(label))
 }
 
+/// Shared chrome for a horizontal tab viewport and adjacent trailing actions.
+pub fn tab_strip_bar(
+    id: impl Into<ElementId>,
+    theme: &MonoTheme,
+    cx: &App,
+) -> ObservedElement<Stateful<Div>> {
+    div()
+        .id(id)
+        .test_support()
+        .h(px(rv_core::TABS_BAR_HEIGHT as f32))
+        .bg(theme.bg_chrome)
+        .border_b(px(1.))
+        .border_color(theme.border)
+        .flex_row_dir(cx)
+        .items_center()
+}
+
+/// A trailing close affordance that never contributes to the chip's flex width.
+pub fn strip_tab_overlay_close(
+    group: SharedString,
+    selected: bool,
+    focused: bool,
+    theme: &MonoTheme,
+    cx: &App,
+    close_btn: gpui_kit::base::Button,
+) -> AnyElement {
+    const OVERLAY_FADE_W: gpui_kit::Pixels = px(10.);
+    let rtl = gpui_kit::base::LayoutDirection::global(cx).is_rtl();
+    let backdrop = if selected {
+        theme.tab_active_bg
+    } else if focused {
+        theme.bg_chrome
+    } else {
+        theme.tab_hover_bg
+    };
+    let hover_backdrop = if selected {
+        theme.tab_active_bg
+    } else {
+        theme.tab_hover_bg
+    };
+    let fade = move |color: gpui_kit::Hsla| {
+        gpui_kit::linear_gradient(
+            if rtl { 90. } else { 270. },
+            gpui_kit::linear_color_stop(color, 0.),
+            gpui_kit::linear_color_stop(color.opacity(0.), 1.),
+        )
+    };
+    let hover = theme.surface_button_hover;
+    div()
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .when(rtl, |this| this.left_0().flex_row_reverse())
+        .when(!rtl, |this| this.right_0())
+        .w(OVERLAY_FADE_W + metrics::CONTROL_H_XS)
+        .flex()
+        .items_center()
+        .opacity(if focused { 1. } else { 0. })
+        .group_hover(group.clone(), |style| style.opacity(1.))
+        .child(
+            div()
+                .h_full()
+                .w(OVERLAY_FADE_W)
+                .flex_shrink_0()
+                .bg(fade(backdrop))
+                .group_hover(group.clone(), move |style| style.bg(fade(hover_backdrop))),
+        )
+        .child(
+            div()
+                .h_full()
+                .w(metrics::CONTROL_H_XS)
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .bg(backdrop)
+                .group_hover(group, move |style| style.bg(hover_backdrop))
+                .child(
+                    close_btn
+                        .w(metrics::CONTROL_H_XS)
+                        .h(metrics::CONTROL_H_XS)
+                        .hover(move |style| style.bg(hover)),
+                ),
+        )
+        .into_any_element()
+}
+
 /// One chip of a [`tab_strip`]: tab height, selected/hover palette and type, plus — when it
 /// has a `focus` handle — `Role::Tab`, `aria-selected`, keyboard focus and the focus ring.
 /// A chip without a focus handle (for example while it hosts a rename field) is inert.
@@ -301,25 +390,27 @@ pub fn strip_tab(
     div()
         .id(id)
         .test_support()
+        .relative()
+        .overflow_hidden()
         .h(metrics::CONTROL_H_TAB)
         .flex_row_dir(cx)
         .items_center()
         .gap_1()
         .rounded(px(theme.radius_sm))
         .border_1()
-        .border_color(gpui_kit::transparent_black())
+        .border_color(if selected {
+            theme.tab_active_border
+        } else {
+            gpui_kit::transparent_black()
+        })
         .bg(if selected {
-            theme.bg_sel
+            theme.tab_active_bg
         } else {
             gpui_kit::transparent_black()
         })
         .text_color(if selected { theme.fg } else { theme.fg_2 })
         .text_size(metrics::FONT_SIZE_SM)
-        .font_weight(if selected {
-            FontWeight::MEDIUM
-        } else {
-            FontWeight::NORMAL
-        })
+        .font_weight(FontWeight::MEDIUM)
         .cursor_pointer()
         .aria_label(label.into())
         .when_some(focus, |this, focus| {
@@ -328,7 +419,7 @@ pub fn strip_tab(
                 .track_focus(focus)
                 .focus_visible(move |style| style.border_color(theme.focus))
                 .when(!selected, |this| {
-                    this.hover(move |style| style.bg(theme.bg_hover).text_color(theme.fg))
+                    this.hover(move |style| style.bg(theme.tab_hover_bg).text_color(theme.fg))
                 })
         })
 }

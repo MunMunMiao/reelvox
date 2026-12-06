@@ -82,6 +82,7 @@
   "mcp.form.oauth.clientSecret.placeholder": "اختياري",
   "mcp.import.error.objectRequired": "يجب أن يكون {field} كائن JSON.",
   "mcp.import.error.headerNotString": "يجب أن تكون قيمة الترويسة {name} نصًا.",
+  "mcp.import.error.headerValueInvalid": "تحتوي قيمة الترويسة {name} على أحرف غير صالحة.",
   "mcp.import.error.toolPolicyNotBoolean": "يجب أن تكون قيمة toolPolicy.{name} منطقية.",
   "mcp.import.error.unknownAuthKind": "نوع المصادقة authKind غير معروف.",
   "mcp.import.error.invalidJson": "JSON غير صالح",

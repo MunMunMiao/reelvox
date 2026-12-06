@@ -58,6 +58,9 @@ impl ChatView {
 
     /// Synchronously seed provider/skill catalogs from the in-memory `AppService`.
     pub fn seed_catalog_sync(&mut self, cx: &mut Context<Self>) {
+        // A pending bootstrap read must never overwrite the synchronous fixture.
+        self.catalog_gen = self.catalog_gen.wrapping_add(1);
+        self.conversations_epoch = self.conversations_epoch.wrapping_add(1);
         let app = self.app();
         if let Ok(providers) = app.providers_list() {
             self.providers = providers;

@@ -1,14 +1,14 @@
-//! Compact Monochrome Pro segmented tabs built on `gpui_kit::base::{Tabs, Tab}`.
+//! Compact segmented tabs built on `gpui_kit::base::{Tabs, Tab}`.
 
 use super::button::MonoButtonSize;
 use crate::theme::MonoTheme;
 use crate::theme::metrics;
 use gpui_kit::base::{LogicalStyledExt, StyledExt as _, Tab, Tabs, TestSupportExt, TestTextExt};
-use gpui_kit::component::{Icon, Sizable};
+use gpui_kit::component::Icon;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, ElementId, IntoElement, ParentElement, RenderOnce, SharedString, StyleRefinement, Styled,
-    Window, div, px,
+    App, ElementId, FontWeight, IntoElement, ParentElement, RenderOnce, SharedString,
+    StyleRefinement, Styled, Window, div, px,
 };
 use std::rc::Rc;
 
@@ -165,10 +165,11 @@ impl RenderOnce for MonoSegmentedTabs {
         let mut bar = Tabs::new((self.id.clone(), "tabs"))
             .flex_row_dir(cx)
             .items_center()
+            .gap(metrics::SPACE_2)
             .bg(if theme.is_dark {
-                theme.bg_panel
+                theme.bg
             } else {
-                theme.bg_subtle
+                theme.bg_chrome
             })
             .border_1()
             .border_color(theme.border)
@@ -194,17 +195,21 @@ impl RenderOnce for MonoSegmentedTabs {
             .px(metrics::SPACE_8)
             .rounded(px(theme.radius_sm))
             .border_1()
-            .border_color(gpui_kit::transparent_black())
-            .text_size(font_size)
-            .text_color(if selected { theme.fg } else { theme.fg_2 })
-            .bg(if selected {
-                if theme.is_dark {
-                    theme.bg_sel
-                } else {
-                    theme.bg_elev
-                }
+            .border_color(if selected {
+                theme.tab_active_border
             } else {
                 gpui_kit::transparent_black()
+            })
+            .text_size(font_size)
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(if selected { theme.fg } else { theme.fg_2 })
+            .bg(if selected {
+                theme.tab_active_bg
+            } else {
+                gpui_kit::transparent_black()
+            })
+            .when(!tab.disabled && !selected, |this| {
+                this.hover(move |style| style.bg(theme.tab_hover_bg).text_color(theme.fg))
             })
             .when(!tab.disabled, |this| this.cursor_pointer())
             .when(tab.disabled, |this| this.cursor_default().opacity(0.5))
@@ -213,7 +218,7 @@ impl RenderOnce for MonoSegmentedTabs {
                 this.on_click(move |_, window, cx| handler(ix, window, cx))
             });
             if let Some(icon) = tab.icon {
-                item = item.child(icon.xsmall());
+                item = item.child(icon.size(metrics::ICON_SIZE_XS));
             }
             if !tab.label.is_empty() {
                 item = item.child(tab.label.clone().test_text(tab.label));

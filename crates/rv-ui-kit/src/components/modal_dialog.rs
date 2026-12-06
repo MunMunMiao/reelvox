@@ -1,4 +1,4 @@
-//! Monochrome Pro modal dialog host built strictly on `gpui_kit::base::Dialog`.
+//! Shell modal dialog host built strictly on `gpui_kit::base::Dialog`.
 //!
 //! Uses `BaseDialog` + `DialogBackdrop` + `DialogPopup` directly because
 //! `reelvox` mounts `gpui_kit::base::Root`, not `gpui_component::Root`.
@@ -25,14 +25,10 @@ use std::rc::Rc;
 
 /// Width and corner radius of a modal dialog that does not set its own.
 const DEFAULT_MODAL_WIDTH: Pixels = px(440.);
-const DEFAULT_MODAL_RADIUS: f32 = 14.0;
-
-/// Default (dark-theme) translucent scrim painted beneath modal dialogs: the
-/// `rv_core::ThemeTokens::scrim` token, so it needs no raw channels.
-pub const MODAL_SCRIM: Hsla = crate::theme::rgba_to_hsla(rv_core::ThemeTokens::dark().scrim);
+const DEFAULT_MODAL_RADIUS: f32 = rv_core::RADIUS_LG;
 
 /// Backdrop colour follows the resolved surface theme (`MonoTheme::scrim`).
-pub fn modal_scrim(theme: &MonoTheme) -> Hsla {
+pub(crate) fn modal_scrim(theme: &MonoTheme) -> Hsla {
     theme.scrim
 }
 
@@ -66,7 +62,7 @@ fn has_nested_deferred_popover(cx: &App) -> bool {
         .is_some_and(|_| GlobalState::is_in_deferred_context(cx))
 }
 
-/// Monochrome Pro modal header pairing `DialogHeader`/`DialogTitle`/`DialogDescription`
+/// Modal header pairing `DialogHeader`/`DialogTitle`/`DialogDescription`
 /// with an optional RTL-mirrored close icon button.
 #[derive(IntoElement)]
 pub struct ModalHeader {
@@ -181,7 +177,7 @@ struct ModalFocusState {
     was_open: bool,
 }
 
-/// Monochrome Pro modal host built on `gpui_kit::base::Dialog`, `DialogBackdrop`,
+/// Modal host built on `gpui_kit::base::Dialog`, `DialogBackdrop`,
 /// and `DialogPopup`.
 ///
 /// Owns scrim backdrop, occlusion, deferred Z-layering, focus capture/trap/restore,
@@ -544,15 +540,15 @@ impl RenderOnce for ModalDialog {
             .when_some(self.width, |this, width| this.w(width))
             .when_some(self.max_width, |this, max_width| this.max_w(max_width))
             .when_some(self.max_height, |this, max_height| this.max_h(max_height))
-            .p_4()
+            .p(metrics::SPACE_20)
             .bg(theme.bg_elev)
             .border_1()
-            .border_color(theme.border)
+            .border_color(theme.border_strong)
             .rounded(px(self.radius))
             .shadow(crate::theme::mono_modal_shadow(&theme))
             .flex()
             .flex_col()
-            .gap_3()
+            .gap(metrics::SPACE_16)
             .capture_key_down(move |event, window, cx| {
                 if topmost {
                     key_scope.trap_tab(&event.keystroke, window, cx);

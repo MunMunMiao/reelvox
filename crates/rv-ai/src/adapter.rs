@@ -17,46 +17,7 @@ use crate::error::{ServiceError, ServiceResult};
 use crate::loopback::{is_loopback_url, loopback_reqwest_client};
 use crate::providers::compat_api;
 
-const ANTHROPIC_MODELS: &[&str] = &[
-    "claude-opus-4-6",
-    "claude-opus-4-5",
-    "claude-sonnet-4-6",
-    "claude-sonnet-4-5",
-    "claude-haiku-4-5",
-    "claude-opus-4-7",
-    "claude-opus-4-8",
-    "claude-fable-5",
-    "claude-sonnet-5",
-    "claude-opus-5",
-    "claude-fable-5-1",
-    "claude-opus-5-5",
-    "claude-sonnet-5-5",
-    "claude-haiku-5-5",
-];
-
-const GEMINI_MODELS: &[&str] = &[
-    "gemini-4-argon",
-    "gemini-3.8-flash",
-    "gemini-3.7-flash",
-    "gemini-3.6-flash",
-    "gemini-3.5-flash",
-    "gemini-3.5-flash-lite",
-    "gemini-3.1-pro-preview",
-    "gemini-3-flash-preview",
-    "gemini-3.1-flash-lite",
-    "gemini-3.1-flash-lite-preview",
-    "gemini-2.5-pro",
-    "gemini-2.5-flash-lite",
-    "gemini-2.5-flash",
-];
-
-pub fn is_known_anthropic_model(model: &str) -> bool {
-    ANTHROPIC_MODELS.contains(&model)
-}
-
-pub fn is_known_gemini_model(model: &str) -> bool {
-    GEMINI_MODELS.contains(&model)
-}
+pub use rv_core::{is_known_anthropic_model, is_known_gemini_model};
 
 /// The effective non-off effort, when the model supports reasoning.
 pub fn effective_reasoning_effort(

@@ -1,20 +1,21 @@
 #!/usr/bin/env bash
-# UNVERIFIED BUILD SCRIPT.
+# Windows x64 MSVC build script for the LGPL audio-only ffmpeg and ffprobe sidecars.
 #
-# This script has NOT been executed by the project: it needs a Windows host
-# with the MSVC toolchain and cannot run on macOS. It is written for the
-# GitHub Actions windows-latest image using an MSYS2 shell (setup-msys2) with
-# the MSVC environment exported by ilammy/msvc-dev-cmd.
+# Verification caveat: this script targets GitHub Actions `windows-latest`
+# (MSYS2 MINGW64 shell with `path-type: inherit` and `ilammy/msvc-dev-cmd`
+# x64 environment). Its MSVC `nmake` mpglib-stripping path and post-build
+# `lib`/`dumpbin` checks await a green `.github/workflows/ffmpeg.yml` `windows`
+# run on `windows-latest` before Windows sidecars are treated as verified.
 #
 # Usage: ./build-windows.sh [x86_64-pc-windows-msvc]
 #
 # Output: out/x86_64-pc-windows-msvc/ffmpeg-x86_64-pc-windows-msvc.exe and
-# ffprobe-x86_64-pc-windows-msvc.exe (Tauri sidecar naming), plus SHA256SUMS
+# ffprobe-x86_64-pc-windows-msvc.exe (Reelvox sidecar naming), plus SHA256SUMS
 # and BUILD_INFO.txt.
 #
 # Prerequisites (GitHub Actions windows-latest):
-#   - MSYS2 with bash, curl, tar, make, cmake, pkg-config, nasm
-#   - Visual Studio 2022 Build Tools (cl.exe, nmake.exe, lib.exe on PATH,
+#   - MSYS2 with bash, curl, tar, make, cmake, pkg-config, nasm, gawk, sed, sha256sum
+#   - Visual Studio 2022 Build Tools (cl.exe, nmake.exe, lib.exe, dumpbin.exe on PATH,
 #     INCLUDE/LIB/LIBPATH set by the MSVC developer environment)
 #   - gpg is optional: when present the FFmpeg signature is verified against
 #     the pinned release key, as build.sh does on macOS.
@@ -26,6 +27,8 @@ set -euo pipefail
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=versions.env
 . "$SCRIPT_DIR/versions.env"
+# shellcheck source=components.env
+. "$SCRIPT_DIR/components.env"
 
 TRIPLE=${1:-x86_64-pc-windows-msvc}
 if [ "$TRIPLE" != "x86_64-pc-windows-msvc" ]; then
@@ -42,6 +45,8 @@ case "$(uname -s)" in
 esac
 command -v cl >/dev/null 2>&1 || die "cl.exe not found: export the MSVC developer environment first"
 command -v nmake >/dev/null 2>&1 || die "nmake.exe not found: export the MSVC developer environment first"
+command -v lib >/dev/null 2>&1 || die "lib.exe not found: export the MSVC developer environment first"
+command -v dumpbin >/dev/null 2>&1 || die "dumpbin.exe not found: export the MSVC developer environment first"
 for tool in curl tar make cmake pkg-config sha256sum cygpath nasm; do
   command -v "$tool" >/dev/null 2>&1 || die "required tool not found: $tool"
 done
@@ -53,20 +58,20 @@ PREFIX="$WORK_DIR/prefix-$TRIPLE"
 mkdir -p "$WORK_DIR" "$OUT_DIR" "$PREFIX"
 JOBS=${JOBS:-$(nproc)}
 
-# Native (mixed) paths so cl.exe, lib.exe and link.exe accept them.
+# Native (mixed) paths so cl.exe, lib.exe, dumpbin.exe and link.exe accept them.
 WIN_PREFIX=$(cygpath -m "$PREFIX")
 
 # ---------------------------------------------------------------------------
 # FFmpeg configure line
 # ---------------------------------------------------------------------------
 #
-# Same component set as build.sh: docs/desktop-redesign.md section 3.4 plus the
-# tta and shorten demuxers/decoders that the section 6.1 extension whitelist
-# needs. MSVC translates -lmp3lame to mp3lame.lib and -lopus to opus.lib, so
-# LAME and Opus must be installed under exactly those names.
+# Same component allowlist as build.sh (components.env). MSVC translates
+# -lmp3lame to mp3lame.lib and -lopus to opus.lib, so LAME and Opus must be
+# installed under exactly those names.
 #
-# The configure line is part of the identity of the shipped binaries: the
-# "already built" fast path only applies while the stamp still matches it.
+# The configure line and LAME build identity are part of the shipped binaries:
+# the "already built" fast path only applies while both stamps and hashes match
+# and mp3lame.lib passes the mpglib/symbol check.
 
 FFMPEG_BUILD_DIR="$WORK_DIR/build-ffmpeg-$TRIPLE"
 mkdir -p "$FFMPEG_BUILD_DIR"
@@ -86,27 +91,124 @@ CONFIGURE_ARGS=(
   --disable-version3
   --enable-libmp3lame
   --enable-libopus
-  --enable-protocol=file,pipe
-  --enable-demuxer=aac,aiff,ape,asf,dsf,iff,flac,matroska,mov,mp3,mpc,mpc8,ogg,shorten,tak,tta,w64,wav,wv
-  --enable-decoder=aac,alac,ape,dsd_lsbf,dsd_lsbf_planar,dsd_msbf,dsd_msbf_planar,flac,mp3,mp3float,mpc7,mpc8,opus,shorten,tak,tta,vorbis,wavpack,wmalossless,wmapro,wmav1,wmav2,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_f32le
-  --enable-encoder=aac,alac,flac,libmp3lame,libopus,pcm_s16le,pcm_s24le
-  --enable-muxer=flac,ipod,mp3,mp4,ogg,opus,wav,null
-  --enable-parser=aac,flac,mpegaudio,opus,vorbis
-  --enable-filter=aformat,anull,aresample,volume
+  --enable-protocol="$FFMPEG_PROTOCOLS"
+  --enable-demuxer="$FFMPEG_DEMUXERS"
+  --enable-decoder="$FFMPEG_DECODERS"
+  --enable-encoder="$FFMPEG_ENCODERS"
+  --enable-muxer="$FFMPEG_MUXERS"
+  --enable-parser="$FFMPEG_PARSERS"
+  --enable-filter="$FFMPEG_FILTERS"
   --pkg-config-flags=--static
   --extra-cflags="-I$WIN_PREFIX/include"
   --extra-ldflags="-L$WIN_PREFIX/lib"
 )
 
+LAME_DIR="$WORK_DIR/lame-$LAME_VERSION"
+LAME_ARCHIVE="$LAME_DIR/lame-$LAME_VERSION.tar.gz"
+LAME_SRC="$LAME_DIR/lame-$LAME_VERSION"
+LAME_LIB="$PREFIX/lib/mp3lame.lib"
+LAME_STAMP="$PREFIX/.lame-$LAME_VERSION.stamp"
+LAME_NMAKE_ARGS=(MSVCVER=Win64 ASM=NO COMP=MS)
+LAME_SIGNATURE=$(printf '%s\n' \
+  "version=$LAME_VERSION" \
+  "sha256=$LAME_SHA256" \
+  "mode=msvc-nmake-no-mpglib" \
+  "${LAME_NMAKE_ARGS[@]}")
+
 CONFIG_STAMP="$FFMPEG_BUILD_DIR/.configure-args"
-CONFIG_SIGNATURE=$(printf '%s\n' "${CONFIGURE_ARGS[@]}")
+CONFIG_SIGNATURE=$(printf '%s\n' "${CONFIGURE_ARGS[@]}" "--" "$LAME_SIGNATURE")
+
+# Eight mpglib objects produced when LAME is built with HAVE_MPGLIB enabled.
+MPGLIB_OBJECTS="common.obj dct64_i386.obj decode_i386.obj interface.obj layer1.obj layer2.obj layer3.obj tabinit.obj"
+
+lame_dep_ok() {
+  [ -s "$LAME_STAMP" ] || return 1
+  [ "$(cat "$LAME_STAMP")" = "$LAME_SIGNATURE" ] || return 1
+  [ -f "$LAME_ARCHIVE" ] || return 1
+  printf '%s  %s\n' "$LAME_SHA256" "$LAME_ARCHIVE" | sha256sum -c - >/dev/null 2>&1
+}
+
+# Inspect mp3lame.lib with MSVC lib /LIST and dumpbin /SYMBOLS.
+# MSYS2_ARG_CONV_EXCL="*" keeps /NOLOGO /LIST /SYMBOLS from being rewritten as
+# POSIX paths, so every file argument MUST be converted via `cygpath -m` first.
+check_lame_lib() {
+  local lib=$1 win_lib members member base symbols
+  [ -s "$lib" ] || { printf '%s is missing or empty\n' "$lib" >&2; return 1; }
+  win_lib=$(cygpath -m "$lib")
+  if ! members=$(MSYS2_ARG_CONV_EXCL="*" lib /NOLOGO /LIST "$win_lib" 2>&1 | tr -d '\r'); then
+    printf 'lib /LIST failed on %s (%s)\n' "$lib" "$members" >&2
+    return 1
+  fi
+  if [ -z "$members" ]; then
+    printf 'lib /LIST returned no members for %s\n' "$lib" >&2
+    return 1
+  fi
+  while IFS= read -r member; do
+    [ -n "$member" ] || continue
+    base=${member##*\\}
+    base=${base##*/}
+    case " $MPGLIB_OBJECTS " in
+      *" $base "*)
+        printf '%s contains mpglib object %s\n' "$lib" "$base" >&2
+        return 1
+        ;;
+    esac
+  done <<< "$members"
+
+  if ! symbols=$(MSYS2_ARG_CONV_EXCL="*" dumpbin /NOLOGO /SYMBOLS "$win_lib" 2>&1 | tr -d '\r'); then
+    printf 'dumpbin /SYMBOLS failed on %s (%s)\n' "$lib" "$symbols" >&2
+    return 1
+  fi
+  if [ -z "$symbols" ]; then
+    printf 'dumpbin /SYMBOLS produced no output for %s\n' "$lib" >&2
+    return 1
+  fi
+  printf '%s\n' "$symbols" | awk -v bin="$lib" '
+    /\|/ {
+      idx = index($0, "|")
+      lhs = substr($0, 1, idx - 1)
+      rhs = substr($0, idx + 1)
+      sub(/^[[:space:]]+/, "", rhs)
+      split(rhs, tok, /[[:space:]]+/)
+      name = tok[1]
+      if (name == "") next
+      n++
+      if (name ~ /^_?(hip_decode|InitMP3|decodeMP3|lame_decode)/)
+        bad = name
+      if (lhs !~ /[[:space:]]UNDEF[[:space:]]/ && lhs ~ /[[:space:]]External[[:space:]]/) {
+        if (name ~ /^_?lame_encode_buffer_interleaved$/) enc = 1
+      }
+    }
+    END {
+      why = ""
+      if (n + 0 == 0) why = "dumpbin /SYMBOLS produced no symbol records"
+      else if (bad != "") why = "defines or references forbidden mpglib symbol " bad
+      else if (!enc) why = "is missing defined LAME encoder symbol lame_encode_buffer_interleaved"
+      if (why != "") { printf "%s: %s\n", bin, why > "/dev/stderr"; exit 1 }
+    }
+  ' || return 1
+}
+
+out_sums_ok() {
+  (cd "$OUT_DIR" && sha256sum "ffmpeg-$TRIPLE.exe" "ffprobe-$TRIPLE.exe" | cmp -s - SHA256SUMS)
+}
+
+NEED_CONFIGURE=0
+if [ ! -f "$CONFIG_STAMP" ] || [ "$(cat "$CONFIG_STAMP")" != "$CONFIG_SIGNATURE" ]; then
+  NEED_CONFIGURE=1
+fi
 
 if [ -f "$OUT_DIR/ffmpeg-$TRIPLE.exe" ] && [ -f "$OUT_DIR/ffprobe-$TRIPLE.exe" ] &&
    grep -qx "FFmpeg version: $FFMPEG_VERSION" "$OUT_DIR/BUILD_INFO.txt" 2>/dev/null &&
-   [ -f "$CONFIG_STAMP" ] && [ "$(cat "$CONFIG_STAMP")" = "$CONFIG_SIGNATURE" ]; then
+   [ -f "$CONFIG_STAMP" ] && [ "$(cat "$CONFIG_STAMP")" = "$CONFIG_SIGNATURE" ] &&
+   lame_dep_ok && out_sums_ok && check_lame_lib "$LAME_LIB"; then
   log "Windows sidecars are already built; nothing to do"
   exit 0
 fi
+
+# Miss: drop the success stamp before dependencies can change so an interrupted
+# rebuild cannot look up-to-date on the next run.
+rm -f "$CONFIG_STAMP"
 
 ensure_download() {
   local url=$1 sha=$2 archive=$3
@@ -168,9 +270,6 @@ FFMPEG_DIR="$WORK_DIR/ffmpeg-$FFMPEG_VERSION"
 FFMPEG_ARCHIVE="$FFMPEG_DIR/ffmpeg-$FFMPEG_VERSION.tar.xz"
 FFMPEG_SIG="$FFMPEG_ARCHIVE.asc"
 FFMPEG_SRC="$FFMPEG_DIR/ffmpeg-$FFMPEG_VERSION"
-LAME_DIR="$WORK_DIR/lame-$LAME_VERSION"
-LAME_ARCHIVE="$LAME_DIR/lame-$LAME_VERSION.tar.gz"
-LAME_SRC="$LAME_DIR/lame-$LAME_VERSION"
 OPUS_DIR="$WORK_DIR/opus-$OPUS_VERSION"
 OPUS_ARCHIVE="$OPUS_DIR/opus-$OPUS_VERSION.tar.gz"
 OPUS_SRC="$OPUS_DIR/opus-$OPUS_VERSION"
@@ -184,24 +283,86 @@ ensure_download "$OPUS_URL" "$OPUS_SHA256" "$OPUS_ARCHIVE"
 ensure_extracted "$OPUS_ARCHIVE" "$OPUS_SRC"
 
 # ---------------------------------------------------------------------------
-# LAME: static libmp3lame via the project's MSVC makefile
+# LAME: static mp3lame.lib via MSVC makefile with mpglib stripped
 # ---------------------------------------------------------------------------
 # MSVC links -lmp3lame as mp3lame.lib, which is therefore the install name.
+# Unlike Unix autotools (`--disable-decoder`), LAME 3.100's MSVC build enables
+# HAVE_MPGLIB / DECODE_ON_THE_FLY in configMS.h and compiles/links mpglib via
+# Makefile.MSVC. Patch both files before running nmake and verify the resulting
+# archive with lib /LIST and dumpbin /SYMBOLS.
 
-if [ ! -f "$PREFIX/lib/mp3lame.lib" ]; then
-  log "Building LAME $LAME_VERSION (static libmp3lame)"
-  ( cd "$LAME_SRC" &&
-    cmd //c "nmake -f Makefile.MSVC MSVCVER=Win64 ASM=NO COMP=MS libmp3lame-static.lib" )
+patch_lame_no_mpglib() {
+  local src=$1
+  [ -f "$src/configMS.h" ] || die "missing $src/configMS.h"
+  [ -f "$src/Makefile.MSVC" ] || die "missing $src/Makefile.MSVC"
+
+  sed -E \
+    -e 's|^[[:space:]]*#[[:space:]]*define[[:space:]]+HAVE_MPGLIB\b.*$|/* #undef HAVE_MPGLIB */|' \
+    -e 's|^[[:space:]]*#[[:space:]]*define[[:space:]]+DECODE_ON_THE_FLY\b.*$|/* #undef DECODE_ON_THE_FLY */|' \
+    "$src/configMS.h" >"$src/configMS.h.patched"
+  mv "$src/configMS.h.patched" "$src/configMS.h"
+
+  # Strip /DHAVE_MPGLIB, /DDECODE_ON_THE_FLY, $(MPG_OBJ), and multiline MPG_OBJ
+  # assignments in Makefile.MSVC without passing empty macros through cmd.exe.
+  awk '
+    BEGIN { skip_mpg = 0 }
+    skip_mpg {
+      if ($0 !~ /\\[[:space:]]*$/) skip_mpg = 0
+      next
+    }
+    /^[[:space:]]*MPG_OBJ[[:space:]]*=/ {
+      if ($0 ~ /\\[[:space:]]*$/) skip_mpg = 1
+      next
+    }
+    {
+      gsub(/\/DHAVE_MPGLIB/, "")
+      gsub(/\/DDECODE_ON_THE_FLY/, "")
+      gsub(/\$\(MPG_OBJ\)/, "")
+      print
+    }
+  ' "$src/Makefile.MSVC" >"$src/Makefile.MSVC.patched"
+  mv "$src/Makefile.MSVC.patched" "$src/Makefile.MSVC"
+
+  if grep -Eq '^[[:space:]]*#[[:space:]]*define[[:space:]]+(HAVE_MPGLIB|DECODE_ON_THE_FLY)([^A-Za-z0-9_]|$)' "$src/configMS.h"; then
+    die "failed to undefine HAVE_MPGLIB / DECODE_ON_THE_FLY in $src/configMS.h"
+  fi
+  if grep -Eq '/D(HAVE_MPGLIB|DECODE_ON_THE_FLY)([^A-Za-z0-9_]|$)|\$\(MPG_OBJ\)|^[[:space:]]*MPG_OBJ[[:space:]]*=' "$src/Makefile.MSVC"; then
+    die "failed to strip mpglib flags/objects from $src/Makefile.MSVC"
+  fi
+}
+
+build_lame() {
+  if lame_dep_ok && [ -f "$LAME_LIB" ] && check_lame_lib "$LAME_LIB"; then
+    log "LAME $LAME_VERSION already built for $TRIPLE (mpglib stripped)"
+    return 0
+  fi
+  rm -f "$LAME_STAMP" "$LAME_LIB"
+  log "Building LAME $LAME_VERSION (static mp3lame.lib, mpglib stripped)"
+  rm -rf "$LAME_SRC"
+  ensure_extracted "$LAME_ARCHIVE" "$LAME_SRC"
+  patch_lame_no_mpglib "$LAME_SRC"
+  (
+    cd "$LAME_SRC"
+    cmd //c "nmake -f Makefile.MSVC ${LAME_NMAKE_ARGS[*]} libmp3lame-static.lib"
+  )
   mkdir -p "$PREFIX/lib" "$PREFIX/include/lame"
   cp "$LAME_SRC/output/libmp3lame-static.lib" "$PREFIX/lib/mp3lame.lib"
   cp "$LAME_SRC/include/lame.h" "$PREFIX/include/lame/lame.h"
-fi
+  check_lame_lib "$LAME_LIB" || die "installed mp3lame.lib failed the LAME mpglib/symbol check"
+  printf '%s\n' "$LAME_SIGNATURE" >"$LAME_STAMP"
+}
 
 # ---------------------------------------------------------------------------
 # Opus: static opus.lib via CMake + VS 2022
 # ---------------------------------------------------------------------------
 
-if [ ! -f "$PREFIX/lib/opus.lib" ]; then
+build_opus() {
+  local stamp="$PREFIX/.opus-$OPUS_VERSION.stamp"
+  if [ -f "$stamp" ] && [ -f "$PREFIX/lib/opus.lib" ]; then
+    log "Opus $OPUS_VERSION already built for $TRIPLE"
+    return 0
+  fi
+  rm -f "$stamp"
   log "Building Opus $OPUS_VERSION (static libopus)"
   cmake -S "$OPUS_SRC" -B "$WORK_DIR/build-opus-$TRIPLE" \
     -G "Visual Studio 17 2022" -A x64 \
@@ -213,13 +374,17 @@ if [ ! -f "$PREFIX/lib/opus.lib" ]; then
     -DBUILD_TESTING=OFF
   cmake --build "$WORK_DIR/build-opus-$TRIPLE" --config Release -j "$JOBS"
   cmake --install "$WORK_DIR/build-opus-$TRIPLE" --config Release
-fi
+  touch "$stamp"
+}
+
+build_lame
+build_opus
 
 # ---------------------------------------------------------------------------
 # FFmpeg with the MSVC toolchain
 # ---------------------------------------------------------------------------
 
-if [ ! -f "$CONFIG_STAMP" ] || [ "$(cat "$CONFIG_STAMP")" != "$CONFIG_SIGNATURE" ]; then
+if [ "$NEED_CONFIGURE" = 1 ]; then
   log "Configuring FFmpeg $FFMPEG_VERSION for $TRIPLE"
   (
     cd "$FFMPEG_BUILD_DIR"
@@ -228,17 +393,30 @@ if [ ! -f "$CONFIG_STAMP" ] || [ "$(cat "$CONFIG_STAMP")" != "$CONFIG_SIGNATURE"
   )
 fi
 
+# Drop previous link outputs before every make so an updated mp3lame.lib or
+# retry cannot reuse a stale ffmpeg.exe / ffprobe.exe.
+rm -f "$FFMPEG_BUILD_DIR/ffmpeg_g.exe" "$FFMPEG_BUILD_DIR/ffprobe_g.exe" \
+      "$FFMPEG_BUILD_DIR/ffmpeg.exe" "$FFMPEG_BUILD_DIR/ffprobe.exe"
+
 # --target-os=win32 sets EXESUF=.exe, so the program targets carry the suffix.
 log "Building ffmpeg.exe and ffprobe.exe (jobs: $JOBS)"
 make -C "$FFMPEG_BUILD_DIR" -j "$JOBS" ffmpeg.exe ffprobe.exe
 
-cp "$FFMPEG_BUILD_DIR/ffmpeg.exe" "$OUT_DIR/ffmpeg-$TRIPLE.exe"
-cp "$FFMPEG_BUILD_DIR/ffprobe.exe" "$OUT_DIR/ffprobe-$TRIPLE.exe"
+# Stage inside out/ so publish is a same-filesystem rename. A failure returns
+# before any published file is replaced.
+STAGE=$(mktemp -d "$OUT_DIR/rv-ffmpeg-stage.XXXXXX")
+trap 'rm -rf "$STAGE"' EXIT
+cp "$FFMPEG_BUILD_DIR/ffmpeg.exe" "$STAGE/ffmpeg-$TRIPLE.exe"
+cp "$FFMPEG_BUILD_DIR/ffprobe.exe" "$STAGE/ffprobe-$TRIPLE.exe"
+check_lame_lib "$LAME_LIB" || die "mp3lame.lib failed verification; $OUT_DIR was left unchanged"
 
-VERSION_OUTPUT=$("$OUT_DIR/ffmpeg-$TRIPLE.exe" -version 2>&1 || true)
-# FFmpeg 9 dropped the "License:" line from -version; -L prints the banner.
-LICENSE_LINE=$("$OUT_DIR/ffmpeg-$TRIPLE.exe" -L 2>/dev/null | tr '\n' ' ' |
-  sed 's/.*\(version 2.1 of the License[^.]*\).*/\1/')
+if VERSION_OUTPUT=$("$STAGE/ffmpeg-$TRIPLE.exe" -version 2>/dev/null); then
+  # FFmpeg 9 dropped the "License:" line from -version; -L prints the banner.
+  LICENSE_LINE=$("$STAGE/ffmpeg-$TRIPLE.exe" -L 2>/dev/null | tr '\n' ' ' |
+    sed 's/.*\(version 2.1 of the License[^.]*\).*/\1/')
+else
+  die "ffmpeg-$TRIPLE.exe -version failed; $OUT_DIR was left unchanged"
+fi
 
 {
   printf 'Reelvox ffmpeg sidecar build information\n\n'
@@ -247,6 +425,8 @@ LICENSE_LINE=$("$OUT_DIR/ffmpeg-$TRIPLE.exe" -L 2>/dev/null | tr '\n' ' ' |
   printf 'Toolchain: MSVC (x64) via MSYS2\n'
   printf 'FFmpeg version: %s\n' "$FFMPEG_VERSION"
   printf 'LAME version: %s\n' "$LAME_VERSION"
+  printf 'LAME nmake: %s\n' "${LAME_NMAKE_ARGS[*]}"
+  printf 'LAME embedded decoder: not included\n'
   printf 'Opus version: %s\n' "$OPUS_VERSION"
   printf 'License: LGPL-2.1-or-later (FFmpeg), LGPL-2.0-or-later (LAME), BSD-3-Clause (Opus)\n\n'
   printf 'Configure line:\n  ./configure'
@@ -255,14 +435,19 @@ LICENSE_LINE=$("$OUT_DIR/ffmpeg-$TRIPLE.exe" -L 2>/dev/null | tr '\n' ' ' |
   printf '%s\n' "$VERSION_OUTPUT" | sed 's/^/  /'
   printf '\nLicense line: %s\n' "${LICENSE_LINE:-unavailable}"
   printf '\nBinary sizes (bytes):\n'
-  printf '  ffmpeg-%s.exe: %s\n' "$TRIPLE" "$(stat -c%s "$OUT_DIR/ffmpeg-$TRIPLE.exe")"
-  printf '  ffprobe-%s.exe: %s\n' "$TRIPLE" "$(stat -c%s "$OUT_DIR/ffprobe-$TRIPLE.exe")"
-} >"$OUT_DIR/BUILD_INFO.txt"
+  printf '  ffmpeg-%s.exe: %s\n' "$TRIPLE" "$(stat -c%s "$STAGE/ffmpeg-$TRIPLE.exe")"
+  printf '  ffprobe-%s.exe: %s\n' "$TRIPLE" "$(stat -c%s "$STAGE/ffprobe-$TRIPLE.exe")"
+} >"$STAGE/BUILD_INFO.txt"
 
 (
-  cd "$OUT_DIR"
+  cd "$STAGE"
   sha256sum "ffmpeg-$TRIPLE.exe" "ffprobe-$TRIPLE.exe" >SHA256SUMS
 )
+
+mv "$STAGE/ffmpeg-$TRIPLE.exe" "$OUT_DIR/ffmpeg-$TRIPLE.exe"
+mv "$STAGE/ffprobe-$TRIPLE.exe" "$OUT_DIR/ffprobe-$TRIPLE.exe"
+mv "$STAGE/BUILD_INFO.txt" "$OUT_DIR/BUILD_INFO.txt"
+mv "$STAGE/SHA256SUMS" "$OUT_DIR/SHA256SUMS"
 
 # The stamp is written last, once the binaries and their build information are
 # in place. Writing it before make would let a build whose configure succeeded

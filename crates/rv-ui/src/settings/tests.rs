@@ -196,33 +196,33 @@ fn assert_secondary_border(window: &gpui_kit::Window, id: &str, theme: theme::Mo
         .bounds()
         .scale(window.scale_factor());
     let quads = painted_quads(window);
+    let expected = gpui_kit::Rgba::from(theme.surface_button);
     assert!(
         quads.iter().any(|quad| {
-            quad.bounds == bounds && quad.background == theme.surface_button.into()
+            quad.bounds == bounds
+                && quad.background.as_solid().is_some_and(|color| {
+                    // Custom variants round-trip through Oklab before painting.
+                    let actual = gpui_kit::Rgba::from(color);
+                    [
+                        (actual.r, expected.r),
+                        (actual.g, expected.g),
+                        (actual.b, expected.b),
+                        (actual.a, expected.a),
+                    ]
+                    .into_iter()
+                    .all(|(actual, expected)| (actual - expected).abs() < 0.0001)
+                })
         }),
         "{id} must paint the Secondary fill"
     );
-    if theme.is_dark {
-        assert!(
-            !quads.iter().any(|quad| {
-                quad.bounds == bounds
-                    && quad.border_color.a > 0.
-                    && quad.border_widths
-                        != gpui_kit::Edges::all(px(0.).scale(window.scale_factor()))
-            }),
-            "{id} must not paint a visible Secondary border in dark mode"
-        );
-    } else {
-        assert!(
-            quads.iter().any(|quad| {
-                quad.bounds == bounds
-                    && quad.border_color == theme.border
-                    && quad.border_widths
-                        == gpui_kit::Edges::all(px(1.).scale(window.scale_factor()))
-            }),
-            "{id} must paint the light Secondary border"
-        );
-    }
+    assert!(
+        quads.iter().any(|quad| {
+            quad.bounds == bounds
+                && quad.border_color == theme.border_strong
+                && quad.border_widths == gpui_kit::Edges::all(px(1.).scale(window.scale_factor()))
+        }),
+        "{id} must paint the Secondary border in both themes"
+    );
 }
 
 #[gpui_kit::test]
@@ -370,11 +370,14 @@ fn general_tab_theme_locale_rtl_columns_and_roots(cx: &mut TestAppContext) {
                 .contains(&rv_core::ColumnId::Genre)
         );
     });
+    cx.update(|cx| assert!(boot.state.read(cx).auto_size_columns()));
+    click(cx, &boot, "settings-auto-size-columns");
+    cx.update(|cx| assert!(!boot.state.read(cx).auto_size_columns()));
     click(cx, &boot, "settings-auto-size-columns");
     cx.update(|cx| assert!(boot.state.read(cx).auto_size_columns()));
     click(cx, &boot, "settings-reset-columns");
     cx.update(|cx| {
-        assert!(!boot.state.read(cx).auto_size_columns());
+        assert!(boot.state.read(cx).auto_size_columns());
         assert!(
             !boot
                 .state
@@ -687,6 +690,11 @@ async fn about_tab_versions_reveal_logs_and_redacted_export(cx: &mut TestAppCont
         window.render_frame(cx);
         assert_eq!(window.find_all("log-level").len(), 1);
         assert!(window.try_find("settings-diagnostics-section").is_some());
+        assert!(window.try_find("about-brand-header").is_some());
+        assert_eq!(
+            window.find("about-brand-mark").bounds().size,
+            size(px(48.), px(48.))
+        );
         assert!(window.try_find("versions").is_some());
         assert!(window.try_find("diagnostics").is_some());
     })
@@ -714,6 +722,7 @@ async fn about_tab_versions_reveal_logs_and_redacted_export(cx: &mut TestAppCont
             Some(path.as_str())
         );
     }
+    scroll_to_bottom(cx, &boot, "settings-content-scroll");
     click(cx, &boot, "about-log-level-debug");
     cx.update(|cx| {
         assert_eq!(
@@ -947,7 +956,30 @@ async fn verifier_async_io_and_rtl_layout(cx: &mut TestAppContext) {
 fn locale_select_commits_with_enter_and_escape_restores_focus(cx: &mut TestAppContext) {
     let boot = boot(cx);
     open_tab(cx, &boot, SettingsTab::General);
+    cx.update_window(boot.window, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("settings-locale-trigger").bounds().size.height,
+            px(32.)
+        );
+    })
+    .unwrap();
     click(cx, &boot, "settings-locale-trigger");
+    cx.update_window(boot.window, |_, window, cx| {
+        window.render_frame(cx);
+        let bounds = window
+            .find("settings-locale-trigger")
+            .bounds()
+            .scale(window.scale_factor());
+        let theme = boot.state.read(cx).mono_theme();
+        assert!(
+            !painted_quads(window)
+                .iter()
+                .any(|quad| quad.bounds == bounds && quad.border_color == theme.focus),
+            "pointer opening must not paint the keyboard focus border"
+        );
+    })
+    .unwrap();
     press(cx, &boot, "down");
     cx.update(|cx| assert_eq!(boot.state.read(cx).locale(), Locale::EnUs));
     press(cx, &boot, "enter");
@@ -956,7 +988,20 @@ fn locale_select_commits_with_enter_and_escape_restores_focus(cx: &mut TestAppCo
     press(cx, &boot, "down");
     press(cx, &boot, "escape");
     cx.update(|cx| assert_eq!(boot.state.read(cx).locale(), Locale::ZhHans));
-    cx.update_window(boot.window, |_, window, _| {
+    cx.update_window(boot.window, |_, window, cx| {
+        window.render_frame(cx);
+        let bounds = window
+            .find("settings-locale-trigger")
+            .bounds()
+            .scale(window.scale_factor());
+        let theme = boot.state.read(cx).mono_theme();
+        assert!(
+            painted_quads(window)
+                .iter()
+                .any(|quad| quad.bounds == bounds && quad.border_color == theme.focus),
+            "keyboard closing must restore a visible trigger focus border"
+        );
+
         assert_eq!(
             window.find("settings-locale-trigger").expanded(),
             Some(false)
@@ -1454,7 +1499,7 @@ fn settings_surfaces_and_controls_fit_narrow_ltr_cjk_and_rtl(cx: &mut TestAppCon
                         SettingsTab::General => "settings-theme-options",
                         _ => "settings-playback-mode-options",
                     };
-                    assert_eq!(window.find(control).bounds().size.height, px(28.));
+                    assert_eq!(window.find(control).bounds().size.height, px(32.));
                     assert_visible_not_clipped(window, &[control, "settings-close"]);
                     assert_subtree_contained(window, "settings-dialog");
                 })
@@ -1477,4 +1522,102 @@ fn search_index_filters_builtin_and_localized_rows() {
         &[],
     );
     assert!(localized.iter().any(|entry| entry.item_id == "volume"));
+}
+
+#[gpui_kit::test]
+fn semantic_surfaces_paint_once_and_only_errors_announce_alerts(cx: &mut TestAppContext) {
+    use gpui_kit::prelude::*;
+    use gpui_kit::{Context, IntoElement, Window};
+    use rv_ui_kit::components::{AlertBanner, AlertTone, BadgeVariant, StatusBadge};
+    use rv_ui_kit::theme::{MonoTheme, apply_theme_to_gpui};
+    struct Surfaces(MonoTheme);
+    impl Render for Surfaces {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .p_4()
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap_2()
+                .bg(self.0.bg_chrome)
+                .child(StatusBadge::new(
+                    "badge",
+                    "Warning",
+                    BadgeVariant::Warn,
+                    self.0,
+                ))
+                .child(StatusBadge::new(
+                    "neutral",
+                    "Metadata",
+                    BadgeVariant::Neutral,
+                    self.0,
+                ))
+                .child(AlertBanner::new(
+                    "warning",
+                    AlertTone::Warn,
+                    "Warning",
+                    "Body",
+                    self.0,
+                ))
+                .child(AlertBanner::new(
+                    "info",
+                    AlertTone::Info,
+                    "Info",
+                    "Body",
+                    self.0,
+                ))
+                .child(AlertBanner::new(
+                    "error",
+                    AlertTone::Err,
+                    "Error",
+                    "Body",
+                    self.0,
+                ))
+        }
+    }
+    for preference in [ThemePreference::Light, ThemePreference::Dark] {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            apply_theme_to_gpui(preference, Locale::EnUs, false, cx);
+        });
+        let theme = MonoTheme::resolve(preference, false);
+        let window = cx.open_window(size(px(420.), px(400.)), |_, _| Surfaces(theme));
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            for id in ["badge", "warning"] {
+                let point = window
+                    .find(id)
+                    .bounds()
+                    .center()
+                    .map(|p| p.scale(window.scale_factor()));
+                let layers = painted_quads(window)
+                    .iter()
+                    .filter(|quad| {
+                        quad.background.as_solid() == Some(theme.warn_bg)
+                            && quad.bounds.contains(&point)
+                            && quad.content_mask.bounds.contains(&point)
+                    })
+                    .count();
+                assert_eq!(layers, 1, "{id} semantic fill must composite once");
+            }
+            let nodes = gpui_kit::base::test_support::snapshots(window);
+            assert_eq!(
+                nodes
+                    .iter()
+                    .filter(|node| node.role() == Some(Role::Alert))
+                    .count(),
+                1
+            );
+            assert_eq!(window.find("warning").role(), Some(Role::Status));
+            assert_eq!(window.find("info").role(), Some(Role::Status));
+            assert_eq!(window.find("error").role(), Some(Role::Alert));
+            let neutral = window.find("neutral").bounds().scale(window.scale_factor());
+            assert!(
+                painted_quads(window)
+                    .iter()
+                    .any(|quad| quad.bounds == neutral && quad.border_color == theme.border)
+            );
+        })
+        .unwrap();
+    }
 }

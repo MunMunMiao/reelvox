@@ -166,7 +166,7 @@ UI components and integration tests must follow `gpui-kit` `0.11.0` testing sema
 - Contributors and AI agents **MUST use `gpui-component` / `gpui-base` controls** instead of hand-rolling generic controls: `TabBar` / `Tab` / `Tabs`, `Menu` / `PopupMenu` / `DropdownMenu` / `ContextMenu`, `Dialog` / `BaseDialog`, `Popover`, `Collapsible`, `Checkbox`, `RadioGroup` / `Radio`, `Progress`, `Tag`, `Alert`, `Empty`, `Select`, `Breadcrumb`, `Kbd`, `Clipboard`, `Switch`, `Slider`, and `Input` / `Textarea`. Use plain `gpui` containers to compose these controls and arrange domain content.
 - Domain-specific Layer-2 wrappers live **exclusively in `crates/rv-ui-kit/src/components/`**, one component per UI concept:
   - **Buttons** — `MonoButton`, the only button builder: `MonoButton::new(id, label)` / `::icon_only(id, icon, label)` / `::bare(id)` + `.variant(MonoButtonVariant::{Primary, Secondary, Ghost, Danger, DangerSoft, DangerGhost, Accent, Subtle, Plain})`, `.size(MonoButtonSize::{Xs, Sm, Md})`, `.icon(..)`, `.a11y_label(..)`, `.tooltip(bool)`, `.custom_content()`, `.focus_ring()`. Finish with `.build(&theme, cx)` (styled `gpui-component` `Button`: dropdown menus, toggled state) or `.build_base(&theme)` (headless `gpui-base` `Button` painted with the shell palette; `.on_press(..)` wires a direct `AXPress` handler). `Accent` is the solid send-action fill (headless flavour).
-  - **Dialogs & overlays** — `ModalDialog` & `ModalHeader` (built on `BaseDialog` + `DialogBackdrop` + `DialogPopup` with `MODAL_SCRIM`, occlusion, focus trap/restore, and stacked nested-popover Escape isolation), `ConfirmDialog` (built on `ModalDialog::alert`), `drawer_backdrop` (the non-modal right dock drawer scrim), `AnchoredPopover` (`PopoverAlign`, synchronous frame-1 `Positioner` placement, viewport height clamping, RTL mirroring, and trigger/custom-anchor bounds), `ContextPopup` (point-anchored overlay at `POPUP_PRIORITY` supporting `MonoMenuRow` surfaces and `PopupMenu`), `ToastOverlay`, and `pub(crate)` `FocusScope`.
+  - **Dialogs & overlays** — `ModalDialog` & `ModalHeader` (built on `BaseDialog` + `DialogBackdrop` + `DialogPopup` with `theme.scrim` backdrop, occlusion, focus trap/restore, and stacked nested-popover Escape isolation), `ConfirmDialog` (built on `ModalDialog::alert`), `drawer_backdrop` (the non-modal right dock drawer scrim), `AnchoredPopover` (`PopoverAlign`, synchronous frame-1 `Positioner` placement, viewport height clamping, RTL mirroring, and trigger/custom-anchor bounds), `ContextPopup` (point-anchored overlay at `POPUP_PRIORITY` supporting `MonoMenuRow` surfaces and `PopupMenu`), `ToastOverlay`, and `FocusScope`.
   - **Menus & pickers** — `MonoMenuRow` (`ScrollMenuRow`, `mono_menu_surface`, `mono_menu_separator`, `mono_menu_section_label`, `move_menu_focus`, `scroll_menu_row`) and `compact_select` (caret trigger + scrollable checkable `PopupMenu`).
   - **Navigation** — `NavTabs` / `NavTab` (vertical grouped tabs with caller-owned focus handles; Up/Down/Home/End move and select), `tab_strip` / `strip_tab` (drag-reorderable worklist and dock tab chips), `MonoSegmentedTabs` (on Base `Tabs`), and `MonoBreadcrumb` / `Crumb` (focusable ancestors, stable ids). Each documents why `gpui-kit` `Tabs`/`TabBar`/`Breadcrumb` cannot be used directly.
   - **Forms & sections** — `SectionHeader`, `FieldRow` (a `Role::Group` named by its title and described by its hint), `FieldLabel`, `Panel` (inset card), `InlineConfirm` (two-step destructive control: Cancel takes focus when armed, Escape cancels, focus returns to the trigger), and `Disclosure` (`DisclosureChevron`, `disclosure_chevron` on `gpui_kit::component::collapsible::Collapsible`).
@@ -225,7 +225,7 @@ UI components and integration tests must follow `gpui-kit` `0.11.0` testing sema
   - Guard biquad filter state against IEEE-754 denormals, `NaN`, and `Inf` so silence tails never spike CPU, and fast-bypass flat `0 dB` bands.
   - Always `kill()` and `wait()` spawned `ffmpeg` fallback child processes on drop, seek, or track switch so rapid skipping never leaks zombie processes or pipe descriptors. The stream's `DecodeWorker` (`src/player/stream.rs`) is cancelled and joined on the output thread, never on the callback.
 - **External LGPL `2.1+` FFmpeg / FFprobe Sidecars (`scripts/build-ffmpeg/`)**:
-  - `ffmpeg` and `ffprobe` are **strictly external child-process sidecars** built with `--disable-gpl` and an audio-only codec/demuxer whitelist (with LAME `--disable-decoder` enforced on macOS `aarch64-apple-darwin`). Never statically link FFmpeg into any workspace crate.
+  - `ffmpeg` and `ffprobe` are **strictly external child-process sidecars** built with `--disable-gpl` and the audio-only allowlist in `scripts/build-ffmpeg/components.env` (LAME `mpglib` is stripped on macOS via `--disable-decoder` and on Windows via `build-windows.sh` MSVC patching + `lib`/`dumpbin` checks, pending a green `ffmpeg.yml` `windows` run). macOS and Windows bundles ship these sidecars plus `scripts/build-ffmpeg/` source-offer materials; Linux bundles use system `ffmpeg`/`ffprobe` from `PATH` or `RV_FFMPEG_PATH` and intentionally omit FFmpeg sidecars and `scripts/build-ffmpeg/`. Never statically link FFmpeg into any workspace crate.
   - Runtime binary resolution order (`crates/rv-media/src/binaries.rs`):
     1. `RV_FFMPEG_PATH` / `RV_FFPROBE_PATH` environment overrides
     2. `<exe_dir>/resources/binaries/<tool>-<triple>[.exe]`
@@ -233,7 +233,7 @@ UI components and integration tests must follow `gpui-kit` `0.11.0` testing sema
     4. System `PATH`
 
     `rv-app` resolves `ffmpeg` once at startup through this order and passes it to `AudioPlayerConfig::ffmpeg_path`. `rv-audio` never searches for binaries.
-  - Any change to `scripts/build-ffmpeg/` must keep `versions.env` SHA-256 + GPG fingerprints verified, pass `scripts/build-ffmpeg/tests/test-build-scripts.sh` and `test-configure-stamp.sh`, and keep `licenses/taglib/*` and `scripts/build-ffmpeg/LICENSES/*` (`SOURCE_OFFER.md`) accurate.
+  - Any change to `scripts/build-ffmpeg/` or packaging must keep `versions.env` SHA-256 + GPG fingerprints and `components.env` verified, pass `scripts/build-ffmpeg/tests/test-build-scripts.sh`, `test-configure-stamp.sh`, and `python3 licenses/check-bundle-resources.py`, and keep `licenses/taglib/*` and `scripts/build-ffmpeg/LICENSES/*` (`SOURCE_OFFER.md`) accurate.
 
 ---
 
@@ -259,7 +259,7 @@ The three tiers are one script, called by the git hooks, by CI and by hand:
 | :--- | :--- | :--- |
 | `bash scripts/guardrails.sh` | Rules 1–9, `cargo fmt --check`, `actionlint` | `pre-commit` hook, CI `checks` |
 | `bash scripts/guardrails.sh --lint` | fast tier + strict Clippy in every configuration (all targets, shipping lib+bins, both `rv-ui` backends, the `x86_64-pc-windows-gnu` target from macOS/Linux) + `cargo machete` | `pre-push` hook |
-| `bash scripts/guardrails.sh --full` | `--lint` + `cargo deny`, nextest + doctests, rendering, rustdoc, FFmpeg script checks | before marking multi-crate work complete |
+| `bash scripts/guardrails.sh --full` | `--lint` + `cargo deny`, nextest + doctests, rendering, rustdoc, FFmpeg script checks, bundle resource checks (`python3 >= 3.9`) | before marking multi-crate work complete |
 
 Install the repository hooks once per clone. Hooks that were already active (a global `core.hooksPath` or `.git/hooks`) keep running first through `.githooks/run-chained`:
 
@@ -267,7 +267,7 @@ Install the repository hooks once per clone. Hooks that were already active (a g
 bash scripts/install-git-hooks.sh
 ```
 
-Required tools: `actionlint` (`brew install actionlint`), `cargo-machete` (`cargo install cargo-machete --locked`), `cargo-deny`, the `x86_64-pc-windows-gnu` Rust target and a MinGW-w64 C++ compiler (`brew install mingw-w64`). CI pins actionlint, cargo-deny, cargo-machete and cargo-nextest by version. Never bypass a hook with `--no-verify` to land a change; fix what it reports.
+Required tools: `actionlint` (`brew install actionlint`), `cargo-machete` (`cargo install cargo-machete --locked`), `cargo-deny`, the `x86_64-pc-windows-gnu` Rust target and a MinGW-w64 C++ compiler (`brew install mingw-w64`), and `python3` (`>= 3.9`, required by `--full` only; the fast gate remains Python-free). CI pins actionlint, cargo-deny, cargo-machete and cargo-nextest by version. Never bypass a hook with `--no-verify` to land a change; fix what it reports.
 
 ```bash
 # Fast structural checks + Rust and shell mutation self-tests

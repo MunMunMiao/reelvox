@@ -235,20 +235,38 @@ where the source records them.
 
 ## 14. The RTL wrap-bounds pixel assertion is macOS-only
 
-- **Date recorded:** 2026-12-02.
-- **Decision:** `wrapped_cjk_inline_code_and_rtl_stay_within_wrap_bounds` keeps its
-  CJK assertion on every platform and runs its RTL assertion on macOS only.
-- **Why:** on the Linux runner the same paragraph, with the same font (Noto Sans,
-  confirmed in the log) and the same 280 px box, paints **44 device columns
-  outside** the wrap bounds. macOS paints none. The difference is in the text
-  stack, not in this project's layout code, and it is not understood yet.
-- **Consequence:** Linux CI no longer guards RTL inline-code wrapping. This is
-  recorded as an open question, not as correct behaviour — if the Linux paint is
-  wrong, that is a real bug hiding behind this skip.
-- **Revisit only if:** the Linux text stack is shown to wrap RTL inside inline
-  code correctly, or the overflow is traced to a fixable cause; then remove the
-  `#[cfg(target_os = "macos")]`.
-- **Evidence:** CI run `46704742802`, job `test (ubuntu-latest)`, and
+- **Date recorded:** 2026-12-02 (root cause traced 2026-12-06).
+- **Decision:** `wrapped_cjk_inline_code_and_rtl_stay_within_wrap_bounds` verifies
+  both CJK wrap bounds and visible RTL glyph rendering (`inside_rtl > 20`) on
+  every platform, while keeping the zero-overflow assertion (`outside_rtl == 0`)
+  macOS-only and logging `outside_rtl` on Linux.
+- **Why (traced upstream root cause):** `TextView::markdown` lays out inline-code
+  paragraphs via `gpui-base 0.11.0`'s `InlineFlow` (`inline_flow.rs:1589-1624`).
+  `gpui-fast`'s `LineWrapper::wrap_line` estimates breaks by summing isolated
+  single-character widths, which under Linux `cosmic-text` (Noto Sans -> Arabic
+  fallback) underestimates joined Arabic shaped runs. `InlineFlow`'s overflow
+  tightening loop then calls `ShapedSpan::width_in` (`inline_flow.rs:1901-1947`),
+  which checks `glyphs.is_sorted_by_key(|(index, _)| *index)` — always `false` for
+  visually-reordered RTL runs whose UTF-8 byte indices descend — and falls back to
+  `gpui-fast` `LineLayout::x_for_index`, which scans for the first glyph with
+  `glyph.index >= index`. Because RTL glyph 0 has the largest byte index, both
+  `x_for_index(start)` and `x_for_index(end)` return `0.0 px`, so `width_in`
+  returns `0.0`, disabling overflow tightening. `layout_measured_flow` then paints
+  the line with `WhiteSpace::Nowrap`, overflowing the 280 px box by **44 device
+  columns** on Linux (CoreText's wider isolated-char estimate masks the same
+  upstream bug on macOS). Adding `.overflow_hidden()` is rejected because it would
+  silently clip Arabic text, and forking `gpui-base` inside `reelvox` is not
+  justified.
+- **Consequence:** Linux CI verifies that Arabic fallback glyphs render and logs
+  any `outside_rtl` column delta, but does not fail on RTL inline-code overflow
+  until upstream `gpui-base` fixes `ShapedSpan::width_in` for bidi/RTL runs.
+- **Revisit only if:** `gpui-kit` / `gpui-base` ships an upstream fix for
+  `ShapedSpan::width_in` on RTL glyph runs (re-shaping `subtext[start..end]` or
+  summing advances for glyphs in range) and `ubuntu-latest` CI confirms
+  `outside_rtl == 0`; then remove the `#[cfg(target_os = "macos")]` guard.
+- **Evidence:** CI run `46704742802`, job `test (ubuntu-latest)`,
+  `gpui-base-0.11.0/src/text/inline_flow.rs:1589-1624,1901-1947`,
+  `gpui-fast-0.1.19/src/text_system/line_layout.rs:110-119`, and
   `crates/rv-ui/tests/rendering.rs`.
 
 ## 15. Complexity is guarded by deterministic work counts, not wall-clock time

@@ -89,7 +89,12 @@ impl CoverViewerView {
                 view.follow(now_playing.as_ref(), cx)
             }
             HostEvent::LibraryChanged { .. } => view.load_tracks(cx),
-            HostEvent::CoversChanged => cx.notify(),
+            HostEvent::CoversChanged => {
+                if matches!(view.full, CoverLoad::Missing) {
+                    view.full = CoverLoad::Loading;
+                }
+                cx.notify();
+            }
             _ => {}
         });
         let mut view = Self {
@@ -117,6 +122,21 @@ impl CoverViewerView {
     fn follow(&mut self, playing: Option<&NowPlaying>, cx: &mut Context<Self>) {
         let track_id = playing.map(|track| track.track_id);
         if self.followed_track == track_id {
+            let changed = match (
+                playing,
+                self.tracks.as_deref().and_then(|tracks| tracks.first()),
+            ) {
+                (Some(next), Some(current)) => {
+                    current.has_cover != next.has_cover || current.hash != next.cover_hash
+                }
+                (Some(_), None) | (None, Some(_)) => true,
+                (None, None) => false,
+            };
+            if changed {
+                self.tracks = Some(playing.into_iter().map(CoverTrack::playing).collect());
+                self.full = CoverLoad::Loading;
+                cx.notify();
+            }
             return;
         }
         self.followed_track = track_id;

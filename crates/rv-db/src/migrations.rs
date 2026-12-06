@@ -160,6 +160,8 @@ pub const CORE_TABLES_DDL: &[&str] = &[
     "is_default" INTEGER NOT NULL DEFAULT 0,
     "visible_models" TEXT NOT NULL DEFAULT '[]'
   )"#,
+    // `provider_id` is an intentional soft historical reference (no FK): deleting a provider keeps
+    // past conversations readable and falls back to the current default provider in `rv-ai`.
     r#"CREATE TABLE IF NOT EXISTS "conversations" (
     "id" INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
     "provider_id" INTEGER NOT NULL,
@@ -182,6 +184,9 @@ pub const CORE_TABLES_DDL: &[&str] = &[
     "created_at" TEXT NOT NULL,
     "undone_at" TEXT
   )"#,
+    // `batch_id` and `track_id` are intentional soft references (no FK): `edit_batches` is
+    // append-only, and `edit_items` retains undo/diff history even after `remove_tracks` without
+    // cascading deletes that would orphan `undo-covers/*.bin` backups.
     r#"CREATE TABLE IF NOT EXISTS "edit_items" (
     "id" INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
     "batch_id" INTEGER NOT NULL,
@@ -207,6 +212,8 @@ pub const CORE_TABLES_DDL: &[&str] = &[
     "secret_configured" INTEGER NOT NULL DEFAULT 0,
     "header_names" TEXT NOT NULL DEFAULT '[]'
   )"#,
+    // Authoritative production DDL for `encrypted_secrets` (decision #28); mirrored by
+    // `rv_secrets::ENCRYPTED_SECRETS_DDL` for standalone `rv-secrets` tests (parity-tested in `rv-app`).
     r#"CREATE TABLE IF NOT EXISTS "encrypted_secrets" (
     "id" INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
     "namespace" TEXT NOT NULL,
@@ -249,7 +256,6 @@ pub const FTS_SCHEMA: &[&str] = &[
 
 pub const LIBRARY_INDEXES_DDL: &[&str] = &[
     r#"CREATE INDEX IF NOT EXISTS "tracks_artist_idx" ON "tracks" ("artist")"#,
-    r#"CREATE INDEX IF NOT EXISTS "tracks_artist_key_idx" ON "tracks" ("artist_key")"#,
     r#"CREATE INDEX IF NOT EXISTS "tracks_missing_idx" ON "tracks" ("missing")"#,
     r#"CREATE INDEX IF NOT EXISTS "tracks_added_at_idx" ON "tracks" ("added_at")"#,
     // Covers membership lookups by track (`worklist_membership_counts`, the context menu,
@@ -266,12 +272,6 @@ pub const LIBRARY_INDEXES_DDL: &[&str] = &[
     r#"CREATE INDEX IF NOT EXISTS "tracks_album_artist_desc_id" ON "tracks" ("album_artist" DESC, "id" ASC)"#,
     r#"CREATE INDEX IF NOT EXISTS "tracks_year_desc_id" ON "tracks" ("year" DESC, "id" ASC)"#,
     r#"CREATE INDEX IF NOT EXISTS "tracks_year_id" ON "tracks" ("year", "id")"#,
-    r#"CREATE INDEX IF NOT EXISTS "tracks_album_key_page" ON "tracks" (
-    "album_key", "album", "album_artist", "artist", "album_fold",
-    "group_artist_fold", "year", "has_cover", "duration_ms", "added_at"
-  ) WHERE "album_key" IS NOT NULL AND "album_key" != ''"#,
-    r#"CREATE INDEX IF NOT EXISTS "tracks_artist_fields" ON "tracks" ("artist", "album", "album_artist")"#,
-    r#"CREATE INDEX IF NOT EXISTS "tracks_artist_id" ON "tracks" ("artist_id")"#,
     r#"CREATE INDEX IF NOT EXISTS "tracks_duration_id" ON "tracks" ("duration_ms", "id")"#,
     r#"CREATE INDEX IF NOT EXISTS "tracks_duration_desc_id" ON "tracks" ("duration_ms" DESC, "id" ASC)"#,
     r#"CREATE INDEX IF NOT EXISTS "tracks_added_desc_id" ON "tracks" ("added_at" DESC, "id" ASC)"#,
@@ -288,10 +288,6 @@ pub const LIBRARY_INDEXES_DDL: &[&str] = &[
     r#"CREATE INDEX IF NOT EXISTS "tracks_artist_group_cover" ON "tracks" (
     "artist", "artist_key", "album_key"
   ) WHERE "artist" IS NOT NULL AND "artist" != ''"#,
-    r#"CREATE INDEX IF NOT EXISTS "tracks_summary_cover" ON "tracks" (
-    "missing", "scan_error", "has_cover", "added_at", "duration_ms", "size",
-    "title", "artist", "album", "album_artist", "genre", "year", "track_no"
-  )"#,
     r#"CREATE INDEX IF NOT EXISTS "tracks_id_facet_cover" ON "tracks" (
     "id", "album", "album_artist", "artist", "artist_key", "album_key",
     "year", "has_cover", "duration_ms", "added_at", "missing", "scan_error",
@@ -308,10 +304,21 @@ pub const LIBRARY_INDEXES_DDL: &[&str] = &[
     r#"CREATE INDEX IF NOT EXISTS "tracks_track_no_desc_id" ON "tracks" ("track_no" DESC, "id" ASC)"#,
 ];
 
-/// Indexes earlier schema versions created that v4 drops: `tracks_album_idx` is a prefix of
-/// `tracks_album_id`, and `worklist_tracks_track_id_idx` a prefix of
-/// `worklist_tracks_track_worklist`. Each one only cost writes.
-pub const DROPPED_INDEXES: &[&str] = &["tracks_album_idx", "worklist_tracks_track_id_idx"];
+/// Indexes earlier schema versions created that later versions drop:
+/// - v4: `tracks_album_idx` (prefix of `tracks_album_id`) and `worklist_tracks_track_id_idx`
+///   (prefix of `worklist_tracks_track_worklist`).
+/// - v5: `tracks_artist_key_idx`, `tracks_artist_id`, `tracks_artist_fields`,
+///   `tracks_album_key_page` (zero query callers), and `tracks_summary_cover` (superseded by
+///   `tracks_id_facet_cover` + `tracks_container_id`).
+pub const DROPPED_INDEXES: &[&str] = &[
+    "tracks_album_idx",
+    "worklist_tracks_track_id_idx",
+    "tracks_artist_key_idx",
+    "tracks_artist_id",
+    "tracks_artist_fields",
+    "tracks_album_key_page",
+    "tracks_summary_cover",
+];
 
 pub fn table_exists(conn: &Connection, name: &str) -> DbResult<bool> {
     let found: Option<String> = conn
@@ -407,9 +414,9 @@ fn rebuild_legacy_tracks(conn: &mut Connection, old_cols: &[String]) -> DbResult
     })
 }
 
-/// v4 added the single-column sort indexes and the covering membership index, and dropped
-/// [`DROPPED_INDEXES`].
-pub const CURRENT_SCHEMA_VERSION: i32 = 4;
+/// v4 added the single-column sort indexes and the covering membership index; v5 dropped five
+/// unused/superseded secondary indexes on `tracks` via [`DROPPED_INDEXES`].
+pub const CURRENT_SCHEMA_VERSION: i32 = 5;
 
 fn ensure_missing_columns(
     conn: &Connection,

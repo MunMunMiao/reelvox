@@ -4,20 +4,21 @@ use crate::state::WorkbenchState;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{LogicalStyledExt, TestSupportExt};
 use gpui_kit::component::Disableable;
-use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
-use gpui_kit::component::menu::{ContextMenuExt, PopupMenu};
+use gpui_kit::component::input::{Escape, InputEvent, InputState};
+use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     App, Context, DismissEvent, Entity, Focusable, IntoElement, MouseButton, MouseDownEvent,
-    ParentElement, Render, RenderOnce, ScrollEvent, ScrollHandle, SharedString, Styled,
-    Subscription, WeakFocusHandle, Window, div, point, px,
+    ParentElement, Render, RenderOnce, SharedString, Styled, Subscription, WeakFocusHandle, Window,
+    div, point, px,
 };
-use rv_core::TABS_BAR_HEIGHT;
 use rv_ui_kit::components::{
-    AlertBanner, AlertTone, BadgeVariant, ConfirmDialog, ContextPopup, MonoPopupMenuItem,
-    StatusBadge, mono_popup_menu_header, strip_tab, tab_strip,
+    AlertBanner, AlertTone, BadgeVariant, ConfirmDialog, ContextPopup, HorizontalTabStrip,
+    HorizontalTabStripState, MonoPopupMenuItem, StatusBadge, mono_popup_menu_header, strip_tab,
+    tab_strip_bar,
 };
 use rv_ui_kit::components::{MonoButton, MonoButtonSize, MonoButtonVariant};
+use rv_ui_kit::components::{MonoInput, MonoInputSize};
 use rv_ui_kit::theme::metrics;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -46,11 +47,24 @@ pub struct WorklistTabDragPayload {
 
 struct DragGhost {
     label: SharedString,
+    theme: rv_ui_kit::theme::MonoTheme,
 }
 
 impl Render for DragGhost {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div().px_2().py_1().child(self.label.clone())
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme;
+        div()
+            .bg(theme.bg_elev)
+            .border_1()
+            .border_color(theme.border_strong)
+            .rounded(px(theme.radius_sm))
+            .shadow_md()
+            .text_color(theme.fg)
+            .text_size(metrics::FONT_SIZE_SM)
+            .flex_row_dir(cx)
+            .px_2()
+            .py_1()
+            .child(self.label.clone())
     }
 }
 
@@ -60,7 +74,7 @@ pub struct ProjectTabsBar {
     state: Entity<WorkbenchState>,
     rename: Entity<InputState>,
     renaming: Option<i64>,
-    tabs_scroll: ScrollHandle,
+    tabs_strip: HorizontalTabStripState,
     _sub: Subscription,
 }
 
@@ -83,7 +97,7 @@ impl ProjectTabsBar {
             state,
             rename,
             renaming: None,
-            tabs_scroll: ScrollHandle::new(),
+            tabs_strip: HorizontalTabStripState::new(),
             _sub,
         }
     }
@@ -140,316 +154,341 @@ impl Render for ProjectTabsBar {
         let rtl = state.read(cx).is_rtl();
         let attention = state.read(cx).view_counts().needs_attention;
         let strip_label = state.read(cx).t("shell.tabs.label");
-        let tabs = div()
-            .id("worklist-tabs")
-            .test_support()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .flex_row_dir(cx)
-            .items_center()
-            .gap_1()
-            .overflow_x_scroll()
-            .track_scroll(&self.tabs_scroll)
-            .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
-                let (dx, dy) = match event.delta {
-                    gpui_kit::ScrollDelta::Pixels(delta) => (delta.x.as_f32(), delta.y.as_f32()),
-                    gpui_kit::ScrollDelta::Lines(delta) => (delta.x * 16.0, delta.y * 16.0),
-                };
-                if dy.abs() <= dx.abs() {
-                    return;
+        let tabs = HorizontalTabStrip::new(
+            "worklist-tabs",
+            Some(strip_label.into()),
+            self.tabs_strip.clone(),
+            theme,
+        )
+        .on_background_right_click({
+            let state = state.clone();
+            move |event, _, cx| {
+                state.update(cx, |state, cx| {
+                    if state.allows_modal(crate::state::Modal::WorklistMenu) {
+                        state.open_worklist_actions(None, event.position, cx);
+                    }
+                });
+            }
+        })
+        .children(worklists.iter().map(|worklist| {
+            let id = worklist.id;
+            let name = worklist.name.clone();
+            let selected = active == Some(id);
+            let state = state.clone();
+            let editing = renaming == Some(id);
+            // A chip hosting the rename field is not a tab and takes no focus.
+            let focus = (!editing).then(|| {
+                window
+                    .use_keyed_state(("worklist-tab-focus", id as usize), cx, |_, cx| {
+                        cx.focus_handle()
+                    })
+                    .read(cx)
+                    .clone()
+            });
+            strip_tab(
+                SharedString::from(format!("worklist-tab-{id}")),
+                name.clone(),
+                selected,
+                focus.as_ref(),
+                &theme,
+                cx,
+            )
+            .min_w(TAB_MIN_W)
+            .px_3()
+            .justify_center()
+            .flex_shrink_0()
+            .when(!editing, |this| {
+                this.on_click({
+                    let state = state.clone();
+                    move |event, _window, cx| {
+                        state.update(cx, |state, cx| {
+                            state.select_worklist(id, cx);
+                            if event.click_count() >= 2 {
+                                state.request_worklist_rename(id, cx);
+                            }
+                        });
+                    }
+                })
+            })
+            .on_mouse_down(MouseButton::Right, {
+                let state = state.clone();
+                move |event: &MouseDownEvent, _window, cx| {
+                    let at = event.position;
+                    state.update(cx, |state, cx| {
+                        state.open_worklist_actions(Some(id), at, cx);
+                    });
+                    cx.stop_propagation();
                 }
-                let offset = this.tabs_scroll.offset();
-                this.tabs_scroll
-                    .set_offset(point(offset.x + px(dy), offset.y));
-                cx.stop_propagation();
-            }))
+            })
+            .on_drag(WorklistTabDragPayload { worklist_id: id }, {
+                let name = name.clone();
+                move |_payload, _offset, _window, cx| {
+                    cx.new(|_| DragGhost {
+                        label: name.clone().into(),
+                        theme,
+                    })
+                }
+            })
+            .drag_over::<TrackDragPayload>({
+                let hover = theme.bg_hover;
+                move |style, _payload, _window, _cx| style.bg(hover)
+            })
+            .drag_over::<WorklistTabDragPayload>({
+                let hover = theme.accent_soft;
+                move |style, _payload, _window, _cx| style.bg(hover)
+            })
+            .on_drop({
+                let state = state.clone();
+                move |payload: &TrackDragPayload, window, cx| {
+                    let alt = window.modifiers().alt;
+                    let payload = payload.clone();
+                    state.update(cx, |state, cx| {
+                        let target_name = state
+                            .worklists()
+                            .iter()
+                            .find(|worklist| worklist.id == id)
+                            .map(|worklist| worklist.name.clone())
+                            .unwrap_or_default();
+                        let copied = state.t_args(
+                            "library.contextMenu.copiedToWorklist",
+                            &[("name", target_name.as_str())],
+                        );
+                        let moved = state.t_args(
+                            "library.contextMenu.movedToWorklist",
+                            &[("name", target_name.as_str())],
+                        );
+                        if alt {
+                            state.add_tracks_to_worklist_with_toast(
+                                id,
+                                payload.track_ids.to_vec(),
+                                Some(copied),
+                                cx,
+                            );
+                            return;
+                        }
+                        if payload.from_worklist_id == Some(id) {
+                            return;
+                        }
+                        if let Some(from) = payload.from_worklist_id {
+                            state.move_tracks_between_worklists_with_toast(
+                                from,
+                                id,
+                                payload.track_ids.to_vec(),
+                                Some(moved),
+                                cx,
+                            );
+                        } else {
+                            state.add_tracks_to_worklist_with_toast(
+                                id,
+                                payload.track_ids.to_vec(),
+                                Some(copied),
+                                cx,
+                            );
+                        }
+                    });
+                }
+            })
+            .on_drop({
+                let state = state.clone();
+                move |payload: &WorklistTabDragPayload, _window, cx| {
+                    let dragged = payload.worklist_id;
+                    if dragged == id {
+                        return;
+                    }
+                    state.update(cx, |state, cx| {
+                        let mut ids = state
+                            .worklists()
+                            .iter()
+                            .map(|worklist| worklist.id)
+                            .collect::<Vec<_>>();
+                        if let (Some(from), Some(to)) = (
+                            ids.iter().position(|item| *item == dragged),
+                            ids.iter().position(|item| *item == id),
+                        ) {
+                            ids.remove(from);
+                            ids.insert(to, dragged);
+                            state.reorder_worklists(ids, cx);
+                        }
+                    });
+                }
+            })
+            .child(if editing {
+                div()
+                    .flex_row_dir(cx)
+                    .items_center()
+                    .gap_1()
+                    .key_context("Input")
+                    .on_key_down(cx.listener(
+                        |this, event: &gpui_kit::KeyDownEvent, _window, cx| {
+                            if event.keystroke.key.as_str() == "escape" {
+                                this.cancel_rename(cx);
+                                cx.stop_propagation();
+                            }
+                        },
+                    ))
+                    .child(
+                        MonoInput::new(&self.rename, theme)
+                            .size(MonoInputSize::Sm)
+                            .id(SharedString::from(format!("worklist-rename-{id}")))
+                            .aria_label(self.state.read(cx).t("shell.worklists.renameLabel"))
+                            .w(RENAME_INPUT_W),
+                    )
+                    .child({
+                        let rename = self.rename.clone();
+                        let state = state.clone();
+                        MonoButton::icon_only(
+                            SharedString::from(format!("worklist-draft-confirm-{id}")),
+                            IconName::Check,
+                            self.state.read(cx).t("shell.confirm"),
+                        )
+                        .variant(MonoButtonVariant::Ghost)
+                        .size(MonoButtonSize::Xs)
+                        .build(&theme, cx)
+                        .disabled(!rename_valid)
+                        .on_click(move |_event, _window, cx| {
+                            cx.stop_propagation();
+                            let name = rename.read(cx).value().to_string();
+                            state.update(cx, |state, cx| {
+                                state.rename_worklist(id, name, cx);
+                            });
+                        })
+                    })
+                    .child({
+                        let state = state.clone();
+                        MonoButton::icon_only(
+                            SharedString::from(format!("worklist-draft-cancel-{id}")),
+                            IconName::X,
+                            self.state.read(cx).t("shell.worklists.clearCancel"),
+                        )
+                        .variant(MonoButtonVariant::Ghost)
+                        .size(MonoButtonSize::Xs)
+                        .build(&theme, cx)
+                        .on_click(move |_event, _window, cx| {
+                            cx.stop_propagation();
+                            state.update(cx, |state, cx| {
+                                state.clear_worklist_draft_request(cx);
+                            });
+                        })
+                    })
+                    .into_any_element()
+            } else {
+                div()
+                    .id(SharedString::from(format!("worklist-name-{id}")))
+                    .test_support()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .aria_label(SharedString::from(name.clone()))
+                    .child(name)
+                    .into_any_element()
+            })
+            .when(selected && !editing && attention > 0, |this| {
+                this.child(
+                    StatusBadge::new(
+                        "worklist-attention",
+                        attention.to_string(),
+                        BadgeVariant::Warn,
+                        theme,
+                    )
+                    .mono(true),
+                )
+            })
+            .when(!editing, |this| {
+                this.tab_stop(true)
+                    .key_context("WorklistTab")
+                    .capture_any_mouse_down(|event: &MouseDownEvent, window, _cx| {
+                        if event.button == MouseButton::Left {
+                            window.prevent_default();
+                        }
+                    })
+                    .on_key_down({
+                        let state = state.clone();
+                        move |event, _, cx| {
+                            let key = event.keystroke.key.as_str();
+                            if event.keystroke.modifiers.platform
+                                || event.keystroke.modifiers.control
+                            {
+                                return;
+                            }
+                            let alt = event.keystroke.modifiers.alt;
+                            let shift = event.keystroke.modifiers.shift;
+                            match (key, alt, shift) {
+                                ("enter" | "space", false, false) => {
+                                    state.update(cx, |state, cx| state.select_worklist(id, cx))
+                                }
+                                ("f2", false, false) => state.update(cx, |state, cx| {
+                                    state.request_worklist_rename(id, cx);
+                                }),
+                                ("f10", false, true) => state.update(cx, |state, cx| {
+                                    state.open_worklist_actions(
+                                        Some(id),
+                                        CONTEXT_MENU_FALLBACK_ANCHOR,
+                                        cx,
+                                    );
+                                }),
+                                ("left" | "right", true, false) => {
+                                    let delta = if (key == "right") != rtl { 1 } else { -1 };
+                                    state.update(cx, |state, cx| {
+                                        let mut ids = state
+                                            .worklists()
+                                            .iter()
+                                            .map(|worklist| worklist.id)
+                                            .collect::<Vec<_>>();
+                                        if let Some(from) = ids.iter().position(|item| *item == id)
+                                            && let Some(to) = from
+                                                .checked_add_signed(delta)
+                                                .filter(|to| *to < ids.len())
+                                        {
+                                            ids.swap(from, to);
+                                            state.reorder_worklists(ids, cx);
+                                        }
+                                    });
+                                }
+                                _ => return,
+                            }
+                            cx.stop_propagation();
+                        }
+                    })
+            })
+        }));
+        let error = state.read(cx).worklist_error().map(str::to_owned);
+        tab_strip_bar("project-tabs-bar", &theme, cx)
+            .w_full()
+            .flex_shrink_0()
+            .gap_2()
+            .px_2()
             .on_action(cx.listener(|this, _: &Escape, _window, cx| {
                 if this.renaming.is_some() {
                     this.cancel_rename(cx);
                     cx.stop_propagation();
                 }
             }))
-            .children(worklists.iter().map(|worklist| {
-                let id = worklist.id;
-                let name = worklist.name.clone();
-                let selected = active == Some(id);
-                let state = state.clone();
-                let editing = renaming == Some(id);
-                // A chip hosting the rename field is not a tab and takes no focus.
-                let focus = (!editing).then(|| {
-                    window
-                        .use_keyed_state(("worklist-tab-focus", id as usize), cx, |_, cx| {
-                            cx.focus_handle()
-                        })
-                        .read(cx)
-                        .clone()
-                });
-                strip_tab(
-                    SharedString::from(format!("worklist-tab-{id}")),
-                    name.clone(),
-                    selected,
-                    focus.as_ref(),
-                    &theme,
-                    cx,
-                )
-                .min_w(TAB_MIN_W)
-                .px_3()
-                .justify_center()
-                .flex_shrink_0()
-                .when(!editing, |this| {
-                    this.on_click({
-                        let state = state.clone();
-                        move |event, _window, cx| {
-                            state.update(cx, |state, cx| {
-                                state.select_worklist(id, cx);
-                                if event.click_count() >= 2 {
-                                    state.request_worklist_rename(id, cx);
-                                }
-                            });
-                        }
-                    })
-                })
-                .on_mouse_down(MouseButton::Right, {
-                    let state = state.clone();
-                    move |event: &MouseDownEvent, _window, cx| {
-                        let at = event.position;
-                        state.update(cx, |state, cx| {
-                            state.open_worklist_actions(Some(id), at, cx);
-                        });
-                        cx.stop_propagation();
+            .on_drag_move::<TrackDragPayload>(cx.listener(
+                |this, event: &gpui_kit::DragMoveEvent<TrackDragPayload>, _, cx| {
+                    let viewport = this.tabs_strip.scroll_handle().bounds();
+                    if viewport.contains(&event.event.position) {
+                        this.tabs_strip.edge_auto_scroll(
+                            event.event.position.x,
+                            viewport,
+                            this.state.read(cx).is_rtl(),
+                        );
+                        cx.notify();
                     }
-                })
-                .on_drag(WorklistTabDragPayload { worklist_id: id }, {
-                    let name = name.clone();
-                    move |_payload, _offset, _window, cx| {
-                        cx.new(|_| DragGhost {
-                            label: name.clone().into(),
-                        })
+                },
+            ))
+            .on_drag_move::<WorklistTabDragPayload>(cx.listener(
+                |this, event: &gpui_kit::DragMoveEvent<WorklistTabDragPayload>, _, cx| {
+                    let viewport = this.tabs_strip.scroll_handle().bounds();
+                    if viewport.contains(&event.event.position) {
+                        this.tabs_strip.edge_auto_scroll(
+                            event.event.position.x,
+                            viewport,
+                            this.state.read(cx).is_rtl(),
+                        );
+                        cx.notify();
                     }
-                })
-                .drag_over::<TrackDragPayload>({
-                    let hover = theme.bg_hover;
-                    move |style, _payload, _window, _cx| style.bg(hover)
-                })
-                .drag_over::<WorklistTabDragPayload>({
-                    let hover = theme.accent_soft;
-                    move |style, _payload, _window, _cx| style.bg(hover)
-                })
-                .on_drop({
-                    let state = state.clone();
-                    move |payload: &TrackDragPayload, window, cx| {
-                        let alt = window.modifiers().alt;
-                        let payload = payload.clone();
-                        state.update(cx, |state, cx| {
-                            let target_name = state
-                                .worklists()
-                                .iter()
-                                .find(|worklist| worklist.id == id)
-                                .map(|worklist| worklist.name.clone())
-                                .unwrap_or_default();
-                            let copied = state.t_args(
-                                "library.contextMenu.copiedToWorklist",
-                                &[("name", target_name.as_str())],
-                            );
-                            let moved = state.t_args(
-                                "library.contextMenu.movedToWorklist",
-                                &[("name", target_name.as_str())],
-                            );
-                            if alt {
-                                state.add_tracks_to_worklist_with_toast(
-                                    id,
-                                    payload.track_ids.to_vec(),
-                                    Some(copied),
-                                    cx,
-                                );
-                                return;
-                            }
-                            if payload.from_worklist_id == Some(id) {
-                                return;
-                            }
-                            if let Some(from) = payload.from_worklist_id {
-                                state.move_tracks_between_worklists_with_toast(
-                                    from,
-                                    id,
-                                    payload.track_ids.to_vec(),
-                                    Some(moved),
-                                    cx,
-                                );
-                            } else {
-                                state.add_tracks_to_worklist_with_toast(
-                                    id,
-                                    payload.track_ids.to_vec(),
-                                    Some(copied),
-                                    cx,
-                                );
-                            }
-                        });
-                    }
-                })
-                .on_drop({
-                    let state = state.clone();
-                    move |payload: &WorklistTabDragPayload, _window, cx| {
-                        let dragged = payload.worklist_id;
-                        if dragged == id {
-                            return;
-                        }
-                        state.update(cx, |state, cx| {
-                            let mut ids = state
-                                .worklists()
-                                .iter()
-                                .map(|worklist| worklist.id)
-                                .collect::<Vec<_>>();
-                            if let (Some(from), Some(to)) = (
-                                ids.iter().position(|item| *item == dragged),
-                                ids.iter().position(|item| *item == id),
-                            ) {
-                                ids.remove(from);
-                                ids.insert(to, dragged);
-                                state.reorder_worklists(ids, cx);
-                            }
-                        });
-                    }
-                })
-                .child(if editing {
-                    div()
-                        .flex_row_dir(cx)
-                        .items_center()
-                        .gap_1()
-                        .key_context("Input")
-                        .on_key_down(cx.listener(
-                            |this, event: &gpui_kit::KeyDownEvent, _window, cx| {
-                                if event.keystroke.key.as_str() == "escape" {
-                                    this.cancel_rename(cx);
-                                    cx.stop_propagation();
-                                }
-                            },
-                        ))
-                        .child(
-                            Input::new(&self.rename)
-                                .id(SharedString::from(format!("worklist-rename-{id}")))
-                                .aria_label(self.state.read(cx).t("shell.worklists.renameLabel"))
-                                .w(RENAME_INPUT_W)
-                                .h(metrics::CONTROL_H_SM),
-                        )
-                        .child({
-                            let rename = self.rename.clone();
-                            let state = state.clone();
-                            MonoButton::icon_only(
-                                SharedString::from(format!("worklist-draft-confirm-{id}")),
-                                IconName::Check,
-                                self.state.read(cx).t("shell.confirm"),
-                            )
-                            .variant(MonoButtonVariant::Ghost)
-                            .size(MonoButtonSize::Xs)
-                            .build(&theme, cx)
-                            .disabled(!rename_valid)
-                            .on_click(move |_event, _window, cx| {
-                                cx.stop_propagation();
-                                let name = rename.read(cx).value().to_string();
-                                state.update(cx, |state, cx| {
-                                    state.rename_worklist(id, name, cx);
-                                });
-                            })
-                        })
-                        .child({
-                            let state = state.clone();
-                            MonoButton::icon_only(
-                                SharedString::from(format!("worklist-draft-cancel-{id}")),
-                                IconName::X,
-                                self.state.read(cx).t("shell.worklists.clearCancel"),
-                            )
-                            .variant(MonoButtonVariant::Ghost)
-                            .size(MonoButtonSize::Xs)
-                            .build(&theme, cx)
-                            .on_click(move |_event, _window, cx| {
-                                cx.stop_propagation();
-                                state.update(cx, |state, cx| {
-                                    state.clear_worklist_draft_request(cx);
-                                });
-                            })
-                        })
-                        .into_any_element()
-                } else {
-                    div()
-                        .id(SharedString::from(format!("worklist-name-{id}")))
-                        .test_support()
-                        .flex_shrink_0()
-                        .whitespace_nowrap()
-                        .aria_label(SharedString::from(name.clone()))
-                        .child(name)
-                        .into_any_element()
-                })
-                .when(selected && !editing && attention > 0, |this| {
-                    this.child(
-                        StatusBadge::new(
-                            "worklist-attention",
-                            attention.to_string(),
-                            BadgeVariant::Warn,
-                            theme,
-                        )
-                        .mono(true),
-                    )
-                })
-                .when(!editing, |this| {
-                    this.tab_stop(true)
-                        .key_context("WorklistTab")
-                        .capture_any_mouse_down(|event: &MouseDownEvent, window, _cx| {
-                            if event.button == MouseButton::Left {
-                                window.prevent_default();
-                            }
-                        })
-                        .on_key_down({
-                            let state = state.clone();
-                            move |event, _, cx| {
-                                let key = event.keystroke.key.as_str();
-                                if event.keystroke.modifiers.platform
-                                    || event.keystroke.modifiers.control
-                                {
-                                    return;
-                                }
-                                let alt = event.keystroke.modifiers.alt;
-                                let shift = event.keystroke.modifiers.shift;
-                                match (key, alt, shift) {
-                                    ("enter" | "space", false, false) => {
-                                        state.update(cx, |state, cx| state.select_worklist(id, cx))
-                                    }
-                                    ("f2", false, false) => state.update(cx, |state, cx| {
-                                        state.request_worklist_rename(id, cx);
-                                    }),
-                                    ("f10", false, true) => state.update(cx, |state, cx| {
-                                        state.open_worklist_actions(
-                                            Some(id),
-                                            CONTEXT_MENU_FALLBACK_ANCHOR,
-                                            cx,
-                                        );
-                                    }),
-                                    ("left" | "right", true, false) => {
-                                        let delta = if (key == "right") != rtl { 1 } else { -1 };
-                                        state.update(cx, |state, cx| {
-                                            let mut ids = state
-                                                .worklists()
-                                                .iter()
-                                                .map(|worklist| worklist.id)
-                                                .collect::<Vec<_>>();
-                                            if let Some(from) =
-                                                ids.iter().position(|item| *item == id)
-                                                && let Some(to) = from
-                                                    .checked_add_signed(delta)
-                                                    .filter(|to| *to < ids.len())
-                                            {
-                                                ids.swap(from, to);
-                                                state.reorder_worklists(ids, cx);
-                                            }
-                                        });
-                                    }
-                                    _ => return,
-                                }
-                                cx.stop_propagation();
-                            }
-                        })
-                })
-            }))
+                },
+            ))
+            .child(tabs)
             .child(
                 MonoButton::icon_only("worklist-create", IconName::Plus, create_label)
                     .variant(MonoButtonVariant::Ghost)
@@ -463,30 +502,7 @@ impl Render for ProjectTabsBar {
                             });
                         }
                     }),
-            );
-        let tabs = if state
-            .read(cx)
-            .allows_modal(crate::state::Modal::WorklistMenu)
-        {
-            let state = state.clone();
-            tabs.context_menu(move |menu, _, cx| worklist_menu(menu, state.clone(), None, true, cx))
-                .into_any_element()
-        } else {
-            tabs.into_any_element()
-        };
-        let error = state.read(cx).worklist_error().map(str::to_owned);
-        tab_strip("project-tabs-bar", Some(strip_label.into()))
-            .h(px(TABS_BAR_HEIGHT as f32))
-            .w_full()
-            .flex_shrink_0()
-            .flex_row_dir(cx)
-            .items_center()
-            .gap_2()
-            .px_2()
-            .bg(theme.bg)
-            .border_b(px(1.))
-            .border_color(theme.border)
-            .child(tabs)
+            )
             .when_some(error, |this, error| {
                 this.child(
                     AlertBanner::new("worklist-inline-error", AlertTone::Err, "", error, theme)

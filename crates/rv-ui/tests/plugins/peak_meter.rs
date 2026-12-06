@@ -1,7 +1,9 @@
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{AppContext, TestAppContext, px, size};
+use rv_audio::{PlayerStateSnapshot, PlayerStatus};
 use rv_core::DockZoneId;
 use rv_i18n::Locale;
+use rv_plugin_api::realtime::STARTUP_PUMP_FRAMES;
 use rv_plugin_peak_meter::test_support::{PeakMeterState, PeakMeterView};
 use rv_ui::test_support::{
     Boot, BootOptions, boot, boot_with, dock_control_id, open_pane, seed_tracks,
@@ -247,4 +249,108 @@ fn six_channel_meter_fits_narrow_pane_without_overlap(cx: &mut TestAppContext) {
         })
         .expect("workbench");
     }
+}
+
+#[gpui_kit::test]
+fn pre_sample_channel_labels_mid_side_mode_and_startup_pump(cx: &mut TestAppContext) {
+    let boot = boot(cx);
+    let tab = cx.update(|cx| {
+        boot.state.update(cx, |state, cx| {
+            state.open_plugin_tab(PLUGIN, DockZoneId::Right, None, json!({}), cx)
+        })
+    });
+    let (window, pane) = open_pane::<PeakMeterView>(cx, &boot.state, &tab);
+    cx.update_window(window, |_, window, cx| window.render_frame(cx))
+        .expect("dock pane");
+
+    // Before any audio samples arrive, default stereo device reports ["L", "R"], not ["M"].
+    assert_eq!(
+        cx.read(|cx| pane.read(cx).lane_labels_for_test()),
+        vec!["L", "R"]
+    );
+
+    // Switching MonoMix -> All while paused preserves ["M"] -> ["L", "R"], and MidSide is selectable.
+    let config_btn = format!("peak-meter-{tab}-config-btn");
+    let ch_trigger = format!("peak-meter-{tab}-opt-channel-trigger");
+    cx.update_window(window, |_, window, cx| {
+        window.click(config_btn, cx);
+        window.render_frame(cx);
+        window.click(ch_trigger.clone(), cx);
+        window.render_frame(cx);
+        window.click(format!("peak-meter-{tab}-opt-channel-monomix"), cx);
+        window.render_frame(cx);
+    })
+    .expect("dock pane");
+    assert_eq!(
+        cx.read(|cx| pane.read(cx).lane_labels_for_test()),
+        vec!["M"]
+    );
+
+    cx.update_window(window, |_, window, cx| {
+        window.click(ch_trigger.clone(), cx);
+        window.render_frame(cx);
+        window.click(format!("peak-meter-{tab}-opt-channel-all"), cx);
+        window.render_frame(cx);
+    })
+    .expect("dock pane");
+    assert_eq!(
+        cx.read(|cx| pane.read(cx).lane_labels_for_test()),
+        vec!["L", "R"]
+    );
+
+    cx.update_window(window, |_, window, cx| {
+        window.click(ch_trigger.clone(), cx);
+        window.render_frame(cx);
+        window.click(format!("peak-meter-{tab}-opt-channel-midside"), cx);
+        window.render_frame(cx);
+        assert_eq!(window.find(ch_trigger).label(), Some("Mid / Side"));
+    })
+    .expect("dock pane");
+    assert_eq!(tab_state(&boot, cx, &tab)["channelMode"], json!("midSide"));
+    assert_eq!(
+        cx.read(|cx| pane.read(cx).lane_labels_for_test()),
+        vec!["Mid", "Side"]
+    );
+
+    // PlayerChanged arms STARTUP_PUMP_FRAMES even when the audio tap is still empty.
+    // Flush `PlayerChanged` in the first update, then step all pump frames in one update so
+    // implicit GPUI redraws from `cx.notify()` do not double-consume frames between iterations.
+    assert!(
+        !cx.update(|cx| pane.update(cx, |view, cx| view.step_for_test(0.016, cx))),
+        "idle meter should be settled before PlayerChanged"
+    );
+    cx.update(|cx| {
+        boot.state.update(cx, |state, cx| {
+            state.set_playback_preview(
+                PlayerStateSnapshot {
+                    track_id: Some(1),
+                    status: PlayerStatus::Playing,
+                    title: "Starting".to_owned(),
+                    ..Default::default()
+                },
+                None,
+                cx,
+            );
+        });
+    });
+    cx.update(|cx| {
+        pane.update(cx, |view, cx| {
+            let mut pumped = 0u8;
+            while view.step_for_test(0.016, cx) {
+                pumped += 1;
+                assert!(
+                    pumped <= STARTUP_PUMP_FRAMES,
+                    "startup pump must settle within STARTUP_PUMP_FRAMES"
+                );
+            }
+            assert!(
+                pumped >= 1,
+                "PlayerChanged must arm startup pump frames even with an empty tap"
+            );
+            assert!(
+                !view.step_for_test(0.016, cx),
+                "meter stays settled once startup frames elapse with no audio"
+            );
+        });
+    });
 }

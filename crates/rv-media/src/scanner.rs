@@ -301,18 +301,13 @@ async fn off_thread<T: Send + 'static>(
 
 #[cfg(any(windows, test))]
 pub(crate) fn reconcile_windows_scan_paths(handle: &LibraryDatabase) -> Result<(), ScanError> {
+    use crate::metadata_edit::repoint_edit_items_on_merge;
     use crate::support::ordinary_windows_path_text;
 
     LibraryRepository::new(handle.clone()).respell_stored_paths(
         r"\\[?]\*",
         ordinary_windows_path_text,
-        // The edit journal is this crate's table: point a merged track's undo history at the
-        // track it merged into.
-        |tx, from, into| {
-            tx.prepare_cached(r#"UPDATE "edit_items" SET "track_id" = ?2 WHERE "track_id" = ?1"#)?
-                .execute((from, into))?;
-            Ok(())
-        },
+        repoint_edit_items_on_merge,
     )?;
     Ok(())
 }

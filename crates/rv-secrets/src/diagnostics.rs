@@ -48,7 +48,7 @@ static COOKIE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?-u:\b)((?:set-)?cookie[ \t]*:[ \t]*)[^\r\n]+").expect("cookie regex")
 });
 static VAULT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?-u:\b)v1:(?:safe:[A-Za-z0-9+/_=-]+|aes:[A-Za-z0-9+/_=-]+:[A-Za-z0-9+/_=-]+:[A-Za-z0-9+/_=-]*)")
+    Regex::new(r"(?-u:\b)(?:v1:safe:[A-Za-z0-9+/_=-]+|v[12]:aes:[A-Za-z0-9+/_=-]+:[A-Za-z0-9+/_=-]+:[A-Za-z0-9+/_=-]*)")
         .expect("vault envelope regex")
 });
 static LOG_FILE_NAME_RE: LazyLock<Regex> =
@@ -1144,7 +1144,7 @@ mod tests {
         });
         fs::write(
             logs.path().join("app-2026-06-01.jsonl"),
-            format!("{jsonl}\r\nProxy-Authorization: Basic dXNlcjpwYXNz\nCookie: session=sample-cookie; other=opaque-cookie\nv1:safe:Y2lwaGVydGV4dA==\n"),
+            format!("{jsonl}\r\nProxy-Authorization: Basic dXNlcjpwYXNz\nCookie: session=sample-cookie; other=opaque-cookie\nv1:safe:Y2lwaGVydGV4dA==\nv1:aes:QUFBQUFBQUFBQUFB:QkJCQkJCQkJCQkJCQkJCQg==:Y2lwaGVyMQ==\nv2:aes:Q0NDQ0NDQ0NDQ0ND:RERERERERERERERERERERA==:Y2lwaGVyMg==\n"),
         ).unwrap();
         let settings = AppSettings::default();
         let exported = export_diagnostics_zip(&DiagnosticsExportOptions {
@@ -1172,6 +1172,8 @@ mod tests {
                 "sample-cookie",
                 "opaque-cookie",
                 "Y2lwaGVydGV4dA==",
+                "Y2lwaGVyMQ==",
+                "Y2lwaGVyMg==",
             ] {
                 assert!(!raw.contains(secret), "leaked {secret}");
             }

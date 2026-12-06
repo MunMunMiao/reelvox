@@ -1,12 +1,11 @@
 //! The spectrum tab: live tap reads, header readout, `⚙` configuration and canvas paint.
 
+use rv_ui_kit::components::MonoSwitch;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Instant;
 
 use gpui_kit::TestSupportExt as _;
-use gpui_kit::component::Sizable as _;
-use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, Context, IntoElement, ParentElement, Render, SharedString, Styled,
@@ -19,7 +18,7 @@ use rv_audio::analysis::{
 use rv_audio::{AudioTap, AudioTapLease, AudioTapSnapshot, TapPoint};
 use rv_core::MeterPaletteChoice;
 use rv_plugin_api::realtime::{
-    analyzer_config_popover, analyzer_header, config_row, schedule_realtime_frame,
+    StartupPump, analyzer_config_popover, analyzer_header, config_row, schedule_realtime_frame,
 };
 use rv_plugin_api::{HostEvent, PluginHost};
 use rv_ui_kit::components::{
@@ -29,9 +28,6 @@ use rv_ui_kit::theme::{MeterPalette, MonoTheme, metrics};
 
 use crate::render::{self, PaintData};
 use crate::state::{SpectrumDisplayMode, SpectrumState};
-
-/// Frames requested after a player event, covering the gap until the tap's first block lands.
-const PUMP_FRAMES: u8 = 8;
 
 /// Real-time state owned by one mounted spectrum tab.
 pub struct SpectrumView {
@@ -48,9 +44,7 @@ pub struct SpectrumView {
     hover_point: Option<PlotPoint>,
     plot_size: Rc<Cell<(f32, f32)>>,
     config_open: bool,
-    /// Frames still worth requesting after a player event, so a just-started stream's first
-    /// blocks are not missed when the analyser is otherwise settled.
-    pump_frames: u8,
+    startup_pump: StartupPump,
     _events: Subscription,
 }
 
@@ -74,7 +68,7 @@ impl SpectrumView {
         let subscription = cx.subscribe(&events, |view: &mut Self, _, event, cx| {
             if matches!(event, HostEvent::PlayerChanged { .. }) {
                 view.last_tick = Instant::now();
-                view.pump_frames = PUMP_FRAMES;
+                view.startup_pump.arm();
                 cx.notify();
             }
         });
@@ -92,7 +86,7 @@ impl SpectrumView {
             hover_point: None,
             plot_size: Rc::new(Cell::new((0.0, 0.0))),
             config_open: false,
-            pump_frames: 0,
+            startup_pump: StartupPump::new(),
             _events: subscription,
         }
     }
@@ -122,15 +116,7 @@ impl SpectrumView {
             dt,
             self.state.analyzer_config(),
         );
-        if !self.analyzer.is_settled(active) {
-            self.pump_frames = 0;
-            true
-        } else if self.pump_frames > 0 {
-            self.pump_frames -= 1;
-            true
-        } else {
-            false
-        }
+        self.startup_pump.step(!self.analyzer.is_settled(active))
     }
 
     fn sample_rate(&self) -> u32 {
@@ -533,16 +519,19 @@ impl SpectrumView {
 
         let grid_label = self.host.t("spectrum.config.grid", cx);
         let grid_view = view;
-        let grid = Checkbox::new(SharedString::from(format!("spectrum-{tab}-toggle-grid")))
-            .xsmall()
-            .checked(self.state.show_grid)
-            .accessibility_label(SharedString::from(grid_label.clone()))
-            .on_change(move |checked, _, cx| {
-                let checked = *checked;
-                let _ = grid_view.update(cx, |this, cx| {
-                    this.edit(cx, move |state| state.show_grid = checked);
-                });
+        let grid = MonoSwitch::new(
+            SharedString::from(format!("spectrum-{tab}-toggle-grid")),
+            theme,
+        )
+        .small()
+        .checked(self.state.show_grid)
+        .accessibility_label(SharedString::from(grid_label.clone()))
+        .on_change(move |checked, _, cx| {
+            let checked = *checked;
+            let _ = grid_view.update(cx, |this, cx| {
+                this.edit(cx, move |state| state.show_grid = checked);
             });
+        });
         rows.push(config_row(grid_label, grid, &theme, cx));
 
         rows
@@ -631,7 +620,7 @@ impl Render for SpectrumView {
             .flex_col()
             .size_full()
             .overflow_hidden()
-            .bg(palette.bg)
+            .bg(theme.bg_panel)
             .text_color(theme.fg)
             .text_size(metrics::FONT_SIZE_XS)
             .child(header)
@@ -650,7 +639,6 @@ impl Render for SpectrumView {
             let close_view = view;
             let popover = analyzer_config_popover(
                 format!("spectrum-{}-config-popover", self.tab_id),
-                format!("spectrum-{}-config-btn", self.tab_id),
                 self.host.t("spectrum.config.title", cx),
                 format!("spectrum-{}-reset", self.tab_id),
                 self.host.t("spectrum.config.reset", cx),
@@ -691,7 +679,7 @@ where
     let trigger = MonoButton::new(SharedString::from(trigger_id), current_label)
         .size(MonoButtonSize::Xs)
         .build(&theme, cx);
-    let control = compact_select_end(trigger, options, theme, cx, move |value, cx| {
+    let control = compact_select_end(trigger, options, theme, move |value, cx| {
         let _ = view.update(cx, |this, cx| on_select(this, value, cx));
     });
     config_row(label, control, &theme, cx)

@@ -737,9 +737,9 @@ async fn library_tools_and_skills_round_trip() {
 
     let skills = SkillsService::new(db, dir.path());
     let listed = skills.list().unwrap();
-    assert!(listed.iter().any(|skill| skill.name == "music-tag-cleanup"));
-    let detail = skills.get("music-tag-cleanup").unwrap();
-    assert!(detail.raw_markdown.contains("name: music-tag-cleanup"));
+    assert!(listed.iter().any(|skill| skill.name == "tag-conventions"));
+    let detail = skills.get("tag-conventions").unwrap();
+    assert!(detail.raw_markdown.contains("name: tag-conventions"));
     let prompt = skills.prompt_block(None).unwrap();
     assert!(prompt.contains("<available_skills>"));
     assert_eq!(skills.tools(None).unwrap().len(), 2);
@@ -2395,13 +2395,13 @@ async fn skills_oncelock_cache_assets_alignment_persistence_and_telemetry() {
     let dir = tempfile::tempdir().unwrap();
     for _ in 0..10 {
         let svc = SkillsService::new(db.clone(), dir.path());
-        assert_eq!(svc.list().unwrap().len(), 2);
+        assert_eq!(svc.list().unwrap().len(), 7);
         let _ = svc.prompt_block(None).unwrap();
         let _ = svc.tools(None).unwrap();
     }
     assert_eq!(
         builtin_skill_parse_count(),
-        2,
+        7,
         "built-in skills must be parsed once ever via OnceLock"
     );
 
@@ -2429,6 +2429,13 @@ async fn skills_oncelock_cache_assets_alignment_persistence_and_telemetry() {
         .unwrap()
         .join("assets")
         .join("skills");
+    let svc_parity = SkillsService::new(db.clone(), dir.path());
+    let listed_builtins = svc_parity.list().unwrap();
+    let structured_tools = svc_parity
+        .agent_integration(None, ProviderKind::Openai)
+        .unwrap()
+        .tools;
+    let mut disk_skill_names = std::collections::BTreeSet::new();
     let mut skill_count = 0_usize;
     let mut total_skill_tokens = 0_i64;
     for entry in std::fs::read_dir(&assets_root).unwrap() {
@@ -2437,11 +2444,17 @@ async fn skills_oncelock_cache_assets_alignment_persistence_and_telemetry() {
             continue;
         }
         let folder_name = entry.file_name().to_string_lossy().to_string();
+        disk_skill_names.insert(folder_name.clone());
         let skill_md_path = entry.path().join("SKILL.md");
         let raw = std::fs::read_to_string(&skill_md_path).unwrap();
         total_skill_tokens += estimate_text_tokens_cjk(&raw);
         let parsed = parse_skill(&raw).unwrap();
         assert_eq!(parsed.name, folder_name);
+        let builtin_detail = svc_parity.get_builtin(&folder_name).unwrap();
+        assert_eq!(
+            builtin_detail.raw_markdown, raw,
+            "embedded {folder_name}/SKILL.md must match assets/skills/"
+        );
         let issues = validate_skill(&parsed);
         assert!(
             issues.is_empty(),
@@ -2459,21 +2472,55 @@ async fn skills_oncelock_cache_assets_alignment_persistence_and_telemetry() {
                 "{folder_name}/SKILL.md contains stale identifier '{bad}'"
             );
         }
-        let refs_dir = entry.path().join("references");
-        if refs_dir.is_dir() {
-            for ref_entry in std::fs::read_dir(refs_dir).unwrap() {
-                let ref_raw = std::fs::read_to_string(ref_entry.unwrap().path()).unwrap();
-                total_skill_tokens += estimate_text_tokens_cjk(&ref_raw);
-                for bad in forbidden_tokens {
-                    assert!(
-                        !ref_raw.contains(bad),
-                        "{folder_name} reference contains stale identifier '{bad}'"
+        let mut disk_resources = Vec::new();
+        for subdir in ["references", "assets"] {
+            let sub_path = entry.path().join(subdir);
+            if !sub_path.is_dir() {
+                continue;
+            }
+            for res_entry in std::fs::read_dir(sub_path).unwrap() {
+                let res_entry = res_entry.unwrap();
+                let rel = format!("{subdir}/{}", res_entry.file_name().to_string_lossy());
+                let res_bytes = std::fs::read(res_entry.path()).unwrap();
+                if subdir == "references" {
+                    let ref_raw = String::from_utf8(res_bytes.clone()).unwrap();
+                    total_skill_tokens += estimate_text_tokens_cjk(&ref_raw);
+                    for bad in forbidden_tokens {
+                        assert!(
+                            !ref_raw.contains(bad),
+                            "{folder_name} reference contains stale identifier '{bad}'"
+                        );
+                    }
+                    let tool_res = structured_tools[1]
+                        .run(json!({"skill": folder_name, "path": rel}))
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        tool_res.as_json().unwrap()["content"].as_str().unwrap(),
+                        ref_raw,
+                        "read_skill_resource content mismatch for {folder_name}/{rel}"
                     );
                 }
+                disk_resources.push(rel);
             }
         }
+        disk_resources.sort();
+        let mut embedded_resources = builtin_detail.summary.resources.clone();
+        embedded_resources.sort();
+        assert_eq!(
+            embedded_resources, disk_resources,
+            "embedded resources for {folder_name} must match assets/skills/"
+        );
         skill_count += 1;
     }
+    let embedded_names: std::collections::BTreeSet<String> = listed_builtins
+        .iter()
+        .map(|item| item.name.clone())
+        .collect();
+    assert_eq!(
+        embedded_names, disk_skill_names,
+        "SkillsService built-ins must exactly match assets/skills/ directories"
+    );
     assert_eq!(skill_count, 7);
 
     // Verify ChatPersistence zero-write read-only turn optimization & append speed:
@@ -3191,15 +3238,15 @@ fn builtin_skill_getter_ignores_a_user_override() {
     std::fs::create_dir_all(&stage).unwrap();
     std::fs::write(
         stage.join("SKILL.md"),
-        "---\nname: music-tag-cleanup\ndescription: My own cleanup.\n---\nUser body.\n",
+        "---\nname: album-cleanup\ndescription: My own cleanup.\n---\nUser body.\n",
     )
     .unwrap();
     skills.install(stage.to_str().unwrap(), false).unwrap();
 
-    let effective = skills.get("music-tag-cleanup").unwrap();
+    let effective = skills.get("album-cleanup").unwrap();
     assert_eq!(effective.summary.source, rv_core::SkillSourceKind::User);
     assert!(effective.body.contains("User body."));
-    let builtin = skills.get_builtin(" music-tag-cleanup ").unwrap();
+    let builtin = skills.get_builtin(" album-cleanup ").unwrap();
     assert_eq!(builtin.summary.source, rv_core::SkillSourceKind::Builtin);
     assert!(!builtin.summary.overridden);
     assert!(!builtin.body.contains("User body."));
@@ -3311,4 +3358,88 @@ fn portable_checkpoint_requires_the_tanstack_hash_and_strategy() {
         load_portable_checkpoint(&persistence, 7, strategy, &[changed]),
         Err(StaleCompactionCheckpoint)
     );
+}
+
+#[test]
+fn mcp_import_and_set_secret_share_validation_and_atomic_batch_uniqueness() {
+    let (db, secrets) = open_db();
+    let manager = McpManager::new(db, secrets, Arc::new(|_| {}), Arc::new(|_| {}));
+
+    // Unified parser supports snake_case keys (`mcp_servers`, `auth_kind`, `allow_insecure_http`,
+    // `tool_policy`) and `"bearer"` alias across both object and array shapes.
+    let imported = manager
+        .import_servers_from_json(
+            r#"{"mcp_servers":{"SnakeSrv":{"url":"https://example.com/mcp","auth_kind":"bearer","token":"tok-1","allow_insecure_http":false,"tool_policy":{"lookup":true}}}}"#,
+        )
+        .expect("snake_case import");
+    assert_eq!(imported.len(), 1);
+    assert_eq!(imported[0].name, "SnakeSrv");
+    assert_eq!(imported[0].auth_kind, McpAuthKind::Token);
+    assert!(imported[0].secret_configured);
+
+    // Invalid header name, CRLF/NUL header values, and clientSecret without clientId are rejected.
+    for bad_json in [
+        r#"{"mcpServers":{"BadHdr":{"url":"https://example.com/mcp","headers":{"Bad Name":"1"}}}}"#,
+        r#"{"mcpServers":{"BadCrLf":{"url":"https://example.com/mcp","headers":{"X-Api":"ok\r\nEvil: 1"}}}}"#,
+        r#"{"mcpServers":{"BadNul":{"url":"https://example.com/mcp","headers":{"X-Api":"ok\u0000x"}}}}"#,
+        r#"{"mcpServers":{"BadOauth":{"url":"https://example.com/mcp","authKind":"oauth","clientSecret":"sec"}}}"#,
+    ] {
+        let error = manager
+            .import_servers_from_json(bad_json)
+            .expect_err(bad_json);
+        assert_eq!(error.code, RpcErrorCode::InvalidArgument, "{bad_json}");
+    }
+
+    // Batch duplicate name AND normalized prefix collisions are rejected atomically (0 inserted).
+    let before_count = manager.list_servers().unwrap().len();
+    for colliding_batch in [
+        r#"[{"name":"FreshOne","url":"https://example.com/1"},{"name":"SnakeSrv","url":"https://example.com/2"}]"#,
+        r#"[{"name":"FreshTwo","url":"https://example.com/1"},{"name":"snakesrv","url":"https://example.com/2"}]"#,
+        r#"[{"name":"Alpha-One","url":"https://example.com/1"},{"name":"alpha_one","url":"https://example.com/2"}]"#,
+    ] {
+        let error = manager
+            .import_servers_from_json(colliding_batch)
+            .expect_err(colliding_batch);
+        assert_eq!(error.code, RpcErrorCode::AlreadyExists, "{colliding_batch}");
+        assert_eq!(
+            manager.list_servers().unwrap().len(),
+            before_count,
+            "atomic batch rejection must insert zero rows for {colliding_batch}"
+        );
+    }
+
+    // `set_secret` also rejects invalid header names and CRLF/NUL header values without partial writes.
+    let target = manager
+        .create_server(CreateMcpServerInput {
+            name: "SecretCheck".into(),
+            url: "https://example.com/check".into(),
+            enabled: Some(true),
+            tool_policy: None,
+            auth_kind: Some(McpAuthKind::Headers),
+            client_id: None,
+            allow_insecure_http: Some(false),
+            secret: None,
+        })
+        .unwrap();
+    for bad_headers in [
+        std::collections::BTreeMap::from([("Bad Name".to_owned(), "1".to_owned())]),
+        std::collections::BTreeMap::from([("X-Key".to_owned(), "v1\r\nX-Injected: 1".to_owned())]),
+        std::collections::BTreeMap::from([("X-Key".to_owned(), "v1\0v2".to_owned())]),
+    ] {
+        let error = manager
+            .set_secret(
+                target.id,
+                Some("should-not-write"),
+                Some(&bad_headers),
+                None,
+            )
+            .expect_err("invalid headers must fail");
+        assert_eq!(error.code, RpcErrorCode::InvalidArgument);
+        let refreshed = manager.get_server(target.id).unwrap();
+        assert!(
+            !refreshed.secret_configured,
+            "failed set_secret must not persist partial secrets"
+        );
+        assert!(refreshed.header_names.is_empty());
+    }
 }

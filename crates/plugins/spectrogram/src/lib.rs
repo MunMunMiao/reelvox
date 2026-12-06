@@ -1,10 +1,10 @@
 #![forbid(unsafe_code)]
 //! Offline Spek-style acoustic spectrogram analyzer and multi-track comparator plugin.
 
+use rv_ui_kit::components::MonoSwitch;
 use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::switch::Switch;
 use gpui_kit::{
     AnyElement, AnyView, App, AppContext, Context, Pixels, SharedString, WeakEntity, Window, px,
     size,
@@ -191,15 +191,23 @@ impl Plugin for Spectrogram {
 }
 
 impl SpectrogramView {
-    fn sample_db(&self, track_index: usize, lane: usize, time_sec: f64, hz: f32) -> Option<f32> {
+    fn sample_db(&self, track_index: usize, lane: usize, time_norm: f64, hz: f32) -> Option<f32> {
         let data = self.slots.get(track_index)?.data.as_deref()?;
         let mode = effective_channel_mode(&self.state.config, self.slots.len());
+        let time_norm = time_norm.clamp(0.0, 1.0);
+        let (time_sec, total) = match self.state.config.time_align {
+            SpectrogramTimeAlign::Normalized => (time_norm, Some(1.0)),
+            SpectrogramTimeAlign::Seconds => {
+                let aligned = self.aligned_duration().max(1.0e-9);
+                (time_norm * aligned, Some(aligned))
+            }
+        };
         data.sample_db(
             mode,
             lane,
             time_sec,
             hz,
-            Some(self.aligned_duration().max(1.0e-9)),
+            total,
             self.state.config.time_align,
         )
     }
@@ -208,10 +216,17 @@ impl SpectrogramView {
         let Some(hover) = self.hover else {
             return self.host.t("spectrogram.probe.idle", cx);
         };
-        let time = render::format_clock(hover.time_sec);
-        let freq = render::format_probe_hz(hover.hz);
         let config = &self.state.config;
         let compare = self.slots.len() >= 2;
+        let time = if compare
+            && matches!(config.compare_layout, CompareLayout::Diff)
+            && config.time_align == SpectrogramTimeAlign::Normalized
+        {
+            render::format_percent(hover.time_norm as f32)
+        } else {
+            render::format_clock(hover.time_sec)
+        };
+        let freq = render::format_probe_hz(hover.hz);
         if compare
             && matches!(
                 config.compare_layout,
@@ -219,8 +234,8 @@ impl SpectrogramView {
             )
         {
             let (track_a, track_b) = resolve_compare_pair(config, self.slots.len());
-            let db_a = self.sample_db(track_a, 0, hover.time_sec, hover.hz);
-            let db_b = self.sample_db(track_b, 0, hover.time_sec, hover.hz);
+            let db_a = self.sample_db(track_a, 0, hover.time_norm, hover.hz);
+            let db_b = self.sample_db(track_b, 0, hover.time_norm, hover.hz);
             let floor = config.floor_db as f32;
             let delta = db_a.unwrap_or(floor) - db_b.unwrap_or(floor);
             self.host.t_args(
@@ -238,7 +253,7 @@ impl SpectrogramView {
             let db = self.sample_db(
                 hover.track_index,
                 hover.lane_index,
-                hover.time_sec,
+                hover.time_norm,
                 hover.hz,
             );
             self.host.t_args(
@@ -277,7 +292,7 @@ impl SpectrogramView {
             ));
         }
         if !compact && let Some(slot) = self.slots.first() {
-            let specs = slot.specs(&self.host, cx);
+            let specs = slot.specs(self.state.config.show_diagnostics, &self.host, cx);
             if !specs.is_empty() {
                 parts.push(specs);
             }
@@ -286,6 +301,7 @@ impl SpectrogramView {
     }
 
     pub(crate) fn export_png(&mut self, cx: &mut Context<Self>) {
+        let show_diagnostics = self.state.config.show_diagnostics;
         let tracks: Vec<ExportTrackMeta> = self
             .slots
             .iter()
@@ -293,7 +309,7 @@ impl SpectrogramView {
                 let data = slot.data.clone()?;
                 Some(ExportTrackMeta {
                     title: slot.display_title(&self.host, cx),
-                    specs_line: slot.specs(&self.host, cx),
+                    specs_line: slot.specs(show_diagnostics, &self.host, cx),
                     data,
                 })
             })
@@ -757,7 +773,6 @@ impl SpectrogramView {
         let close_view = view.clone();
         analyzer_config_popover(
             format!("spectrogram-{}-config", self.tab_id),
-            format!("spectrogram-{}-config-btn", self.tab_id),
             self.host.t("spectrogram.config.title", cx),
             format!("spectrogram-{}-reset", self.tab_id),
             self.host.t("spectrogram.config.reset", cx),
@@ -794,7 +809,7 @@ where
     let trigger = MonoButton::new(SharedString::from(trigger_id), current_label)
         .size(MonoButtonSize::Xs)
         .build(&theme, cx);
-    let control = compact_select_end(trigger, options, theme, cx, move |value, cx| {
+    let control = compact_select_end(trigger, options, theme, move |value, cx| {
         let _ = view.update(cx, |this, cx| on_select(this, value, cx));
     });
     config_row(label, control, &theme, cx)
@@ -811,7 +826,8 @@ fn switch_row<F>(
 where
     F: Fn(bool, &mut Window, &mut App) + 'static,
 {
-    let switch = Switch::new(SharedString::from(id))
+    let switch = MonoSwitch::new(SharedString::from(id), theme)
+        .small()
         .checked(checked)
         .accessibility_label(SharedString::from(label.clone()))
         .on_click(move |checked: &bool, window, cx| on_change(*checked, window, cx));

@@ -82,6 +82,7 @@
   "mcp.form.oauth.clientSecret.placeholder": "Facultatif",
   "mcp.import.error.objectRequired": "{field} doit être un objet JSON.",
   "mcp.import.error.headerNotString": "L’en-tête {name} doit être une chaîne.",
+  "mcp.import.error.headerValueInvalid": "La valeur de l’en-tête {name} contient des caractères non valides.",
   "mcp.import.error.toolPolicyNotBoolean": "toolPolicy.{name} doit être un booléen.",
   "mcp.import.error.unknownAuthKind": "Valeur authKind inconnue.",
   "mcp.import.error.invalidJson": "JSON invalide",

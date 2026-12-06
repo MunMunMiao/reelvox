@@ -174,6 +174,8 @@ pub struct LoadedLyrics {
 #[serde(rename_all = "camelCase")]
 pub struct TrackLyricsSnapshot {
     pub track_id: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     pub container: String,
     pub codec: String,
     pub is_cue: bool,
@@ -1193,6 +1195,7 @@ fn load_track_lyrics_blocking(
 
     Ok(TrackLyricsSnapshot {
         track_id,
+        title: detail.row.title,
         container,
         codec,
         is_cue,
@@ -1286,6 +1289,7 @@ mod tests {
     fn snapshot(container: &str, codec: &str) -> TrackLyricsSnapshot {
         TrackLyricsSnapshot {
             track_id: 1,
+            title: None,
             container: container.to_owned(),
             codec: codec.to_owned(),
             is_cue: false,
@@ -1299,6 +1303,7 @@ mod tests {
     fn cue_snapshot() -> TrackLyricsSnapshot {
         TrackLyricsSnapshot {
             track_id: 2,
+            title: None,
             container: "flac".to_owned(),
             codec: "flac".to_owned(),
             is_cue: true,
@@ -2292,5 +2297,22 @@ mod tests {
                 .iter()
                 .any(|k| k == "LYRICS-ENG")
         );
+    }
+
+    #[tokio::test]
+    async fn load_track_lyrics_populates_track_title() {
+        let scratch = Scratch::new();
+        let wav = scratch.dir.path().join("titled.wav");
+        write_sine_wav(&wav, 8_000, 1_000);
+
+        let db = open_db();
+        let repo = LibraryRepository::new(db.clone());
+        let mut track = dummy_track(&path_to_string(&wav));
+        track.title = Some("Snapshot Title".to_owned());
+        let ids = repo.upsert_tracks(std::slice::from_ref(&track)).unwrap();
+        let track_id = ids.track_ids_by_key[&track.track_key];
+
+        let loaded = load_track_lyrics(&db, track_id).await.unwrap();
+        assert_eq!(loaded.title.as_deref(), Some("Snapshot Title"));
     }
 }

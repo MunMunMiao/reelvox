@@ -78,7 +78,7 @@ fn row_menu_has_no_organize_or_dedupe_entries(cx: &mut TestAppContext) {
         // Separators are unobserved, so only the menu padding and border may follow the last row.
         assert_eq!(
             menu.bounds().bottom() - last.bounds().bottom(),
-            rv_ui_kit::theme::metrics::SPACE_6 + px(1.)
+            rv_ui_kit::theme::metrics::SPACE_4 + px(1.)
         );
     })
     .unwrap();
@@ -366,6 +366,7 @@ fn formatters_match_the_electron_table() {
 #[gpui_kit::test]
 fn virtualized_rows_do_not_materialize_the_whole_page(cx: &mut TestAppContext) {
     let (window, view, state, _) = boot(cx, 720.0, 180.0);
+    cx.update(|cx| view.update(cx, |view, cx| view.set_auto_size(false, cx)));
     let ids = seed(&state, cx, 150);
     render(cx, window);
     cx.update_window(window, |_, window, _cx| {
@@ -435,6 +436,10 @@ fn virtualized_rows_do_not_materialize_the_whole_page(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn columns_sort_resize_reorder_and_picker(cx: &mut TestAppContext) {
     let (window, view, state, _) = boot(cx, 1100.0, 640.0);
+    cx.update(|cx| {
+        assert!(state.read(cx).auto_size_columns());
+        view.update(cx, |view, cx| view.set_auto_size(false, cx));
+    });
     let ids = seed(&state, cx, 2);
     cx.update(|cx| {
         state.update(cx, |state, cx| {
@@ -717,7 +722,7 @@ fn columns_sort_resize_reorder_and_picker(cx: &mut TestAppContext) {
             state.read(cx).visible_columns(),
             rv_core::CORE_COLUMN_IDS.as_slice()
         );
-        assert!(!state.read(cx).auto_size_columns());
+        assert!(state.read(cx).auto_size_columns());
         assert_eq!(
             view.read(cx).column_order,
             rv_core::CORE_COLUMN_IDS.to_vec()
@@ -3292,6 +3297,7 @@ fn external_drop_imports_into_the_active_worklist(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn column_order_resize_and_autofit_use_real_text(cx: &mut TestAppContext) {
     let (window, view, state, _) = boot(cx, 1100.0, 640.0);
+    cx.update(|cx| view.update(cx, |view, cx| view.set_auto_size(false, cx)));
     seed(&state, cx, 2);
     render(cx, window);
     let before = cx.update(|cx| state.read(cx).visible_columns().to_vec());
@@ -4387,6 +4393,7 @@ fn rtl_starts_at_the_right_scroll_edge(cx: &mut TestAppContext) {
     let ids = seed(&state, cx, 2);
     cx.update(|cx| {
         state.update(cx, |state, cx| {
+            state.set_auto_size_columns(false, cx);
             state.set_locale(Locale::Ar, cx);
             state.set_visible_columns(
                 vec![
@@ -5245,18 +5252,18 @@ fn menu_clicks_expose_accessibility_actions_and_invoke_once(cx: &mut TestAppCont
             gpui_kit::Role::MenuItemCheckBox,
             true,
         );
-        assert_eq!(window.find("col-menu-auto-size").checked(), Some(false));
+        assert_eq!(window.find("col-menu-auto-size").checked(), Some(true));
         let position = window.find("col-menu-auto-size").bounds().center();
         window.pointer_down(position, MouseButton::Left, cx);
-        assert!(!state.read(cx).auto_size_columns());
+        assert!(state.read(cx).auto_size_columns());
         window.pointer_up(position, MouseButton::Left, cx);
         assert!(
-            state.read(cx).auto_size_columns(),
+            !state.read(cx).auto_size_columns(),
             "one gesture must toggle exactly once"
         );
-        assert_eq!(window.find("col-menu-auto-size").checked(), Some(true));
+        assert_eq!(window.find("col-menu-auto-size").checked(), Some(false));
         window.click("col-menu-auto-size", cx);
-        assert!(!state.read(cx).auto_size_columns());
+        assert!(state.read(cx).auto_size_columns());
     })
     .unwrap();
 }
@@ -5405,7 +5412,7 @@ fn disabled_menu_items_are_inert_and_skipped_by_keyboard(cx: &mut TestAppContext
             assert!(window.try_find("column-header-context-menu").is_none());
             assert_eq!(state.read(cx).visible_columns(), rv_core::CORE_COLUMN_IDS);
             assert_eq!(view.read(cx).column_order, rv_core::CORE_COLUMN_IDS);
-            assert!(!state.read(cx).auto_size_columns());
+            assert!(state.read(cx).auto_size_columns());
             assert!(state.read(cx).column_widths().is_empty());
             assert!(state.read(cx).column_weights().is_empty());
         }
@@ -6141,6 +6148,7 @@ fn status_badges_display_without_opening_properties(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn cached_resolved_widths_skips_recompute_on_steady_renders_and_scrolls(cx: &mut TestAppContext) {
     let (window, view, state, _) = boot(cx, 1100.0, 640.0);
+    cx.update(|cx| view.update(cx, |view, cx| view.set_auto_size(false, cx)));
     let ids = cx.update(|cx| {
         state.update(cx, |state, cx| {
             let tracks = (1..=1050)
@@ -6246,6 +6254,7 @@ fn column_resize_drag_is_local_until_mouse_up(cx: &mut TestAppContext) {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let (window, view, state, _) = boot(cx, 1100.0, 640.0);
+    cx.update(|cx| view.update(cx, |view, cx| view.set_auto_size(false, cx)));
     seed(&state, cx, 5);
     render(cx, window);
 
@@ -6375,6 +6384,11 @@ fn pointer_click_hides_track_focus_ring_and_submenu_aligns_with_parent_row(
     cx.update_window(window, |_, window, cx| {
         window.click(format!("track-row-{}", ids[0]), cx);
         window.render_frame(cx);
+        window.hover(format!("track-row-{}", ids[0]), cx);
+        window.render_frame(cx);
+        let bounds = window.find(format!("track-row-{}", ids[0])).bounds().scale(window.scale_factor());
+        let theme = state.read(cx).mono_theme();
+        assert!(window.painted_quads().iter().any(|quad| quad.bounds == bounds && quad.background.as_solid() == Some(theme.bg_sel)), "hover must preserve the selected row tint");
         window.click_with_modifiers(
             format!("track-row-{}", ids[0]),
             gpui_kit::Modifiers {

@@ -1,9 +1,9 @@
 //! Single-cell editing for writable library rows.
 
-use rv_ui_kit::theme::metrics;
+use rv_ui_kit::components::{MonoInput, MonoInputSize};
 use std::collections::BTreeMap;
 
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
     App, AppContext, Context, Entity, EntityInputHandler, Focusable, InteractiveElement,
     IntoElement, KeyDownEvent, MouseButton, ParentElement, SharedString, Styled, Subscription,
@@ -55,7 +55,12 @@ impl InlineEdit {
 }
 
 impl EditPaint {
-    pub(super) fn render(&self, locale: Locale, table: Entity<TrackTableView>) -> impl IntoElement {
+    pub(super) fn render(
+        &self,
+        locale: Locale,
+        theme: rv_ui_kit::theme::MonoTheme,
+        table: Entity<TrackTableView>,
+    ) -> impl IntoElement {
         let input = self.input.clone();
         div()
             .w_full()
@@ -73,14 +78,14 @@ impl EditPaint {
                 }
             })
             .child(
-                Input::new(&self.input)
+                MonoInput::new(&self.input, theme)
+                    .size(MonoInputSize::Sm)
                     .id(SharedString::from(format!(
                         "track-inline-{}-{}",
                         self.column.as_str(),
                         self.track_id
                     )))
                     .w_full()
-                    .h(metrics::CONTROL_H_SM)
                     .disabled(self.saving)
                     .aria_label(SharedString::from(rv_i18n::column_label(
                         locale,

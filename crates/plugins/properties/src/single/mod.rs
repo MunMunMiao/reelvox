@@ -8,8 +8,8 @@ use super::state::{PropertiesMode, PropertiesTabState, SingleSubTab, TrackDraftV
 use crate::shared::{cover_art, encode_cover, read_cover_file, spawn_write};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{Disableable, LogicalStyledExt, TestSupportExt};
-use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::{Icon, Sizable};
+use gpui_kit::component::Icon;
+use gpui_kit::component::input::InputState;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     App, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle, IntoElement, ParentElement,
@@ -46,7 +46,7 @@ mod tags_view;
 #[cfg(feature = "test-support")]
 pub use fields::{compute_fields_delta, write_exported_cover};
 #[cfg(not(feature = "test-support"))]
-use fields::{compute_fields_delta, write_exported_cover};
+pub(super) use fields::{compute_fields_delta, write_exported_cover};
 use fields::{fields_from_detail, raw_texts_from_tags, split_raw_values};
 
 const STANDARD_KEYS: &[&str] = &[
@@ -425,7 +425,6 @@ impl Render for SingleView {
                 ],
                 sub,
                 theme,
-                cx,
                 move |target, cx| pane.update(cx, |this, cx| this.set_sub_tab(target, cx)),
             ))
             .when(dirty, |this| {

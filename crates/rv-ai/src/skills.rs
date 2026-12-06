@@ -1,8 +1,7 @@
 //! Built-in and user skills.
 //!
-//! Directory layout, frontmatter, and precedence follow
-//! `electron/backend/ai/skills-service.ts`. User skills override built-ins
-//! when a prompt is assembled. Symlinks are rejected.
+//! Built-in skills are compiled in from `assets/skills/`. User skills override
+//! built-ins when a prompt is assembled. Symlinks are rejected.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -35,44 +34,68 @@ pub fn builtin_skill_parse_count() -> usize {
     BUILTIN_PARSE_COUNT.load(Ordering::Acquire)
 }
 
+struct BuiltinResource {
+    path: &'static str,
+    bytes: &'static [u8],
+}
+
 struct BuiltinSkill {
     raw: &'static str,
     parsed: ParsedSkill,
+    resources: &'static [BuiltinResource],
 }
+
+const TAG_CONVENTIONS_RESOURCES: &[BuiltinResource] = &[
+    BuiltinResource {
+        path: "references/field-formats.md",
+        bytes: include_bytes!("../../../assets/skills/tag-conventions/references/field-formats.md"),
+    },
+    BuiltinResource {
+        path: "references/text-fidelity.md",
+        bytes: include_bytes!("../../../assets/skills/tag-conventions/references/text-fidelity.md"),
+    },
+];
 
 fn builtins() -> &'static [BuiltinSkill] {
     static BUILTINS: OnceLock<Vec<BuiltinSkill>> = OnceLock::new();
     BUILTINS.get_or_init(|| {
         [
-            r#"---
-name: music-tag-cleanup
-description: "Standardize track titles, artist names, feat. notation, disc/track numbering, and genres safely using undoable tag edits."
-compatibility: "Works across all lossless and lossy containers supported by TagLib."
----
-
-# Music Tag Cleanup Workflow
-
-1. Inspect candidate tracks using `search_tracks`, `get_tracks`, or `list_artist_variants` before mutating tags.
-2. Preserve original multi-value tags when appropriate; keep edits minimal and reversible.
-3. Group related edits cleanly with descriptive summaries via `update_tags` so the user can inspect diffs or run `undo_edit`."#,
-            r#"---
-name: cue-sheet-audit
-description: "Audit CUE sheet albums and subtracks for missing performers, titles, timing gaps, and image artwork constraints."
-compatibility: "Designed for CUE + FLAC/APE/WV/WAV album images."
----
-
-# CUE Sheet Audit Workflow
-
-1. Filter CUE subtracks via `get_tracks` and inspect embedded `cuePath`, `cueStartMs`, and `cueEndMs` fields.
-2. Remember CUE subtracks only support safe CUE-level tag keys and cannot carry per-subtrack embedded cover bytes.
-3. Report any missing files or malformed cue boundaries clearly before recommending edits."#,
+            (
+                include_str!("../../../assets/skills/album-cleanup/SKILL.md"),
+                &[][..],
+            ),
+            (
+                include_str!("../../../assets/skills/artist-normalization/SKILL.md"),
+                &[][..],
+            ),
+            (
+                include_str!("../../../assets/skills/import-new-music/SKILL.md"),
+                &[][..],
+            ),
+            (
+                include_str!("../../../assets/skills/library-health-check/SKILL.md"),
+                &[][..],
+            ),
+            (
+                include_str!("../../../assets/skills/metadata-lookup/SKILL.md"),
+                &[][..],
+            ),
+            (
+                include_str!("../../../assets/skills/tag-conventions/SKILL.md"),
+                TAG_CONVENTIONS_RESOURCES,
+            ),
+            (
+                include_str!("../../../assets/skills/transcode-for-device/SKILL.md"),
+                &[][..],
+            ),
         ]
         .into_iter()
-        .map(|raw| {
+        .map(|(raw, resources)| {
             BUILTIN_PARSE_COUNT.fetch_add(1, Ordering::AcqRel);
             BuiltinSkill {
                 raw,
                 parsed: parse_skill(raw).expect("valid bundled SKILL.md"),
+                resources,
             }
         })
         .collect()
@@ -91,7 +114,11 @@ impl BuiltinSkill {
             compatibility: self.parsed.compatibility.clone(),
             allowed_tools: self.parsed.allowed_tools.clone(),
             dir_path: None,
-            resources: Vec::new(),
+            resources: self
+                .resources
+                .iter()
+                .map(|resource| resource.path.to_owned())
+                .collect(),
             warnings: Vec::new(),
         }
     }
@@ -321,7 +348,7 @@ impl SkillsService {
     }
 
     pub fn install(&self, source_path: &str, overwrite: bool) -> ServiceResult<SkillSummary> {
-        let _mutation = SKILL_MUTATION.lock().expect("skill mutation");
+        let _mutation = crate::lock_unpoisoned(&SKILL_MUTATION, "skill mutation");
         let trimmed = source_path.trim();
         let abs = PathBuf::from(trimmed);
         if trimmed.is_empty() || !abs.exists() {
@@ -451,7 +478,7 @@ impl SkillsService {
     }
 
     pub fn remove(&self, name: &str) -> ServiceResult<()> {
-        let _mutation = SKILL_MUTATION.lock().expect("skill mutation");
+        let _mutation = crate::lock_unpoisoned(&SKILL_MUTATION, "skill mutation");
         let clean = name.trim();
         if !name_ok(clean) {
             return Err(ServiceError::new(
@@ -476,7 +503,7 @@ impl SkillsService {
     }
 
     pub fn set_enabled(&self, name: &str, enabled: bool) -> ServiceResult<SkillSummary> {
-        let _mutation = SKILL_MUTATION.lock().expect("skill mutation");
+        let _mutation = crate::lock_unpoisoned(&SKILL_MUTATION, "skill mutation");
         let clean = name.trim();
         if !self.list()?.iter().any(|item| item.name == clean) {
             return Err(ServiceError::new(
@@ -629,7 +656,7 @@ impl SkillsService {
                             get_allowed_skill_detail(&service, only_owned.as_deref(), &name)?;
                         let activated = activated
                             .as_ref()
-                            .map(|active| active.lock().expect("activated skills"));
+                            .map(|active| crate::lock_unpoisoned(active, "activated skills"));
                         if activated
                             .as_ref()
                             .is_some_and(|active| active.contains(&name))
@@ -702,10 +729,7 @@ impl SkillsService {
                     }
                     let content = match detail.summary.source {
                         SkillSourceKind::User => read_resource(&service.user_dir, &name, &rel),
-                        SkillSourceKind::Builtin => Err(ServiceError::new(
-                            RpcErrorCode::NotFound,
-                            "Skill resource was not found",
-                        )),
+                        SkillSourceKind::Builtin => read_builtin_resource(&name, &rel),
                     }
                     .map_err(|error| ToolExecutionError::other(error.message().to_owned()))?;
                     if structured {
@@ -914,21 +938,22 @@ fn load_cached_user_skill(
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let modified = meta.modified().ok();
     let len = meta.len();
-    if modified.is_some()
-        && let Ok(guard) = cache.lock()
-        && let Some(hit) = guard.get(skill_md)
-        && hit.modified == modified
-        && hit.len == len
-    {
-        let issues = hit
-            .issues
-            .iter()
-            .map(|(target, message)| SkillIssue {
-                target: target.clone(),
-                message: message.clone(),
-            })
-            .collect();
-        return Ok(Some((hit.parsed.clone(), issues, hit.raw_markdown.clone())));
+    if modified.is_some() {
+        let guard = crate::lock_unpoisoned(cache, "user skill cache");
+        if let Some(hit) = guard.get(skill_md)
+            && hit.modified == modified
+            && hit.len == len
+        {
+            let issues = hit
+                .issues
+                .iter()
+                .map(|(target, message)| SkillIssue {
+                    target: target.clone(),
+                    message: message.clone(),
+                })
+                .collect();
+            return Ok(Some((hit.parsed.clone(), issues, hit.raw_markdown.clone())));
+        }
     }
     let raw = fs::read_to_string(skill_md)
         .map_err(|error| ServiceError::new(RpcErrorCode::IoError, error.to_string()))?;
@@ -936,7 +961,8 @@ fn load_cached_user_skill(
         return Ok(None);
     };
     let issues = validate_skill(&parsed);
-    if let Ok(mut guard) = cache.lock() {
+    {
+        let mut guard = crate::lock_unpoisoned(cache, "user skill cache");
         if guard.len() >= 256 {
             guard.clear();
         }
@@ -1389,24 +1415,37 @@ fn skill_scripts(summary: &SkillSummary) -> Vec<Value> {
         .collect()
 }
 
-fn read_resource(user_dir: &Path, name: &str, rel: &str) -> ServiceResult<Vec<u8>> {
+fn validate_resource_rel_path(name: &str, rel: &str) -> ServiceResult<()> {
     use std::path::Component;
 
     let mut components = Path::new(rel).components().peekable();
     if !name_ok(name)
         || rel.contains(['\0', '\\'])
         || components.peek().is_none()
-        || components
-            .clone()
-            .any(|component| !matches!(component, Component::Normal(_)))
+        || components.any(|component| !matches!(component, Component::Normal(_)))
     {
         return Err(ServiceError::new(
             RpcErrorCode::InvalidArgument,
             "Invalid skill resource path",
         ));
     }
+    Ok(())
+}
+
+fn read_builtin_resource(name: &str, rel: &str) -> ServiceResult<Vec<u8>> {
+    validate_resource_rel_path(name, rel)?;
+    builtins()
+        .iter()
+        .find(|skill| skill.parsed.name == name)
+        .and_then(|skill| skill.resources.iter().find(|resource| resource.path == rel))
+        .map(|resource| resource.bytes.to_vec())
+        .ok_or_else(|| ServiceError::new(RpcErrorCode::NotFound, "Skill resource was not found"))
+}
+
+fn read_resource(user_dir: &Path, name: &str, rel: &str) -> ServiceResult<Vec<u8>> {
+    validate_resource_rel_path(name, rel)?;
     let mut candidate = user_dir.join(name);
-    for component in components {
+    for component in Path::new(rel).components() {
         candidate.push(component.as_os_str());
         if fs::symlink_metadata(&candidate).is_ok_and(|meta| meta.file_type().is_symlink()) {
             return Err(ServiceError::new(
@@ -1647,7 +1686,7 @@ Body.
 
         let first_list = svc.list().unwrap();
         let count_after_first = builtin_skill_parse_count();
-        assert_eq!(count_after_first, 2);
+        assert_eq!(count_after_first, 7);
 
         for _ in 0..50 {
             assert_eq!(svc.list().unwrap(), first_list);
@@ -1670,8 +1709,123 @@ Body.
         }
         assert_eq!(builtin_skill_parse_count(), count_after_first);
 
-        let detail = svc.get("cue-sheet-audit").unwrap();
-        assert_eq!(detail.summary.name, "cue-sheet-audit");
-        assert!(detail.raw_markdown.contains("name: cue-sheet-audit"));
+        let detail = svc.get("tag-conventions").unwrap();
+        assert_eq!(detail.summary.name, "tag-conventions");
+        assert!(detail.raw_markdown.contains("name: tag-conventions"));
+        assert_eq!(
+            detail.summary.resources,
+            ["references/field-formats.md", "references/text-fidelity.md"]
+        );
+    }
+
+    #[tokio::test]
+    async fn builtin_skill_resources_enforce_path_confinement_and_read_both_modes() {
+        assert_eq!(
+            read_builtin_resource("tag-conventions", "../SKILL.md")
+                .unwrap_err()
+                .code,
+            RpcErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            read_builtin_resource("tag-conventions", "./references/field-formats.md")
+                .unwrap_err()
+                .code,
+            RpcErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            read_builtin_resource("tag-conventions", "/etc/passwd")
+                .unwrap_err()
+                .code,
+            RpcErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            read_builtin_resource("tag-conventions", "references\\field-formats.md")
+                .unwrap_err()
+                .code,
+            RpcErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            read_builtin_resource("tag-conventions", "references/a\0b.md")
+                .unwrap_err()
+                .code,
+            RpcErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            read_builtin_resource("tag-conventions", "references/missing.md")
+                .unwrap_err()
+                .code,
+            RpcErrorCode::NotFound
+        );
+        let raw = read_builtin_resource("tag-conventions", "references/field-formats.md").unwrap();
+        assert!(String::from_utf8(raw).unwrap().contains("# Field formats"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = LibraryDatabase::open(dir.path().join("skills.sqlite")).unwrap();
+        let svc = SkillsService::new(db, dir.path());
+
+        let unstructured = svc.tools(None).unwrap();
+        let plain = unstructured[1]
+            .run(json!({"skill": "tag-conventions", "path": "references/text-fidelity.md"}))
+            .await
+            .unwrap();
+        assert!(plain.as_text().unwrap().contains("# Text fidelity"));
+        assert!(
+            unstructured[1]
+                .run(json!({"skill": "tag-conventions", "path": "../SKILL.md"}))
+                .await
+                .is_err()
+        );
+        assert!(
+            unstructured[1]
+                .run(json!({"skill": "tag-conventions", "path": "references/missing.md"}))
+                .await
+                .is_err()
+        );
+
+        let structured = svc.agent_integration(None, ProviderKind::Openai).unwrap();
+        let loaded = structured.tools[0]
+            .run(json!({"name": "tag-conventions"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            loaded.as_json().unwrap()["resources"],
+            json!(["references/field-formats.md", "references/text-fidelity.md"])
+        );
+        let res = structured.tools[1]
+            .run(json!({"skill": "tag-conventions", "path": "references/field-formats.md"}))
+            .await
+            .unwrap();
+        let res_json = res.as_json().unwrap();
+        assert_eq!(res_json["skill"], "tag-conventions");
+        assert_eq!(res_json["path"], "references/field-formats.md");
+        assert_eq!(res_json["encoding"], "utf8");
+        assert!(
+            res_json["content"]
+                .as_str()
+                .unwrap()
+                .contains("# Field formats")
+        );
+        assert!(
+            structured.tools[1]
+                .run(json!({"skill": "tag-conventions", "path": "references/../SKILL.md"}))
+                .await
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn skill_mutation_mutex_recovers_after_poison() {
+        let _ = std::thread::spawn(|| {
+            let _guard = SKILL_MUTATION.lock().unwrap();
+            panic!("poison skill mutation");
+        })
+        .join();
+        let dir = tempfile::tempdir().unwrap();
+        let db = LibraryDatabase::open(dir.path().join("skills.sqlite")).unwrap();
+        let svc = SkillsService::new(db, dir.path());
+        let summary = svc.set_enabled("album-cleanup", false).unwrap();
+        assert!(!summary.enabled);
+        let restored = svc.set_enabled("album-cleanup", true).unwrap();
+        assert!(restored.enabled);
     }
 }

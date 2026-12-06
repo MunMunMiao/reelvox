@@ -1,5 +1,6 @@
 //! Raw tag list section.
 use rv_ui_kit::components::MonoButton;
+use rv_ui_kit::components::{MonoInput, MonoInputSize};
 
 use super::*;
 use crate::view_mode;
@@ -73,9 +74,9 @@ impl SingleView {
                             .child(key.clone()),
                     )
                     .children(input.map(|input| {
-                        Input::new(&input)
+                        MonoInput::new(&input, theme)
+                            .size(MonoInputSize::Sm)
                             .id(SharedString::from(format!("track-raw-{tab_id}-{key}")))
-                            .h(metrics::CONTROL_H_MD)
                             .disabled(disabled)
                             .font_family(rv_ui_kit::theme::mono_font_family(cx))
                             .aria_label(SharedString::from(label.clone()))
@@ -106,18 +107,18 @@ impl SingleView {
                     .items_center()
                     .gap_2()
                     .child(
-                        Input::new(&self.new_key)
+                        MonoInput::new(&self.new_key, theme)
+                            .size(MonoInputSize::Sm)
                             .id(SharedString::from(format!("track-new-key-{tab_id}")))
-                            .h(metrics::CONTROL_H_MD)
                             .font_family(rv_ui_kit::theme::mono_font_family(cx))
                             .aria_label(SharedString::from(
                                 self.host.t("inspector.tags.newKey", cx),
                             )),
                     )
                     .child(
-                        Input::new(&self.new_value)
+                        MonoInput::new(&self.new_value, theme)
+                            .size(MonoInputSize::Sm)
                             .id(SharedString::from(format!("track-new-value-{tab_id}")))
-                            .h(metrics::CONTROL_H_MD)
                             .font_family(rv_ui_kit::theme::mono_font_family(cx))
                             .aria_label(SharedString::from(
                                 self.host.t("inspector.tags.valuePlaceholder", cx),

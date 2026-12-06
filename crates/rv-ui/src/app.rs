@@ -50,7 +50,7 @@ impl RightDrawerView {
     }
 }
 
-/// Isolated workspace stage with the docks, titlebar, tabs, and track table.
+/// Isolated workspace stage with the docks, tabs, and track table.
 ///
 /// Keeping dock panels and the flex center column inside this child view ensures
 /// `AppRootView` keeps identical outer layout bounds during dock resize drags so
@@ -324,6 +324,7 @@ impl AppRootView {
                 close_auxiliary_windows(cx);
                 cx.quit();
             }
+            cx.notify();
         });
         let _bounds_watch = cx.observe_window_bounds(window, Self::queue_geometry_save);
         let _display_watch = cx.observe_window_display(window, Self::queue_geometry_save);
@@ -546,7 +547,6 @@ impl Render for WorkspaceStageView {
                             .h_full()
                             .flex()
                             .flex_col()
-                            .child(TopTitlebar::new(self.state.clone()))
                             .child(self.tabs.clone())
                             .child(
                                 div()
@@ -764,6 +764,7 @@ impl Render for AppRootView {
                 let this = this.child(crate::menu::in_window_menu(window, cx));
                 this
             })
+            .child(TopTitlebar::new(self.state.clone()))
             .child(self.stage.clone())
             .child(self.footer.clone())
             .child(self.command.clone())

@@ -40,7 +40,6 @@ pub fn segmented_tabs_control<T: Copy + PartialEq + 'static, const N: usize>(
     options: [(&'static str, String, T); N],
     selected: T,
     theme: &MonoTheme,
-    cx: &App,
     select: impl Fn(T, &mut App) + 'static,
 ) -> AnyElement {
     segmented_tabs_with_icons(
@@ -48,7 +47,6 @@ pub fn segmented_tabs_control<T: Copy + PartialEq + 'static, const N: usize>(
         options.map(|(id, label, value)| (id, label, value, None)),
         selected,
         theme,
-        cx,
         select,
     )
 }
@@ -58,7 +56,6 @@ pub fn segmented_tabs_with_icons<T: Copy + PartialEq + 'static, const N: usize>(
     options: [(&'static str, String, T, Option<IconName>); N],
     selected: T,
     theme: &MonoTheme,
-    _cx: &App,
     select: impl Fn(T, &mut App) + 'static,
 ) -> AnyElement {
     let selected_index = options
@@ -66,7 +63,7 @@ pub fn segmented_tabs_with_icons<T: Copy + PartialEq + 'static, const N: usize>(
         .position(|(_, _, value, _)| *value == selected);
     MonoSegmentedTabs::new(id, *theme)
         .accessibility_label(label)
-        .size(MonoButtonSize::Sm)
+        .size(MonoButtonSize::Md)
         .when_some(selected_index, |tabs, index| tabs.selected_index(index))
         .tabs(options.iter().map(|(id, label, _, icon)| {
             let tab = MonoSegmentedTab::new(label.clone()).id(*id);
@@ -114,6 +111,7 @@ pub fn settings_entity_row(
         .border_b(px(1.))
         .border_color(theme.border)
         .aria_label(title.clone())
+        .when(!selected, |row| row.hover(|style| style.bg(theme.bg_hover)))
         .when_some(icon, |row, icon| {
             row.px_4().min_h(ICON_ROW_MIN_H).child(
                 div()
@@ -142,9 +140,6 @@ pub fn settings_entity_row(
                 .rounded(px(theme.radius_sm))
                 .px_1()
                 .py_0p5()
-                .when(!selected, |this| {
-                    this.hover(|style| style.bg(theme.bg_hover))
-                })
                 .flex()
                 .flex_col()
                 .when(rtl, |this| this.items_end().text_right())

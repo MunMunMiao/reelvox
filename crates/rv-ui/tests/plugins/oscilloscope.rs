@@ -1,9 +1,10 @@
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{AnyWindowHandle, AppContext, Entity, SharedString, TestAppContext, px, size};
-use rv_audio::TapPoint;
 use rv_audio::analysis::ChannelMode;
+use rv_audio::{PlayerStateSnapshot, PlayerStatus, TapPoint};
 use rv_core::DockZoneId;
 use rv_i18n::Locale;
+use rv_plugin_api::realtime::STARTUP_PUMP_FRAMES;
 use rv_plugin_api::{decode_state, encode_state};
 use rv_plugin_oscilloscope::test_support::{
     OscilloscopeState, OscilloscopeView, ScopeLineWidth, ScopeViewMode,
@@ -293,4 +294,56 @@ fn oscilloscope_split_six_channel_fits_rtl_and_narrow_pane(cx: &mut TestAppConte
         })
         .expect("workbench");
     }
+}
+
+#[gpui_kit::test]
+fn player_changed_arms_startup_pump_frames_then_settles(cx: &mut TestAppContext) {
+    let boot: Boot = boot(cx);
+    let tab = open_default_tab(cx, &boot.state);
+    let (window, pane) = open_pane::<OscilloscopeView>(cx, &boot.state, &tab);
+    render(cx, window);
+
+    // Idle with empty tap settles immediately.
+    assert!(
+        !cx.update(|cx| pane.update(cx, |view, cx| view.step_for_test(cx))),
+        "idle scope with empty tap should be settled"
+    );
+
+    // Playback starting arms STARTUP_PUMP_FRAMES so the first audio blocks are not missed.
+    // Flush `PlayerChanged` in the first update, then step all pump frames in one update so
+    // implicit GPUI redraws from `cx.notify()` do not double-consume frames between iterations.
+    cx.update(|cx| {
+        boot.state.update(cx, |state, cx| {
+            state.set_playback_preview(
+                PlayerStateSnapshot {
+                    track_id: Some(1),
+                    status: PlayerStatus::Playing,
+                    title: "Starting".to_owned(),
+                    ..Default::default()
+                },
+                None,
+                cx,
+            );
+        });
+    });
+    cx.update(|cx| {
+        pane.update(cx, |view, cx| {
+            let mut pumped = 0u8;
+            while view.step_for_test(cx) {
+                pumped += 1;
+                assert!(
+                    pumped <= STARTUP_PUMP_FRAMES,
+                    "startup pump must settle within STARTUP_PUMP_FRAMES"
+                );
+            }
+            assert!(
+                pumped >= 1,
+                "PlayerChanged must arm startup pump frames even with an empty tap"
+            );
+            assert!(
+                !view.step_for_test(cx),
+                "pump stays settled once startup frames elapse with no audio"
+            );
+        });
+    });
 }

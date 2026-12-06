@@ -1,4 +1,5 @@
 use super::*;
+use rv_ui_kit::components::MonoSwitch;
 use rv_ui_kit::theme::metrics;
 
 /// Width of the skills list pane.
@@ -105,20 +106,23 @@ pub(super) fn list_pane(
                     .items_center()
                     .gap_1()
                     .child(
-                        Switch::new(SharedString::from(format!("skill-toggle-{slug}-{name}")))
-                            .checked(enabled)
-                            .disabled(view.skills.mutation_pending || view.skills.list_loading)
-                            .accessibility_label(format!(
-                                "{} {}",
-                                text("skills.enabled.toggle"),
-                                skill.name
-                            ))
-                            .on_click({
-                                let name = name.clone();
-                                cx.listener(move |this, checked, _window, cx| {
-                                    set_enabled(this, &name, *checked, cx)
-                                })
-                            }),
+                        MonoSwitch::new(
+                            SharedString::from(format!("skill-toggle-{slug}-{name}")),
+                            *theme,
+                        )
+                        .checked(enabled)
+                        .disabled(view.skills.mutation_pending || view.skills.list_loading)
+                        .accessibility_label(format!(
+                            "{} {}",
+                            text("skills.enabled.toggle"),
+                            skill.name
+                        ))
+                        .on_click({
+                            let name = name.clone();
+                            cx.listener(move |this, checked, _window, cx| {
+                                set_enabled(this, &name, *checked, cx)
+                            })
+                        }),
                     )
                     .child(
                         Icon::new(if gpui_kit::base::LayoutDirection::global(cx).is_rtl() {

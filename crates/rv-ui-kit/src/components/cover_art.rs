@@ -160,43 +160,48 @@ impl RenderOnce for CoverArt {
             .read(cx)
             .clone();
         let focus_ring = self.theme.focus;
-        frame
-            .child(
-                MonoButton::bare(id)
-                    .build_base(&self.theme)
-                    .track_focus(&focus)
-                    .size_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(radius))
-                    .border_1()
-                    .border_color(gpui_kit::transparent_black())
-                    .focus_visible(move |style| style.border_color(focus_ring))
-                    .role(gpui_kit::Role::Button)
-                    .disabled(!enabled)
-                    .accessibility_label(label)
-                    .hover(|style| style.bg(self.theme.bg_hover))
-                    .child(body)
-                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                        // Do not focus the cover button on pointer clicks so no accent border
-                        // appears around footer/gallery artwork when opening or closing previews.
-                        window.prevent_default();
+        MonoButton::bare(id)
+            .build_base(&self.theme)
+            .track_focus(&focus)
+            .w(px(side))
+            .h(px(side))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(radius))
+            .overflow_hidden()
+            .bg(self.theme.bg_subtle)
+            .text_color(self.theme.fg_3)
+            .border_1()
+            .border_color(self.theme.border)
+            .focus_visible(move |style| style.border_color(focus_ring))
+            .role(gpui_kit::Role::Button)
+            .disabled(!enabled)
+            .accessibility_label(label)
+            .hover(|style| {
+                style
+                    .bg(self.theme.bg_hover)
+                    .border_color(self.theme.border_strong)
+            })
+            .child(body)
+            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                // Do not focus the cover button on pointer clicks so no accent border
+                // appears around footer/gallery artwork when opening or closing previews.
+                window.prevent_default();
+                cx.stop_propagation();
+            })
+            .when(enabled, |button| {
+                let click_preview = Rc::clone(&open_preview);
+                button
+                    .on_click(move |_, window, cx| {
                         cx.stop_propagation();
+                        click_preview(window, cx);
                     })
-                    .when(enabled, |button| {
-                        let click_preview = Rc::clone(&open_preview);
-                        button
-                            .on_click(move |_, window, cx| {
-                                cx.stop_propagation();
-                                click_preview(window, cx);
-                            })
-                            .on_a11y_action(
-                                gpui_kit::accesskit::Action::Click,
-                                move |_, window, cx| open_preview(window, cx),
-                            )
-                    }),
-            )
+                    .on_a11y_action(gpui_kit::accesskit::Action::Click, move |_, window, cx| {
+                        open_preview(window, cx)
+                    })
+            })
             .into_any_element()
     }
 }

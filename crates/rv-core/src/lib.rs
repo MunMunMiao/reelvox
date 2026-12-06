@@ -215,8 +215,23 @@ mod contract_tests {
     }
 
     #[test]
+    fn library_auto_size_default_preserves_legacy_wire_settings() {
+        let settings = AppSettings::default();
+        let mut json = serde_json::to_value(&settings).unwrap();
+        assert_eq!(json["library"]["autoSizeColumns"], true);
+        json["library"]
+            .as_object_mut()
+            .unwrap()
+            .remove("autoSizeColumns");
+        let legacy: AppSettings = serde_json::from_value(json).unwrap();
+        assert!(!legacy.library.auto_size_columns);
+        assert_eq!(legacy.library.columns, settings.library.columns);
+    }
+
+    #[test]
     fn defaults_match_typescript() {
         let settings = AppSettings::default();
+        assert!(settings.library.auto_size_columns);
         assert_eq!(settings.locale, Locale::EnUs);
         assert!((settings.playback.volume - 1.0).abs() < f64::EPSILON);
         assert!(settings.playback.transcode_fallback);

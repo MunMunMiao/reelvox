@@ -86,6 +86,61 @@ pub(in crate::settings) fn update_server(
     cx.notify();
 }
 
+pub(super) fn set_tool_enabled(
+    view: &mut McpPage,
+    id: i64,
+    tool: &str,
+    enabled: bool,
+    cx: &mut Context<McpPage>,
+) {
+    if view.mcp.selected != Some(id) || !view.mcp.tools_editable(id, cx) || view.mcp.busy(id, cx) {
+        return;
+    }
+    let app = view.host.services().app(cx);
+    let generation = view.mcp.generation;
+    let tool = tool.to_owned();
+    view.mcp.saving = true;
+    blocking_rpc(
+        &view.host,
+        cx,
+        true,
+        move || {
+            let servers = app.mcp_list()?;
+            let Some(server) = servers.into_iter().find(|server| server.id == id) else {
+                return Err(RpcErrorPayload::new(
+                    rv_core::RpcErrorCode::NotFound,
+                    "MCP server not found",
+                    None,
+                ));
+            };
+            let mut policy = server.tool_policy;
+            policy.insert(tool, enabled);
+            app.mcp_update(UpdateMcpServerInput {
+                tool_policy: Some(policy),
+                ..empty_update(id)
+            })
+        },
+        move |view, result, cx| {
+            view.mcp.saving = false;
+            if result.is_ok() {
+                view.host.services().bump_ai_catalog(cx);
+                reload(view, cx);
+            }
+            if view.mcp.generation == generation {
+                view.mcp.card_error = result.err().map(|error| {
+                    if error.code == rv_core::RpcErrorCode::NotFound {
+                        view.host.t("mcp.error.not-found", cx)
+                    } else {
+                        error.to_string()
+                    }
+                });
+            }
+            cx.notify();
+        },
+    );
+    cx.notify();
+}
+
 pub(in crate::settings) fn save_server(
     view: &mut McpPage,
     state: &PluginHost,

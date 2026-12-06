@@ -82,6 +82,7 @@
   "mcp.form.oauth.clientSecret.placeholder": "可选",
   "mcp.import.error.objectRequired": "{field} 必须是 JSON 对象。",
   "mcp.import.error.headerNotString": "请求头 {name} 必须是字符串。",
+  "mcp.import.error.headerValueInvalid": "请求头 {name} 包含无效控制字符。",
   "mcp.import.error.toolPolicyNotBoolean": "toolPolicy.{name} 必须是布尔值。",
   "mcp.import.error.unknownAuthKind": "未知的 authKind。",
   "mcp.import.error.invalidJson": "JSON 无效",

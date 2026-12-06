@@ -118,8 +118,9 @@ fn cover_cache_hit_miss_invalidate_and_corrupt_meta() {
             .is_err()
     );
 
-    let expected_version = cover_hash(&png)[..16].to_owned();
-    assert_eq!(expected_version, "c399fa2719bb5495");
+    let expected_version = cover_hash(&png);
+    assert_eq!(expected_version.len(), 64);
+    assert!(expected_version.starts_with("c399fa2719bb5495"));
     let first = cache.get_cover(10, &flac, 123, 456).unwrap().unwrap();
     assert!(!first.cached);
     assert_eq!(first.bytes, png);
@@ -277,7 +278,7 @@ fn cover_cache_bounds_entries_and_bytes_with_lru_and_deduplicates_hashes() {
     // Prime disk entry for track 20, then clear in-memory LRU via a fresh CoverCache handle.
     edge_cache.get_cover(20, &f1, 10, 1).unwrap().unwrap();
     let reopened = CoverCache::with_limits(dir.path().join("edge-cases"), 8, 1024 * 1024);
-    let hint = h1[..16].to_owned();
+    let hint = h1.clone();
     let leader_op = Arc::new(InFlightOp::new());
     reopened
         .lock_state()
@@ -353,7 +354,7 @@ fn get_cover_file_with_hash_disk_hit_skips_loading_bytes_into_memory() {
     let entry = cache_dir.join("cover-7-42-100");
     fs::create_dir_all(&entry).unwrap();
     let bytes = vec![0xAB_u8; 4096];
-    let version = cover_hash(&bytes)[..16].to_owned();
+    let version = cover_hash(&bytes);
     fs::write(entry.join("original"), &bytes).unwrap();
     fs::write(
         entry.join("meta.json"),
@@ -399,7 +400,7 @@ fn seed_cover_entries(cache: &CoverCache, tracks: i64) {
             meta_modified: None,
             bin_len: 1,
         };
-        let version = format!("{track_id:016x}");
+        let version = format!("{track_id:064x}");
         let payload = CoverPayload::Owned(vec![1, 2, 3]);
         let _ = state.insert_and_collect_evictions(
             &cache.inner.dir,
@@ -445,4 +446,42 @@ fn cover_entry_directory_names_carry_the_track_id() {
     assert_eq!(CoverKey::track_id_of_dir("cover-42"), None);
     assert_eq!(CoverKey::track_id_of_dir("covers-42-1-2"), None);
     assert_eq!(CoverKey::track_id_of_dir(".tmp-cover-42-1-2"), None);
+}
+
+#[test]
+fn cover_cache_reads_legacy_16_hex_meta_and_ignores_short_hash_hints() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache_dir = dir.path().join("legacy-covers");
+    let audio = dir.path().join("stub.bin");
+    fs::write(&audio, b"stub").unwrap();
+    let entry = cache_dir.join("cover-9-12-34");
+    fs::create_dir_all(&entry).unwrap();
+    let bytes = vec![0x5Au8; 256];
+    let legacy_version = cover_hash(&bytes)[..16].to_owned();
+    fs::write(entry.join("original"), &bytes).unwrap();
+    fs::write(
+        entry.join("meta.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "version": legacy_version,
+            "mime": "image/png",
+            "sizeBytes": bytes.len(),
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let cache = CoverCache::with_limits(&cache_dir, 8, 1024 * 1024);
+    let hit = cache
+        .get_cover_with_hash(9, &audio, 12, 34, Some(&legacy_version))
+        .unwrap()
+        .expect("legacy 16-hex on-disk entry should remain readable");
+    assert!(hit.cached);
+    assert_eq!(hit.version, legacy_version);
+    assert_eq!(hit.bytes, bytes);
+
+    // A short (< 64 hex) hint must NOT coalesce across tracks via `hash_blobs`.
+    let short_hit_err = cache.get_cover_with_hash(10, &audio, 12, 34, Some(&legacy_version));
+    // Track 10 has no disk entry and `stub.bin` is not a real audio file, so bypassing the
+    // short hint reaches TagLib extraction rather than silently cloning Track 9's bytes.
+    assert!(short_hit_err.is_err());
 }

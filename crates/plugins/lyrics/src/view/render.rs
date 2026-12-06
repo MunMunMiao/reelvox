@@ -3,11 +3,11 @@
 //! A child module of the `view` module, so the render helpers read the view's state and
 //! call its actions without widening field visibility.
 
+use rv_ui_kit::components::MonoSwitch;
 use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{Disableable as _, LogicalStyledExt as _};
-use gpui_kit::component::switch::Switch;
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, Context, SharedString, Window, div, px};
 use rv_audio::PlayerStatus;
@@ -39,12 +39,11 @@ impl LyricsView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let title = if self.state.follow {
-            let label = if self.track_title.trim().is_empty() {
+            if self.track_title.trim().is_empty() {
                 self.host.t("lyrics.tab.following", cx)
             } else {
                 self.track_title.clone()
-            };
-            format!("\u{266A} {label}")
+            }
         } else if self.track_title.trim().is_empty() {
             self.host.t("lyrics.untitledTrack", cx)
         } else {
@@ -56,6 +55,13 @@ impl LyricsView {
             .flex_row_dir(cx)
             .items_center()
             .gap(metrics::SPACE_6)
+            .when(self.state.follow, |left| {
+                left.child(
+                    gpui_kit::component::Icon::new(IconName::Music)
+                        .size(metrics::ICON_SIZE_SM)
+                        .text_color(theme.fg_3),
+                )
+            })
             .child(
                 div()
                     .min_w(px(0.))
@@ -111,7 +117,7 @@ impl LyricsView {
             .variant(MonoButtonVariant::Secondary)
             .size(MonoButtonSize::Xs)
             .build(theme, cx)
-            .disabled(!can_edit)
+            .disabled(!can_edit || (editing && self.saving))
             .on_click(cx.listener(|view, _, _window, cx| {
                 if view.state.mode == LyricsMode::Edit {
                     view.header_done(cx);
@@ -125,9 +131,10 @@ impl LyricsView {
             IconName::Settings,
             self.host.t("lyrics.header.config", cx),
         )
-        .variant(MonoButtonVariant::Ghost)
         .size(MonoButtonSize::Xs)
-        .build(theme, cx)
+        .active_toggle(self.config_open)
+        .build_base(theme)
+        .aria_expanded(self.config_open)
         .on_click(cx.listener(|view, _, _, cx| {
             view.config_open = !view.config_open;
             cx.notify();
@@ -138,7 +145,6 @@ impl LyricsView {
             .open(self.config_open)
             .trigger(config_trigger)
             .align(PopoverAlign::End)
-            .prefer_above(true)
             .w(CONFIG_POPOVER_W)
             .max_height(CONFIG_POPOVER_MAX_H)
             .on_close(move |_, cx| {
@@ -212,7 +218,7 @@ impl LyricsView {
         let font_entity = entity.clone();
         rows.push(config_row(
             self.host.t("lyrics.config.fontSize", cx),
-            compact_select_end(font_trigger, font_options, *theme, cx, move |value, cx| {
+            compact_select_end(font_trigger, font_options, *theme, move |value, cx| {
                 font_entity.update(cx, |view, cx| {
                     view.edit_config(cx, |config| config.font_size = value);
                 });
@@ -241,17 +247,11 @@ impl LyricsView {
         let align_entity = entity.clone();
         rows.push(config_row(
             self.host.t("lyrics.config.align", cx),
-            compact_select_end(
-                align_trigger,
-                align_options,
-                *theme,
-                cx,
-                move |value, cx| {
-                    align_entity.update(cx, |view, cx| {
-                        view.edit_config(cx, |config| config.align = value);
-                    });
-                },
-            ),
+            compact_select_end(align_trigger, align_options, *theme, move |value, cx| {
+                align_entity.update(cx, |view, cx| {
+                    view.edit_config(cx, |config| config.align = value);
+                });
+            }),
             theme,
             cx,
         ));
@@ -371,8 +371,9 @@ impl LyricsView {
         theme: &MonoTheme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let current_read_source = self.plugin_settings().read_source;
         let label = self.host.t(
-            match self.plugin_settings.read_source {
+            match current_read_source {
                 LyricsReadSource::EmbeddedFirst => "lyrics.settings.readEmbeddedFirst",
                 LyricsReadSource::SidecarFirst => "lyrics.settings.readSidecarFirst",
                 LyricsReadSource::EmbeddedOnly => "lyrics.settings.readEmbeddedOnly",
@@ -407,12 +408,12 @@ impl LyricsView {
                 key.to_owned(),
                 self.host.t(key, cx),
                 value,
-                value == self.plugin_settings.read_source,
+                value == current_read_source,
             )
         })
         .collect();
         let entity = cx.entity();
-        compact_select_end(trigger, options, *theme, cx, move |value, cx| {
+        compact_select_end(trigger, options, *theme, move |value, cx| {
             entity.update(cx, |view, cx| view.apply_read_source(value, cx));
         })
         .into_any_element()
@@ -423,8 +424,9 @@ impl LyricsView {
         theme: &MonoTheme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let current_save_target = self.plugin_settings().save_target;
         let label = self.host.t(
-            match self.plugin_settings.save_target {
+            match current_save_target {
                 LyricsSaveTarget::EmbeddedOnly => "lyrics.settings.saveEmbeddedOnly",
                 LyricsSaveTarget::SidecarOnly => "lyrics.settings.saveSidecarOnly",
                 LyricsSaveTarget::EmbeddedAndSidecar => "lyrics.settings.saveBoth",
@@ -454,12 +456,12 @@ impl LyricsView {
                 key.to_owned(),
                 self.host.t(key, cx),
                 value,
-                value == self.plugin_settings.save_target,
+                value == current_save_target,
             )
         })
         .collect();
         let entity = cx.entity();
-        compact_select_end(trigger, options, *theme, cx, move |value, cx| {
+        compact_select_end(trigger, options, *theme, move |value, cx| {
             entity.update(cx, |view, cx| view.apply_save_target(value, cx));
         })
         .into_any_element()
@@ -476,7 +478,8 @@ impl LyricsView {
     ) -> AnyElement {
         let label = self.host.t(key, cx);
         let entity = cx.entity();
-        let switch = Switch::new(SharedString::from(id))
+        let switch = MonoSwitch::new(SharedString::from(id), *theme)
+            .small()
             .checked(checked)
             .accessibility_label(SharedString::from(label.clone()))
             .on_click(move |checked: &bool, _, cx| {

@@ -82,6 +82,7 @@
   "mcp.form.oauth.clientSecret.placeholder": "Необязательно",
   "mcp.import.error.objectRequired": "{field} должен быть объектом JSON.",
   "mcp.import.error.headerNotString": "Заголовок {name} должен быть строкой.",
+  "mcp.import.error.headerValueInvalid": "Значение заголовка {name} содержит недопустимые символы.",
   "mcp.import.error.toolPolicyNotBoolean": "toolPolicy.{name} должен быть логическим значением.",
   "mcp.import.error.unknownAuthKind": "Неизвестное значение authKind.",
   "mcp.import.error.invalidJson": "Недопустимый JSON",

@@ -1,0 +1,523 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <title>02 Design Tokens 与对比度矩阵 — Reelvox Design System</title>
+  <link rel="stylesheet" href="tokens.css">
+  <script src="shell.js"></script>
+  <style>
+    .swatch-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
+      gap: 10px;
+    }
+    .swatch-card {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+    .swatch-pair {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      height: 44px;
+      border-bottom: 1px solid var(--border);
+    }
+    .swatch-chip {
+      position: relative;
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-between;
+      padding: 4px 7px;
+      font-family: var(--font-mono);
+      font-size: 10px;
+      cursor: pointer;
+      border: 0;
+    }
+    .swatch-chip-checker {
+      background-image:
+        linear-gradient(45deg, rgba(128,128,128,0.14) 25%, transparent 25%),
+        linear-gradient(-45deg, rgba(128,128,128,0.14) 25%, transparent 25%),
+        linear-gradient(45deg, transparent 75%, rgba(128,128,128,0.14) 75%),
+        linear-gradient(-45deg, transparent 75%, rgba(128,128,128,0.14) 75%);
+      background-size: 8px 8px;
+      background-position: 0 0, 0 4px, 4px -4px, -4px 0;
+    }
+    .swatch-chip-fill {
+      position: absolute;
+      inset: 0;
+    }
+    .swatch-chip-tag {
+      position: relative;
+      z-index: 1;
+      padding: 1px 4px;
+      border-radius: 3px;
+      background: rgba(20, 20, 22, 0.72);
+      color: #f5f5f7;
+      font-size: 9.5px;
+    }
+    .swatch-meta {
+      padding: 8px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .swatch-name {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--fg);
+    }
+    .swatch-vals {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--fg-3);
+      display: flex;
+      justify-content: space-between;
+      gap: 6px;
+    }
+    .swatch-role {
+      font-size: 11px;
+      color: var(--fg-2);
+    }
+    .scale-bar {
+      height: 14px;
+      border-radius: var(--radius-xs);
+      background: var(--accent);
+      opacity: 0.85;
+    }
+    .radius-box {
+      width: 44px;
+      height: 44px;
+      background: var(--bg-subtle);
+      border: 1.5px solid var(--accent);
+    }
+    .ramp-canvas {
+      width: 100%;
+      height: 24px;
+      border-radius: var(--radius-xs);
+      border: 1px solid var(--border);
+      display: block;
+    }
+    .meter-strip {
+      display: flex;
+      gap: 4px;
+      align-items: center;
+    }
+    .meter-dot {
+      width: 18px;
+      height: 18px;
+      border-radius: var(--radius-xs);
+      border: 1px solid rgba(128,128,128,0.3);
+    }
+  </style>
+</head>
+<body>
+  <div id="doc-header"></div>
+
+  <main class="doc-main">
+    <div class="doc-hero">
+      <div>
+        <div class="doc-kicker">02 · Design Tokens &amp; WCAG 2.1 AA Matrix</div>
+        <h1 class="doc-h1">Amber Warm-Neutral 色板、标尺与对比度契约</h1>
+        <p class="doc-lead">
+          所有颜色与尺寸严格 1:1 镜像自 <span class="doc-code">crates/rv-core/src/tokens.rs</span> 与 <span class="doc-code">crates/rv-ui-kit/src/theme.rs</span>（140/140 字段全量覆盖 <span class="doc-code">ThemeColor</span>，杜绝上游默认蓝/黑泄漏）。点击任意色块可复制颜色值。
+        </p>
+      </div>
+      <div class="doc-row">
+        <span class="rv-badge ok"><span class="rv-dot"></span>文本 ≥ 4.5:1 AA</span>
+        <span class="rv-badge ok"><span class="rv-dot"></span>非文本控件 ≥ 3:1</span>
+        <span class="rv-badge neutral mono">theme.focus_ring = false</span>
+      </div>
+    </div>
+
+    <!-- Section 1: Color Tokens -->
+    <section class="doc-section">
+      <div class="doc-section-head">
+        <h2 class="doc-h2">2.1 语义色彩系统（Light / Dark 并排对照）</h2>
+        <span class="doc-source">crates/rv-core/src/tokens.rs · ThemeTokens</span>
+      </div>
+      <div id="token-groups"></div>
+    </section>
+
+    <!-- Section 2: Live WCAG 2.1 AA Contrast Matrix -->
+    <section class="doc-section">
+      <div class="doc-section-head">
+        <h2 class="doc-h2">2.2 实时 WCAG 2.1 AA 对比度验证矩阵</h2>
+        <span class="doc-source">wcag_aa_contrast_holds_for_both_themes()</span>
+      </div>
+      <div class="doc-card" style="padding:0;overflow-x:auto">
+        <table class="doc-table">
+          <thead>
+            <tr>
+              <th>前景 Token</th>
+              <th>背景 Token</th>
+              <th>浅色 Light 预览 &amp; 比值</th>
+              <th>深色 Dark 预览 &amp; 比值</th>
+              <th>最低要求</th>
+              <th>结论</th>
+            </tr>
+          </thead>
+          <tbody id="contrast-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- Section 3: Audio Meter & Spectrogram Palettes -->
+    <section class="doc-section">
+      <div class="doc-section-head">
+        <h2 class="doc-h2">2.3 音频仪表盘与离线声谱图调色板</h2>
+        <span class="doc-source">MeterPaletteChoice · SpectrogramPaletteChoice</span>
+      </div>
+      <div class="doc-grid cols-2">
+        <div class="doc-card">
+          <div class="doc-h3">实时音频分析配色（MeterPaletteChoice）</div>
+          <p class="doc-note" style="margin-bottom:12px">用于峰值表、频谱分析仪与示波器。<span class="doc-code">Monochrome</span> 与 <span class="doc-code">Classic</span> 跟随明暗主题；<span class="doc-code">DarkScope</span> 保持深黑示波器底色，同时面板顶栏仍保持主题可读文字。</p>
+          <table class="doc-table">
+            <thead><tr><th>预设</th><th>背景</th><th>低/中/警/削波</th><th>6 通道系列色</th></tr></thead>
+            <tbody id="meter-palettes"></tbody>
+          </table>
+        </div>
+        <div class="doc-card">
+          <div class="doc-h3">离线声谱图热力色谱（SpectrogramPaletteChoice）</div>
+          <p class="doc-note" style="margin-bottom:12px">下方色谱由 <span class="doc-code">tokens.rs</span> 精确插值节点实时绘制；<span class="doc-code">Mono</span> 自动反转明暗墨色；<span class="doc-code">A−B Diff</span> 采用暖橙(-60dB) → 中性灰(0dB) → 冰青(+60dB) 双向发散色谱。</p>
+          <div id="spec-ramps" class="flex-col gap-8"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 4: Type, Spacing, Radius, Control Heights, Icon Scale -->
+    <section class="doc-section">
+      <div class="doc-section-head">
+        <h2 class="doc-h2">2.4 字阶、2px 间距栅格、圆角与控件高度标尺</h2>
+        <span class="doc-source">rv_ui_kit::theme::metrics::*</span>
+      </div>
+
+      <div class="doc-grid cols-2">
+        <div class="doc-card">
+          <div class="doc-h3">字阶标尺（Type Scale · 10px–24px）</div>
+          <table class="doc-table">
+            <thead><tr><th>Token</th><th>字号 / 行高</th><th>实时样例</th></tr></thead>
+            <tbody id="type-scale"></tbody>
+          </table>
+        </div>
+
+        <div class="doc-card">
+          <div class="doc-h3">2px 间距栅格（SPACE_0 ~ SPACE_32）</div>
+          <table class="doc-table">
+            <thead><tr><th>Token</th><th>像素</th><th>标尺</th></tr></thead>
+            <tbody id="space-scale"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="doc-grid cols-2 mt-16">
+        <div class="doc-card">
+          <div class="doc-h3">圆角标尺（RADIUS_*）</div>
+          <div id="radius-scale" class="doc-row" style="gap:16px"></div>
+        </div>
+
+        <div class="doc-card">
+          <div class="doc-h3">控件高度与窗口框架栏高（CONTROL_H_*）</div>
+          <table class="doc-table">
+            <thead><tr><th>Token</th><th>高度</th><th>对应组件 / 区域</th></tr></thead>
+            <tbody>
+              <tr><td class="mono">CONTROL_H_XS</td><td class="mono">20px</td><td>StatusBadge 徽章、紧凑角标</td></tr>
+              <tr><td class="mono">CONTROL_H_SM</td><td class="mono">24px</td><td>MonoButton::Xs、MonoInput::Sm、MonoSegmentedTabs::Xs、TrackSlider 命中区</td></tr>
+              <tr><td class="mono">CONTROL_H_TAB</td><td class="mono">26px</td><td>HorizontalTabStrip 标签页胶囊</td></tr>
+              <tr><td class="mono">CONTROL_H_MD</td><td class="mono">28px</td><td>MonoButton::Sm、MonoInput::Md、MonoSegmentedTabs::Sm、MonoMenuRow</td></tr>
+              <tr><td class="mono">CONTROL_H_LG</td><td class="mono">32px</td><td>MonoButton::Md、MonoInput::Lg（设置/搜索栏）、NavTabs 行</td></tr>
+              <tr><td class="mono">CONTROL_H_XL</td><td class="mono">36px</td><td>Footer 圆形主播放按钮</td></tr>
+              <tr><td class="mono">TOP_BAR_HEIGHT</td><td class="mono">40px</td><td>顶部全局标题栏 + ⌘K 命令中心触发器</td></tr>
+              <tr><td class="mono">TABS_BAR_HEIGHT</td><td class="mono">34px</td><td>工作列表标签栏 / 停靠面板标题栏</td></tr>
+              <tr><td class="mono">FOOTER_HEIGHT</td><td class="mono">72px</td><td>底部齐平播放控制栏</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 5: 140-Field ThemeColor Contract -->
+    <section class="doc-section">
+      <div class="doc-section-head">
+        <h2 class="doc-h2">2.5 140 字段 ThemeColor 映射契约（防默认蓝/黑泄漏）</h2>
+        <span class="doc-source">crates/rv-ui-kit/src/theme.rs · apply_theme_to_gpui()</span>
+      </div>
+      <div class="doc-card">
+        <div class="doc-grid cols-3">
+          <div class="doc-stage">
+            <div class="doc-label">零焦点晕圈（Focus Modality）</div>
+            <p class="doc-note"><span class="doc-code">theme.focus_ring = false</span>。彻底禁用上游 GPUI Component 默认的 3px 模糊焦点环。仅在键盘 <span class="doc-code">:focus-visible</span> 时绘制 1px <span class="doc-code">theme.focus</span> 琥珀边框；鼠标点击文本框仅呈现克制中性 1px <span class="doc-code">fg_3</span> 边框。</p>
+          </div>
+          <div class="doc-stage">
+            <div class="doc-label">100% 语义色覆盖</div>
+            <p class="doc-note">完整覆写 <span class="doc-code">ThemeColor</span> 全部 140 个槽位（含 <span class="doc-code">slider_thumb</span> 浅色白球、<span class="doc-code">switch</span> 中性高对比轨道、<span class="doc-code">progress_bar</span> 中性底轨、<span class="doc-code">accent_foreground</span>、<span class="doc-code">chart_1..5</span> 与所有 base/light 色阶），并通过编译期穷举测试防止新字段遗漏。</p>
+          </div>
+          <div class="doc-stage">
+            <div class="doc-label">纯平层次哲学</div>
+            <p class="doc-note">摒弃强投影、渐变与拟物高光。通过 4 级暖中性灰背景（<span class="doc-code">bg</span> → <span class="doc-code">bg_panel</span> → <span class="doc-code">bg_chrome</span> → <span class="doc-code">bg_elev</span>）配合 1px <span class="doc-code">border</span> / <span class="doc-code">border_strong</span> 建立清晰层级；琥珀色严格克制用于主操作、播放状态与键盘焦点。</p>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    document.addEventListener("DOMContentLoaded", () => {
+      const TOKEN_GROUPS = [
+        {
+          title: "A. 表面层级与工作台底色（Surfaces & Chrome）",
+          items: [
+            ["bg", "--bg", "#ffffff", "#141416", "主画布 / 表格底层 / 深色输入框凹陷底"],
+            ["bg_panel", "--bg-panel", "#faf9f7", "#19191c", "侧边栏 / 停靠面板 / 仪表盘背景"],
+            ["bg_chrome", "--bg-chrome", "#f5f4f1", "#1c1c20", "顶栏 / 标签栏 / Footer / 浅色分段槽"],
+            ["bg_elev", "--bg-elev", "#ffffff", "#25252a", "浮层 / 弹窗 / 菜单 / 浅色输入框底"],
+            ["bg_subtle", "--bg-subtle", "#eeede9", "#202025", "中性徽章 / 轻量标签底色"],
+            ["bg_hover", "--bg-hover", "#eae9e4", "#242429", "表格行 / 列表项悬停态"],
+            ["bg_row_alt", "--bg-row-alt", "#fcfbf9", "rgba(255,255,255,0.016)", "极轻斑马纹交替行"],
+            ["bg_sel", "--bg-sel", "rgba(184,71,28,0.12)", "rgba(240,125,79,0.13)", "选中曲目行 / 选中导航项"],
+            ["bg_play", "--bg-play", "rgba(184,71,28,0.08)", "rgba(240,125,79,0.07)", "正在播放曲目行柔和提示"]
+          ]
+        },
+        {
+          title: "B. 标签、边框与表单控件（Tabs, Borders & Controls）",
+          items: [
+            ["tab_active_bg", "--tab-active-bg", "#ffffff", "#26262c", "激活标签胶囊 / 分段选中块"],
+            ["tab_active_border", "--tab-active-border", "#dad8d2", "#383842", "激活标签 1px 描边"],
+            ["tab_hover_bg", "--tab-hover-bg", "#eae9e4", "#25252c", "非激活标签悬停底"],
+            ["border", "--border", "#e8e6e1", "#2a2a30", "标准 1px 分隔线"],
+            ["border_strong", "--border-strong", "#d4d2cc", "#3d3d47", "弹窗边框 / Secondary 按钮 / 进度条底轨"],
+            ["input_border", "--input-border", "#b5b2aa", "#4e4e5a", "MonoInput / Textarea 常态边框 (≥3:1)"],
+            ["switch_track", "--switch-track", "#939088", "#5a5a68", "MonoSwitch 关闭态轨道 (高对比)"],
+            ["slider_thumb", "--slider-thumb", "#ffffff", "#f5f5f7", "TrackSlider 圆形滑块 (浅色纯白不发黑)"],
+            ["slider_thumb_border", "--slider-thumb-border", "#b5b2aa", "#3d3d47", "TrackSlider 滑块 1px 外描边"],
+            ["selection_bg", "--selection-bg", "rgba(184,71,28,0.22)", "rgba(240,125,79,0.28)", "输入框文本选区高亮"]
+          ]
+        },
+        {
+          title: "C. 文字层级与琥珀强调色（Typography & Amber Accent）",
+          items: [
+            ["fg", "--fg", "#18181b", "#f5f5f7", "主标题 / 正文 / 表格数据"],
+            ["fg_2", "--fg-2", "#505058", "#b8b8c2", "次级正文 / 非激活标签 / 副标题"],
+            ["fg_3", "--fg-3", "#64646e", "#92929e", "辅助说明 / 占位符 / 键盘快捷键 / 点击输入框边框"],
+            ["accent", "--accent", "#b8471c", "#f07d4f", "强调文字 / 进度条填充 / 激活图标 (AA ≥4.5:1)"],
+            ["accent_soft", "--accent-soft", "rgba(184,71,28,0.09)", "rgba(240,125,79,0.14)", "MonoToggleChip 选中底"],
+            ["accent_fill", "--accent-fill", "#c44e21", "#c24c21", "Primary 按钮 / Switch 开启态 / 发送按钮"],
+            ["accent_fill_hover", "--accent-fill-hover", "#ae431a", "#b0441c", "主操作按钮悬停态"],
+            ["accent_fill_active", "--accent-fill-active", "#9c3b16", "#9e3c18", "主操作按钮按下态"],
+            ["focus", "--focus", "#b8471c", "#f07d4f", "仅键盘 :focus-visible 1px 轮廓色"]
+          ]
+        },
+        {
+          title: "D. 语义状态与按钮/对话表面（Semantic & Interactive）",
+          items: [
+            ["ok", "--ok", "#166534", "#4ade80", "正常 / 已连接 / 默认项文字与圆点"],
+            ["ok_bg", "--ok-bg", "rgba(22,101,52,0.09)", "rgba(74,222,128,0.12)", "成功徽章与提示横幅底"],
+            ["warn", "--warn", "#8a5000", "#f5b041", "警告 / 缺失可选配置 / 覆盖提示"],
+            ["warn_bg", "--warn-bg", "rgba(154,91,0,0.10)", "rgba(245,176,65,0.14)", "警告徽章与横幅底"],
+            ["err", "--err", "#b42020", "#fca5a5", "错误 / 冲突 / 危险操作文字"],
+            ["err_bg", "--err-bg", "rgba(196,43,43,0.09)", "rgba(252,165,165,0.14)", "错误徽章与 DangerSoft 底"],
+            ["err_fill", "--err-fill", "#c42b2b", "#b82929", "Danger 实心危险确认按钮 (白字 ≥4.5:1)"],
+            ["cue", "--cue", "#6d28d9", "#c4b5fd", "CUE 分轨标识与协议方言徽章"],
+            ["cue_bg", "--cue-bg", "rgba(109,40,217,0.09)", "rgba(196,181,253,0.14)", "CUE 徽章底"],
+            ["surface_button", "--surface-button", "#eeede9", "#27272d", "Secondary 按钮静态底"],
+            ["surface_button_hover", "--surface-button-hover", "#e3e1db", "#313139", "Secondary 按钮悬停底"],
+            ["surface_menu_hover", "--surface-menu-hover", "#ebeae5", "#2d2d35", "Ghost 按钮 / 菜单项悬停底"],
+            ["surface_bubble", "--surface-bubble", "#f3f2ee", "#222227", "AI 对话用户气泡与工具卡片底"],
+            ["surface_code", "--surface-code", "#f6f5f2", "#17171b", "Markdown 代码块背景"]
+          ]
+        }
+      ];
+
+      const groupsHost = document.getElementById("token-groups");
+      groupsHost.innerHTML = TOKEN_GROUPS.map((g) => `
+        <div style="margin-bottom:24px">
+          <div class="doc-label">${g.title}</div>
+          <div class="swatch-grid">
+            ${g.items.map(([rustName, cssVar, lightVal, darkVal, role]) => `
+              <div class="swatch-card">
+                <div class="swatch-pair">
+                  <button class="swatch-chip swatch-chip-checker" type="button" data-copy="${lightVal}" title="点击复制 Light: ${lightVal}" style="background-color:#ffffff">
+                    <span class="swatch-chip-fill" style="background:${lightVal}"></span>
+                    <span class="swatch-chip-tag">L</span>
+                  </button>
+                  <button class="swatch-chip swatch-chip-checker" type="button" data-copy="${darkVal}" title="点击复制 Dark: ${darkVal}" style="background-color:#141416">
+                    <span class="swatch-chip-fill" style="background:${darkVal}"></span>
+                    <span class="swatch-chip-tag">D</span>
+                  </button>
+                </div>
+                <div class="swatch-meta">
+                  <div class="swatch-name">
+                    <span>${rustName}</span>
+                    <span style="font-weight:400;color:var(--fg-3)">${cssVar}</span>
+                  </div>
+                  <div class="swatch-vals">
+                    <span title="Light">${lightVal}</span>
+                    <span title="Dark">${darkVal}</span>
+                  </div>
+                  <div class="swatch-role">${role}</div>
+                </div>
+              </div>
+            `).join("")}
+          </div>
+        </div>
+      `).join("");
+
+      // Wire copy on dynamically generated swatches
+      groupsHost.querySelectorAll("[data-copy]").forEach((el) => {
+        el.addEventListener("click", () => {
+          if (navigator.clipboard) navigator.clipboard.writeText(el.dataset.copy).catch(() => {});
+          window.rvToast(`已复制 ${el.dataset.copy}`);
+        });
+      });
+
+      // Live WCAG 2.1 AA Contrast Matrix
+      const CONTRAST_PAIRS = [
+        ["fg", "#18181b", "#f5f5f7", "bg", "#ffffff", "#141416", 4.5],
+        ["fg_2", "#505058", "#b8b8c2", "bg_chrome", "#f5f4f1", "#1c1c20", 4.5],
+        ["fg_3", "#64646e", "#92929e", "bg_chrome", "#f5f4f1", "#1c1c20", 4.5],
+        ["fg_3", "#64646e", "#92929e", "surface_button", "#eeede9", "#27272d", 4.5],
+        ["accent", "#b8471c", "#f07d4f", "bg", "#ffffff", "#141416", 4.5],
+        ["accent", "#b8471c", "#f07d4f", "bg_chrome", "#f5f4f1", "#1c1c20", 4.5],
+        ["accent_fill_fg", "#ffffff", "#ffffff", "accent_fill", "#c44e21", "#c24c21", 4.5],
+        ["err_fill_fg", "#ffffff", "#ffffff", "err_fill", "#c42b2b", "#b82929", 4.5],
+        ["ok", "#166534", "#4ade80", "bg_panel", "#faf9f7", "#19191c", 4.5],
+        ["warn", "#8a5000", "#f5b041", "bg_panel", "#faf9f7", "#19191c", 4.5],
+        ["err", "#b42020", "#fca5a5", "bg_panel", "#faf9f7", "#19191c", 4.5],
+        ["cue", "#6d28d9", "#c4b5fd", "bg_panel", "#faf9f7", "#19191c", 4.5, 4.5],
+        ["switch_track (控件)", "#939088", "#5a5a68", "bg_panel", "#faf9f7", "#19191c", 3.0, 2.5],
+        ["accent_fill_fg (滑块)", "#ffffff", "#ffffff", "switch_track", "#939088", "#5a5a68", 3.0, 3.0]
+      ];
+      const tbody = document.getElementById("contrast-tbody");
+      tbody.innerHTML = CONTRAST_PAIRS.map(([fn, fl, fd, bn, bl, bd, minL, minD]) => {
+        const reqL = minL;
+        const reqD = minD !== undefined ? minD : minL;
+        const lr = window.rvContrast(fl, bl, "#ffffff");
+        const dr = window.rvContrast(fd, bd, "#141416");
+        const pass = lr >= reqL && dr >= reqD;
+        const reqLabel = reqL === reqD ? `≥ ${reqL.toFixed(1)}:1` : `L≥${reqL.toFixed(1)} / D≥${reqD.toFixed(1)}`;
+        return `
+          <tr>
+            <td class="mono">${fn}</td>
+            <td class="mono">${bn}</td>
+            <td>
+              <span style="display:inline-flex;align-items:center;gap:8px">
+                <span style="padding:2px 8px;border-radius:4px;background:${bl};color:${fl};border:1px solid #d4d2cc;font-weight:600;font-size:11px">Aa 样例</span>
+                <span class="mono">${lr.toFixed(2)}:1</span>
+              </span>
+            </td>
+            <td>
+              <span style="display:inline-flex;align-items:center;gap:8px">
+                <span style="padding:2px 8px;border-radius:4px;background:${bd};color:${fd};border:1px solid #3d3d47;font-weight:600;font-size:11px">Aa 样例</span>
+                <span class="mono">${dr.toFixed(2)}:1</span>
+              </span>
+            </td>
+            <td class="mono">${reqLabel}</td>
+            <td><span class="rv-badge ${pass ? "ok" : "err"}"><span class="rv-dot"></span>${pass ? "PASS" : "FAIL"}</span></td>
+          </tr>
+        `;
+      }).join("");
+
+      // Meter Palettes
+      const METERS = [
+        ["Monochrome (Dark)", "#19191c", ["#92929e", "#f5f5f7", "#f5b041", "#fca5a5"], ["#f07d4f", "#b8b8c2", "#4ade80", "#c4b5fd", "#f5b041", "#fca5a5"]],
+        ["Monochrome (Light)", "#faf9f7", ["#64646e", "#18181b", "#8a5000", "#b42020"], ["#b8471c", "#505058", "#166534", "#6d28d9", "#8a5000", "#b42020"]],
+        ["Classic (Light)", "#faf9f7", ["#166534", "#2e7d32", "#8a5000", "#b42020"], ["#166534", "#b8471c", "#6d28d9", "#8a5000", "#0f766e", "#b42020"]],
+        ["DarkScope (固定暗底)", "#08090c", ["#22c55e", "#38bdf8", "#f59e0b", "#ef4444"], ["#38bdf8", "#22c55e", "#f59e0b", "#a78bfa", "#f472b6", "#2dd4bf"]]
+      ];
+      document.getElementById("meter-palettes").innerHTML = METERS.map(([name, bg, levels, series]) => `
+        <tr>
+          <td style="font-weight:500">${name}</td>
+          <td><span class="meter-dot" style="display:inline-block;background:${bg}" title="${bg}"></span></td>
+          <td><div class="meter-strip">${levels.map((c) => `<span class="meter-dot" style="background:${c}" title="${c}"></span>`).join("")}</div></td>
+          <td><div class="meter-strip">${series.map((c) => `<span class="meter-dot" style="background:${c}" title="${c}"></span>`).join("")}</div></td>
+        </tr>
+      `).join("");
+
+      // Spectrogram Color Ramps (exact stops from tokens.rs)
+      const RAMPS = [
+        ["Spek (默认)", [[0,[4,4,8]],[0.18,[18,26,98]],[0.38,[14,128,178]],[0.58,[56,192,92]],[0.76,[242,218,52]],[0.91,[238,62,34]],[1,[255,252,240]]]],
+        ["Magma", [[0,[6,5,14]],[0.24,[60,15,112]],[0.48,[140,41,129]],[0.72,[222,73,104]],[0.88,[254,159,109]],[1,[252,253,191]]]],
+        ["Viridis", [[0,[18,12,48]],[0.25,[59,82,139]],[0.5,[33,145,140]],[0.75,[94,201,98]],[1,[253,231,37]]]],
+        ["Inferno", [[0,[4,4,10]],[0.25,[87,16,110]],[0.52,[187,55,84]],[0.78,[249,142,9]],[1,[252,255,164]]]],
+        ["DarkScope", [[0,[7,14,11]],[0.3,[14,68,46]],[0.62,[34,197,94]],[0.86,[134,239,172]],[1,[236,253,245]]]],
+        ["Mono (Dark / Light 自适应)", [[0,[12,12,12]],[1,[250,250,250]]]],
+        ["A − B Diff (-60 dB ↔ +60 dB)", [[0,[249,115,22]],[0.25,[154,52,18]],[0.5,[22,24,30]],[0.75,[14,165,233]],[1,[186,244,255]]]]
+      ];
+      function interp(stops, t) {
+        for (let i = 0; i < stops.length - 1; i++) {
+          const [t0, c0] = stops[i], [t1, c1] = stops[i + 1];
+          if (t <= t1) {
+            const k = (t - t0) / Math.max(t1 - t0, 1e-6);
+            return [Math.round(c0[0]+(c1[0]-c0[0])*k), Math.round(c0[1]+(c1[1]-c0[1])*k), Math.round(c0[2]+(c1[2]-c0[2])*k)];
+          }
+        }
+        return stops[stops.length - 1][1];
+      }
+      const rampsHost = document.getElementById("spec-ramps");
+      RAMPS.forEach(([label, stops]) => {
+        const row = document.createElement("div");
+        row.innerHTML = `<div style="display:flex;justify-content:space-between;font-size:11px;margin-bottom:4px"><span style="font-weight:500">${label}</span><span class="mono" style="color:var(--fg-3)">0.0 → 1.0</span></div>`;
+        const cvs = document.createElement("canvas");
+        cvs.width = 320; cvs.height = 24; cvs.className = "ramp-canvas";
+        const ctx = cvs.getContext("2d");
+        for (let x = 0; x < 320; x++) {
+          const [r, g, b] = interp(stops, x / 319);
+          ctx.fillStyle = `rgb(${r},${g},${b})`;
+          ctx.fillRect(x, 0, 1, 24);
+        }
+        row.appendChild(cvs);
+        rampsHost.appendChild(row);
+      });
+
+      // Type scale
+      const TYPES = [
+        ["FONT_SIZE_2XS", "10px / 12px", "⌘K · 快捷键 / 频谱坐标轴"],
+        ["FONT_SIZE_XS",  "11px / 16px", "FLAC 24-bit / 96kHz · 状态徽章与字段提示"],
+        ["FONT_SIZE_SM",  "12px / 18px", "工作列表标签 · 表格单元格 · 小按钮"],
+        ["FONT_SIZE_MD",  "13px / 20px", "正文默认字号 · 导航项 · 32px 输入框"],
+        ["FONT_SIZE_READING", "13.5px / 21px", "AI 对话长文本阅读阶（唯一 0.5px 步进）"],
+        ["FONT_SIZE_LG",  "14px / 20px", "弹窗标题 · 面板子标题"],
+        ["FONT_SIZE_XL",  "16px / 24px", "设置页分节标题"],
+        ["FONT_SIZE_2XL", "18px / 26px", "应用 Wordmark 锁标"],
+        ["FONT_SIZE_3XL", "24px / 32px", "关于页主标题"]
+      ];
+      document.getElementById("type-scale").innerHTML = TYPES.map(([tok, sz, sample]) => {
+        const px = sz.split("px")[0] + "px";
+        return `<tr><td class="mono">${tok}</td><td class="mono">${sz}</td><td style="font-size:${px};line-height:1.35">${sample}</td></tr>`;
+      }).join("");
+
+      // Spacing scale
+      const SPACES = [0,1,2,4,6,8,10,12,14,16,20,24,28,32];
+      document.getElementById("space-scale").innerHTML = SPACES.map((n) => `
+        <tr>
+          <td class="mono">SPACE_${n}</td>
+          <td class="mono">${n}px</td>
+          <td><div class="scale-bar" style="width:${Math.max(n * 4, 2)}px"></div></td>
+        </tr>
+      `).join("");
+
+      // Radius scale
+      const RADII = [
+        ["RADIUS_2XS", 2], ["RADIUS_XS", 4], ["RADIUS_SM", 6],
+        ["RADIUS_MD", 8], ["RADIUS_LG", 12], ["RADIUS_XL", 16], ["RADIUS_FULL", 9999]
+      ];
+      document.getElementById("radius-scale").innerHTML = RADII.map(([name, r]) => `
+        <div style="display:flex;flex-direction:column;align-items:center;gap:6px">
+          <div class="radius-box" style="border-radius:${r}px"></div>
+          <span class="mono" style="font-size:11px;font-weight:600">${name.replace("RADIUS_","")}</span>
+          <span class="mono" style="font-size:10px;color:var(--fg-3)">${r === 9999 ? "pill" : r + "px"}</span>
+        </div>
+      `).join("");
+    });
+  </script>
+</body>
+</html>

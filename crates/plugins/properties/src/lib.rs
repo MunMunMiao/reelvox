@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::{AnyView, App, AppContext, SharedString, Window};
-use rv_core::{DockZoneId, TabRecord, TrackIdsParams};
+use rv_core::{DockZoneId, TabRecord};
 use rv_plugin_api::{
     CommandContribution, DEFAULT_MIN_SIZE, Invocation, MenuContribution, MenuGroup, MenuItemAction,
     NativeMenuSlot, NewTab, Plugin, PluginCategory, PluginHost, PluginManifest, Shortcut,
@@ -225,11 +225,7 @@ impl Plugin for Properties {
             return;
         }
         let title = if let [id] = track_ids.as_slice() {
-            services
-                .app(cx)
-                .get_tracks(&TrackIdsParams { ids: vec![*id] })
-                .ok()
-                .and_then(|tracks| tracks.into_iter().next()?.row.title)
+            services.cached_track_title(*id, cx)
         } else {
             Some(host.t("properties.batch.title", cx))
         };

@@ -5,7 +5,7 @@ use crate::theme::metrics;
 use crate::theme::{self, MonoTheme};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{LogicalStyledExt, StyledExt as _, TestSupportExt, TestTextExt};
-use gpui_kit::component::{Sizable, alert::Alert, tag::Tag};
+use gpui_kit::component::{Sizable, tag::Tag};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, ClickEvent, ElementId, Hsla, IntoElement, MouseButton, ParentElement,
@@ -80,12 +80,11 @@ impl StatusBadge {
 
 impl RenderOnce for StatusBadge {
     fn render(self, _window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) -> impl IntoElement {
-        let (fg, bg, _) = badge_palette(self.variant, &self.theme);
+        let (fg, bg, border) = badge_palette(self.variant, &self.theme);
         div()
             .id(self.id)
             .h(metrics::CONTROL_H_XS)
             .rounded(px(self.theme.radius_sm))
-            .bg(bg)
             .flex_row_dir(cx)
             .test_support()
             .aria_label(self.label.clone())
@@ -94,7 +93,7 @@ impl RenderOnce for StatusBadge {
             .max_w_full()
             .overflow_hidden()
             .child(
-                Tag::custom(bg, fg, gpui_kit::transparent_black())
+                Tag::custom(bg, fg, border)
                     .rounded(px(self.theme.radius_sm))
                     .xsmall()
                     .h(metrics::CONTROL_H_XS)
@@ -128,7 +127,7 @@ impl RenderOnce for StatusBadge {
 
 type TagCloseHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
-/// Compact `12px` Monochrome Pro tag chip wrapping `gpui_kit::component::tag::Tag`
+/// Compact `12px` tag chip wrapping `gpui_kit::component::tag::Tag`
 /// with an optional focus-ringed close button (subtle icon-only [`super::MonoButton`]).
 #[derive(IntoElement)]
 pub struct MonoTagChip {
@@ -274,6 +273,7 @@ impl RenderOnce for MonoTagChip {
 /// Alert tone for banners.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AlertTone {
+    Ok,
     Err,
     Warn,
     Info,
@@ -284,6 +284,7 @@ impl AlertTone {
     /// Foreground, fill and border for this tone.
     fn palette(self, theme: &MonoTheme) -> (Hsla, Hsla, Hsla) {
         match self {
+            Self::Ok => (theme.ok, theme.ok_bg, theme.ok.opacity(0.24)),
             Self::Err => (theme.err, theme.err_bg, theme.err.opacity(0.24)),
             Self::Warn => (theme.warn, theme.warn_bg, theme.warn.opacity(0.24)),
             Self::Info => (theme.fg_2, theme.bg_subtle, theme.border),
@@ -308,7 +309,7 @@ enum AlertDensity {
 type DismissHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
 /// An inline strip fits a 20 px dismiss button inside its 1 px border.
-const INLINE_MIN_H: gpui_kit::Pixels = px(22.);
+const INLINE_MIN_H: gpui_kit::Pixels = metrics::CONTROL_H_SM;
 
 /// Inline alert with an optional trailing action and optional footer row.
 #[derive(IntoElement)]
@@ -409,7 +410,6 @@ impl AlertBanner {
         dismiss: Option<(ElementId, SharedString, DismissHandler)>,
         tone: AlertTone,
         theme: &MonoTheme,
-        cx: &App,
     ) -> Option<AnyElement> {
         dismiss.map(|(id, label, on_dismiss)| {
             MonoButton::icon_only(id, IconName::X, label)
@@ -419,7 +419,7 @@ impl AlertBanner {
                     MonoButtonVariant::Ghost
                 })
                 .size(MonoButtonSize::Xs)
-                .build(theme, cx)
+                .build_base(theme)
                 .size(metrics::CONTROL_H_XS)
                 .flex_shrink_0()
                 .on_click(move |event, window, cx| on_dismiss(event, window, cx))
@@ -439,7 +439,7 @@ impl AlertBanner {
         } else {
             self.title
         };
-        let dismiss = Self::dismiss_button(self.dismiss, self.tone, &self.theme, cx);
+        let dismiss = Self::dismiss_button(self.dismiss, self.tone, &self.theme);
         div()
             .id(self.id)
             .min_w(px(0.))
@@ -500,7 +500,7 @@ impl RenderOnce for AlertBanner {
         } else {
             self.title.clone()
         };
-        let dismiss = Self::dismiss_button(self.dismiss, self.tone, &self.theme, cx);
+        let dismiss = Self::dismiss_button(self.dismiss, self.tone, &self.theme);
         let top_row = div()
             .w_full()
             .min_w(px(0.))
@@ -509,20 +509,40 @@ impl RenderOnce for AlertBanner {
             .justify_between()
             .gap_3()
             .child(
-                div().flex_1().min_w(px(0.)).child(
-                    Alert::new(SharedString::from(format!("{}-alert", self.id)), self.body)
-                        .when(!self.title.is_empty(), |alert| alert.title(self.title))
-                        .icon(
-                            gpui_kit::component::Icon::new(gpui_kit::assets::IconName::Info)
-                                .size(metrics::ICON_SIZE_SM),
-                        )
-                        .xsmall()
-                        .p_0()
-                        .border_0()
-                        .bg(bg)
-                        .text_color(fg)
-                        .text_size(metrics::FONT_SIZE_SM),
-                ),
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex_row_dir(cx)
+                    .items_start()
+                    .gap(metrics::SPACE_8)
+                    .child(
+                        gpui_kit::component::Icon::new(match self.tone {
+                            AlertTone::Ok => IconName::Check,
+                            AlertTone::Err => IconName::CircleX,
+                            AlertTone::Warn => IconName::TriangleAlert,
+                            AlertTone::Info | AlertTone::Cue => IconName::Info,
+                        })
+                        .size(metrics::ICON_SIZE_SM)
+                        .mt(metrics::SPACE_2),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .gap(metrics::SPACE_4)
+                            .when(!self.title.is_empty(), |this| {
+                                this.child(
+                                    div()
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .child(self.title.clone().test_text(self.title)),
+                                )
+                            })
+                            .when(!self.body.is_empty(), |this| {
+                                this.child(div().child(self.body.clone().test_text(self.body)))
+                            }),
+                    ),
             )
             .when_some(self.action, |this, action| {
                 this.child(div().flex_shrink_0().child(action))
@@ -615,6 +635,16 @@ mod tests {
                             .build_base(&theme)
                             .on_click(move |_, _, _| retried.set(retried.get() + 1)),
                     ),
+                )
+                .child(
+                    AlertBanner::new(
+                        "banner-ok",
+                        AlertTone::Ok,
+                        "Connection verified",
+                        "Provider responded successfully.",
+                        theme,
+                    )
+                    .compact(),
                 )
         }
     }
@@ -722,7 +752,7 @@ mod tests {
                 gpui_kit::WindowOptions {
                     window_bounds: Some(gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds::new(
                         gpui_kit::Point::default(),
-                        size(px(420.), px(260.)),
+                        size(px(420.), px(340.)),
                     ))),
                     ..Default::default()
                 },
@@ -750,7 +780,27 @@ mod tests {
             assert!(window.find("banner-retry-btn").visible());
             window.click("banner-retry-btn", cx);
             assert_eq!(retried.get(), 1);
+
+            let ok_banner = window.find("banner-ok");
+            assert_eq!(ok_banner.role(), Some(Role::Status));
+            assert_eq!(ok_banner.label(), Some("Connection verified"));
+            assert!(
+                texts(window)
+                    .iter()
+                    .any(|t| t.text() == "Connection verified")
+            );
         })
         .unwrap();
+    }
+
+    #[test]
+    fn alert_tone_ok_uses_semantic_ok_palette() {
+        for pref in [ThemePreference::Light, ThemePreference::Dark] {
+            let theme = MonoTheme::resolve(pref, false);
+            assert_eq!(
+                AlertTone::Ok.palette(&theme),
+                (theme.ok, theme.ok_bg, theme.ok.opacity(0.24))
+            );
+        }
     }
 }

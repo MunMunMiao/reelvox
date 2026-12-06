@@ -194,7 +194,6 @@ impl Render for ColumnGhost {
                                                 )),
                                             )
                                         }),
-                                        current: *current,
                                         theme,
                                         locale: self.locale,
                                         state: self.state.clone(),

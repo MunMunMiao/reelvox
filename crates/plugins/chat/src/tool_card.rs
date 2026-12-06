@@ -3,9 +3,7 @@ use super::ChatView;
 use super::message_parts::{ToolCallState, ToolStatus, format_json_text, resolve_tool_label};
 use gpui_kit::base::{LogicalStyledExt, SelectableText, TestSupportExt, TestTextExt};
 use gpui_kit::prelude::*;
-use gpui_kit::{
-    AnyElement, App, Entity, Hsla, IntoElement, SharedString, StyleRefinement, div, px,
-};
+use gpui_kit::{AnyElement, App, Entity, Hsla, IntoElement, SharedString, StyleRefinement, div};
 use rv_ui_kit::components::{Disclosure, DisclosureChevron};
 use rv_ui_kit::theme::metrics;
 use rv_ui_kit::theme::mono_font_family;
@@ -76,10 +74,14 @@ pub(super) fn render_tool_row(
         .chevron(DisclosureChevron::Trailing)
         .aria_label(label)
         .aria_description(status)
-        .rounded(px(theme.radius_sm))
+        .bg(theme.bg_subtle)
+        .border_1()
+        .border_color(theme.border)
+        .rounded(metrics::RADIUS_MD)
         .trigger_style(
             StyleRefinement::default()
                 .min_h(metrics::CONTROL_H_MD)
+                .bg(gpui_kit::transparent_black())
                 .gap_2()
                 .justify_between(),
         )
@@ -119,10 +121,6 @@ pub(crate) fn json_details(pane: &ChatView, call: &ToolCallState, cx: &App) -> A
         .child(
             div()
                 .min_w_0()
-                .rounded(metrics::RADIUS_MD)
-                .border_1()
-                .border_color(theme.border)
-                .bg(theme.surface_code)
                 .p(metrics::SPACE_10)
                 .flex()
                 .flex_col()
@@ -145,18 +143,6 @@ pub(crate) fn json_details(pane: &ChatView, call: &ToolCallState, cx: &App) -> A
         body = body.child(
             div()
                 .min_w_0()
-                .rounded(metrics::RADIUS_MD)
-                .border_1()
-                .border_color(if failed {
-                    theme.err.opacity(0.28)
-                } else {
-                    theme.border
-                })
-                .bg(if failed {
-                    theme.surface_error_box
-                } else {
-                    theme.surface_code
-                })
                 .p(metrics::SPACE_10)
                 .flex()
                 .flex_col()

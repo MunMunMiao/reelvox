@@ -1,8 +1,9 @@
 use super::*;
 use rv_ui_kit::components::{MonoButton, NavTab, NavTabs};
+use rv_ui_kit::components::{MonoInput, MonoInputSize};
 use rv_ui_kit::theme::metrics;
 
-use gpui_kit::component::Sizable;
+use gpui_kit::component::{Icon, Sizable};
 
 /// Width of the settings navigation sidebar.
 const SIDEBAR_W: gpui_kit::Pixels = px(216.);
@@ -42,14 +43,9 @@ impl SettingsDialogView {
                     .gap_1()
                     .child(
                         div().flex_1().min_w_0().child(
-                            Input::new(&search)
-                                .small()
-                                .h(metrics::CONTROL_H_MD)
-                                .bg(theme.bg_subtle)
-                                .border_1()
-                                .border_color(theme.border)
-                                .rounded(px(theme.radius_md))
-                                .prefix(IconName::Search)
+                            MonoInput::new(&search, *theme)
+                                .size(MonoInputSize::Lg)
+                                .prefix(Icon::new(IconName::Search).small().text_color(theme.fg_3))
                                 .id("settings-search-input")
                                 .aria_label(self.search_placeholder.clone()),
                         ),

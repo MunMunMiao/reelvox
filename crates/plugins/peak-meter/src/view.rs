@@ -1,10 +1,9 @@
 //! The peak-meter pane: live tap reads, ballistics, header readout, and the `⚙` popover.
 
+use rv_ui_kit::components::MonoSwitch;
 use std::time::Instant;
 
 use gpui_kit::base::TestSupportExt;
-use gpui_kit::component::Sizable as _;
-use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, Context, IntoElement, Render, SharedString, Subscription, Window, div, px,
@@ -16,7 +15,7 @@ use rv_audio::analysis::{
 use rv_audio::{AudioTap, AudioTapLease, AudioTapSnapshot, TapPoint};
 use rv_core::MeterPaletteChoice;
 use rv_plugin_api::realtime::{
-    analyzer_config_popover, analyzer_header, config_row, schedule_realtime_frame,
+    StartupPump, analyzer_config_popover, analyzer_header, config_row, schedule_realtime_frame,
 };
 use rv_plugin_api::{HostEvent, PluginHost};
 use rv_ui_kit::components::{
@@ -51,6 +50,7 @@ pub struct PeakMeterView {
     last_seen_seq: u64,
     last_tick: Instant,
     config_open: bool,
+    startup_pump: StartupPump,
     _events: Subscription,
 }
 
@@ -76,6 +76,7 @@ impl PeakMeterView {
             // Playback starting must wake the meter even before the first animation frame.
             if matches!(event, HostEvent::PlayerChanged { .. }) {
                 view.last_tick = Instant::now();
+                view.startup_pump.arm();
                 cx.notify();
             }
         });
@@ -91,8 +92,23 @@ impl PeakMeterView {
             last_seen_seq: 0,
             last_tick: Instant::now(),
             config_open: false,
+            startup_pump: StartupPump::new(),
             _events: subscription,
         }
+    }
+
+    fn device_channels(&self) -> usize {
+        if self.snapshot.channels == 0 {
+            DEFAULT_CHANNELS
+        } else {
+            self.snapshot.channels
+        }
+    }
+
+    fn lane_labels(&self) -> Vec<&'static str> {
+        let mut labels = channel_labels(self.device_channels(), self.state.channel_mode);
+        labels.truncate(MAX_LANES);
+        labels
     }
 
     /// Read one tap snapshot, re-extract the lanes, and run the ballistics for `dt_secs`.
@@ -102,14 +118,8 @@ impl PeakMeterView {
             .read_snapshot(self.state.tap_point, SNAPSHOT_FRAMES, &mut self.snapshot);
         let fresh_samples = self.snapshot.seq != self.last_seen_seq;
         self.last_seen_seq = self.snapshot.seq;
-        let device_channels = if self.snapshot.channels == 0 {
-            DEFAULT_CHANNELS
-        } else {
-            self.snapshot.channels
-        };
-        let lane_count = channel_labels(device_channels, self.state.channel_mode)
-            .len()
-            .clamp(1, MAX_LANES);
+        let device_channels = self.device_channels();
+        let lane_count = self.lane_labels().len().clamp(1, MAX_LANES);
         if self.engine.channels().len() != lane_count {
             self.engine = PeakMeterEngine::new(lane_count);
         }
@@ -140,9 +150,11 @@ impl PeakMeterView {
                 self.state.falloff,
             );
         }
-        !self
-            .engine
-            .is_settled(self.snapshot.signal_active, floor_db)
+        self.startup_pump.step(
+            !self
+                .engine
+                .is_settled(self.snapshot.signal_active, floor_db),
+        )
     }
 
     fn update_state(&mut self, cx: &mut Context<Self>, apply: impl FnOnce(&mut PeakMeterState)) {
@@ -204,7 +216,7 @@ impl PeakMeterView {
         let frame = MeterFrame {
             state: self.state.clone(),
             channels: self.engine.channels().to_vec(),
-            labels: channel_labels(self.lanes.len().max(1), self.state.channel_mode),
+            labels: self.lane_labels(),
             palette: theme.meter_palette(self.state.palette),
             active: self.snapshot.signal_active,
             settled,
@@ -249,7 +261,7 @@ impl PeakMeterView {
             readout,
             readout_id,
             Some(clip_button.into_any_element()),
-            config_btn_id.clone(),
+            config_btn_id,
             config_title,
             self.config_open,
             on_toggle,
@@ -268,7 +280,7 @@ impl PeakMeterView {
             });
 
         let popover = if self.config_open {
-            Some(self.config_popover(theme, config_btn_id, popover_id, reset_id, cx))
+            Some(self.config_popover(theme, popover_id, reset_id, cx))
         } else {
             None
         };
@@ -290,7 +302,6 @@ impl PeakMeterView {
     fn config_popover(
         &mut self,
         theme: MonoTheme,
-        anchor_id: String,
         popover_id: String,
         reset_id: String,
         cx: &mut Context<Self>,
@@ -311,7 +322,6 @@ impl PeakMeterView {
         };
         analyzer_config_popover(
             popover_id,
-            anchor_id,
             title,
             reset_id,
             reset_label,
@@ -505,6 +515,14 @@ impl PeakMeterView {
                 ChannelMode::MonoMix,
                 self.state.channel_mode,
             ),
+            option(
+                &tab_id,
+                "channel",
+                "midside",
+                self.host.t("peakMeter.channel.midSide", cx),
+                ChannelMode::MidSide,
+                self.state.channel_mode,
+            ),
         ];
         let apply = update_with(&entity, |view, value, cx| {
             view.update_state(cx, |state| state.channel_mode = value);
@@ -666,11 +684,11 @@ impl PeakMeterView {
 
         let rms_label = self.host.t("peakMeter.config.showRms", cx);
         let rms_entity = entity.clone();
-        let rms = Checkbox::new(SharedString::from(format!(
-            "{}-opt-showrms",
-            base_id(&tab_id)
-        )))
-        .xsmall()
+        let rms = MonoSwitch::new(
+            SharedString::from(format!("{}-opt-showrms", base_id(&tab_id))),
+            theme,
+        )
+        .small()
         .checked(self.state.show_rms)
         .accessibility_label(rms_label.clone())
         .cursor_pointer()
@@ -684,11 +702,11 @@ impl PeakMeterView {
 
         let ticks_label = self.host.t("peakMeter.config.showTicks", cx);
         let ticks_entity = entity;
-        let ticks = Checkbox::new(SharedString::from(format!(
-            "{}-opt-showticks",
-            base_id(&tab_id)
-        )))
-        .xsmall()
+        let ticks = MonoSwitch::new(
+            SharedString::from(format!("{}-opt-showticks", base_id(&tab_id))),
+            theme,
+        )
+        .small()
         .checked(self.state.show_ticks)
         .accessibility_label(ticks_label.clone())
         .cursor_pointer()
@@ -735,6 +753,10 @@ impl PeakMeterView {
 
     pub fn state_snapshot(&self, _cx: &App) -> PeakMeterState {
         self.state.clone()
+    }
+
+    pub fn lane_labels_for_test(&self) -> Vec<&'static str> {
+        self.lane_labels()
     }
 }
 
@@ -786,9 +808,9 @@ fn select_control<T: Copy + 'static>(
 ) -> impl IntoElement {
     let button = MonoButton::new(trigger, current_label)
         .size(MonoButtonSize::Xs)
-        .variant(MonoButtonVariant::Ghost)
+        .variant(MonoButtonVariant::Secondary)
         .build(&theme, cx);
-    compact_select_end(button, options, theme, cx, apply)
+    compact_select_end(button, options, theme, apply)
 }
 
 fn palette_key(choice: MeterPaletteChoice) -> &'static str {
@@ -818,7 +840,7 @@ fn channel_key(mode: ChannelMode) -> &'static str {
         ChannelMode::All => "peakMeter.channel.all",
         ChannelMode::StereoLr => "peakMeter.channel.stereoLr",
         ChannelMode::MonoMix => "peakMeter.channel.monoMix",
-        ChannelMode::MidSide => "peakMeter.channel.all",
+        ChannelMode::MidSide => "peakMeter.channel.midSide",
     }
 }
 

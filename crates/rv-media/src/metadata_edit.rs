@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Weak};
 
 use base64::Engine;
 use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, STANDARD};
@@ -22,8 +22,7 @@ use rv_taglib::{
     write_audio_metadata, write_audio_metadata_parts,
 };
 use serde::{Deserialize, Serialize};
-use std::sync::LazyLock;
-use tokio::sync::{Mutex, OwnedMutexGuard};
+use tokio::sync::OwnedMutexGuard;
 use uuid::Uuid;
 
 use crate::cue::{
@@ -72,11 +71,30 @@ impl EditErrorCode {
     }
 }
 
+/// Summary of completed writes committed to the database before a later item in the same
+/// batch or undo operation failed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum PartialEditCommit {
+    #[serde(rename_all = "camelCase")]
+    Apply {
+        batch_id: i64,
+        updated_track_ids: Vec<i64>,
+        unsaved_warnings: Vec<UnsavedWarning>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Undo {
+        batch_id: i64,
+        restored_track_ids: Vec<i64>,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{message}")]
 pub struct EditError {
     pub code: EditErrorCode,
     pub message: String,
+    pub partial: Option<PartialEditCommit>,
 }
 
 impl EditError {
@@ -84,6 +102,7 @@ impl EditError {
         Self {
             code,
             message: message.into(),
+            partial: None,
         }
     }
 
@@ -131,7 +150,11 @@ impl EditError {
     }
 
     pub fn to_rpc_payload(&self) -> rv_core::RpcErrorPayload {
-        rv_core::RpcErrorPayload::new(self.to_rpc_code(), self.message.clone(), None)
+        let detail = self
+            .partial
+            .as_ref()
+            .and_then(|partial| serde_json::to_string(partial).ok());
+        rv_core::RpcErrorPayload::new(self.to_rpc_code(), self.message.clone(), detail)
     }
 }
 
@@ -143,13 +166,13 @@ impl From<DatabaseError> for EditError {
 
 #[derive(Debug)]
 pub struct WriteGate {
-    locks: Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
+    locks: std::sync::Mutex<HashMap<PathBuf, Weak<tokio::sync::Mutex<()>>>>,
 }
 
 impl WriteGate {
     pub fn new() -> Self {
         Self {
-            locks: Mutex::new(HashMap::new()),
+            locks: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -163,13 +186,26 @@ impl WriteGate {
         let paths = paths.map(|path| edit_lock_path(path, cfg!(windows)));
         let unique = paths.collect::<BTreeSet<_>>();
         let mutexes = {
-            let mut map = self.locks.lock().await;
+            let mut map = self
+                .locks
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            map.retain(|_, weak| weak.strong_count() > 0);
+            let cap = map.capacity();
+            let len = map.len();
+            if cap > 256 && len * 4 < cap {
+                map.shrink_to(len.max(64));
+            }
             unique
                 .into_iter()
                 .map(|path| {
-                    map.entry(path)
-                        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-                        .clone()
+                    if let Some(existing) = map.get(&path).and_then(Weak::upgrade) {
+                        existing
+                    } else {
+                        let fresh = Arc::new(tokio::sync::Mutex::new(()));
+                        map.insert(path, Arc::downgrade(&fresh));
+                        fresh
+                    }
                 })
                 .collect::<Vec<_>>()
         };
@@ -184,12 +220,21 @@ impl WriteGate {
 #[cfg(test)]
 impl WriteGate {
     /// How many callers hold or wait for `path`'s lock, so a test can tell that its calls have
-    /// queued behind it: each one keeps its own `Arc` of the mutex besides the map's.
+    /// queued behind it: the map keeps only a `Weak`, so `strong_count` is the active user count.
     pub(crate) async fn lock_users(&self, path: &Path) -> usize {
         let path = edit_lock_path(path.to_owned(), cfg!(windows));
-        let map = self.locks.lock().await;
-        map.get(&path)
-            .map_or(0, |mutex| Arc::strong_count(mutex) - 1)
+        let map = self
+            .locks
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        map.get(&path).map_or(0, Weak::strong_count)
+    }
+
+    pub(crate) fn tracked_path_count(&self) -> usize {
+        self.locks
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .len()
     }
 }
 
@@ -220,6 +265,17 @@ pub(crate) struct SidecarLrcSnapshot {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PictureBackupRef {
+    file: String,
+    mime_type: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    picture_type: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 enum TrackSnapshot {
     #[serde(rename = "file")]
@@ -230,6 +286,12 @@ enum TrackSnapshot {
         had_cover: bool,
         #[serde(rename = "coverMime")]
         cover_mime: Option<String>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            rename = "beforePictures"
+        )]
+        before_pictures: Option<Vec<PictureBackupRef>>,
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
@@ -263,6 +325,7 @@ struct RecordedItem {
     before: String,
     after: String,
     before_cover_file: Option<String>,
+    backup_cover_files: Vec<String>,
 }
 
 struct EditBatchRow {
@@ -401,8 +464,8 @@ pub async fn apply_track_edits(
         .map(|edit| edit.track_id)
         .collect::<Vec<_>>();
     let undo_cover_dir = request.data_dir.join("undo-covers");
-    let details = {
-        let (repo, dir) = (repo.clone(), undo_cover_dir.clone());
+    let validated_details = {
+        let (repo, dir, plans) = (repo.clone(), undo_cover_dir.clone(), request.edits.clone());
         edit_off_thread(move || {
             let details = repo.get_tracks(&track_ids)?;
             fs::create_dir_all(&dir).map_err(|error| {
@@ -411,25 +474,27 @@ pub async fn apply_track_edits(
                     path_to_string(&dir)
                 ))
             })?;
-            Ok(details)
+            let detail_by_id = details
+                .iter()
+                .map(|detail| (detail.row.id, detail))
+                .collect::<HashMap<_, _>>();
+            let mut ordered = Vec::with_capacity(plans.len());
+            for plan in &plans {
+                let Some(&detail) = detail_by_id.get(&plan.track_id) else {
+                    return Err(EditError::not_found(format!(
+                        "Track {} not found",
+                        plan.track_id
+                    )));
+                };
+                validate_plan(detail, plan)?;
+                ordered.push(detail.clone());
+            }
+            Ok(ordered)
         })
         .await?
     };
-    let detail_by_id = details
-        .iter()
-        .map(|detail| (detail.row.id, detail))
-        .collect::<HashMap<_, _>>();
-    let mut validated = Vec::with_capacity(request.edits.len());
-    for plan in &request.edits {
-        let Some(&detail) = detail_by_id.get(&plan.track_id) else {
-            return Err(EditError::not_found(format!(
-                "Track {} not found",
-                plan.track_id
-            )));
-        };
-        validate_plan(detail, plan)?;
-        validated.push((plan, detail));
-    }
+    let validated: Vec<(&TrackEditPlan, &TrackDetail)> =
+        request.edits.iter().zip(&validated_details).collect();
 
     let lock_paths = validated
         .iter()
@@ -514,7 +579,14 @@ pub async fn apply_track_edits(
         Ok(batch_id) => batch_id,
         Err(error) => return Err(loop_error.unwrap_or(error)),
     };
-    if let Some(error) = loop_error {
+    if let Some(mut error) = loop_error {
+        if let Some(batch_id) = batch_id {
+            error.partial = Some(PartialEditCommit::Apply {
+                batch_id,
+                updated_track_ids,
+                unsaved_warnings,
+            });
+        }
         return Err(error);
     }
     let Some(batch_id) = batch_id else {
@@ -631,7 +703,9 @@ pub(crate) async fn apply_single_track_lyrics_edit(
             &detail,
             &path,
             &outcome.after_meta,
-        )?);
+            outcome.file_size,
+            outcome.mtime,
+        ));
         let after_had_cover = !outcome.after_meta.pictures.is_empty();
         let after_mime = outcome
             .after_meta
@@ -639,7 +713,7 @@ pub(crate) async fn apply_single_track_lyrics_edit(
             .first()
             .map(|picture| picture.mime_type.clone());
         let after_sidecar_snapshot = if let (Some(target), op) = (&sidecar_target, sidecar_op) {
-            apply_sidecar_op(target, op)?;
+            apply_sidecar_op(target, op).await?;
             modified_sidecar = Some(target.clone());
             sidecar_after_snapshot(target, op)
         } else {
@@ -652,6 +726,7 @@ pub(crate) async fn apply_single_track_lyrics_edit(
                 properties: before_meta.properties,
                 had_cover: before_had_cover,
                 cover_mime: before_mime,
+                before_pictures: None,
                 sidecar_lrc: before_sidecar_snapshot,
             })
             .map_err(|error| EditError::io(error.to_string()))?,
@@ -660,13 +735,15 @@ pub(crate) async fn apply_single_track_lyrics_edit(
                 properties: outcome.after_meta.properties,
                 had_cover: after_had_cover,
                 cover_mime: after_mime,
+                before_pictures: None,
                 sidecar_lrc: after_sidecar_snapshot,
             })
             .map_err(|error| EditError::io(error.to_string()))?,
             before_cover_file: None,
+            backup_cover_files: Vec::new(),
         });
     } else if let Some(target) = &sidecar_target {
-        apply_sidecar_op(target, sidecar_op)?;
+        apply_sidecar_op(target, sidecar_op).await?;
         modified_sidecar = Some(target.clone());
         let after = sidecar_after_snapshot(target, sidecar_op);
         recorded.push(RecordedItem {
@@ -692,6 +769,7 @@ pub(crate) async fn apply_single_track_lyrics_edit(
             })
             .map_err(|error| EditError::io(error.to_string()))?,
             before_cover_file: None,
+            backup_cover_files: Vec::new(),
         });
     }
 
@@ -708,13 +786,21 @@ pub(crate) async fn apply_single_track_lyrics_edit(
     committed.ok_or_else(|| EditError::io("Lyrics edit recorded no items"))
 }
 
-fn apply_sidecar_op(path: &Path, op: &SidecarWriteOp) -> Result<(), EditError> {
-    let bytes = match op {
-        SidecarWriteOp::Unchanged => return Ok(()),
-        SidecarWriteOp::Write(text) => Some(text.as_bytes()),
-        SidecarWriteOp::Delete => None,
-    };
-    write_sidecar_lrc_atomic(path, bytes).map_err(|error| EditError::io(error.message))
+async fn apply_sidecar_op(path: &Path, op: &SidecarWriteOp) -> Result<(), EditError> {
+    if matches!(op, SidecarWriteOp::Unchanged) {
+        return Ok(());
+    }
+    let path = path.to_path_buf();
+    let op = op.clone();
+    edit_off_thread(move || {
+        let bytes = match &op {
+            SidecarWriteOp::Unchanged => return Ok(()),
+            SidecarWriteOp::Write(text) => Some(text.as_bytes()),
+            SidecarWriteOp::Delete => None,
+        };
+        write_sidecar_lrc_atomic(&path, bytes).map_err(|error| EditError::io(error.message))
+    })
+    .await
 }
 
 fn sidecar_before_snapshot(path: &Path, bytes: Option<&[u8]>) -> SidecarLrcSnapshot {
@@ -785,7 +871,10 @@ impl UndoCoverFiles {
     /// The backup file for `bytes`, and whether this call created it. Blocking I/O.
     fn backup(&self, bytes: &[u8]) -> Result<(String, bool), EditError> {
         let hash = cover_hash(bytes);
-        let mut by_hash = self.by_hash.lock().expect("undo cover files");
+        let mut by_hash = self
+            .by_hash
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         if let Some(existing) = by_hash.get(&hash) {
             return Ok((existing.clone(), false));
         }
@@ -804,7 +893,7 @@ impl UndoCoverFiles {
     fn discard(&self, path: &str) {
         self.by_hash
             .lock()
-            .expect("undo cover files")
+            .unwrap_or_else(|poison| poison.into_inner())
             .retain(|_, existing| existing != path);
         let _ = fs::remove_file(path);
     }
@@ -852,10 +941,17 @@ fn dedup_refreshed_rows(rows: Vec<NewTrack>) -> Vec<NewTrack> {
 }
 
 fn retire_cover_files(recorded: &[RecordedItem]) {
+    let mut paths = BTreeSet::new();
     for item in recorded {
         if let Some(cover_file) = &item.before_cover_file {
-            let _ = fs::remove_file(cover_file);
+            paths.insert(cover_file.as_str());
         }
+        for file in &item.backup_cover_files {
+            paths.insert(file.as_str());
+        }
+    }
+    for cover_file in paths {
+        let _ = fs::remove_file(cover_file);
     }
 }
 
@@ -873,13 +969,18 @@ pub fn get_edit_batch_diff(
             (
                 TrackSnapshot::File {
                     had_cover: before_cover,
+                    before_pictures,
                     ..
                 },
                 TrackSnapshot::File {
                     had_cover: after_cover,
                     ..
                 },
-            ) => before_cover != after_cover || row.before_cover_file.is_some(),
+            ) => {
+                before_cover != after_cover
+                    || row.before_cover_file.is_some()
+                    || before_pictures.is_some()
+            }
             _ => false,
         };
         let path = match &before {
@@ -957,7 +1058,7 @@ pub async fn undo_edit_batch(
         .await?
     };
     let mut restored_track_ids = Vec::new();
-    let mut retired_cover_files = Vec::new();
+    let mut retired_cover_files = BTreeSet::new();
     let mut all_refreshed_rows = Vec::with_capacity(items.len());
     let mut replaced_paths = Vec::with_capacity(items.len());
     let mut loop_error = None;
@@ -981,24 +1082,33 @@ pub async fn undo_edit_batch(
                     properties,
                     had_cover,
                     cover_mime,
+                    before_pictures,
                     sidecar_lrc,
                 } => {
                     restore_file_snapshot(
-                        &path,
-                        &properties,
-                        had_cover,
-                        cover_mime.as_deref(),
-                        &after,
-                        row.before_cover_file.as_deref(),
+                        FileRestore {
+                            path: &path,
+                            properties: &properties,
+                            had_cover,
+                            cover_mime: cover_mime.as_deref(),
+                            before_pictures: before_pictures.as_deref(),
+                            before_cover_file: row.before_cover_file.as_deref(),
+                            after: &after,
+                        },
                         detail,
                         &mut all_refreshed_rows,
                     )
                     .await?;
                     if let Some(cover_file) = &row.before_cover_file {
-                        retired_cover_files.push(cover_file.clone());
+                        retired_cover_files.insert(cover_file.clone());
+                    }
+                    if let Some(pics) = &before_pictures {
+                        for pic in pics {
+                            retired_cover_files.insert(pic.file.clone());
+                        }
                     }
                     if let Some(sidecar) = &sidecar_lrc {
-                        restore_sidecar(&sidecar.path, sidecar.raw_base64.as_deref())?;
+                        restore_sidecar(&sidecar.path, sidecar.raw_base64.as_deref()).await?;
                         replaced_paths.push(PathBuf::from(&sidecar.path));
                     }
                     replaced_paths.push(PathBuf::from(path));
@@ -1007,7 +1117,7 @@ pub async fn undo_edit_batch(
                 TrackSnapshot::SidecarLrc {
                     path, raw_base64, ..
                 } => {
-                    restore_sidecar(&path, raw_base64.as_deref())?;
+                    restore_sidecar(&path, raw_base64.as_deref()).await?;
                     replaced_paths.push(PathBuf::from(path));
                     restored_track_ids.push(row.track_id);
                 }
@@ -1052,7 +1162,13 @@ pub async fn undo_edit_batch(
         })
         .await
     };
-    if let Some(error) = loop_error {
+    if let Some(mut error) = loop_error {
+        if finished.is_ok() && !restored_track_ids.is_empty() {
+            error.partial = Some(PartialEditCommit::Undo {
+                batch_id,
+                restored_track_ids,
+            });
+        }
         return Err(error);
     }
     finished?;
@@ -1198,38 +1314,39 @@ async fn apply_cue_edit(
 ) -> Result<(), EditError> {
     let cue_path = detail.row.cue_path.clone().unwrap_or_default();
     let cue_track_no = detail.row.cue_track_no.unwrap_or(0);
-    let before_bytes = read_regular_file(Path::new(&cue_path))
-        .map_err(|error| EditError::io(format!("Failed to read CUE ({cue_path}): {error}")))?;
-    let decoded = decode_cue_buffer(&before_bytes).map_err(map_cue_error)?;
     let patch = build_cue_patch(&plan.fields);
-    let next_text = rewrite_cue_text(&decoded.text, cue_track_no, &patch).map_err(map_cue_error)?;
-    let mut tmp_guard = TempFileGuard::new(Path::new(&cue_path).with_file_name(format!(
-        ".rv-edit-cue-{}-{}.cue",
-        std::process::id(),
-        Uuid::new_v4()
-    )));
-    let write_result = async {
-        fs::write(&tmp_guard.path, next_text.as_bytes())
-            .map_err(|error| EditError::io(error.to_string()))?;
-        let staged_sheet = parse_cue_sheet(&tmp_guard.path)
-            .await
-            .map_err(map_cue_error)?;
-        sync_regular_file(&tmp_guard.path).map_err(|error| EditError::io(error.to_string()))?;
-        fs::set_permissions(
-            &tmp_guard.path,
-            fs::metadata(&cue_path)
-                .map_err(|error| EditError::io(error.to_string()))?
-                .permissions(),
-        )
-        .map_err(|error| EditError::io(error.to_string()))?;
-        fs::rename(&tmp_guard.path, &cue_path).map_err(|error| EditError::io(error.to_string()))?;
-        tmp_guard.disarm();
-        renamed_cue_sheet(staged_sheet, Path::new(&cue_path)).map_err(map_cue_error)
-    }
-    .await;
-    let final_sheet = match write_result {
+    let (before_bytes, next_text, tmp_guard) = {
+        let cue_path = cue_path.clone();
+        edit_off_thread(move || {
+            let before_bytes = read_regular_file(Path::new(&cue_path)).map_err(|error| {
+                EditError::io(format!("Failed to read CUE ({cue_path}): {error}"))
+            })?;
+            let decoded = decode_cue_buffer(&before_bytes).map_err(map_cue_error)?;
+            let next_text =
+                rewrite_cue_text(&decoded.text, cue_track_no, &patch).map_err(map_cue_error)?;
+            let tmp_guard = TempFileGuard::new(Path::new(&cue_path).with_file_name(format!(
+                ".rv-edit-cue-{}-{}.cue",
+                std::process::id(),
+                Uuid::new_v4()
+            )));
+            fs::write(&tmp_guard.path, next_text.as_bytes()).map_err(|error| {
+                EditError::io(format!("Failed atomic CUE write ({cue_path}): {error}"))
+            })?;
+            Ok((before_bytes, next_text, tmp_guard))
+        })
+        .await?
+    };
+    let staged_sheet = match parse_cue_sheet(&tmp_guard.path)
+        .await
+        .map_err(map_cue_error)
+    {
         Ok(sheet) => sheet,
         Err(error) => {
+            let _ = edit_off_thread(move || {
+                drop(tmp_guard);
+                Ok(())
+            })
+            .await;
             return Err(if error.code == EditErrorCode::Io {
                 EditError::io(format!(
                     "Failed atomic CUE write ({cue_path}): {}",
@@ -1238,6 +1355,38 @@ async fn apply_cue_edit(
             } else {
                 error
             });
+        }
+    };
+    let final_sheet = {
+        let cue_path_for_publish = cue_path.clone();
+        let publish = edit_off_thread(move || {
+            let mut tmp_guard = tmp_guard;
+            sync_regular_file(&tmp_guard.path).map_err(|error| EditError::io(error.to_string()))?;
+            fs::set_permissions(
+                &tmp_guard.path,
+                fs::metadata(&cue_path_for_publish)
+                    .map_err(|error| EditError::io(error.to_string()))?
+                    .permissions(),
+            )
+            .map_err(|error| EditError::io(error.to_string()))?;
+            fs::rename(&tmp_guard.path, &cue_path_for_publish)
+                .map_err(|error| EditError::io(error.to_string()))?;
+            tmp_guard.disarm();
+            renamed_cue_sheet(staged_sheet, Path::new(&cue_path_for_publish)).map_err(map_cue_error)
+        })
+        .await;
+        match publish {
+            Ok(sheet) => sheet,
+            Err(error) => {
+                return Err(if error.code == EditErrorCode::Io {
+                    EditError::io(format!(
+                        "Failed atomic CUE write ({cue_path}): {}",
+                        error.message
+                    ))
+                } else {
+                    error
+                });
+            }
         }
     };
     let refreshed = cue_sheet_to_new_tracks(&final_sheet);
@@ -1264,6 +1413,7 @@ async fn apply_cue_edit(
         })
         .map_err(|error| EditError::io(error.to_string()))?,
         before_cover_file: None,
+        backup_cover_files: Vec::new(),
     });
     updated_track_ids.push(detail.row.id);
     Ok(())
@@ -1280,22 +1430,44 @@ async fn apply_file_edit(
     resolved_cover: Option<&SharedPictures>,
 ) -> Result<(), EditError> {
     let path = PathBuf::from(&detail.row.path);
-    let (before_meta, id3v2_version, before_cover) = {
+    let (before_meta, id3v2_version, before_pictures, created_files) = {
         let (path, undo_covers) = (path.clone(), Arc::clone(undo_covers));
         let replaces_cover = resolved_cover.is_some();
         edit_off_thread(move || {
             let before_meta =
                 read_audio_metadata(&path).map_err(|error| EditError::io(error.to_string()))?;
             let id3v2_version = detect_id3v2_major_version(&path);
-            let before_cover = match before_meta
-                .pictures
-                .iter()
-                .find(|picture| !picture.data.is_empty())
-            {
-                Some(picture) if replaces_cover => Some(undo_covers.backup(&picture.data)?),
-                _ => None,
-            };
-            Ok((before_meta, id3v2_version, before_cover))
+            let mut refs = Vec::new();
+            let mut created_files = Vec::new();
+            if replaces_cover {
+                for picture in before_meta
+                    .pictures
+                    .iter()
+                    .filter(|picture| !picture.data.is_empty())
+                {
+                    match undo_covers.backup(&picture.data) {
+                        Ok((file, created)) => {
+                            if created {
+                                created_files.push(file.clone());
+                            }
+                            refs.push(PictureBackupRef {
+                                file,
+                                mime_type: picture.mime_type.clone(),
+                                description: picture.description.clone(),
+                                picture_type: picture.picture_type.clone(),
+                            });
+                        }
+                        Err(error) => {
+                            for file in &created_files {
+                                undo_covers.discard(file);
+                            }
+                            return Err(error);
+                        }
+                    }
+                }
+            }
+            let before_pictures = (!refs.is_empty()).then_some(refs);
+            Ok((before_meta, id3v2_version, before_pictures, created_files))
         })
         .await?
     };
@@ -1304,7 +1476,17 @@ async fn apply_file_edit(
         .pictures
         .iter()
         .find(|picture| !picture.data.is_empty());
-    let before_cover_file = before_cover.as_ref().map(|(file, _)| file.clone());
+    let before_cover_file = before_pictures
+        .as_ref()
+        .and_then(|pics| pics.first())
+        .map(|pic| pic.file.clone());
+    let backup_cover_files = before_pictures
+        .as_ref()
+        .map(|pics| {
+            let unique: BTreeSet<&str> = pics.iter().map(|pic| pic.file.as_str()).collect();
+            unique.into_iter().map(str::to_owned).collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
     let outcome = write_file_in_place(
         &path,
         &next_properties,
@@ -1315,8 +1497,15 @@ async fn apply_file_edit(
     let outcome = match outcome {
         Ok(outcome) => outcome,
         Err(error) => {
-            if let Some((file, true)) = &before_cover {
-                undo_covers.discard(file);
+            if !created_files.is_empty() {
+                let undo_covers = Arc::clone(undo_covers);
+                let _ = edit_off_thread(move || {
+                    for file in &created_files {
+                        undo_covers.discard(file);
+                    }
+                    Ok(())
+                })
+                .await;
             }
             return Err(error);
         }
@@ -1336,7 +1525,13 @@ async fn apply_file_edit(
         .pictures
         .first()
         .map(|picture| picture.mime_type.clone());
-    refreshed_rows.push(build_updated_track_row(detail, &path, &outcome.after_meta)?);
+    refreshed_rows.push(build_updated_track_row(
+        detail,
+        &path,
+        &outcome.after_meta,
+        outcome.file_size,
+        outcome.mtime,
+    ));
     let after_props = outcome.after_meta.properties;
     recorded.push(RecordedItem {
         track_id: detail.row.id,
@@ -1345,6 +1540,7 @@ async fn apply_file_edit(
             properties: before_props,
             had_cover: before_had_cover,
             cover_mime: before_mime,
+            before_pictures,
             sidecar_lrc: None,
         })
         .map_err(|error| EditError::io(error.to_string()))?,
@@ -1353,10 +1549,12 @@ async fn apply_file_edit(
             properties: after_props,
             had_cover: after_had_cover,
             cover_mime: after_mime,
+            before_pictures: None,
             sidecar_lrc: None,
         })
         .map_err(|error| EditError::io(error.to_string()))?,
         before_cover_file,
+        backup_cover_files,
     });
     updated_track_ids.push(detail.row.id);
     Ok(())
@@ -1365,6 +1563,8 @@ async fn apply_file_edit(
 struct WriteOutcome {
     after_meta: TaglibMetadata,
     unsaved_fields: Vec<String>,
+    file_size: i64,
+    mtime: i64,
 }
 
 /// Writes the tags (and the shared artwork, if any) in place and reads the result back, all
@@ -1392,9 +1592,12 @@ async fn write_file_in_place(
         .map_err(|error| EditError::io(error.to_string()))?;
         let after_meta =
             read_audio_metadata(&target).map_err(|error| EditError::io(error.to_string()))?;
+        let stat = fs::metadata(&target).map_err(|error| EditError::io(error.to_string()))?;
         Ok(WriteOutcome {
             after_meta,
             unsaved_fields: unsaved.unsaved_fields,
+            file_size: i64::try_from(stat.len()).unwrap_or(i64::MAX),
+            mtime: mtime_unix_secs(&stat),
         })
     })
     .await
@@ -1407,88 +1610,75 @@ async fn restore_file_atomically_and_verify(
     pictures: Option<&[TaglibPictureInput]>,
     id3v2_version: i32,
 ) -> Result<WriteOutcome, EditError> {
-    // Stat the target before touching anything: if it cannot be inspected, the write must
-    // fail here. The permission bits are only consumed on unix.
-    let stat = fs::symlink_metadata(target_path).map_err(|error| {
-        EditError::io(format!(
-            "Failed atomic metadata write for {}: {error}",
-            path_to_string(target_path)
-        ))
-    })?;
-    #[cfg(unix)]
-    let mode_bits = {
-        use std::os::unix::fs::PermissionsExt;
-        stat.permissions().mode()
-    };
-    #[cfg(not(unix))]
-    let _ = stat;
-    let ext = dotted_extension(target_path);
-    let mut tmp_guard = TempFileGuard::new(target_path.with_file_name(format!(
-        ".rv-edit-{}-{}{ext}",
-        std::process::id(),
-        Uuid::new_v4()
-    )));
+    let target = target_path.to_path_buf();
     let options = TaglibWriteOptions {
         properties: Some(properties.clone()),
         pictures: pictures.map(<[TaglibPictureInput]>::to_vec),
         id3v2_version: Some(id3v2_version),
     };
-    let tmp_for_write = tmp_guard.path.clone();
-    let target_for_copy = target_path.to_path_buf();
-    let result = async {
-        // The copy (the whole audio file), the tag write, the verification read and the fsync
-        // are blocking I/O, so they run on the blocking pool. The rename stays here, after the
-        // last await, so dropping this future can never publish a half-checked restore.
-        let (write_path, copy_source) = (tmp_for_write.clone(), target_for_copy.clone());
-        let unsaved = tokio::task::spawn_blocking(move || {
-            // Keep the native copy's file attributes and reject non-regular inputs at the
-            // copy boundary.
-            copy_source
-                .metadata()
-                .and_then(require_regular_file)
-                .and_then(|_| fs::copy(&copy_source, &write_path))
-                .map_err(|error| EditError::io(error.to_string()))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&write_path, fs::Permissions::from_mode(mode_bits | 0o200))
-                    .map_err(|error| EditError::io(error.to_string()))?;
-            }
-            write_audio_metadata(&write_path, &options)
-                .map_err(|error| EditError::io(error.to_string()))
-        })
-        .await
-        .map_err(|error| EditError::io(error.to_string()))??;
+    // The whole atomic restore (stat, full-file copy, tag write, verification read, fsync,
+    // permission restore, rename, and final stat) runs inside one blocking task owning
+    // `TempFileGuard` so a Tokio worker never blocks and an error never publishes unverified data.
+    let result = tokio::task::spawn_blocking(move || {
+        let stat =
+            fs::symlink_metadata(&target).map_err(|error| EditError::io(error.to_string()))?;
+        #[cfg(unix)]
+        let mode_bits = {
+            use std::os::unix::fs::PermissionsExt;
+            stat.permissions().mode()
+        };
+        #[cfg(not(unix))]
+        let _ = stat;
+        let ext = dotted_extension(&target);
+        let mut tmp_guard = TempFileGuard::new(target.with_file_name(format!(
+            ".rv-edit-{}-{}{ext}",
+            std::process::id(),
+            Uuid::new_v4()
+        )));
+        target
+            .metadata()
+            .and_then(require_regular_file)
+            .and_then(|_| fs::copy(&target, &tmp_guard.path))
+            .map_err(|error| EditError::io(error.to_string()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(
+                &tmp_guard.path,
+                fs::Permissions::from_mode(mode_bits | 0o200),
+            )
+            .map_err(|error| EditError::io(error.to_string()))?;
+        }
+        let unsaved = write_audio_metadata(&tmp_guard.path, &options)
+            .map_err(|error| EditError::io(error.to_string()))?;
         if !unsaved.unsaved_fields.is_empty() {
             return Err(EditError::io(format!(
                 "Unable to restore fields: {}",
                 unsaved.unsaved_fields.join(", "),
             )));
         }
-        let read_path = tmp_for_write.clone();
-        let after_meta = tokio::task::spawn_blocking(move || {
-            let after_meta = read_audio_metadata(&read_path)
-                .map_err(|error| EditError::io(error.to_string()))?;
-            sync_regular_file(&read_path).map_err(|error| EditError::io(error.to_string()))?;
-            Ok::<_, EditError>(after_meta)
-        })
-        .await
-        .map_err(|error| EditError::io(error.to_string()))??;
+        let after_meta = read_audio_metadata(&tmp_guard.path)
+            .map_err(|error| EditError::io(error.to_string()))?;
+        sync_regular_file(&tmp_guard.path).map_err(|error| EditError::io(error.to_string()))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&tmp_for_write, fs::Permissions::from_mode(mode_bits))
+            fs::set_permissions(&tmp_guard.path, fs::Permissions::from_mode(mode_bits))
                 .map_err(|error| EditError::io(error.to_string()))?;
         }
-        fs::rename(&tmp_for_write, &target_for_copy)
-            .map_err(|error| EditError::io(error.to_string()))?;
+        fs::rename(&tmp_guard.path, &target).map_err(|error| EditError::io(error.to_string()))?;
         tmp_guard.disarm();
+        let after_stat = fs::metadata(&target).map_err(|error| EditError::io(error.to_string()))?;
         Ok::<_, EditError>(WriteOutcome {
             after_meta,
             unsaved_fields: unsaved.unsaved_fields,
+            file_size: i64::try_from(after_stat.len()).unwrap_or(i64::MAX),
+            mtime: mtime_unix_secs(&after_stat),
         })
-    }
-    .await;
+    })
+    .await
+    .map_err(|error| EditError::io(error.to_string()))
+    .and_then(|inner| inner);
     result.map_err(|error| {
         EditError::io(format!(
             "Failed atomic metadata write for {}: {}",
@@ -1507,38 +1697,48 @@ async fn resolve_target_cover(
         Some(CoverEdit::Clear) => return Ok(Some(Vec::new())),
         Some(CoverEdit::SetBase64 { base64 }) => decode_cover_base64(base64)?,
         Some(CoverEdit::SetFile { path }) => {
-            let mut bytes = Vec::new();
-            open_regular_file(Path::new(path))
-                .and_then(|file| {
-                    file.take((MAX_COVER_BYTES + 1) as u64)
-                        .read_to_end(&mut bytes)
-                })
-                .map_err(|error| {
-                    EditError::io(format!("Cannot read cover image file ({path}): {error}"))
-                })?;
-            bytes
+            let path = path.clone();
+            edit_off_thread(move || {
+                let mut bytes = Vec::new();
+                open_regular_file(Path::new(&path))
+                    .and_then(|file| {
+                        file.take((MAX_COVER_BYTES + 1) as u64)
+                            .read_to_end(&mut bytes)
+                    })
+                    .map_err(|error| {
+                        EditError::io(format!("Cannot read cover image file ({path}): {error}"))
+                    })?;
+                Ok(bytes)
+            })
+            .await?
         }
         Some(CoverEdit::CopyFromTrack { source_track_id }) => {
-            let source = repo
-                .get_tracks(&[*source_track_id])?
-                .into_iter()
-                .next()
-                .ok_or_else(|| {
-                    EditError::not_found(format!(
-                        "Source track {source_track_id} for cover copy not found"
-                    ))
-                })?;
-            let meta = read_metadata_blocking(Path::new(&source.row.path)).await?;
-            let picture = meta
-                .pictures
-                .into_iter()
-                .find(|picture| !picture.data.is_empty())
-                .ok_or_else(|| {
-                    EditError::invalid_input(format!(
-                        "Source track {source_track_id} has no embedded cover"
-                    ))
-                })?;
-            picture.data
+            let repo = repo.clone();
+            let source_track_id = *source_track_id;
+            edit_off_thread(move || {
+                let source = repo
+                    .get_tracks(&[source_track_id])?
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| {
+                        EditError::not_found(format!(
+                            "Source track {source_track_id} for cover copy not found"
+                        ))
+                    })?;
+                let meta = read_audio_metadata(Path::new(&source.row.path))
+                    .map_err(|error| EditError::io(error.to_string()))?;
+                let picture = meta
+                    .pictures
+                    .into_iter()
+                    .find(|picture| !picture.data.is_empty())
+                    .ok_or_else(|| {
+                        EditError::invalid_input(format!(
+                            "Source track {source_track_id} has no embedded cover"
+                        ))
+                    })?;
+                Ok(picture.data)
+            })
+            .await?
         }
     };
     let Some(mime) = detect_image_mime(&bytes) else {
@@ -1668,8 +1868,9 @@ fn build_updated_track_row(
     existing: &TrackDetail,
     target_path: &Path,
     meta: &TaglibMetadata,
-) -> Result<NewTrack, EditError> {
-    let stat = fs::metadata(target_path).map_err(|error| EditError::io(error.to_string()))?;
+    file_size: i64,
+    mtime: i64,
+) -> NewTrack {
     let props = &meta.properties;
     let first_pic = meta
         .pictures
@@ -1700,15 +1901,15 @@ fn build_updated_track_row(
                 .join("; ")
         })
         .filter(|value| !value.is_empty());
-    Ok(NewTrack {
+    NewTrack {
         path: path_to_string(target_path),
         track_key: existing.track_key.clone(),
         cue_path: None,
         cue_track_no: None,
         cue_start_ms: None,
         cue_end_ms: None,
-        size: i64::try_from(stat.len()).unwrap_or(i64::MAX),
-        mtime: mtime_unix_secs(&stat),
+        size: file_size,
+        mtime,
         container: meta.container.clone(),
         codec: meta.codec.clone(),
         duration_ms: meta.length_ms.max(0),
@@ -1744,15 +1945,22 @@ fn build_updated_track_row(
         tags: props.clone(),
         writable: existing.row.writable,
         scan_error: None,
-    })
+    }
 }
 
-async fn read_metadata_blocking(path: &Path) -> Result<TaglibMetadata, EditError> {
-    let path = path.to_path_buf();
-    tokio::task::spawn_blocking(move || read_audio_metadata(&path))
-        .await
-        .map_err(|error| EditError::io(error.to_string()))?
-        .map_err(|error| EditError::io(error.to_string()))
+/// Reassigns edit-journal rows from a merged track onto its surviving target.
+///
+/// `rv-media` owns `edit_batches`/`edit_items` (decision #28); keeping this helper here confines
+/// all edit-journal SQL to `metadata_edit.rs`.
+#[cfg(any(windows, test))]
+pub(crate) fn repoint_edit_items_on_merge(
+    tx: &rv_db::Connection,
+    from_track_id: i64,
+    into_track_id: i64,
+) -> rv_db::DbResult<()> {
+    tx.prepare_cached(r#"UPDATE "edit_items" SET "track_id" = ?2 WHERE "track_id" = ?1"#)?
+        .execute((from_track_id, into_track_id))?;
+    Ok(())
 }
 
 fn insert_batch(
@@ -1915,29 +2123,55 @@ async fn restore_cue_bytes(
     let bytes = STANDARD
         .decode(raw_base64)
         .map_err(|error| EditError::io(format!("Invalid CUE snapshot: {error}")))?;
-    let mut tmp_guard = TempFileGuard::new(Path::new(cue_path).with_file_name(format!(
-        ".rv-undo-cue-{}-{}.cue",
-        std::process::id(),
-        Uuid::new_v4()
-    )));
-    let result = async {
-        fs::write(&tmp_guard.path, &bytes).map_err(|error| EditError::io(error.to_string()))?;
-        let staged_sheet = parse_cue_sheet(&tmp_guard.path)
-            .await
-            .map_err(map_cue_error)?;
+    let tmp_guard = {
+        let cue_path = cue_path.to_owned();
+        edit_off_thread(move || {
+            let tmp_guard = TempFileGuard::new(Path::new(&cue_path).with_file_name(format!(
+                ".rv-undo-cue-{}-{}.cue",
+                std::process::id(),
+                Uuid::new_v4()
+            )));
+            fs::write(&tmp_guard.path, &bytes).map_err(|error| {
+                EditError::io(format!("Failed restoring CUE sheet ({cue_path}): {error}"))
+            })?;
+            Ok(tmp_guard)
+        })
+        .await?
+    };
+    let staged_sheet = match parse_cue_sheet(&tmp_guard.path)
+        .await
+        .map_err(map_cue_error)
+    {
+        Ok(sheet) => sheet,
+        Err(error) => {
+            let _ = edit_off_thread(move || {
+                drop(tmp_guard);
+                Ok(())
+            })
+            .await;
+            return Err(EditError::io(format!(
+                "Failed restoring CUE sheet ({cue_path}): {}",
+                error.message
+            )));
+        }
+    };
+    let cue_path_owned = cue_path.to_owned();
+    let result = edit_off_thread(move || {
+        let mut tmp_guard = tmp_guard;
         sync_regular_file(&tmp_guard.path).map_err(|error| EditError::io(error.to_string()))?;
-        match fs::metadata(cue_path) {
+        match fs::metadata(&cue_path_owned) {
             Ok(metadata) => fs::set_permissions(&tmp_guard.path, metadata.permissions())
                 .map_err(|error| EditError::io(error.to_string()))?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(EditError::io(error.to_string())),
         }
-        fs::rename(&tmp_guard.path, cue_path).map_err(|error| EditError::io(error.to_string()))?;
+        fs::rename(&tmp_guard.path, &cue_path_owned)
+            .map_err(|error| EditError::io(error.to_string()))?;
         tmp_guard.disarm();
-        let sheet = renamed_cue_sheet(staged_sheet, Path::new(cue_path))
+        let sheet = renamed_cue_sheet(staged_sheet, Path::new(&cue_path_owned))
             .map_err(|error| EditError::io(error.to_string()))?;
         Ok::<_, EditError>(cue_sheet_to_new_tracks(&sheet))
-    }
+    })
     .await;
     match result {
         Ok(rows) => {
@@ -1951,33 +2185,76 @@ async fn restore_cue_bytes(
     }
 }
 
-async fn restore_file_snapshot(
-    path: &str,
-    properties: &BTreeMap<String, Vec<String>>,
+struct FileRestore<'a> {
+    path: &'a str,
+    properties: &'a BTreeMap<String, Vec<String>>,
     had_cover: bool,
-    cover_mime: Option<&str>,
-    after: &TrackSnapshot,
-    before_cover_file: Option<&str>,
+    cover_mime: Option<&'a str>,
+    before_pictures: Option<&'a [PictureBackupRef]>,
+    before_cover_file: Option<&'a str>,
+    after: &'a TrackSnapshot,
+}
+
+async fn restore_file_snapshot(
+    restore: FileRestore<'_>,
     detail: Option<&TrackDetail>,
     refreshed_rows: &mut Vec<NewTrack>,
 ) -> Result<(), EditError> {
-    let cover_changed = match after {
+    let cover_changed = match restore.after {
         TrackSnapshot::File {
             had_cover: after_cover,
             ..
-        } => had_cover != *after_cover || before_cover_file.is_some(),
+        } => {
+            restore.had_cover != *after_cover
+                || restore.before_cover_file.is_some()
+                || restore.before_pictures.is_some()
+        }
         _ => false,
     };
     let (id3v2_version, pictures) = {
-        let path = path.to_owned();
-        let before_cover_file = before_cover_file.map(str::to_owned);
-        let cover_mime = cover_mime.map(str::to_owned);
+        let path = restore.path.to_owned();
+        let before_pictures = restore.before_pictures.map(<[PictureBackupRef]>::to_vec);
+        let before_cover_file = restore.before_cover_file.map(str::to_owned);
+        let cover_mime = restore.cover_mime.map(str::to_owned);
+        let had_cover = restore.had_cover;
         edit_off_thread(move || {
             let id3v2_version = detect_id3v2_major_version(Path::new(&path));
             if !cover_changed {
                 return Ok((id3v2_version, None));
             }
-            let pictures = if let Some(cover_file) = before_cover_file
+            let pictures = if let Some(refs) = before_pictures
+                && !refs.is_empty()
+            {
+                let mut restored = Vec::with_capacity(refs.len());
+                for pic_ref in refs {
+                    let bytes = read_regular_file(Path::new(&pic_ref.file)).map_err(|error| {
+                        if error.kind() == std::io::ErrorKind::NotFound {
+                            EditError::io(format!("Missing undo cover backup for {path}"))
+                        } else {
+                            EditError::io(error.to_string())
+                        }
+                    })?;
+                    let mime = if !pic_ref.mime_type.is_empty() {
+                        pic_ref.mime_type
+                    } else {
+                        detect_image_mime(&bytes)
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| "image/png".to_owned())
+                    };
+                    let picture_type = if !pic_ref.picture_type.is_empty() {
+                        pic_ref.picture_type
+                    } else {
+                        "Front Cover".to_owned()
+                    };
+                    restored.push(TaglibPictureInput {
+                        data: bytes,
+                        mime_type: Some(mime),
+                        description: Some(pic_ref.description),
+                        picture_type: Some(picture_type),
+                    });
+                }
+                restored
+            } else if let Some(cover_file) = before_cover_file
                 && Path::new(&cover_file).exists()
             {
                 let bytes = read_regular_file(Path::new(&cover_file))
@@ -2003,8 +2280,8 @@ async fn restore_file_snapshot(
         .await?
     };
     let outcome = restore_file_atomically_and_verify(
-        Path::new(path),
-        properties,
+        Path::new(restore.path),
+        restore.properties,
         pictures.as_deref(),
         id3v2_version,
     )
@@ -2012,16 +2289,18 @@ async fn restore_file_snapshot(
     if let Some(detail) = detail {
         refreshed_rows.push(build_updated_track_row(
             detail,
-            &ordinary_path(PathBuf::from(path)),
+            &ordinary_path(PathBuf::from(restore.path)),
             &outcome.after_meta,
-        )?);
+            outcome.file_size,
+            outcome.mtime,
+        ));
     }
     Ok(())
 }
 
 /// Restores a sidecar `.lrc` from an undo snapshot: exact bytes when recorded, or deletion when
 /// the batch created it.
-fn restore_sidecar(path: &str, raw_base64: Option<&str>) -> Result<(), EditError> {
+async fn restore_sidecar(path: &str, raw_base64: Option<&str>) -> Result<(), EditError> {
     let bytes =
         match raw_base64 {
             Some(encoded) => Some(STANDARD.decode(encoded).map_err(|error| {
@@ -2029,8 +2308,12 @@ fn restore_sidecar(path: &str, raw_base64: Option<&str>) -> Result<(), EditError
             })?),
             None => None,
         };
-    write_sidecar_lrc_atomic(Path::new(path), bytes.as_deref())
-        .map_err(|error| EditError::io(error.message))
+    let path = PathBuf::from(path);
+    edit_off_thread(move || {
+        write_sidecar_lrc_atomic(&path, bytes.as_deref())
+            .map_err(|error| EditError::io(error.message))
+    })
+    .await
 }
 
 fn find_last_slice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -2143,15 +2426,19 @@ fn metadata_reads_reject_fifo_audio_and_covers_without_blocking() {
                     properties: BTreeMap::new(),
                     had_cover: false,
                     cover_mime: None,
+                    before_pictures: None,
                     sidecar_lrc: None,
                 };
                 let error = restore_file_snapshot(
-                    &path,
-                    &BTreeMap::new(),
-                    true,
-                    None,
-                    &after,
-                    Some(&path),
+                    FileRestore {
+                        path: &path,
+                        properties: &BTreeMap::new(),
+                        had_cover: true,
+                        cover_mime: None,
+                        before_pictures: None,
+                        before_cover_file: Some(&path),
+                        after: &after,
+                    },
                     None,
                     &mut Vec::new(),
                 )

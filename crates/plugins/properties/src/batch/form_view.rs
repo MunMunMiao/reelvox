@@ -1,10 +1,11 @@
 //! Field and cover sections of the batch editor form.
 use rv_ui_kit::components::{CoverArt, CoverSize, MonoButton, compact_select};
+use rv_ui_kit::components::{MonoInput, MonoInputSize};
+use rv_ui_kit::components::{MonoSegmentedTab, MonoSegmentedTabs};
 
 use super::*;
 use crate::view_mode;
 use rv_plugin_api::pane::form_grid_cols;
-use rv_ui_kit::theme::metrics;
 
 /// Label column of the batch-edit form, and the cover thumbnail beside its cover field.
 const FIELD_LABEL_W: gpui_kit::Pixels = px(88.);
@@ -42,16 +43,8 @@ impl BatchView {
         let on_select =
             move |target, cx: &mut App| pane.update(cx, |this, cx| this.set_sub_tab(target, cx));
         let tabs = if viewing {
-            dock_segmented_tabs(
-                "multi-properties-tabs",
-                None,
-                tabs,
-                sub,
-                theme,
-                cx,
-                on_select,
-            )
-            .into_any_element()
+            dock_segmented_tabs("multi-properties-tabs", None, tabs, sub, theme, on_select)
+                .into_any_element()
         } else {
             let [common, cover] = tabs;
             let rules = (
@@ -65,7 +58,6 @@ impl BatchView {
                 [common, cover, rules],
                 sub,
                 theme,
-                cx,
                 on_select,
             )
             .into_any_element()
@@ -206,13 +198,19 @@ impl BatchView {
                     .flex_row_dir(cx)
                     .items_center()
                     .gap_1()
-                    .child(div().w(FIELD_LABEL_W).min_w(px(0.)).child(label.clone()))
+                    .child(
+                        div()
+                            .w(FIELD_LABEL_W)
+                            .min_w(px(0.))
+                            .text_color(theme.fg_3)
+                            .child(label.clone()),
+                    )
                     .child(self.mode_select(tab_id, key, mode, &label, &theme, cx))
                     .children(input.map(|input| {
                         div().flex_1().min_w(px(0.)).child(
-                            Input::new(&input)
+                            MonoInput::new(&input, theme)
+                                .size(MonoInputSize::Sm)
                                 .id(SharedString::from(format!("batch-field-{tab_id}-{key}")))
-                                .h(metrics::CONTROL_H_MD)
                                 .disabled(mode == FieldMode::Clear)
                                 .aria_label(SharedString::from(label)),
                         )
@@ -258,15 +256,10 @@ impl BatchView {
                 )
             }),
         };
-        let keep = matches!(self.draft.cover_edit.as_ref(), CoverEdit::Keep);
         let clear = matches!(self.draft.cover_edit.as_ref(), CoverEdit::Clear);
         let copy = matches!(
             self.draft.cover_edit.as_ref(),
             CoverEdit::CopyFromTrack { .. }
-        );
-        let choose = matches!(
-            self.draft.cover_edit.as_ref(),
-            CoverEdit::SetFile { .. } | CoverEdit::SetBase64 { .. }
         );
         let native = self.host.services().native_dialogs_enabled(cx);
         let pane = cx.entity();
@@ -314,107 +307,79 @@ impl BatchView {
             .when(self.draft.cover_preview.is_none(), |this| {
                 this.child(self.current_cover(clear, cx))
             })
-            .child(
-                div()
-                    .flex_row_dir(cx)
-                    .gap_1()
-                    .flex_wrap()
-                    .child({
-                        let pane = pane.clone();
-                        MonoButton::new(
-                            SharedString::from(format!("multi-cover-keep-{tab_id}")),
-                            self.host.t("properties.batch.cover.keep", cx),
+            .child({
+                let mut tabs = vec![
+                    MonoSegmentedTab::new(self.host.t("properties.batch.cover.keep", cx))
+                        .id(format!("multi-cover-keep-{tab_id}")),
+                    MonoSegmentedTab::new(self.host.t("properties.batch.cover.clear", cx))
+                        .id(format!("multi-cover-clear-{tab_id}")),
+                ];
+                if sample.is_some() {
+                    tabs.push(
+                        MonoSegmentedTab::new(
+                            self.host.t("properties.batch.cover.copyFromFirst", cx),
                         )
-                        .variant(cover_button_variant(keep))
-                        .size(MonoButtonSize::Xs)
-                        .build(&theme, cx)
-                        .toggled(keep)
-                        .on_click(move |_e, _w, cx| {
-                            pane.update(cx, |this, cx| {
-                                this.draft.set_cover(CoverEdit::Keep);
-                                this.note_edit(cx);
-                            })
-                        })
-                    })
-                    .child({
-                        let pane = pane.clone();
-                        MonoButton::new(
-                            SharedString::from(format!("multi-cover-clear-{tab_id}")),
-                            self.host.t("properties.batch.cover.clear", cx),
-                        )
-                        .variant(cover_button_variant(clear))
-                        .size(MonoButtonSize::Xs)
-                        .build(&theme, cx)
-                        .toggled(clear)
-                        .on_click(move |_e, _w, cx| {
-                            pane.update(cx, |this, cx| {
-                                this.draft.set_cover(CoverEdit::Clear);
-                                this.note_edit(cx);
-                            })
-                        })
-                    })
-                    .when(sample.is_some(), |this| {
-                        let pane = pane.clone();
-                        let source = sample.unwrap_or_default();
-                        this.child(
-                            MonoButton::new(
-                                SharedString::from(format!("multi-cover-copy-{tab_id}")),
-                                self.host.t("properties.batch.cover.copyFromFirst", cx),
-                            )
-                            .variant(cover_button_variant(copy))
-                            .size(MonoButtonSize::Xs)
-                            .build(&theme, cx)
-                            .toggled(copy)
-                            .on_click(move |_e, _w, cx| {
-                                pane.update(cx, |this, cx| {
-                                    this.draft.set_cover(CoverEdit::CopyFromTrack {
-                                        source_track_id: source,
-                                    });
-                                    this.note_edit(cx);
-                                })
-                            }),
-                        )
-                    })
-                    .child({
-                        let pane = pane.clone();
-                        MonoButton::new(
-                            SharedString::from(format!("multi-cover-choose-{tab_id}")),
-                            self.host.t("properties.batch.cover.choose", cx),
-                        )
-                        .variant(cover_button_variant(choose))
-                        .size(MonoButtonSize::Xs)
-                        .build(&theme, cx)
-                        .toggled(choose)
-                        .on_click(move |_e, window, cx| {
-                            pane.update(cx, |this, cx| {
-                                if !this.host.services().native_dialogs_enabled(cx) {
-                                    this.cover_path
-                                        .update(cx, |input, cx| input.focus(window, cx));
-                                    cx.notify();
-                                    return;
-                                }
-                                let filter_name = this.host.t("inspector.cover.fileFilterName", cx);
-                                spawn_blocking(
-                                    &this.host,
-                                    cx,
-                                    move || {
-                                        rfd::FileDialog::new()
-                                            .add_filter(
-                                                &filter_name,
-                                                &["jpg", "jpeg", "png", "webp"],
-                                            )
-                                            .pick_file()
+                        .id(format!("multi-cover-copy-{tab_id}")),
+                    );
+                }
+                let choose_index = tabs.len();
+                tabs.push(
+                    MonoSegmentedTab::new(self.host.t("properties.batch.cover.choose", cx))
+                        .id(format!("multi-cover-choose-{tab_id}")),
+                );
+                let selected = if clear {
+                    1
+                } else if copy && sample.is_some() {
+                    2
+                } else if matches!(self.draft.cover_edit.as_ref(), CoverEdit::Keep) {
+                    0
+                } else {
+                    choose_index
+                };
+                let pane = pane.clone();
+                MonoSegmentedTabs::new(format!("multi-cover-actions-{tab_id}"), theme)
+                    .size(MonoButtonSize::Xs)
+                    .selected_index(selected)
+                    .tabs(tabs)
+                    .on_select(move |index, window, cx| {
+                        pane.update(cx, |this, cx| {
+                            if index != choose_index {
+                                let edit = match index {
+                                    0 => CoverEdit::Keep,
+                                    1 => CoverEdit::Clear,
+                                    _ => CoverEdit::CopyFromTrack {
+                                        source_track_id: sample
+                                            .expect("copy segment requires a sample track"),
                                     },
-                                    |this, path, cx| {
-                                        if let Some(path) = path {
-                                            this.stage_cover(path, cx);
-                                        }
-                                    },
-                                );
-                            });
-                        })
-                    }),
-            )
+                                };
+                                this.draft.set_cover(edit);
+                                this.note_edit(cx);
+                                return;
+                            }
+                            if !this.host.services().native_dialogs_enabled(cx) {
+                                this.cover_path
+                                    .update(cx, |input, cx| input.focus(window, cx));
+                                cx.notify();
+                                return;
+                            }
+                            let filter_name = this.host.t("inspector.cover.fileFilterName", cx);
+                            spawn_blocking(
+                                &this.host,
+                                cx,
+                                move || {
+                                    rfd::FileDialog::new()
+                                        .add_filter(&filter_name, &["jpg", "jpeg", "png", "webp"])
+                                        .pick_file()
+                                },
+                                |this, path, cx| {
+                                    if let Some(path) = path {
+                                        this.stage_cover(path, cx);
+                                    }
+                                },
+                            );
+                        });
+                    })
+            })
             .children(status.map(|status| {
                 div()
                     .id(SharedString::from(format!("multi-cover-status-{tab_id}")))
@@ -427,8 +392,10 @@ impl BatchView {
                 let pane = pane.clone();
                 this.child(
                     div().min_w(px(0.)).child(
-                        Input::new(&self.cover_path)
-                            .id(SharedString::from(format!("multi-cover-path-{tab_id}"))),
+                        MonoInput::new(&self.cover_path, theme)
+                            .size(MonoInputSize::Sm)
+                            .id(SharedString::from(format!("multi-cover-path-{tab_id}")))
+                            .aria_label(self.host.t("inspector.cover.replace", cx)),
                     ),
                 )
                 .child(
@@ -510,14 +477,6 @@ fn mode_label_key(mode: FieldMode) -> &'static str {
         FieldMode::Keep => "properties.batch.modeKeep",
         FieldMode::Set => "properties.batch.modeOverwrite",
         FieldMode::Clear => "properties.batch.modeClear",
-    }
-}
-
-fn cover_button_variant(active: bool) -> MonoButtonVariant {
-    if active {
-        MonoButtonVariant::Primary
-    } else {
-        MonoButtonVariant::Secondary
     }
 }
 

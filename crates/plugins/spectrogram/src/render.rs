@@ -85,7 +85,8 @@ pub(crate) struct RenderFrameInput<'a> {
     pub max_hz: f32,
     pub aligned_duration: f64,
     pub playing: Option<(i64, f64)>,
-    pub hover: Option<(f64, f32)>,
+    /// Canonical `(time_norm, hz)` crosshair location in `0.0..=1.0` full-track space.
+    pub hover: Option<(f32, f32)>,
     pub colorbar: Option<&'a Arc<RenderImage>>,
     pub diff_texture: Option<&'a Arc<RenderImage>>,
 }
@@ -100,7 +101,8 @@ pub(crate) struct FrameData {
     pub max_hz: f32,
     pub aligned_duration: f64,
     pub playing: Option<(i64, f64)>,
-    pub hover: Option<(f64, f32)>,
+    /// Canonical `(time_norm, hz)` crosshair location in `0.0..=1.0` full-track space.
+    pub hover: Option<(f32, f32)>,
     pub colorbar: Option<Arc<RenderImage>>,
     pub diff_texture: Option<Arc<RenderImage>>,
 }
@@ -604,17 +606,25 @@ fn draw_axes(painter: &mut PlotPainter<'_>, input: &RenderFrameInput<'_>, slot: 
         1.0,
         input.overlay.plot_border,
     );
+    let normalized_percent =
+        input.tracks.len() >= 2 && input.config.time_align == SpectrogramTimeAlign::Normalized;
     let aligned = if input.aligned_duration > 0.0 {
         input.aligned_duration
     } else {
         slot.duration_sec
     };
-    if !slot.show_x_axis || aligned <= 0.0 {
+    if !slot.show_x_axis || (!normalized_percent && aligned <= 0.0) {
         return;
     }
     for fraction in fractions {
         let (time_norm, _) = input.viewport.screen_to_norm(*fraction, 0.5);
-        let seconds = f64::from(time_norm.clamp(0.0, 1.0)) * aligned;
+        let time_norm = time_norm.clamp(0.0, 1.0);
+        let label = if normalized_percent {
+            format_percent(time_norm)
+        } else {
+            let seconds = f64::from(time_norm) * aligned;
+            format_clock(seconds)
+        };
         let align = if *fraction <= 0.01 {
             PlotTextAlign::Left
         } else if *fraction >= 0.99 {
@@ -627,7 +637,7 @@ fn draw_axes(painter: &mut PlotPainter<'_>, input: &RenderFrameInput<'_>, slot: 
                 x: slot.rect.x + fraction * slot.rect.w,
                 y: slot.rect.bottom() + 2.0,
             },
-            &format_clock(seconds),
+            &label,
             metrics::FONT_SIZE_2XS,
             input.overlay.axis_label,
             align,
@@ -740,21 +750,15 @@ fn draw_crosshair(
     input: &RenderFrameInput<'_>,
     slot: &PlotSlotLayout,
 ) {
-    let Some((seconds, hz)) = input.hover else {
+    let Some((time_norm, hz)) = input.hover else {
         return;
     };
-    let Some(track) = input.tracks.get(slot.track_index) else {
-        return;
-    };
-    let total = match input.config.time_align {
-        SpectrogramTimeAlign::Normalized => track.duration_sec,
-        SpectrogramTimeAlign::Seconds => input.aligned_duration,
-    };
-    if total <= 0.0 {
+    if !time_norm.is_finite() {
         return;
     }
-    let time_norm = (seconds / total).clamp(0.0, 1.0) as f32;
-    let (screen_x, _) = input.viewport.norm_to_screen(time_norm, 0.5);
+    let (screen_x, _) = input
+        .viewport
+        .norm_to_screen(time_norm.clamp(0.0, 1.0), 0.5);
     let y_frac = SpectrogramData::hz_to_y_frac(hz, input.max_hz.max(1.0), input.config.freq_scale);
     let (_, screen_y) = input.viewport.norm_to_screen(0.5, y_frac);
     if !(0.0..=1.0).contains(&screen_x) || !(0.0..=1.0).contains(&screen_y) {
@@ -835,16 +839,30 @@ fn draw_wipe_overlay(
         h: WIPE_HANDLE_H,
     };
     painter.fill_rect(handle, input.overlay.wipe_handle_bg);
-    painter.draw_text(
-        PlotPoint {
-            x: handle.x + handle.w * 0.5,
-            y: handle.y + handle.h * 0.5 - 5.0,
-        },
-        "↔",
-        metrics::FONT_SIZE_2XS,
-        input.overlay.wipe_handle_fg,
-        PlotTextAlign::Center,
-    );
+    let center_y = handle.y + handle.h * 0.5;
+    for (x, direction) in [
+        (handle.x + handle.w * 0.3, -1.0),
+        (handle.x + handle.w * 0.7, 1.0),
+    ] {
+        painter.stroke_polyline(
+            &[
+                PlotPoint {
+                    x: x - direction * 2.0,
+                    y: center_y - 3.0,
+                },
+                PlotPoint {
+                    x: x + direction * 1.0,
+                    y: center_y,
+                },
+                PlotPoint {
+                    x: x - direction * 2.0,
+                    y: center_y + 3.0,
+                },
+            ],
+            1.0,
+            input.overlay.wipe_handle_fg,
+        );
+    }
 }
 
 /// `m:ss` clock label shared by the canvas axes and the probe readout.
@@ -856,6 +874,16 @@ pub(crate) fn format_clock(seconds: f64) -> String {
     };
     let total = seconds.round() as u64;
     format!("{}:{:02}", total / 60, total % 60)
+}
+
+/// Percentage label for multi-track `Normalized` time alignment (`0%`..=`100%`).
+pub(crate) fn format_percent(fraction: f32) -> String {
+    let pct = if fraction.is_finite() {
+        (fraction.clamp(0.0, 1.0) * 100.0).round() as u32
+    } else {
+        0
+    };
+    format!("{pct}%")
 }
 
 fn format_hz_axis(hz: f32) -> String {
@@ -918,7 +946,7 @@ impl TrackSlot {
         host.t("spectrogram.untitled", cx)
     }
 
-    pub(crate) fn specs(&self, host: &PluginHost, cx: &App) -> String {
+    pub(crate) fn specs(&self, show_diagnostics: bool, host: &PluginHost, cx: &App) -> String {
         let Some(row) = &self.row else {
             return String::new();
         };
@@ -939,7 +967,7 @@ impl TrackSlot {
         if let Some(bitrate) = row.bitrate.filter(|value| *value > 0) {
             parts.push(format!("{}k", bitrate / 1000));
         }
-        if let Some(data) = &self.data {
+        if show_diagnostics && let Some(data) = &self.data {
             if let Some(cutoff) = data.stats().measured_cutoff_hz {
                 parts.push(host.t_args(
                     "spectrogram.header.cutoff",

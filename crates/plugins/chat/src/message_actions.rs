@@ -281,15 +281,6 @@ pub(super) fn error_banner(
     };
     let title = pane.t(cx, "agent.errorRow.label");
     let dismiss_view = pane_entity.clone();
-    let dismiss = MonoButton::icon_only(
-        "chat-error-dismiss",
-        IconName::X,
-        pane.t(cx, "agent.composer.dismissError"),
-    )
-    .variant(MonoButtonVariant::Subtle)
-    .size(MonoButtonSize::Xs)
-    .build_base(&theme)
-    .on_click(move |_, _, cx| dismiss_view.update(cx, |pane, cx| pane.dismiss_error(cx)));
     let details_view = pane_entity.clone();
     let copy_view = pane_entity.clone();
     let retry_view = pane_entity.clone();
@@ -306,7 +297,6 @@ pub(super) fn error_banner(
                 )
                 .size(MonoButtonSize::Xs)
                 .build_base(&theme)
-                .bg(theme.bg)
                 .aria_expanded(pane.conversation.error_details_open)
                 .on_click(move |_, _, cx| {
                     details_view.update(cx, |pane, cx| pane.toggle_error_details(cx))
@@ -329,7 +319,6 @@ pub(super) fn error_banner(
                 MonoButton::new("chat-error-retry", pane.t(cx, "agent.retry"))
                     .size(MonoButtonSize::Xs)
                     .build_base(&theme)
-                    .bg(theme.bg)
                     .on_click(move |_, _, cx| {
                         retry_view.update(cx, |pane, cx| pane.retry_last(cx))
                     }),
@@ -365,7 +354,13 @@ pub(super) fn error_banner(
         theme,
     )
     .compact()
-    .action(dismiss)
+    .dismissible(
+        "chat-error-dismiss",
+        pane.t(cx, "agent.composer.dismissError"),
+        move |_, _, cx| {
+            dismiss_view.update(cx, |pane, cx| pane.dismiss_error(cx));
+        },
+    )
     .footer(footer)
     .into_any_element()
 }

@@ -1,17 +1,18 @@
 //! Composer, queued follow-ups, slash skills, and the quick-attach menu.
 
+use rv_ui_kit::components::MonoTextarea;
 use rv_ui_kit::theme::metrics;
 use std::{cell::Cell, rc::Rc};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{FocusTrapElement as _, LogicalStyledExt, TestSupportExt, TestTextExt};
+use gpui_kit::component::Icon;
 use gpui_kit::component::input::{
-    Enter, IndentInline, InputEvent, MoveDown, MoveUp, OutdentInline, Textarea,
+    Enter, IndentInline, InputEvent, MoveDown, MoveUp, OutdentInline,
 };
-use gpui_kit::component::{Icon, tooltip::Tooltip};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    A11ySubtreeBuilder, AnyElement, App, AvailableSpace, Bounds, BoxShadow, Element, ElementId,
+    A11ySubtreeBuilder, AnyElement, App, AvailableSpace, Bounds, Element, ElementId,
     EntityInputHandler, Focusable, GlobalElementId, InspectorElementId, IntoElement, LayoutId,
     Pixels, Role, SharedString, TextAlign, Window, accesskit, canvas, div, px, size,
 };
@@ -23,14 +24,11 @@ use rv_ui_kit::components::{
     MonoTagChip, StatusBadge, disclosure_chevron, mono_menu_separator, move_menu_focus,
 };
 
-/// Focus halo spread around the composer pill (an optical half-step over the 1 px border).
-const FOCUS_RING_SPREAD: gpui_kit::Pixels = px(1.5);
 /// Tallest the "+" attachment menu may grow before it scrolls.
 const PLUS_MENU_MAX_HEIGHT: gpui_kit::Pixels = px(210.);
-/// Tallest the slash-command skill picker may grow before it scrolls.
-const SKILL_PICKER_MAX_HEIGHT: gpui_kit::Pixels = px(240.);
-/// Square stop glyph inside the 28 px send/stop button.
-const STOP_GLYPH_SIZE: gpui_kit::Pixels = px(9.);
+/// Tallest the slash-command skill picker may grow before its inner list scrolls
+/// (fits all 7 bundled skills plus the pinned description bar and settings footer).
+const SKILL_PICKER_MAX_HEIGHT: gpui_kit::Pixels = px(300.);
 
 pub(crate) fn render_composer(
     pane: &ChatView,
@@ -116,17 +114,15 @@ pub(crate) fn render_composer(
                         .w_full()
                         .rounded(metrics::RADIUS_XL)
                         .border_1()
-                        .border_color(theme.border_strong)
-                        .bg(theme.bg_elev)
-                        .shadow(rv_ui_kit::theme::mono_composer_shadow(&theme))
-                        .when(focused, |pill| {
-                            let mut shadows = rv_ui_kit::theme::mono_composer_shadow(&theme);
-                            shadows.push(
-                                BoxShadow::new(px(0.), px(0.), theme.fg_3.opacity(0.18))
-                                    .spread_radius(FOCUS_RING_SPREAD),
-                            );
-                            pill.border_color(theme.fg_3).shadow(shadows)
+                        .border_color(if focused && window.last_input_was_keyboard() {
+                            theme.focus
+                        } else if focused {
+                            theme.fg_3
+                        } else {
+                            theme.input_border
                         })
+                        .shadow(rv_ui_kit::theme::mono_composer_shadow(&theme))
+                        .bg(theme.bg_elev)
                         .pt(metrics::SPACE_12)
                         .pb(metrics::SPACE_10)
                         .flex()
@@ -183,10 +179,7 @@ fn composer_editor(
     anchor: Rc<Cell<Option<Bounds<Pixels>>>>,
 ) -> AnyElement {
     let placeholder = pane.t(cx, "agent.composer.placeholderGlobal");
-    let editor = Textarea::new(&pane.composer)
-        .appearance(false)
-        .bordered(false)
-        .disabled(pane.busy_action);
+    let editor = MonoTextarea::unframed(&pane.composer).disabled(pane.busy_action);
     if !pane.skill_popup_open() {
         return editor
             .accessibility_id("chat-composer-editor")
@@ -217,7 +210,8 @@ fn composer_editor(
     });
     div()
         .w_full()
-        .text_size(metrics::FONT_SIZE_LG)
+        .text_size(metrics::FONT_SIZE_MD)
+        .p(metrics::SPACE_0)
         .line_height(metrics::LINE_HEIGHT_MD)
         .text_align(if gpui_kit::base::LayoutDirection::global(cx).is_rtl() {
             TextAlign::Right
@@ -723,7 +717,7 @@ fn skill_popover(
     let cursor = pane.skill_cursor.min(skills.len().saturating_sub(1));
     #[cfg(not(any(test, feature = "test-support")))]
     let _ = &active_option;
-    let mut pop = AnchoredPopover::new("chat-skill-popover", theme)
+    let pop = AnchoredPopover::new("chat-skill-popover", theme)
         .open(true)
         .auto_focus(false)
         .trap_tab(false)
@@ -739,13 +733,24 @@ fn skill_popover(
         })
         .prefer_above(true)
         .max_height(SKILL_PICKER_MAX_HEIGHT)
+        .scrollable(false)
         .w(px(width))
         .role(Role::ListBox)
         .accessibility_label(pane.t(cx, "agent.composer.slashLabel"))
-        .scroll_handle(pane.skill_scroll.clone())
         .resolve_anchor(move |fallback| anchor.get().unwrap_or(fallback));
+    let mut list = div()
+        .id("chat-skill-list")
+        .w_full()
+        .min_w_0()
+        .min_h(px(0.))
+        .flex_shrink_1()
+        .overflow_y_scroll()
+        .track_scroll(&pane.skill_scroll)
+        .flex()
+        .flex_col()
+        .gap(metrics::SPACE_2);
     if pane.skills.is_empty() && !pane.catalog_loaded {
-        pop = pop.child(
+        list = list.child(
             div()
                 .px_2()
                 .py_1()
@@ -753,7 +758,7 @@ fn skill_popover(
                 .child(pane.t(cx, "agent.composer.slashLoading")),
         );
     } else if skills.is_empty() {
-        pop = pop.child(
+        list = list.child(
             div()
                 .px_2()
                 .py_1()
@@ -770,7 +775,7 @@ fn skill_popover(
             } else {
                 format!("{name} — {description}")
             };
-            pop = pop.child(
+            list = list.child(
                 MonoMenuRow::new(
                     format!("chat-skill-item-{}", super::skill_key(skill)),
                     name.clone(),
@@ -802,11 +807,18 @@ fn skill_popover(
             );
         }
     }
+    let mut footer = div()
+        .w_full()
+        .min_w_0()
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .gap(metrics::SPACE_2);
     if let Some(skill) = skills
         .get(cursor)
         .filter(|skill| !skill.description.trim().is_empty())
     {
-        pop = pop.child(
+        footer = footer.child(
             div()
                 .w_full()
                 .min_w_0()
@@ -824,7 +836,7 @@ fn skill_popover(
                 .child(skill.description.clone()),
         );
     }
-    pop = pop.child(mono_menu_separator(&theme)).child(
+    footer = footer.child(mono_menu_separator(&theme)).child(
         MonoMenuRow::new(
             "chat-open-skills-settings",
             format!("{}…", pane.t(cx, "skills.section")),
@@ -834,6 +846,7 @@ fn skill_popover(
         .tab_stop(false)
         .on_click(cx.listener(|pane, _, _, cx| pane.open_settings_tab("skills", cx))),
     );
+    let pop = pop.child(list).child(footer);
     // Headless snapshots omit synthetic properties; exercise the same annotation with fixture IDs.
     #[cfg(any(test, feature = "test-support"))]
     active_option.set(super::test_support::record_slash_list(skills, cursor));
@@ -873,21 +886,11 @@ fn round_send(pane: &ChatView, enabled: bool, cx: &mut Context<ChatView>) -> Any
 fn round_stop(pane: &ChatView, cx: &mut Context<ChatView>) -> AnyElement {
     let theme = pane.theme(cx);
     let label = pane.t(cx, "agent.composer.stop");
-    let tooltip = label.clone();
-    MonoButton::new("chat-stop-btn", label)
+    MonoButton::icon_only("chat-stop-btn", IconName::Square, label)
         .variant(MonoButtonVariant::Primary)
-        .custom_content()
+        .icon_size(metrics::ICON_SIZE_SM)
         .build_base(&theme)
-        .w(metrics::CONTROL_H_MD)
-        .px(px(0.))
-        .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
         .disabled(!pane.can_stop())
-        .child(
-            div()
-                .size(STOP_GLYPH_SIZE)
-                .rounded(metrics::RADIUS_2XS)
-                .bg(theme.accent_fg),
-        )
         .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
             cx.stop_propagation()
         })

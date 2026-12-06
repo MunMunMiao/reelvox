@@ -1,4 +1,4 @@
-//! Monochrome Pro anchored popover host built on `gpui_kit::base::Positioner`
+//! Anchored popover host built on `gpui_kit::base::Positioner`
 //! and `POPUP_PRIORITY`.
 //!
 //! Renders synchronously on frame 1 (no missing-first-frame flicker), clamps
@@ -61,7 +61,7 @@ struct AnchoredPopoverState {
     bg_token: Option<BackgroundPopoverToken>,
 }
 
-/// Monochrome Pro popover positioned relative to a trigger element, an
+/// Shell popover positioned relative to a trigger element, an
 /// explicit `Bounds<Pixels>`, or its enclosing container.
 #[derive(IntoElement)]
 pub struct AnchoredPopover {
@@ -153,7 +153,7 @@ impl AnchoredPopover {
     /// Creates an unchromed popover host around `trigger` for a `gpui_kit::component::menu::PopupMenu`.
     ///
     /// Mirrors [`ContextPopup::popup_menu`](super::ContextPopup::popup_menu) by disabling the outer
-    /// Monochrome Pro surface, duplicate `Role::Menu`, overflow clipping, auto-focus, and outer
+    /// shell surface, duplicate `Role::Menu`, overflow clipping, auto-focus, and outer
     /// outside-press dismissal so `PopupMenu` preserves its outer ring/shadow, role, scroll
     /// container, and `DismissEvent` handling.
     pub fn popup_menu(
@@ -273,7 +273,7 @@ impl AnchoredPopover {
         self
     }
 
-    /// Paints Monochrome Pro elevated surface (`bg_elev`, `border_strong`, `radius_lg`, shadow).
+    /// Paints the elevated popover surface (`bg_elev`, `border_strong`, `radius_lg`, shadow).
     /// Set `false` when passing an already-styled surface such as `mono_menu_surface`.
     pub fn surface(mut self, surface: bool) -> Self {
         self.surface = surface;
@@ -635,7 +635,7 @@ impl RenderOnce for AnchoredPopover {
                         })
                         .when(surface_chrome, |this| {
                             this.gap(metrics::SPACE_2)
-                                .p_1()
+                                .p(metrics::SPACE_4)
                                 .bg(theme.bg_elev)
                                 .border_1()
                                 .border_color(theme.border_strong)

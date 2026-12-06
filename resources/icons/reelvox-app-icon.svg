@@ -1,0 +1,22 @@
+<svg viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <mask id="nab-reel-mask">
+      <rect width="64" height="64" fill="white"/>
+      <path d="M24.4 18.84 A15.2 15.2 0 0 1 39.6 18.84 L36.5 24.21 A9 9 0 0 0 27.5 24.21 Z"
+            fill="black" stroke="black" stroke-width="3.2" stroke-linejoin="round"/>
+      <path d="M24.4 18.84 A15.2 15.2 0 0 1 39.6 18.84 L36.5 24.21 A9 9 0 0 0 27.5 24.21 Z"
+            fill="black" stroke="black" stroke-width="3.2" stroke-linejoin="round" transform="rotate(120 32 32)"/>
+      <path d="M24.4 18.84 A15.2 15.2 0 0 1 39.6 18.84 L36.5 24.21 A9 9 0 0 0 27.5 24.21 Z"
+            fill="black" stroke="black" stroke-width="3.2" stroke-linejoin="round" transform="rotate(240 32 32)"/>
+      <circle cx="32" cy="32" r="5.6" fill="black"/>
+    </mask>
+    <mask id="nab-hub-mask">
+      <rect width="64" height="64" fill="white"/>
+      <circle cx="32" cy="32" r="2.1" fill="black"/>
+    </mask>
+  </defs>
+  <rect x="0.75" y="0.75" width="62.5" height="62.5" rx="14.5"
+        fill="#1C1C20" stroke="#303038" stroke-width="1.5"/>
+  <circle cx="32" cy="32" r="20.6" fill="#F5F5F7" mask="url(#nab-reel-mask)"/>
+  <circle cx="32" cy="32" r="5.4" fill="#F07D4F" mask="url(#nab-hub-mask)"/>
+</svg>

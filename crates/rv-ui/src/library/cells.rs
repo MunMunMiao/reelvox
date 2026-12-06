@@ -1,5 +1,6 @@
 //! Data cells: text, cover, title, and status-badge cell content.
 use rv_ui_kit::components::CoverSize;
+use rv_ui_kit::theme::metrics;
 
 use super::*;
 use crate::cover::{TrackCover, track_cover};
@@ -11,7 +12,6 @@ pub(super) struct DataCell<'a> {
     pub(super) cached: &'a CachedRowDisplay,
     pub(super) locale: rv_core::Locale,
     pub(super) rtl: bool,
-    pub(super) current: bool,
     pub(super) theme: MonoTheme,
     pub(super) state: Entity<WorkbenchState>,
     pub(super) view: Entity<TrackTableView>,
@@ -19,16 +19,21 @@ pub(super) struct DataCell<'a> {
     pub(super) dragging: bool,
 }
 
-fn secondary_label(text: SharedString, color: gpui_kit::Hsla, size: Option<f32>) -> AnyElement {
+fn secondary_label(
+    text: SharedString,
+    color: gpui_kit::Hsla,
+    size: Option<gpui_kit::Pixels>,
+) -> AnyElement {
     let mut label = div()
         .min_w_0()
         .max_w_full()
         .whitespace_nowrap()
         .text_ellipsis()
         .overflow_hidden()
+        .font_weight(gpui_kit::FontWeight::NORMAL)
         .text_color(color);
     if let Some(size) = size {
-        label = label.text_size(px(size));
+        label = label.text_size(size);
     }
     label.child(text.clone().test_text(text)).into_any_element()
 }
@@ -41,7 +46,6 @@ pub(super) fn data_cell(cx: &gpui_kit::App, cell: DataCell<'_>) -> AnyElement {
         cached,
         locale,
         rtl,
-        current,
         theme,
         state,
         view,
@@ -110,7 +114,7 @@ pub(super) fn data_cell(cx: &gpui_kit::App, cell: DataCell<'_>) -> AnyElement {
         );
     if let Some(editor) = editor {
         return cell
-            .child(editor.render(locale, edit_view))
+            .child(editor.render(locale, theme, edit_view))
             .test_support()
             .into_any_element();
     }
@@ -140,7 +144,6 @@ pub(super) fn data_cell(cx: &gpui_kit::App, cell: DataCell<'_>) -> AnyElement {
             cover_hash: cached.cover_hash.clone(),
             cue_badge_ids: cached.cue_badge_ids.clone(),
             readonly_badge_ids: cached.readonly_badge_ids.clone(),
-            current,
             theme,
             locale,
             state,
@@ -163,7 +166,6 @@ pub(super) struct CellContentPaint<'a> {
     pub(super) cover_hash: Option<SharedString>,
     pub(super) cue_badge_ids: Option<(SharedString, SharedString)>,
     pub(super) readonly_badge_ids: Option<(SharedString, SharedString)>,
-    pub(super) current: bool,
     pub(super) theme: MonoTheme,
     pub(super) locale: rv_core::Locale,
     pub(super) state: Entity<WorkbenchState>,
@@ -183,12 +185,11 @@ pub(super) fn cell_content(cx: &gpui_kit::App, paint: CellContentPaint<'_>) -> A
         cover_hash,
         cue_badge_ids,
         readonly_badge_ids,
-        current,
         theme,
         locale,
         state,
     } = paint;
-    let secondary_color = if row.missing { theme.fg_3 } else { theme.fg_2 };
+    let metadata_color = if row.missing { theme.fg_3 } else { theme.fg };
     match column {
         ColumnId::Cover => CoverCell {
             id: cover_open_id,
@@ -210,7 +211,7 @@ pub(super) fn cell_content(cx: &gpui_kit::App, paint: CellContentPaint<'_>) -> A
             cue_badge_ids,
             readonly_badge_ids,
             text,
-            current,
+            metadata_color,
             theme,
             locale,
         ),
@@ -229,8 +230,10 @@ pub(super) fn cell_content(cx: &gpui_kit::App, paint: CellContentPaint<'_>) -> A
             true,
             theme,
         ),
-        ColumnId::Path | ColumnId::AddedAt => secondary_label(text, theme.fg_3, Some(11.)),
-        ColumnId::SampleSpec => secondary_label(text, secondary_color, Some(11.)),
+        ColumnId::Path | ColumnId::AddedAt => {
+            secondary_label(text, metadata_color, Some(metrics::FONT_SIZE_XS))
+        }
+        ColumnId::SampleSpec => secondary_label(text, metadata_color, Some(metrics::FONT_SIZE_XS)),
         ColumnId::Artist
         | ColumnId::Album
         | ColumnId::Genre
@@ -240,7 +243,7 @@ pub(super) fn cell_content(cx: &gpui_kit::App, paint: CellContentPaint<'_>) -> A
         | ColumnId::AlbumArtist
         | ColumnId::Bitrate
         | ColumnId::Size
-        | ColumnId::Duration => secondary_label(text, secondary_color, None),
+        | ColumnId::Duration => secondary_label(text, metadata_color, None),
     }
 }
 
@@ -283,7 +286,7 @@ fn title_cell(
     cue_badge_ids: Option<(SharedString, SharedString)>,
     readonly_badge_ids: Option<(SharedString, SharedString)>,
     text: SharedString,
-    current: bool,
+    color: gpui_kit::Hsla,
     theme: MonoTheme,
     locale: rv_core::Locale,
 ) -> AnyElement {
@@ -300,11 +303,8 @@ fn title_cell(
                 .whitespace_nowrap()
                 .text_ellipsis()
                 .overflow_hidden()
-                .when(current, |title| {
-                    title
-                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                        .text_color(theme.accent)
-                })
+                .font_weight(gpui_kit::FontWeight::NORMAL)
+                .text_color(color)
                 .child(text.clone().test_text(text)),
         )
         .when_some(cue_badge_ids, |cell, (id, pill_id)| {

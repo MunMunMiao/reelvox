@@ -1,5 +1,7 @@
 //! Transcode queue, preset picker, and per-file results.
 
+use rv_ui_kit::components::{MonoInput, MonoInputSize};
+use rv_ui_kit::components::{MonoProgress, MonoProgressSize};
 use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -7,8 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{Disableable, LogicalStyledExt, Radio, RadioGroup, TestSupportExt};
-use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::{Icon, progress::Progress, spinner::Spinner};
+use gpui_kit::component::input::InputState;
+use gpui_kit::component::{Icon, Sizable, spinner::Spinner};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     App, Context, Entity, IntoElement, ParentElement, Render, SharedString, Styled, Subscription,
@@ -18,8 +20,7 @@ use rv_core::{
     TrackDetail, TrackIdsParams, TranscodePreset, TranscodePresetId, TranscodeTracksResult,
 };
 use rv_plugin_api::pane::{
-    form_grid_cols, fresh_input, observed_text, pane_shell, sync_input, sync_input_placeholder,
-    watch_input,
+    fresh_input, observed_text, pane_shell, sync_input, sync_input_placeholder, watch_input,
 };
 use rv_plugin_api::tab_store::{TabStore, tab_store};
 use rv_plugin_api::tasks::spawn_blocking;
@@ -35,7 +36,6 @@ use super::TranscodeTabState;
 /// The workspace disallows empty tab IDs. Keep the live job under this key so closing its tab
 /// leaves the queue available to reopen. Finished reports belong to their tab and expire with it.
 const ACTIVE_JOB: &str = "";
-const PROGRESS_BAR_H: gpui_kit::Pixels = px(4.);
 
 #[path = "results.rs"]
 mod results;
@@ -113,7 +113,7 @@ impl TranscodeView {
         RadioGroup::new("transcode-presets")
             .aria_label(self.host.t("transcode.preset", cx))
             .grid()
-            .grid_cols(form_grid_cols(width))
+            .grid_cols(preset_grid_cols(width))
             .gap_2()
     }
 
@@ -379,15 +379,10 @@ impl Render for TranscodeView {
         let ids = tab.target_track_ids;
         let selected_empty = services.selected_track_ids(cx).is_empty();
         let cue = self.tracks.iter().any(|track| track.row.cue_path.is_some());
-        let start_label = if running {
-            self.host.t("transcode.running", cx)
-        } else {
-            self.host.t("transcode.start", cx)
-        };
         let pane = cx.entity();
         let add_pane = pane.clone();
         let clear_pane = pane.clone();
-        let actions = div()
+        let mut actions = div()
             .id(SharedString::from(format!("transcode-actions-{tab_id}")))
             .test_support()
             .flex_row_dir(cx)
@@ -425,29 +420,44 @@ impl Render for TranscodeView {
                     }),
                 )
             })
-            .child(
-                MonoButton::new(
-                    SharedString::from(format!("transcode-start-{tab_id}")),
-                    start_label,
+            .when(!running, |actions| {
+                actions.child(
+                    MonoButton::new(
+                        SharedString::from(format!("transcode-start-{tab_id}")),
+                        self.host.t("transcode.start", cx),
+                    )
+                    .variant(MonoButtonVariant::Primary)
+                    .size(MonoButtonSize::Xs)
+                    .build(&theme, cx)
+                    .disabled(
+                        running
+                            || ids.is_empty()
+                            || self.presets.is_empty()
+                            || tab.worklist_id.is_none(),
+                    )
+                    .on_click(move |_e, _w, cx| pane.update(cx, |this, cx| this.start(cx))),
                 )
-                .variant(MonoButtonVariant::Primary)
-                .size(MonoButtonSize::Xs)
-                .build(&theme, cx)
-                .disabled(
-                    running
-                        || ids.is_empty()
-                        || self.presets.is_empty()
-                        || tab.worklist_id.is_none(),
-                )
-                .on_click(move |_e, _w, cx| pane.update(cx, |this, cx| this.start(cx))),
-            );
-        let mut body = div().flex().flex_col().gap_2();
+            });
+        let mut body = div().flex().flex_col().gap_2().pb(metrics::SPACE_16);
         if let Some(Job::Running(job)) = &job {
             let running_label = self.host.t("transcode.running", cx);
             let cancel = job.cancel.clone();
             let cancelling = cancel.load(Ordering::Relaxed);
             let active = job.current_path.is_some();
             let store = self.jobs.clone();
+            actions = actions.child(
+                MonoButton::new(
+                    SharedString::from(format!("transcode-cancel-{tab_id}")),
+                    self.host.t("transcode.cancel", cx),
+                )
+                .size(MonoButtonSize::Xs)
+                .build(&theme, cx)
+                .disabled(cancelling)
+                .on_click(move |_, _, cx| {
+                    cancel.store(true, Ordering::Relaxed);
+                    store.update(cx, |_, cx| cx.notify());
+                }),
+            );
             body = body
                 .child(AlertBanner::new(
                     SharedString::from(format!("transcode-running-{tab_id}")),
@@ -483,7 +493,7 @@ impl Render for TranscodeView {
                                                 "transcode-in-flight-{tab_id}"
                                             )))
                                             .test_support()
-                                            .child(Spinner::new()),
+                                            .child(Spinner::new().xsmall()),
                                     )
                                 })
                                 .child(progress_count(&tab_id, job.processed, job.total))
@@ -508,19 +518,6 @@ impl Render for TranscodeView {
                                                 .to_owned(),
                                         )),
                                 ),
-                        )
-                        .child(
-                            MonoButton::new(
-                                SharedString::from(format!("transcode-cancel-{tab_id}")),
-                                self.host.t("transcode.cancel", cx),
-                            )
-                            .size(MonoButtonSize::Xs)
-                            .build(&theme, cx)
-                            .disabled(cancelling)
-                            .on_click(move |_, _, cx| {
-                                cancel.store(true, Ordering::Relaxed);
-                                store.update(cx, |_, cx| cx.notify());
-                            }),
                         ),
                 );
         }
@@ -553,12 +550,12 @@ impl Render for TranscodeView {
                     preset.id.as_str()
                 )))
                 .col_start(if services.is_rtl(cx) {
-                    (usize::from(form_grid_cols(width))
-                        - index % usize::from(form_grid_cols(width))) as i16
+                    (usize::from(preset_grid_cols(width))
+                        - index % usize::from(preset_grid_cols(width))) as i16
                 } else {
-                    (index % usize::from(form_grid_cols(width))) as i16 + 1
+                    (index % usize::from(preset_grid_cols(width))) as i16 + 1
                 })
-                .row_start((index / usize::from(form_grid_cols(width))) as i16 + 1)
+                .row_start((index / usize::from(preset_grid_cols(width))) as i16 + 1)
                 .text_start(cx)
                 .checked(selected)
                 .disabled(running)
@@ -573,16 +570,15 @@ impl Render for TranscodeView {
                 .p(metrics::SPACE_10)
                 .rounded(metrics::RADIUS_MD)
                 .border_1()
-                .border_color(if selected {
-                    theme.border_strong
-                } else {
-                    theme.border
-                })
+                .border_color(if selected { theme.accent } else { theme.border })
                 .bg(if selected {
                     theme.bg_sel
+                } else if theme.is_dark {
+                    theme.bg
                 } else {
-                    theme.bg_panel
+                    theme.bg_elev
                 })
+                .focus_visible(move |style| style.border_color(theme.focus))
                 .when(!running, |card| card.cursor_pointer())
                 .when(!selected && !running, |card| {
                     card.hover(move |s| s.bg(theme.bg_hover).border_color(theme.border_strong))
@@ -646,9 +642,9 @@ impl Render for TranscodeView {
             .child(presets)
             .child(self.host.t("transcode.output", cx))
             .child(
-                Input::new(&self.dest_input)
+                MonoInput::new(&self.dest_input, theme)
+                    .size(MonoInputSize::Md)
                     .id(SharedString::from(format!("transcode-output-dir-{tab_id}")))
-                    .h(metrics::CONTROL_H_MD)
                     .disabled(running)
                     .aria_label(SharedString::from(self.host.t("transcode.output", cx))),
             )
@@ -854,7 +850,7 @@ impl Render for TranscodeView {
                 .flex_row_dir(cx)
                 .items_center()
                 .gap_1()
-                .child(IconName::RefreshCw)
+                .child(Icon::new(IconName::RefreshCw).size(metrics::ICON_SIZE_SM))
                 .child(self.host.t("transcode.title", cx)),
             actions,
             body,
@@ -879,13 +875,15 @@ fn progress_bar(
     } else {
         100. * processed as f32 / total as f32
     };
-    Progress::new(SharedString::from(format!("transcode-progress-{tab}")))
-        .value(percent)
-        .accessibility_label(label)
-        .color(theme.accent)
-        .w_full()
-        .h(PROGRESS_BAR_H)
-        .rounded(metrics::RADIUS_2XS)
+    MonoProgress::new(
+        SharedString::from(format!("transcode-progress-{tab}")),
+        theme,
+    )
+    .value(percent)
+    .accessibility_label(label)
+    .color(theme.accent)
+    .w_full()
+    .size(MonoProgressSize::Xs)
 }
 
 fn progress_count(tab: &str, processed: usize, total: usize) -> impl IntoElement {
@@ -928,5 +926,25 @@ fn format_preset_specs(preset: &TranscodePreset, host: &PluginHost, cx: &gpui_ki
             ],
             cx,
         )
+    }
+}
+
+fn preset_grid_cols(width: f32) -> u16 {
+    match width {
+        width if width >= 540. => 3,
+        width if width >= 320. => 2,
+        _ => 1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preset_grid_uses_compact_breakpoints() {
+        for (width, columns) in [(319., 1), (320., 2), (539., 2), (540., 3)] {
+            assert_eq!(preset_grid_cols(width), columns);
+        }
     }
 }

@@ -418,7 +418,7 @@ fn bounded_cover_cache_eviction_and_concurrent_throughput_benchmark() {
             .get_cover_with_hash(track_id, &flac, 100, 200 + track_id, Some(&expected_hash))
             .unwrap()
             .unwrap();
-        assert_eq!(hit.version, &expected_hash[..16]);
+        assert_eq!(hit.version, expected_hash);
     }
     let telem = cache.telemetry();
     assert_eq!(telem.unique_cover_hashes, 1);

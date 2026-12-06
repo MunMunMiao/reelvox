@@ -20,9 +20,9 @@ use super::common::{
 };
 use crate::batch_rules::{apply_batch_edit, preview_batch_edit};
 use crate::metadata_edit::{
-    ApplyEditsRequest, EditErrorCode, WriteGate, apply_track_edits, detect_id3v2_major_version,
-    detect_image_mime, edit_lock_path, get_edit_batch_diff, normalize_tag_key, target_lock_path,
-    undo_edit_batch,
+    ApplyEditsRequest, EditError, EditErrorCode, PartialEditCommit, WriteGate, apply_track_edits,
+    detect_id3v2_major_version, detect_image_mime, edit_lock_path, get_edit_batch_diff,
+    normalize_tag_key, target_lock_path, undo_edit_batch,
 };
 use crate::scanner::{ScanOptions, scan_library_root};
 
@@ -185,10 +185,7 @@ async fn cover_keep_and_replacement_undo_with_and_without_a_backup() {
         [id]
     );
     let restored = read_audio_metadata(&file).unwrap().pictures;
-    assert_eq!(restored.len(), 1);
-    assert_eq!(restored[0].data, pictures[0].data);
-    assert_eq!(restored[0].mime_type, pictures[0].mime_type);
-    assert_eq!(restored[0].picture_type, "Front Cover");
+    assert_eq!(restored, pictures);
     assert!(
         get_edit_batch_diff(&db, edit.batch_id)
             .unwrap()
@@ -596,11 +593,19 @@ fn cue_parsing_and_indexed_edits_reject_a_fifo_without_blocking() {
                 )],
             };
             let mut edit = std::pin::pin!(apply_track_edits(&db, &request));
-            poll_fn(|cx| {
-                assert!(edit.as_mut().poll(cx).is_pending());
-                Poll::Ready(())
-            })
-            .await;
+            // Drive the off-thread validation to completion so the edit is genuinely queued on
+            // the write gate before replacing `&cue` with a FIFO.
+            loop {
+                poll_fn(|cx| {
+                    assert!(edit.as_mut().poll(cx).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+                if crate::GLOBAL_WRITE_GATE.lock_users(&cue).await >= 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
             // Replace the file after edit validation, while the write gate holds the edit.
             fs::remove_file(&cue).unwrap();
             assert!(
@@ -1915,6 +1920,19 @@ async fn apply_track_edits_commits_completed_writes_and_undo_batch_on_mid_batch_
         })
         .unwrap();
     assert_eq!(batches.len(), 1);
+    assert_eq!(
+        err.partial,
+        Some(PartialEditCommit::Apply {
+            batch_id: batches[0],
+            updated_track_ids: vec![first_id],
+            unsaved_warnings: Vec::new(),
+        })
+    );
+    let rpc_payload = err.to_rpc_payload();
+    let detail_json = rpc_payload.detail.as_deref().expect("partial RPC detail");
+    let decoded_partial: PartialEditCommit = serde_json::from_str(detail_json).unwrap();
+    assert_eq!(Some(decoded_partial), err.partial);
+    assert_eq!(EditError::io("plain failure").to_rpc_payload().detail, None);
     let undone = undo_edit_batch(&handle, batches[0]).await.unwrap();
     assert_eq!(undone.restored_track_ids, vec![first_id]);
     assert!(repo.get_tracks(&[first_id]).unwrap()[0].row.title.is_none());
@@ -2164,4 +2182,229 @@ async fn a_shared_cover_is_backed_up_once_per_image_and_every_track_undoes() {
         assert_eq!(restored[0].data, before[0].data);
     }
     assert_eq!(fs::read_dir(&undo_dir).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn write_gate_prunes_dropped_entries_and_serializes_overlapping_paths() {
+    let gate = Arc::new(WriteGate::new());
+    {
+        let paths: Vec<PathBuf> = (0..300)
+            .map(|i| PathBuf::from(format!("/virtual/track-{i}.flac")))
+            .collect();
+        let _guards = gate.acquire_paths(paths).await;
+        assert_eq!(gate.tracked_path_count(), 300);
+    }
+    // After all guards drop, the next acquire prunes expired weak entries and shrinks the map.
+    let _single = gate
+        .acquire_paths([PathBuf::from("/virtual/surviving.flac")])
+        .await;
+    assert_eq!(gate.tracked_path_count(), 1);
+    drop(_single);
+
+    // Concurrent overlapping acquisitions in reversed order serialize cleanly without deadlocking.
+    let a = PathBuf::from("/virtual/a.flac");
+    let b = PathBuf::from("/virtual/b.flac");
+    let held = gate.acquire_paths([a.clone(), b.clone()]).await;
+    assert_eq!(gate.lock_users(&a).await, 1);
+    let gate_clone = Arc::clone(&gate);
+    let (a2, b2) = (a.clone(), b.clone());
+    let waiter = tokio::spawn(async move {
+        let _guards = gate_clone.acquire_paths([b2, a2]).await;
+    });
+    while gate.lock_users(&a).await < 2 {
+        tokio::task::yield_now().await;
+    }
+    drop(held);
+    waiter.await.unwrap();
+    let _probe = gate
+        .acquire_paths([PathBuf::from("/virtual/after.flac")])
+        .await;
+    assert_eq!(gate.lock_users(&a).await, 0);
+    assert_eq!(gate.tracked_path_count(), 1);
+}
+
+#[tokio::test]
+async fn multi_picture_distinct_covers_backup_restore_strict_missing_and_legacy_fallback() {
+    let scratch = Scratch::new();
+    let original = scratch.path("sound.wav");
+    write_sine_wav(&original, 44_100, 300);
+    let file = scratch.path("multi.flac");
+    super::common::convert(&original, &file, &["-c:a", "flac"]);
+
+    let front = png_bytes();
+    let back = jpeg_bytes();
+    assert_ne!(front, back);
+    let initial = vec![
+        TaglibPictureInput {
+            data: front.clone(),
+            mime_type: Some("image/png".into()),
+            description: Some("Front artwork".into()),
+            picture_type: Some("Front Cover".into()),
+        },
+        TaglibPictureInput {
+            data: back.clone(),
+            mime_type: Some("image/jpeg".into()),
+            description: Some("Back booklet".into()),
+            picture_type: Some("Back Cover".into()),
+        },
+    ];
+    write_audio_metadata(
+        &file,
+        &TaglibWriteOptions {
+            pictures: Some(initial),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let pictures = read_audio_metadata(&file).unwrap().pictures;
+    assert_eq!(pictures.len(), 2);
+
+    let db = open_db();
+    let repo = LibraryRepository::new(db.clone());
+    let track = dummy_track(file.to_str().unwrap());
+    let id = repo
+        .upsert_tracks(std::slice::from_ref(&track))
+        .unwrap()
+        .track_ids_by_key[&track.track_key];
+    let data_dir = scratch.path("data");
+    let undo_dir = data_dir.join("undo-covers");
+
+    // Replace both pictures with a cleared cover, verify 2 distinct `.bin` backups exist.
+    let cleared = apply_track_edits(
+        &db,
+        &ApplyEditsRequest {
+            source: EditSource::UiSingle,
+            summary: "Clear multi cover".into(),
+            data_dir: data_dir.clone(),
+            edits: vec![plan(id, BTreeMap::new(), Some(CoverEdit::Clear))],
+        },
+    )
+    .await
+    .unwrap();
+    assert!(read_audio_metadata(&file).unwrap().pictures.is_empty());
+    assert_eq!(fs::read_dir(&undo_dir).unwrap().count(), 2);
+
+    // Undo restores BOTH pictures identically and removes BOTH `.bin` backups.
+    undo_edit_batch(&db, cleared.batch_id).await.unwrap();
+    assert_eq!(read_audio_metadata(&file).unwrap().pictures, pictures);
+    assert_eq!(fs::read_dir(&undo_dir).unwrap().count(), 0);
+
+    // Re-apply and delete ONLY the secondary picture's `.bin`: undo must fail strictly
+    // (never silently restore only the primary picture).
+    let cleared_again = apply_track_edits(
+        &db,
+        &ApplyEditsRequest {
+            source: EditSource::UiSingle,
+            summary: "Clear multi cover again".into(),
+            data_dir: data_dir.clone(),
+            edits: vec![plan(id, BTreeMap::new(), Some(CoverEdit::Clear))],
+        },
+    )
+    .await
+    .unwrap();
+    let (primary_file, before_json): (String, String) = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT before_cover_file, before FROM edit_items WHERE batch_id = ?1",
+                [cleared_again.batch_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&before_json).unwrap();
+    let secondary_file = parsed["beforePictures"][1]["file"]
+        .as_str()
+        .expect("secondary backup file")
+        .to_owned();
+    assert_ne!(primary_file, secondary_file);
+    fs::remove_file(&secondary_file).unwrap();
+    let err = undo_edit_batch(&db, cleared_again.batch_id)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, EditErrorCode::Io);
+    assert!(read_audio_metadata(&file).unwrap().pictures.is_empty());
+
+    // Legacy snapshot compatibility: strip `beforePictures` from the DB JSON and keep
+    // `before_cover_file` pointing to the primary `.bin` — legacy single-picture fallback works.
+    let mut legacy_value = parsed;
+    legacy_value
+        .as_object_mut()
+        .unwrap()
+        .remove("beforePictures");
+    let legacy_json = serde_json::to_string(&legacy_value).unwrap();
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE edit_items SET before = ?1 WHERE batch_id = ?2",
+            (&legacy_json, cleared_again.batch_id),
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    undo_edit_batch(&db, cleared_again.batch_id).await.unwrap();
+    let legacy_restored = read_audio_metadata(&file).unwrap().pictures;
+    assert_eq!(legacy_restored.len(), 1);
+    assert_eq!(legacy_restored[0].data, front);
+    assert!(!std::path::Path::new(&primary_file).exists());
+}
+
+#[tokio::test]
+async fn undo_edit_batch_reports_partial_commit_when_later_item_fails() {
+    let scratch = Scratch::new();
+    let wav_a = scratch.path("a.wav");
+    let wav_b = scratch.path("b.wav");
+    write_sine_wav(&wav_a, 44_100, 300);
+    write_sine_wav(&wav_b, 44_100, 300);
+
+    let db = open_db();
+    let repo = LibraryRepository::new(db.clone());
+    let track_a = dummy_track(wav_a.to_str().unwrap());
+    let track_b = dummy_track(wav_b.to_str().unwrap());
+    let up = repo
+        .upsert_tracks(&[track_a.clone(), track_b.clone()])
+        .unwrap();
+    let id_a = up.track_ids_by_key[&track_a.track_key];
+    let id_b = up.track_ids_by_key[&track_b.track_key];
+
+    let applied = apply_track_edits(
+        &db,
+        &ApplyEditsRequest {
+            source: EditSource::UiBatch,
+            summary: "edit two tracks".into(),
+            data_dir: scratch.path("data"),
+            edits: vec![
+                plan(
+                    id_a,
+                    BTreeMap::from([("TITLE".into(), field_set(&["Edited A"]))]),
+                    None,
+                ),
+                plan(
+                    id_b,
+                    BTreeMap::from([("TITLE".into(), field_set(&["Edited B"]))]),
+                    None,
+                ),
+            ],
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(applied.updated_track_ids, vec![id_a, id_b]);
+
+    // Undo runs items in DESC id order (B first, then A). Removing A causes partial undo of B.
+    fs::remove_file(&wav_a).unwrap();
+    let err = undo_edit_batch(&db, applied.batch_id).await.unwrap_err();
+    assert_eq!(err.code, EditErrorCode::Io);
+    assert_eq!(
+        err.partial,
+        Some(PartialEditCommit::Undo {
+            batch_id: applied.batch_id,
+            restored_track_ids: vec![id_b],
+        })
+    );
+    assert!(repo.get_tracks(&[id_b]).unwrap()[0].row.title.is_none());
+    assert!(
+        get_edit_batch_diff(&db, applied.batch_id)
+            .unwrap()
+            .undone_at
+            .is_none()
+    );
 }

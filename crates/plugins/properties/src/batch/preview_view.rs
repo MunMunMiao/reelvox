@@ -4,6 +4,9 @@ use rv_ui_kit::components::MonoButton;
 use super::*;
 use rv_ui_kit::theme::metrics;
 
+/// Fixed height of every virtualized batch-preview row (`uniform_list` requires uniform rows).
+const PREVIEW_ROW_H: gpui_kit::Pixels = metrics::CONTROL_H_LG;
+
 impl BatchView {
     pub(super) fn render_preview(
         &self,
@@ -36,6 +39,7 @@ impl BatchView {
                         .on_change(move |_, _w, cx| {
                             pane.update(cx, |this, cx| {
                                 this.draft.only_changed = !this.draft.only_changed;
+                                this.rebuild_filtered_preview();
                                 this.persist_draft(cx);
                                 cx.notify();
                             });
@@ -133,79 +137,7 @@ impl BatchView {
                     ));
                 }
             }
-            let rows = preview
-                .items
-                .iter()
-                .filter(|item| !only || !item.diffs.is_empty() || item.cover_changed)
-                .map(|item| {
-                    let title = self
-                        .tracks
-                        .get(&item.track_id)
-                        .and_then(|track| track.row.title.clone())
-                        .unwrap_or_else(|| item.path.clone());
-                    let mut diffs = item
-                        .diffs
-                        .iter()
-                        .map(|diff| {
-                            if self.host.services().is_rtl(cx) {
-                                format!(
-                                    "{}: {} ← {}",
-                                    diff.key,
-                                    show_values(&diff.after),
-                                    show_values(&diff.before)
-                                )
-                            } else {
-                                format!(
-                                    "{}: {} → {}",
-                                    diff.key,
-                                    show_values(&diff.before),
-                                    show_values(&diff.after)
-                                )
-                            }
-                        })
-                        .collect::<Vec<_>>();
-                    if item.cover_changed {
-                        diffs.push(self.host.t("properties.batch.diffNewCover", cx));
-                    }
-                    div()
-                        .id(SharedString::from(format!(
-                            "multi-diff-{tab_id}-{}",
-                            item.track_id
-                        )))
-                        .test_support()
-                        .role(Role::Row)
-                        .aria_label(SharedString::from(diffs.join(" | ")))
-                        .grid()
-                        .grid_cols(2)
-                        .gap_2()
-                        .p_2()
-                        .border_t_1()
-                        .border_color(theme.border)
-                        .child(
-                            grid_cell(0, 2, cx)
-                                .id("track")
-                                .role(Role::Cell)
-                                .test_support()
-                                .min_w(px(0.))
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .child(observed_text(title)),
-                        )
-                        .child(
-                            grid_cell(1, 2, cx)
-                                .id("diff")
-                                .role(Role::Cell)
-                                .test_support()
-                                .min_w(px(0.))
-                                .overflow_hidden()
-                                .font_family(rv_ui_kit::theme::mono_font_family(cx))
-                                .text_size(metrics::FONT_SIZE_2XS)
-                                .child(observed_text(diffs.join(" · "))),
-                        )
-                })
-                .collect::<Vec<_>>();
-            if rows.is_empty() {
+            if self.filtered_preview.is_empty() {
                 let empty = self.host.t("properties.batch.previewEmptyFiltered", cx);
                 column = column.child(
                     div()
@@ -217,6 +149,9 @@ impl BatchView {
                         .child(empty),
                 );
             } else {
+                let row_count = self.filtered_preview.len();
+                let pane = cx.entity();
+                let row_tab_id = tab_id.to_owned();
                 column = column.child(preview_table(
                     format!("multi-preview-table-{tab_id}"),
                     self.host.t("properties.batch.previewHeading", cx),
@@ -224,7 +159,96 @@ impl BatchView {
                         self.host.t("properties.batch.diffTrack", cx),
                         self.host.t("properties.batch.previewHeading", cx),
                     ],
-                    rows,
+                    row_count,
+                    PREVIEW_ROW_H,
+                    &self.preview_scroll,
+                    move |range, _window, cx| {
+                        let this = pane.read(cx);
+                        let Some(preview) = this.preview.as_ref() else {
+                            return Vec::new();
+                        };
+                        let rtl = this.host.services().is_rtl(cx);
+                        let mono = rv_ui_kit::theme::mono_font_family(cx);
+                        range
+                            .filter_map(|visible_index| {
+                                let &item_index = this.filtered_preview.get(visible_index)?;
+                                let item = preview.items.get(item_index)?;
+                                let title = this
+                                    .tracks
+                                    .get(&item.track_id)
+                                    .and_then(|track| track.row.title.clone())
+                                    .unwrap_or_else(|| item.path.clone());
+                                let mut diffs = item
+                                    .diffs
+                                    .iter()
+                                    .map(|diff| {
+                                        if rtl {
+                                            format!(
+                                                "{}: {} ← {}",
+                                                diff.key,
+                                                show_values(&diff.after),
+                                                show_values(&diff.before)
+                                            )
+                                        } else {
+                                            format!(
+                                                "{}: {} → {}",
+                                                diff.key,
+                                                show_values(&diff.before),
+                                                show_values(&diff.after)
+                                            )
+                                        }
+                                    })
+                                    .collect::<Vec<_>>();
+                                if item.cover_changed {
+                                    diffs.push(this.host.t("properties.batch.diffNewCover", cx));
+                                }
+                                Some(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "multi-diff-{row_tab_id}-{}",
+                                            item.track_id
+                                        )))
+                                        .test_support()
+                                        .role(Role::Row)
+                                        .aria_label(SharedString::from(diffs.join(" | ")))
+                                        .h(PREVIEW_ROW_H)
+                                        .w_full()
+                                        .grid()
+                                        .grid_cols(2)
+                                        .items_center()
+                                        .gap_2()
+                                        .px_2()
+                                        .border_t_1()
+                                        .border_color(theme.border)
+                                        .child(
+                                            grid_cell(0, 2, cx)
+                                                .id("track")
+                                                .role(Role::Cell)
+                                                .test_support()
+                                                .min_w(px(0.))
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .child(observed_text(title)),
+                                        )
+                                        .child(
+                                            grid_cell(1, 2, cx)
+                                                .id("diff")
+                                                .role(Role::Cell)
+                                                .test_support()
+                                                .min_w(px(0.))
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .font_family(mono.clone())
+                                                .text_size(metrics::FONT_SIZE_2XS)
+                                                .child(observed_text(diffs.join(" · "))),
+                                        )
+                                        .into_any_element(),
+                                )
+                            })
+                            .collect()
+                    },
                     theme,
                     cx,
                 ));

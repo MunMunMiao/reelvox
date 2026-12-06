@@ -3,11 +3,12 @@ use crate::plugins::PluginRegistry;
 use crate::state::{SettingsTab, WorkbenchState, active_group_placement};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{LogicalStyledExt, Placement as PopoverPlacement};
+use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::component::{Icon, kbd::Kbd};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, Context, FocusHandle, KeyDownEvent, Keystroke, ParentElement, Pixels, Point, ScrollHandle,
-    Window, point, px,
+    App, Context, DismissEvent, Entity, FocusHandle, Focusable, KeyDownEvent, Keystroke,
+    ParentElement, Pixels, Point, ScrollHandle, Subscription, Window, point, px,
 };
 use rv_core::{DockZoneId, DropEdge, SupportedPlatform, TabRecord, current_platform};
 use rv_ui_kit::components::{
@@ -19,24 +20,40 @@ use rv_ui_kit::theme::{MonoTheme, metrics};
 const MOVE_MENU_MIN_W: Pixels = px(200.);
 
 #[derive(Debug)]
+enum ContextTarget {
+    Tab(Point<Pixels>),
+    Plugins(Point<Pixels>, Entity<PopupMenu>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Submenu {
+    Move,
+    OpenPanel,
+}
+
+#[derive(Debug)]
 pub(super) struct TabContextMenu {
-    at: Option<Point<Pixels>>,
+    target: Option<ContextTarget>,
     focus: FocusHandle,
     move_focus: FocusHandle,
+    open_panel_focus: FocusHandle,
     submenu_focus: FocusHandle,
     submenu_scroll: ScrollHandle,
-    show_move: bool,
+    submenu: Option<Submenu>,
+    dismiss: Option<Subscription>,
 }
 
 impl TabContextMenu {
     pub(super) fn new(cx: &App) -> Self {
         Self {
-            at: None,
+            target: None,
             focus: cx.focus_handle(),
             move_focus: cx.focus_handle(),
+            open_panel_focus: cx.focus_handle(),
             submenu_focus: cx.focus_handle(),
             submenu_scroll: ScrollHandle::new(),
-            show_move: false,
+            submenu: None,
+            dismiss: None,
         }
     }
 }
@@ -51,8 +68,8 @@ impl DockGroupView {
         if !self.is_popout && self.state.read(cx).dialog_open() {
             return;
         }
-        self.context.at = Some(at);
-        self.context.show_move = false;
+        self.context.target = Some(ContextTarget::Tab(at));
+        self.context.submenu = None;
         self.state.update(cx, |state, cx| {
             state.set_context_tab(Some(tab_id), Some(self.zone), cx)
         });
@@ -60,8 +77,8 @@ impl DockGroupView {
     }
 
     fn dismiss_tab_context(&mut self, cx: &mut Context<Self>) {
-        self.context.at = None;
-        self.context.show_move = false;
+        self.context.target = None;
+        self.context.submenu = None;
         self.state
             .update(cx, |state, cx| state.set_context_tab(None, None, cx));
         cx.notify();
@@ -77,11 +94,13 @@ impl DockGroupView {
         };
         let in_submenu = self.context.submenu_focus.contains_focused(window, cx);
         if in_submenu && (key == back || key == "escape") {
-            self.close_move_menu(window, cx);
+            self.close_submenu(window, cx);
         } else if key == "escape" {
             self.dismiss_tab_context(cx);
         } else if key == forward && self.context.move_focus.is_focused(window) {
-            self.open_move_menu(window, cx);
+            self.open_submenu(Submenu::Move, window, cx);
+        } else if key == forward && self.context.open_panel_focus.is_focused(window) {
+            self.open_submenu(Submenu::OpenPanel, window, cx);
         } else {
             let scope = if in_submenu {
                 &self.context.submenu_focus
@@ -94,17 +113,44 @@ impl DockGroupView {
         cx.stop_propagation();
     }
 
-    fn open_move_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.context.show_move = true;
+    fn open_submenu(&mut self, submenu: Submenu, window: &mut Window, cx: &mut Context<Self>) {
+        self.context.submenu = Some(submenu);
         self.context.submenu_focus.focus(window, cx);
         cx.notify();
     }
 
-    fn close_move_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.context.show_move = false;
+    fn close_submenu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let previous = self.context.submenu.take();
         if self.context.submenu_focus.contains_focused(window, cx) {
-            self.context.move_focus.focus(window, cx);
+            match previous {
+                Some(Submenu::OpenPanel) => self.context.open_panel_focus.focus(window, cx),
+                _ => self.context.move_focus.focus(window, cx),
+            }
         }
+        cx.notify();
+    }
+
+    pub(super) fn show_add_context(
+        &mut self,
+        at: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_popout && self.state.read(cx).dialog_open() {
+            return;
+        }
+        window.prevent_default();
+        self.dismiss_tab_context(cx);
+        let origin = window.focused(cx);
+        let popup = PopupMenu::build(window, cx, |menu, _, cx| {
+            super::add_menu(menu, self.zone, self.id.as_deref(), self.state.clone(), cx)
+                .when_some(origin, |menu, origin| menu.action_context(origin))
+        });
+        self.context.dismiss = Some(cx.subscribe(&popup, |this, _, _: &DismissEvent, cx| {
+            this.dismiss_tab_context(cx);
+        }));
+        popup.focus_handle(cx).focus(window, cx);
+        self.context.target = Some(ContextTarget::Plugins(at, popup));
         cx.notify();
     }
 
@@ -116,15 +162,26 @@ impl DockGroupView {
         cx: &mut Context<Self>,
     ) -> ContextPopup {
         let snapshot = self.state.read(cx);
-        let tab = self
-            .context
-            .at
-            .filter(|_| self.is_popout || !snapshot.dialog_open())
-            .zip(snapshot.context_tab_id())
-            .and_then(|(at, id)| tabs.iter().find(|tab| tab.id == id).map(|tab| (at, tab)));
+        let allowed = self.is_popout || !snapshot.dialog_open();
+        if allowed && let Some(ContextTarget::Plugins(at, popup)) = &self.context.target {
+            let menu = cx.entity();
+            return ContextPopup::popup_menu(
+                self.element_id("context-menu"),
+                *at,
+                popup.clone(),
+                *theme,
+            )
+            .on_close(move |_, cx| menu.update(cx, |this, cx| this.dismiss_tab_context(cx)));
+        }
+        let tab = match self.context.target {
+            Some(ContextTarget::Tab(at)) if allowed => Some(at),
+            _ => None,
+        }
+        .zip(snapshot.context_tab_id())
+        .and_then(|(at, id)| tabs.iter().find(|tab| tab.id == id).map(|tab| (at, tab)));
         let Some(((at, tab), group_id)) = tab.zip(self.id.clone()) else {
-            self.context.at = None;
-            self.context.show_move = false;
+            self.context.target = None;
+            self.context.submenu = None;
             return ContextPopup::new(self.element_id("context-menu"), Point::default(), *theme)
                 .open(false);
         };
@@ -149,8 +206,8 @@ impl DockGroupView {
         let close_move_on_hover = {
             let menu = menu.clone();
             move |hovered: &bool, window: &mut Window, cx: &mut App| {
-                if *hovered && menu.read(cx).context.show_move {
-                    menu.update(cx, |this, cx| this.close_move_menu(window, cx));
+                if *hovered && menu.read(cx).context.submenu.is_some() {
+                    menu.update(cx, |this, cx| this.close_submenu(window, cx));
                 }
             }
         };
@@ -172,7 +229,7 @@ impl DockGroupView {
                 let menu = menu.clone();
                 move |window, cx| {
                     menu.update(cx, |this, cx| {
-                        if !this.context.show_move
+                        if this.context.submenu.is_none()
                             || this.state.read(cx).dialog_open()
                             || !this
                                 .context
@@ -213,7 +270,7 @@ impl DockGroupView {
         popup = popup
             .child(
                 close.when_some(Keystroke::parse(close_shortcut).ok(), |row, key| {
-                    row.trailing(Kbd::new(key).appearance(false))
+                    row.trailing(Kbd::new(key).appearance(false).text_color(theme.fg_3))
                 }),
             )
             .child(
@@ -300,6 +357,7 @@ impl DockGroupView {
         popup = popup
             .child(mono_menu_separator(&theme))
             .child(self.move_menu(&tab_id, theme, rtl, menu.clone(), cx))
+            .child(self.open_panel_menu(theme, rtl, menu.clone(), cx))
             .child(
                 self.command_row(
                     "dock-menu-popout",
@@ -341,7 +399,7 @@ impl DockGroupView {
     )]
     fn command_row(
         &self,
-        id: &'static str,
+        id: impl Into<gpui_kit::ElementId>,
         label: &str,
         icon: IconName,
         enabled: bool,
@@ -379,8 +437,9 @@ impl DockGroupView {
         cx: &App,
     ) -> AnchoredPopover {
         let state = self.state.read(cx);
-        let show = self.context.show_move;
+        let show = self.context.submenu == Some(Submenu::Move);
         let trigger = MonoMenuRow::new("dock-menu-move-to", state.t("shell.dock.moveTo"), theme)
+            .icon(IconName::ArrowUpRight)
             .focus_handle(&self.context.move_focus)
             .aria_expanded(show)
             .trailing(
@@ -389,14 +448,15 @@ impl DockGroupView {
                 } else {
                     IconName::ChevronRight
                 })
-                .size(metrics::ICON_SIZE_SM),
+                .size(metrics::ICON_SIZE_SM)
+                .text_color(theme.fg_3),
             )
             .on_hover({
                 let menu = menu.clone();
                 move |hovered, _, cx| {
                     if *hovered {
                         menu.update(cx, |this, cx| {
-                            this.context.show_move = true;
+                            this.context.submenu = Some(Submenu::Move);
                             cx.notify();
                         });
                     }
@@ -404,7 +464,9 @@ impl DockGroupView {
             })
             .on_click({
                 let menu = menu.clone();
-                move |_, window, cx| menu.update(cx, |this, cx| this.open_move_menu(window, cx))
+                move |_, window, cx| {
+                    menu.update(cx, |this, cx| this.open_submenu(Submenu::Move, window, cx))
+                }
             });
         let rows = [
             (
@@ -468,5 +530,105 @@ impl DockGroupView {
                     .overflow_y_scroll()
                     .children(rows),
             )
+    }
+
+    fn open_panel_menu(
+        &self,
+        theme: MonoTheme,
+        rtl: bool,
+        menu: Entity<Self>,
+        cx: &App,
+    ) -> AnchoredPopover {
+        let show = self.context.submenu == Some(Submenu::OpenPanel);
+        let trigger = MonoMenuRow::new(
+            "dock-menu-open-panel",
+            self.state.read(cx).t("shell.dock.openTab"),
+            theme,
+        )
+        .icon(IconName::Plus)
+        .focus_handle(&self.context.open_panel_focus)
+        .aria_expanded(show)
+        .trailing(
+            Icon::new(if rtl {
+                IconName::ChevronLeft
+            } else {
+                IconName::ChevronRight
+            })
+            .size(metrics::ICON_SIZE_SM)
+            .text_color(theme.fg_3),
+        )
+        .on_hover({
+            let menu = menu.clone();
+            move |hovered, _, cx| {
+                if *hovered {
+                    menu.update(cx, |this, cx| {
+                        this.context.submenu = Some(Submenu::OpenPanel);
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .on_click({
+            let menu = menu.clone();
+            move |_, window, cx| {
+                menu.update(cx, |this, cx| {
+                    this.open_submenu(Submenu::OpenPanel, window, cx)
+                })
+            }
+        });
+        let registry = PluginRegistry::global(cx);
+        let mut category = None;
+        let mut items = mono_menu_surface("dock-open-panel-items", &theme)
+            .min_w(MOVE_MENU_MIN_W)
+            .track_focus(&self.context.submenu_focus)
+            .track_scroll(&self.context.submenu_scroll)
+            .overflow_y_scroll();
+        for (plugin, command) in registry.new_tab_entries() {
+            let Some(entry) = registry.get(plugin) else {
+                continue;
+            };
+            let manifest = entry.manifest();
+            if category.is_some_and(|previous| previous != manifest.category) {
+                items = items.child(mono_menu_separator(&theme));
+            }
+            category = Some(manifest.category);
+            let group_id = self.id.clone();
+            items = items.child(self.command_row(
+                format!("dock-menu-{plugin}"),
+                manifest.name_key,
+                manifest.icon,
+                true,
+                false,
+                theme,
+                menu.clone(),
+                move |state, cx| {
+                    state.run_plugin_command(
+                        plugin,
+                        command,
+                        state.selection_invocation(),
+                        group_id.clone(),
+                        cx,
+                    );
+                },
+                cx,
+            ));
+        }
+        AnchoredPopover::new("dock-open-panel-menu", theme)
+            .open(show)
+            .placement(if rtl {
+                PopoverPlacement::Left
+            } else {
+                PopoverPlacement::Right
+            })
+            .align(PopoverAlign::Start)
+            .offset(metrics::SPACE_4)
+            .surface(false)
+            .role(None)
+            .scrollable(false)
+            .auto_focus(false)
+            .close_on_escape(false)
+            .close_on_outside_press(false)
+            .trigger(trigger)
+            .child(items)
     }
 }

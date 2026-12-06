@@ -130,6 +130,8 @@ pub trait HostServices {
     fn active_worklist_id(&self, cx: &App) -> Option<i64>;
     fn selected_track_ids(&self, cx: &App) -> Arc<[i64]>;
     fn active_track_id(&self, cx: &App) -> Option<i64>;
+    /// Non-blocking O(1) lookup of a loaded library track's title from the host's in-memory page.
+    fn cached_track_title(&self, track_id: i64, cx: &App) -> Option<String>;
     fn locate_track(&self, track_id: i64, worklist_id: Option<i64>, cx: &mut App);
     fn import_paths_to_worklist(&self, paths: Vec<String>, worklist_id: Option<i64>, cx: &mut App);
     fn reload_library(&self, cx: &mut App);

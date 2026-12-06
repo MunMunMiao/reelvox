@@ -4,7 +4,7 @@ use super::ChatView;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{FocusTrapElement as _, LogicalStyledExt, TestSupportExt, TestTextExt};
 use gpui_kit::component::Disableable as _;
-use gpui_kit::component::input::{Enter, Input, InputState};
+use gpui_kit::component::input::{Enter, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, Entity, EntityInputHandler, Focusable, IntoElement, Role, SharedString,
@@ -14,6 +14,7 @@ use rv_ui_kit::components::{
     AnchoredPopover, BadgeVariant, InlineConfirm, MonoButton, MonoButtonVariant, MonoMenuRow,
     StatusBadge, mono_menu_section_label, mono_menu_separator, move_menu_focus,
 };
+use rv_ui_kit::components::{MonoInput, MonoInputSize};
 use rv_ui_kit::theme::metrics;
 
 /// Tallest the conversation history menu may grow before it scrolls.
@@ -378,10 +379,10 @@ pub(super) fn rename_form(
         }))
         .child(
             div().flex_1().min_w_0().child(
-                Input::new(rename)
+                MonoInput::new(rename, *theme)
+                    .size(MonoInputSize::Sm)
                     .id("chat-rename-input")
-                    .aria_label(label)
-                    .h(metrics::CONTROL_H_MD),
+                    .aria_label(label),
             ),
         )
         .child(

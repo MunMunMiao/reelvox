@@ -1,0 +1,292 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <title>Reelvox Design System — 单一事实来源 (HTML)</title>
+  <link rel="stylesheet" href="tokens.css">
+  <script src="shell.js"></script>
+  <style>
+    .hub-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
+      gap: 14px;
+    }
+    .hub-card {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      padding: 18px;
+      border-radius: var(--radius-lg);
+      border: 1px solid var(--border);
+      background: var(--bg-panel);
+      text-decoration: none;
+      color: inherit;
+      transition: background-color 110ms ease, border-color 110ms ease;
+    }
+    .hub-card:hover {
+      background: var(--bg-hover);
+      border-color: var(--border-strong);
+    }
+    .hub-card:focus-visible {
+      outline: none;
+      border-color: var(--focus);
+    }
+    .hub-card-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .hub-num {
+      font-family: var(--font-mono);
+      font-size: var(--font-xs);
+      font-weight: 600;
+      color: var(--accent);
+    }
+    .hub-title {
+      font-size: var(--font-lg);
+      font-weight: 600;
+      color: var(--fg);
+      margin: 0;
+    }
+    .hub-desc {
+      font-size: var(--font-sm);
+      color: var(--fg-2);
+      margin: 0;
+      line-height: 1.55;
+      flex: 1;
+    }
+    .hub-foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding-top: 10px;
+      border-top: 1px solid var(--border);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--fg-3);
+    }
+    .layer-strip {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 12px;
+    }
+    .layer-box {
+      padding: 14px;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--border);
+      background: var(--bg);
+    }
+    .layer-box strong {
+      display: block;
+      font-size: 13px;
+      margin-bottom: 4px;
+    }
+  </style>
+</head>
+<body>
+  <div id="doc-header"></div>
+
+  <main class="doc-main">
+    <div class="doc-hero">
+      <div class="flex items-center gap-16">
+        <div style="width:68px;height:68px;flex-shrink:0" data-rv-brand="app-icon"></div>
+        <div>
+          <div class="doc-kicker">Reelvox · Authoritative HTML Design Source</div>
+          <h1 class="doc-h1">Reelvox 桌面端完整设计系统（HTML 活文档）</h1>
+          <p class="doc-lead">
+            基于 <strong>NAB Hub V2 · Soft Flange</strong> 品牌标识与 <strong>Amber Warm-Neutral</strong> 纯平色板构建。所有色值、字阶、间距、SVG 资产与交互行为均 1:1 对应线上 Rust/GPUI 实现；未来任何设计调整均可直接修改本目录下的 <span class="doc-code">tokens.css</span> 与页面 HTML 作为评审基准。
+          </p>
+        </div>
+      </div>
+      <div class="doc-row">
+        <span class="rv-badge ok"><span class="rv-dot"></span>零外部 CDN · 离线直开</span>
+        <span class="rv-badge neutral">支持 自动 / 浅色 / 深色 / RTL</span>
+      </div>
+    </div>
+
+    <!-- 6 Spec Chapters -->
+    <section class="doc-section">
+      <div class="doc-section-head">
+        <h2 class="doc-h2">设计文档目录（6 大核心模块）</h2>
+        <span class="doc-source">design/tokens.css + design/shell.js 驱动全部页面</span>
+      </div>
+
+      <div class="hub-grid">
+        <a class="hub-card" href="01-brand-and-icons.html">
+          <div class="hub-card-top">
+            <span class="hub-num">01 / BRAND &amp; ICONS</span>
+            <span data-rv-icon="arrow-up-right" data-size="14" style="color:var(--fg-3)"></span>
+          </div>
+          <h3 class="hub-title">品牌标识与 Studio 图标库</h3>
+          <p class="hub-desc">
+            NAB Hub V2 几何解剖、Canonical Dark Tile 浅/深双底展示、16–128px 多尺寸清晰度阶梯、实时旋转 BrandMark 与 Reduced Motion 控制，以及全部 19 枚定制 Studio SVG 资产表。
+          </p>
+          <div class="hub-foot">
+            <span>01-brand-and-icons.html</span>
+            <span>2 Brand + 19 SVG</span>
+          </div>
+        </a>
+
+        <a class="hub-card" href="02-tokens-and-theme.html">
+          <div class="hub-card-top">
+            <span class="hub-num">02 / TOKENS &amp; CONTRAST</span>
+            <span data-rv-icon="arrow-up-right" data-size="14" style="color:var(--fg-3)"></span>
+          </div>
+          <h3 class="hub-title">Design Tokens、色板与 WCAG 对比度</h3>
+          <p class="hub-desc">
+            完整 <span class="doc-code">ThemeTokens</span> 浅/深并排色卡（点击即复制）、实时 WCAG 2.1 AA 对比度计算矩阵、音频仪表与声谱图色谱、字阶 / 2px 间距 / 圆角 / 控件高度标尺与 140 字段 ThemeColor 契约。
+          </p>
+          <div class="hub-foot">
+            <span>02-tokens-and-theme.html</span>
+            <span>AA ≥ 4.5:1 · 140 Fields</span>
+          </div>
+        </a>
+
+        <a class="hub-card" href="03-components.html">
+          <div class="hub-card-top">
+            <span class="hub-num">03 / LAYER-2 UI KIT</span>
+            <span data-rv-icon="arrow-up-right" data-size="14" style="color:var(--fg-3)"></span>
+          </div>
+          <h3 class="hub-title">Layer-2 统一组件库与交互状态</h3>
+          <p class="hub-desc">
+            可交互展示全部 <span class="doc-code">rv-ui-kit</span> 组件：MonoButton（9 变体）、MonoInput/Textarea（点击中性边 vs 键盘琥珀边）、MonoSwitch、MonoSegmentedTabs、MonoToggleChip、TrackSlider、MonoProgress、徽章、横幅、标签条与原生弹窗。
+          </p>
+          <div class="hub-foot">
+            <span>03-components.html</span>
+            <span>25 Component Modules</span>
+          </div>
+        </a>
+
+        <a class="hub-card" href="04-workbench-shell.html">
+          <div class="hub-card-top">
+            <span class="hub-num">04 / WORKBENCH SHELL</span>
+            <span data-rv-icon="arrow-up-right" data-size="14" style="color:var(--fg-3)"></span>
+          </div>
+          <h3 class="hub-title">主工作台 1:1 交互原型</h3>
+          <p class="hub-desc">
+            40px 顶栏与 <span class="rv-kbd">⌘K</span> 命令中心、34px 去噪工作列表标签条、100% 弹性曲目表（统一排版 + 状态感知悬停）、可切换左/下/右三向停靠面板与 72px 齐平底部播放栏。
+          </p>
+          <div class="hub-foot">
+            <span>04-workbench-shell.html</span>
+            <span>Desktop Full Layout</span>
+          </div>
+        </a>
+
+        <a class="hub-card" href="05-settings-and-dialogs.html">
+          <div class="hub-card-top">
+            <span class="hub-num">05 / SETTINGS &amp; OVERLAYS</span>
+            <span data-rv-icon="arrow-up-right" data-size="14" style="color:var(--fg-3)"></span>
+          </div>
+          <h3 class="hub-title">设置中心（7 页）与弹窗系统</h3>
+          <p class="hub-desc">
+            1040×700 完整设置弹窗：通用、播放（分段模式 + 浅色白球音量滑块 + 中性进度条）、关于与诊断、供应商、技能、MCP、歌词 7 页实时切换，以及始终暗底的独立封面查看器与导入弹窗。
+          </p>
+          <div class="hub-foot">
+            <span>05-settings-and-dialogs.html</span>
+            <span>7 Pages + Modals</span>
+          </div>
+        </a>
+
+        <a class="hub-card" href="06-plugins.html">
+          <div class="hub-card-top">
+            <span class="hub-num">06 / BUILT-IN PLUGINS</span>
+            <span data-rv-icon="arrow-up-right" data-size="14" style="color:var(--fg-3)"></span>
+          </div>
+          <h3 class="hub-title">九大内置插件界面规范</h3>
+          <p class="hub-desc">
+            覆盖全部 Tier 6 插件：AI 聊天、曲目属性（单曲/批量）、批量转码、歌词、封面预览、峰值电平表、频谱分析仪（3 色板实时切换）、示波器（独立相位轨）与离线声谱图（实时热力图与探针）。
+          </p>
+          <div class="hub-foot">
+            <span>06-plugins.html</span>
+            <span>9 Built-in Plugins</span>
+          </div>
+        </a>
+      </div>
+    </section>
+
+    <!-- 3-Layer Component Architecture -->
+    <section class="doc-section">
+      <div class="doc-section-head">
+        <h2 class="doc-h2">三层 UI 架构与 Rust 代码映射表</h2>
+        <span class="doc-source">AGENTS.md §4 · Component-First Contract</span>
+      </div>
+
+      <div class="layer-strip" style="margin-bottom:16px">
+        <div class="layer-box">
+          <span class="rv-badge neutral" style="margin-bottom:6px">Layer 1 · 基础原语</span>
+          <strong>gpui-kit (gpui-base / gpui-component)</strong>
+          <p class="doc-note">提供无障碍语义、焦点管理、输入法 IME、弹窗遮罩与基础交互原语。通过 <span class="doc-code">apply_theme_to_gpui()</span> 全量覆写 140 字段色表并关闭 <span class="doc-code">focus_ring</span>。</p>
+        </div>
+        <div class="layer-box">
+          <span class="rv-badge ok" style="margin-bottom:6px">Layer 2 · 统一设计系统组件</span>
+          <strong>crates/rv-ui-kit/src/components/</strong>
+          <p class="doc-note">每个通用 UI 概念唯一封装（MonoButton、MonoInput、MonoSwitch、TrackSlider、MonoSegmentedTabs、MonoProgress 等），严禁业务层手搓通用控件。</p>
+        </div>
+        <div class="layer-box">
+          <span class="rv-badge cue" style="margin-bottom:6px">Layer 3 · 业务壳体与插件</span>
+          <strong>crates/rv-ui/ &amp; crates/plugins/*</strong>
+          <p class="doc-note">组合 Layer-2 组件编排主工作台、设置中心和 9 个内置插件；颜色、字号与间距全部走 Token，受 <span class="doc-code">xtask</span> 静态护栏 0 违例强制校验。</p>
+        </div>
+      </div>
+
+      <div class="doc-card" style="padding:0;overflow-x:auto">
+        <table class="doc-table">
+          <thead>
+            <tr><th>设计文件 (design/)</th><th>对应 Rust 源码真相路径</th><th>未来调整与同步方式</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td class="mono">design/tokens.css</td>
+              <td class="mono">crates/rv-core/src/tokens.rs<br>crates/rv-ui-kit/src/theme.rs</td>
+              <td>改颜色 / 字阶 / 间距 / 圆角 / 高度 → 直接同步至 <span class="doc-code">ThemeTokens</span> 与常量</td>
+            </tr>
+            <tr>
+              <td class="mono">design/01-brand-and-icons.html</td>
+              <td class="mono">resources/icons/reelvox-app-icon.svg<br>crates/rv-ui-kit/assets/{brand,icons}/</td>
+              <td>调整图标路径或描边粗细 → 替换对应 SVG 文件即可全局生效</td>
+            </tr>
+            <tr>
+              <td class="mono">design/03-components.html</td>
+              <td class="mono">crates/rv-ui-kit/src/components/*.rs</td>
+              <td>调整按钮/输入框/开关/滑块/分段器样式 → 仅改 Layer-2 单一封装文件</td>
+            </tr>
+            <tr>
+              <td class="mono">design/04-workbench-shell.html</td>
+              <td class="mono">crates/rv-ui/src/{workbench,library,player}/</td>
+              <td>调整顶栏/工作列表/表格/Footer 布局与信息密度</td>
+            </tr>
+            <tr>
+              <td class="mono">design/05-settings-and-dialogs.html</td>
+              <td class="mono">crates/rv-ui/src/{settings,dialogs}/</td>
+              <td>调整设置项排版、弹窗宽度、媒体查看器与反馈提示</td>
+            </tr>
+            <tr>
+              <td class="mono">design/06-plugins.html</td>
+              <td class="mono">crates/plugins/*/src/</td>
+              <td>调整 9 大内置插件的面板布局、分析配色与探针细节</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- How to Iterate -->
+    <section class="doc-section">
+      <div class="rv-alert info">
+        <span class="rv-alert-icon" data-rv-icon="info" data-size="15"></span>
+        <div class="rv-alert-body">
+          <div class="rv-alert-title">未来基于本 HTML 目录迭代设计的工作流</div>
+          <div class="rv-alert-desc" style="margin-top:4px">
+            1. 直接用浏览器双击打开 <span class="doc-code">design/index.html</span>（无需本地服务器或网络）。<br>
+            2. 使用右上角「自动 / 浅色 / 深色」与「RTL」开关检查双主题及镜像布局效果。<br>
+            3. 需要调整颜色、尺寸、圆角或页面布局时，先直接编辑 <span class="doc-code">design/tokens.css</span> 或对应章节 HTML 并在浏览器实时预览确认；确认定稿后再按上表同步回 Rust 代码并跑 <span class="doc-code">scripts/guardrails.sh --full</span> 验收。
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

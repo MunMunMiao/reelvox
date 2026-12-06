@@ -18,7 +18,7 @@
 #                lib+bins, `rv-ui` `gpui-fast`/`test-support` and `gpui-pre` `devtools`/`test-support`, and the
 #                Windows target from a macOS/Linux host) plus `cargo machete`. The pre-push hook runs this.
 #   --full       `--lint`, then `cargo deny`, nextest + doctests (cargo test fallback), offscreen GPU rendering
-#                tests (except Windows), `cargo doc`, and FFmpeg script checks.
+#                tests (except Windows), `cargo doc`, FFmpeg script checks, and bundle resource checks.
 #   --selftest   Run Rust and shell mutation tests for Rules 1–9.
 #   -h, --help   Show usage.
 #
@@ -39,7 +39,7 @@ Options:
                rv-ui gpui-fast/test-support & gpui-pre devtools/test-support, Windows target from macOS/Linux)
                and cargo machete. Run by the pre-push hook.
   --full       --lint, then cargo deny, nextest + doctests (cargo test fallback), offscreen GPU rendering
-               tests (except Windows), rustdoc (-D warnings), and FFmpeg script tests.
+               tests (except Windows), rustdoc (-D warnings), FFmpeg script tests, and bundle resource checks.
   --selftest   Execute Rust/shell self-tests verifying Rules 1-9 reject drift.
   -h, --help   Show this help message.
 EOF
@@ -60,6 +60,18 @@ require_tool() {
     printf '[fail] %s is required. Install it with: %s\n' "$1" "$2" >&2
     exit 1
   fi
+}
+
+find_python() {
+  local candidate
+  for candidate in python3 python; do
+    if command -v "$candidate" >/dev/null 2>&1 &&
+       "$candidate" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' >/dev/null 2>&1; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  return 1
 }
 
 selftest_merged_catalogs() (
@@ -228,7 +240,7 @@ if [ "$FULL" -eq 1 ]; then
   echo "==> [full 4/5] Checking workspace rustdoc (-D warnings)"
   RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace
 
-  echo "==> [full 5/5] Running FFmpeg build-script verification"
+  echo "==> [full 5/5] Running FFmpeg build-script and bundle-resource verification"
   bash scripts/build-ffmpeg/tests/test-build-scripts.sh
   case "$(uname -s)" in
     MINGW*|MSYS*)
@@ -237,6 +249,11 @@ if [ "$FULL" -eq 1 ]; then
       bash scripts/build-ffmpeg/tests/test-configure-stamp.sh
       ;;
   esac
+  if ! PYTHON_BIN="$(find_python)"; then
+    printf '[fail] python3 (>= 3.9) is required for --full bundle resource verification\n' >&2
+    exit 1
+  fi
+  "$PYTHON_BIN" licenses/check-bundle-resources.py
 
   echo ""
   echo "[guardrails] Full verification suite passed."

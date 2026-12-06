@@ -1,6 +1,9 @@
 //! The spectrogram tab: decode orchestration, GPU texture lifecycle, interaction state
 //! machine, autonomous `⚙` configuration and the probe footer.
 
+mod render_view;
+
+use rv_ui_kit::components::{MonoProgress, MonoProgressSize};
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -12,10 +15,11 @@ use gpui_kit::base::{LogicalStyledExt as _, TestSupportExt as _};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, Context, FocusHandle, IntoElement, ParentElement, Render, RenderImage,
-    SharedString, Subscription, Task, WeakEntity, Window, div, px, relative,
+    SharedString, Subscription, Task, WeakEntity, Window, div, px,
 };
 use rv_audio::{
     DecodeCancelToken, PlayerStatus, SpectrogramChannelMode, SpectrogramData, SpectrogramFreqScale,
+    SpectrogramTimeAlign,
 };
 use rv_core::{SpectrogramPaletteChoice, TrackIdsParams};
 use rv_db::TrackQueryOptions;
@@ -43,19 +47,23 @@ const DRAG_THRESHOLD: f32 = 5.0;
 const WIPE_HIT_RADIUS: f32 = 12.0;
 const ZOOM_STEP: f32 = 1.18;
 
-type TextureSignature = (
-    u64,
-    SpectrogramPaletteChoice,
-    i32,
-    i32,
-    SpectrogramFreqScale,
-    SpectrogramChannelMode,
-    bool,
-    bool,
-    u32,
-    u64,
-    CompareLayout,
-);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TextureSignature {
+    data_revision: u64,
+    track_count: usize,
+    palette: SpectrogramPaletteChoice,
+    floor_db: i32,
+    ceiling_db: i32,
+    freq_scale: SpectrogramFreqScale,
+    channel_mode: SpectrogramChannelMode,
+    cap_24khz: bool,
+    light_plot: bool,
+    max_hz_bits: u32,
+    aligned_bits: u64,
+    compare_layout: CompareLayout,
+    time_align: SpectrogramTimeAlign,
+    compare_pair: (usize, usize),
+}
 
 #[derive(Clone, Copy, Debug)]
 enum DragState {
@@ -74,6 +82,7 @@ enum DragState {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct HoverData {
+    pub(crate) time_norm: f64,
     pub(crate) time_sec: f64,
     pub(crate) hz: f32,
     pub(crate) track_index: usize,
@@ -367,7 +376,6 @@ impl SpectrogramView {
         self.state.config = config.sanitized();
         let after = self.state.config.analysis_key();
         self.host.set_state(&self.state, cx);
-        self.texture_signature = None;
         if before != after {
             self.restart_analysis(cx);
         }
@@ -379,7 +387,6 @@ impl SpectrogramView {
         self.state.reset_config();
         let after = self.state.config.analysis_key();
         self.host.set_state(&self.state, cx);
-        self.texture_signature = None;
         if before != after {
             self.restart_analysis(cx);
         }
@@ -391,7 +398,6 @@ impl SpectrogramView {
         self.state.config.compare_a = b;
         self.state.config.compare_b = a;
         self.host.set_state(&self.state, cx);
-        self.texture_signature = None;
         cx.notify();
     }
 
@@ -408,6 +414,19 @@ impl SpectrogramView {
                 .first()
                 .and_then(|slot| slot.data.as_ref())
                 .map_or(0.0, |data| data.stats().duration_secs)
+        }
+    }
+
+    fn track_time_scale(&self, track_index: usize, tracks: &[RenderTrackInfo]) -> f64 {
+        let compare = tracks.len() >= 2;
+        match self.state.config.time_align {
+            SpectrogramTimeAlign::Normalized => tracks
+                .get(track_index)
+                .map_or(0.0, |track| track.duration_sec.max(0.0)),
+            SpectrogramTimeAlign::Seconds if compare => self.aligned_duration().max(0.0),
+            SpectrogramTimeAlign::Seconds => tracks
+                .get(track_index)
+                .map_or(0.0, |track| track.duration_sec.max(0.0)),
         }
     }
 
@@ -438,7 +457,7 @@ impl SpectrogramView {
                 RenderTrackInfo {
                     track_id: slot.track_id,
                     title: slot.display_title(&self.host, cx),
-                    specs: slot.specs(&self.host, cx),
+                    specs: slot.specs(self.state.config.show_diagnostics, &self.host, cx),
                     lane_count,
                     lane_labels,
                     nyquist_hz,
@@ -465,7 +484,7 @@ impl SpectrogramView {
             max_hz: self.max_hz(),
             aligned_duration: self.aligned_duration(),
             playing: self.playing_time,
-            hover: self.hover.map(|hover| (hover.time_sec, hover.hz)),
+            hover: self.hover.map(|hover| (hover.time_norm as f32, hover.hz)),
             colorbar: self.colorbar_texture.clone(),
             diff_texture: self.diff_texture.clone(),
         }
@@ -482,19 +501,22 @@ impl SpectrogramView {
         } else {
             0.0
         };
-        (
-            self.data_revision,
-            config.palette,
-            config.floor_db,
-            config.ceiling_db,
-            config.freq_scale,
-            effective_channel_mode(config, self.slots.len()),
-            config.cap_24khz,
+        TextureSignature {
+            data_revision: self.data_revision,
+            track_count: self.slots.len(),
+            palette: config.palette,
+            floor_db: config.floor_db,
+            ceiling_db: config.ceiling_db,
+            freq_scale: config.freq_scale,
+            channel_mode: effective_channel_mode(config, self.slots.len()),
+            cap_24khz: config.cap_24khz,
             light_plot,
-            self.max_hz().to_bits(),
-            aligned.to_bits(),
-            config.compare_layout,
-        )
+            max_hz_bits: self.max_hz().to_bits(),
+            aligned_bits: aligned.to_bits(),
+            compare_layout: config.compare_layout,
+            time_align: config.time_align,
+            compare_pair: resolve_compare_pair(config, self.slots.len()),
+        }
     }
 
     fn ensure_textures(&mut self, cx: &mut Context<Self>) {
@@ -720,7 +742,6 @@ impl SpectrogramView {
         let wipe = compare && matches!(config.compare_layout, CompareLayout::Wipe);
         let diff = compare && matches!(config.compare_layout, CompareLayout::Diff);
         let (track_a, track_b) = resolve_compare_pair(config, tracks.len());
-        let aligned = self.aligned_duration().max(0.0);
         let max_hz = self.max_hz().max(1.0);
         for slot in &layout {
             if !contains(slot.rect, point) {
@@ -737,10 +758,13 @@ impl SpectrogramView {
             let x_norm = ((point.x - slot.rect.x) / slot.rect.w).clamp(0.0, 1.0);
             let y_norm = ((slot.rect.bottom() - point.y) / slot.rect.h).clamp(0.0, 1.0);
             let (time_norm, y_frac) = self.viewport.screen_to_norm(x_norm, y_norm);
-            let time_sec = f64::from(time_norm.clamp(0.0, 1.0)) * aligned;
+            let time_norm = f64::from(time_norm.clamp(0.0, 1.0));
+            let total = self.track_time_scale(track_index, &tracks);
+            let time_sec = time_norm * total;
             let hz = SpectrogramData::y_frac_to_hz(y_frac, max_hz, config.freq_scale);
             let lane_index = if wipe || diff { 0 } else { slot.lane_index };
             return Some(HoverData {
+                time_norm,
                 time_sec,
                 hz,
                 track_index,
@@ -907,6 +931,7 @@ impl SpectrogramView {
         let config = self.state.config;
         let compare = tracks.len() >= 2;
         let mut track_id = slot_track_id;
+        let mut target_index = slot_track_index;
         if compare {
             let (track_a, track_b) = resolve_compare_pair(&config, tracks.len());
             match config.compare_layout {
@@ -919,11 +944,13 @@ impl SpectrogramView {
                     };
                     if let Some(track) = tracks.get(index) {
                         track_id = track.track_id;
+                        target_index = index;
                     }
                 }
                 CompareLayout::Diff => {
                     if let Some(track) = tracks.get(track_a) {
                         track_id = track.track_id;
+                        target_index = track_a;
                     }
                 }
                 _ => {}
@@ -931,13 +958,7 @@ impl SpectrogramView {
         }
         let x_norm = ((event.point.x - plot.x) / plot.w).clamp(0.0, 1.0);
         let (time_norm, _) = self.viewport.screen_to_norm(x_norm, 0.5);
-        let total = if compare {
-            self.aligned_duration()
-        } else {
-            tracks
-                .get(slot_track_index)
-                .map_or(0.0, |track| track.duration_sec)
-        };
+        let total = self.track_time_scale(target_index, &tracks);
         if total <= 0.0 {
             return;
         }
@@ -946,255 +967,39 @@ impl SpectrogramView {
             .services()
             .seek_or_play_track(track_id, seconds.max(0.0), cx);
     }
-}
 
-impl Render for SpectrogramView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.sync_progress();
-        self.ensure_textures(cx);
-        self.ensure_progress_task(cx);
-        self.ensure_playhead(cx);
+    /// Test hook: evaluate hover readout at a canvas-local pixel coordinate.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_hover_for_test(
+        &mut self,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_hover(Some((PlotPoint { x, y }, (width, height))), cx);
+    }
 
-        let theme = self.host.services().theme(cx);
-        let (canvas_w, _) = self.canvas_size.get();
-        let pane_width = if canvas_w > 1.0 {
-            canvas_w
-        } else {
-            self.host
-                .services()
-                .pane_size(&self.tab_id, window, cx)
-                .width
-                .as_f32()
-        };
-        let narrow = pane_width < render::NARROW_COLORBAR_HIDE_W;
-        let compact = pane_width < render::COMPACT_HEADER_W;
-        let readout = self.header_readout(compact, cx);
-        let view = cx.entity().downgrade();
-        let compare = self.slots.len() >= 2;
-        let compare_pair = compare
-            && matches!(
-                self.state.config.compare_layout,
-                CompareLayout::Wipe | CompareLayout::Diff
-            );
+    /// Test hook: current probe footer text.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn probe_text_for_test(&self, cx: &App) -> String {
+        self.probe_text(cx)
+    }
 
-        let mut trailing: Vec<AnyElement> = Vec::new();
-        if self.viewport.is_zoomed() {
-            let reset_view = view.clone();
-            trailing.push(
-                MonoButton::new(
-                    SharedString::from(format!("spectrogram-{}-reset-zoom", self.tab_id)),
-                    self.host.t("spectrogram.header.resetZoom", cx),
-                )
-                .size(MonoButtonSize::Xs)
-                .variant(MonoButtonVariant::Ghost)
-                .build(&theme, cx)
-                .on_click(move |_, _, cx| {
-                    let _ = reset_view.update(cx, |this, cx| {
-                        this.viewport.reset();
-                        cx.notify();
-                    });
-                })
-                .into_any_element(),
-            );
-        }
-        if compare_pair {
-            let swap_view = view.clone();
-            trailing.push(
-                MonoButton::icon_only(
-                    format!("spectrogram-{}-swap-ab", self.tab_id),
-                    IconName::ArrowLeftRight,
-                    self.host.t("spectrogram.header.swapAb", cx),
-                )
-                .size(MonoButtonSize::Xs)
-                .variant(MonoButtonVariant::Ghost)
-                .build(&theme, cx)
-                .on_click(move |_, _, cx| {
-                    let _ = swap_view.update(cx, |this, cx| this.swap_ab(cx));
-                })
-                .into_any_element(),
-            );
-        }
-        let export_view = view.clone();
-        let export_label = self.host.t("spectrogram.header.exportPng", cx);
-        let export_id = format!("spectrogram-{}-export-png", self.tab_id);
-        let export_button = if narrow {
-            MonoButton::icon_only(export_id, IconName::Download, export_label)
-        } else {
-            MonoButton::new(export_id, export_label).icon(IconName::Download)
-        };
-        trailing.push(
-            export_button
-                .size(MonoButtonSize::Xs)
-                .variant(MonoButtonVariant::Ghost)
-                .build(&theme, cx)
-                .on_click(move |_, _, cx| {
-                    let _ = export_view.update(cx, |this, cx| this.export_png(cx));
-                })
-                .into_any_element(),
-        );
+    /// Test hook: number of texture rebuilds triggered so far.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn texture_generation_for_test(&self) -> u64 {
+        self.texture_generation
+    }
 
-        let trailing = (!trailing.is_empty()).then(|| {
-            div()
-                .flex_row_dir(cx)
-                .items_center()
-                .gap(metrics::SPACE_4)
-                .children(trailing)
-                .into_any_element()
-        });
-        let toggle_view = view.clone();
-        let toggle = move |_: &mut Window, cx: &mut App| {
-            let _ = toggle_view.update(cx, |this, cx| {
-                this.config_open = !this.config_open;
-                cx.notify();
-            });
-        };
-        let header = analyzer_header(
-            format!("spectrogram-{}-header", self.tab_id),
-            readout.clone(),
-            format!("spectrogram-{}-readout", self.tab_id),
-            trailing,
-            format!("spectrogram-{}-config-btn", self.tab_id),
-            self.host.t("spectrogram.config.title", cx),
-            self.config_open,
-            toggle,
-            &theme,
-            cx,
-        );
-
-        let mut stack = div()
-            .flex()
-            .flex_col()
-            .size_full()
-            .min_h(px(0.))
-            .overflow_hidden();
-        if let Some(error_slot) = self.slots.iter().find(|slot| slot.error.is_some()) {
-            let retry_view = view.clone();
-            let retry = MonoButton::new(
-                format!("spectrogram-{}-retry", self.tab_id),
-                self.host.t("spectrogram.error.retry", cx),
-            )
-            .size(MonoButtonSize::Xs)
-            .build(&theme, cx)
-            .on_click(move |_, _, cx| {
-                let _ = retry_view.update(cx, |this, cx| this.restart_analysis(cx));
-            });
-            stack = stack.child(
-                AlertBanner::new(
-                    format!("spectrogram-{}-error", self.tab_id),
-                    AlertTone::Err,
-                    self.host.t("spectrogram.error.title", cx),
-                    error_slot.error.clone().unwrap_or_default(),
-                    theme,
-                )
-                .compact()
-                .action(retry),
-            );
-        }
-        if self.is_loading() {
-            let fraction = self.average_progress();
-            stack = stack.child(
-                div()
-                    .h(metrics::SPACE_2)
-                    .w_full()
-                    .bg(theme.bg_subtle)
-                    .child(div().h_full().w(relative(fraction)).bg(theme.accent)),
-            );
-        }
-
-        if self.slots.is_empty() {
-            let empty = EmptyState::new(
-                format!("spectrogram-{}-empty", self.tab_id),
-                IconName::ChartArea,
-                self.host.t("spectrogram.empty.title", cx),
-                self.host.t("spectrogram.empty.body", cx),
-                theme,
-            );
-            stack = stack.child(div().flex_1().min_h(px(0.)).child(empty));
-        } else {
-            let frame = Rc::new(self.build_frame(cx));
-            let canvas_bg = frame.overlay.bg;
-            let canvas_size = Rc::clone(&self.canvas_size);
-            let a11y = readout.clone();
-            let hover_view = view.clone();
-            let scroll_view = view.clone();
-            let down_view = view.clone();
-            let move_view = view.clone();
-            let up_view = view.clone();
-            let canvas = PlotCanvas::new(
-                format!("spectrogram-{}-canvas", self.tab_id),
-                move |painter| {
-                    canvas_size.set(painter.size());
-                    render::paint_spectrogram(painter, &frame.input());
-                },
-            )
-            .bg(canvas_bg)
-            .a11y_label(SharedString::from(a11y))
-            .on_hover_sized(move |point, _, cx| {
-                let _ = hover_view.update(cx, |this, cx| this.set_hover(point, cx));
-            })
-            .on_scroll(move |event, _, cx| {
-                let _ = scroll_view.update(cx, |this, cx| this.on_scroll(&event, cx));
-            })
-            .on_mouse_down(move |event, window, cx| {
-                let _ = down_view.update(cx, |this, cx| this.on_mouse_down(&event, window, cx));
-            })
-            .on_mouse_move(move |event, _, cx| {
-                let _ = move_view.update(cx, |this, cx| this.on_mouse_move(&event, cx));
-            })
-            .on_mouse_up(move |event, _, cx| {
-                let _ = up_view.update(cx, |this, cx| this.on_mouse_up(&event, cx));
-            });
-            stack = stack.child(
-                div()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .min_w(px(0.))
-                    .relative()
-                    .child(canvas),
-            );
-        }
-
-        let probe = self.probe_text(cx);
-        let probe_bar = div()
-            .id(format!("spectrogram-{}-probe", self.tab_id))
-            .test_support()
-            .h(metrics::CONTROL_H_XS)
-            .flex_shrink_0()
-            .px(metrics::SPACE_8)
-            .flex_row_dir(cx)
-            .items_center()
-            .border_t(px(1.))
-            .border_color(theme.border)
-            .text_size(metrics::FONT_SIZE_2XS)
-            .text_color(theme.fg_3)
-            .overflow_hidden()
-            .whitespace_nowrap()
-            .text_ellipsis()
-            .child(probe);
-        stack = stack.child(probe_bar);
-
-        let mut root = div()
-            .id(self.id.clone())
-            .test_support()
-            .track_focus(&self.focus)
-            .relative()
-            .size_full()
-            .overflow_hidden()
-            .bg(theme.bg_panel)
-            .text_color(theme.fg)
-            .text_size(metrics::FONT_SIZE_XS)
-            .on_key_down(cx.listener(|view, event: &gpui_kit::KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" && view.config_open {
-                    view.config_open = false;
-                    cx.stop_propagation();
-                    cx.notify();
-                }
-            }))
-            .child(header)
-            .child(stack);
-        if self.config_open {
-            root = root.child(self.config_popover(cx, &theme, &view));
-        }
-        root
+    /// Test hook: whether every slot has finished loading its spectrogram data and textures.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn all_slots_ready_for_test(&self) -> bool {
+        !self.slots.is_empty()
+            && self
+                .slots
+                .iter()
+                .all(|slot| slot.data.is_some() && !slot.textures.is_empty())
     }
 }

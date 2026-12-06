@@ -210,32 +210,15 @@ fn assert_secondary_border(window: &gpui_kit::Window, id: &str, theme: theme::Mo
         .scale(window.scale_factor());
     let quads = painted_quads(window);
     assert!(
-        quads.iter().any(|quad| {
-            quad.bounds == bounds && quad.background == theme.surface_button.into()
-        }),
+        rv_ui::test_support::has_fill(window, id.to_owned(), theme.surface_button),
         "{id} must paint the Secondary fill"
     );
-    if theme.is_dark {
-        assert!(
-            !quads.iter().any(|quad| {
-                quad.bounds == bounds
-                    && quad.border_color.a > 0.
-                    && quad.border_widths
-                        != gpui_kit::Edges::all(px(0.).scale(window.scale_factor()))
-            }),
-            "{id} must not paint a visible Secondary border in dark mode"
-        );
-    } else {
-        assert!(
-            quads.iter().any(|quad| {
-                quad.bounds == bounds
-                    && quad.border_color == theme.border
-                    && quad.border_widths
-                        == gpui_kit::Edges::all(px(1.).scale(window.scale_factor()))
-            }),
-            "{id} must paint the light Secondary border"
-        );
-    }
+    assert!(
+        quads.iter().any(|quad| quad.bounds == bounds
+            && quad.border_color == theme.border_strong
+            && quad.border_widths == gpui_kit::Edges::all(px(1.).scale(window.scale_factor()))),
+        "{id} must paint the same strong Secondary border in both themes"
+    );
 }
 
 fn resize_settings(cx: &mut TestAppContext, boot: &Boot, width: f32, height: f32) {
@@ -601,6 +584,21 @@ fn tab_menu_plugin_settings_opens_first_page(cx: &mut TestAppContext) {
 fn batch_b_providers_intro_is_localized_compact_and_presets_work(cx: &mut TestAppContext) {
     use rv_ui::ui_tree_audit::{assert_subtree_contained, assert_visible_not_clipped};
     assert_eq!(PROVIDER_PRESETS.len(), 5);
+    for preset in PROVIDER_PRESETS {
+        match preset.kind {
+            ProviderKind::Anthropic => assert!(
+                rv_core::is_known_anthropic_model(preset.default_model),
+                "Anthropic preset default model must exist in rv_core catalog: {}",
+                preset.default_model
+            ),
+            ProviderKind::Gemini => assert!(
+                rv_core::is_known_gemini_model(preset.default_model),
+                "Gemini preset default model must exist in rv_core catalog: {}",
+                preset.default_model
+            ),
+            _ => {}
+        }
+    }
     let boot = boot(cx);
     for locale in [Locale::EnUs, Locale::ZhHans, Locale::Ar] {
         cx.update(|cx| {
@@ -813,6 +811,18 @@ fn claude_cursor_json_parses_objects_arrays_and_rejects_bad_secrets() {
         )
         .is_err()
     );
+    let crlf_err = parse_claude_cursor_mcp_json(
+        r#"{"mcpServers":{"bad":{"url":"https://example.com","headers":{"X-Api":"ok\r\nEvil: 1"}}}}"#,
+        Locale::EnUs,
+    )
+    .expect_err("CRLF header value must be rejected");
+    assert!(crlf_err.contains("X-Api"), "got: {crlf_err}");
+    let nul_err = parse_claude_cursor_mcp_json(
+        r#"{"mcpServers":{"bad":{"url":"https://example.com","headers":{"X-Api":"ok\u0000x"}}}}"#,
+        Locale::EnUs,
+    )
+    .expect_err("NUL header value must be rejected");
+    assert!(nul_err.contains("X-Api"), "got: {nul_err}");
     assert!(parse_claude_cursor_mcp_json(
         r#"{"mcpServers":{"oauth":{"url":"https://example.com/mcp","authKind":"oauth","clientSecret":"hidden"}}}"#,
         Locale::EnUs,
@@ -1185,13 +1195,13 @@ async fn skills_filter_toggle_install_and_remove(cx: &mut TestAppContext) {
         window.render_frame(cx);
         assert!(
             window
-                .try_find("skill-row-builtin-music-tag-cleanup")
+                .try_find("skill-row-builtin-tag-conventions")
                 .is_some()
         );
     })
     .unwrap();
     click(cx, &boot, "skills-filter-builtin");
-    click(cx, &boot, "skill-row-builtin-music-tag-cleanup");
+    click(cx, &boot, "skill-row-builtin-tag-conventions");
     wait_for_element(cx, &boot, "skill-body").await;
     let body = label_of(cx, boot.window, "skill-body");
     let detail = cx.update(|cx| {
@@ -1199,18 +1209,25 @@ async fn skills_filter_toggle_install_and_remove(cx: &mut TestAppContext) {
             .read(cx)
             .app()
             .skills_get(&rv_core::NameParams {
-                name: "music-tag-cleanup".into(),
+                name: "tag-conventions".into(),
             })
             .expect("skills.get")
     });
     assert_eq!(body, detail.body);
-    assert!(body.contains("search_tracks"), "{body}");
+    assert!(body.contains("read_skill_resource"), "{body}");
     assert_eq!(
-        label_of(cx, boot.window, "skill-meta-compatibility"),
-        "Compatibility"
+        label_of(cx, boot.window, "skill-meta-license"),
+        t(Locale::EnUs, "skills.preview.license")
     );
-    assert!(!label_of(cx, boot.window, "skill-meta-compatibility").contains('('));
-    click(cx, &boot, "skill-toggle-builtin-music-tag-cleanup");
+    assert_eq!(
+        label_of(cx, boot.window, "skill-meta-allowed-tools"),
+        t(Locale::EnUs, "skills.preview.allowedTools")
+    );
+    assert_eq!(
+        label_of(cx, boot.window, "skill-meta-resources"),
+        t(Locale::EnUs, "skills.preview.resources")
+    );
+    click(cx, &boot, "skill-toggle-builtin-tag-conventions");
     cx.wait_for(boot.window, UI_WAIT, |_, cx| {
         skills_page(&boot, cx)
             .read(cx)
@@ -1224,14 +1241,14 @@ async fn skills_filter_toggle_install_and_remove(cx: &mut TestAppContext) {
         let skills = boot.state.read(cx).app().skills_list().unwrap();
         let skill = skills
             .iter()
-            .find(|skill| skill.name == "music-tag-cleanup")
+            .find(|skill| skill.name == "tag-conventions")
             .unwrap();
         assert!(!skill.enabled);
     });
     let folder = tempfile::tempdir().unwrap();
     std::fs::write(
         folder.path().join("SKILL.md"),
-        "---\nname: demo-skill\ndescription: Demonstrate a user skill\n---\n\nDo the demo steps.\n",
+        "---\nname: demo-skill\ndescription: Demonstrate a user skill\ncompatibility: \"Local audio libraries\"\n---\n\nDo the demo steps.\n",
     )
     .unwrap();
     click(cx, &boot, "skills-install-toggle");
@@ -1264,6 +1281,11 @@ async fn skills_filter_toggle_install_and_remove(cx: &mut TestAppContext) {
     wait_for_element(cx, &boot, "skill-body").await;
     let installed = label_of(cx, boot.window, "skill-body");
     assert!(installed.contains("Do the demo steps."), "{installed}");
+    assert_eq!(
+        label_of(cx, boot.window, "skill-meta-compatibility"),
+        "Compatibility"
+    );
+    assert!(!label_of(cx, boot.window, "skill-meta-compatibility").contains('('));
     click(cx, &boot, "skill-remove-btn");
     click(cx, &boot, "skill-remove-confirm");
     cx.wait_for(boot.window, UI_WAIT, |window, cx| {
@@ -1840,6 +1862,13 @@ async fn providers_loopback_discovery_test_and_star(cx: &mut TestAppContext) {
             "gpt-test"
         );
     });
+    let detail_id = cx.update(|cx| {
+        format!(
+            "provider-detail-{}",
+            boot.state.read(cx).app().providers_list().unwrap()[0].id
+        )
+    });
+    scroll_to_bottom(cx, &boot, &detail_id);
     click(cx, &boot, "provider-edit-cancel");
     click(cx, &boot, "provider-model-star-gpt-other");
     cx.update(|cx| {
@@ -2466,21 +2495,13 @@ async fn verifier_mcp_provider_and_live_inputs(cx: &mut TestAppContext) {
     open_tab(cx, &boot, SKILLS);
     cx.update_window(boot.window, |_, window, cx| {
         window.render_frame(cx);
-        assert!(
-            window
-                .try_find("skill-row-builtin-music-tag-cleanup")
-                .is_some()
-        );
+        assert!(window.try_find("skill-row-builtin-album-cleanup").is_some());
     })
     .unwrap();
     type_into(cx, boot.window, "skills-filter-input", "zzzz-none");
     cx.update_window(boot.window, |_, window, cx| {
         window.render_frame(cx);
-        assert!(
-            window
-                .try_find("skill-row-builtin-music-tag-cleanup")
-                .is_none()
-        );
+        assert!(window.try_find("skill-row-builtin-album-cleanup").is_none());
     })
     .unwrap();
 }
@@ -3651,9 +3672,9 @@ fn mcp_status_fallback_and_import_errors_are_localized() {
 #[gpui_kit::test]
 async fn skill_override_selection_raw_markdown_and_errors(cx: &mut TestAppContext) {
     let boot = boot(cx);
-    let name = "music-tag-cleanup";
+    let name = "album-cleanup";
     open_tab(cx, &boot, SKILLS);
-    wait_for_element(cx, &boot, "skill-row-builtin-music-tag-cleanup").await;
+    wait_for_element(cx, &boot, "skill-row-builtin-album-cleanup").await;
     assert_eq!(
         label_of(cx, boot.window, "skills-intro"),
         t(Locale::EnUs, "skills.description")
@@ -3687,7 +3708,7 @@ async fn skill_override_selection_raw_markdown_and_errors(cx: &mut TestAppContex
     });
 
     let temp = tempfile::tempdir().unwrap();
-    let raw = "---\nname: music-tag-cleanup\ndescription: User override\n---\n\n# New heading\n\n~~Old~~ **Current**\n";
+    let raw = "---\nname: album-cleanup\ndescription: User override\n---\n\n# New heading\n\n~~Old~~ **Current**\n";
     std::fs::write(temp.path().join("SKILL.md"), raw).unwrap();
     click(cx, &boot, "skills-install-toggle");
     click(cx, &boot, "skill-install-overwrite");
@@ -3717,8 +3738,8 @@ async fn skill_override_selection_raw_markdown_and_errors(cx: &mut TestAppContex
     });
     cx.update_window(boot.window, |_, window, cx| {
         for id in [
-            "skill-row-user-music-tag-cleanup",
-            "skill-row-builtin-music-tag-cleanup",
+            "skill-row-user-album-cleanup",
+            "skill-row-builtin-album-cleanup",
         ] {
             assert_eq!(window.find(id).selected(), None);
             let action = window.find(format!("{id}-select"));
@@ -3778,20 +3799,17 @@ async fn skill_override_selection_raw_markdown_and_errors(cx: &mut TestAppContex
     .unwrap();
     click(cx, &boot, "skill-body-raw");
     with_skills(cx, &boot, |view, _, _| assert!(view.skills.show_raw));
-    click(cx, &boot, "skill-row-builtin-music-tag-cleanup");
+    click(cx, &boot, "skill-row-builtin-album-cleanup");
     wait_for_element(cx, &boot, "skill-body").await;
     let builtin_body = label_of(cx, boot.window, "skill-body");
-    assert!(
-        builtin_body.contains("# Music Tag Cleanup Workflow"),
-        "{builtin_body}"
-    );
+    assert!(builtin_body.contains("# Album cleanup"), "{builtin_body}");
     assert_ne!(builtin_body, body);
     with_skills(cx, &boot, |view, _, _| {
         let detail = view.skills.detail.as_ref().unwrap();
         assert_eq!(detail.summary.source, SkillSourceKind::Builtin);
         assert!(!detail.raw_markdown.contains("User override"));
     });
-    click(cx, &boot, "skill-row-user-music-tag-cleanup");
+    click(cx, &boot, "skill-row-user-album-cleanup");
     wait_for_element(cx, &boot, "skill-body").await;
     assert_eq!(label_of(cx, boot.window, "skill-body"), body);
 
@@ -3812,7 +3830,7 @@ async fn skill_override_selection_raw_markdown_and_errors(cx: &mut TestAppContex
     .unwrap();
     std::fs::remove_file(&dir).unwrap();
     std::fs::rename(&saved_dir, &dir).unwrap();
-    click(cx, &boot, "skill-row-user-music-tag-cleanup");
+    click(cx, &boot, "skill-row-user-album-cleanup");
     wait_for_element(cx, &boot, "skill-body").await;
 
     with_skills(cx, &boot, |view, _, cx| {
@@ -4803,4 +4821,73 @@ fn leaving_skills_page_resets_filter_and_query(cx: &mut TestAppContext) {
         assert!(view.skills.search.read(cx).value().is_empty());
         assert_eq!(view.skills.filter, SkillFilter::All);
     });
+}
+
+#[gpui_kit::test]
+async fn mcp_tool_toggle_surfaces_not_found_when_server_removed_concurrently(
+    cx: &mut TestAppContext,
+) {
+    let boot = boot(cx);
+    let server = serve_mcp_lookup(None);
+    let (app, tokio) = cx.read(|cx| {
+        let state = boot.state.read(cx);
+        (state.app().clone(), state.tokio_handle().clone())
+    });
+    let created = app
+        .mcp_create(CreateMcpServerInput {
+            name: "AsyncToggle".into(),
+            url: format!("http://127.0.0.1:{}/mcp", server.port),
+            enabled: Some(true),
+            tool_policy: None,
+            auth_kind: Some(McpAuthKind::None),
+            client_id: None,
+            allow_insecure_http: Some(true),
+            secret: None,
+        })
+        .expect("create mcp server");
+    tokio
+        .block_on(app.mcp_connect(&IdParams { id: created.id }))
+        .expect("connect mcp server");
+
+    open_tab(cx, &boot, MCP);
+    click(cx, &boot, &format!("mcp-server-row-{}", created.id));
+    let switch_id = format!("mcp-tool-{}-mcp_asynctoggle__lookup", created.id);
+    cx.wait_for(boot.window, UI_WAIT, |window, _| {
+        window
+            .try_find(switch_id.clone())
+            .is_some_and(|switch| switch.disabled() != Some(true))
+    })
+    .await;
+
+    // Delete the server behind the UI's back so the async `set_tool_enabled` hits NotFound.
+    tokio
+        .block_on(app.mcp_delete(&IdParams { id: created.id }))
+        .expect("delete mcp server");
+
+    let catalog_bumps = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let _sub = cx.update(|cx| {
+        let events = rv_ui::test_support::plugin_host(boot.state.read(cx), None)
+            .services()
+            .events(cx);
+        let bumps = std::rc::Rc::clone(&catalog_bumps);
+        cx.subscribe(&events, move |_, event, _| {
+            if matches!(event, rv_plugin_api::HostEvent::AiCatalogChanged) {
+                bumps.set(bumps.get() + 1);
+            }
+        })
+    });
+
+    click(cx, &boot, &switch_id);
+    with_mcp(cx, &boot, |view, _, _| {
+        assert!(!view.mcp.saving, "saving flag must clear after NotFound");
+        assert_eq!(
+            view.mcp.card_error.as_deref(),
+            Some(rv_i18n::t(Locale::EnUs, "mcp.error.not-found"))
+        );
+    });
+    assert_eq!(
+        catalog_bumps.get(),
+        0,
+        "NotFound error must not bump the AI catalog"
+    );
 }

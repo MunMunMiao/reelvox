@@ -4,24 +4,22 @@ use super::playback_progress::{PlaybackProgressEvent, PlaybackProgressView};
 use crate::cover::{TrackCover, track_cover};
 use crate::state::{TrackSelectionSlice, WorkbenchState};
 use gpui_kit::assets::IconName;
-use gpui_kit::base::{
-    LogicalStyledExt, Slider, SliderIndicator, SliderThumb, SliderTrack, TestSupportExt,
-    TestTextExt,
-};
+use gpui_kit::base::{LogicalStyledExt, TestSupportExt, TestTextExt};
+use gpui_kit::component::Disableable;
 use gpui_kit::component::button::ButtonRounded;
 use gpui_kit::component::slider::{SliderEvent, SliderState};
-use gpui_kit::component::{ActiveTheme, Disableable};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Bounds, Context, Element, ElementId, Entity, GlobalElementId,
-    InspectorElementId, IntoElement, LayoutId, MouseButton, ParentElement, Pixels, Render,
-    RenderOnce, Role, SharedString, Styled, Subscription, Window, accesskit, div, px, relative,
+    App, Context, Entity, IntoElement, MouseButton, ParentElement, Pixels, Render, Role,
+    SharedString, Styled, Subscription, Window, accesskit, div, px,
 };
 use rv_audio::PlayerStatus;
 use rv_core::{FOOTER_HEIGHT, PlaybackMode};
 use rv_ui_kit::components::badges::{AlertBanner, AlertTone, BadgeVariant, StatusBadge};
 use rv_ui_kit::components::cover_art::CoverSize;
-use rv_ui_kit::components::{MonoButton, MonoButtonSize, MonoButtonVariant};
+use rv_ui_kit::components::{
+    BrandMark, MonoButton, MonoButtonSize, MonoButtonVariant, TrackSlider,
+};
 use rv_ui_kit::theme::metrics;
 use rv_ui_kit::theme::tabular_font_features;
 use std::rc::Rc;
@@ -38,6 +36,8 @@ const VOLUME_W_COMPACT: gpui_kit::Pixels = px(44.);
 const VOLUME_W: gpui_kit::Pixels = px(80.);
 const VOLUME_MIN_W: gpui_kit::Pixels = px(32.);
 const TIME_LABEL_MIN_W: gpui_kit::Pixels = px(40.);
+const COVER_SIZE: Pixels = px(44.);
+const BRAND_COVER_SIZE: Pixels = px(28.);
 
 /// Playback footer.
 #[derive(Debug)]
@@ -167,7 +167,7 @@ impl UnifiedFooter {
 }
 
 impl Render for UnifiedFooter {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(test)]
         {
             self.render_count += 1;
@@ -265,15 +265,9 @@ impl Render for UnifiedFooter {
         });
         let volume_label = snapshot.t("player.volume");
         let footer_label = SharedString::from(snapshot.t("shell.footer.label"));
-        let volume = footer_slider(
-            "player-volume",
-            &self.volume,
-            volume_label,
-            false,
-            compact,
-            window,
-            cx,
-        );
+        let volume = TrackSlider::new("player-volume", &self.volume, volume_label, theme)
+            .width(if compact { VOLUME_W_COMPACT } else { VOLUME_W })
+            .min_width(VOLUME_MIN_W);
         let progress = self.progress.clone();
         div()
             .id("unified-footer")
@@ -365,37 +359,6 @@ fn left_zone(
     } else {
         Some(meta.to_owned())
     };
-    let mut audio_info = Vec::new();
-    let container = player.container.as_deref().unwrap_or_default().trim();
-    let codec = player
-        .codec
-        .as_deref()
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
-    if codec == "alac" || (container.eq_ignore_ascii_case("m4a") && codec == "aac") {
-        audio_info.push(codec.to_ascii_uppercase());
-    } else if codec.starts_with("wma") {
-        audio_info.push("WMA".to_owned());
-    } else if !container.is_empty() {
-        audio_info.push(container.to_ascii_uppercase());
-    } else if !codec.is_empty() {
-        audio_info.push(codec.to_ascii_uppercase());
-    }
-    if let Some(rate) = player.sample_rate.filter(|rate| *rate > 0) {
-        audio_info.push(format!(
-            "{} {}",
-            rate as f64 / 1000.,
-            state.read(cx).t("player.unit.kilohertz")
-        ));
-    }
-    if let Some(bitrate) = player.bitrate.filter(|rate| *rate > 0) {
-        audio_info.push(format!(
-            "{bitrate} {}",
-            state.read(cx).t("player.unit.kbps")
-        ));
-    }
-    let audio_info = audio_info.join(" · ");
     div()
         .id("footer-left")
         .flex_row_dir(cx)
@@ -405,20 +368,42 @@ fn left_zone(
         .items_center()
         .gap(metrics::SPACE_10)
         .w(px(width))
-        .child(track_cover(
-            &state,
-            TrackCover {
-                track_id,
-                cover_hash: player.cover_hash.clone().map(SharedString::from),
-                has_cover: has_track && player.has_cover,
-                cleared: false,
-                size: CoverSize::Md,
-                preview: true,
-                title: Some(title.to_owned().into()),
-                subtitle: subtitle.map(SharedString::from),
-            },
-            cx,
-        ))
+        .child(if has_track && player.has_cover {
+            track_cover(
+                &state,
+                TrackCover {
+                    track_id,
+                    cover_hash: player.cover_hash.clone().map(SharedString::from),
+                    has_cover: true,
+                    cleared: false,
+                    size: CoverSize::Md,
+                    preview: true,
+                    title: Some(title.to_owned().into()),
+                    subtitle: subtitle.map(SharedString::from),
+                },
+                cx,
+            )
+            .into_any_element()
+        } else {
+            div()
+                .id("footer-cover-frame")
+                .test_support()
+                .size(COVER_SIZE)
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(theme.radius_md))
+                .bg(theme.bg_subtle)
+                .border_1()
+                .border_color(theme.border)
+                .child(
+                    BrandMark::new(BRAND_COVER_SIZE, *theme)
+                        .id("footer-brand-mark")
+                        .spinning(player.status == PlayerStatus::Playing),
+                )
+                .into_any_element()
+        })
         .child(
             div()
                 .flex()
@@ -440,7 +425,7 @@ fn left_zone(
                             }),
                     )
                 })
-                .when(player.error_message.is_none() && has_track, |this| {
+                .when(has_track, |this| {
                     let locate_state = state.clone();
                     let track_id = player.track_id;
                     let on_locate: Rc<dyn Fn(&mut App)> = Rc::new(move |cx| {
@@ -495,26 +480,8 @@ fn left_zone(
                             .whitespace_nowrap()
                             .text_size(metrics::FONT_SIZE_SM)
                             .text_color(theme.fg_2)
-                            .child(meta.to_owned())
+                            .child(meta.to_owned().test_text(meta.to_owned()))
                             .test_support(),
-                    )
-                    .when(
-                        !audio_info.is_empty() && state.read(cx).viewport().0 >= 720.,
-                        |this| {
-                            this.child(
-                                div()
-                                    .id("footer-audio-info")
-                                    .text_size(metrics::FONT_SIZE_2XS)
-                                    .font_features(tabular_font_features())
-                                    .text_color(theme.fg_3)
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .whitespace_nowrap()
-                                    .test_text(SharedString::from(audio_info.clone()))
-                                    .child(audio_info)
-                                    .test_support(),
-                            )
-                        },
                     )
                 })
                 .when(player.error_message.is_none() && !has_track, |this| {
@@ -532,21 +499,6 @@ fn left_zone(
                     )
                 }),
         )
-        .when(has_track, |this| {
-            this.child(
-                MonoButton::icon_only(
-                    "player-locate",
-                    IconName::LocateFixed,
-                    state.read(cx).t("player.locateTrack"),
-                )
-                .variant(MonoButtonVariant::Ghost)
-                .size(MonoButtonSize::Xs)
-                .build(theme, cx)
-                .on_click(move |_, _, cx| {
-                    state.update(cx, |state, cx| state.locate_track(track_id, None, cx));
-                }),
-            )
-        })
         .test_support()
 }
 
@@ -597,7 +549,7 @@ fn center_zone(
                         IconName::SkipBack
                     },
                     &previous,
-                    false,
+                    None,
                     !can_navigate,
                     &state,
                     theme,
@@ -622,7 +574,7 @@ fn center_zone(
                     "player-stop",
                     IconName::Square,
                     &stop,
-                    false,
+                    None,
                     stop_disabled,
                     &state,
                     theme,
@@ -639,7 +591,7 @@ fn center_zone(
                         IconName::SkipForward
                     },
                     &next,
-                    false,
+                    None,
                     !can_navigate,
                     &state,
                     theme,
@@ -652,7 +604,7 @@ fn center_zone(
                     "playback-mode-trigger",
                     mode_icon,
                     mode_label,
-                    false,
+                    Some(state.read(cx).player_snapshot().mode != PlaybackMode::Sequential),
                     false,
                     &state,
                     theme,
@@ -686,19 +638,16 @@ fn right_zone(
     state: Entity<WorkbenchState>,
     cx: &mut Context<UnifiedFooter>,
 ) -> impl IntoElement {
-    let mut mute_btn = MonoButton::icon_only(
+    let mute_btn = MonoButton::icon_only(
         "player-mute",
         volume_icon(muted, volume_gain),
         mute_label.to_owned(),
     )
     .variant(MonoButtonVariant::Ghost)
-    .tooltip(false)
-    .build(theme, cx)
-    .toggled(muted);
-    if !suppress_mute_tooltip {
-        mute_btn = mute_btn.tooltip(mute_label.to_owned());
-    }
-    mute_btn = mute_btn.on_click(cx.listener({
+    .tooltip(!suppress_mute_tooltip)
+    .active_toggle(muted)
+    .build_base(theme);
+    let mute_btn = mute_btn.on_click(cx.listener({
         let state = state.clone();
         move |this, _, _, cx| {
             this.mute_tooltip_suppressed = true;
@@ -783,149 +732,6 @@ fn right_zone(
         .test_support()
 }
 
-pub(super) fn footer_slider(
-    id: &'static str,
-    slider: &Entity<SliderState>,
-    label: String,
-    disabled: bool,
-    compact: bool,
-    window: &mut Window,
-    cx: &mut App,
-) -> AnyElement {
-    let focus = window
-        .use_keyed_state(id, cx, |_, cx| cx.focus_handle())
-        .read(cx)
-        .clone();
-    let focused = focus.is_focused(window);
-    let position = relative(slider.read(cx).percentage().end);
-    let bar_color = cx.theme().colors.slider_bar;
-    let thumb_color = cx.theme().colors.slider_thumb;
-    let ring_color = cx.theme().ring;
-    let control = Slider::new(slider)
-        .disabled(disabled)
-        .accessibility_label(label)
-        .when(!disabled || focused, |this| {
-            this.track_focus(&focus.tab_stop(!disabled))
-        })
-        .when(id == "player-volume", |this| {
-            this.w(if compact { VOLUME_W_COMPACT } else { VOLUME_W })
-                .min_w(VOLUME_MIN_W)
-                .flex_shrink(1.)
-        })
-        .when(id == "player-seek", |this| this.flex_1().min_w_0())
-        .child(
-            SliderTrack::new(slider)
-                .disabled(disabled)
-                .h_6()
-                .w_full()
-                .flex()
-                .items_center()
-                .child(
-                    SliderIndicator::new(slider)
-                        .relative()
-                        .w_full()
-                        .h_1()
-                        .rounded_full()
-                        .bg(bar_color.opacity(0.24))
-                        .child(
-                            div()
-                                .absolute()
-                                .inset_s(px(0.), cx)
-                                .w(position)
-                                .h_full()
-                                .rounded_full()
-                                .bg(bar_color),
-                        )
-                        .child(
-                            SliderThumb::new(slider)
-                                .disabled(disabled)
-                                .absolute()
-                                .top(-metrics::SPACE_4)
-                                .inset_s(position, cx)
-                                .ms(-metrics::SPACE_6, cx)
-                                .size_3()
-                                .rounded_full()
-                                .border_1()
-                                .border_color(if focused {
-                                    ring_color
-                                } else {
-                                    bar_color.opacity(0.5)
-                                })
-                                .bg(thumb_color),
-                        ),
-                ),
-        );
-    FooterSlider {
-        id,
-        element: control.render(window, cx).into_element(),
-    }
-    .into_any_element()
-}
-
-// GPUI Kit generates the slider ID. Supply the shell selector on that same element.
-struct FooterSlider<E> {
-    id: &'static str,
-    element: E,
-}
-
-impl<E: Element> Element for FooterSlider<E> {
-    type RequestLayoutState = E::RequestLayoutState;
-    type PrepaintState = E::PrepaintState;
-
-    fn id(&self) -> Option<ElementId> {
-        Some(self.id.into())
-    }
-
-    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
-        self.element.source_location()
-    }
-
-    fn request_layout(
-        &mut self,
-        id: Option<&GlobalElementId>,
-        inspector: Option<&InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (LayoutId, Self::RequestLayoutState) {
-        self.element.request_layout(id, inspector, window, cx)
-    }
-
-    fn prepaint(
-        &mut self,
-        id: Option<&GlobalElementId>,
-        inspector: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        layout: &mut Self::RequestLayoutState,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Self::PrepaintState {
-        self.element
-            .prepaint(id, inspector, bounds, layout, window, cx)
-    }
-
-    fn paint(
-        &mut self,
-        id: Option<&GlobalElementId>,
-        inspector: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        layout: &mut Self::RequestLayoutState,
-        prepaint: &mut Self::PrepaintState,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        self.element
-            .paint(id, inspector, bounds, layout, prepaint, window, cx);
-    }
-
-    fn a11y_role(&self) -> Option<Role> {
-        self.element.a11y_role()
-    }
-
-    fn write_a11y_info(&self, node: &mut accesskit::Node) {
-        self.element.write_a11y_info(node);
-    }
-}
-
 #[expect(
     clippy::too_many_arguments,
     reason = "one transport control: its id, icon, label, state flags and action"
@@ -934,29 +740,27 @@ fn transport(
     id: &'static str,
     icon: IconName,
     label: &str,
-    accent: bool,
+    toggle_active: Option<bool>,
     disabled: bool,
     state: &Entity<WorkbenchState>,
     theme: &rv_ui_kit::theme::MonoTheme,
-    cx: &gpui_kit::App,
+    _cx: &gpui_kit::App,
     apply: impl Fn(&mut WorkbenchState, &mut Context<WorkbenchState>) + 'static,
 ) -> impl IntoElement {
     let state = state.clone();
     let label = label.to_owned();
-    let variant = if accent {
-        MonoButtonVariant::Secondary
+    let button = MonoButton::icon_only(id, icon, label.clone());
+    let button = if let Some(active) = toggle_active {
+        button.active_toggle(active).build_base(theme)
     } else {
-        MonoButtonVariant::Ghost
+        button.variant(MonoButtonVariant::Ghost).build_base(theme)
     };
     div()
         .id(SharedString::from(format!("{id}-wrap")))
-        .when(accent, |this| this.text_color(theme.accent))
         .aria_label(SharedString::from(label.to_owned()))
         .test_support()
         .child(
-            MonoButton::icon_only(id, icon, label)
-                .variant(variant)
-                .build(theme, cx)
+            button
                 .disabled(disabled)
                 .on_click(move |_event, _window, cx| {
                     state.update(cx, |state, cx| apply(state, cx));

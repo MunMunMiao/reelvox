@@ -82,6 +82,7 @@
   "mcp.form.oauth.clientSecret.placeholder": "Optional",
   "mcp.import.error.objectRequired": "{field} must be a JSON object.",
   "mcp.import.error.headerNotString": "Header {name} must be a string.",
+  "mcp.import.error.headerValueInvalid": "Header {name} contains invalid control characters.",
   "mcp.import.error.toolPolicyNotBoolean": "toolPolicy.{name} must be a boolean.",
   "mcp.import.error.unknownAuthKind": "Unknown authKind.",
   "mcp.import.error.invalidJson": "Invalid JSON",

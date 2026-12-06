@@ -480,7 +480,8 @@ impl AppService {
         };
         let telemetry = Arc::clone(db.telemetry());
         let cipher = config.secret_cipher.unwrap_or_else(desktop_secret_cipher);
-        let secrets = SecretStore::new(db.connection().clone(), cipher);
+        let secrets =
+            SecretStore::with_telemetry(db.connection().clone(), cipher, Arc::clone(&telemetry));
         let repo = LibraryRepository::new(db.clone());
         let settings = SettingsService::new(db.clone());
         let logger = AppLogger::new(&logs_dir);
@@ -536,6 +537,8 @@ impl AppService {
             db: db.clone(),
             data_dir: data_dir.clone(),
             cover_cache: cover_cache.clone(),
+            playback_cache: playback_cache.clone(),
+            emit: Arc::clone(&emit),
             operations: media_operations.clone(),
         });
         let agent_playback_cache = playback_cache.clone();
@@ -1217,10 +1220,20 @@ fn path_text(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
+pub(crate) fn lock_unpoisoned<'a, T>(
+    mutex: &'a Mutex<T>,
+    name: &'static str,
+) -> std::sync::MutexGuard<'a, T> {
+    mutex.lock().unwrap_or_else(|poison| {
+        tracing::warn!(mutex = name, "recovering poisoned mutex");
+        poison.into_inner()
+    })
+}
+
 fn lock_map(
     mutex: &Mutex<HashMap<String, StreamTask>>,
 ) -> std::sync::MutexGuard<'_, HashMap<String, StreamTask>> {
-    mutex.lock().unwrap_or_else(|poison| poison.into_inner())
+    lock_unpoisoned(mutex, "stream tasks")
 }
 
 #[cfg(test)]

@@ -183,7 +183,11 @@ impl RenderOnce for FieldRow {
                     .children(hint.map(|hint| {
                         div()
                             .text_size(metrics::FONT_SIZE_SM)
-                            .text_color(theme.fg_3)
+                            .text_color(if self.highlighted {
+                                theme.fg_2
+                            } else {
+                                theme.fg_3
+                            })
                             .child(hint.clone().test_text(hint))
                     })),
             )
@@ -299,9 +303,13 @@ impl RenderOnce for Panel {
             .gap_2()
             .p_3()
             .rounded(metrics::RADIUS_MD)
-            .bg(theme.bg_subtle)
+            .bg(if theme.is_dark {
+                theme.bg_subtle
+            } else {
+                theme.bg_elev
+            })
             .border_1()
-            .border_color(theme.border)
+            .border_color(theme.border_strong)
             .refine_style(&self.style)
             .children(self.children);
         match self.id {

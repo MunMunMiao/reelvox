@@ -15,7 +15,7 @@ use regex::Regex;
 use rv_db::blake3;
 use std::sync::LazyLock;
 
-use crate::support::open_regular_file;
+use crate::support::{BoundedLru, open_regular_file};
 
 static VERSION_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"version\s+([^\s]+)").expect("version regex"));
@@ -98,14 +98,14 @@ struct ResolveCacheKey {
 }
 
 type EncoderSet = Arc<HashSet<String>>;
-type EncoderCacheMap = HashMap<(PathBuf, BinaryStamp), EncoderSet>;
+type EncoderCacheMap = BoundedLru<(PathBuf, BinaryStamp), EncoderSet>;
 
-static RESOLVED_PATH_CACHE: LazyLock<Mutex<HashMap<ResolveCacheKey, PathBuf>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-static VERSION_CACHE: LazyLock<Mutex<HashMap<(PathBuf, BinaryStamp), String>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+static RESOLVED_PATH_CACHE: LazyLock<Mutex<BoundedLru<ResolveCacheKey, PathBuf>>> =
+    LazyLock::new(|| Mutex::new(BoundedLru::new(MAX_CACHE_ENTRIES)));
+static VERSION_CACHE: LazyLock<Mutex<BoundedLru<(PathBuf, BinaryStamp), String>>> =
+    LazyLock::new(|| Mutex::new(BoundedLru::new(MAX_CACHE_ENTRIES)));
 static ENCODER_CACHE: LazyLock<Mutex<EncoderCacheMap>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+    LazyLock::new(|| Mutex::new(BoundedLru::new(MAX_CACHE_ENTRIES)));
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BundledMediaTool {
@@ -208,7 +208,7 @@ pub fn resolve_bundled_binary(
 
     if let Some(cached) = RESOLVED_PATH_CACHE
         .lock()
-        .expect("resolved binary cache")
+        .unwrap_or_else(|err| err.into_inner())
         .get(&cache_key)
         .cloned()
         && cached_candidate_valid(
@@ -226,11 +226,10 @@ pub fn resolve_bundled_binary(
         path_env.as_deref(),
     )?;
 
-    let mut cache = RESOLVED_PATH_CACHE.lock().expect("resolved binary cache");
-    if cache.len() >= MAX_CACHE_ENTRIES {
-        cache.clear();
-    }
-    cache.insert(cache_key, resolved.clone());
+    RESOLVED_PATH_CACHE
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .insert(cache_key, resolved.clone());
     Ok(resolved)
 }
 
@@ -322,15 +321,19 @@ pub fn probe_binary_version(tool: BundledMediaTool) -> Option<String> {
     let binary = resolve_tool_for_version(tool).ok()?;
     if let Some(stamp) = file_stamp(&binary) {
         let key = (binary.clone(), stamp);
-        if let Some(cached) = VERSION_CACHE.lock().expect("version cache").get(&key) {
-            return Some(cached.clone());
+        if let Some(cached) = VERSION_CACHE
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(&key)
+            .cloned()
+        {
+            return Some(cached);
         }
         let probed = version_for_binary(binary, VERSION_TIMEOUT)?;
-        let mut cache = VERSION_CACHE.lock().expect("version cache");
-        if cache.len() >= MAX_CACHE_ENTRIES {
-            cache.clear();
-        }
-        cache.insert(key, probed.clone());
+        VERSION_CACHE
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .insert(key, probed.clone());
         return Some(probed);
     }
     version_for_binary(binary, VERSION_TIMEOUT)
@@ -344,8 +347,13 @@ pub fn probe_ffmpeg_audio_encoders(ffmpeg_path: Option<&Path>) -> Option<Arc<Has
     };
     let stamp = file_stamp(&binary)?;
     let key = (binary.clone(), stamp);
-    if let Some(cached) = ENCODER_CACHE.lock().expect("encoder cache").get(&key) {
-        return Some(Arc::clone(cached));
+    if let Some(cached) = ENCODER_CACHE
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .get(&key)
+        .cloned()
+    {
+        return Some(cached);
     }
     let bytes = read_bounded_command_output(
         Command::new(&binary).args(["-hide_banner", "-encoders"]),
@@ -362,11 +370,10 @@ pub fn probe_ffmpeg_audio_encoders(ffmpeg_path: Option<&Path>) -> Option<Arc<Has
         })
         .collect();
     let shared = Arc::new(encoders);
-    let mut cache = ENCODER_CACHE.lock().expect("encoder cache");
-    if cache.len() >= MAX_CACHE_ENTRIES {
-        cache.clear();
-    }
-    cache.insert(key, Arc::clone(&shared));
+    ENCODER_CACHE
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .insert(key, Arc::clone(&shared));
     Some(shared)
 }
 

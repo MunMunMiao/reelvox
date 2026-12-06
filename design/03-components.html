@@ -1,0 +1,484 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <title>03 Layer-2 组件库规范 — Reelvox Design System</title>
+  <link rel="stylesheet" href="tokens.css">
+  <script src="shell.js"></script>
+  <style>
+    .demo-col {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .state-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 12px;
+    }
+    .popover-anchor {
+      position: relative;
+      display: inline-flex;
+    }
+    .popover-panel {
+      position: absolute;
+      top: calc(100% + 6px);
+      inset-inline-start: 0;
+      z-index: 20;
+    }
+    .popover-panel[hidden] { display: none; }
+  </style>
+</head>
+<body>
+  <div id="doc-header"></div>
+
+  <main class="doc-main">
+    <div class="doc-hero">
+      <div>
+        <div class="doc-kicker">03 · Layer-2 Component Catalog (rv-ui-kit)</div>
+        <h1 class="doc-h1">统一组件库与交互状态契约</h1>
+        <p class="doc-lead">
+          所有 UI 与内置插件必须通过 <span class="doc-code">crates/rv-ui-kit/src/components/</span> 的 Layer-2 封装调用底层 <span class="doc-code">gpui-kit</span>，严禁手搓通用按钮、输入框、开关、滑块、弹窗或徽章。本页全部组件均可直接点击或按 <span class="rv-kbd">Tab</span> 体验键盘焦点态。
+        </p>
+      </div>
+      <div class="doc-row">
+        <span class="rv-badge ok"><span class="rv-dot"></span>全组件可交互</span>
+        <span class="rv-badge neutral">按 Tab 键对比鼠标/键盘焦点</span>
+      </div>
+    </div>
+
+    <!-- 3.1 MonoButton -->
+    <section class="doc-section">
+      <div class="doc-section-head">
+        <h2 class="doc-h2">3.1 MonoButton（9 语义变体 × 3 尺寸）</h2>
+        <span class="doc-source">crates/rv-ui-kit/src/components/button.rs</span>
+      </div>
+      <div class="doc-card demo-col">
+        <div class="doc-label">9 种变体（Sm = 28px 默认工作台尺寸）</div>
+        <div class="doc-row">
+          <button class="rv-btn primary sm" type="button">Primary 主操作</button>
+          <button class="rv-btn secondary sm" type="button">Secondary 次操作</button>
+          <button class="rv-btn ghost sm" type="button">Ghost 透明</button>
+          <button class="rv-btn subtle sm" type="button">Subtle 轻量</button>
+          <button class="rv-btn accent sm" type="button"><span data-rv-icon="arrow-up" data-size="13"></span><span>Accent 发送</span></button>
+          <button class="rv-btn danger sm" type="button">Danger 危险</button>
+          <button class="rv-btn danger-soft sm" type="button">DangerSoft</button>
+          <button class="rv-btn danger-ghost sm" type="button">DangerGhost</button>
+          <button class="rv-btn plain sm" type="button">Plain 纯文字</button>
+        </div>
+
+        <div class="doc-label mt-8">尺寸阶梯（Xs=24px / Sm=28px / Md=32px）与禁用态</div>
+        <div class="doc-row">
+          <button class="rv-btn primary xs" type="button">Xs · 24px</button>
+          <button class="rv-btn primary sm" type="button">Sm · 28px</button>
+          <button class="rv-btn primary md" type="button">Md · 32px</button>
+          <button class="rv-btn secondary sm" type="button" disabled>Secondary Disabled</button>
+          <button class="rv-btn primary sm" type="button" disabled>Primary Disabled</button>
+          <button class="rv-btn ghost sm icon-only" type="button" title="设置" aria-label="设置"><span data-rv-icon="settings" data-size="14"></span></button>
+          <button class="rv-btn secondary sm icon-only" type="button" title="新建" aria-label="新建"><span data-rv-icon="plus" data-size="14"></span></button>
+          <button class="rv-btn accent sm icon-only" type="button" title="发送" aria-label="发送"><span data-rv-icon="arrow-up" data-size="14"></span></button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3.2 MonoInput & MonoTextarea -->
+    <section class="doc-section">
+      <div class="doc-section-head">
+        <h2 class="doc-h2">3.2 MonoInput &amp; MonoTextarea（克制焦点模态规范）</h2>
+        <span class="doc-source">crates/rv-ui-kit/src/components/input.rs</span>
+      </div>
+      <div class="doc-card demo-col">
+        <div class="rv-alert info compact">
+          <span class="rv-alert-icon" data-rv-icon="info" data-size="14"></span>
+          <div class="rv-alert-body">
+            <div class="rv-alert-title">焦点模态铁律（Click vs Keyboard :focus-visible）</div>
+            <div class="rv-alert-desc">
+              鼠标点击输入框时<strong>绝不显示一圈亮色晕圈</strong>，仅把 1px 边框从 <span class="doc-code">input_border</span> 轻微加深至中性 <span class="doc-code">fg_3</span>；仅在使用 <span class="rv-kbd">Tab</span> 键盘导航时切换为 1px <span class="doc-code">focus</span> 琥珀边。深色模式下使用下沉凹陷底 <span class="doc-code">bg (#141416)</span>，浅色模式下使用清晰纯白底 <span class="doc-code">bg_elev (#ffffff)</span>。
+            </div>
+          </div>
+        </div>
+
+        <div class="state-grid">
+          <div>
+            <label class="rv-field-label" for="in-sm">Sm · 24px（紧凑表格过滤）</label>
+            <div class="rv-input-wrap sm">
+              <span class="rv-input-icon" data-rv-icon="search" data-size="12"></span>
+              <input id="in-sm" type="text" placeholder="筛选音轨...">
+            </div>
+          </div>
+          <div>
+            <label class="rv-field-label" for="in-md">Md · 28px（属性面板表单默认）</label>
+            <div class="rv-input-wrap md">
+              <input id="in-md" type="text" value="夜曲 (Nocturne)">
+            </div>
+          </div>
+          <div>
+            <label class="rv-field-label" for="in-lg">Lg · 32px（设置搜索 / 对话框主输入）</label>
+            <div class="rv-input-wrap lg">
+              <span class="rv-input-icon" data-rv-icon="search" data-size="14"></span>
+              <input id="in-lg" type="text" placeholder="搜索设置项...">
+            </div>
+          </div>
+        </div>
+
+        <div class="state-grid mt-8">
+          <div>
+            <span class="rv-field-label">模拟鼠标点击态（中性 1px fg_3 边框）</span>
+            <div class="rv-input-wrap lg force-click">
+              <input type="text" value="鼠标点击不亮琥珀圈" readonly>
+            </div>
+          </div>
+          <div>
+            <span class="rv-field-label">模拟键盘 Tab 焦点态（1px focus 琥珀边）</span>
+            <div class="rv-input-wrap lg force-kbd">
+              <input type="text" value="键盘聚焦清晰可见" readonly>
+            </div>
+          </div>
+          <div>
+            <span class="rv-field-label">校验错误态（1px err 边框）</span>
+            <div class="rv-input-wrap lg is-error">
+              <input type="text" value="https://invalid-endpoint">
+            </div>
+          </div>
+          <div>
+            <span class="rv-field-label">禁用态（is-disabled）</span>
+            <div class="rv-input-wrap lg is-disabled">
+              <input type="text" value="只读 CUE 音轨不可编辑" disabled>
+            </div>
+          </div>
+        </div>
+
+        <div class="mt-8">
+          <label class="rv-field-label" for="ta-demo">MonoTextarea（默认 88px 高 · 歌词/备注/AI 提示词）</label>
+          <div class="rv-textarea-wrap">
+            <textarea id="ta-demo" rows="3" placeholder="输入多行文本或正则表达式替换规则...">[00:12.40] 一群嗜血的蚂蚁 被腐肉所吸引
+[00:18.90] 我面无表情 看孤独的风景</textarea>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3.3 Switch, SegmentedTabs, ToggleChip, Slider, Progress -->
+    <section class="doc-section">
+      <div class="doc-section-head">
+        <h2 class="doc-h2">3.3 选择与连续控制（Switch / SegmentedTabs / ToggleChip / Slider / Progress）</h2>
+        <span class="doc-source">switch.rs · segmented_tabs.rs · toggle_chip.rs · slider.rs · progress.rs</span>
+      </div>
+
+      <div class="doc-grid cols-2">
+        <div class="doc-card demo-col">
+          <div class="doc-h3">MonoSwitch（关闭态中性高对比 / 开启态 accent_fill）</div>
+          <div class="doc-row" style="gap:20px">
+            <button class="rv-switch" type="button" role="switch" aria-checked="false" data-auto="true">
+              <span class="rv-switch-track"><span class="rv-switch-thumb"></span></span>
+              <span>Small 28×16（关）</span>
+            </button>
+            <button class="rv-switch" type="button" role="switch" aria-checked="true" data-auto="true">
+              <span class="rv-switch-track"><span class="rv-switch-thumb"></span></span>
+              <span>Small 28×16（开）</span>
+            </button>
+            <button class="rv-switch md" type="button" role="switch" aria-checked="true" data-auto="true">
+              <span class="rv-switch-track"><span class="rv-switch-thumb"></span></span>
+              <span>Medium 32×20</span>
+            </button>
+            <button class="rv-switch" type="button" role="switch" aria-checked="false" disabled>
+              <span class="rv-switch-track"><span class="rv-switch-thumb"></span></span>
+              <span>禁用</span>
+            </button>
+          </div>
+
+          <div class="doc-h3 mt-12">MonoSegmentedTabs（纯平单色槽 + 激活浮块）</div>
+          <p class="doc-note">无厚重琥珀色块覆盖，与工作台标签视觉一致；支持左右方向键切换。</p>
+          <div class="doc-row">
+            <div class="rv-segmented sm" role="tablist" data-auto="true" aria-label="默认播放模式">
+              <button role="tab" aria-selected="true">顺序播放</button>
+              <button role="tab" aria-selected="false">列表循环</button>
+              <button role="tab" aria-selected="false">单曲循环</button>
+              <button role="tab" aria-selected="false">随机</button>
+              <button role="tab" aria-selected="false">无重复洗牌</button>
+            </div>
+          </div>
+          <div class="doc-row">
+            <div class="rv-segmented xs" role="tablist" data-auto="true" aria-label="紧凑分段">
+              <button role="tab" aria-selected="true">全部</button>
+              <button role="tab" aria-selected="false">内置</button>
+              <button role="tab" aria-selected="false">用户</button>
+            </div>
+            <div class="rv-segmented md" role="tablist" data-auto="true" aria-label="32px 分段">
+              <button role="tab" aria-selected="true">浅色</button>
+              <button role="tab" aria-selected="false">深色</button>
+              <button role="tab" aria-selected="false">跟随系统</button>
+            </div>
+          </div>
+
+          <div class="doc-h3 mt-12">MonoToggleChip（字段多选与工具栏开关）</div>
+          <div class="doc-row">
+            <button class="rv-chip" type="button" aria-pressed="true" data-auto="true">标题</button>
+            <button class="rv-chip" type="button" aria-pressed="true" data-auto="true">艺术家</button>
+            <button class="rv-chip" type="button" aria-pressed="true" data-auto="true">专辑</button>
+            <button class="rv-chip" type="button" aria-pressed="false" data-auto="true">采样率</button>
+            <button class="rv-chip" type="button" aria-pressed="false" data-auto="true">比特率</button>
+            <button class="rv-chip toolbar" type="button" aria-pressed="true" data-auto="true">
+              <span data-rv-icon="funnel" data-size="12"></span><span>仅显示可写</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="doc-card demo-col">
+          <div class="doc-h3">TrackSlider（浅色纯白球体 · 永不发黑）</div>
+          <p class="doc-note">滑块采用 <span class="doc-code">slider_thumb</span>（浅色 <span class="doc-code">#ffffff</span> / 深色 <span class="doc-code">#f5f5f7</span>）+ 1px <span class="doc-code">slider_thumb_border</span>。</p>
+          <div>
+            <div class="rv-field-label">设置页常显球体模式（always_show_thumb = true）</div>
+            <div class="flex items-center gap-12">
+              <div class="rv-slider always-thumb" style="max-width:220px">
+                <input type="range" min="0" max="100" value="80" data-output="demo-vol-out" aria-label="默认音量">
+                <div class="rv-slider-track">
+                  <div class="rv-slider-fill"></div>
+                  <div class="rv-slider-thumb"></div>
+                </div>
+              </div>
+              <span id="demo-vol-out" class="mono" style="font-size:12px;min-width:38px;text-align:end;color:var(--fg-2)">80%</span>
+            </div>
+          </div>
+          <div>
+            <div class="rv-field-label">Footer 悬停显现模式（hover 轨道 4px → 6px）</div>
+            <div class="flex items-center gap-8">
+              <span class="mono" style="font-size:11px;color:var(--fg-3)">01:42</span>
+              <div class="rv-slider">
+                <input type="range" min="0" max="100" value="44" aria-label="播放进度">
+                <div class="rv-slider-track">
+                  <div class="rv-slider-fill"></div>
+                  <div class="rv-slider-thumb"></div>
+                </div>
+              </div>
+              <span class="mono" style="font-size:11px;color:var(--fg-3)">03:56</span>
+            </div>
+          </div>
+
+          <div class="doc-h3 mt-12">MonoProgress（中性 border_strong 轨道）</div>
+          <div class="demo-col">
+            <div>
+              <div class="flex justify-between" style="font-size:11px;color:var(--fg-3);margin-bottom:4px">
+                <span>缓存占用（Sm 6px · 中性底轨 + Accent 填充）</span><span class="mono">62%</span>
+              </div>
+              <div class="rv-progress sm"><div class="rv-progress-bar" style="width:62%"></div></div>
+            </div>
+            <div>
+              <div class="flex justify-between" style="font-size:11px;color:var(--fg-3);margin-bottom:4px">
+                <span>批量转码完成（Xs 4px · Ok 语义）</span><span class="mono">100%</span>
+              </div>
+              <div class="rv-progress xs ok"><div class="rv-progress-bar" style="width:100%"></div></div>
+            </div>
+            <div>
+              <div class="flex justify-between" style="font-size:11px;color:var(--fg-3);margin-bottom:4px">
+                <span>扫描目录中（Indeterminate 加载态）</span><span class="mono">扫描中…</span>
+              </div>
+              <div class="rv-progress sm loading"><div class="rv-progress-bar"></div></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3.4 Tabs, Navigation, Badges, Alerts, Overlays -->
+    <section class="doc-section">
+      <div class="doc-section-head">
+        <h2 class="doc-h2">3.4 标签条、导航、状态徽章、横幅与浮层</h2>
+        <span class="doc-source">tabs.rs · breadcrumb.rs · badges.rs · kbd.rs · modal_dialog.rs · inline_confirm.rs</span>
+      </div>
+
+      <div class="doc-grid cols-2">
+        <div class="doc-card demo-col">
+          <div class="doc-h3">HorizontalTabStrip（恒定 MEDIUM 字重 + 悬停渐隐关闭）</div>
+          <div style="border:1px solid var(--border);border-radius:var(--radius-md);overflow:hidden">
+            <div class="rv-tab-strip" role="tablist" aria-label="工作列表标签">
+              <div class="rv-strip-tab" role="tab" aria-selected="true" tabindex="0">
+                <span>Default List</span>
+                <span class="rv-strip-tab-close">
+                  <span class="rv-strip-tab-fade"></span>
+                  <button class="rv-strip-tab-x" type="button" aria-label="关闭"><span data-rv-icon="x" data-size="11"></span></button>
+                </span>
+              </div>
+              <div class="rv-strip-tab" role="tab" aria-selected="false" tabindex="0">
+                <span>周杰伦 · 24bit FLAC 典藏</span>
+                <span class="rv-strip-tab-close">
+                  <span class="rv-strip-tab-fade"></span>
+                  <button class="rv-strip-tab-x" type="button" aria-label="关闭"><span data-rv-icon="x" data-size="11"></span></button>
+                </span>
+              </div>
+              <div class="rv-strip-tab" role="tab" aria-selected="false" tabindex="0">
+                <span>古典试音碟 CUE</span>
+                <span class="rv-strip-tab-close">
+                  <span class="rv-strip-tab-fade"></span>
+                  <button class="rv-strip-tab-x" type="button" aria-label="关闭"><span data-rv-icon="x" data-size="11"></span></button>
+                </span>
+              </div>
+              <button class="rv-btn ghost xs icon-only" type="button" aria-label="新建列表"><span data-rv-icon="plus" data-size="12"></span></button>
+            </div>
+          </div>
+
+          <div class="doc-h3 mt-8">MonoBreadcrumb &amp; MonoKbd</div>
+          <div class="doc-row justify-between">
+            <nav class="rv-breadcrumb" aria-label="面包屑">
+              <button class="rv-breadcrumb-link" type="button">设置</button>
+              <span class="rv-breadcrumb-sep" data-rv-icon="chevron-right" data-size="12"></span>
+              <span class="rv-breadcrumb-current">播放</span>
+            </nav>
+            <div class="doc-row" style="gap:4px">
+              <span class="rv-kbd">⌘</span><span class="rv-kbd">K</span>
+              <span class="rv-kbd">Space</span>
+              <span class="rv-kbd">⌘,</span>
+              <span class="rv-kbd">Esc</span>
+            </div>
+          </div>
+
+          <div class="doc-h3 mt-8">StatusBadge（单层绘制 · 5 语义）与 MonoTagChip</div>
+          <div class="doc-row">
+            <span class="rv-badge ok"><span class="rv-dot"></span>正常</span>
+            <span class="rv-badge warn"><span class="rv-dot"></span>只读</span>
+            <span class="rv-badge err"><span class="rv-dot"></span>损坏</span>
+            <span class="rv-badge cue"><span class="rv-dot"></span>CUE</span>
+            <span class="rv-badge neutral mono">FLAC · 24/96</span>
+          </div>
+          <div class="doc-row">
+            <span class="rv-tag"><span>Lossless</span><button class="rv-tag-x" type="button" aria-label="移除"><span data-rv-icon="x" data-size="10"></span></button></span>
+            <span class="rv-tag"><span>Mandopop</span><button class="rv-tag-x" type="button" aria-label="移除"><span data-rv-icon="x" data-size="10"></span></button></span>
+          </div>
+
+          <div class="doc-h3 mt-8">InlineConfirm（两步防误触确认）</div>
+          <div class="doc-row" id="inline-confirm-demo">
+            <button id="ic-trigger" class="rv-btn danger-soft sm" type="button">清除全部转码队列</button>
+            <span id="ic-armed" class="doc-row" hidden>
+              <span class="doc-note">确认清空？</span>
+              <button id="ic-cancel" class="rv-btn secondary xs" type="button">取消</button>
+              <button id="ic-confirm" class="rv-btn danger xs" type="button">确认清空</button>
+            </span>
+          </div>
+        </div>
+
+        <div class="doc-card demo-col">
+          <div class="doc-h3">AlertBanner（5 语义横幅）</div>
+          <div class="rv-alert ok compact">
+            <span class="rv-alert-icon" data-rv-icon="check" data-size="14"></span>
+            <div class="rv-alert-body"><div class="rv-alert-title">已写入 18 首曲目元数据</div><div class="rv-alert-desc">标签变更已记录至编辑日志，支持一键撤销。</div></div>
+          </div>
+          <div class="rv-alert cue inline">
+            <span class="rv-alert-icon" data-rv-icon="info" data-size="14"></span>
+            <div class="rv-alert-body">当前为 CUE 虚拟分轨，标签写入将同步更新关联的 .cue 文件。</div>
+          </div>
+          <div class="rv-alert warn inline">
+            <span class="rv-alert-icon" data-rv-icon="alert-triangle" data-size="14"></span>
+            <div class="rv-alert-body">检测到 2 首 CUE 分轨曲目，批量转码将自动跳过只读分轨。</div>
+          </div>
+          <div class="rv-alert err compact">
+            <span class="rv-alert-icon" data-rv-icon="alert-circle" data-size="14"></span>
+            <div class="rv-alert-body"><div class="rv-alert-title">FFmpeg 编码失败（退出码 1）</div><div class="rv-alert-desc">目标目录无写入权限，请重新选择输出路径。</div></div>
+          </div>
+
+          <div class="doc-h3 mt-8">原生 &lt;dialog&gt; 弹窗、浮层菜单与 Disclosure</div>
+          <div class="doc-row">
+            <button class="rv-btn secondary sm" type="button" data-open-dialog="demo-confirm-dlg">打开 ConfirmDialog</button>
+            <div class="popover-anchor">
+              <button id="demo-menu-btn" class="rv-select-trigger sm" type="button" aria-expanded="false">
+                <span>compact_select · 简体中文</span>
+                <span data-rv-icon="chevron-down" data-size="13"></span>
+              </button>
+              <div id="demo-menu-panel" class="popover-panel rv-menu" hidden role="menu">
+                <div class="rv-menu-section">界面语言</div>
+                <button class="rv-menu-row" type="button" role="menuitem"><span>简体中文</span><span data-rv-icon="check" data-size="13" style="color:var(--accent)"></span></button>
+                <button class="rv-menu-row" type="button" role="menuitem"><span>English (US)</span></button>
+                <button class="rv-menu-row" type="button" role="menuitem"><span>日本語</span></button>
+                <button class="rv-menu-row" type="button" role="menuitem"><span>العربية (RTL)</span></button>
+                <div class="rv-menu-sep"></div>
+                <button class="rv-menu-row danger" type="button" role="menuitem"><span>重置默认配置</span></button>
+              </div>
+            </div>
+            <button class="rv-btn subtle sm" type="button" onclick="window.rvToast('设置已自动保存')">触发 Toast</button>
+          </div>
+
+          <details class="rv-disclosure mt-8">
+            <summary>
+              <span class="rv-disclosure-chev" data-rv-icon="chevron-right" data-size="12"></span>
+              <span>Disclosure 折叠区 · 高级编码参数</span>
+            </summary>
+            <div class="rv-disclosure-body">
+              使用原生 <span class="doc-code">&lt;details&gt;</span> 语义映射 <span class="doc-code">gpui_kit::component::collapsible::Collapsible</span>，支持键盘 Enter/Space 展开。
+            </div>
+          </details>
+        </div>
+      </div>
+    </section>
+
+    <!-- Native <dialog> ConfirmDialog -->
+    <dialog id="demo-confirm-dlg" class="rv-dialog" aria-labelledby="dlg-title">
+      <div class="rv-dialog-header">
+        <h3 id="dlg-title" class="rv-dialog-title">从磁盘删除选中的 3 首曲目？</h3>
+        <button class="rv-btn ghost xs icon-only" type="button" data-close-dialog aria-label="关闭"><span data-rv-icon="x" data-size="13"></span></button>
+      </div>
+      <div class="rv-dialog-body">
+        该操作会将文件移至系统废纸篓，并从所有工作列表中移除对应索引。此对话框基于原生 <span class="doc-code">&lt;dialog&gt;</span>，使用 <span class="doc-code">::backdrop</span> 遮罩（<span class="doc-code">scrim_overlay</span>）并支持 <span class="rv-kbd">Esc</span> 关闭。
+      </div>
+      <div class="rv-dialog-footer">
+        <button class="rv-btn secondary sm" type="button" data-close-dialog>取消</button>
+        <button class="rv-btn danger sm" type="button" data-close-dialog onclick="window.rvToast('已移至废纸篓', 'warn')">确认删除</button>
+      </div>
+    </dialog>
+  </main>
+
+  <script>
+    document.addEventListener("DOMContentLoaded", () => {
+      // Strip tab switching
+      document.querySelectorAll(".rv-tab-strip .rv-strip-tab").forEach((tab) => {
+        tab.addEventListener("click", (e) => {
+          if (e.target.closest(".rv-strip-tab-x")) return;
+          tab.parentElement.querySelectorAll(".rv-strip-tab").forEach((t) => t.setAttribute("aria-selected", String(t === tab)));
+        });
+      });
+
+      // InlineConfirm interactive flow
+      const trig = document.getElementById("ic-trigger");
+      const armed = document.getElementById("ic-armed");
+      const cancel = document.getElementById("ic-cancel");
+      const confirmBtn = document.getElementById("ic-confirm");
+      trig.addEventListener("click", () => {
+        trig.hidden = true;
+        armed.hidden = false;
+        cancel.focus();
+      });
+      function disarm() {
+        armed.hidden = true;
+        trig.hidden = false;
+        trig.focus();
+      }
+      cancel.addEventListener("click", disarm);
+      confirmBtn.addEventListener("click", () => {
+        disarm();
+        window.rvToast("已清空转码队列");
+      });
+
+      // Compact select menu toggle
+      const mBtn = document.getElementById("demo-menu-btn");
+      const mPanel = document.getElementById("demo-menu-panel");
+      mBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const open = mPanel.hidden;
+        mPanel.hidden = !open;
+        mBtn.setAttribute("aria-expanded", String(open));
+      });
+      mPanel.querySelectorAll(".rv-menu-row").forEach((row) => {
+        row.addEventListener("click", () => {
+          mBtn.firstElementChild.textContent = "compact_select · " + row.textContent.trim();
+          mPanel.hidden = true;
+          mBtn.setAttribute("aria-expanded", "false");
+        });
+      });
+      document.addEventListener("click", () => {
+        mPanel.hidden = true;
+        mBtn.setAttribute("aria-expanded", "false");
+      });
+    });
+  </script>
+</body>
+</html>

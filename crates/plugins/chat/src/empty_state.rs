@@ -109,7 +109,7 @@ pub(crate) fn render_empty_hero(
                                         .child(
                                             Icon::new(IconName::Sparkles)
                                                 .size(HERO_ICON_SIZE)
-                                                .text_color(theme.send_accent),
+                                                .text_color(theme.accent),
                                         )
                                         .child(
                                             div()

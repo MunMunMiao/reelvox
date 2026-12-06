@@ -5,15 +5,13 @@ use crate::state::{CommandCenterMode, WorkbenchState};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{LogicalStyledExt, TestSupportExt, TestTextExt};
 use gpui_kit::component::Icon;
-use gpui_kit::component::button::ButtonRounded;
-use gpui_kit::component::kbd::Kbd;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     App, Entity, IntoElement, MouseButton, ParentElement, RenderOnce, SharedString, Styled, Window,
     WindowControlArea, div, px,
 };
 use rv_core::{DockZoneId, SupportedPlatform, TOP_BAR_HEIGHT, current_platform};
-use rv_ui_kit::components::{MonoButton, MonoButtonSize, MonoButtonVariant};
+use rv_ui_kit::components::{MonoButton, MonoButtonSize, MonoButtonVariant, MonoKbd};
 use rv_ui_kit::theme::metrics;
 
 /// Width range of the titlebar search field.
@@ -73,14 +71,12 @@ impl RenderOnce for TopTitlebar {
         let bottom_shortcut = if mac { "⌘J" } else { "Ctrl+J" };
         let right_shortcut = if mac { "⌘\\" } else { "Ctrl+\\" };
         let rtl = state.is_rtl();
-        let rtl_traffic =
-            mac && rtl && caption.is_none() && (!right_open || state.right_drawer_open());
-        let widths = state.dock_track_widths(false);
-        let center_width =
-            window.viewport_size().width.as_f32() - ((widths.left + widths.right) as f32);
-        let compact = caption.is_some() || center_width < 360.;
-        let compact_toggles = center_width < 360.;
-        let leading_traffic_inset = mac && !left_open && caption.is_none() && !rtl_traffic;
+        let mac_traffic = mac && caption.is_none();
+        let rtl_traffic = mac_traffic && rtl;
+        let width = window.viewport_size().width.as_f32();
+        let compact = caption.is_some() || width < 360.;
+        let compact_toggles = width < 360.;
+        let leading_traffic_inset = mac_traffic && !rtl;
         let handle = self.state.clone();
         div()
             .id("top-titlebar")
@@ -223,6 +219,8 @@ fn command_trigger(
     state: Entity<WorkbenchState>,
     cx: &App,
 ) -> impl IntoElement {
+    let hover_bg = theme.tab_hover_bg;
+    let hover_border = theme.border_strong;
     let placeholder = query.is_empty();
     let shown = if placeholder {
         search_label.to_owned()
@@ -238,7 +236,7 @@ fn command_trigger(
         .max_w(SEARCH_MAX_W)
         .min_w(SEARCH_MIN_W)
         .flex_shrink(1.)
-        // Keep traffic clearance and controls reachable below a 360px center pane.
+        // Keep traffic clearance and controls reachable below a 360px viewport.
         .when(compact, |this| this.min_w_0())
         .child(
             MonoButton::new("command-center-trigger", shown.clone())
@@ -252,10 +250,15 @@ fn command_trigger(
                 .h(metrics::CONTROL_H_MD)
                 .w_full()
                 .px(metrics::SPACE_10)
-                .bg(theme.bg_subtle)
+                .bg(if theme.is_dark {
+                    theme.bg_subtle
+                } else {
+                    theme.bg_elev
+                })
                 .rounded(px(theme.radius_md))
                 .border_1()
                 .border_color(theme.border)
+                .hover(move |style| style.bg(hover_bg).border_color(hover_border))
                 .child(
                     div()
                         .flex_row_dir(cx)
@@ -306,23 +309,11 @@ fn command_trigger(
                             )
                         })
                         .when(!compact, |this| {
-                            this.child(
-                                Kbd::new(
-                                    gpui_kit::Keystroke::parse(if mac {
-                                        "cmd-k"
-                                    } else {
-                                        "ctrl-k"
-                                    })
+                            this.child(MonoKbd::new(
+                                gpui_kit::Keystroke::parse(if mac { "cmd-k" } else { "ctrl-k" })
                                     .expect("search shortcut"),
-                                )
-                                .bg(theme.bg_elev)
-                                .border_1()
-                                .border_color(theme.border)
-                                .text_color(theme.fg_3)
-                                .px(metrics::SPACE_4)
-                                .rounded(metrics::RADIUS_XS)
-                                .text_size(metrics::FONT_SIZE_2XS),
-                            )
+                                *theme,
+                            ))
                         }),
                 ),
         )
@@ -342,25 +333,16 @@ fn dock_button(
     theme: &rv_ui_kit::theme::MonoTheme,
     compact: bool,
     state: Entity<WorkbenchState>,
-    cx: &App,
+    _cx: &App,
 ) -> impl IntoElement {
-    let mut button = MonoButton::icon_only(id, icon, tooltip)
-        .variant(MonoButtonVariant::Ghost)
+    let button = MonoButton::icon_only(id, icon, tooltip)
         .size(if compact {
             MonoButtonSize::Xs
         } else {
             MonoButtonSize::Sm
         })
-        .build(theme, cx)
-        .rounded(ButtonRounded::Size(px(theme.radius_md)))
-        .toggled(active);
-    if active {
-        button = button
-            .bg(theme.accent_soft)
-            .border_1()
-            .border_color(theme.border)
-            .text_color(theme.fg);
-    }
+        .active_toggle(active)
+        .build_base(theme);
     button.on_click(move |_event, _window, cx| {
         state.update(cx, |state, cx| state.toggle_dock(zone, cx));
     })

@@ -22,7 +22,7 @@ use rv_core::{
 };
 use rv_db::TrackQueryOptions;
 use rv_media::{
-    ApplyEditsRequest, apply_batch_edit, apply_track_edits, get_edit_batch_diff,
+    ApplyEditsRequest, PartialEditCommit, apply_batch_edit, apply_track_edits, get_edit_batch_diff,
     list_transcode_presets, preview_batch_edit, undo_edit_batch,
 };
 use rv_secrets::{DiagnosticsExportOptions, export_diagnostics_zip};
@@ -302,7 +302,7 @@ impl AppService {
             data_dir: self.data_dir().to_path_buf(),
             edits: input.edits,
         };
-        let result = self
+        let result = match self
             .media_operations()
             .observe_mutation(
                 operation,
@@ -311,7 +311,21 @@ impl AppService {
                 |result| edit_outcomes(total, result),
             )
             .await
-            .map_err(map_domain_error_to_rpc)?;
+        {
+            Ok(result) => result,
+            Err(error) => {
+                if let Some(PartialEditCommit::Apply {
+                    updated_track_ids, ..
+                }) = &error.partial
+                {
+                    self.library_changed(
+                        rv_core::LibraryChangeReason::Edit,
+                        updated_track_ids.clone(),
+                    );
+                }
+                return Err(map_domain_error_to_rpc(error));
+            }
+        };
         self.library_changed(
             rv_core::LibraryChangeReason::Edit,
             result.updated_track_ids.clone(),
@@ -347,7 +361,7 @@ impl AppService {
         &self,
         params: &UndoBatchParams,
     ) -> Result<UndoBatchResult, RpcErrorPayload> {
-        let result = self
+        let result = match self
             .media_operations()
             .observe_mutation(
                 MediaOperation::Undo,
@@ -356,7 +370,21 @@ impl AppService {
                 undo_outcomes,
             )
             .await
-            .map_err(map_domain_error_to_rpc)?;
+        {
+            Ok(result) => result,
+            Err(error) => {
+                if let Some(PartialEditCommit::Undo {
+                    restored_track_ids, ..
+                }) = &error.partial
+                {
+                    self.library_changed(
+                        rv_core::LibraryChangeReason::Undo,
+                        restored_track_ids.clone(),
+                    );
+                }
+                return Err(map_domain_error_to_rpc(error));
+            }
+        };
         self.library_changed(
             rv_core::LibraryChangeReason::Undo,
             result.restored_track_ids.clone(),
@@ -384,7 +412,7 @@ impl AppService {
     ) -> Result<ApplyEditsResult, RpcErrorPayload> {
         validate::validate_batch_rules(&request.rules)?;
         let total = as_count(request.track_ids.len());
-        let result = self
+        let result = match self
             .media_operations()
             .observe_mutation(
                 MediaOperation::BatchEdit,
@@ -393,7 +421,21 @@ impl AppService {
                 |result| edit_outcomes(total, result),
             )
             .await
-            .map_err(map_domain_error_to_rpc)?;
+        {
+            Ok(result) => result,
+            Err(error) => {
+                if let Some(PartialEditCommit::Apply {
+                    updated_track_ids, ..
+                }) = &error.partial
+                {
+                    self.library_changed(
+                        rv_core::LibraryChangeReason::Edit,
+                        updated_track_ids.clone(),
+                    );
+                }
+                return Err(map_domain_error_to_rpc(error));
+            }
+        };
         self.library_changed(
             rv_core::LibraryChangeReason::Edit,
             result.updated_track_ids.clone(),

@@ -627,10 +627,10 @@ async fn slash_picker_reopens_on_the_next_composer_edit(cx: &mut TestAppContext)
     interact(cx, window, |window, cx| {
         let input = pane.read(cx).composer.clone();
         input.update(cx, |input, cx| input.focus(window, cx));
-        window.input("/c", cx);
+        window.input("/t", cx);
     });
     interact(cx, window, |window, cx| {
-        assert_eq!(pane.read(cx).test_draft(), "/c");
+        assert_eq!(pane.read(cx).test_draft(), "/t");
         assert_eq!(
             window.find("chat-skill-popover").role(),
             Some(Role::ListBox)
@@ -647,14 +647,14 @@ async fn slash_picker_reopens_on_the_next_composer_edit(cx: &mut TestAppContext)
     });
     interact(cx, window, |window, cx| {
         assert!(window.try_find("chat-skill-popover").is_none());
-        window.input("ue", cx);
+        window.input("ag", cx);
     });
     interact(cx, window, |window, cx| {
-        assert_eq!(pane.read(cx).test_draft(), "/cue");
+        assert_eq!(pane.read(cx).test_draft(), "/tag");
         assert!(window.find("chat-skill-popover").visible());
         assert!(
             window
-                .find("chat-skill-item-builtin-cue-sheet-audit")
+                .find("chat-skill-item-builtin-tag-conventions")
                 .visible()
         );
     });
@@ -956,7 +956,7 @@ async fn exercise_slash_composer(
     cx: &mut TestAppContext,
     assert_active: impl Fn(&gpui_kit::Window, &rv_core::SkillSummary),
 ) {
-    let (window, pane, _state, app) = boot(cx);
+    let (window, pane, state, app) = boot(cx);
     local_provider(&app);
     let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/skills");
     for name in ["album-cleanup", "tag-conventions", "transcode-for-device"] {
@@ -970,7 +970,7 @@ async fn exercise_slash_composer(
     std::fs::write(
         override_dir.path().join("SKILL.md"),
         "---
-name: cue-sheet-audit
+name: library-health-check
 description: Custom audit
 ---
 
@@ -996,7 +996,7 @@ Custom instructions.
     assert!(skills.len() >= 3);
     let audit: Vec<_> = skills
         .iter()
-        .filter(|item| item.name == "cue-sheet-audit")
+        .filter(|item| item.name == "library-health-check")
         .collect();
     assert_eq!(audit.len(), 1);
     assert_eq!(audit[0].source, rv_core::SkillSourceKind::User);
@@ -1008,6 +1008,29 @@ Custom instructions.
         assert!(hero.contains(&pill.center()));
         assert!(composer.bottom() < pill.top());
         window.click(starter, cx);
+        window.render_frame(cx);
+        let bounds = window
+            .find("chat-composer-pill")
+            .bounds()
+            .scale(window.scale_factor());
+        let theme = state.read(cx).mono_theme();
+        assert!(
+            window
+                .painted_quads()
+                .iter()
+                .any(|quad| quad.bounds == bounds && quad.border_color == theme.fg_3),
+            "pointer focus must keep the composer border neutral"
+        );
+        window.press("right", cx);
+        window.render_frame(cx);
+        assert!(
+            window
+                .painted_quads()
+                .iter()
+                .any(|quad| quad.bounds == bounds && quad.border_color == theme.focus),
+            "keyboard focus must paint the composer focus border"
+        );
+
         assert!(
             pane.read(cx)
                 .composer
@@ -4643,12 +4666,12 @@ async fn open_chat_refreshes_when_settings_change_provider_skill_and_mcp(cx: &mu
         window.render_frame(cx);
         assert!(
             window
-                .try_find("chat-skill-item-builtin-music-tag-cleanup")
+                .try_find("chat-skill-item-builtin-album-cleanup")
                 .is_some()
         );
         assert!(
             window
-                .try_find("chat-skill-item-builtin-cue-sheet-audit")
+                .try_find("chat-skill-item-builtin-tag-conventions")
                 .is_some()
         );
     })
@@ -4668,26 +4691,26 @@ async fn open_chat_refreshes_when_settings_change_provider_skill_and_mcp(cx: &mu
     render(cx, settings_window);
     cx.update_window(settings_window, |_, window, cx| {
         window.render_frame(cx);
-        window.click("skill-toggle-builtin-music-tag-cleanup", cx);
+        window.click("skill-toggle-builtin-album-cleanup", cx);
     })
     .unwrap();
     cx.wait_for(window, Duration::from_secs(5), |_, cx| {
         let pane = pane.read(cx);
         pane.skills
             .iter()
-            .any(|skill| skill.name == "music-tag-cleanup" && !skill.enabled)
+            .any(|skill| skill.name == "album-cleanup" && !skill.enabled)
     })
     .await;
     render(cx, window);
     interact(cx, window, |window, _| {
         assert!(
             window
-                .try_find("chat-skill-item-builtin-music-tag-cleanup")
+                .try_find("chat-skill-item-builtin-album-cleanup")
                 .is_none()
         );
         assert!(
             window
-                .try_find("chat-skill-item-builtin-cue-sheet-audit")
+                .try_find("chat-skill-item-builtin-tag-conventions")
                 .is_some()
         );
     });
@@ -5426,7 +5449,7 @@ async fn slash_queue_copy_scroll_and_delete_keep_the_draft(cx: &mut TestAppConte
             api_key: Some("fixture-key".into()),
         })
         .unwrap();
-    for name in ["tagging", "covers"] {
+    for name in ["custom-tags", "covers"] {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("SKILL.md"),
@@ -5511,7 +5534,7 @@ async fn slash_queue_copy_scroll_and_delete_keep_the_draft(cx: &mut TestAppConte
     });
     cx.update(|cx| {
         pane.update(cx, |pane, cx| {
-            pane.set_draft_for_test("/tagging".into(), cx);
+            pane.set_draft_for_test("/custom-tags".into(), cx);
             let input = pane.composer.clone();
             pane.on_composer_event(
                 &input,
@@ -5521,7 +5544,7 @@ async fn slash_queue_copy_scroll_and_delete_keep_the_draft(cx: &mut TestAppConte
                 },
                 cx,
             );
-            assert_eq!(pane.test_skills(), &["tagging".to_owned()]);
+            assert_eq!(pane.test_skills(), &["custom-tags".to_owned()]);
             pane.set_draft_for_test("/covers".into(), cx);
             let input = pane.composer.clone();
             pane.on_composer_event(
@@ -5534,7 +5557,7 @@ async fn slash_queue_copy_scroll_and_delete_keep_the_draft(cx: &mut TestAppConte
             );
             assert_eq!(
                 pane.test_skills(),
-                &["tagging".to_owned(), "covers".to_owned()]
+                &["custom-tags".to_owned(), "covers".to_owned()]
             );
             pane.set_draft_for_test("/nomatch".into(), cx);
         });
@@ -6611,6 +6634,7 @@ async fn history_menu_defers_above_message_list_and_aligns_trigger(cx: &mut Test
     });
     cx.wait_for(window, UI_WAIT, |window, cx| {
         pane.read(cx).test_conversation_id() == Some(short.id)
+            && !pane.read(cx).conversation.loading_latest
             && window.try_find("chat-header-history").is_some()
             && window.try_find("chat-provider-checking").is_none()
     })
@@ -6642,6 +6666,12 @@ async fn history_menu_defers_above_message_list_and_aligns_trigger(cx: &mut Test
         });
     });
     render(cx, window);
+    cx.wait_for(window, UI_WAIT, |window, _| {
+        window
+            .try_find("thinking-trace-toggle-overlap-msg-activity-0")
+            .is_some()
+    })
+    .await;
 
     interact(cx, window, |window, cx| {
         assert_eq!(
@@ -6669,13 +6699,14 @@ async fn history_menu_defers_above_message_list_and_aligns_trigger(cx: &mut Test
         let trace = window
             .find("thinking-trace-toggle-overlap-msg-activity-0")
             .bounds();
-        let inter_left = menu.left().max(trace.left()) + px(4.);
-        let inter_right = menu.right().min(trace.right()) - px(4.);
-        let inter_top = menu.top().max(trace.top()) + px(4.);
-        let inter_bottom = menu.bottom().min(trace.bottom()) - px(4.);
+        let surface = window.find("chat-history-section-label").bounds();
+        let inter_left = surface.left().max(trace.left()) + px(1.);
+        let inter_right = surface.right().min(trace.right()) - px(1.);
+        let inter_top = surface.top().max(trace.top()) + px(1.);
+        let inter_bottom = surface.bottom().min(trace.bottom()) - px(1.);
         assert!(
             inter_right > inter_left && inter_bottom > inter_top,
-            "chat-history-menu {menu:?} must overlap thinking trace {trace:?} to test occlusion"
+            "history menu heading {surface:?} in {menu:?} must overlap thinking trace {trace:?} to test surface occlusion"
         );
         let overlap = gpui_kit::point(
             (inter_left + inter_right) * 0.5,

@@ -42,7 +42,10 @@ pub use mcp::{
     McpManager, StreamableHttpTransport, TransportError, normalize_mcp_prefix,
     sanitize_mcp_description, sanitize_mcp_tool_name, to_json_schema, validate_mcp_url,
 };
-pub use mcp_import::{McpImport, McpImportError, is_valid_mcp_header_name, parse_mcp_import_json};
+pub use mcp_import::{
+    McpImport, McpImportError, is_valid_mcp_header_name, is_valid_mcp_header_value,
+    parse_mcp_import_json,
+};
 pub use oauth::{
     AuthorizationServerMetadata, CallbackSession, ClientInformation, McpOAuthProvider, OAuthTokens,
     ProtectedResourceMetadata, pkce_s256, random_state, resource_metadata_url,
@@ -73,3 +76,14 @@ mod tests;
 
 /// Crate name marker so the workspace member links its dependencies.
 pub const CRATE_NAME: &str = "rv-ai";
+
+/// Locks a synchronous mutex, recovering its inner value if a previous holder panicked.
+pub(crate) fn lock_unpoisoned<'a, T>(
+    mutex: &'a std::sync::Mutex<T>,
+    name: &'static str,
+) -> std::sync::MutexGuard<'a, T> {
+    mutex.lock().unwrap_or_else(|poison| {
+        tracing::warn!(mutex = name, "recovering poisoned mutex");
+        poison.into_inner()
+    })
+}

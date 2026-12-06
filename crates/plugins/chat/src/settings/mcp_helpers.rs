@@ -179,6 +179,11 @@ pub(super) fn import_error_text(error: &McpImportError, locale: Locale) -> Strin
             "mcp.import.error.headerNotString",
             &[("name", name)],
         ),
+        McpImportError::HeaderValueInvalid { name } => t_args(
+            locale,
+            "mcp.import.error.headerValueInvalid",
+            &[("name", name)],
+        ),
         McpImportError::ToolPolicyValue { name } => t_args(
             locale,
             "mcp.import.error.toolPolicyNotBoolean",

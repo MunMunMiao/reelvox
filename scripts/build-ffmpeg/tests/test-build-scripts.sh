@@ -13,6 +13,9 @@ HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 BUILD="$HERE/../build.sh"
 WINDOWS="$HERE/../build-windows.sh"
 VERIFY="$HERE/../verify.sh"
+CHECK_BUILD="$HERE/check-build.sh"
+VERIFY_WINDOWS="$HERE/verify-windows.sh"
+COMPONENTS="$HERE/../components.env"
 
 FAILED=0
 fail() { FAILED=$((FAILED + 1)); printf 'FAIL  %s\n' "$*" >&2; }
@@ -21,10 +24,11 @@ pass() { printf 'ok    %s\n' "$*"; }
 TREE=$(mktemp -d "${TMPDIR:-/tmp}/rv-build-scripts.XXXXXX")
 trap 'rm -rf "$TREE"' EXIT
 
-for script in "$BUILD" "$WINDOWS" "$VERIFY"; do
+for script in "$BUILD" "$WINDOWS" "$VERIFY" "$CHECK_BUILD" "$VERIFY_WINDOWS"; do
   [ -f "$script" ] || { printf 'error: missing %s\n' "$script" >&2; exit 2; }
   bash -n "$script" || fail "$(basename "$script"): syntax error"
 done
+[ -f "$COMPONENTS" ] || { printf 'error: missing %s\n' "$COMPONENTS" >&2; exit 2; }
 
 # early_exit_block <script> <first line prefix>; prints the "already built"
 # condition up to its terminating "then".
@@ -196,6 +200,44 @@ case "$block" in
 *CONFIG_SIGNATURE*) pass "build-windows.sh: already-built fast path compares the configure stamp" ;;
 *) fail "build-windows.sh: already-built fast path ignores the configure stamp" ;;
 esac
+case "$block" in
+*lame_dep_ok*out_sums_ok*check_lame_lib*)
+  pass "build-windows.sh: fast path verifies LAME stamp, SHA256SUMS, and mp3lame.lib" ;;
+*)
+  fail "build-windows.sh: fast path must check lame_dep_ok, out_sums_ok, and check_lame_lib" ;;
+esac
+
+if grep -qF 'CONFIG_SIGNATURE=$(printf '\''%s\n'\'' "${CONFIGURE_ARGS[@]}" "--" "$LAME_SIGNATURE")' "$WINDOWS"; then
+  pass "build-windows.sh: CONFIG_SIGNATURE includes LAME_SIGNATURE"
+else
+  fail "build-windows.sh: CONFIG_SIGNATURE is missing LAME_SIGNATURE"
+fi
+if grep -qF '/* #undef HAVE_MPGLIB */' "$WINDOWS" &&
+   grep -qF '/* #undef DECODE_ON_THE_FLY */' "$WINDOWS" &&
+   grep -qF 'failed to strip mpglib flags/objects' "$WINDOWS"; then
+  pass "build-windows.sh: strips HAVE_MPGLIB/DECODE_ON_THE_FLY and guards with post-patch grep gate"
+else
+  fail "build-windows.sh: missing mpglib stripping or post-patch grep gate"
+fi
+if grep -qE 'cmd //c.*MPG_OBJ=' "$WINDOWS"; then
+  fail "build-windows.sh: must not pass MPG_OBJ= inside cmd //c (causes MSVC LNK1181)"
+else
+  pass "build-windows.sh: avoids MPG_OBJ= quoting inside cmd //c"
+fi
+if grep -qF 'win_lib=$(cygpath -m "$lib")' "$WINDOWS" &&
+   grep -qF 'MSYS2_ARG_CONV_EXCL="*" lib /NOLOGO /LIST "$win_lib"' "$WINDOWS" &&
+   grep -qF 'MSYS2_ARG_CONV_EXCL="*" dumpbin /NOLOGO /SYMBOLS "$win_lib"' "$WINDOWS"; then
+  pass "build-windows.sh: converts paths via cygpath -m before MSYS2_ARG_CONV_EXCL lib/dumpbin"
+else
+  fail "build-windows.sh: missing cygpath -m + MSYS2_ARG_CONV_EXCL lib/dumpbin verification"
+fi
+if grep -qF 'win_bin=$(cygpath -m "$binary")' "$VERIFY_WINDOWS" &&
+   grep -qF 'MSYS2_ARG_CONV_EXCL="*" dumpbin /NOLOGO /HEADERS "$win_bin"' "$VERIFY_WINDOWS" &&
+   grep -qF 'MSYS2_ARG_CONV_EXCL="*" dumpbin /NOLOGO /DEPENDENTS "$win_bin"' "$VERIFY_WINDOWS"; then
+  pass "verify-windows.sh: converts paths via cygpath -m before MSYS2_ARG_CONV_EXCL dumpbin"
+else
+  fail "verify-windows.sh: missing cygpath -m + MSYS2_ARG_CONV_EXCL dumpbin verification"
+fi
 
 # ---------------------------------------------------------------------------
 # Both build scripts: the configure stamp is written only after make and the
@@ -235,14 +277,29 @@ check_stamp_order "$BUILD" "build.sh" \
   '^mv "\$STAGE/ffprobe-\$TRIPLE" "\$OUT_DIR/ffprobe-\$TRIPLE"'
 check_stamp_order "$WINDOWS" "build-windows.sh" \
   '^make -C "\$FFMPEG_BUILD_DIR"' \
-  '^cp "\$FFMPEG_BUILD_DIR/ffprobe\.exe"'
+  '^mv "\$STAGE/ffprobe-\$TRIPLE\.exe" "\$OUT_DIR/ffprobe-\$TRIPLE\.exe"'
 
 # ---------------------------------------------------------------------------
-# Both build scripts must configure the same component set; a format that
-# works on macOS but not on Windows (or vice versa) is a packaging bug.
+# Both build scripts must source components.env and configure identical
+# component flags; components.env must carry baseline audio codecs and zero
+# GPL encoders.
 # ---------------------------------------------------------------------------
+for script in "$BUILD" "$WINDOWS"; do
+  base=$(basename "$script")
+  if grep -qF '. "$SCRIPT_DIR/components.env"' "$script"; then
+    pass "$base: sources shared components.env"
+  else
+    fail "$base: does not source shared components.env"
+  fi
+done
+if grep -qF 'docs/desktop-redesign.md' "$CHECK_BUILD"; then
+  fail "check-build.sh: still references historical docs/desktop-redesign.md"
+else
+  pass "check-build.sh: reads authoritative components.env instead of historical docs"
+fi
+
 components() {
-  grep -E '^  --enable-(demuxer|decoder|encoder|muxer|parser|filter)=' "$1"
+  grep -E '^  --enable-(protocol|demuxer|decoder|encoder|muxer|parser|filter)=' "$1"
 }
 mac=$(components "$BUILD")
 win=$(components "$WINDOWS")
@@ -252,11 +309,37 @@ else
   fail "component lists differ between build.sh and build-windows.sh"
 fi
 
-# tta and shorten are required by the desktop-redesign 6.1 import whitelist.
+# shellcheck source=../components.env
+. "$COMPONENTS"
+for var in FFMPEG_PROTOCOLS FFMPEG_DEMUXERS FFMPEG_DECODERS FFMPEG_ENCODERS FFMPEG_MUXERS FFMPEG_PARSERS FFMPEG_FILTERS; do
+  val=${!var:-}
+  if [ -n "$val" ]; then
+    pass "components.env defines $var"
+  else
+    fail "components.env is missing $var"
+  fi
+done
+# tta and shorten are required by rv-media's import scanner whitelist.
 for name in tta shorten; do
-  case "$mac" in
-  *"$name"*) pass "component set includes $name (section 6.1 whitelist)" ;;
-  *) fail "component set is missing $name (section 6.1 whitelist)" ;;
+  case ",$FFMPEG_DEMUXERS," in
+    *",$name,"*) pass "components.env demuxers include $name" ;;
+    *) fail "components.env demuxers missing $name" ;;
+  esac
+  case ",$FFMPEG_DECODERS," in
+    *",$name,"*) pass "components.env decoders include $name" ;;
+    *) fail "components.env decoders missing $name" ;;
+  esac
+done
+for encoder in libmp3lame libopus flac aac alac; do
+  case ",$FFMPEG_ENCODERS," in
+    *",$encoder,"*) pass "components.env encoders include $encoder" ;;
+    *) fail "components.env encoders missing $encoder" ;;
+  esac
+done
+for forbidden in libx264 libx265 libfdk_aac libvidstab; do
+  case ",$FFMPEG_ENCODERS,$FFMPEG_DECODERS," in
+    *",$forbidden,"*) fail "components.env contains forbidden GPL codec $forbidden" ;;
+    *) pass "components.env excludes $forbidden" ;;
   esac
 done
 

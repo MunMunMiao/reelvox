@@ -83,6 +83,31 @@ impl SingleView {
         };
         self.draft.baseline_fields = fields_from_detail(&detail);
         self.draft.baseline_tags.clone_from(&detail.tags);
+        if self.track_id == Some(detail.row.id)
+            && self
+                .host
+                .services()
+                .tab(&self.tab_id, cx)
+                .is_some_and(|tab| tab.title.is_none())
+            && let Some(title) = detail
+                .row
+                .title
+                .as_deref()
+                .filter(|title| !title.trim().is_empty())
+                .map(str::to_owned)
+        {
+            let host = self.host.clone();
+            let tab_id = self.tab_id.clone();
+            cx.defer(move |cx| {
+                if host
+                    .services()
+                    .tab(&tab_id, cx)
+                    .is_some_and(|tab| tab.title.is_none())
+                {
+                    host.services().set_tab_title(&tab_id, Some(title), cx);
+                }
+            });
+        }
         self.draft.detail = Some(Rc::new(detail));
         self.error = None;
 

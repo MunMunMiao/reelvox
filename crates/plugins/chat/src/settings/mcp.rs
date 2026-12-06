@@ -1,5 +1,7 @@
 //! MCP server workbench, OAuth actions, tool policy, and JSON import.
 
+use rv_ui_kit::components::MonoSwitch;
+use rv_ui_kit::components::{MonoInput, MonoInputSize};
 use rv_ui_kit::theme::metrics;
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
@@ -8,11 +10,9 @@ use gpui_kit::FontWeight;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{LogicalStyledExt as _, SelectableText, TestSupportExt, TestTextExt};
 use gpui_kit::component::Disableable;
-use gpui_kit::component::Sizable;
 use gpui_kit::component::input::{
-    Enter, Escape, IndentInline, Input, InputState, OutdentInline, Textarea, TextareaState,
+    Enter, Escape, IndentInline, InputState, OutdentInline, TextareaState,
 };
-use gpui_kit::component::switch::Switch;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, Entity, EventEmitter, FocusHandle, Global, IntoElement, Role, SharedString,
@@ -473,7 +473,7 @@ fn secret_status_badge(
     let (key, variant) = if server.secret_configured {
         ("providers.key.configured", BadgeVariant::Ok)
     } else {
-        ("providers.key.missing", BadgeVariant::Neutral)
+        ("providers.key.missing", BadgeVariant::Warn)
     };
     Some(StatusBadge::new(id, text(key), variant, *theme).into_any_element())
 }
@@ -554,7 +554,6 @@ fn auth_chips(
         }),
         current,
         theme,
-        cx,
         move |kind, cx| {
             entity.update(cx, |this, cx| {
                 if this.mcp.auth != kind {
@@ -583,16 +582,11 @@ fn form_field(
         .gap_1()
         .child(FieldLabel::new(label.clone(), *theme).id(format!("{id}-label")))
         .child(
-            Input::new(input)
-                .small()
-                .h(metrics::CONTROL_H_MD)
-                .bg(theme.bg_subtle)
-                .border_1()
-                .border_color(theme.border)
-                .rounded(px(theme.radius_md))
+            MonoInput::new(input, *theme)
+                .size(MonoInputSize::Lg)
                 .id(id)
                 .aria_label(label)
-                .when(masked, Input::mask_toggle),
+                .when(masked, MonoInput::mask_toggle),
         )
         .children(hint.map(|hint| FieldLabel::new(hint, *theme).id(format!("{id}-hint"))))
 }
@@ -730,7 +724,7 @@ fn add_form(
         }))
         .flex_1()
         .min_w(px(0.))
-        .p_3()
+        .p(metrics::SPACE_24)
         .flex()
         .flex_col()
         .gap_2()
@@ -786,7 +780,7 @@ fn add_form(
         .child(FieldLabel::new(text("mcp.form.auth.label"), *theme).id("mcp-form-auth-label"))
         .child(auth_chips(auth, theme, text, cx))
         .child(
-            Switch::new("mcp-add-insecure")
+            MonoSwitch::new("mcp-add-insecure", *theme)
                 .checked(allow)
                 .label(text("mcp.form.allowInsecureHttp"))
                 .on_click(cx.listener(|this, checked, _window, cx| {

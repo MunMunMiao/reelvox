@@ -1,5 +1,7 @@
 //! Skills workbench: filter, install, list, and SKILL.md preview.
 
+use rv_ui_kit::components::MonoSwitch;
+use rv_ui_kit::components::{MonoInput, MonoInputSize};
 pub(super) mod page;
 use page::SkillsPage;
 mod detail;
@@ -14,8 +16,7 @@ use std::path::Path;
 use gpui_kit::FontWeight;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{Disableable, LogicalStyledExt as _, SelectableText, TestSupportExt};
-use gpui_kit::component::input::{Enter, Input, InputState};
-use gpui_kit::component::switch::Switch;
+use gpui_kit::component::input::{Enter, InputState};
 use gpui_kit::component::text::{TextView, TextViewStyle};
 use gpui_kit::component::{Icon, Sizable};
 use gpui_kit::prelude::*;
@@ -425,7 +426,6 @@ fn toolbar(
         ],
         filter,
         theme,
-        cx,
         move |filter, cx| {
             entity.update(cx, |view, cx| {
                 view.skills.filter = filter;
@@ -450,14 +450,9 @@ fn toolbar(
                 .gap_2()
                 .child(
                     div().flex_1().min_w(px(0.)).child(
-                        Input::new(&search)
-                            .small()
-                            .prefix(IconName::Search)
-                            .h(metrics::CONTROL_H_MD)
-                            .bg(theme.bg_subtle)
-                            .border_1()
-                            .border_color(theme.border)
-                            .rounded(px(theme.radius_md))
+                        MonoInput::new(&search, *theme)
+                            .size(MonoInputSize::Lg)
+                            .prefix(Icon::new(IconName::Search).small().text_color(theme.fg_3))
                             .id("skills-filter-input")
                             .aria_label(text("skills.search.label")),
                     ),
@@ -544,13 +539,8 @@ fn install_form(
                 .gap_1()
                 .child(
                     div().flex_1().child(
-                        Input::new(&path)
-                            .small()
-                            .h(metrics::CONTROL_H_MD)
-                            .bg(theme.bg_subtle)
-                            .border_1()
-                            .border_color(theme.border)
-                            .rounded(px(theme.radius_md))
+                        MonoInput::new(&path, *theme)
+                            .size(MonoInputSize::Lg)
                             .id("skill-install-path")
                             .disabled(busy)
                             .aria_label(text("skills.install.path.label")),
@@ -563,7 +553,7 @@ fn install_form(
                             text("library.import.picker.choose"),
                         )
                         .variant(MonoButtonVariant::Ghost)
-                        .size(MonoButtonSize::Xs)
+                        .size(MonoButtonSize::Md)
                         .build(theme, cx)
                         .disabled(busy || view.skills.picking_install)
                         .on_click(cx.listener(
@@ -600,7 +590,7 @@ fn install_form(
                 }),
         )
         .child(
-            Switch::new("skill-install-overwrite")
+            MonoSwitch::new("skill-install-overwrite", *theme)
                 .checked(overwrite)
                 .disabled(busy)
                 .label(text("skills.install.overwrite"))

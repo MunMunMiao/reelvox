@@ -1,4 +1,5 @@
 use super::*;
+use rv_ui_kit::components::MonoSwitch;
 
 /// Width of the MCP server list pane.
 const LIST_PANE_W: gpui_kit::Pixels = px(280.);
@@ -122,7 +123,7 @@ pub(super) fn list_pane(
                 theme,
                 cx,
                 badges,
-                Switch::new(SharedString::from(format!("mcp-toggle-{id}")))
+                MonoSwitch::new(SharedString::from(format!("mcp-toggle-{id}")), *theme)
                     .checked(enabled)
                     .disabled(view.mcp.busy(id, cx))
                     .accessibility_label(format!("{} {}", text("mcp.enabled.toggle"), server.name))

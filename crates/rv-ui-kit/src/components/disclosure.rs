@@ -1,4 +1,4 @@
-//! Monochrome Pro collapsible disclosure primitive built on `gpui_kit::component::collapsible::Collapsible`.
+//! Collapsible disclosure primitive built on `gpui_kit::component::collapsible::Collapsible`.
 use super::button::{MonoButton, MonoButtonVariant};
 
 use crate::theme::MonoTheme;
@@ -37,7 +37,7 @@ pub fn disclosure_chevron(open: bool, cx: &App) -> IconName {
 
 type ToggleHandler = Rc<dyn Fn(bool, &mut Window, &mut App)>;
 
-/// Controlled Monochrome Pro collapsible disclosure section.
+/// Controlled collapsible disclosure section.
 ///
 /// Wraps [`gpui_kit::component::collapsible::Collapsible`] (backed by
 /// [`gpui_kit::base::Collapsible`]) and a focus-ringed [`MonoButton`] (`MonoButtonVariant::Subtle`)
@@ -174,18 +174,26 @@ impl RenderOnce for Disclosure {
         let open = self.open;
         let chevron_icon = disclosure_chevron(open, cx);
         let chevron_color = self.theme.fg_3;
+        let hover_color = self.theme.fg;
         let make_chevron = || {
-            div().flex_shrink_0().child(
-                Icon::new(chevron_icon)
-                    .size(metrics::ICON_SIZE_SM)
-                    .text_color(chevron_color),
-            )
+            div()
+                .flex_shrink_0()
+                .text_color(chevron_color)
+                .when(!self.disabled, |this| {
+                    this.group_hover("mono-disclosure", move |style| {
+                        style.text_color(hover_color)
+                    })
+                })
+                .child(Icon::new(chevron_icon).size(metrics::ICON_SIZE_SM))
         };
 
         let trigger = MonoButton::bare(self.trigger_id)
             .variant(MonoButtonVariant::Subtle)
             .build_base(&self.theme)
             .disabled(self.disabled)
+            .group("mono-disclosure")
+            .min_h(metrics::CONTROL_H_MD)
+            .px(metrics::SPACE_6)
             .aria_expanded(open)
             .flex_row_dir(cx)
             .items_center()
@@ -202,11 +210,6 @@ impl RenderOnce for Disclosure {
             })
             .when_some(self.trigger_content, |this, content| this.child(content))
             .when_some(self.trigger_label, |this, label| {
-                let text_color = if self.disabled {
-                    self.theme.fg_3
-                } else {
-                    self.theme.fg_2
-                };
                 this.child(
                     div()
                         .min_w_0()
@@ -215,7 +218,6 @@ impl RenderOnce for Disclosure {
                         .whitespace_nowrap()
                         .text_ellipsis()
                         .text_size(metrics::FONT_SIZE_SM)
-                        .text_color(text_color)
                         .text_start(cx)
                         .child(label.clone().test_text(label)),
                 )

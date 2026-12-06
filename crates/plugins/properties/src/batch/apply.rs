@@ -67,7 +67,7 @@ impl BatchView {
                     .collect();
                 this.summary = summary.ok().flatten();
                 if this.draft.has_pending() {
-                    this.preview = None;
+                    this.set_preview(None);
                     this.preview_key = None;
                 }
                 cx.notify();
@@ -170,7 +170,7 @@ impl BatchView {
     }
 
     pub(super) fn cancel_preview(&mut self) {
-        self.preview = None;
+        self.set_preview(None);
         self.preview_error = None;
         if self.preview_loading {
             self.preview_gen = self.preview_gen.wrapping_add(1);
@@ -221,11 +221,11 @@ impl BatchView {
                 this.preview_request = None;
                 match result {
                     Ok(preview) => {
-                        this.preview = Some(preview);
+                        this.set_preview(Some(preview));
                         this.preview_error = None;
                     }
                     Err(error) => {
-                        this.preview = None;
+                        this.set_preview(None);
                         this.preview_error = Some(error.to_string());
                     }
                 }
@@ -249,6 +249,18 @@ impl BatchView {
                 .as_ref()
                 .map(|request| request.0.clone()),
         )
+    }
+
+    /// Seed a synthetic batch preview directly for virtualization UI tests.
+    #[cfg(feature = "test-support")]
+    pub fn seed_preview_for_test(&mut self, preview: BatchEditPreview, cx: &mut Context<Self>) {
+        self.preview_key = Some(self.preview_inputs());
+        self.preview_loading = false;
+        self.preview_error = None;
+        self.preview_debounce = None;
+        self.preview_request = None;
+        self.set_preview(Some(preview));
+        cx.notify();
     }
 
     #[cfg_attr(

@@ -4,6 +4,7 @@
   "peakMeter.bar.smooth": "Lisse",
   "peakMeter.canvas.a11y": "VU-mètre de crête",
   "peakMeter.channel.all": "Tous les canaux",
+  "peakMeter.channel.midSide": "Mid / Side",
   "peakMeter.channel.monoMix": "Mixage mono",
   "peakMeter.channel.stereoLr": "Stéréo G/D",
   "peakMeter.clip": "Écrêtage",

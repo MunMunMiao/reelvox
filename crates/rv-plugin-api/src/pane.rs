@@ -1,12 +1,14 @@
 //! Shared dock pane layout and input helpers.
 
+use std::ops::Range;
+
 use gpui_kit::base::{LogicalStyledExt, TestSupportExt, TestTextExt};
 use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::scroll::{ScrollableElement, Scrollbar};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, Context, Entity, IntoElement, ParentElement, SharedString, Styled, Subscription, Window,
-    div, px,
+    AnyElement, App, Context, ElementId, Entity, IntoElement, ParentElement, Pixels, SharedString,
+    Styled, Subscription, UniformListScrollHandle, Window, div, px, uniform_list,
 };
 use rv_ui_kit::components::{MonoButtonSize, MonoSegmentedTab, MonoSegmentedTabs};
 use rv_ui_kit::theme::{MonoTheme, metrics};
@@ -40,15 +42,29 @@ pub fn grid_cell(index: usize, columns: u16, cx: &App) -> gpui_kit::Div {
         .text_start(cx)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "virtualized preview table keeps table identity, sticky headings, scroll handle, and row builder explicit"
+)]
 pub fn preview_table<const COLS: usize>(
     id: String,
     caption: String,
     headings: [String; COLS],
-    rows: impl IntoIterator<Item: IntoElement>,
+    row_count: usize,
+    row_height: Pixels,
+    scroll_handle: &UniformListScrollHandle,
+    render_rows: impl Fn(Range<usize>, &mut Window, &mut App) -> Vec<AnyElement> + 'static,
     theme: MonoTheme,
     cx: &App,
 ) -> impl IntoElement {
     let id = SharedString::from(id);
+    let body_h = (row_height * row_count as f32).min(PREVIEW_VIEWPORT_MAX_H);
+    let mut list = uniform_list(
+        (ElementId::from(id.clone()), "scroll"),
+        row_count,
+        render_rows,
+    );
+    list.style().restrict_scroll_to_axis = Some(true);
     div()
         .id(id.clone())
         .test_support()
@@ -57,14 +73,12 @@ pub fn preview_table<const COLS: usize>(
         .min_w(px(0.))
         .child(
             div()
-                .id("viewport")
-                .test_support()
-                .max_h(PREVIEW_VIEWPORT_MAX_H)
+                .flex()
+                .flex_col()
                 .border_1()
                 .rounded(px(theme.radius_sm))
                 .border_color(theme.border)
-                .overflow_y_scrollbar()
-                .id((gpui_kit::ElementId::from(id), "scroll"))
+                .overflow_hidden()
                 .child(
                     div()
                         .id("headings")
@@ -86,7 +100,21 @@ pub fn preview_table<const COLS: usize>(
                                 .child(observed_text(heading))
                         })),
                 )
-                .children(rows),
+                .child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .h(body_h)
+                        .overflow_hidden()
+                        .child(list.track_scroll(scroll_handle).size_full().test_support())
+                        .child(
+                            div().absolute().inset_0().child(
+                                Scrollbar::vertical(scroll_handle)
+                                    .id((ElementId::from(id), "vscroll"))
+                                    .viewport_from_layout(),
+                            ),
+                        ),
+                ),
         )
 }
 
@@ -104,7 +132,8 @@ pub fn pane_shell(
     body: impl IntoElement,
     cx: &App,
 ) -> gpui_kit::Div {
-    let scroll_id = scroll_id.into();
+    let scroll_id: SharedString = scroll_id.into();
+    let scroll_id = gpui_kit::ElementId::from(scroll_id);
     div()
         .size_full()
         .flex()
@@ -153,8 +182,11 @@ pub fn pane_shell(
                 ),
         )
         .child(
+            // `Observed::new` (`.test_support()`) requires a non-empty element id, and
+            // `Scrollable` does not implement `TestSupportExt`; `Scrollable::render`
+            // keeps observation intact under `(scroll_id, "content")`.
             div()
-                .id("viewport")
+                .id((scroll_id.clone(), "content"))
                 .test_support()
                 .flex_1()
                 .min_h(px(0.))
@@ -174,7 +206,6 @@ pub fn dock_segmented_tabs<T: Copy + PartialEq + 'static, const N: usize>(
     options: [(SharedString, String, T); N],
     selected: T,
     theme: MonoTheme,
-    _cx: &App,
     on_select: impl Fn(T, &mut App) + 'static,
 ) -> impl IntoElement {
     let selected_index = options.iter().position(|(_, _, value)| *value == selected);

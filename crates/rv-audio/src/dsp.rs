@@ -183,7 +183,7 @@ impl SmoothedGain {
 
     pub fn set_target(&mut self, target_gain: f32) {
         let clean = sanitize_gain(target_gain);
-        if (clean - self.target).abs() <= 1.0e-7 {
+        if (clean - self.target).abs() <= 1.0e-7 && (clean != 0.0 || self.target == 0.0) {
             return;
         }
         self.target = clean;
@@ -245,12 +245,59 @@ impl SmoothedGain {
             }
         }
     }
+    /// Copies whole interleaved frames from `src` into `dst`, applying the smoothed gain in a
+    /// single allocation-free pass. Fast-bypasses steady unity and zero gains.
+    pub fn apply_copy(&mut self, dst: &mut [f32], src: &[f32], channels: usize) {
+        let channels = channels.max(1);
+        let len = (dst.len().min(src.len()) / channels) * channels;
+        if len == 0 {
+            return;
+        }
+        let dst = &mut dst[..len];
+        let src = &src[..len];
+        if self.is_unity() {
+            dst.copy_from_slice(src);
+            return;
+        }
+        if self.frames_left == 0 {
+            let gain = self.current;
+            if gain == 0.0 {
+                dst.fill(0.0);
+                return;
+            }
+            for (d, &s) in dst.iter_mut().zip(src) {
+                let scaled = if s.is_finite() { s * gain } else { 0.0 };
+                *d = flush_denormal_f32(scaled);
+            }
+            return;
+        }
+        for (dst_frame, src_frame) in dst
+            .chunks_exact_mut(channels)
+            .zip(src.chunks_exact(channels))
+        {
+            let gain = if self.frames_left > 0 {
+                self.current += self.step;
+                self.frames_left -= 1;
+                if self.frames_left == 0 {
+                    self.current = self.target;
+                    self.step = 0.0;
+                }
+                self.current
+            } else {
+                self.current
+            };
+            for (d, &s) in dst_frame.iter_mut().zip(src_frame) {
+                let scaled = if s.is_finite() { s * gain } else { 0.0 };
+                *d = flush_denormal_f32(scaled);
+            }
+        }
+    }
 }
 
 #[inline]
 fn sanitize_gain(gain: f32) -> f32 {
     if gain.is_finite() && gain >= 0.0 {
-        gain
+        flush_denormal_f32(gain)
     } else {
         1.0
     }
@@ -1482,6 +1529,37 @@ mod tests {
         assert!((gain.current() - 0.25).abs() < 1.0e-6);
         assert!(block[0] > 0.95 && block[0] < 1.0);
         assert!((block[block.len() - 1] - 0.25).abs() < 1.0e-6);
+
+        // apply_copy handles subnormal flushing, exact-zero mute snap from tiny gains,
+        // and high channel counts (> 8) without panicking or losing ramp monotonicity.
+        let mut copy_gain = SmoothedGain::new(1.0e-35, 16);
+        assert_eq!(copy_gain.current(), 0.0);
+        copy_gain.set_immediate(5.0e-8);
+        copy_gain.set_target(0.0);
+        assert_eq!(copy_gain.current(), 0.0);
+        assert_eq!(copy_gain.target(), 0.0);
+        assert!(!copy_gain.is_smoothing());
+
+        let src = vec![0.5f32; 32 * 12];
+        let mut dst = vec![99.0f32; 32 * 12];
+        copy_gain.apply_copy(&mut dst, &src, 12);
+        assert!(dst.iter().all(|&sample| sample == 0.0));
+
+        copy_gain.set_immediate(1.0);
+        copy_gain.set_target(0.25);
+        copy_gain.apply_copy(&mut dst, &src, 12);
+        assert!(!copy_gain.is_smoothing());
+        assert!((copy_gain.current() - 0.25).abs() < 1.0e-6);
+        // First 16 frames strictly decrease toward 0.5 * 0.25 = 0.125.
+        for frame in 1..16 {
+            assert!(
+                dst[frame * 12] < dst[(frame - 1) * 12],
+                "frame {frame} not monotonic: {} vs {}",
+                dst[frame * 12],
+                dst[(frame - 1) * 12]
+            );
+        }
+        assert!((dst[31 * 12] - 0.125).abs() < 1.0e-6);
     }
 
     #[test]

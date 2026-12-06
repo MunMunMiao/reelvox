@@ -698,10 +698,12 @@ impl CoverCache {
             } else if let Some(existing_op) = state.in_flight_keys.get(&key).cloned() {
                 Action::WaitSameKey(existing_op)
             } else {
+                // Cross-track hash deduplication requires a full 64-hex BLAKE3 digest; shorter or
+                // non-hex hints safely bypass cross-track dedup.
                 let normalized_hint = cover_hash_hint
                     .map(str::trim)
-                    .filter(|h| h.len() >= 16)
-                    .map(|h| h[..16].to_ascii_lowercase());
+                    .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .map(str::to_ascii_lowercase);
                 if let Some(hint) = &normalized_hint
                     && disk_stamp.is_none()
                     && let Some(hash_op) = state.in_flight_hashes.get(hint).cloned()
@@ -1169,7 +1171,7 @@ fn extract_and_write_cover(
 ) -> Result<Option<ExtractedCover>, AudioCacheError> {
     let (_, outcome) =
         rv_taglib::read_audio_metadata_streaming_cover(audio_path, |slice, raw_mime| {
-            let version = cover_hash(slice)[..16].to_owned();
+            let version = cover_hash(slice);
             let mime = if raw_mime.is_empty() {
                 "application/octet-stream".to_owned()
             } else {
@@ -1197,6 +1199,9 @@ fn parse_cover_meta(meta_path: &Path) -> Result<Option<CoverMeta>, AudioCacheErr
         Ok(parsed) => parsed,
         Err(_) => return Ok(None),
     };
+    // Keep accepting any non-empty version (including legacy 16-hex on-disk entries) so existing
+    // caches remain readable without forcing a re-extraction storm; newly written entries always
+    // emit the full 64-hex BLAKE3 digest.
     if parsed.version.is_empty() || parsed.mime.is_empty() {
         return Ok(None);
     }
@@ -1245,6 +1250,7 @@ fn atomic_replace(tmp: &Path, final_path: &Path, bytes: &[u8]) -> Result<(), Aud
         let mut file = File::create(tmp)?;
         file.write_all(bytes)?;
         file.flush()?;
+        file.sync_data()?;
     }
     if let Err(err) = fs::rename(tmp, final_path) {
         let _ = fs::remove_file(tmp);

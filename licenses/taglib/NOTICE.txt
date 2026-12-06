@@ -17,6 +17,6 @@ The corresponding nested source is:
 
 When redistributing this build, provide the TagLib source at the first commit,
 with utfcpp at the second, and any changes you actually ship. The unmodified
-submodule checkouts, the local CMake settings (crates/taglib/build.rs), and
-the separate wrapper (crates/taglib/cpp/) identify the inputs to this build.
+submodule checkouts, the local CMake settings (crates/rv-taglib/build.rs), and
+the separate wrapper (crates/rv-taglib/native/) identify the inputs to this build.
 The URLs above identify upstream commits, not a Reelvox release site.

@@ -12,12 +12,14 @@ use gpui_kit::{
 };
 use rv_audio::{PlayerStateSnapshot, PlayerStatus};
 use rv_core::Locale;
+use rv_ui_kit::components::TrackSlider;
 use rv_ui_kit::theme::MonoTheme;
 
-use super::unified_footer::{footer_slider, format_clock, time_label};
+use super::unified_footer::{format_clock, time_label};
 
 /// The footer seek bar stops growing past this width on wide windows.
 const PROGRESS_MAX_W: gpui_kit::Pixels = px(540.);
+const SEEK_HOVER_TRACK_H: gpui_kit::Pixels = px(8.);
 
 const ACTIVE_TICK_INTERVAL: Duration = Duration::from_millis(16);
 
@@ -417,22 +419,17 @@ fn subscribe_seek(
 }
 
 impl Render for PlaybackProgressView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(test)]
         {
             self.render_count += 1;
         }
         let _subscription = &self.seek_sub;
         let seek_label = rv_i18n::t(self.locale, "player.seek").to_owned();
-        let seek = footer_slider(
-            "player-seek",
-            &self.seek,
-            seek_label,
-            !self.can_seek,
-            self.compact,
-            window,
-            cx,
-        );
+        let seek = TrackSlider::new("player-seek", &self.seek, seek_label, self.theme)
+            .disabled(!self.can_seek)
+            .flex_1()
+            .hover_track_height(SEEK_HOVER_TRACK_H);
         div()
             .id("player-progress")
             .flex_row_dir(cx)
@@ -574,6 +571,23 @@ mod tests {
         let (window, footer, progress, state) = boot_footer(cx);
         cx.update_window(window, |_, window, cx| window.render_frame(cx))
             .unwrap();
+
+        cx.update_window(window, |_, window, cx| {
+            assert_eq!(
+                window.find("footer-cover-frame").bounds().size,
+                size(px(44.), px(44.))
+            );
+            assert_eq!(
+                window.find("footer-brand-mark").bounds().size,
+                size(px(28.), px(28.))
+            );
+            assert_eq!(
+                window.simulate_next_frame(cx),
+                0,
+                "idle footer must not wake"
+            );
+        })
+        .unwrap();
 
         let footer_notifies = Arc::new(AtomicUsize::new(0));
         let progress_notifies = Arc::new(AtomicUsize::new(0));

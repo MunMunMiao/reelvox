@@ -257,6 +257,17 @@ impl HostServices for WorkbenchHost {
         self.selection.read(cx).active_track_id()
     }
 
+    fn cached_track_title(&self, track_id: i64, cx: &App) -> Option<String> {
+        self.state
+            .upgrade()?
+            .read(cx)
+            .track_by_id(track_id)?
+            .title
+            .as_deref()
+            .filter(|title| !title.trim().is_empty())
+            .map(str::to_owned)
+    }
+
     fn locate_track(&self, track_id: i64, worklist_id: Option<i64>, cx: &mut App) {
         let _ = self.state.update(cx, |state, cx| {
             state.locate_track(track_id, worklist_id, cx)

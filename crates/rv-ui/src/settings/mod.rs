@@ -33,7 +33,7 @@ use rv_ui_kit::components::panel::describe;
 use rv_ui_kit::components::{Crumb, MonoBreadcrumb, MonoButton, MonoButtonVariant};
 use rv_ui_kit::theme::MonoTheme;
 
-use gpui_kit::component::input::{Enter, Escape, Input, InputEvent, InputState, MoveDown, MoveUp};
+use gpui_kit::component::input::{Enter, Escape, InputEvent, InputState, MoveDown, MoveUp};
 use gpui_kit::component::slider::SliderEvent;
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -116,6 +116,10 @@ impl SettingsDialogView {
                 cx,
             )
         });
+        let locale_watch = cx.observe(&locale_select, |_, _, cx| cx.notify());
+        let locale_focus = locale_select.read(cx).focus_handle(cx);
+        let locale_focus_in = cx.on_focus(&locale_focus, window, |_, _, cx| cx.notify());
+        let locale_focus_out = cx.on_blur(&locale_focus, window, |_, _, cx| cx.notify());
         let locale_sub = cx.subscribe(
             &locale_select,
             |this,
@@ -194,7 +198,16 @@ impl SettingsDialogView {
             playback,
             about: about::AboutPane::new(),
             plugin_pages: Vec::new(),
-            _subs: vec![search_sub, volume_sub, watch, restore_focus, locale_sub],
+            _subs: vec![
+                search_sub,
+                volume_sub,
+                watch,
+                restore_focus,
+                locale_sub,
+                locale_watch,
+                locale_focus_in,
+                locale_focus_out,
+            ],
         }
     }
 
@@ -554,7 +567,6 @@ impl SettingsDialogView {
             .p_0()
             .gap_0()
             .flex_row_dir(cx)
-            .shadow_2xl()
             .overflow_hidden()
             .child(
                 div()
@@ -608,17 +620,19 @@ impl SettingsDialogView {
                                     _ => None,
                                 },
                                 |body, error| {
-                                    body.child(retry_banner(
-                                        "settings-read-error",
-                                        self.state.read(cx).t("settings.title"),
-                                        error,
-                                        self.state.read(cx).t("settings.retry"),
-                                        &theme,
-                                        cx,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.read_settings(cx);
-                                            cx.notify();
-                                        }),
+                                    body.child(div().px(rv_ui_kit::theme::metrics::SPACE_24).child(
+                                        retry_banner(
+                                            "settings-read-error",
+                                            self.state.read(cx).t("settings.title"),
+                                            error,
+                                            self.state.read(cx).t("settings.retry"),
+                                            &theme,
+                                            cx,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.read_settings(cx);
+                                                cx.notify();
+                                            }),
+                                        ),
                                     ))
                                 },
                             )

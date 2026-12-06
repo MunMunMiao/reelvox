@@ -82,6 +82,7 @@
   "mcp.form.oauth.clientSecret.placeholder": "선택 사항",
   "mcp.import.error.objectRequired": "{field}는 JSON 객체여야 합니다.",
   "mcp.import.error.headerNotString": "헤더 {name}은 문자열이어야 합니다.",
+  "mcp.import.error.headerValueInvalid": "헤더 {name} 값에 잘못된 문자가 포함되어 있습니다.",
   "mcp.import.error.toolPolicyNotBoolean": "toolPolicy.{name}은 불리언이어야 합니다.",
   "mcp.import.error.unknownAuthKind": "알 수 없는 authKind입니다.",
   "mcp.import.error.invalidJson": "잘못된 JSON",

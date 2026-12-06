@@ -20,7 +20,6 @@ use std::time::Instant;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::time::Duration;
 
-use gpui_kit::assets::AllAssets;
 use gpui_kit::base::TestSupportExt;
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -48,6 +47,7 @@ use rv_ui::settings::SettingsDialogView;
 use rv_ui::state::{SettingsTab, WorkbenchState};
 use rv_ui::test_support::{create_plugin_pane, plugin_host, write_wav};
 use rv_ui::{AppRootView, actions};
+use rv_ui_kit::assets::ReelvoxAssets;
 use rv_ui_kit::theme;
 use serde_json::json;
 
@@ -1326,7 +1326,7 @@ fn run_headless_snap(
 ) {
     let mut cx = gpui_kit::HeadlessAppContext::with_platform(
         gpui_kit::platform::current_platform(true).text_system(),
-        Arc::new(AllAssets),
+        Arc::new(ReelvoxAssets),
         gpui_kit::platform::current_headless_renderer,
     );
     let handle = cx.update(|cx| {
@@ -1483,7 +1483,7 @@ fn main() {
         return;
     }
 
-    let desktop = gpui_kit::application().with_assets(AllAssets);
+    let desktop = gpui_kit::application().with_assets(ReelvoxAssets);
     desktop.run(move |cx| {
         gpui_kit::init(cx);
         rv_ui::init_devtools(cx);

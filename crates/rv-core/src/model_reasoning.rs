@@ -499,6 +499,7 @@ const OPENAI_REASONING_BY_MODEL: &[(&str, &[ReasoningEffort])] = &[
     ),
 ];
 const GEMINI_REASONING_BY_MODEL: &[(&str, &[ReasoningEffort])] = &[
+    ("gemini-4-argon", &[]),
     (
         "gemini-3.8-flash",
         &[
@@ -770,6 +771,20 @@ fn resolve_ollama(model: &str) -> &'static [ReasoningEffort] {
         return &[];
     }
     UNLISTED_OLLAMA
+}
+
+/// Whether `model` is in the supported Anthropic model catalog (exact match).
+pub fn is_known_anthropic_model(model: &str) -> bool {
+    ANTHROPIC_REASONING_BY_MODEL
+        .iter()
+        .any(|(name, _)| *name == model)
+}
+
+/// Whether `model` is in the supported Gemini model catalog (exact match).
+pub fn is_known_gemini_model(model: &str) -> bool {
+    GEMINI_REASONING_BY_MODEL
+        .iter()
+        .any(|(name, _)| *name == model)
 }
 
 pub fn resolve_supported_reasoning_efforts(
@@ -1067,7 +1082,25 @@ mod tests {
         );
         assert_eq!(ANTHROPIC_REASONING_BY_MODEL.len(), 14);
         assert_eq!(OPENAI_REASONING_BY_MODEL.len(), 37);
-        assert_eq!(GEMINI_REASONING_BY_MODEL.len(), 12);
+        assert_eq!(GEMINI_REASONING_BY_MODEL.len(), 13);
+        assert_eq!(
+            GEMINI_REASONING_BY_MODEL
+                .iter()
+                .filter(|(_, efforts)| !efforts.is_empty())
+                .count(),
+            12
+        );
+        assert!(is_known_anthropic_model("claude-opus-4-6"));
+        assert!(!is_known_anthropic_model(" claude-opus-4-6 "));
+        assert!(!is_known_anthropic_model("claude-3-5-sonnet-latest"));
+        assert!(is_known_gemini_model("gemini-4-argon"));
+        assert!(efforts(ProviderKind::Gemini, "gemini-4-argon").is_empty());
+        assert_eq!(
+            resolve_default_reasoning_effort(ProviderKind::Gemini, "gemini-4-argon"),
+            None
+        );
+        assert!(!is_known_gemini_model("gemini-2.0-flash"));
+        assert!(!is_known_gemini_model(" gemini-2.5-flash "));
         assert_eq!(OLLAMA_EXACT_REASONING_BY_MODEL.len(), 3);
         assert_eq!(OLLAMA_REASONING_BY_FAMILY.len(), 3);
         assert_eq!(OLLAMA_NON_REASONING_FAMILIES.len(), 60);

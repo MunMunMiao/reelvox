@@ -198,11 +198,7 @@ impl WorkbenchState {
     }
 
     pub fn reset_columns(&mut self, cx: &mut Context<Self>) {
-        let mut library = self.settings.library.clone();
-        library.columns = rv_core::CORE_COLUMN_IDS.to_vec();
-        library.column_widths.clear();
-        library.column_weights.clear();
-        library.auto_size_columns = false;
+        let library = rv_core::AppSettings::default().library;
         self.write_patch(
             SettingsPatch {
                 library: Some(Some(library)),

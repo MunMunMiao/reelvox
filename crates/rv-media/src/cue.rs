@@ -1,6 +1,6 @@
 //! CUE sheet decode, parse, safe path resolution, and lossless text rewrite.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -360,13 +360,21 @@ pub(crate) async fn parse_cue_sheet_with_cache(
     cue_path: &Path,
     cached_backing: Option<&HashMap<String, CachedBackingAudio>>,
 ) -> Result<CueSheet, CueError> {
-    let canonical_cue = validate_cue_file_path(cue_path)?;
+    let cue_path_owned = cue_path.to_path_buf();
+    let (canonical_cue, raw_bytes) = tokio::task::spawn_blocking(move || {
+        let canonical_cue = validate_cue_file_path(&cue_path_owned)?;
+        let raw_bytes = read_regular_file(&canonical_cue)
+            .map_err(|error| access_error(&canonical_cue, &error))?;
+        Ok::<_, CueError>((canonical_cue, raw_bytes))
+    })
+    .await
+    .map_err(|error| {
+        CueError::new(CueErrorCode::Io, format!("CUE read worker failed: {error}"))
+    })??;
     // The parent of a canonical path is already canonical; no second realpath is needed.
     let cue_dir = canonical_cue
         .parent()
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
-    let raw_bytes =
-        read_regular_file(&canonical_cue).map_err(|error| access_error(&canonical_cue, &error))?;
     let decoded = decode_cue_buffer(&raw_bytes)?;
     let normalized = split_logical_lines(&decoded.text);
 
@@ -491,12 +499,8 @@ pub(crate) async fn parse_cue_sheet_with_cache(
         ));
     }
 
-    let mut meta_cache: HashMap<String, BackingMeta> = HashMap::new();
-    let mut ordered_backing_paths = Vec::new();
-    // Every TRACK under one FILE shares its reference: resolve (canonicalize) each distinct
-    // reference once instead of once per track.
-    let mut resolved_refs: HashMap<&str, String> = HashMap::new();
-    let mut track_backing_keys = Vec::with_capacity(raw_tracks.len());
+    let mut distinct_refs = Vec::new();
+    let mut seen_refs: HashSet<&str> = HashSet::new();
     for raw_track in &raw_tracks {
         if raw_track.index01_ms.is_none() {
             return Err(CueError::new(
@@ -504,21 +508,60 @@ pub(crate) async fn parse_cue_sheet_with_cache(
                 format!("Track {} is missing INDEX 01", raw_track.track_no),
             ));
         }
-        let key = match resolved_refs.get(raw_track.backing_rel_path.as_str()) {
-            Some(key) => key.clone(),
-            None => {
-                let resolved = resolve_safe_backing_path(&cue_dir, &raw_track.backing_rel_path)?;
-                let key = path_to_string(&resolved);
-                if !meta_cache.contains_key(&key) {
-                    let meta = read_backing_audio_meta(&resolved, cached_backing).await?;
-                    meta_cache.insert(key.clone(), meta);
-                    ordered_backing_paths.push(key.clone());
-                }
-                resolved_refs.insert(&raw_track.backing_rel_path, key.clone());
-                key
-            }
-        };
-        track_backing_keys.push(key);
+        if seen_refs.insert(raw_track.backing_rel_path.as_str()) {
+            distinct_refs.push(raw_track.backing_rel_path.clone());
+        }
+    }
+    drop(seen_refs);
+
+    // Every TRACK under one FILE shares its reference: resolve (canonicalize) and stat each
+    // distinct reference once on the blocking pool instead of stalling a Tokio worker.
+    let resolved_backing = tokio::task::spawn_blocking(move || {
+        let mut out = Vec::with_capacity(distinct_refs.len());
+        for rel in distinct_refs {
+            let resolved = resolve_safe_backing_path(&cue_dir, &rel)?;
+            let stat = fs::symlink_metadata(&resolved)
+                .and_then(require_regular_file)
+                .map_err(|error| {
+                    CueError::new(
+                        CueErrorCode::Io,
+                        format!(
+                            "Cannot stat CUE backing file ({}): {error}",
+                            path_to_string(&resolved)
+                        ),
+                    )
+                })?;
+            let size = i64::try_from(stat.len()).unwrap_or(i64::MAX);
+            let mtime = crate::support::mtime_unix_secs(&stat);
+            out.push((rel, resolved, size, mtime));
+        }
+        Ok::<_, CueError>(out)
+    })
+    .await
+    .map_err(|error| {
+        CueError::new(
+            CueErrorCode::Io,
+            format!("CUE backing resolve worker failed: {error}"),
+        )
+    })??;
+
+    let mut meta_cache: HashMap<String, BackingMeta> = HashMap::new();
+    let mut ordered_backing_paths = Vec::new();
+    let mut resolved_refs: HashMap<String, String> = HashMap::with_capacity(resolved_backing.len());
+    for (rel, resolved, size, mtime) in resolved_backing {
+        let key = path_to_string(&resolved);
+        if !meta_cache.contains_key(&key) {
+            let meta = read_backing_audio_meta(&resolved, size, mtime, cached_backing).await?;
+            meta_cache.insert(key.clone(), meta);
+            ordered_backing_paths.push(key.clone());
+        }
+        resolved_refs.insert(rel, key);
+    }
+    let mut track_backing_keys = Vec::with_capacity(raw_tracks.len());
+    for raw_track in &raw_tracks {
+        if let Some(key) = resolved_refs.get(&raw_track.backing_rel_path) {
+            track_backing_keys.push(key.clone());
+        }
     }
     drop(resolved_refs);
 
@@ -1176,21 +1219,10 @@ fn access_error(path: &Path, error: &std::io::Error) -> CueError {
 
 async fn read_backing_audio_meta(
     backing_path: &Path,
+    size: i64,
+    mtime: i64,
     cached_backing: Option<&HashMap<String, CachedBackingAudio>>,
 ) -> Result<BackingMeta, CueError> {
-    let stat = fs::symlink_metadata(backing_path)
-        .and_then(require_regular_file)
-        .map_err(|error| {
-            CueError::new(
-                CueErrorCode::Io,
-                format!(
-                    "Cannot stat CUE backing file ({}): {error}",
-                    path_to_string(backing_path)
-                ),
-            )
-        })?;
-    let size = i64::try_from(stat.len()).unwrap_or(i64::MAX);
-    let mtime = crate::support::mtime_unix_secs(&stat);
     let path_key = path_to_string(backing_path);
     if let Some(cached) = cached_backing.and_then(|map| map.get(&path_key))
         && cached.size == size

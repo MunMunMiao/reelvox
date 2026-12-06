@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Reelvox
+Comment=Native desktop audio library manager, tag editor, player, and batch transcoder
+Exec=reelvox %F
+Icon=dev.reelvox.desktop
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+StartupNotify=true
+StartupWMClass=dev.reelvox.desktop

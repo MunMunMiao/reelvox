@@ -1,23 +1,25 @@
 //! Folder, file, and CUE import dialog.
 
 use crate::state::{ImportDialogMode, Modal, WorkbenchState};
-use gpui_kit::base::{Disableable, LogicalStyledExt, Selectable, TestSupportExt};
+use gpui_kit::base::{Disableable, LogicalStyledExt, TestSupportExt};
+use gpui_kit::component::Sizable as _;
 use gpui_kit::component::dialog::DialogFooter;
-use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
-use gpui_kit::component::switch::Switch;
+use gpui_kit::component::input::{InputEvent, TextareaState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     Context, Entity, Focusable, IntoElement, ParentElement, Render, SharedString, Styled,
     Subscription, Window, div, px,
 };
+use rv_ui_kit::components::MonoSwitch;
 use rv_ui_kit::components::badges::{AlertBanner, AlertTone};
 use rv_ui_kit::components::modal_dialog::ModalDialog;
+use rv_ui_kit::components::{FieldLabel, MonoTextarea};
 use rv_ui_kit::components::{MonoButton, MonoButtonSize, MonoButtonVariant};
 use rv_ui_kit::theme::metrics;
 
 /// Import dialog width and the height of its multi-line paths field (about four lines).
 const DIALOG_WIDTH: gpui_kit::Pixels = px(520.);
-const PATHS_INPUT_H: gpui_kit::Pixels = px(72.);
+const PATHS_INPUT_H: gpui_kit::Pixels = px(88.);
 
 /// Modal path importer. The native picker stays off unless production enables it.
 #[derive(Debug)]
@@ -166,6 +168,7 @@ impl Render for ImportPathDialog {
             .child(
                 div()
                     .id("import-dialog-body")
+                    .p_1()
                     .flex()
                     .flex_col()
                     .gap_3()
@@ -180,15 +183,9 @@ impl Render for ImportPathDialog {
                                 SharedString::from(format!("import-worklist-{id}")),
                                 worklist.name.clone(),
                             )
-                            .variant(if selected {
-                                MonoButtonVariant::Secondary
-                            } else {
-                                MonoButtonVariant::Ghost
-                            })
                             .size(MonoButtonSize::Xs)
-                            .build(&theme, cx)
-                            .selected(selected)
-                            .toggled(selected)
+                            .active_toggle(selected)
+                            .build_base(&theme)
                             .disabled(scanning)
                             .on_click(move |_event, _window, cx| {
                                 if state.read(cx).import_dialog().scanning {
@@ -206,7 +203,7 @@ impl Render for ImportPathDialog {
                             .items_center()
                             .gap_2()
                             .child(
-                                Switch::new("import-full-rescan-switch")
+                                MonoSwitch::new("import-full-rescan-switch", theme)
                                     .disabled(scanning)
                                     .checked(dialog.full_rescan)
                                     .label(SharedString::from(rescan_label))
@@ -224,27 +221,22 @@ impl Render for ImportPathDialog {
                                     }),
                             ),
                     )
+                    .child(FieldLabel::new(field_label.clone(), theme))
                     .child(
-                        div()
-                            .text_size(metrics::FONT_SIZE_SM)
-                            .text_color(theme.fg_2)
-                            .text_start(cx)
-                            .child(field_label.clone()),
-                    )
-                    .child(
-                        Textarea::new(&self.paths)
-                            .h(PATHS_INPUT_H)
+                        MonoTextarea::new(&self.paths, theme)
+                            .height(PATHS_INPUT_H)
                             .font_family(rv_ui_kit::theme::mono_font_family(cx))
                             .text_left()
-                            .when(dialog.error.is_some(), |this| this.border_color(theme.err))
+                            .error(dialog.error.is_some())
                             .disabled(scanning)
-                            .accessibility_id("import-paths")
+                            .id("import-paths")
                             .aria_label(SharedString::from(field_label)),
                     )
                     .when(scanning, |this| {
                         this.child(
                             div()
                                 .id("import-scanning")
+                                .role(gpui_kit::Role::Status)
                                 .test_support()
                                 .flex_row_dir(cx)
                                 .items_center()
@@ -252,6 +244,7 @@ impl Render for ImportPathDialog {
                                 .text_size(metrics::FONT_SIZE_SM)
                                 .text_color(theme.fg_2)
                                 .aria_label(scanning_label.clone())
+                                .child(gpui_kit::component::spinner::Spinner::new().xsmall())
                                 .child(loading),
                         )
                     })

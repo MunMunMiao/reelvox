@@ -129,7 +129,7 @@ impl RenderOnce for ToastStack {
                         .rounded(px(theme.radius_lg))
                         .bg(theme.bg_elev)
                         .border_1()
-                        .border_color(theme.border)
+                        .border_color(theme.border_strong)
                         .shadow(crate::theme::mono_popover_shadow(&theme))
                         .text_color(theme.fg)
                         .text_size(metrics::FONT_SIZE_SM)

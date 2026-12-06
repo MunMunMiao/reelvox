@@ -81,7 +81,9 @@ pub(super) fn render_track_row(paint: RowPaint<'_>, app: &gpui_kit::App) -> AnyE
         .bg(selection::row_background(
             selected, current, located, index, theme,
         ))
-        .hover(|style| style.bg(theme.bg_hover))
+        .when(!selected && !current && !located, |line| {
+            line.hover(|style| style.bg(theme.bg_hover))
+        })
         .role(Role::Row)
         .when(roving, |row| row.track_focus(&focus).tab_stop(true))
         .aria_selected(selected)
@@ -176,7 +178,6 @@ pub(super) fn render_track_row(paint: RowPaint<'_>, app: &gpui_kit::App) -> AnyE
                 cached,
                 locale,
                 rtl,
-                current,
                 theme,
                 state: state.clone(),
                 view: view.clone(),
@@ -198,7 +199,7 @@ pub(super) fn render_track_row(paint: RowPaint<'_>, app: &gpui_kit::App) -> AnyE
                 .absolute()
                 .inset_0()
                 .border_1()
-                .border_color(theme.border_strong)
+                .border_color(theme.focus)
                 .test_support(),
         );
     }
@@ -255,10 +256,11 @@ impl gpui_kit::RenderOnce for IndexCell {
             .clone();
         // Focus refreshes rendering for Tab, pointer, and accessibility transfers alike.
         let focused = focus.is_focused(window);
+        let keyboard_focused = focused && window.last_input_was_keyboard();
         if focused {
             view.update(cx, |this, cx| this.set_focused_track(track_id, window, cx));
         }
-        let show_transport = show_transport || focused;
+        let show_transport = show_transport || keyboard_focused;
         div()
             .id(index_id)
             .role(Role::Cell)
@@ -294,7 +296,7 @@ impl gpui_kit::RenderOnce for IndexCell {
                     .justify_center()
                     .opacity(if show_transport { 1.0 } else { 0.0 })
                     .focus_visible(|style| style.opacity(1.0))
-                    .text_color(if pause && focused {
+                    .text_color(if pause && keyboard_focused {
                         theme.accent
                     } else if show_transport {
                         theme.fg
@@ -305,7 +307,7 @@ impl gpui_kit::RenderOnce for IndexCell {
                         let group = row_group.clone();
                         button.group_hover(group, |style| style.opacity(1.0).text_color(theme.fg))
                     })
-                    .when(pause && !focused, |button| {
+                    .when(pause && !keyboard_focused, |button| {
                         let group = row_group.clone();
                         button.group_hover(group, |style| style.text_color(theme.accent))
                     })
@@ -335,7 +337,7 @@ impl gpui_kit::RenderOnce for IndexCell {
                             play_or_toggle_track_by_id(state, track_id, cx);
                         });
                     })
-                    .child(if pause && focused {
+                    .child(if pause && keyboard_focused {
                         Icon::new(IconName::Pause)
                             .size(metrics::ICON_SIZE_SM)
                             .into_any_element()

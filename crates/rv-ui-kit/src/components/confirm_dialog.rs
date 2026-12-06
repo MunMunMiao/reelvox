@@ -55,7 +55,6 @@ impl RenderOnce for ConfirmDialog {
             .open(self.open)
             .accessibility_label(self.title.clone())
             .close_on_backdrop_press(false)
-            .radius(theme.radius_md)
             .initial_focus(cancel_focus.clone())
             .header(ModalHeader::new(self.title, theme).description(self.description))
             .on_close({
@@ -66,16 +65,16 @@ impl RenderOnce for ConfirmDialog {
                 DialogFooter::new()
                     .child(
                         MonoButton::new(self.cancel_id, self.cancel_label)
-                            .size(MonoButtonSize::Md)
-                            .build(&theme, cx)
+                            .size(MonoButtonSize::Sm)
+                            .build_base(&theme)
                             .track_focus(&cancel_focus)
                             .on_click(move |_, window, cx| on_cancel(window, cx)),
                     )
                     .child(
                         MonoButton::new(self.confirm_id, self.confirm_label)
                             .variant(self.confirm_variant)
-                            .size(MonoButtonSize::Md)
-                            .build(&theme, cx)
+                            .size(MonoButtonSize::Sm)
+                            .build_base(&theme)
                             .on_click(move |_, window, cx| on_confirm(window, cx)),
                     ),
             )

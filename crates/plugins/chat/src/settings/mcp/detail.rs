@@ -1,4 +1,6 @@
 //! MCP server detail card, edit form, tool toggles, and JSON import modal.
+use rv_ui_kit::components::MonoSwitch;
+use rv_ui_kit::components::MonoTextarea;
 use rv_ui_kit::components::{FieldLabel, InlineConfirm, MonoButton, Panel};
 
 use super::*;
@@ -201,14 +203,17 @@ pub(super) fn server_detail(
             ))
             .items_center()
             .child(
-                Switch::new(SharedString::from(format!("mcp-detail-enabled-{id}")))
-                    .checked(enabled)
-                    .disabled(busy)
-                    .label(text("mcp.form.enabled.label"))
-                    .accessibility_label(text("mcp.enabled.toggle"))
-                    .on_click(cx.listener(move |this, checked, _window, cx| {
-                        set_enabled(this, id, *checked, cx);
-                    })),
+                MonoSwitch::new(
+                    SharedString::from(format!("mcp-detail-enabled-{id}")),
+                    *theme,
+                )
+                .checked(enabled)
+                .disabled(busy)
+                .label(text("mcp.form.enabled.label"))
+                .accessibility_label(text("mcp.enabled.toggle"))
+                .on_click(cx.listener(move |this, checked, _window, cx| {
+                    set_enabled(this, id, *checked, cx);
+                })),
             )
             .into_any_element(),
     );
@@ -429,7 +434,7 @@ fn edit_form(
         .child(FieldLabel::new(text("mcp.form.auth.label"), *theme).id("mcp-form-auth-label"))
         .child(auth_chips(auth, theme, text, cx))
         .child(
-            Switch::new("mcp-edit-insecure")
+            MonoSwitch::new("mcp-edit-insecure", *theme)
                 .checked(allow)
                 .label(text("mcp.form.allowInsecureHttp"))
                 .on_click(cx.listener(|this, checked, _window, cx| {
@@ -619,6 +624,8 @@ fn tools_block(
                                 .p_2()
                                 .rounded(px(theme.radius_md))
                                 .bg(theme.surface_code)
+                                .font_family(rv_ui_kit::theme::mono_font_family(cx))
+                                .text_color(theme.fg_2)
                                 .border_1()
                                 .border_color(theme.border)
                                 .text_size(metrics::FONT_SIZE_XS)
@@ -640,10 +647,13 @@ fn tools_block(
                         .gap_2()
                         .child(disclosure)
                         .child(
-                            Switch::new(SharedString::from(format!(
-                                "mcp-tool-{id}-{}",
-                                entity_id_suffix(&qualified)
-                            )))
+                            MonoSwitch::new(
+                                SharedString::from(format!(
+                                    "mcp-tool-{id}-{}",
+                                    entity_id_suffix(&qualified)
+                                )),
+                                *theme,
+                            )
                             .checked(enabled)
                             .disabled(!view.mcp.tools_editable(id, cx))
                             .accessibility_label(qualified)
@@ -659,39 +669,6 @@ fn tools_block(
         })
         .test_support()
         .into_any_element()
-}
-
-fn set_tool_enabled(
-    view: &mut McpPage,
-    id: i64,
-    tool: &str,
-    enabled: bool,
-    cx: &mut Context<McpPage>,
-) {
-    if view.mcp.selected != Some(id) || !view.mcp.tools_editable(id, cx) {
-        return;
-    }
-    let app = view.host.services().app(cx);
-    match app.mcp_list() {
-        Ok(servers) => {
-            if let Some(server) = servers.into_iter().find(|server| server.id == id) {
-                let mut policy = server.tool_policy;
-                policy.insert(tool.to_owned(), enabled);
-                update_server(
-                    view,
-                    UpdateMcpServerInput {
-                        tool_policy: Some(policy),
-                        ..empty_update(id)
-                    },
-                    cx,
-                );
-                return;
-            }
-            view.mcp.card_error = Some(view.host.t("mcp.error.not-found", cx));
-        }
-        Err(error) => view.mcp.card_error = Some(error.to_string()),
-    }
-    cx.notify();
 }
 
 pub(in crate::settings) fn import_modal(
@@ -780,11 +757,10 @@ pub(in crate::settings) fn import_modal(
         )
         .p_3()
         .gap_2()
-        .border_color(theme.border)
-        .shadow_2xl()
         .child(
             div()
                 .id("mcp-import-body")
+                .p_1()
                 .flex()
                 .flex_col()
                 .gap_2()
@@ -817,10 +793,10 @@ pub(in crate::settings) fn import_modal(
                         .id("mcp-import-textarea")
                         .aria_label(title)
                         .child(
-                            Textarea::new(&import_text)
-                                .accessibility_id("mcp-import-json-input")
+                            MonoTextarea::new(&import_text, *theme)
+                                .id("mcp-import-json-input")
                                 .aria_label(import_title(locale))
-                                .h(IMPORT_JSON_INPUT_H),
+                                .height(IMPORT_JSON_INPUT_H),
                         )
                         .test_support(),
                 )

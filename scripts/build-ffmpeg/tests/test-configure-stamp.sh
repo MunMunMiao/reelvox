@@ -34,6 +34,7 @@ set -uo pipefail
 HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 BUILD_SRC="$HERE/../build.sh"
 VERSIONS_SRC="$HERE/../versions.env"
+COMPONENTS_SRC="$HERE/../components.env"
 
 FAILED=0
 fail() { FAILED=$((FAILED + 1)); printf 'FAIL  %s\n' "$*" >&2; }
@@ -41,6 +42,7 @@ pass() { printf 'ok    %s\n' "$*"; }
 
 [ -f "$BUILD_SRC" ] || { printf 'error: missing %s\n' "$BUILD_SRC" >&2; exit 2; }
 [ -f "$VERSIONS_SRC" ] || { printf 'error: missing %s\n' "$VERSIONS_SRC" >&2; exit 2; }
+[ -f "$COMPONENTS_SRC" ] || { printf 'error: missing %s\n' "$COMPONENTS_SRC" >&2; exit 2; }
 
 TREE=$(mktemp -d "${TMPDIR:-/tmp}/rv-configure-stamp.XXXXXX")
 trap 'rm -rf "$TREE"' EXIT
@@ -51,6 +53,7 @@ SCRIPT_DIR_T="$TREE/repo/scripts/build-ffmpeg"
 mkdir -p "$FAKE_BIN" "$STATE" "$SCRIPT_DIR_T"
 cp "$BUILD_SRC" "$SCRIPT_DIR_T/build.sh"
 cp "$VERSIONS_SRC" "$SCRIPT_DIR_T/versions.env"
+cp "$COMPONENTS_SRC" "$SCRIPT_DIR_T/components.env"
 chmod 755 "$SCRIPT_DIR_T/build.sh"
 
 # --- fake toolchain --------------------------------------------------------

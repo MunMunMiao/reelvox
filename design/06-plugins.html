@@ -1,0 +1,569 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <title>06 九大内置插件视觉规范 — Reelvox Design System</title>
+  <link rel="stylesheet" href="tokens.css">
+  <script src="shell.js"></script>
+  <style>
+    .plugin-card {
+      background: var(--bg-panel);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+    .plugin-head {
+      height: 36px;
+      padding-inline: 12px;
+      background: var(--bg-chrome);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .plugin-title {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: var(--font-sm);
+      font-weight: 600;
+      color: var(--fg);
+    }
+    .plugin-body {
+      padding: 14px;
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    /* Lyrics Sync Line */
+    .lyric-line {
+      padding: 5px 10px;
+      border-inline-start: 2px solid transparent;
+      color: var(--fg-3);
+      font-size: 13px;
+      border-radius: 0 var(--radius-xs) var(--radius-xs) 0;
+    }
+    .lyric-line.active {
+      border-inline-start-color: var(--accent);
+      background: var(--accent-soft);
+      color: var(--fg);
+      font-weight: 600;
+    }
+
+    /* Peak Meter Horizontal Bars */
+    .peak-track {
+      position: relative;
+      height: 18px;
+      border-radius: var(--radius-xs);
+      background: var(--bg-subtle);
+      border: 1px solid var(--border);
+      overflow: hidden;
+    }
+    .peak-bar {
+      height: 100%;
+      background: linear-gradient(90deg, var(--ok) 0%, var(--ok) 70%, var(--warn) 86%, var(--err) 100%);
+    }
+    .peak-cap {
+      position: absolute;
+      top: 0; bottom: 0;
+      width: 2px;
+      background: var(--accent);
+    }
+
+    /* Audio Plot Canvas */
+    .plot-box {
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      overflow: hidden;
+      background: var(--bg);
+    }
+    .plot-canvas {
+      display: block;
+      width: 100%;
+      height: 180px;
+    }
+    .probe-bar {
+      min-height: 22px;
+      padding: 2px 10px;
+      border-top: 1px solid var(--border);
+      background: var(--bg-chrome);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      white-space: nowrap;
+      overflow: hidden;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--fg-2);
+    }
+
+    /* Transcode Preset Grid */
+    .preset-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
+      gap: 6px;
+    }
+    .preset-card {
+      padding: 8px 10px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--bg);
+      cursor: pointer;
+      text-align: start;
+    }
+    .preset-card.active {
+      border-color: var(--accent-border);
+      background: var(--accent-soft);
+    }
+    .preset-card strong { display: block; font-size: 12px; color: var(--fg); }
+    .preset-card span { font-size: 11px; color: var(--fg-3); }
+  </style>
+</head>
+<body>
+  <div id="doc-header"></div>
+
+  <main class="doc-main">
+    <div class="doc-hero">
+      <div>
+        <div class="doc-kicker">06 · Built-in Plugins Visual Spec (9 Crates)</div>
+        <h1 class="doc-h1">九大内置插件完整界面规范</h1>
+        <p class="doc-lead">
+          所有内置插件位于 <span class="doc-code">crates/plugins/*</span>（Tier 6），统一通过 <span class="doc-code">rv-plugin-api</span> 与 <span class="doc-code">rv-ui-kit</span> 构建，共享同一套设计令牌与面板壳体，同时在频谱、示波器与声谱图上落实明暗安全可读性。
+        </p>
+      </div>
+      <div class="doc-row">
+        <span class="rv-badge ok"><span class="rv-dot"></span>9 / 9 已对齐主题</span>
+        <span class="rv-badge neutral mono">Tier 6 · rv-plugin-*</span>
+      </div>
+    </div>
+
+    <!-- Group A: Library & Editing Plugins (5) -->
+    <section class="doc-section">
+      <div class="doc-section-head">
+        <h2 class="doc-h2">6.1 曲库管理、AI 与歌词插件（5 个）</h2>
+        <span class="doc-source">chat · properties · transcode · lyrics · cover-viewer</span>
+      </div>
+
+      <div class="doc-grid cols-2">
+        <!-- 1. AI Chat -->
+        <article class="plugin-card">
+          <div class="plugin-head">
+            <span class="plugin-title"><span data-rv-icon="sparkles" data-size="13"></span>1. AI 聊天 (rv-plugin-chat)</span>
+            <span class="rv-badge neutral mono">13.5px Reading</span>
+          </div>
+          <div class="plugin-body">
+            <div style="align-self:flex-end;background:var(--surface-bubble);border:1px solid var(--border);border-radius:var(--radius-md);padding:7px 10px;font-size:12px">
+              把选中曲目的「专辑艺术家」统一为周杰伦
+            </div>
+            <div style="background:var(--surface-code);border:1px solid var(--border);border-radius:var(--radius-md);padding:8px 10px;font-size:11.5px;color:var(--fg-2)">
+              <div class="flex justify-between items-center">
+                <strong style="color:var(--fg)">update_track_tags</strong>
+                <span class="rv-badge ok">已应用 4 项</span>
+              </div>
+              <div class="mono" style="margin-top:4px;font-size:11px;color:var(--fg-3)">field="albumArtist" value="周杰伦" journal_id=42</div>
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;padding:5px 6px 5px 10px;border:1px solid var(--input-border);border-radius:var(--radius-md);background:var(--input-fill)">
+              <input type="text" placeholder="输入指令…" style="flex:1;border:0;background:transparent;font-size:12px;outline:none">
+              <button class="rv-btn accent xs icon-only" type="button" aria-label="发送"><span data-rv-icon="arrow-up" data-size="12"></span></button>
+            </div>
+          </div>
+        </article>
+
+        <!-- 2. Track Properties -->
+        <article class="plugin-card">
+          <div class="plugin-head">
+            <span class="plugin-title"><span data-rv-icon="sliders" data-size="13"></span>2. 曲目属性 (rv-plugin-properties)</span>
+            <div class="rv-segmented xs" role="tablist" data-auto="true" id="prop-mode-tabs">
+              <button role="tab" aria-selected="true" data-value="single">单曲编辑</button>
+              <button role="tab" aria-selected="false" data-value="batch">批量规则</button>
+            </div>
+          </div>
+          <div class="plugin-body">
+            <div id="prop-single-pane" class="flex gap-12">
+              <div class="rv-cover rv-cover-art-2" style="width:92px;height:92px;border-radius:var(--radius-md)">
+                <div style="width:42px;height:42px" data-rv-brand="mark" data-spin="false"></div>
+              </div>
+              <div class="flex-col gap-6" style="flex:1">
+                <div class="rv-input-wrap sm"><input type="text" value="富士山下"></div>
+                <div class="rv-input-wrap sm"><input type="text" value="陈奕迅 · What's Going On...?"></div>
+                <div class="flex justify-between items-center">
+                  <span class="rv-badge neutral mono">FLAC 24/96 · 2841 kbps</span>
+                  <button class="rv-btn primary xs" type="button">保存</button>
+                </div>
+              </div>
+            </div>
+            <div id="prop-batch-pane" hidden class="flex-col gap-8">
+              <div class="flex gap-6 items-center">
+                <div class="rv-input-wrap sm" style="flex:1;min-width:0"><input type="text" value="\(Live\)$" class="mono" placeholder="正则匹配"></div>
+                <div class="rv-input-wrap sm" style="flex:1;min-width:0"><input type="text" value="[Live]" class="mono" placeholder="替换为"></div>
+                <button class="rv-btn primary xs" type="button">应用 (6)</button>
+              </div>
+              <div class="mono" style="font-size:11px;padding:6px 8px;border-radius:var(--radius-xs);background:var(--surface-code);border:1px solid var(--border)">
+                江南 (Live) <span style="color:var(--accent)">→</span> 江南 [Live]
+              </div>
+            </div>
+          </div>
+        </article>
+
+        <!-- 3. Batch Transcode -->
+        <article class="plugin-card">
+          <div class="plugin-head">
+            <span class="plugin-title"><span data-rv-icon="rotate-cw" data-size="13"></span>3. 批量转码 (rv-plugin-transcode)</span>
+            <span class="rv-badge ok">FFmpeg LGPL 就绪</span>
+          </div>
+          <div class="plugin-body">
+            <div class="preset-grid" id="transcode-presets">
+              <button class="preset-card active" type="button"><strong>FLAC 无损</strong><span>Level 5 · 保留位深</span></button>
+              <button class="preset-card" type="button"><strong>ALAC</strong><span>Apple Lossless</span></button>
+              <button class="preset-card" type="button"><strong>MP3 320k</strong><span>CBR 兼容便携</span></button>
+              <button class="preset-card" type="button"><strong>Opus 192k</strong><span>透明高压缩</span></button>
+            </div>
+            <div class="rv-alert warn inline">
+              <span class="rv-alert-icon" data-rv-icon="alert-triangle" data-size="13"></span>
+              <span style="font-size:11.5px">1 首 CUE 分轨将按索引段切分导出，不改写源盘。</span>
+            </div>
+            <div class="flex items-center justify-between gap-8">
+              <div class="rv-progress sm" style="flex:1"><div class="rv-progress-bar" style="width:74%"></div></div>
+              <span class="mono" style="font-size:11px;color:var(--fg-2)">3 / 4</span>
+              <button class="rv-btn primary xs" type="button">开始</button>
+            </div>
+          </div>
+        </article>
+
+        <!-- 4. Lyrics & 5. Cover Viewer -->
+        <article class="plugin-card">
+          <div class="plugin-head">
+            <span class="plugin-title"><span data-rv-icon="file-text" data-size="13"></span>4. 歌词 (rv-plugin-lyrics) &amp; 5. 封面 (cover-viewer)</span>
+            <span class="rv-badge neutral">同步 LRC</span>
+          </div>
+          <div class="plugin-body">
+            <div style="display:grid;grid-template-columns:1fr 104px;gap:12px;align-items:center">
+              <div class="flex-col gap-4">
+                <div class="lyric-line">一群嗜血的蚂蚁 被腐肉所吸引</div>
+                <div class="lyric-line active">我面无表情 看孤独的风景</div>
+                <div class="lyric-line">失去你 爱恨开始分明</div>
+                <div class="lyric-line">失去你 还有什么事好关心</div>
+              </div>
+              <div class="flex-col items-center gap-6">
+                <div class="rv-cover rv-cover-art-4" style="width:96px;height:96px;border-radius:var(--radius-md)">
+                  <div style="width:42px;height:42px" data-rv-brand="mark" data-spin="false"></div>
+                </div>
+                <span class="mono" style="font-size:10.5px;color:var(--fg-3)">1400×1400</span>
+              </div>
+            </div>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <!-- Group B: Real-time Audio Analysis & Offline Acoustic Plugins (4) -->
+    <section class="doc-section">
+      <div class="doc-section-head">
+        <h2 class="doc-h2">6.2 实时音频分析与离线声谱图插件（4 个）</h2>
+        <span class="doc-source">peak-meter · spectrum · oscilloscope · spectrogram</span>
+      </div>
+
+      <div class="doc-grid cols-2">
+        <!-- 6. Peak Meter -->
+        <article class="plugin-card">
+          <div class="plugin-head">
+            <span class="plugin-title"><span data-rv-icon="bar-chart" data-size="13"></span>6. 峰值电平表 (rv-plugin-peak-meter)</span>
+            <span class="mono" style="font-size:11px;color:var(--fg-2)">Peak -3.2 dBFS · LUFS -14.1</span>
+          </div>
+          <div class="plugin-body">
+            <div class="flex-col gap-8">
+              <div>
+                <div class="flex justify-between mono" style="font-size:11px;margin-bottom:3px"><span>L</span><span style="color:var(--fg-3)">-3.4 dB</span></div>
+                <div class="peak-track"><div class="peak-bar" style="width:82%"></div><div class="peak-cap" style="inset-inline-start:88%"></div></div>
+              </div>
+              <div>
+                <div class="flex justify-between mono" style="font-size:11px;margin-bottom:3px"><span>R</span><span style="color:var(--fg-3)">-3.2 dB</span></div>
+                <div class="peak-track"><div class="peak-bar" style="width:85%"></div><div class="peak-cap" style="inset-inline-start:91%"></div></div>
+              </div>
+              <div class="flex justify-between mono" style="font-size:10px;color:var(--fg-3);padding-top:2px;border-top:1px solid var(--border)">
+                <span>-60</span><span>-48</span><span>-36</span><span>-24</span><span>-12</span><span>-6</span><span>0 dB</span>
+              </div>
+            </div>
+          </div>
+        </article>
+
+        <!-- 7. Spectrum Analyzer (Live Palette Switcher proving DarkScope Light-mode safe header!) -->
+        <article class="plugin-card">
+          <div class="plugin-head">
+            <span class="plugin-title"><span data-rv-icon="activity" data-size="13"></span>7. 频谱分析仪 (rv-plugin-spectrum)</span>
+            <div class="rv-segmented xs" role="tablist" data-auto="true" id="spec-pal-tabs">
+              <button role="tab" aria-selected="true" data-value="mono">Monochrome</button>
+              <button role="tab" aria-selected="false" data-value="classic">Classic</button>
+              <button role="tab" aria-selected="false" data-value="darkscope">DarkScope</button>
+            </div>
+          </div>
+          <div class="plugin-body" style="padding:10px">
+            <div class="plot-box">
+              <canvas id="spectrum-canvas" class="plot-canvas" width="520" height="180" aria-label="64 频段 FFT 频谱"></canvas>
+              <div class="probe-bar">
+                <span>64 段 · 柱状 · FFT 2048</span>
+                <span>20 Hz — 20 kHz</span>
+              </div>
+            </div>
+          </div>
+        </article>
+
+        <!-- 8. Oscilloscope (X-Y + Separated Correlation Lane) -->
+        <article class="plugin-card">
+          <div class="plugin-head">
+            <span class="plugin-title"><span data-rv-icon="disc" data-size="13"></span>8. 示波器 (rv-plugin-oscilloscope)</span>
+            <span class="rv-badge neutral mono">X-Y + 相位分离轨</span>
+          </div>
+          <div class="plugin-body" style="padding:10px">
+            <div class="plot-box">
+              <canvas id="scope-canvas" class="plot-canvas" width="520" height="180" aria-label="示波器波形与相位相关表"></canvas>
+              <div class="probe-bar">
+                <span>相位相关性：+0.84（立体声平衡）</span>
+                <span>独立相关性轨 · 零刻度重叠</span>
+              </div>
+            </div>
+          </div>
+        </article>
+
+        <!-- 9. Offline Spectrogram (Live Heatmap + X-Axis + 20px Probe Bar) -->
+        <article class="plugin-card">
+          <div class="plugin-head">
+            <span class="plugin-title"><span data-rv-icon="eye" data-size="13"></span>9. 离线声谱图 (rv-plugin-spectrogram)</span>
+            <div class="rv-segmented xs" role="tablist" data-auto="true" id="sgram-pal-tabs">
+              <button role="tab" aria-selected="true" data-value="spek">Spek</button>
+              <button role="tab" aria-selected="false" data-value="magma">Magma</button>
+              <button role="tab" aria-selected="false" data-value="viridis">Viridis</button>
+              <button role="tab" aria-selected="false" data-value="mono">Mono</button>
+            </div>
+          </div>
+          <div class="plugin-body" style="padding:10px">
+            <div class="plot-box">
+              <canvas id="sgram-canvas" class="plot-canvas" width="520" height="180" aria-label="离线声谱图热力图"></canvas>
+              <div class="probe-bar">
+                <span id="sgram-probe">探针：01:42 · 16.4 kHz · -48.2 dB</span>
+                <span>Nyquist 22.05 kHz</span>
+              </div>
+            </div>
+          </div>
+        </article>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    document.addEventListener("DOMContentLoaded", () => {
+      // Properties single/batch switcher
+      document.getElementById("prop-mode-tabs").addEventListener("rv-tab-change", (e) => {
+        const single = e.detail.value === "single";
+        document.getElementById("prop-single-pane").hidden = !single;
+        document.getElementById("prop-batch-pane").hidden = single;
+      });
+
+      // Transcode presets
+      document.querySelectorAll("#transcode-presets .preset-card").forEach((c) => {
+        c.addEventListener("click", () => {
+          document.querySelectorAll("#transcode-presets .preset-card").forEach((x) => x.classList.remove("active"));
+          c.classList.add("active");
+        });
+      });
+
+      // 7. Spectrum Canvas
+      let specMode = "mono";
+      const specCvs = document.getElementById("spectrum-canvas");
+      function drawSpectrum() {
+        const ctx = specCvs.getContext("2d");
+        const w = specCvs.width, h = specCvs.height;
+        const dark = window.rvIsDark();
+        const isDS = specMode === "darkscope";
+        ctx.fillStyle = isDS ? "#08090c" : (dark ? "#19191c" : "#faf9f7");
+        ctx.fillRect(0, 0, w, h);
+
+        // Grid
+        ctx.strokeStyle = isDS ? "rgba(255,255,255,0.09)" : (dark ? "#2a2a30" : "#e8e6e1");
+        ctx.lineWidth = 1;
+        for (let i = 1; i <= 4; i++) {
+          const y = Math.round((h - 22) * (i / 5)) + 0.5;
+          ctx.beginPath(); ctx.moveTo(34, y); ctx.lineTo(w - 8, y); ctx.stroke();
+        }
+
+        // 48 bars
+        const bars = 48;
+        const plotW = w - 46;
+        const plotH = h - 26;
+        const bw = plotW / bars;
+        for (let i = 0; i < bars; i++) {
+          const t = i / bars;
+          const v = Math.max(0.08, Math.min(0.94, 0.72 * Math.exp(-t * 1.45) + 0.16 * Math.sin(i * 0.55) + 0.14 * Math.cos(i * 0.23)));
+          const bh = Math.round(v * plotH);
+          const x = 36 + i * bw;
+          const y = plotH - bh + 4;
+          if (isDS) {
+            ctx.fillStyle = v > 0.78 ? "#f59e0b" : "#38bdf8";
+          } else if (specMode === "classic") {
+            ctx.fillStyle = v > 0.78 ? (dark ? "#f5b041" : "#8a5000") : (dark ? "#4ade80" : "#166534");
+          } else {
+            ctx.fillStyle = dark ? "#f07d4f" : "#b8471c";
+          }
+          ctx.fillRect(x + 1, y, Math.max(2, bw - 2), bh);
+          ctx.fillStyle = isDS ? "#ffffff" : (dark ? "#f5f5f7" : "#18181b");
+          ctx.fillRect(x + 1, Math.max(4, y - 4), Math.max(2, bw - 2), 2);
+        }
+
+        // Axis labels
+        ctx.fillStyle = isDS ? "#8a8f98" : (dark ? "#92929e" : "#64646e");
+        ctx.font = "10px ui-monospace, monospace";
+        ["0", "-18", "-36", "-54", "-72"].forEach((lbl, idx) => {
+          ctx.fillText(lbl, 6, 14 + idx * ((plotH) / 4.4));
+        });
+        ["30", "100", "500", "2k", "8k", "20k"].forEach((lbl, idx) => {
+          ctx.fillText(lbl, 36 + idx * (plotW / 5.4), h - 6);
+        });
+      }
+
+      // 8. Oscilloscope Canvas (Waveform + Separated -1 / 0 / +1 Correlation Lane)
+      const scopeCvs = document.getElementById("scope-canvas");
+      function drawScope() {
+        const ctx = scopeCvs.getContext("2d");
+        const w = scopeCvs.width, h = scopeCvs.height;
+        const dark = window.rvIsDark();
+        ctx.fillStyle = dark ? "#19191c" : "#faf9f7";
+        ctx.fillRect(0, 0, w, h);
+
+        const corrW = 76;
+        const plotW = w - corrW - 14;
+        // Waveform lane
+        ctx.strokeStyle = dark ? "#2a2a30" : "#e8e6e1";
+        ctx.beginPath(); ctx.moveTo(10, h / 2); ctx.lineTo(plotW, h / 2); ctx.stroke();
+
+        ctx.strokeStyle = dark ? "#f07d4f" : "#b8471c";
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        for (let x = 10; x < plotW; x++) {
+          const t = (x - 10) / (plotW - 10);
+          const y = h / 2 + Math.sin(t * Math.PI * 10) * 44 * Math.sin(t * Math.PI) + Math.cos(t * Math.PI * 23) * 14;
+          if (x === 10) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        }
+        ctx.stroke();
+
+        // Physical vertical divider + dedicated correlation meter lane (-1 / 0 / +1)
+        const laneX = plotW + 10;
+        ctx.strokeStyle = dark ? "#3d3d47" : "#d4d2cc";
+        ctx.lineWidth = 1;
+        ctx.beginPath(); ctx.moveTo(laneX, 8); ctx.lineTo(laneX, h - 8); ctx.stroke();
+
+        const barX = laneX + 30;
+        const barH = h - 32;
+        ctx.fillStyle = dark ? "#25252a" : "#eeede9";
+        ctx.fillRect(barX, 16, 12, barH);
+        // Correlation +0.84 fill from center up
+        const midY = 16 + barH / 2;
+        ctx.fillStyle = dark ? "#4ade80" : "#166534";
+        ctx.fillRect(barX, midY - (barH / 2) * 0.84, 12, (barH / 2) * 0.84);
+
+        ctx.fillStyle = dark ? "#92929e" : "#64646e";
+        ctx.font = "10px ui-monospace, monospace";
+        ctx.fillText("+1", laneX + 8, 22);
+        ctx.fillText(" 0", laneX + 8, midY + 3);
+        ctx.fillText("-1", laneX + 8, 16 + barH);
+      }
+
+      // 9. Offline Spectrogram Canvas
+      let sgramMode = "spek";
+      const sgramCvs = document.getElementById("sgram-canvas");
+      const SGRAM_STOPS = {
+        spek: [[0,[4,4,8]],[0.18,[18,26,98]],[0.38,[14,128,178]],[0.58,[56,192,92]],[0.76,[242,218,52]],[0.91,[238,62,34]],[1,[255,252,240]]],
+        magma: [[0,[6,5,14]],[0.24,[60,15,112]],[0.48,[140,41,129]],[0.72,[222,73,104]],[0.88,[254,159,109]],[1,[252,253,191]]],
+        viridis: [[0,[18,12,48]],[0.25,[59,82,139]],[0.5,[33,145,140]],[0.75,[94,201,98]],[1,[253,231,37]]]
+      };
+      function sgramRgb(v, dark) {
+        if (sgramMode === "mono") {
+          const lvl = dark ? Math.round(12 + Math.pow(v, 1.05) * 238) : Math.round(248 - Math.pow(v, 0.9) * 232);
+          return [lvl, lvl, lvl];
+        }
+        const stops = SGRAM_STOPS[sgramMode] || SGRAM_STOPS.spek;
+        for (let i = 0; i < stops.length - 1; i++) {
+          const [t0, c0] = stops[i], [t1, c1] = stops[i + 1];
+          if (v <= t1) {
+            const k = (v - t0) / Math.max(t1 - t0, 1e-6);
+            return [Math.round(c0[0]+(c1[0]-c0[0])*k), Math.round(c0[1]+(c1[1]-c0[1])*k), Math.round(c0[2]+(c1[2]-c0[2])*k)];
+          }
+        }
+        return stops[stops.length - 1][1];
+      }
+      function drawSgram() {
+        const ctx = sgramCvs.getContext("2d");
+        const w = sgramCvs.width, h = sgramCvs.height;
+        const dark = window.rvIsDark();
+        const plotL = 40, plotT = 8, plotW = w - 48, plotH = h - 30;
+        ctx.fillStyle = dark ? "#141416" : "#ffffff";
+        ctx.fillRect(0, 0, w, h);
+
+        const img = ctx.createImageData(plotW, plotH);
+        for (let y = 0; y < plotH; y++) {
+          const fy = 1 - y / plotH; // 0 = bass, 1 = 22kHz
+          for (let x = 0; x < plotW; x++) {
+            const tx = x / plotW;
+            const harmonic = Math.exp(-fy * 2.1) * (0.68 + 0.28 * Math.sin(tx * 28 + fy * 8) * Math.cos(tx * 7));
+            const ridge = Math.exp(-Math.pow((fy - 0.35 - 0.08 * Math.sin(tx * 12)) * 9, 2)) * 0.45;
+            const cutoff = fy > 0.86 ? 0.14 : 1.0;
+            const v = Math.max(0, Math.min(1, (harmonic + ridge) * cutoff));
+            const [r, g, b] = sgramRgb(v, dark);
+            const idx = (y * plotW + x) * 4;
+            img.data[idx] = r; img.data[idx + 1] = g; img.data[idx + 2] = b; img.data[idx + 3] = 255;
+          }
+        }
+        ctx.putImageData(img, plotL, plotT);
+
+        // 16kHz cutoff guide
+        ctx.strokeStyle = "rgba(255,255,255,0.45)";
+        ctx.setLineDash([4, 3]);
+        const cutY = plotT + Math.round(plotH * 0.14) + 0.5;
+        ctx.beginPath(); ctx.moveTo(plotL, cutY); ctx.lineTo(plotL + plotW, cutY); ctx.stroke();
+        ctx.setLineDash([]);
+
+        // Visible Y & X axis labels (zero clipping!)
+        ctx.fillStyle = dark ? "#92929e" : "#64646e";
+        ctx.font = "10px ui-monospace, monospace";
+        [["22k", 0], ["16k", 0.27], ["8k", 0.63], ["0", 0.98]].forEach(([lbl, p]) => {
+          ctx.fillText(lbl, 8, plotT + 8 + p * (plotH - 10));
+        });
+        ["0:00", "0:45", "1:30", "2:15", "3:00", "3:46"].forEach((lbl, i) => {
+          ctx.fillText(lbl, plotL + i * (plotW / 5.4), h - 7);
+        });
+      }
+
+      document.getElementById("spec-pal-tabs").addEventListener("rv-tab-change", (e) => {
+        specMode = e.detail.value;
+        drawSpectrum();
+      });
+      document.getElementById("sgram-pal-tabs").addEventListener("rv-tab-change", (e) => {
+        sgramMode = e.detail.value;
+        drawSgram();
+      });
+      sgramCvs.addEventListener("mousemove", (e) => {
+        const rect = sgramCvs.getBoundingClientRect();
+        const rx = Math.max(0, Math.min(1, (e.clientX - rect.left - 38) / (rect.width - 46)));
+        const ry = Math.max(0, Math.min(1, 1 - (e.clientY - rect.top) / (rect.height - 26)));
+        const sec = Math.round(rx * 226);
+        const mm = String(Math.floor(sec / 60)).padStart(2, "0");
+        const ss = String(sec % 60).padStart(2, "0");
+        const khz = (ry * 22.05).toFixed(1);
+        const db = (-92 + (1 - ry) * 68).toFixed(1);
+        document.getElementById("sgram-probe").textContent = `光标探测：${mm}:${ss} · ${khz} kHz · ${db} dB`;
+      });
+
+      function redrawAll() { drawSpectrum(); drawScope(); drawSgram(); }
+      redrawAll();
+      document.addEventListener("rv-theme-change", () => setTimeout(redrawAll, 20));
+    });
+  </script>
+</body>
+</html>

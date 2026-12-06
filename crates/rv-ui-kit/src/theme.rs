@@ -1,4 +1,4 @@
-//! Monochrome Pro palette and metrics projected onto GPUI.
+//! Amber Warm-Neutral palette and metrics projected onto GPUI.
 //!
 //! Token values come from [`rv_core::ThemeTokens`] and the `rv_core` size scales so
 //! light, dark, and system appearance share one semantic palette, and every size,
@@ -164,7 +164,7 @@ impl SpectrogramOverlayPalette {
     }
 }
 
-/// One resolved Monochrome Pro theme, including radii used by the shell.
+/// One resolved Amber Warm-Neutral theme, including radii used by the shell.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MonoTheme {
     pub bg: Hsla,
@@ -176,14 +176,26 @@ pub struct MonoTheme {
     pub bg_row_alt: Hsla,
     pub bg_sel: Hsla,
     pub bg_play: Hsla,
+    pub tab_active_bg: Hsla,
+    pub tab_active_border: Hsla,
+    pub tab_hover_bg: Hsla,
     pub border: Hsla,
     pub border_strong: Hsla,
+    pub slider_thumb: Hsla,
+    pub slider_thumb_border: Hsla,
+    pub input_border: Hsla,
+    pub switch_track: Hsla,
+    pub selection_bg: Hsla,
     pub fg: Hsla,
     pub fg_2: Hsla,
     pub fg_3: Hsla,
     pub accent: Hsla,
     pub accent_soft: Hsla,
     pub accent_fg: Hsla,
+    pub accent_fill: Hsla,
+    pub accent_fill_hover: Hsla,
+    pub accent_fill_active: Hsla,
+    pub accent_fill_fg: Hsla,
     pub ok: Hsla,
     pub ok_bg: Hsla,
     pub warn: Hsla,
@@ -193,27 +205,43 @@ pub struct MonoTheme {
     pub err_fg: Hsla,
     pub cue: Hsla,
     pub cue_bg: Hsla,
+    pub err_fill: Hsla,
+    pub err_fill_hover: Hsla,
+    pub err_fill_active: Hsla,
+    pub err_fill_fg: Hsla,
+    pub ok_fill: Hsla,
+    pub ok_fill_hover: Hsla,
+    pub ok_fill_active: Hsla,
+    pub ok_fill_fg: Hsla,
+    pub warn_fill: Hsla,
+    pub warn_fill_hover: Hsla,
+    pub warn_fill_active: Hsla,
+    pub warn_fill_fg: Hsla,
+    pub cue_fill: Hsla,
+    pub cue_fill_hover: Hsla,
+    pub cue_fill_active: Hsla,
+    pub cue_fill_fg: Hsla,
     pub focus: Hsla,
     pub sb_thumb: Hsla,
     pub sb_thumb_hover: Hsla,
     pub sb_thumb_active: Hsla,
     pub sb_track: Hsla,
-    pub send_accent: Hsla,
-    pub send_accent_hover: Hsla,
-    pub send_accent_fg: Hsla,
     pub send_disabled_bg: Hsla,
     pub send_disabled_fg: Hsla,
     pub surface_bubble: Hsla,
     pub surface_code: Hsla,
     pub surface_button: Hsla,
     pub surface_button_hover: Hsla,
+    pub surface_button_active: Hsla,
     pub surface_menu_hover: Hsla,
-    pub surface_error_box: Hsla,
     pub scrim: Hsla,
     pub scrim_overlay: Hsla,
     pub shadow_soft: Hsla,
     pub shadow_float: Hsla,
     pub shadow_deep: Hsla,
+    pub brand_tile_bg: Hsla,
+    pub brand_tile_border: Hsla,
+    pub brand_tile_hub: Hsla,
     pub viewer_backdrop: Hsla,
     pub viewer_surface: Hsla,
     pub viewer_control_hover: Hsla,
@@ -241,7 +269,7 @@ impl MonoTheme {
         Self::from_tokens(ThemeTokens::for_theme(preference, system_dark), is_dark)
     }
 
-    /// Map every semantic token (31 core + 22 surface/overlay/viewer tokens) into HSLA.
+    /// Map every semantic colour token into HSLA.
     pub fn from_tokens(tokens: ThemeTokens, is_dark: bool) -> Self {
         Self {
             bg: rgba_to_hsla(tokens.bg),
@@ -253,14 +281,26 @@ impl MonoTheme {
             bg_row_alt: rgba_to_hsla(tokens.bg_row_alt),
             bg_sel: rgba_to_hsla(tokens.bg_sel),
             bg_play: rgba_to_hsla(tokens.bg_play),
+            tab_active_bg: rgba_to_hsla(tokens.tab_active_bg),
+            tab_active_border: rgba_to_hsla(tokens.tab_active_border),
+            tab_hover_bg: rgba_to_hsla(tokens.tab_hover_bg),
             border: rgba_to_hsla(tokens.border),
             border_strong: rgba_to_hsla(tokens.border_strong),
+            slider_thumb: rgba_to_hsla(tokens.slider_thumb),
+            slider_thumb_border: rgba_to_hsla(tokens.slider_thumb_border),
+            input_border: rgba_to_hsla(tokens.input_border),
+            switch_track: rgba_to_hsla(tokens.switch_track),
+            selection_bg: rgba_to_hsla(tokens.selection_bg),
             fg: rgba_to_hsla(tokens.fg),
             fg_2: rgba_to_hsla(tokens.fg_2),
             fg_3: rgba_to_hsla(tokens.fg_3),
             accent: rgba_to_hsla(tokens.accent),
             accent_soft: rgba_to_hsla(tokens.accent_soft),
             accent_fg: rgba_to_hsla(tokens.accent_fg),
+            accent_fill: rgba_to_hsla(tokens.accent_fill),
+            accent_fill_hover: rgba_to_hsla(tokens.accent_fill_hover),
+            accent_fill_active: rgba_to_hsla(tokens.accent_fill_active),
+            accent_fill_fg: rgba_to_hsla(tokens.accent_fill_fg),
             ok: rgba_to_hsla(tokens.ok),
             ok_bg: rgba_to_hsla(tokens.ok_bg),
             warn: rgba_to_hsla(tokens.warn),
@@ -270,27 +310,43 @@ impl MonoTheme {
             err_fg: rgba_to_hsla(tokens.err_fg),
             cue: rgba_to_hsla(tokens.cue),
             cue_bg: rgba_to_hsla(tokens.cue_bg),
+            err_fill: rgba_to_hsla(tokens.err_fill),
+            err_fill_hover: rgba_to_hsla(tokens.err_fill_hover),
+            err_fill_active: rgba_to_hsla(tokens.err_fill_active),
+            err_fill_fg: rgba_to_hsla(tokens.err_fill_fg),
+            ok_fill: rgba_to_hsla(tokens.ok_fill),
+            ok_fill_hover: rgba_to_hsla(tokens.ok_fill_hover),
+            ok_fill_active: rgba_to_hsla(tokens.ok_fill_active),
+            ok_fill_fg: rgba_to_hsla(tokens.ok_fill_fg),
+            warn_fill: rgba_to_hsla(tokens.warn_fill),
+            warn_fill_hover: rgba_to_hsla(tokens.warn_fill_hover),
+            warn_fill_active: rgba_to_hsla(tokens.warn_fill_active),
+            warn_fill_fg: rgba_to_hsla(tokens.warn_fill_fg),
+            cue_fill: rgba_to_hsla(tokens.cue_fill),
+            cue_fill_hover: rgba_to_hsla(tokens.cue_fill_hover),
+            cue_fill_active: rgba_to_hsla(tokens.cue_fill_active),
+            cue_fill_fg: rgba_to_hsla(tokens.cue_fill_fg),
             focus: rgba_to_hsla(tokens.focus),
             sb_thumb: rgba_to_hsla(tokens.sb_thumb),
             sb_thumb_hover: rgba_to_hsla(tokens.sb_thumb_hover),
             sb_thumb_active: rgba_to_hsla(tokens.sb_thumb_active),
             sb_track: rgba_to_hsla(tokens.sb_track),
-            send_accent: rgba_to_hsla(tokens.send_accent),
-            send_accent_hover: rgba_to_hsla(tokens.send_accent_hover),
-            send_accent_fg: rgba_to_hsla(tokens.send_accent_fg),
             send_disabled_bg: rgba_to_hsla(tokens.send_disabled_bg),
             send_disabled_fg: rgba_to_hsla(tokens.send_disabled_fg),
             surface_bubble: rgba_to_hsla(tokens.surface_bubble),
             surface_code: rgba_to_hsla(tokens.surface_code),
             surface_button: rgba_to_hsla(tokens.surface_button),
             surface_button_hover: rgba_to_hsla(tokens.surface_button_hover),
+            surface_button_active: rgba_to_hsla(tokens.surface_button_active),
             surface_menu_hover: rgba_to_hsla(tokens.surface_menu_hover),
-            surface_error_box: rgba_to_hsla(tokens.surface_error_box),
             scrim: rgba_to_hsla(tokens.scrim),
             scrim_overlay: rgba_to_hsla(tokens.scrim_overlay),
             shadow_soft: rgba_to_hsla(tokens.shadow_soft),
             shadow_float: rgba_to_hsla(tokens.shadow_float),
             shadow_deep: rgba_to_hsla(tokens.shadow_deep),
+            brand_tile_bg: rgba_to_hsla(tokens.brand_tile_bg),
+            brand_tile_border: rgba_to_hsla(tokens.brand_tile_border),
+            brand_tile_hub: rgba_to_hsla(tokens.brand_tile_hub),
             viewer_backdrop: rgba_to_hsla(tokens.viewer_backdrop),
             viewer_surface: rgba_to_hsla(tokens.viewer_surface),
             viewer_control_hover: rgba_to_hsla(tokens.viewer_control_hover),
@@ -333,7 +389,7 @@ impl MonoTheme {
 
 /// Convert an 8-bit RGBA token into GPUI's HSLA. Alpha is preserved.
 ///
-/// `const` so token-derived constants such as `MODAL_SCRIM` need no raw channels.
+/// `const` so token-derived constants can be built at compile time without raw channels.
 pub const fn rgba_to_hsla(color: RgbaColor) -> Hsla {
     let r = color.r as f32 / 255.0;
     let g = color.g as f32 / 255.0;
@@ -423,7 +479,6 @@ pub fn apply_theme_to_gpui(
     system_dark: bool,
     cx: &mut App,
 ) {
-    let tokens = ThemeTokens::for_theme(preference, system_dark);
     let mono = MonoTheme::resolve(preference, system_dark);
     let mode = if mono.is_dark {
         ThemeMode::Dark
@@ -432,10 +487,13 @@ pub fn apply_theme_to_gpui(
     };
     Theme::change(mode, None, cx);
     Theme::update(cx, |theme| {
-        paint_theme_colors(theme, &mono, &tokens);
+        paint_theme_colors(theme, &mono);
         theme.radius = metrics::RADIUS_MD;
         theme.radius_lg = metrics::RADIUS_LG;
-        theme.focus_ring = true;
+        theme.focus_ring = false;
+        Arc::make_mut(&mut theme.highlight_theme)
+            .style
+            .editor_background = Some(mono.surface_code);
         theme.font_size = metrics::FONT_SIZE_MD;
         theme.scrollbar_mode = if current_platform() == SupportedPlatform::Darwin {
             ScrollbarMode::Hover
@@ -454,19 +512,19 @@ pub fn apply_theme_to_gpui(
         .install(cx);
 }
 
-fn paint_theme_colors(theme: &mut Theme, mono: &MonoTheme, tokens: &ThemeTokens) {
+fn paint_theme_colors(theme: &mut Theme, mono: &MonoTheme) {
     let colors = &mut theme.colors;
     colors.background = mono.bg;
     colors.foreground = mono.fg;
     colors.border = mono.border;
     colors.muted = mono.bg_subtle;
     colors.muted_foreground = mono.fg_3;
-    colors.accent = mono.bg_sel;
+    colors.accent = mono.surface_menu_hover;
     colors.accent_foreground = mono.fg;
-    colors.primary = mono.accent;
-    colors.primary_foreground = mono.accent_fg;
-    colors.primary_hover = rgba_to_hsla(tokens.primary_hover());
-    colors.primary_active = rgba_to_hsla(tokens.primary_active());
+    colors.primary = mono.accent_fill;
+    colors.primary_foreground = mono.accent_fill_fg;
+    colors.primary_hover = mono.accent_fill_hover;
+    colors.primary_active = mono.accent_fill_active;
     colors.button_primary = colors.primary;
     colors.button_primary_foreground = colors.primary_foreground;
     colors.button_primary_hover = colors.primary_hover;
@@ -474,7 +532,7 @@ fn paint_theme_colors(theme: &mut Theme, mono: &MonoTheme, tokens: &ThemeTokens)
     colors.secondary = mono.surface_button;
     colors.secondary_foreground = mono.fg;
     colors.secondary_hover = mono.surface_button_hover;
-    colors.secondary_active = mono.bg_sel;
+    colors.secondary_active = mono.surface_button_active;
     colors.button = mono.surface_button;
     colors.button_foreground = mono.fg;
     colors.button_hover = mono.surface_button_hover;
@@ -482,45 +540,45 @@ fn paint_theme_colors(theme: &mut Theme, mono: &MonoTheme, tokens: &ThemeTokens)
     colors.button_secondary_foreground = colors.secondary_foreground;
     colors.button_secondary_hover = colors.secondary_hover;
     colors.button_secondary_active = colors.secondary_active;
-    colors.danger = mono.err;
-    colors.danger_foreground = mono.err_fg;
-    colors.danger_hover = rgba_to_hsla(tokens.danger_hover());
-    colors.danger_active = rgba_to_hsla(tokens.danger_active());
+    colors.danger = mono.err_fill;
+    colors.danger_foreground = mono.err_fill_fg;
+    colors.danger_hover = mono.err_fill_hover;
+    colors.danger_active = mono.err_fill_active;
     colors.button_danger = colors.danger;
     colors.button_danger_foreground = colors.danger_foreground;
     colors.button_danger_hover = colors.danger_hover;
     colors.button_danger_active = colors.danger_active;
-    colors.success = mono.ok;
-    colors.success_foreground = mono.bg;
-    colors.success_hover = rgba_to_hsla(tokens.success_hover());
-    colors.success_active = rgba_to_hsla(tokens.success_active());
+    colors.success = mono.ok_fill;
+    colors.success_foreground = mono.ok_fill_fg;
+    colors.success_hover = mono.ok_fill_hover;
+    colors.success_active = mono.ok_fill_active;
     colors.button_success = colors.success;
     colors.button_success_foreground = colors.success_foreground;
     colors.button_success_hover = colors.success_hover;
     colors.button_success_active = colors.success_active;
-    colors.warning = mono.warn;
-    colors.warning_foreground = mono.bg;
-    colors.warning_hover = rgba_to_hsla(tokens.warning_hover());
-    colors.warning_active = rgba_to_hsla(tokens.warning_active());
+    colors.warning = mono.warn_fill;
+    colors.warning_foreground = mono.warn_fill_fg;
+    colors.warning_hover = mono.warn_fill_hover;
+    colors.warning_active = mono.warn_fill_active;
     colors.button_warning = colors.warning;
     colors.button_warning_foreground = colors.warning_foreground;
     colors.button_warning_hover = colors.warning_hover;
     colors.button_warning_active = colors.warning_active;
-    colors.info = mono.cue;
-    colors.info_foreground = mono.bg;
-    colors.info_hover = rgba_to_hsla(tokens.info_hover());
-    colors.info_active = rgba_to_hsla(tokens.info_active());
+    colors.info = mono.cue_fill;
+    colors.info_foreground = mono.cue_fill_fg;
+    colors.info_hover = mono.cue_fill_hover;
+    colors.info_active = mono.cue_fill_active;
     colors.button_info = colors.info;
     colors.button_info_foreground = colors.info_foreground;
     colors.button_info_hover = colors.info_hover;
     colors.button_info_active = colors.info_active;
-    colors.button_active = mono.bg_sel;
+    colors.button_active = mono.surface_button_active;
     colors.overlay = mono.scrim;
     colors.popover = mono.bg_elev;
     colors.popover_foreground = mono.fg;
-    colors.tab = mono.bg_panel;
+    colors.tab = mono.bg_chrome;
     colors.tab_foreground = mono.fg_2;
-    colors.tab_active = mono.bg_sel;
+    colors.tab_active = mono.tab_active_bg;
     colors.tab_active_foreground = mono.fg;
     colors.tab_bar = mono.bg_chrome;
     colors.tab_bar_segmented = mono.bg_subtle;
@@ -534,19 +592,69 @@ fn paint_theme_colors(theme: &mut Theme, mono: &MonoTheme, tokens: &ThemeTokens)
     colors.list_hover = mono.bg_hover;
     colors.list_active = mono.bg_sel;
     colors.list_head = mono.bg_chrome;
-    colors.selection = mono.bg_sel;
+    colors.selection = mono.selection_bg;
     colors.ring = mono.focus;
     colors.caret = mono.fg;
-    colors.input = mono.border;
-    colors.link = mono.fg;
+    colors.input = mono.input_border;
+    colors.link = mono.accent;
     colors.scrollbar = mono.sb_track;
     colors.scrollbar_thumb = mono.sb_thumb;
     colors.scrollbar_thumb_hover = mono.sb_thumb_hover;
-    colors.slider_bar = mono.fg_2;
-    colors.slider_thumb = mono.fg;
+    colors.slider_bar = mono.accent;
+    colors.slider_thumb = mono.slider_thumb;
+    colors.switch = mono.switch_track;
+    colors.switch_thumb = mono.accent_fill_fg;
     colors.title_bar = mono.bg_chrome;
     colors.title_bar_border = mono.border;
     colors.window_border = mono.border;
+    colors.accordion = mono.bg_panel;
+    colors.group_box = mono.bg_panel;
+    colors.group_box_foreground = mono.fg;
+    colors.description_list_label = mono.bg_chrome;
+    colors.description_list_label_foreground = mono.fg_2;
+    colors.drag_border = mono.accent;
+    colors.drop_target = mono.accent_soft;
+    colors.link_hover = mono.accent_fill_hover;
+    colors.link_active = mono.accent_fill_active;
+    colors.list_active_border = mono.accent;
+    colors.list_highlight_foreground = mono.accent;
+    colors.progress_bar = mono.accent;
+    colors.sidebar_primary = mono.accent_fill;
+    colors.sidebar_primary_foreground = mono.accent_fill_fg;
+    colors.skeleton = mono.bg_subtle;
+    colors.table = mono.bg;
+    colors.table_active = mono.bg_sel;
+    colors.table_active_border = mono.accent;
+    colors.table_even = mono.bg_row_alt;
+    colors.table_head = mono.bg_chrome;
+    colors.table_head_foreground = mono.fg_2;
+    colors.table_foot = mono.bg_chrome;
+    colors.table_foot_foreground = mono.fg_2;
+    colors.table_hover = mono.bg_hover;
+    colors.table_row_border = mono.border;
+    colors.status_bar = mono.bg_chrome;
+    colors.status_bar_border = mono.border;
+    colors.chart_bullish = mono.ok;
+    colors.chart_bearish = mono.err;
+    colors.chart_grid = mono.border;
+    colors.red = mono.err;
+    colors.red_light = mono.err_bg;
+    colors.green = mono.ok;
+    colors.green_light = mono.ok_bg;
+    colors.yellow = mono.warn;
+    colors.yellow_light = mono.warn_bg;
+    colors.magenta = mono.cue;
+    colors.magenta_light = mono.cue_bg;
+    colors.blue = mono.meter_classic.series[2];
+    colors.blue_light = mono.meter_classic.series[2].opacity(0.14);
+    colors.cyan = mono.meter_classic.series[4];
+    colors.cyan_light = mono.meter_classic.series[4].opacity(0.14);
+    colors.chart_1 = mono.meter_mono.series[0];
+    colors.chart_2 = mono.meter_mono.series[1];
+    colors.chart_3 = mono.meter_mono.series[2];
+    colors.chart_4 = mono.meter_mono.series[3];
+    colors.chart_5 = mono.meter_mono.series[4];
+    theme.transparent = mono.sb_track;
 }
 
 /// Whether two HSLA colors match within a small float tolerance.
@@ -560,14 +668,13 @@ pub fn hsla_near(left: Hsla, right: Hsla) -> bool {
 
 #[cfg(test)]
 mod tests {
-    //! Old-vs-new parity: every colour that moved from a raw literal or an inline
-    //! derivation into `rv_core::ThemeTokens` must resolve to the same value as before.
+    //! Pin the Amber Warm-Neutral palette and its GPUI projections.
     use super::*;
-    use crate::components::{MODAL_SCRIM, modal_scrim};
+    use crate::components::modal_dialog::modal_scrim;
     use gpui_kit::TestAppContext;
 
-    /// The literal the UI used before this colour became a token.
-    fn former(hex: u32) -> Hsla {
+    /// Exact palette value, independently projected by GPUI.
+    fn palette_color(hex: u32) -> Hsla {
         gpui_kit::rgb(hex).into()
     }
 
@@ -585,95 +692,231 @@ mod tests {
     }
 
     #[test]
-    fn token_colours_match_the_former_ui_literals_in_both_themes() {
+    fn token_colours_match_amber_warm_neutral_in_both_themes() {
         for dark in [false, true] {
             let theme = resolve(dark);
-            let pick = |dark_hex, light_hex| former(if dark { dark_hex } else { light_hex });
-            let alpha =
-                |dark_alpha, light_alpha| black_alpha(if dark { dark_alpha } else { light_alpha });
+            let pick = |dark_hex, light_hex| palette_color(if dark { dark_hex } else { light_hex });
+            let alpha = |dark_alpha, light_alpha| {
+                if dark {
+                    black_alpha(dark_alpha)
+                } else {
+                    palette_color(0x18181b).opacity(light_alpha)
+                }
+            };
             let pairs = [
-                ("send_accent", theme.send_accent, former(0xc6623f)),
+                ("slider_thumb", theme.slider_thumb, pick(0xf5f5f7, 0xffffff)),
                 (
-                    "send_accent_hover",
-                    theme.send_accent_hover,
-                    former(0xd46d49),
+                    "slider_thumb_border",
+                    theme.slider_thumb_border,
+                    pick(0x3d3d47, 0xb5b2aa),
                 ),
-                ("send_accent_fg", theme.send_accent_fg, former(0xffffff)),
+                ("input_border", theme.input_border, pick(0x4e4e5a, 0xb5b2aa)),
+                ("switch_track", theme.switch_track, pick(0x5a5a68, 0x939088)),
+                (
+                    "selection_bg",
+                    theme.selection_bg,
+                    if dark {
+                        rgba_to_hsla(RgbaColor::rgba(240, 125, 79, 0.28))
+                    } else {
+                        rgba_to_hsla(RgbaColor::rgba(184, 71, 28, 0.22))
+                    },
+                ),
+                (
+                    "accent_fill_active",
+                    theme.accent_fill_active,
+                    pick(0x9e3c18, 0x9c3b16),
+                ),
+                ("err_fill", theme.err_fill, pick(0xb82929, 0xc42b2b)),
+                (
+                    "err_fill_hover",
+                    theme.err_fill_hover,
+                    pick(0xc93333, 0xae2424),
+                ),
+                (
+                    "err_fill_active",
+                    theme.err_fill_active,
+                    pick(0x9e2222, 0x981e1e),
+                ),
+                ("err_fill_fg", theme.err_fill_fg, pick(0xffffff, 0xffffff)),
+                ("ok_fill", theme.ok_fill, pick(0x15803d, 0x166534)),
+                (
+                    "ok_fill_hover",
+                    theme.ok_fill_hover,
+                    pick(0x166534, 0x14532d),
+                ),
+                (
+                    "ok_fill_active",
+                    theme.ok_fill_active,
+                    pick(0x14532d, 0x0f4022),
+                ),
+                ("ok_fill_fg", theme.ok_fill_fg, pick(0xffffff, 0xffffff)),
+                ("warn_fill", theme.warn_fill, pick(0x9a5b00, 0x8a5000)),
+                (
+                    "warn_fill_hover",
+                    theme.warn_fill_hover,
+                    pick(0x854e00, 0x754300),
+                ),
+                (
+                    "warn_fill_active",
+                    theme.warn_fill_active,
+                    pick(0x6f4100, 0x613700),
+                ),
+                ("warn_fill_fg", theme.warn_fill_fg, pick(0xffffff, 0xffffff)),
+                ("cue_fill", theme.cue_fill, pick(0x6d28d9, 0x6d28d9)),
+                (
+                    "cue_fill_hover",
+                    theme.cue_fill_hover,
+                    pick(0x5b21b6, 0x5b21b6),
+                ),
+                (
+                    "cue_fill_active",
+                    theme.cue_fill_active,
+                    pick(0x4c1d95, 0x4c1d95),
+                ),
+                ("cue_fill_fg", theme.cue_fill_fg, pick(0xffffff, 0xffffff)),
+                (
+                    "surface_button_active",
+                    theme.surface_button_active,
+                    pick(0x383842, 0xd8d6cf),
+                ),
+                ("bg_subtle", theme.bg_subtle, pick(0x202025, 0xeeede9)),
+                ("bg_hover", theme.bg_hover, pick(0x242429, 0xeae9e4)),
+                ("accent_fg", theme.accent_fg, pick(0x141416, 0xffffff)),
+                ("warn", theme.warn, pick(0xf5b041, 0x8a5000)),
+                ("err", theme.err, pick(0xfca5a5, 0xb42020)),
+                (
+                    "bg_sel",
+                    theme.bg_sel,
+                    if dark {
+                        rgba_to_hsla(RgbaColor::rgba(240, 125, 79, 0.13))
+                    } else {
+                        rgba_to_hsla(RgbaColor::rgba(184, 71, 28, 0.12))
+                    },
+                ),
+                (
+                    "bg_play",
+                    theme.bg_play,
+                    if dark {
+                        rgba_to_hsla(RgbaColor::rgba(240, 125, 79, 0.07))
+                    } else {
+                        rgba_to_hsla(RgbaColor::rgba(184, 71, 28, 0.08))
+                    },
+                ),
+                ("bg", theme.bg, pick(0x141416, 0xffffff)),
+                ("bg_panel", theme.bg_panel, pick(0x19191c, 0xfaf9f7)),
+                ("bg_chrome", theme.bg_chrome, pick(0x1c1c20, 0xf5f4f1)),
+                ("bg_elev", theme.bg_elev, pick(0x25252a, 0xffffff)),
+                ("fg", theme.fg, pick(0xf5f5f7, 0x18181b)),
+                ("fg_2", theme.fg_2, pick(0xb8b8c2, 0x505058)),
+                ("fg_3", theme.fg_3, pick(0x92929e, 0x64646e)),
+                ("accent", theme.accent, pick(0xf07d4f, 0xb8471c)),
+                (
+                    "tab_active_bg",
+                    theme.tab_active_bg,
+                    pick(0x26262c, 0xffffff),
+                ),
+                (
+                    "tab_active_border",
+                    theme.tab_active_border,
+                    pick(0x383842, 0xdad8d2),
+                ),
+                ("tab_hover_bg", theme.tab_hover_bg, pick(0x25252c, 0xeae9e4)),
+                ("accent_fill", theme.accent_fill, pick(0xc24c21, 0xc44e21)),
+                (
+                    "accent_fill_hover",
+                    theme.accent_fill_hover,
+                    pick(0xb0441c, 0xae431a),
+                ),
+                (
+                    "accent_fill_fg",
+                    theme.accent_fill_fg,
+                    pick(0xffffff, 0xffffff),
+                ),
+                (
+                    "brand_tile_bg",
+                    theme.brand_tile_bg,
+                    pick(0x1c1c20, 0x1c1c20),
+                ),
+                (
+                    "brand_tile_border",
+                    theme.brand_tile_border,
+                    pick(0x303038, 0x303038),
+                ),
+                (
+                    "brand_tile_hub",
+                    theme.brand_tile_hub,
+                    pick(0xf07d4f, 0xf07d4f),
+                ),
                 (
                     "send_disabled_bg",
                     theme.send_disabled_bg,
-                    pick(0x3b3b3b, 0xefefef),
+                    pick(0x32323a, 0xeeede9),
                 ),
                 (
                     "send_disabled_fg",
                     theme.send_disabled_fg,
-                    pick(0x8d8d8d, 0x888888),
+                    pick(0x7a7a86, 0x8a8a94),
                 ),
                 (
                     "surface_bubble",
                     theme.surface_bubble,
-                    pick(0x252424, 0xf3f3f3),
+                    pick(0x222227, 0xf3f2ee),
                 ),
-                ("surface_code", theme.surface_code, pick(0x1c1c1c, 0xfafafa)),
+                ("surface_code", theme.surface_code, pick(0x17171b, 0xf6f5f2)),
                 (
                     "surface_button",
                     theme.surface_button,
-                    pick(0x383838, 0xf0f0f0),
+                    pick(0x27272d, 0xeeede9),
                 ),
                 (
                     "surface_button_hover",
                     theme.surface_button_hover,
-                    pick(0x454545, 0xe6e6e6),
+                    pick(0x313139, 0xe3e1db),
                 ),
                 (
                     "surface_menu_hover",
                     theme.surface_menu_hover,
-                    pick(0x484848, 0xe5e5e5),
+                    pick(0x2d2d35, 0xebeae5),
                 ),
-                (
-                    "surface_error_box",
-                    theme.surface_error_box,
-                    if dark {
-                        former(0x412221)
-                    } else {
-                        rgba_to_hsla(RgbaColor::rgba(201, 59, 59, 0.08))
-                    },
-                ),
-                ("scrim", theme.scrim, alpha(0.55, 0.28)),
-                ("modal_scrim", modal_scrim(&theme), alpha(0.55, 0.28)),
-                (
-                    "scrim_overlay",
-                    theme.scrim_overlay,
-                    gpui_kit::black().opacity(0.45),
-                ),
+                ("scrim", theme.scrim, alpha(0.52, 0.22)),
+                ("modal_scrim", modal_scrim(&theme), alpha(0.52, 0.22)),
+                ("scrim_overlay", theme.scrim_overlay, alpha(0.42, 0.34)),
                 (
                     "composer shadow",
                     mono_composer_shadow(&theme)[0].color,
-                    alpha(0.20, 0.06),
+                    alpha(0.14, 0.04),
                 ),
                 (
                     "modal shadow",
                     mono_modal_shadow(&theme)[0].color,
-                    alpha(0.55, 0.18),
+                    alpha(0.44, 0.13),
                 ),
                 (
                     "popover shadow",
                     mono_popover_shadow(&theme)[0].color,
-                    alpha(0.42, 0.12),
+                    alpha(0.32, 0.08),
                 ),
-                ("viewer_backdrop", theme.viewer_backdrop, former(0x08090c)),
-                ("viewer_surface", theme.viewer_surface, former(0x121216)),
+                (
+                    "viewer_backdrop",
+                    theme.viewer_backdrop,
+                    palette_color(0x08090c),
+                ),
+                (
+                    "viewer_surface",
+                    theme.viewer_surface,
+                    palette_color(0x121216),
+                ),
                 (
                     "viewer_control_hover",
                     theme.viewer_control_hover,
-                    former(0x262730),
+                    palette_color(0x262730),
                 ),
                 (
                     "viewer_control_active",
                     theme.viewer_control_active,
-                    former(0x343542),
+                    palette_color(0x343542),
                 ),
-                ("viewer_fg", theme.viewer_fg, gpui_kit::component::white()),
+                ("viewer_fg", theme.viewer_fg, palette_color(0xf5f5f7)),
                 (
                     "viewer_shadow",
                     theme.viewer_shadow,
@@ -683,7 +926,7 @@ mod tests {
             for (name, actual, expected) in pairs {
                 assert!(
                     hsla_near(actual, expected),
-                    "{name} (dark={dark}): {actual:?} != former {expected:?}"
+                    "{name} (dark={dark}): {actual:?} != expected {expected:?}"
                 );
             }
             // Elevation geometry is unchanged too.
@@ -701,11 +944,10 @@ mod tests {
             let popover = &mono_popover_shadow(&theme)[0];
             assert_eq!((popover.offset.y, popover.blur_radius), (px(8.), px(24.)));
         }
-        assert!(hsla_near(MODAL_SCRIM, hsla(0.0, 0.0, 0.0, 0.55)));
     }
 
     #[gpui_kit::test]
-    fn gpui_theme_shades_match_the_former_inline_derivations(cx: &mut TestAppContext) {
+    fn gpui_theme_colours_match_semantic_tokens(cx: &mut TestAppContext) {
         cx.update(|cx| {
             gpui_kit::init(cx);
             for preference in [ThemePreference::Light, ThemePreference::Dark] {
@@ -713,45 +955,170 @@ mod tests {
                 let mono = MonoTheme::resolve(preference, false);
                 let colors = &cx.theme().colors;
                 for (name, actual, expected) in [
+                    ("danger", colors.danger, mono.err_fill),
+                    (
+                        "danger_foreground",
+                        colors.danger_foreground,
+                        mono.err_fill_fg,
+                    ),
+                    ("button_danger", colors.button_danger, colors.danger),
+                    (
+                        "button_danger_foreground",
+                        colors.button_danger_foreground,
+                        colors.danger_foreground,
+                    ),
+                    (
+                        "button_danger_hover",
+                        colors.button_danger_hover,
+                        colors.danger_hover,
+                    ),
+                    (
+                        "button_danger_active",
+                        colors.button_danger_active,
+                        colors.danger_active,
+                    ),
+                    ("success", colors.success, mono.ok_fill),
+                    (
+                        "success_foreground",
+                        colors.success_foreground,
+                        mono.ok_fill_fg,
+                    ),
+                    ("button_success", colors.button_success, colors.success),
+                    (
+                        "button_success_foreground",
+                        colors.button_success_foreground,
+                        colors.success_foreground,
+                    ),
+                    (
+                        "button_success_hover",
+                        colors.button_success_hover,
+                        colors.success_hover,
+                    ),
+                    (
+                        "button_success_active",
+                        colors.button_success_active,
+                        colors.success_active,
+                    ),
+                    ("warning", colors.warning, mono.warn_fill),
+                    (
+                        "warning_foreground",
+                        colors.warning_foreground,
+                        mono.warn_fill_fg,
+                    ),
+                    ("button_warning", colors.button_warning, colors.warning),
+                    (
+                        "button_warning_foreground",
+                        colors.button_warning_foreground,
+                        colors.warning_foreground,
+                    ),
+                    (
+                        "button_warning_hover",
+                        colors.button_warning_hover,
+                        colors.warning_hover,
+                    ),
+                    (
+                        "button_warning_active",
+                        colors.button_warning_active,
+                        colors.warning_active,
+                    ),
+                    ("info", colors.info, mono.cue_fill),
+                    ("info_foreground", colors.info_foreground, mono.cue_fill_fg),
+                    ("button_info", colors.button_info, colors.info),
+                    (
+                        "button_info_foreground",
+                        colors.button_info_foreground,
+                        colors.info_foreground,
+                    ),
+                    (
+                        "button_info_hover",
+                        colors.button_info_hover,
+                        colors.info_hover,
+                    ),
+                    (
+                        "button_info_active",
+                        colors.button_info_active,
+                        colors.info_active,
+                    ),
+                    ("accent", colors.accent, mono.surface_menu_hover),
+                    ("selection", colors.selection, mono.selection_bg),
+                    (
+                        "button_active",
+                        colors.button_active,
+                        mono.surface_button_active,
+                    ),
+                    (
+                        "secondary_active",
+                        colors.secondary_active,
+                        mono.surface_button_active,
+                    ),
+                    (
+                        "table_head_foreground",
+                        colors.table_head_foreground,
+                        mono.fg_2,
+                    ),
+                    (
+                        "table_foot_foreground",
+                        colors.table_foot_foreground,
+                        mono.fg_2,
+                    ),
+                    ("progress_bar", colors.progress_bar, mono.accent),
+                    ("drag_border", colors.drag_border, mono.accent),
+                    ("link_hover", colors.link_hover, mono.accent_fill_hover),
+                    ("link_active", colors.link_active, mono.accent_fill_active),
+                    ("primary", colors.primary, mono.accent_fill),
+                    (
+                        "primary_foreground",
+                        colors.primary_foreground,
+                        mono.accent_fill_fg,
+                    ),
+                    ("button_primary", colors.button_primary, colors.primary),
+                    (
+                        "button_primary_foreground",
+                        colors.button_primary_foreground,
+                        colors.primary_foreground,
+                    ),
+                    (
+                        "button_primary_hover",
+                        colors.button_primary_hover,
+                        colors.primary_hover,
+                    ),
+                    (
+                        "button_primary_active",
+                        colors.button_primary_active,
+                        colors.primary_active,
+                    ),
+                    ("tab", colors.tab, mono.bg_chrome),
+                    ("tab_active", colors.tab_active, mono.tab_active_bg),
+                    ("tab_bar", colors.tab_bar, mono.bg_chrome),
+                    ("slider_bar", colors.slider_bar, mono.accent),
+                    ("slider_thumb", colors.slider_thumb, mono.slider_thumb),
+                    ("ring", colors.ring, mono.focus),
+                    ("link", colors.link, mono.accent),
+                    ("input", colors.input, mono.input_border),
+                    ("border", colors.border, mono.border),
                     (
                         "primary_hover",
                         colors.primary_hover,
-                        mono.accent.opacity(0.9),
+                        mono.accent_fill_hover,
                     ),
                     (
                         "primary_active",
                         colors.primary_active,
-                        mono.accent.opacity(0.84),
+                        mono.accent_fill_active,
                     ),
-                    ("danger_hover", colors.danger_hover, mono.err.opacity(0.9)),
-                    (
-                        "danger_active",
-                        colors.danger_active,
-                        mono.err.opacity(0.84),
-                    ),
-                    ("success_hover", colors.success_hover, mono.ok.opacity(0.9)),
-                    (
-                        "success_active",
-                        colors.success_active,
-                        mono.ok.opacity(0.84),
-                    ),
-                    (
-                        "warning_hover",
-                        colors.warning_hover,
-                        mono.warn.opacity(0.9),
-                    ),
+                    ("danger_hover", colors.danger_hover, mono.err_fill_hover),
+                    ("danger_active", colors.danger_active, mono.err_fill_active),
+                    ("success_hover", colors.success_hover, mono.ok_fill_hover),
+                    ("success_active", colors.success_active, mono.ok_fill_active),
+                    ("warning_hover", colors.warning_hover, mono.warn_fill_hover),
                     (
                         "warning_active",
                         colors.warning_active,
-                        mono.warn.opacity(0.84),
+                        mono.warn_fill_active,
                     ),
-                    ("info_hover", colors.info_hover, mono.cue.opacity(0.9)),
-                    ("info_active", colors.info_active, mono.cue.opacity(0.84)),
-                    (
-                        "overlay",
-                        colors.overlay,
-                        black_alpha(if mono.is_dark { 0.55 } else { 0.28 }),
-                    ),
+                    ("info_hover", colors.info_hover, mono.cue_fill_hover),
+                    ("info_active", colors.info_active, mono.cue_fill_active),
+                    ("overlay", colors.overlay, mono.scrim),
                     ("secondary", colors.secondary, mono.surface_button),
                     (
                         "secondary_hover",
@@ -764,17 +1131,58 @@ mod tests {
                         colors.button_hover,
                         mono.surface_button_hover,
                     ),
+                    ("switch", colors.switch, mono.switch_track),
+                    ("switch_thumb", colors.switch_thumb, mono.accent_fill_fg),
                 ] {
                     assert!(
                         hsla_near(actual, expected),
-                        "{preference:?}: {name}: {actual:?} != former {expected:?}"
+                        "{preference:?}: {name}: {actual:?} != expected {expected:?}"
                     );
                 }
-                assert_eq!(cx.theme().font_size, px(13.));
+                assert!(!cx.theme().focus_ring);
+                assert!(hsla_near(cx.theme().transparent, mono.sb_track));
+                assert!(hsla_near(
+                    cx.theme()
+                        .highlight_theme
+                        .style
+                        .editor_background
+                        .expect("editor background"),
+                    mono.surface_code,
+                ));
+                assert_eq!(cx.theme().font_size, metrics::FONT_SIZE_MD);
                 assert_eq!(cx.theme().radius, px(8.));
                 assert_eq!(cx.theme().radius_lg, px(12.));
             }
         });
+    }
+
+    #[test]
+    fn all_140_gpui_theme_colors_replace_the_sentinel() {
+        let sentinel =
+            serde_json::to_value(hsla(0.83, 0.99, 0.51, 0.77)).expect("sentinel serializes");
+        for dark in [false, true] {
+            let mut theme = Theme::default();
+            let mut colors = serde_json::to_value(theme.colors).expect("theme colors serialize");
+            let fields = colors.as_object_mut().expect("theme colors are an object");
+            assert_eq!(fields.len(), 140, "review new upstream theme fields");
+            for value in fields.values_mut() {
+                *value = sentinel.clone();
+            }
+            theme.colors = serde_json::from_value(colors).expect("sentinel colors deserialize");
+            paint_theme_colors(&mut theme, &resolve(dark));
+            let colors = serde_json::to_value(theme.colors).expect("painted colors serialize");
+            let unmapped: Vec<_> = colors
+                .as_object()
+                .expect("theme colors are an object")
+                .iter()
+                .filter(|(_, value)| **value == sentinel)
+                .map(|(name, _)| name.as_str())
+                .collect();
+            assert!(
+                unmapped.is_empty(),
+                "dark={dark}: unmapped colors: {unmapped:?}"
+            );
+        }
     }
 
     #[test]

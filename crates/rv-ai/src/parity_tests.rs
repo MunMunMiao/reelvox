@@ -1424,6 +1424,7 @@ async fn assert_interrupted_retry_preserves_saved_turns(
 
     let mut params = transcript_params(conversation_id, &prior[2..3]);
     params.max_tokens = Some(400);
+    params.skill_names = Some(vec!["no-fixture-skill".into()]);
     let run_id = "interrupted-retry";
     let mut compacted = false;
     let mut end = None;
@@ -1500,6 +1501,7 @@ async fn failed_then_successful_retry_of_unanswered_user_commits_both_checkpoint
     ] {
         let mut params = transcript_params(conversation_id, &prior[2..]);
         params.max_tokens = Some(400);
+        params.skill_names = Some(vec!["no-fixture-skill".into()]);
         let mut compacted = false;
         let mut end = None;
         agent
@@ -1581,6 +1583,7 @@ async fn retry_reusing_native_checkpoint_refreshes_stale_portable_checkpoint() {
 
     let mut params = transcript_params(conversation_id, &prior[2..3]);
     params.max_tokens = Some(400);
+    params.skill_names = Some(vec!["no-fixture-skill".into()]);
     agent
         .stream_chat("reuse-native-checkpoint", params, |event| {
             assert_ne!(event["name"], "context_compacted");
@@ -1665,6 +1668,7 @@ async fn retry_reusing_native_checkpoint_exports_the_retained_duplicate_rows() {
         ]);
         let mut params = transcript_params(conversation_id, &[prompt]);
         params.max_tokens = Some(400);
+        params.skill_names = Some(vec!["no-fixture-skill".into()]);
         agent
             .stream_chat("interrupted-duplicates", params.clone(), |_| {})
             .await
@@ -2728,22 +2732,17 @@ async fn skills_reject_disabled_only_and_traversal() {
             .list()
             .unwrap()
             .iter()
-            .any(|skill| skill.name == "cue-sheet-audit")
+            .any(|skill| skill.name == "tag-conventions")
     );
-    skills.set_enabled("music-tag-cleanup", false).unwrap();
+    skills.set_enabled("album-cleanup", false).unwrap();
     let err = skills.tools(None).unwrap()[0]
-        .run(json!({"name": "music-tag-cleanup"}))
+        .run(json!({"name": "album-cleanup"}))
         .await
         .unwrap_err();
     assert!(err.to_string().contains("disabled") || err.to_string().contains("not allowed"));
-    skills.set_enabled("music-tag-cleanup", true).unwrap();
-    let only = skills.tools(Some(&["cue-sheet-audit".into()])).unwrap();
-    assert!(
-        only[0]
-            .run(json!({"name": "music-tag-cleanup"}))
-            .await
-            .is_err()
-    );
+    skills.set_enabled("album-cleanup", true).unwrap();
+    let only = skills.tools(Some(&["tag-conventions".into()])).unwrap();
+    assert!(only[0].run(json!({"name": "album-cleanup"})).await.is_err());
     let stage = dir.path().join("bundle");
     std::fs::create_dir_all(stage.join("notes")).unwrap();
     std::fs::write(
@@ -2794,7 +2793,7 @@ async fn skills_reject_disabled_only_and_traversal() {
 }
 
 #[tokio::test]
-async fn skill_catalog_has_only_inline_builtins_and_installed_user_skills() {
+async fn skill_catalog_embeds_assets_skills_and_supports_user_overrides() {
     let dir = tempfile::tempdir().unwrap();
     let (db, _) = open_db();
     let skills = SkillsService::new(db, dir.path());
@@ -2804,32 +2803,55 @@ async fn skill_catalog_has_only_inline_builtins_and_installed_user_skills() {
             .iter()
             .map(|item| item.name.as_str())
             .collect::<Vec<_>>(),
-        ["cue-sheet-audit", "music-tag-cleanup"]
+        [
+            "album-cleanup",
+            "artist-normalization",
+            "import-new-music",
+            "library-health-check",
+            "metadata-lookup",
+            "tag-conventions",
+            "transcode-for-device",
+        ]
     );
     assert!(
         catalog
             .iter()
-            .all(|item| item.source == rv_core::SkillSourceKind::Builtin
-                && item.resources.is_empty())
+            .all(|item| item.source == rv_core::SkillSourceKind::Builtin)
     );
+    for item in &catalog {
+        if item.name == "tag-conventions" {
+            assert_eq!(
+                item.resources,
+                ["references/field-formats.md", "references/text-fidelity.md"]
+            );
+        } else {
+            assert!(item.resources.is_empty(), "{}", item.name);
+        }
+    }
     let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/skills");
     for item in std::fs::read_dir(assets).unwrap() {
-        let name = item.unwrap().file_name().into_string().unwrap();
-        assert!(skills.get(&name).is_err());
+        let entry = item.unwrap();
+        if !entry.file_type().unwrap().is_dir() {
+            continue;
+        }
+        let name = entry.file_name().into_string().unwrap();
+        let detail = skills.get(&name).unwrap();
+        let expected_raw = std::fs::read_to_string(entry.path().join("SKILL.md")).unwrap();
+        assert_eq!(detail.raw_markdown, expected_raw);
     }
 
     let source = dir.path().join("custom");
     std::fs::create_dir(&source).unwrap();
     std::fs::write(
         source.join("SKILL.md"),
-        "---\r\nname: music-tag-cleanup\r\ndescription: Local rules. # comment\r\nallowed-tools: [get_tracks, list_values]\r\n---\r\nLocal body.\r\n",
+        "---\r\nname: album-cleanup\r\ndescription: Local rules. # comment\r\nallowed-tools: [get_tracks, list_values]\r\n---\r\nLocal body.\r\n",
     )
     .unwrap();
     let installed = skills.install(source.to_str().unwrap(), false).unwrap();
     assert_eq!(installed.allowed_tools, ["get_tracks", "list_values"]);
     let path = installed.dir_path.unwrap();
     skills.install(&path, true).unwrap();
-    let detail = skills.get("music-tag-cleanup").unwrap();
+    let detail = skills.get("album-cleanup").unwrap();
     assert_eq!(detail.body, "Local body.\r\n");
     assert_eq!(detail.summary.source, rv_core::SkillSourceKind::User);
 
@@ -2840,7 +2862,7 @@ async fn skill_catalog_has_only_inline_builtins_and_installed_user_skills() {
     assert!(
         integration
             .instructions
-            .contains("<skill name=\"music-tag-cleanup\">Local rules.</skill>")
+            .contains("<skill name=\"album-cleanup\">Local rules.</skill>")
     );
     assert!(!integration.instructions.contains("Local body."));
     assert!(
@@ -2873,14 +2895,14 @@ Body"
         std::os::unix::fs::symlink(nested, installed.join("alias")).unwrap();
         assert!(
             integration.tools[1]
-                .run(json!({"skill":"music-tag-cleanup","path":"alias/real.md"}))
+                .run(json!({"skill":"album-cleanup","path":"alias/real.md"}))
                 .await
                 .is_err()
         );
         std::fs::remove_file(installed.join("SKILL.md")).unwrap();
         std::os::unix::fs::symlink(source.join("SKILL.md"), installed.join("SKILL.md")).unwrap();
         assert_eq!(
-            skills.get("music-tag-cleanup").unwrap().summary.source,
+            skills.get("album-cleanup").unwrap().summary.source,
             rv_core::SkillSourceKind::Builtin
         );
     }
@@ -2895,21 +2917,21 @@ async fn skill_activation_and_resource_results_match_agent_wire_shapes() {
     for name in ["references", "assets", "scripts", "notes"] {
         std::fs::create_dir_all(source.join(name)).unwrap();
     }
-    std::fs::write(source.join("SKILL.md"), "---\nname: music-tag-cleanup\ndescription: Example cleanup. Trigger phrases: fix my tags.\ncompatibility: Local files\n---\nUse the custom workflow.\n").unwrap();
+    std::fs::write(source.join("SKILL.md"), "---\nname: album-cleanup\ndescription: Example cleanup. Trigger phrases: fix my tags.\ncompatibility: Local files\n---\nUse the custom workflow.\n").unwrap();
     std::fs::write(source.join("references/guide.md"), "A local guide.").unwrap();
     std::fs::write(source.join("assets/detail.bin"), [0x00, 0xff]).unwrap();
     std::fs::write(source.join("scripts/helper.sh"), "exit 0").unwrap();
     std::fs::write(source.join("notes/hidden.txt"), "private").unwrap();
     let skills = SkillsService::new(db.clone(), dir.path());
     skills.install(source.to_str().unwrap(), false).unwrap();
-    let selected = ["music-tag-cleanup".to_owned()];
+    let selected = ["album-cleanup".to_owned()];
     let integration = skills
         .agent_integration(Some(&selected), ProviderKind::Openai)
         .unwrap();
     assert!(integration.instructions.contains("## Available skills"));
     let load = &integration.tools[0];
     let read = &integration.tools[1];
-    let args = json!({"name":"music-tag-cleanup"});
+    let args = json!({"name":"album-cleanup"});
     let loaded = load.run(args.clone()).await.unwrap();
     let loaded = loaded.as_json().unwrap();
     assert_eq!(loaded["content"], "Use the custom workflow.");
@@ -2927,15 +2949,15 @@ async fn skill_activation_and_resource_results_match_agent_wire_shapes() {
             .contains("already loaded")
     );
     let binary = read
-        .run(json!({"skill":"music-tag-cleanup","path":"assets/detail.bin"}))
+        .run(json!({"skill":"album-cleanup","path":"assets/detail.bin"}))
         .await
         .unwrap();
     assert_eq!(
         binary.as_json().unwrap(),
-        &json!({"skill":"music-tag-cleanup","path":"assets/detail.bin","content":"AP8=","encoding":"base64"})
+        &json!({"skill":"album-cleanup","path":"assets/detail.bin","content":"AP8=","encoding":"base64"})
     );
     assert!(
-        read.run(json!({"skill":"music-tag-cleanup","path":"notes/hidden.txt"}))
+        read.run(json!({"skill":"album-cleanup","path":"notes/hidden.txt"}))
             .await
             .is_err()
     );
@@ -2969,8 +2991,8 @@ async fn skill_activation_and_resource_results_match_agent_wire_shapes() {
         .unwrap();
     llm.scripts.lock().unwrap().push(json!({
         "toolCalls":[
-            {"toolName":"load_skill","args":{"name":"music-tag-cleanup"}},
-            {"toolName":"read_skill_resource","args":{"skill":"music-tag-cleanup","path":"references/guide.md"}}
+            {"toolName":"load_skill","args":{"name":"album-cleanup"}},
+            {"toolName":"read_skill_resource","args":{"skill":"album-cleanup","path":"references/guide.md"}}
         ],
         "finalText":"Read the workflow."
     }));
@@ -3008,7 +3030,7 @@ async fn skill_activation_and_resource_results_match_agent_wire_shapes() {
         assert!(branch["properties"].get("mime").is_none());
     }
     assert!(chunks.iter().any(|chunk| chunk["name"] == "skills:state"
-        && chunk["value"]["catalog"][0]["name"] == "music-tag-cleanup"
+        && chunk["value"]["catalog"][0]["name"] == "album-cleanup"
         && chunk["value"]["activated"] == json!([])));
     let stored = store.load_stored_messages(conv.id).unwrap();
     let results: Vec<_> = stored
@@ -3019,7 +3041,7 @@ async fn skill_activation_and_resource_results_match_agent_wire_shapes() {
     assert_eq!(results[0]["content"], "Use the custom workflow.");
     assert_eq!(
         results[1],
-        json!({"skill":"music-tag-cleanup","path":"references/guide.md","content":"A local guide.","encoding":"utf8"})
+        json!({"skill":"album-cleanup","path":"references/guide.md","content":"A local guide.","encoding":"utf8"})
     );
 }
 
@@ -5116,7 +5138,7 @@ async fn portable_checkpoint_replays_reasoning_after_parallel_tool_results() {
     let agent = agent_for(&db, &cipher);
     let params = |prompt| {
         let mut params = chat_params(conversation.id, prompt);
-        params.skill_names = Some(vec![]);
+        params.skill_names = Some(vec!["no-fixture-skill".into()]);
         params.max_tokens = Some(budget);
         params
     };

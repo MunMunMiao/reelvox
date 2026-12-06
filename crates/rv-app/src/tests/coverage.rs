@@ -531,13 +531,7 @@ async fn cover_shell_and_ai(
     call(app, seen, "providers.delete", json!({"id": provider_id})).await;
 
     call(app, seen, "skills.list", json!({})).await;
-    call(
-        app,
-        seen,
-        "skills.get",
-        json!({"name": "music-tag-cleanup"}),
-    )
-    .await;
+    call(app, seen, "skills.get", json!({"name": "album-cleanup"})).await;
     call(
         app,
         seen,

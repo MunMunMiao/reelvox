@@ -1,5 +1,5 @@
 //! Tests for the id-only reads, membership counts, checked reorder, transactional paste,
-//! reader pool, cached library stats and the v4 migration.
+//! reader pool, cached library stats and the v4/v5 migrations.
 
 use crate::{
     CURRENT_SCHEMA_VERSION, DROPPED_INDEXES, DatabaseErrorCode, LibraryDatabase, LibraryRepository,
@@ -982,7 +982,7 @@ fn v3_databases_migrate_to_v4_indexes() {
         })
         .unwrap();
     assert_eq!(version, CURRENT_SCHEMA_VERSION);
-    assert_eq!(CURRENT_SCHEMA_VERSION, 4);
+    assert!(version >= 4);
     for dropped in DROPPED_INDEXES {
         assert!(!indexes.iter().any(|name| name == dropped), "{dropped}");
     }
@@ -1003,4 +1003,65 @@ fn v3_databases_migrate_to_v4_indexes() {
             .len(),
         10
     );
+}
+
+#[test]
+fn v4_databases_migrate_to_v5_indexes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v4.db");
+    {
+        let db = LibraryDatabase::open(&path).unwrap();
+        let (repo, ids) = seeded(&db, 12);
+        repo.add_tracks_to_worklist(db.default_worklist_id(), &ids)
+            .unwrap();
+        // Rewind to the v4 index set by recreating the five indexes dropped in v5.
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                r#"CREATE INDEX "tracks_artist_key_idx" ON "tracks" ("artist_key");
+                   CREATE INDEX "tracks_artist_id" ON "tracks" ("artist_id");
+                   CREATE INDEX "tracks_artist_fields" ON "tracks" ("artist", "album", "album_artist");
+                   CREATE INDEX "tracks_album_key_page" ON "tracks" (
+                     "album_key", "album", "album_artist", "artist", "album_fold",
+                     "group_artist_fold", "year", "has_cover", "duration_ms", "added_at"
+                   ) WHERE "album_key" IS NOT NULL AND "album_key" != '';
+                   CREATE INDEX "tracks_summary_cover" ON "tracks" (
+                     "missing", "scan_error", "has_cover", "added_at", "duration_ms", "size",
+                     "title", "artist", "album", "album_artist", "genre", "year", "track_no"
+                   );
+                   PRAGMA user_version = 4;"#,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
+    let db = LibraryDatabase::open(&path).unwrap();
+    let (version, indexes): (i32, Vec<String>) = db
+        .with_conn(|conn| {
+            let version = conn.query_row("PRAGMA user_version", (), |row| row.get(0))?;
+            let mut stmt = conn.prepare(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_%'",
+            )?;
+            let names = stmt
+                .query_map((), |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok((version, names))
+        })
+        .unwrap();
+    assert_eq!(version, CURRENT_SCHEMA_VERSION);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 5);
+    for dropped in DROPPED_INDEXES {
+        assert!(!indexes.iter().any(|name| name == dropped), "{dropped}");
+    }
+    for kept in [
+        "tracks_artist_idx",
+        "tracks_added_at_idx",
+        "tracks_container_id",
+        "tracks_container_path_id",
+        "tracks_id_facet_cover",
+    ] {
+        assert!(indexes.iter().any(|name| name == kept), "{kept}");
+    }
+    let repo = LibraryRepository::new(db);
+    assert_eq!(repo.view_counts(None).unwrap().all, 12);
+    assert_eq!(repo.overview(None).unwrap().total_tracks, 12);
 }

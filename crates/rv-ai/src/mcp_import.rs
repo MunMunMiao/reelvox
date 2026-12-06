@@ -39,6 +39,8 @@ pub enum McpImportError {
     HeaderName { name: String },
     #[error("Header {name} must be a string.")]
     HeaderValue { name: String },
+    #[error("Header {name} contains invalid control characters.")]
+    HeaderValueInvalid { name: String },
     #[error("toolPolicy.{name} must be a boolean.")]
     ToolPolicyValue { name: String },
     #[error("{server}: clientSecret requires clientId")]
@@ -53,6 +55,13 @@ pub fn is_valid_mcp_header_name(name: &str) -> bool {
         && name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
+/// Header values accepted by the MCP importer and secret store: valid HTTP header
+/// values with no CR, LF, or NUL control characters.
+pub fn is_valid_mcp_header_value(value: &str) -> bool {
+    !value.bytes().any(|byte| matches!(byte, b'\r' | b'\n' | 0))
+        && reqwest::header::HeaderValue::from_str(value).is_ok()
 }
 
 /// Parse Claude Desktop / Cursor MCP JSON into create inputs.
@@ -135,6 +144,9 @@ fn headers_of(object: &Value) -> Result<BTreeMap<String, String>, McpImportError
         let Some(text) = value.as_str() else {
             return Err(McpImportError::HeaderValue { name: name.clone() });
         };
+        if !is_valid_mcp_header_value(text) {
+            return Err(McpImportError::HeaderValueInvalid { name: name.clone() });
+        }
         headers.insert(name.clone(), text.to_owned());
     }
     Ok(headers)
@@ -191,9 +203,12 @@ fn server_from_value(name: &str, value: &Value) -> Result<CreateMcpServerInput, 
     if client_secret.is_some() && client_id.is_none() {
         return Err(McpImportError::ClientSecretWithoutClientId { server: server() });
     }
-    let auth = match string_field(value, "authKind", "auth_kind") {
+    let auth = match string_field(value, "authKind", "auth_kind")
+        .map(|raw| raw.trim().to_ascii_lowercase())
+        .as_deref()
+    {
         Some("none") => McpAuthKind::None,
-        Some("token") => McpAuthKind::Token,
+        Some("token" | "bearer") => McpAuthKind::Token,
         Some("headers") => McpAuthKind::Headers,
         Some("oauth") => McpAuthKind::Oauth,
         Some(_) => return Err(McpImportError::UnknownAuthKind { server: server() }),
@@ -300,6 +315,18 @@ mod tests {
                 },
             ),
             (
+                r#"{"mcpServers":{"s":{"url":"https://example.test","headers":{"X-Key":"ok\r\nX-Injected: 1"}}}}"#,
+                McpImportError::HeaderValueInvalid {
+                    name: "X-Key".into(),
+                },
+            ),
+            (
+                r#"{"mcpServers":{"s":{"url":"https://example.test","headers":{"X-Key":"null\u0000byte"}}}}"#,
+                McpImportError::HeaderValueInvalid {
+                    name: "X-Key".into(),
+                },
+            ),
+            (
                 r#"{"mcpServers":{"s":{"url":"https://example.test","toolPolicy":{"tool":123}}}}"#,
                 McpImportError::ToolPolicyValue {
                     name: "tool".into(),
@@ -319,11 +346,28 @@ mod tests {
     }
 
     #[test]
-    fn header_names_are_ascii_tokens() {
+    fn header_names_and_values_reject_invalid_tokens_and_control_chars() {
         assert!(is_valid_mcp_header_name("X-Api-Key"));
         assert!(!is_valid_mcp_header_name("Bad Header"));
         assert!(!is_valid_mcp_header_name(""));
         assert!(!is_valid_mcp_header_name("X_Key"));
         assert!(!is_valid_mcp_header_name("Ключ"));
+
+        assert!(is_valid_mcp_header_value("Bearer abc.123"));
+        assert!(!is_valid_mcp_header_value("line1\r\nX-Evil: 1"));
+        assert!(!is_valid_mcp_header_value("line1\nline2"));
+        assert!(!is_valid_mcp_header_value("bad\0nul"));
+        assert!(!is_valid_mcp_header_value("bad\x7fdel"));
+    }
+
+    #[test]
+    fn auth_kind_accepts_case_insensitive_bearer_alias() {
+        for kind in ["bearer", "BEARER", " Token "] {
+            let parsed = parse_mcp_import_json(&format!(
+                r#"{{"mcpServers":{{"s":{{"url":"https://example.test/mcp","authKind":"{kind}","token":"t"}}}}}}"#
+            ))
+            .expect("bearer alias");
+            assert_eq!(parsed.servers[0].auth_kind, Some(McpAuthKind::Token));
+        }
     }
 }

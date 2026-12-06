@@ -587,3 +587,208 @@ fn diagnostics_export_writes_into_the_chosen_folder() {
     let default = test.app.export_diagnostics().expect("default export");
     assert!(std::path::Path::new(&default.path).starts_with(test.app.diagnostics_dir()));
 }
+
+#[test]
+fn encrypted_secrets_ddl_matches_between_rv_db_and_rv_secrets_and_wires_telemetry() {
+    let normalize = |sql: &str| sql.split_whitespace().collect::<Vec<_>>().join(" ");
+    let db_ddl = rv_db::CORE_TABLES_DDL
+        .iter()
+        .find(|ddl| ddl.contains(r#""encrypted_secrets""#))
+        .expect("rv_db CORE_TABLES_DDL must contain encrypted_secrets");
+    assert_eq!(
+        normalize(db_ddl),
+        normalize(rv_secrets::ENCRYPTED_SECRETS_DDL),
+        "rv-secrets standalone ENCRYPTED_SECRETS_DDL drifted from rv-db CORE_TABLES_DDL"
+    );
+
+    let test = open_app();
+    test.app.reset_telemetry();
+    test.app
+        .secrets()
+        .set_secret("provider", "1", "sk-telemetry-check")
+        .unwrap();
+    assert_eq!(
+        test.app
+            .secrets()
+            .get_secret("provider", "1")
+            .unwrap()
+            .as_deref(),
+        Some("sk-telemetry-check")
+    );
+    let snap = test.app.telemetry_snapshot();
+    assert!(snap.sqlite.lock_acquisitions >= 2);
+    assert!(snap.sqlite.write_count >= 1);
+    assert!(snap.sqlite.query_count >= 1);
+}
+
+#[tokio::test]
+async fn partial_apply_and_undo_invalidate_cover_cache_and_emit_library_changed() {
+    use std::collections::BTreeMap;
+
+    use rv_core::{
+        CoverEdit, EditSource, FieldAction, LibraryChangeReason, TrackEditPlan, UndoBatchParams,
+        UpdateTagsInput,
+    };
+    use rv_db::NewTrack;
+    use rv_media::PartialEditCommit;
+    use rv_taglib::{TaglibPictureInput, TaglibWriteOptions, write_audio_metadata};
+
+    let test = open_app();
+    let app = &test.app;
+
+    let wav_path = test.dir.path().join("first.wav");
+    super::support::write_wav(&wav_path, 300);
+    write_audio_metadata(
+        &wav_path,
+        &TaglibWriteOptions {
+            pictures: Some(vec![TaglibPictureInput {
+                data: super::support::TINY_PNG.to_vec(),
+                mime_type: Some("image/png".into()),
+                description: Some("Front".into()),
+                picture_type: Some("Front Cover".into()),
+            }]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let cue_path = test.dir.path().join("album.cue");
+    std::fs::write(
+        &cue_path,
+        "TITLE \"Album\"\nFILE \"disc.flac\" WAVE\n  TRACK 01 AUDIO\n    TITLE \"Prelude\"\n    INDEX 01 00:00:00\n",
+    )
+    .unwrap();
+
+    let wav_str = wav_path.to_string_lossy().into_owned();
+    let wav_meta = std::fs::metadata(&wav_path).unwrap();
+    let wav_size = wav_meta.len() as i64;
+    let first_track = NewTrack {
+        path: wav_str.clone(),
+        track_key: format!("file:{wav_str}"),
+        cue_path: None,
+        cue_track_no: None,
+        cue_start_ms: None,
+        cue_end_ms: None,
+        size: wav_size,
+        mtime: 100,
+        container: "wav".into(),
+        codec: "pcm_s16le".into(),
+        duration_ms: 300,
+        bitrate: None,
+        sample_rate: Some(44_100),
+        channels: Some(2),
+        bit_depth: Some(16),
+        title: Some("Original".into()),
+        artist: None,
+        album: None,
+        album_artist: None,
+        genre: None,
+        year: None,
+        track_no: None,
+        track_total: None,
+        disc_no: None,
+        disc_total: None,
+        comment: None,
+        has_cover: true,
+        cover_hash: Some(rv_db::cover_hash(super::support::TINY_PNG)),
+        tags: BTreeMap::new(),
+        writable: true,
+        scan_error: None,
+    };
+    let cue_backing = test
+        .dir
+        .path()
+        .join("disc.flac")
+        .to_string_lossy()
+        .into_owned();
+    let cue_track = NewTrack {
+        track_key: format!("cue:{}:1", cue_path.display()),
+        path: cue_backing,
+        cue_path: Some(cue_path.display().to_string()),
+        cue_track_no: Some(1),
+        has_cover: false,
+        cover_hash: None,
+        title: Some("Prelude".into()),
+        ..first_track.clone()
+    };
+    let up = app
+        .repo()
+        .upsert_tracks(&[first_track.clone(), cue_track.clone()])
+        .unwrap();
+    let first_id = up.track_ids_by_key[&first_track.track_key];
+    let cue_id = up.track_ids_by_key[&cue_track.track_key];
+
+    // Prime cover cache for `first_id` so we can verify invalidation on partial commit.
+    assert!(
+        app.cover_cache()
+            .get_cover(first_id, &wav_path, wav_size, 100)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(app.cover_cache().status().unwrap().entries, 1);
+
+    let mut events = app.subscribe_events();
+    let err = app
+        .update_tags(UpdateTagsInput {
+            source: Some(EditSource::UiBatch),
+            summary: "partial apply test".into(),
+            edits: vec![
+                TrackEditPlan {
+                    track_id: first_id,
+                    fields: BTreeMap::from([(
+                        "TITLE".into(),
+                        FieldAction::Set {
+                            values: vec!["Committed First".into()],
+                        },
+                    )]),
+                    cover: Some(CoverEdit::Clear),
+                },
+                TrackEditPlan {
+                    track_id: cue_id,
+                    fields: BTreeMap::from([(
+                        "TITLE".into(),
+                        FieldAction::Set {
+                            values: vec!["bad \" quote".into()],
+                        },
+                    )]),
+                    cover: None,
+                },
+            ],
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, RpcErrorCode::InvalidArgument);
+    let partial: PartialEditCommit =
+        serde_json::from_str(err.detail.as_deref().expect("partial commit detail")).unwrap();
+    let PartialEditCommit::Apply {
+        batch_id,
+        updated_track_ids,
+        ..
+    } = partial
+    else {
+        panic!("expected PartialEditCommit::Apply, got {partial:?}");
+    };
+    assert_eq!(updated_track_ids, vec![first_id]);
+    assert_eq!(
+        app.cover_cache().status().unwrap().entries,
+        0,
+        "partial commit must invalidate cached cover of committed track"
+    );
+    match events.try_recv().unwrap() {
+        BackendEvent::LibraryChanged(payload) => {
+            assert_eq!(payload.reason, LibraryChangeReason::Edit);
+            assert_eq!(payload.track_ids, vec![first_id]);
+        }
+        other => panic!("expected LibraryChanged(Edit), got {other:?}"),
+    }
+
+    // Undo the partial batch cleanly to verify the surfaced batch_id is immediately undoable.
+    let undone = app.undo_batch(&UndoBatchParams { batch_id }).await.unwrap();
+    assert_eq!(undone.restored_track_ids, vec![first_id]);
+    match events.try_recv().unwrap() {
+        BackendEvent::LibraryChanged(payload) => {
+            assert_eq!(payload.reason, LibraryChangeReason::Undo);
+            assert_eq!(payload.track_ids, vec![first_id]);
+        }
+        other => panic!("expected LibraryChanged(Undo), got {other:?}"),
+    }
+}

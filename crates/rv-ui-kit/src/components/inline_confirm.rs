@@ -18,7 +18,6 @@ use super::{MonoButton, MonoButtonSize, MonoButtonVariant};
 use crate::theme::MonoTheme;
 use crate::theme::metrics;
 use gpui_kit::base::{LogicalStyledExt as _, TestSupportExt, TestTextExt};
-use gpui_kit::component::Disableable as _;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, ClickEvent, ElementId, FocusHandle, IntoElement, ParentElement, RenderOnce,
@@ -240,9 +239,9 @@ impl InlineConfirm {
             .flex_col()
             .flex_shrink_0()
             .gap(if self.compact {
-                metrics::SPACE_8
-            } else {
                 metrics::SPACE_4
+            } else {
+                metrics::SPACE_8
             })
             .when(self.compact, |this| this.p_2())
             .text_start(cx)
@@ -267,7 +266,7 @@ impl InlineConfirm {
                     .child(
                         self.confirm
                             .button(MonoButtonVariant::Danger, size)
-                            .build(&theme, cx)
+                            .build_base(&theme)
                             .disabled(disabled)
                             .on_click(move |event, window, cx| {
                                 if let Some(on_confirm) = &on_confirm {
@@ -278,7 +277,7 @@ impl InlineConfirm {
                     .child(
                         self.cancel
                             .button(MonoButtonVariant::Ghost, size)
-                            .build(&theme, cx)
+                            .build_base(&theme)
                             .disabled(disabled)
                             .track_focus(&self.focus)
                             .on_click(move |event, window, cx| cancel(event, window, cx)),
@@ -307,7 +306,7 @@ impl RenderOnce for InlineConfirm {
             .child(
                 trigger
                     .button(MonoButtonVariant::DangerGhost, size)
-                    .build(&self.theme, cx)
+                    .build_base(&self.theme)
                     .disabled(self.disabled)
                     .track_focus(&self.focus)
                     .on_click(move |event, window, cx| {

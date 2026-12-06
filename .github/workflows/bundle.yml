@@ -64,57 +64,7 @@ jobs:
         run: |
           set -euo pipefail
           app="release/macos/Reelvox.app"
-          rm -rf "$app"
-          mkdir -p \
-            "$app/Contents/MacOS/resources" \
-            "$app/Contents/Resources/binaries" \
-            "$app/Contents/Resources/scripts/build-ffmpeg"
-          cp target/release/reelvox "$app/Contents/MacOS/reelvox"
-          chmod +x "$app/Contents/MacOS/reelvox"
-          cp resources/icons/icon.icns "$app/Contents/Resources/icon.icns"
-          cp -R resources/binaries/. "$app/Contents/Resources/binaries/"
-          chmod +x "$app/Contents/Resources/binaries"/ffmpeg-* "$app/Contents/Resources/binaries"/ffprobe-*
-          # The link sits in Contents/MacOS/resources/, so Contents/Resources is two levels up.
-          ln -s ../../Resources/binaries "$app/Contents/MacOS/resources/binaries"
-          cp -R assets/skills "$app/Contents/Resources/skills"
-          cp -R licenses "$app/Contents/Resources/licenses"
-          cp CC0-1.0.txt PUBLIC-DOMAIN.md "$app/Contents/Resources/"
-          cp scripts/build-ffmpeg/build.sh \
-            scripts/build-ffmpeg/build-windows.sh \
-            scripts/build-ffmpeg/versions.env \
-            "$app/Contents/Resources/scripts/build-ffmpeg/"
-          cp -R scripts/build-ffmpeg/LICENSES "$app/Contents/Resources/scripts/build-ffmpeg/LICENSES"
-          # Indented YAML would swallow a heredoc terminator, so write the plist in Python.
-          APP_PLIST="$app/Contents/Info.plist" python3 -c 'import os, textwrap; from pathlib import Path; Path(os.environ["APP_PLIST"]).write_text(textwrap.dedent("""
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-          <dict>
-            <key>CFBundleName</key>
-            <string>Reelvox</string>
-            <key>CFBundleDisplayName</key>
-            <string>Reelvox</string>
-            <key>CFBundleIdentifier</key>
-            <string>dev.reelvox.desktop</string>
-            <key>CFBundleExecutable</key>
-            <string>reelvox</string>
-            <key>CFBundleIconFile</key>
-            <string>icon.icns</string>
-            <key>CFBundlePackageType</key>
-            <string>APPL</string>
-            <key>CFBundleInfoDictionaryVersion</key>
-            <string>6.0</string>
-            <key>CFBundleShortVersionString</key>
-            <string>0.1.0</string>
-            <key>CFBundleVersion</key>
-            <string>0.1.0</string>
-            <key>LSMinimumSystemVersion</key>
-            <string>13.0</string>
-            <key>NSHighResolutionCapable</key>
-            <true/>
-          </dict>
-          </plist>
-          """).lstrip())'
+          bash scripts/bundle-macos.sh --release --no-build --require-sidecars --out "$app"
 
           if [ -n "${CSC_LINK:-}" ] && [ -n "${CSC_KEY_PASSWORD:-}" ]; then
             keychain="${RUNNER_TEMP}/signing.keychain-db"
@@ -195,6 +145,7 @@ jobs:
           rm -rf "$stage"
           mkdir -p \
             "$stage/assets" \
+            "$stage/licenses" \
             "$stage/resources/binaries" \
             "$stage/resources/icons" \
             "$stage/scripts/build-ffmpeg"
@@ -202,13 +153,26 @@ jobs:
           cp -R resources/binaries/. "$stage/resources/binaries/"
           cp resources/icons/icon.ico "$stage/resources/icons/icon.ico"
           cp -R assets/skills "$stage/assets/skills"
-          cp -R licenses "$stage/licenses"
+          cp -R licenses/taglib "$stage/licenses/taglib"
           cp CC0-1.0.txt PUBLIC-DOMAIN.md "$stage/"
           cp scripts/build-ffmpeg/build.sh \
             scripts/build-ffmpeg/build-windows.sh \
             scripts/build-ffmpeg/versions.env \
+            scripts/build-ffmpeg/components.env \
             "$stage/scripts/build-ffmpeg/"
           cp -R scripts/build-ffmpeg/LICENSES "$stage/scripts/build-ffmpeg/LICENSES"
+          PY=""
+          for candidate in python3 python; do
+            if command -v "$candidate" >/dev/null 2>&1 && "$candidate" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' >/dev/null 2>&1; then
+              PY="$candidate"
+              break
+            fi
+          done
+          if [ -z "$PY" ]; then
+            echo "::error::Python 3.9+ is required to verify staged Windows bundle resources"
+            exit 1
+          fi
+          "$PY" licenses/check-bundle-resources.py --stage "$stage" --platform windows --require-sidecars
           powershell.exe -NoProfile -Command "Compress-Archive -Path 'release/reelvox-${TRIPLE}' -DestinationPath 'release/reelvox-${TRIPLE}.zip' -Force"
 
       - name: Upload Windows bundle
@@ -253,23 +217,33 @@ jobs:
       - name: Stage Linux folder and archive
         run: |
           set -euo pipefail
+          # Linux packages rely on system ffmpeg/ffprobe from PATH or RV_FFMPEG_PATH;
+          # they do not ship FFmpeg sidecar binaries or scripts/build-ffmpeg/.
           stage="release/reelvox-${TRIPLE}"
           rm -rf "$stage"
           mkdir -p \
             "$stage/assets" \
+            "$stage/licenses" \
             "$stage/resources" \
-            "$stage/scripts/build-ffmpeg"
+            "$stage/share/applications" \
+            "$stage/share/icons/hicolor/32x32/apps" \
+            "$stage/share/icons/hicolor/128x128/apps" \
+            "$stage/share/icons/hicolor/256x256/apps" \
+            "$stage/share/icons/hicolor/512x512/apps" \
+            "$stage/share/icons/hicolor/scalable/apps"
           cp target/release/reelvox "$stage/reelvox"
           chmod +x "$stage/reelvox"
           cp -R resources/icons "$stage/resources/icons"
+          cp resources/linux/dev.reelvox.desktop.desktop "$stage/share/applications/dev.reelvox.desktop.desktop"
+          cp resources/icons/32x32.png "$stage/share/icons/hicolor/32x32/apps/dev.reelvox.desktop.png"
+          cp resources/icons/128x128.png "$stage/share/icons/hicolor/128x128/apps/dev.reelvox.desktop.png"
+          cp resources/icons/128x128@2x.png "$stage/share/icons/hicolor/256x256/apps/dev.reelvox.desktop.png"
+          cp resources/icons/icon.png "$stage/share/icons/hicolor/512x512/apps/dev.reelvox.desktop.png"
+          cp resources/icons/reelvox-app-icon.svg "$stage/share/icons/hicolor/scalable/apps/dev.reelvox.desktop.svg"
           cp -R assets/skills "$stage/assets/skills"
-          cp -R licenses "$stage/licenses"
+          cp -R licenses/taglib "$stage/licenses/taglib"
           cp CC0-1.0.txt PUBLIC-DOMAIN.md "$stage/"
-          cp scripts/build-ffmpeg/build.sh \
-            scripts/build-ffmpeg/build-windows.sh \
-            scripts/build-ffmpeg/versions.env \
-            "$stage/scripts/build-ffmpeg/"
-          cp -R scripts/build-ffmpeg/LICENSES "$stage/scripts/build-ffmpeg/LICENSES"
+          python3 licenses/check-bundle-resources.py --stage "$stage" --platform linux
           tar -czf "release/reelvox-${TRIPLE}.tar.gz" -C release "reelvox-${TRIPLE}"
 
       - name: Upload Linux bundle

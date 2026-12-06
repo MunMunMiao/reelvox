@@ -4,6 +4,7 @@
   "peakMeter.bar.smooth": "Suave",
   "peakMeter.canvas.a11y": "Medidor de picos",
   "peakMeter.channel.all": "Todos los canales",
+  "peakMeter.channel.midSide": "Medio / Lateral",
   "peakMeter.channel.monoMix": "Mezcla mono",
   "peakMeter.channel.stereoLr": "Estéreo L/R",
   "peakMeter.clip": "Recorte",

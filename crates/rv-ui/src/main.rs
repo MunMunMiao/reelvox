@@ -31,7 +31,7 @@ fn main() {
         .expect("open reelvox"),
     );
     let app_for_reopen = Arc::clone(&app);
-    let desktop = gpui_kit::application().with_assets(gpui_kit::assets::AllAssets);
+    let desktop = gpui_kit::application().with_assets(rv_ui_kit::assets::ReelvoxAssets);
     desktop.on_reopen(move |cx| {
         let _ = &app_for_reopen;
         rv_ui::app::focus_main_window(cx);

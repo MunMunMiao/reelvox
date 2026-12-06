@@ -7,16 +7,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rv_ai::{BoxFuture, LibraryToolMediaOps};
-use rv_audio::CoverCache;
+use rv_audio::{CoverCache, PlaybackCache};
 use rv_core::{
-    ApplyEditsResult, EditSource, InvocationMetricsRegistry, MetricOp, ScanReport, TrackEditPlan,
-    TranscodeStartParams, TranscodeTracksResult, UndoBatchResult,
+    ApplyEditsResult, BackendEvent, EditSource, InvocationMetricsRegistry, LibraryChangeReason,
+    LibraryChangedPayload, MetricOp, ScanReport, TrackEditPlan, TranscodeStartParams,
+    TranscodeTracksResult, UndoBatchResult,
 };
 use rv_db::LibraryDatabase;
 use rv_media::scope::{ScopeError, load_tracks_in_worklist};
 use rv_media::{
-    ApplyEditsRequest, ScanError, ScanOptions, TranscodeError, TranscodeTracksRequest,
-    apply_track_edits, import_library_paths, scan_library_root,
+    ApplyEditsRequest, PartialEditCommit, ScanError, ScanOptions, TranscodeError,
+    TranscodeTracksRequest, apply_track_edits, import_library_paths, scan_library_root,
     transcode_loaded_tracks_with_progress, undo_edit_batch,
 };
 
@@ -92,7 +93,7 @@ impl MediaOperations {
     }
 
     pub(crate) fn cancel(&self, id: &str) -> bool {
-        let active = self.active.lock().expect("media operations");
+        let active = crate::service::lock_unpoisoned(&self.active, "media operations");
         if let Some(operation) = active.get(id) {
             operation.store(true, Ordering::Relaxed);
             true
@@ -102,7 +103,8 @@ impl MediaOperations {
     }
 
     pub(crate) fn cancel_all(&self) {
-        for operation in self.active.lock().expect("media operations").values() {
+        for operation in crate::service::lock_unpoisoned(&self.active, "media operations").values()
+        {
             operation.store(true, Ordering::Relaxed);
         }
     }
@@ -116,9 +118,7 @@ impl MediaOperations {
         let operation_id = uuid::Uuid::new_v4().to_string();
         let cancel = Arc::new(AtomicBool::new(false));
         if cancellable {
-            self.active
-                .lock()
-                .expect("media operations")
+            crate::service::lock_unpoisoned(&self.active, "media operations")
                 .insert(operation_id.clone(), cancel.clone());
         }
         let progress = MediaProgress {
@@ -266,9 +266,7 @@ impl MediaOperations {
             })
             .await?;
         // Close the cancellation window under the same lock used by cancel().
-        self.active
-            .lock()
-            .expect("media operations")
+        crate::service::lock_unpoisoned(&self.active, "media operations")
             .remove(&run.progress.operation_id);
         if cancelled || run.cancel.load(Ordering::Relaxed) {
             run.progress.phase = MediaPhase::Cancelled;
@@ -322,11 +320,7 @@ struct ActiveMediaOperation<'a> {
 
 impl Drop for ActiveMediaOperation<'_> {
     fn drop(&mut self) {
-        let cancellable = self
-            .manager
-            .active
-            .lock()
-            .expect("media operations")
+        let cancellable = crate::service::lock_unpoisoned(&self.manager.active, "media operations")
             .remove(&self.progress.operation_id)
             .is_some();
         if matches!(
@@ -349,7 +343,21 @@ pub struct AppMediaOps {
     pub db: LibraryDatabase,
     pub data_dir: PathBuf,
     pub cover_cache: CoverCache,
+    pub(crate) playback_cache: PlaybackCache,
+    pub(crate) emit: Arc<dyn Fn(BackendEvent) + Send + Sync>,
     pub(crate) operations: Arc<MediaOperations>,
+}
+
+impl AppMediaOps {
+    fn notify_partial_library_change(&self, reason: LibraryChangeReason, track_ids: &[i64]) {
+        let track_ids = rv_core::dedup_ids(track_ids);
+        self.playback_cache.invalidate_tracks(&track_ids);
+        let _ = self.cover_cache.invalidate_tracks(&track_ids);
+        (self.emit)(BackendEvent::LibraryChanged(LibraryChangedPayload {
+            reason,
+            track_ids,
+        }));
+    }
 }
 
 impl std::fmt::Debug for AppMediaOps {
@@ -382,7 +390,7 @@ impl LibraryToolMediaOps for AppMediaOps {
             } else {
                 MediaOperation::Edit
             };
-            let result = self
+            let result = match self
                 .operations
                 .observe_mutation(
                     operation,
@@ -391,7 +399,27 @@ impl LibraryToolMediaOps for AppMediaOps {
                     |result| edit_outcomes(total, result),
                 )
                 .await
-                .map_err(|error| error.to_string())?;
+            {
+                Ok(result) => result,
+                Err(error) => {
+                    if let Some(PartialEditCommit::Apply {
+                        batch_id,
+                        updated_track_ids,
+                        ..
+                    }) = &error.partial
+                    {
+                        self.notify_partial_library_change(
+                            LibraryChangeReason::Edit,
+                            updated_track_ids,
+                        );
+                        return Err(format!(
+                            "{error} (partial commit: batchId={batch_id}, updatedTracks={})",
+                            updated_track_ids.len()
+                        ));
+                    }
+                    return Err(error.to_string());
+                }
+            };
             let _ = self
                 .cover_cache
                 .invalidate_tracks(&result.updated_track_ids);
@@ -404,7 +432,7 @@ impl LibraryToolMediaOps for AppMediaOps {
         batch_id: i64,
     ) -> BoxFuture<'a, Result<UndoBatchResult, String>> {
         Box::pin(async move {
-            let result = self
+            let result = match self
                 .operations
                 .observe_mutation(
                     MediaOperation::Undo,
@@ -413,7 +441,26 @@ impl LibraryToolMediaOps for AppMediaOps {
                     undo_outcomes,
                 )
                 .await
-                .map_err(|error| error.to_string())?;
+            {
+                Ok(result) => result,
+                Err(error) => {
+                    if let Some(PartialEditCommit::Undo {
+                        batch_id,
+                        restored_track_ids,
+                    }) = &error.partial
+                    {
+                        self.notify_partial_library_change(
+                            LibraryChangeReason::Undo,
+                            restored_track_ids,
+                        );
+                        return Err(format!(
+                            "{error} (partial undo: batchId={batch_id}, restoredTracks={})",
+                            restored_track_ids.len()
+                        ));
+                    }
+                    return Err(error.to_string());
+                }
+            };
             let _ = self
                 .cover_cache
                 .invalidate_tracks(&result.restored_track_ids);
@@ -445,5 +492,30 @@ impl LibraryToolMediaOps for AppMediaOps {
                 .await
                 .map_err(|error| error.to_string())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn media_operations_recover_after_poisoned_active_mutex() {
+        let operations = MediaOperations::new(Arc::new(InvocationMetricsRegistry::new()));
+        let active = operations.begin(MediaOperation::Scan, 1, true);
+        let op_id = active.progress.operation_id.clone();
+
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = operations.active.lock().unwrap();
+            panic!("poison media operations mutex");
+        }));
+        assert!(operations.active.is_poisoned());
+
+        assert!(operations.cancel(&op_id));
+        assert!(active.cancel.load(Ordering::Relaxed));
+        operations.cancel_all();
+        // Dropping the active guard must recover from the poisoned mutex without aborting.
+        drop(active);
+        assert!(!operations.cancel(&op_id));
     }
 }

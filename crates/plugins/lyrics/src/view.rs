@@ -13,12 +13,11 @@ use gpui_kit::{
     ScrollHandle, SharedString, Subscription, Task, WeakEntity, Window, div, px,
 };
 use rv_audio::PlayerStatus;
-use rv_core::{RpcErrorPayload, TrackIdsParams};
+use rv_core::RpcErrorPayload;
 use rv_media::lyrics::{
-    LoadedLyrics, LrcDisplayGroup, LyricsKind, LyricsPluginSettings, LyricsReadSource,
-    LyricsSaveTarget, LyricsWritePlan, SaveLyricsResult, TrackLyricsSnapshot, active_line_index,
-    build_display_groups, decode_lyrics_bytes, format_lrc, has_valid_timestamps, parse_lyrics,
-    plan_lyrics_write,
+    LoadedLyrics, LrcDisplayGroup, LyricsKind, LyricsPluginSettings, LyricsWritePlan,
+    SaveLyricsResult, TrackLyricsSnapshot, active_line_index, build_display_groups,
+    decode_lyrics_bytes, format_lrc, has_valid_timestamps, parse_lyrics, plan_lyrics_write,
 };
 use rv_plugin_api::tasks::{spawn_blocking, spawn_task};
 use rv_plugin_api::{HostEvent, PluginHost};
@@ -26,12 +25,13 @@ use rv_ui_kit::components::ToastTone;
 use rv_ui_kit::theme::{MonoTheme, metrics};
 
 use crate::state::{
-    LYRICS_PLUGIN, LyricsConfig, LyricsDraft, LyricsMode, LyricsTabState, SyncedEditorSubTab,
-    clear_tab_dirty, set_tab_dirty,
+    LYRICS_PLUGIN, LyricsConfig, LyricsDraft, LyricsMode, LyricsSettingsSync, LyricsTabState,
+    SyncedEditorSubTab, clear_tab_dirty, set_tab_dirty,
 };
 use crate::viewer::{ViewerCallbacks, ViewerProps, render_viewer};
 
 mod render;
+mod settings;
 
 const PLAYHEAD_TICK: Duration = Duration::from_millis(66);
 const MANUAL_SCROLL_HOLD: Duration = Duration::from_secs(5);
@@ -43,7 +43,7 @@ pub struct LyricsView {
     tab_id: SharedString,
     host: PluginHost,
     state: LyricsTabState,
-    plugin_settings: LyricsPluginSettings,
+    settings_sync: LyricsSettingsSync,
     active_track_id: Option<i64>,
     editing_track_id: Option<i64>,
     track_title: String,
@@ -86,17 +86,19 @@ impl LyricsView {
         cx: &mut Context<Self>,
     ) -> Self {
         let state = host.state::<LyricsTabState>(cx).normalized();
-        let plugin_settings = host
-            .services()
-            .app(cx)
-            .get_lyrics_settings()
-            .unwrap_or_default();
         let now_playing = host.services().now_playing(cx);
         let active_track_id = now_playing.as_ref().map(|playing| playing.track_id);
-        let track_title = now_playing
-            .as_ref()
-            .map(|playing| playing.title.clone())
-            .unwrap_or_default();
+        let track_title = if state.follow {
+            now_playing
+                .as_ref()
+                .map(|playing| playing.title.clone())
+                .unwrap_or_default()
+        } else {
+            state
+                .track_id
+                .and_then(|track_id| host.services().cached_track_title(track_id, cx))
+                .unwrap_or_default()
+        };
         let textarea = cx.new(|cx| TextareaState::new(window, cx));
         let events = host.services().events(cx);
         let mut subscriptions = Vec::new();
@@ -110,7 +112,7 @@ impl LyricsView {
             tab_id,
             host,
             state,
-            plugin_settings,
+            settings_sync: LyricsSettingsSync::default(),
             active_track_id,
             editing_track_id: None,
             track_title,
@@ -140,8 +142,13 @@ impl LyricsView {
             }
             view.begin_edit_session();
         }
+        view.load_plugin_settings(cx);
         view.load_track(cx);
         view
+    }
+
+    pub(super) const fn plugin_settings(&self) -> LyricsPluginSettings {
+        self.settings_sync.current()
     }
 
     fn effective_track_id(&self) -> Option<i64> {
@@ -153,9 +160,10 @@ impl LyricsView {
     }
 
     fn loaded(&self) -> Option<&LoadedLyrics> {
+        let read_source = self.plugin_settings().read_source;
         self.snapshot
             .as_ref()
-            .and_then(|snapshot| snapshot.resolve(self.plugin_settings.read_source))
+            .and_then(|snapshot| snapshot.resolve(read_source))
     }
 
     fn write_plan(&self) -> Option<LyricsWritePlan> {
@@ -165,7 +173,7 @@ impl LyricsView {
             snapshot,
             draft.kind,
             &draft.text,
-            self.plugin_settings.save_target,
+            self.plugin_settings().save_target,
         ))
     }
 
@@ -234,14 +242,7 @@ impl LyricsView {
                 }
             }
             HostEvent::PluginSettingsChanged { plugin } if *plugin == LYRICS_PLUGIN => {
-                self.plugin_settings = self
-                    .host
-                    .services()
-                    .app(cx)
-                    .get_lyrics_settings()
-                    .unwrap_or_default();
-                self.rebuild_groups();
-                cx.notify();
+                self.load_plugin_settings(cx);
             }
             HostEvent::TabClosed { tab_id } if tab_id == &self.tab_id => {
                 self.release_text_editing(cx);
@@ -318,11 +319,22 @@ impl LyricsView {
     }
 
     fn header_done(&mut self, cx: &mut Context<Self>) {
+        if self.saving {
+            return;
+        }
         let dirty = self.draft.as_ref().is_some_and(LyricsDraft::is_dirty);
-        let can_save = self.write_plan().is_some_and(|plan| plan.can_save);
+        let plan = self.write_plan();
+        let can_save = plan.as_ref().is_some_and(|plan| plan.can_save);
         if dirty && can_save {
             self.save(cx);
-        } else if !dirty {
+        } else if dirty {
+            if let Some(reason) = plan.and_then(|plan| plan.block_reason) {
+                let message = self.host.t(crate::editor_raw::block_reason_key(reason), cx);
+                self.host
+                    .services()
+                    .push_toast(message, ToastTone::Warn, cx);
+            }
+        } else {
             self.exit_edit(cx);
         }
     }
@@ -377,19 +389,36 @@ impl LyricsView {
         match result {
             Ok(snapshot) => {
                 self.load_error = None;
+                self.track_title = snapshot
+                    .title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|title| !title.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| self.host.t("lyrics.untitledTrack", cx));
+                if !self.state.follow
+                    && self.effective_track_id() == Some(track_id)
+                    && self
+                        .host
+                        .services()
+                        .tab(&self.tab_id, cx)
+                        .is_some_and(|tab| tab.title.is_none())
+                {
+                    let tab_id = self.tab_id.clone();
+                    let host = self.host.clone();
+                    let tab_title = self.track_title.clone();
+                    cx.defer(move |cx| {
+                        if host
+                            .services()
+                            .tab(&tab_id, cx)
+                            .is_some_and(|tab| tab.title.is_none())
+                        {
+                            host.services().set_tab_title(&tab_id, Some(tab_title), cx);
+                        }
+                    });
+                }
                 self.snapshot = Some(snapshot);
                 self.rebuild_groups();
-                self.track_title = self
-                    .host
-                    .services()
-                    .app(cx)
-                    .get_tracks(&TrackIdsParams {
-                        ids: vec![track_id],
-                    })
-                    .ok()
-                    .and_then(|tracks| tracks.into_iter().next()?.row.title)
-                    .filter(|title| !title.trim().is_empty())
-                    .unwrap_or_else(|| self.host.t("lyrics.untitledTrack", cx));
                 if self.state.mode == LyricsMode::Edit
                     && self.draft.as_ref().is_none_or(|draft| !draft.is_dirty())
                 {
@@ -641,7 +670,7 @@ impl LyricsView {
         let kind = draft.kind;
         let text = draft.text.clone();
         let cleared = text.trim().is_empty();
-        let target = self.plugin_settings.save_target;
+        let target = self.plugin_settings().save_target;
         self.saving = true;
         cx.notify();
         let app = self.host.services().app(cx);
@@ -834,48 +863,6 @@ impl LyricsView {
         }
     }
 
-    fn apply_read_source(&mut self, source: LyricsReadSource, cx: &mut Context<Self>) {
-        if self.plugin_settings.read_source == source {
-            return;
-        }
-        self.plugin_settings.read_source = source;
-        self.persist_plugin_settings(cx);
-        self.rebuild_groups();
-        cx.notify();
-    }
-
-    fn apply_save_target(&mut self, target: LyricsSaveTarget, cx: &mut Context<Self>) {
-        if self.plugin_settings.save_target == target {
-            return;
-        }
-        self.plugin_settings.save_target = target;
-        self.persist_plugin_settings(cx);
-    }
-
-    fn persist_plugin_settings(&mut self, cx: &mut Context<Self>) {
-        match self
-            .host
-            .services()
-            .app(cx)
-            .set_lyrics_settings(self.plugin_settings)
-        {
-            Ok(settings) => {
-                self.plugin_settings = settings;
-                self.host
-                    .services()
-                    .notify_plugin_settings_changed(LYRICS_PLUGIN, cx);
-            }
-            Err(error) => {
-                let message = self.host.t_args(
-                    "lyrics.error.saveFailed",
-                    &[("reason", error.message.as_str())],
-                    cx,
-                );
-                self.host.services().push_toast(message, ToastTone::Err, cx);
-            }
-        }
-    }
-
     fn edit_config(&mut self, cx: &mut Context<Self>, edit: impl FnOnce(&mut LyricsConfig)) {
         edit(&mut self.state.config);
         self.state.config = self.state.config.sanitized();
@@ -883,31 +870,6 @@ impl LyricsView {
         if self.state.mode == LyricsMode::View {
             self.rebuild_groups();
         }
-        cx.notify();
-    }
-
-    fn reset_defaults(&mut self, cx: &mut Context<Self>) {
-        self.state.config = LyricsConfig::default();
-        self.plugin_settings = LyricsPluginSettings::default();
-        if let Err(error) = self
-            .host
-            .services()
-            .app(cx)
-            .set_lyrics_settings(self.plugin_settings)
-        {
-            let message = self.host.t_args(
-                "lyrics.error.saveFailed",
-                &[("reason", error.message.as_str())],
-                cx,
-            );
-            self.host.services().push_toast(message, ToastTone::Err, cx);
-        } else {
-            self.host
-                .services()
-                .notify_plugin_settings_changed(LYRICS_PLUGIN, cx);
-        }
-        self.persist_state(cx);
-        self.rebuild_groups();
         cx.notify();
     }
 

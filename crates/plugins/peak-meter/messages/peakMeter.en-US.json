@@ -4,6 +4,7 @@
   "peakMeter.bar.smooth": "Smooth",
   "peakMeter.canvas.a11y": "Peak meter",
   "peakMeter.channel.all": "All channels",
+  "peakMeter.channel.midSide": "Mid / Side",
   "peakMeter.channel.monoMix": "Mono mix",
   "peakMeter.channel.stereoLr": "Stereo L/R",
   "peakMeter.clip": "CLIP",

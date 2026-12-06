@@ -35,15 +35,17 @@ const SPLIT_LABEL_MIN_W: f32 = 56.0;
 /// Padding between the X-Y circle and its box.
 const XY_PAD: f32 = 8.0;
 /// Height reserved at the bottom of the X-Y plot for the correlation bar.
-const XY_CORRELATION_STRIP: f32 = 16.0;
+const XY_CORRELATION_STRIP: f32 = 26.0;
 /// Below this height the X-Y correlation bar is omitted.
 const XY_MIN_H: f32 = 64.0;
 /// Radius needed before the M/S/L/R labels appear.
 const XY_LABEL_MIN_RADIUS: f32 = 40.0;
 /// Bar width needed before the `-1 / 0 / +1` labels appear.
 const XY_BAR_LABEL_MIN_W: f32 = 120.0;
-/// Bar height as a fraction of the correlation strip.
-const XY_BAR_HEIGHT: f32 = 0.5;
+/// Bar offset below the dedicated label lane.
+const XY_BAR_TOP: f32 = 14.0;
+/// Correlation track height.
+const XY_BAR_HEIGHT: f32 = 8.0;
 /// Diagonal axis length as a fraction of the radius (`1 / sqrt(2)`).
 const DIAGONAL: f32 = std::f32::consts::FRAC_1_SQRT_2;
 /// Dash and gap of the L/R diagonal guide lines.
@@ -408,6 +410,19 @@ fn xy_grid(painter: &mut PlotPainter<'_>, palette: &MeterPalette, center: PlotPo
     }
 }
 
+fn correlation_geometry(width: f32, height: f32) -> (f32, PlotRect) {
+    let top = height - XY_CORRELATION_STRIP;
+    (
+        top,
+        PlotRect {
+            x: XY_PAD,
+            y: top + XY_BAR_TOP,
+            w: width - XY_PAD * 2.0,
+            h: XY_BAR_HEIGHT,
+        },
+    )
+}
+
 fn correlation_bar(
     painter: &mut PlotPainter<'_>,
     data: &ScopeData,
@@ -415,14 +430,7 @@ fn correlation_bar(
     width: f32,
     height: f32,
 ) {
-    let top = height - XY_CORRELATION_STRIP;
-    let bar_height = XY_CORRELATION_STRIP * XY_BAR_HEIGHT;
-    let track = PlotRect {
-        x: XY_PAD,
-        y: top + (XY_CORRELATION_STRIP - bar_height) * 0.5,
-        w: width - XY_PAD * 2.0,
-        h: bar_height,
-    };
+    let (top, track) = correlation_geometry(width, height);
     if track.w <= 0.0 {
         return;
     }
@@ -520,4 +528,19 @@ fn draw_lane(
         points.push(point(x, y));
     }
     painter.stroke_polyline(&points, stroke, color);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn correlation_labels_and_track_fit_separate_lanes() {
+        for height in [XY_MIN_H, 128.0, 256.0] {
+            let (label_top, track) = correlation_geometry(240.0, height);
+            let label_bottom = label_top + LABEL_LINE_HEIGHT;
+            assert!(label_bottom <= track.y);
+            assert!(track.y + track.h <= height);
+        }
+    }
 }

@@ -30,9 +30,9 @@ fn merged_english_catalog_area_counts_snapshot() {
     inspector: 76
     library: 125
     lyrics: 82
-    mcp: 86
+    mcp: 87
     oscilloscope: 37
-    peakMeter: 38
+    peakMeter: 39
     player: 24
     properties: 83
     providers: 77

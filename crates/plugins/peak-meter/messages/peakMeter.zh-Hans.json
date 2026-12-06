@@ -4,6 +4,7 @@
   "peakMeter.bar.smooth": "平滑",
   "peakMeter.canvas.a11y": "峰值表",
   "peakMeter.channel.all": "全部声道",
+  "peakMeter.channel.midSide": "中 / 侧",
   "peakMeter.channel.monoMix": "单声道混合",
   "peakMeter.channel.stereoLr": "立体声 左/右",
   "peakMeter.clip": "削波",

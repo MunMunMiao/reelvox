@@ -91,6 +91,7 @@ allow-build-scripts = [
     "rv-core", # Embeds the compiler version.
     "rv-i18n", # Merges and validates the locale catalogs.
     "rv-taglib", # Builds TagLib and the C++ FFI wrapper with cmake/cc.
+    "rv-ui", # Embeds the Windows application icon resource into reelvox.exe.
     "naga",
     "nix",
     "num-bigint-dig",

@@ -119,7 +119,7 @@ impl RenderOnce for MonoBreadcrumb {
             if index > 0 {
                 children.push(
                     Icon::new(separator)
-                        .size(metrics::ICON_SIZE_MD)
+                        .size(metrics::ICON_SIZE_SM)
                         .text_color(theme.fg_3)
                         .into_any_element(),
                 );
@@ -137,9 +137,11 @@ impl RenderOnce for MonoBreadcrumb {
                     .build_base(&theme)
                     .accessibility_label(crumb.label)
                     .px_1p5()
-                    .py_0p5()
+                    .h(metrics::CONTROL_H_SM)
+                    .flex()
+                    .items_center()
                     .rounded(px(theme.radius_sm))
-                    .text_size(metrics::FONT_SIZE_SM)
+                    .text_size(metrics::FONT_SIZE_MD)
                     .text_color(theme.fg_2)
                     .hover(move |style| style.bg(theme.bg_hover).text_color(theme.fg))
                     .on_click(move |_, window, cx| on_click(window, cx))
@@ -150,7 +152,9 @@ impl RenderOnce for MonoBreadcrumb {
                     .test_support()
                     .aria_label(crumb.label)
                     .px_1p5()
-                    .py_0p5()
+                    .h(metrics::CONTROL_H_SM)
+                    .flex()
+                    .items_center()
                     .text_size(metrics::FONT_SIZE_MD)
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.fg)

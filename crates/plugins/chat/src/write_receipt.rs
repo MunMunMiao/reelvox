@@ -538,7 +538,12 @@ fn render_diff_items(
                 before
             };
             let after_text = if after.is_empty() { empty } else { after };
-            let field_label = format!("{before_text} → {after_text}");
+            let arrow = if gpui_kit::base::LayoutDirection::global(cx).is_rtl() {
+                "←"
+            } else {
+                "→"
+            };
+            let field_label = format!("{before_text} {arrow} {after_text}");
             card = card.child(
                 div()
                     .id(SharedString::from(format!(
@@ -560,7 +565,7 @@ fn render_diff_items(
                             .line_through()
                             .child(before_text),
                     )
-                    .child(" → ")
+                    .child(format!(" {arrow} "))
                     .child(div().min_w_0().text_color(theme.fg).child(after_text)),
             );
         }

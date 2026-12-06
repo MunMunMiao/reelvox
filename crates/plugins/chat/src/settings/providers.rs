@@ -1,5 +1,7 @@
 //! Providers workbench: list, presets, add form, and detail pane.
 
+use rv_ui_kit::components::MonoSwitch;
+use rv_ui_kit::components::{MonoInput, MonoInputSize};
 use rv_ui_kit::theme::metrics;
 use std::collections::{BTreeMap, HashMap};
 
@@ -7,10 +9,8 @@ use gpui_kit::FontWeight;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{LogicalStyledExt as _, TestSupportExt, TestTextExt};
 use gpui_kit::component::Disableable;
-use gpui_kit::component::Sizable;
 use gpui_kit::component::button::ButtonRounded;
-use gpui_kit::component::input::{Enter, Input, InputState};
-use gpui_kit::component::switch::Switch;
+use gpui_kit::component::input::{Enter, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, Entity, FocusHandle, Focusable, IntoElement, Role, ScrollHandle, SharedString,
@@ -494,6 +494,7 @@ fn list_pane(
                         || view.providers.saving
                         || view.providers.probes.contains_key(&id),
                     text,
+                    theme,
                     cx,
                 )
                 .accessibility_label(format!(
@@ -580,10 +581,11 @@ fn enabled_switch(
     provider: &ProviderSummary,
     busy: bool,
     text: &impl Fn(&str) -> String,
+    theme: &MonoTheme,
     cx: &Context<ProvidersPage>,
-) -> Switch {
+) -> MonoSwitch {
     let id = provider.id;
-    Switch::new(SharedString::from(element_id))
+    MonoSwitch::new(SharedString::from(element_id), *theme)
         .checked(provider.enabled)
         .disabled(busy)
         .accessibility_label(text("providers.enabled.toggle"))
@@ -660,7 +662,6 @@ fn kind_chips(
         .map(|(id, kind)| (id, kind_label(kind, locale).to_owned(), kind)),
         current,
         theme,
-        cx,
         move |kind, cx| {
             entity.update(cx, |this, cx| {
                 this.providers.kind = kind;
@@ -690,7 +691,6 @@ fn dialect_chips(
         .map(|(id, dialect)| (id, text(dialect.label_key()), dialect)),
         current,
         theme,
-        cx,
         move |dialect, cx| {
             entity.update(cx, |this, cx| {
                 this.providers.dialect = dialect;
@@ -763,7 +763,7 @@ fn add_form(
         .flex()
         .flex_col()
         .gap_2()
-        .p_3()
+        .p(metrics::SPACE_24)
         .overflow_y_scroll()
         .child(
             div()
@@ -780,14 +780,10 @@ fn add_form(
         .child(kind_chips(kind, state.services().locale(cx), theme, cx))
         .child(FieldLabel::new(text("providers.form.name.label"), *theme))
         .child(
-            Input::new(&name)
-                .small()
-                .h(metrics::CONTROL_H_MD)
-                .bg(theme.bg_subtle)
-                .border_1()
-                .border_color(theme.border)
-                .rounded(px(theme.radius_md))
+            MonoInput::new(&name, *theme)
+                .size(MonoInputSize::Lg)
                 .id("provider-add-name")
+                .error(view.providers.add_errors[0].is_some())
                 .aria_label(text("providers.form.name.label")),
         )
         .children(field_error(
@@ -800,14 +796,10 @@ fn add_form(
             *theme,
         ))
         .child(
-            Input::new(&url)
-                .small()
-                .h(metrics::CONTROL_H_MD)
-                .bg(theme.bg_subtle)
-                .border_1()
-                .border_color(theme.border)
-                .rounded(px(theme.radius_md))
+            MonoInput::new(&url, *theme)
+                .size(MonoInputSize::Lg)
                 .id("provider-add-url")
+                .error(view.providers.add_errors[1].is_some())
                 .aria_label(text("providers.form.baseUrl.label")),
         )
         .children(field_error(
@@ -828,14 +820,10 @@ fn add_form(
         )
         .child(FieldLabel::new(text("providers.form.model.label"), *theme))
         .child(
-            Input::new(&model)
-                .small()
-                .h(metrics::CONTROL_H_MD)
-                .bg(theme.bg_subtle)
-                .border_1()
-                .border_color(theme.border)
-                .rounded(px(theme.radius_md))
+            MonoInput::new(&model, *theme)
+                .size(MonoInputSize::Lg)
                 .id("provider-add-model")
+                .error(view.providers.add_errors[2].is_some())
                 .aria_label(text("providers.form.model.label")),
         )
         .children(field_error(
@@ -859,7 +847,7 @@ fn add_form(
             .child(dialect_chips(dialect, text, theme, cx))
         })
         .child(
-            Switch::new("provider-allow-insecure")
+            MonoSwitch::new("provider-allow-insecure", *theme)
                 .checked(allow)
                 .label(text("providers.form.allowInsecureHttp"))
                 .on_click(cx.listener(|this, checked, _window, cx| {
@@ -872,19 +860,14 @@ fn add_form(
         )
         .child(FieldLabel::new(text("providers.form.key.label"), *theme))
         .child(
-            Input::new(&key)
-                .small()
-                .h(metrics::CONTROL_H_MD)
-                .bg(theme.bg_subtle)
-                .border_1()
-                .border_color(theme.border)
-                .rounded(px(theme.radius_md))
+            MonoInput::new(&key, *theme)
+                .size(MonoInputSize::Lg)
                 .id("provider-add-key")
                 .aria_label(text("providers.form.key.label"))
                 .mask_toggle(),
         )
         .child(
-            Switch::new("provider-is-default")
+            MonoSwitch::new("provider-is-default", *theme)
                 .checked(make_default)
                 .label(text("providers.default.setAction"))
                 .on_click(cx.listener(|this, checked, _window, cx| {

@@ -1,6 +1,6 @@
 //! ffprobe wrapper that normalizes container, codec, timing, and tags, with bounded stamp caching.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Mutex;
@@ -17,7 +17,9 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 
 use crate::binaries::{BinaryResolveError, BinaryStamp, file_stamp, resolve_ffprobe_binary};
-use crate::support::{absolute_path, check_readable_file, parse_js_int, path_to_string};
+use crate::support::{
+    BoundedLru, absolute_path, check_readable_file, parse_js_int, path_to_string,
+};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
@@ -31,8 +33,8 @@ struct ProbeCacheKey {
     file_stamp: BinaryStamp,
 }
 
-static PROBE_CACHE: LazyLock<Mutex<HashMap<ProbeCacheKey, AudioProbeInfo>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+static PROBE_CACHE: LazyLock<Mutex<BoundedLru<ProbeCacheKey, AudioProbeInfo>>> =
+    LazyLock::new(|| Mutex::new(BoundedLru::new(MAX_PROBE_CACHE_ENTRIES)));
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaProbeErrorCode {
@@ -207,7 +209,11 @@ pub async fn probe_audio_file(
                 file_stamp: target_stamp,
             });
     if let Some(key) = &cache_key
-        && let Some(cached) = PROBE_CACHE.lock().expect("probe cache").get(key).cloned()
+        && let Some(cached) = PROBE_CACHE
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(key)
+            .cloned()
     {
         return Ok(cached);
     }
@@ -274,11 +280,10 @@ pub async fn probe_audio_file(
     };
 
     if let Some(key) = cache_key {
-        let mut cache = PROBE_CACHE.lock().expect("probe cache");
-        if cache.len() >= MAX_PROBE_CACHE_ENTRIES {
-            cache.clear();
-        }
-        cache.insert(key, info.clone());
+        PROBE_CACHE
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .insert(key, info.clone());
     }
 
     Ok(info)

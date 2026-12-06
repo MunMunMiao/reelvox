@@ -9,7 +9,8 @@ use gpui_kit::base::{LayoutDirection, LogicalStyledExt as _, TestSupportExt, Tes
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, Bounds, Div, ElementId, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, Pixels, SharedString, Styled as _, Window, div, point, px, size,
+    ParentElement as _, Pixels, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
+    div, point, px, size,
 };
 use rv_ui_kit::components::{
     AnchoredPopover, MonoButton, MonoButtonSize, MonoButtonVariant, PopoverAlign,
@@ -40,14 +41,14 @@ pub fn analyzer_header(
     cx: &App,
 ) -> Div {
     let readout = readout.into();
-    div().w_full().child(
+    div().w_full().bg(theme.bg_panel).child(
         div()
             .id(id)
             .test_support()
             .flex_row_dir(cx)
             .items_center()
             .justify_between()
-            .gap(metrics::SPACE_8)
+            .gap(metrics::SPACE_4)
             .h(metrics::CONTROL_H_MD)
             .px(metrics::SPACE_8)
             .border_b(px(1.))
@@ -71,18 +72,16 @@ pub fn analyzer_header(
             .child(
                 div()
                     .flex_row_dir(cx)
+                    .flex_shrink_0()
                     .items_center()
                     .gap(metrics::SPACE_4)
                     .when_some(trailing, |this, badge| this.child(badge))
                     .child(
                         MonoButton::icon_only(config_btn_id, IconName::Settings, config_label)
                             .size(MonoButtonSize::Xs)
-                            .variant(if config_open {
-                                MonoButtonVariant::Subtle
-                            } else {
-                                MonoButtonVariant::Ghost
-                            })
-                            .build(theme, cx)
+                            .active_toggle(config_open)
+                            .build_base(theme)
+                            .aria_expanded(config_open)
                             .on_click(move |_, window, cx| on_toggle_config(window, cx)),
                     ),
             ),
@@ -96,7 +95,6 @@ pub fn analyzer_header(
 )]
 pub fn analyzer_config_popover(
     popover_id: impl Into<ElementId>,
-    _anchor_id: impl Into<ElementId>,
     title: impl Into<SharedString>,
     reset_id: impl Into<ElementId>,
     reset_label: impl Into<SharedString>,
@@ -177,5 +175,72 @@ pub fn config_row(
 pub fn schedule_realtime_frame(keep_animating: bool, window: &mut Window) {
     if keep_animating {
         window.request_animation_frame();
+    }
+}
+
+/// Frames requested after a player event, covering the gap until the audio tap's first block lands.
+pub const STARTUP_PUMP_FRAMES: u8 = 8;
+
+/// Bounded startup frame-pump counter shared by real-time analyzer panes.
+///
+/// When playback starts or switches tracks, `HostEvent::PlayerChanged` can arrive before the
+/// audio thread pushes the first block into the tap. Arming the pump keeps requesting animation
+/// frames for up to [`STARTUP_PUMP_FRAMES`] vsyncs, disarming immediately once real motion begins.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct StartupPump(u8);
+
+impl StartupPump {
+    pub const fn new() -> Self {
+        Self(0)
+    }
+
+    pub fn arm(&mut self) {
+        self.0 = STARTUP_PUMP_FRAMES;
+    }
+
+    /// Combines analyzer motion with any remaining startup pump frames.
+    ///
+    /// Returns `true` when the pane should schedule another animation frame.
+    pub fn step(&mut self, active_motion: bool) -> bool {
+        if active_motion {
+            self.0 = 0;
+            true
+        } else if self.0 > 0 {
+            self.0 -= 1;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_pump_counts_down_when_idle_and_disarms_on_motion() {
+        let mut pump = StartupPump::new();
+        assert!(!pump.step(false), "unarmed idle pump does not animate");
+
+        pump.arm();
+        for frame in 0..STARTUP_PUMP_FRAMES {
+            assert!(
+                pump.step(false),
+                "armed pump must keep animating on silent frame {frame}"
+            );
+        }
+        assert!(
+            !pump.step(false),
+            "pump must settle after STARTUP_PUMP_FRAMES silent frames"
+        );
+
+        pump.arm();
+        assert!(pump.step(false));
+        assert!(pump.step(true), "motion keeps animating");
+        assert!(
+            !pump.step(false),
+            "real motion clears remaining startup pump frames immediately"
+        );
     }
 }

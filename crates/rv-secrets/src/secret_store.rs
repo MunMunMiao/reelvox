@@ -5,18 +5,25 @@ use aes_gcm::{Aes256Gcm, Key, KeyInit, Nonce, Tag};
 use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, STANDARD};
 use base64::{Engine, alphabet, engine::DecodePaddingMode};
 use rusqlite::OptionalExtension;
-use rv_core::{RpcErrorCode, RpcErrorPayload, is_ecmascript_whitespace};
+use rv_core::{InvocationMetricsRegistry, RpcErrorCode, RpcErrorPayload, is_ecmascript_whitespace};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
 
+/// Legacy AES-256-GCM envelope prefix authenticated with empty AAD.
 pub const AES_PREFIX: &str = "v1:aes:";
+/// AAD-bound AES-256-GCM envelope prefix (`namespace` + `secret_key` authenticated).
+pub const AES_V2_PREFIX: &str = "v2:aes:";
 /// Ciphertext prefix written by the legacy Electron `safeStorage` adapter.
 pub const LEGACY_SAFE_PREFIX: &str = "v1:safe:";
 pub const AES_KEY_BYTES: usize = 32;
 pub const AES_IV_BYTES: usize = 12;
 pub const AES_TAG_BYTES: usize = 16;
 
+/// Standalone DDL mirror for `encrypted_secrets` (used by `rv-secrets` unit tests).
+/// Production schema creation lives in `rv-db/src/migrations.rs` (`CORE_TABLES_DDL`);
+/// `rv-app` asserts parity between both definitions.
 pub const ENCRYPTED_SECRETS_DDL: &str = r#"CREATE TABLE IF NOT EXISTS "encrypted_secrets" (
     "id" INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
     "namespace" TEXT NOT NULL,
@@ -123,6 +130,22 @@ pub trait SecretCipher: Send + Sync {
     fn is_available(&self) -> bool;
     fn encrypt(&self, plaintext: &str) -> Result<String, KeyringError>;
     fn decrypt(&self, ciphertext: &str) -> Result<SecretDecryptResult, KeyringError>;
+
+    /// Encrypt `plaintext` binding optional associated data (`aad`).
+    /// Implementations that do not support AAD fall back to [`Self::encrypt`].
+    fn encrypt_with_aad(&self, plaintext: &str, _aad: &[u8]) -> Result<String, KeyringError> {
+        self.encrypt(plaintext)
+    }
+
+    /// Decrypt `ciphertext` verifying optional associated data (`aad`).
+    /// Implementations that do not support AAD fall back to [`Self::decrypt`].
+    fn decrypt_with_aad(
+        &self,
+        ciphertext: &str,
+        _aad: &[u8],
+    ) -> Result<SecretDecryptResult, KeyringError> {
+        self.decrypt(ciphertext)
+    }
 }
 
 #[derive(Clone)]
@@ -177,30 +200,57 @@ impl SecretCipher for AesGcmCipher {
     }
 
     fn encrypt(&self, plaintext: &str) -> Result<String, KeyringError> {
+        self.encrypt_with_aad(plaintext, b"")
+    }
+
+    fn decrypt(&self, ciphertext: &str) -> Result<SecretDecryptResult, KeyringError> {
+        self.decrypt_with_aad(ciphertext, b"")
+    }
+
+    fn encrypt_with_aad(&self, plaintext: &str, aad: &[u8]) -> Result<String, KeyringError> {
         let mut iv = [0u8; AES_IV_BYTES];
         rand::RngCore::fill_bytes(&mut rand::rng(), &mut iv);
         let mut buf = plaintext.as_bytes().to_vec();
         let tag = self
             .aes()
-            .encrypt_in_place_detached(Nonce::from_slice(&iv), b"", &mut buf)
+            .encrypt_in_place_detached(Nonce::from_slice(&iv), aad, &mut buf)
             .map_err(|_| KeyringError::keyring("Failed to encrypt secret"))?;
+        let prefix = if aad.is_empty() {
+            AES_PREFIX
+        } else {
+            AES_V2_PREFIX
+        };
         Ok(format!(
-            "{AES_PREFIX}{}:{}:{}",
+            "{prefix}{}:{}:{}",
             STANDARD.encode(iv),
             STANDARD.encode(tag.as_slice()),
             STANDARD.encode(&buf),
         ))
     }
 
-    fn decrypt(&self, ciphertext: &str) -> Result<SecretDecryptResult, KeyringError> {
+    fn decrypt_with_aad(
+        &self,
+        ciphertext: &str,
+        aad: &[u8],
+    ) -> Result<SecretDecryptResult, KeyringError> {
         if ciphertext.starts_with(LEGACY_SAFE_PREFIX) {
             return Err(legacy_safe_storage_error());
         }
-        let Some(rest) = ciphertext.strip_prefix(AES_PREFIX) else {
-            return Err(KeyringError::keyring(
-                "Unsupported secret ciphertext format",
-            ));
-        };
+        let (rest, decrypt_aad, needs_re_encryption) =
+            if let Some(rest) = ciphertext.strip_prefix(AES_V2_PREFIX) {
+                if aad.is_empty() {
+                    return Err(KeyringError::keyring(
+                        "Failed to decrypt secret: missing associated data for v2 envelope",
+                    ));
+                }
+                (rest, aad, false)
+            } else if let Some(rest) = ciphertext.strip_prefix(AES_PREFIX) {
+                (rest, &[][..], !aad.is_empty())
+            } else {
+                return Err(KeyringError::keyring(
+                    "Unsupported secret ciphertext format",
+                ));
+            };
         let parts: Vec<&str> = rest.split(':').collect();
         if parts.len() != 3 {
             return Err(KeyringError::keyring("Malformed AES secret envelope"));
@@ -216,7 +266,7 @@ impl SecretCipher for AesGcmCipher {
         self.aes()
             .decrypt_in_place_detached(
                 Nonce::from_slice(&iv),
-                b"",
+                decrypt_aad,
                 &mut payload,
                 Tag::from_slice(&tag),
             )
@@ -229,7 +279,7 @@ impl SecretCipher for AesGcmCipher {
             .map_err(|_| KeyringError::keyring("Decrypted secret is not valid UTF-8"))?;
         Ok(SecretDecryptResult {
             plaintext,
-            needs_re_encryption: false,
+            needs_re_encryption,
         })
     }
 }
@@ -431,23 +481,50 @@ impl SecretCipher for OsKeyringCipher {
     }
 
     fn encrypt(&self, plaintext: &str) -> Result<String, KeyringError> {
-        let cipher = self.load_master_key(true)?;
-        cipher.encrypt(plaintext)
+        self.encrypt_with_aad(plaintext, b"")
     }
 
     fn decrypt(&self, ciphertext: &str) -> Result<SecretDecryptResult, KeyringError> {
+        self.decrypt_with_aad(ciphertext, b"")
+    }
+
+    fn encrypt_with_aad(&self, plaintext: &str, aad: &[u8]) -> Result<String, KeyringError> {
+        let cipher = self.load_master_key(true)?;
+        cipher.encrypt_with_aad(plaintext, aad)
+    }
+
+    fn decrypt_with_aad(
+        &self,
+        ciphertext: &str,
+        aad: &[u8],
+    ) -> Result<SecretDecryptResult, KeyringError> {
         if ciphertext.starts_with(LEGACY_SAFE_PREFIX) {
             return Err(legacy_safe_storage_error());
         }
         let cipher = self.load_master_key(false)?;
-        cipher.decrypt(ciphertext)
+        cipher.decrypt_with_aad(ciphertext, aad)
     }
+}
+
+/// Length-prefixed domain-separated AAD binding an encrypted row to `(namespace, secret_key)`.
+fn row_aad(namespace: &str, secret_key: &str) -> Vec<u8> {
+    const DOMAIN: &[u8] = b"rv-secrets:v2:";
+    let ns_bytes = namespace.as_bytes();
+    let key_bytes = secret_key.as_bytes();
+    let mut out = Vec::with_capacity(DOMAIN.len() + 8 + ns_bytes.len() + 8 + key_bytes.len());
+    out.extend_from_slice(DOMAIN);
+    out.extend_from_slice(&(ns_bytes.len() as u64).to_le_bytes());
+    out.extend_from_slice(ns_bytes);
+    out.extend_from_slice(&(key_bytes.len() as u64).to_le_bytes());
+    out.extend_from_slice(key_bytes);
+    out
 }
 
 #[derive(Clone)]
 pub struct SecretStore {
     conn: Arc<Mutex<rusqlite::Connection>>,
     cipher: Arc<dyn SecretCipher>,
+    telemetry: Option<Arc<InvocationMetricsRegistry>>,
 }
 
 // Prints no fields: the store decrypts every stored secret.
@@ -461,7 +538,25 @@ impl std::fmt::Debug for SecretStore {
 
 impl SecretStore {
     pub fn new(conn: Arc<Mutex<rusqlite::Connection>>, cipher: Arc<dyn SecretCipher>) -> Self {
-        Self { conn, cipher }
+        Self {
+            conn,
+            cipher,
+            telemetry: None,
+        }
+    }
+
+    /// Construct a secret store whose shared-connection lock wait, reads, and writes are
+    /// recorded in `telemetry` without introducing a Tier-1 dependency on `rv-db`.
+    pub fn with_telemetry(
+        conn: Arc<Mutex<rusqlite::Connection>>,
+        cipher: Arc<dyn SecretCipher>,
+        telemetry: Arc<InvocationMetricsRegistry>,
+    ) -> Self {
+        Self {
+            conn,
+            cipher,
+            telemetry: Some(telemetry),
+        }
     }
 
     pub fn is_available(&self) -> bool {
@@ -491,7 +586,8 @@ impl SecretStore {
                 "OS keychain encryption is unavailable",
             ));
         }
-        let ciphertext = self.cipher.encrypt(plaintext)?;
+        let aad = row_aad(clean_ns, clean_key);
+        let ciphertext = self.cipher.encrypt_with_aad(plaintext, &aad)?;
         let now = rv_core::now_iso();
         let conn = self.lock_conn();
         let mut stmt = conn.prepare_cached(
@@ -501,7 +597,8 @@ impl SecretStore {
                ciphertext = excluded.ciphertext,
                updated_at = excluded.updated_at",
         )?;
-        stmt.execute((clean_ns, clean_key, ciphertext, now))?;
+        let written = stmt.execute((clean_ns, clean_key, ciphertext, now))?;
+        self.record_write(written);
         Ok(())
     }
 
@@ -522,8 +619,11 @@ impl SecretStore {
             let mut stmt = conn.prepare_cached(
                 "SELECT ciphertext FROM encrypted_secrets WHERE namespace = ?1 AND secret_key = ?2",
             )?;
-            stmt.query_row((clean_ns, clean_key), |row| row.get::<_, String>(0))
-                .optional()?
+            let value = stmt
+                .query_row((clean_ns, clean_key), |row| row.get::<_, String>(0))
+                .optional()?;
+            self.record_query(usize::from(value.is_some()));
+            value
         };
         let Some(ciphertext) = ciphertext else {
             return Ok(None);
@@ -536,22 +636,24 @@ impl SecretStore {
                 "OS keychain decryption is unavailable",
             ));
         }
-        let decrypted = self.cipher.decrypt(&ciphertext)?;
+        let aad = row_aad(clean_ns, clean_key);
+        let decrypted = self.cipher.decrypt_with_aad(&ciphertext, &aad)?;
         if decrypted.needs_re_encryption {
-            let next_ciphertext = self.cipher.encrypt(&decrypted.plaintext)?;
+            let next_ciphertext = self.cipher.encrypt_with_aad(&decrypted.plaintext, &aad)?;
             let updated_at = rv_core::now_iso();
             let conn = self.lock_conn();
             let mut stmt = conn.prepare_cached(
                 "UPDATE encrypted_secrets SET ciphertext = ?1, updated_at = ?2
                  WHERE namespace = ?3 AND secret_key = ?4 AND ciphertext = ?5",
             )?;
-            stmt.execute((
+            let updated = stmt.execute((
                 &next_ciphertext,
                 &updated_at,
                 clean_ns,
                 clean_key,
                 &ciphertext,
             ))?;
+            self.record_write(updated);
         }
         Ok(Some(decrypted.plaintext))
     }
@@ -583,6 +685,7 @@ impl SecretStore {
                 |row| row.get::<_, i64>(0),
             )
             .optional()?;
+        self.record_query(usize::from(found.is_some()));
         Ok(found.is_some())
     }
 
@@ -591,15 +694,17 @@ impl SecretStore {
         let mut stmt = conn.prepare_cached(
             "DELETE FROM encrypted_secrets WHERE namespace = ?1 AND secret_key = ?2",
         )?;
-        stmt.execute((
+        let deleted = stmt.execute((
             namespace.trim_matches(is_ecmascript_whitespace),
             secret_key.trim_matches(is_ecmascript_whitespace),
         ))?;
+        self.record_write(deleted);
         Ok(())
     }
 
     pub fn delete_namespace(&self, namespace: &str) -> Result<(), KeyringError> {
-        delete_namespace_on(&self.lock_conn(), namespace)?;
+        let deleted = delete_namespace_on(&self.lock_conn(), namespace)?;
+        self.record_write(deleted);
         Ok(())
     }
 
@@ -613,13 +718,33 @@ impl SecretStore {
                 row.get(0)
             })?
             .collect::<Result<Vec<String>, _>>()?;
+        self.record_query(keys.len());
         Ok(keys)
     }
 
     fn lock_conn(&self) -> MutexGuard<'_, rusqlite::Connection> {
-        self.conn
+        let started = self.telemetry.as_ref().map(|_| Instant::now());
+        let guard = self
+            .conn
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let (Some(telemetry), Some(started)) = (&self.telemetry, started) {
+            let wait_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+            telemetry.record_db_lock(wait_us);
+        }
+        guard
+    }
+
+    fn record_query(&self, rows_read: usize) {
+        if let Some(telemetry) = &self.telemetry {
+            telemetry.record_db_query(rows_read);
+        }
+    }
+
+    fn record_write(&self, rows_written: usize) {
+        if let Some(telemetry) = &self.telemetry {
+            telemetry.record_db_write(rows_written);
+        }
     }
 }
 
@@ -1252,5 +1377,211 @@ mod tests {
             err.message()
         );
         assert!(!err.message().contains("unavailable"), "{}", err.message());
+    }
+
+    #[test]
+    fn secret_store_binds_aad_rejects_cross_row_swaps_and_upgrades_v1_rows() {
+        let cipher = Arc::new(AesGcmCipher::from_bytes([0x42; AES_KEY_BYTES]));
+        let store = memory_store(cipher.clone());
+
+        // New writes emit v2:aes: envelopes bound to (namespace, secret_key).
+        store.set_secret("provider", "1", "sk-first").unwrap();
+        store.set_secret("provider", "2", "sk-second").unwrap();
+        let stored_v2: String = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT ciphertext FROM encrypted_secrets WHERE namespace = 'provider' AND secret_key = '1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(stored_v2.starts_with(AES_V2_PREFIX), "{stored_v2}");
+        assert_eq!(
+            store.get_secret("provider", "1").unwrap().as_deref(),
+            Some("sk-first")
+        );
+
+        // Direct decryption of a v2 envelope without AAD must fail (no fallback to empty AAD).
+        let empty_aad_err = cipher.decrypt(&stored_v2).unwrap_err();
+        assert_eq!(empty_aad_err.code(), KeyringErrorCode::KeyringError);
+
+        // Copying row ('provider','1') ciphertext onto row ('provider','2') fails AAD auth.
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE encrypted_secrets SET ciphertext = ?1 WHERE namespace = 'provider' AND secret_key = '2'",
+                [&stored_v2],
+            )
+            .unwrap();
+        let swap_err = store.get_secret("provider", "2").unwrap_err();
+        assert_eq!(swap_err.code(), KeyringErrorCode::KeyringError);
+
+        // Delimiter-collision resistance: ("a:b", "c") ciphertext cannot decrypt under ("a", "b:c").
+        store.set_secret("a:b", "c", "delim-secret").unwrap();
+        let ab_ct: String = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT ciphertext FROM encrypted_secrets WHERE namespace = 'a:b' AND secret_key = 'c'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO encrypted_secrets (namespace, secret_key, ciphertext, created_at, updated_at)
+                 VALUES ('a', 'b:c', ?1, 't', 't')",
+                [&ab_ct],
+            )
+            .unwrap();
+        assert!(store.get_secret("a", "b:c").is_err());
+
+        // Legacy v1:aes: rows decrypt with empty AAD and transparently CAS-upgrade to v2:aes:.
+        let legacy_v1 = cipher.encrypt("legacy-secret").unwrap();
+        assert!(legacy_v1.starts_with(AES_PREFIX));
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO encrypted_secrets (namespace, secret_key, ciphertext, created_at, updated_at)
+                 VALUES ('mcp', 'srv-1', ?1, 't', 't')",
+                [&legacy_v1],
+            )
+            .unwrap();
+        assert_eq!(
+            store.get_secret("mcp", "srv-1").unwrap().as_deref(),
+            Some("legacy-secret")
+        );
+        let upgraded: String = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT ciphertext FROM encrypted_secrets WHERE namespace = 'mcp' AND secret_key = 'srv-1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(upgraded.starts_with(AES_V2_PREFIX), "{upgraded}");
+        assert_eq!(
+            store.get_secret("mcp", "srv-1").unwrap().as_deref(),
+            Some("legacy-secret")
+        );
+    }
+
+    #[test]
+    fn os_keyring_cipher_forwards_aad_for_v2_upgrade_swap_rejection_and_v1_safe() {
+        let key = vec![0x77u8; AES_KEY_BYTES];
+        let mock = Arc::new(MockKeyring::ready(key.clone()));
+        let cipher = Arc::new(OsKeyringCipher::with_backend(mock.clone()));
+        let store = memory_store(cipher.clone());
+
+        // Write via OsKeyringCipher -> v2:aes:
+        store.set_secret("provider", "10", "os-secret").unwrap();
+        let v2_ct: String = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT ciphertext FROM encrypted_secrets WHERE namespace = 'provider' AND secret_key = '10'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(v2_ct.starts_with(AES_V2_PREFIX), "{v2_ct}");
+        assert_eq!(
+            store.get_secret("provider", "10").unwrap().as_deref(),
+            Some("os-secret")
+        );
+
+        // Cross-row swap fails under OsKeyringCipher::decrypt_with_aad.
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO encrypted_secrets (namespace, secret_key, ciphertext, created_at, updated_at)
+                 VALUES ('provider', '11', ?1, 't', 't')",
+                [&v2_ct],
+            )
+            .unwrap();
+        assert!(store.get_secret("provider", "11").is_err());
+
+        // Legacy v1:aes: upgrades cleanly through OsKeyringCipher::decrypt_with_aad + encrypt_with_aad.
+        let raw_aes = AesGcmCipher::new(&key).unwrap();
+        let legacy_ct = raw_aes.encrypt("os-legacy").unwrap();
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO encrypted_secrets (namespace, secret_key, ciphertext, created_at, updated_at)
+                 VALUES ('provider', '12', ?1, 't', 't')",
+                [&legacy_ct],
+            )
+            .unwrap();
+        assert_eq!(
+            store.get_secret("provider", "12").unwrap().as_deref(),
+            Some("os-legacy")
+        );
+        let upgraded: String = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT ciphertext FROM encrypted_secrets WHERE namespace = 'provider' AND secret_key = '12'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(upgraded.starts_with(AES_V2_PREFIX), "{upgraded}");
+
+        // v1:safe: must fail before touching the keychain backend in decrypt_with_aad.
+        let untouched = Arc::new(MockKeyring::ready(Vec::new()));
+        untouched.missing.store(true, Ordering::SeqCst);
+        let fresh_os = OsKeyringCipher::with_backend(untouched.clone());
+        assert_legacy_safe(
+            &fresh_os
+                .decrypt_with_aad("v1:safe:blob", b"aad")
+                .unwrap_err(),
+        );
+        assert_eq!(untouched.gets.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn secret_store_with_telemetry_records_locks_queries_and_writes() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        init_encrypted_secrets_table(&conn).unwrap();
+        let telemetry = Arc::new(InvocationMetricsRegistry::new());
+        let store = SecretStore::with_telemetry(
+            Arc::new(Mutex::new(conn)),
+            Arc::new(AesGcmCipher::generate()),
+            Arc::clone(&telemetry),
+        );
+
+        store.set_secret("provider", "1", "secret").unwrap();
+        assert_eq!(
+            store.get_secret("provider", "1").unwrap().as_deref(),
+            Some("secret")
+        );
+        assert!(store.has_secret("provider", "1").unwrap());
+        assert_eq!(store.list_keys("provider").unwrap(), vec!["1".to_owned()]);
+        store.delete_secret("provider", "1").unwrap();
+
+        let snap = telemetry.snapshot();
+        assert_eq!(snap.sqlite.lock_acquisitions, 5);
+        assert_eq!(snap.sqlite.query_count, 3);
+        assert_eq!(snap.sqlite.rows_read, 3);
+        assert_eq!(snap.sqlite.write_count, 2);
+        assert_eq!(snap.sqlite.rows_written, 2);
     }
 }

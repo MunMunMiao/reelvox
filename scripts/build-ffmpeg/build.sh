@@ -14,6 +14,8 @@ set -euo pipefail
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=versions.env
 . "$SCRIPT_DIR/versions.env"
+# shellcheck source=components.env
+. "$SCRIPT_DIR/components.env"
 
 WORK_DIR="$SCRIPT_DIR/work"
 OUT_ROOT="$SCRIPT_DIR/out"
@@ -59,14 +61,11 @@ ARCH_LDFLAGS=(-mmacosx-version-min="$MACOS_MIN" -arch arm64)
 # FFmpeg configure line
 # ---------------------------------------------------------------------------
 #
-# The component list is docs/desktop-redesign.md section 3.4 after validation
-# against FFmpeg 9.0.2. Every name in the draft exists in this version. Two
-# components are added beyond the draft: the tta and shorten demuxers and
-# decoders, because the section 6.1 import whitelist accepts .tta and .shn and
-# the ffprobe fallback must be able to read them. DSDIFF (.dff) is also in that
-# whitelist but FFmpeg 9 has no DSDIFF demuxer, so it cannot be probed by any
-# FFmpeg build. abuffer/abuffersink are compiled unconditionally in FFmpeg 9
-# and are therefore not listed.
+# The component allowlist lives in components.env (shared with build-windows.sh
+# and the verification scripts). It includes the tta and shorten demuxers and
+# decoders so ffprobe can inspect every format accepted by rv-media's import
+# scanner. DSDIFF (.dff) has no FFmpeg 9 demuxer; abuffer/abuffersink are
+# compiled unconditionally in FFmpeg 9 and are not listed.
 #
 # The configure line is part of the identity of the shipped binaries: the
 # "already built" fast path only applies while the stamp still matches it,
@@ -91,13 +90,13 @@ CONFIGURE_ARGS=(
   --disable-version3
   --enable-libmp3lame
   --enable-libopus
-  --enable-protocol=file,pipe
-  --enable-demuxer=aac,aiff,ape,asf,dsf,iff,flac,matroska,mov,mp3,mpc,mpc8,ogg,shorten,tak,tta,w64,wav,wv
-  --enable-decoder=aac,alac,ape,dsd_lsbf,dsd_lsbf_planar,dsd_msbf,dsd_msbf_planar,flac,mp3,mp3float,mpc7,mpc8,opus,shorten,tak,tta,vorbis,wavpack,wmalossless,wmapro,wmav1,wmav2,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_f32le
-  --enable-encoder=aac,alac,flac,libmp3lame,libopus,pcm_s16le,pcm_s24le
-  --enable-muxer=flac,ipod,mp3,mp4,ogg,opus,wav,null
-  --enable-parser=aac,flac,mpegaudio,opus,vorbis
-  --enable-filter=aformat,anull,aresample,volume
+  --enable-protocol="$FFMPEG_PROTOCOLS"
+  --enable-demuxer="$FFMPEG_DEMUXERS"
+  --enable-decoder="$FFMPEG_DECODERS"
+  --enable-encoder="$FFMPEG_ENCODERS"
+  --enable-muxer="$FFMPEG_MUXERS"
+  --enable-parser="$FFMPEG_PARSERS"
+  --enable-filter="$FFMPEG_FILTERS"
   --pkg-config-flags=--static
   --extra-cflags="-I$PREFIX/include ${ARCH_CFLAGS[*]}"
   --extra-ldflags="-L$PREFIX/lib ${ARCH_LDFLAGS[*]}"

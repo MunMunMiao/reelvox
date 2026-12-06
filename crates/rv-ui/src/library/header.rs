@@ -180,10 +180,13 @@ fn index_header(
     let focus_ring = theme.focus;
     div()
         .id("column-picker-trigger")
+        .relative()
         .test_support()
         .track_focus(&focus)
         .tab_stop(true)
-        .focus_visible(move |style| style.border_1().border_color(focus_ring))
+        .border_1()
+        .border_color(gpui_kit::transparent_black())
+        .focus_visible(move |style| style.border_color(focus_ring))
         .on_action({
             let view = view.clone();
             move |_: &crate::actions::SpacebarPlaybackToggle, window, cx| {
@@ -211,9 +214,17 @@ fn index_header(
         .role(Role::Button)
         .aria_label(rv_i18n::t(locale, "library.columns.label"))
         .font_features(tabular_font_features())
-        .when(rtl, |header| header.border_l(px(1.)))
-        .when(!rtl, |header| header.border_r(px(1.)))
-        .border_color(theme.border)
+        .hover(|style| style.bg(theme.bg_hover))
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .w(px(1.))
+                .bg(theme.border)
+                .when(rtl, |line| line.left_0())
+                .when(!rtl, |line| line.right_0()),
+        )
         .child(SharedString::from("#").test_text("#"))
         .on_mouse_down(MouseButton::Left, {
             let view = view.clone();
@@ -270,7 +281,9 @@ fn column_header(
         .when_some(focus, |header, focus| {
             header.track_focus(focus).tab_stop(true)
         })
-        .focus_visible(move |style| style.border_1().border_color(focus_ring))
+        .border_1()
+        .border_color(gpui_kit::transparent_black())
+        .focus_visible(move |style| style.border_color(focus_ring))
         .on_action({
             let view = view.clone();
             move |_: &crate::actions::SpacebarPlaybackToggle, _, cx| {
@@ -305,9 +318,6 @@ fn column_header(
         .when_some(sort_status, |header, status| {
             header.aria_description(status)
         })
-        .when(rtl, |header| header.border_l(px(1.)))
-        .when(!rtl, |header| header.border_r(px(1.)))
-        .border_color(theme.border)
         .on_click({
             let view = view.clone();
             move |event: &ClickEvent, window, cx| {
@@ -333,6 +343,16 @@ fn column_header(
                 });
             }
         })
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .w(px(1.))
+                .bg(theme.border)
+                .when(rtl, |line| line.left_0())
+                .when(!rtl, |line| line.right_0()),
+        )
         .on_drag(ColumnDragPayload { column }, {
             let view = view.clone();
             move |_payload, offset, window, cx| {

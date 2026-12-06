@@ -1,4 +1,4 @@
-//! [`MonoButton`]: the one Monochrome Pro button builder.
+//! [`MonoButton`]: the one shell button builder.
 //!
 //! Every shell button, from a labelled dialog action to a bare focus-ringed foundation for
 //! a custom row, starts here:
@@ -22,13 +22,13 @@
 use crate::theme::MonoTheme;
 use crate::theme::metrics;
 use gpui_kit::assets::IconName;
-use gpui_kit::base::{Button as BaseButton, TestTextExt};
+use gpui_kit::base::{Button as BaseButton, LogicalStyledExt as _, TestTextExt};
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonRounded, ButtonVariants};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Sizable};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, ElementId, InteractiveElement as _, ParentElement, Pixels, SharedString,
+    App, ElementId, Hsla, InteractiveElement as _, ParentElement, Pixels, SharedString,
     StatefulInteractiveElement as _, Styled, Window, accesskit, px,
 };
 use std::rc::Rc;
@@ -43,10 +43,7 @@ pub enum MonoButtonVariant {
     DangerSoft,
     /// Transparent rest, danger foreground, soft danger hover, no border.
     DangerGhost,
-    /// Solid send-action fill (`send_accent`), used by the composer's send control.
-    ///
-    /// gpui-component tints a custom rest fill to 20 %, so only [`MonoButton::build_base`]
-    /// paints the solid fill; [`MonoButton::build`] paints that tint with solid hover/active.
+    /// Solid primary accent fill; the base flavour uses the composer's disabled tokens.
     Accent,
     /// Transparent, focus-ringed foundation for disclosures, chips, menu rows and icon
     /// toolbars: `fg_2` text, `bg_hover` hover, `bg_sel` when selected.
@@ -85,7 +82,11 @@ impl MonoButtonSize {
 
     /// Height and label type size of a segmented-tabs bar of this size.
     pub(crate) fn segmented_metrics(self) -> (Pixels, Pixels) {
-        (self.pixels(), self.label_metrics().1)
+        let font = match self {
+            Self::Xs => metrics::FONT_SIZE_XS,
+            Self::Sm | Self::Md => metrics::FONT_SIZE_SM,
+        };
+        (self.pixels(), font)
     }
 
     fn radius(self, theme: &MonoTheme) -> f32 {
@@ -127,7 +128,7 @@ enum Content {
 
 type PressHandler = Rc<dyn Fn(&mut Window, &mut App)>;
 
-/// Builder for every Monochrome Pro button. See the [module docs](self).
+/// Builder for every shell button. See the [module docs](self).
 #[must_use = "finish a MonoButton with `build` or `build_base`"]
 pub struct MonoButton {
     id: ElementId,
@@ -194,6 +195,11 @@ impl MonoButton {
     pub fn variant(mut self, variant: MonoButtonVariant) -> Self {
         self.variant = variant;
         self
+    }
+
+    /// A controlled toggle chip with a stable border in both states.
+    pub fn active_toggle(self, active: bool) -> super::MonoToggleChip {
+        super::MonoToggleChip::from_button(self, active)
     }
 
     pub fn size(mut self, size: MonoButtonSize) -> Self {
@@ -272,7 +278,10 @@ impl MonoButton {
         );
         let height = self.size.pixels();
         let name = self.accessible_name();
-        let ghost = self.variant == MonoButtonVariant::Ghost;
+        let ghost = matches!(
+            self.variant,
+            MonoButtonVariant::Ghost | MonoButtonVariant::Subtle
+        );
         let button = Button::new(self.id).accessibility_label(name);
         let button = match self.content {
             Content::IconOnly(icon) => {
@@ -303,8 +312,11 @@ impl MonoButton {
                 let (padding, font_size) = self.size.label_metrics();
                 let label = self.label;
                 let button = match content {
-                    Content::Label(_) => button.child(
+                    Content::Label(icon) => button.child(
                         gpui_kit::div()
+                            .flex_row_dir(cx)
+                            .items_center()
+                            .gap(metrics::SPACE_4)
                             .text_size(font_size)
                             .when(ghost, |label| {
                                 let fg = theme.fg;
@@ -316,16 +328,18 @@ impl MonoButton {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
-                            .test_text(label.clone())
-                            .child(label),
+                            .when_some(icon, |this, icon| {
+                                this.child(Self::glyph(self.size, self.icon_size, icon))
+                            })
+                            .child(
+                                gpui_kit::div()
+                                    .min_w_0()
+                                    .text_ellipsis()
+                                    .overflow_hidden()
+                                    .test_text(label.clone())
+                                    .child(label),
+                            ),
                     ),
-                    _ => button,
-                };
-                let button = match content {
-                    Content::Label(Some(icon)) => button.icon(match self.icon_size {
-                        Some(pixels) => Icon::new(icon).size(pixels),
-                        None => Icon::new(icon),
-                    }),
                     _ => button,
                 };
                 self.size
@@ -374,7 +388,7 @@ impl MonoButton {
             ),
             (Content::IconOnly(icon), MonoButtonVariant::Subtle) => {
                 let hover_fg = theme.fg;
-                let hover = theme.bg_hover;
+                let hover = theme.surface_menu_hover;
                 subtle_base(id, theme)
                     .rounded(px(size.radius(theme)))
                     .role(gpui_kit::Role::Button)
@@ -451,9 +465,9 @@ fn with_focus_ring(button: BaseButton, theme: &MonoTheme) -> BaseButton {
 
 /// Transparent focus-ringed foundation for disclosures, chips, and menu rows.
 fn subtle_base(id: ElementId, theme: &MonoTheme) -> BaseButton {
-    let hover = theme.bg_hover;
+    let hover = theme.surface_menu_hover;
     let hover_fg = theme.fg;
-    let active = theme.bg_sel;
+    let active = theme.surface_button_active;
     let selected = theme.bg_sel;
     let disabled_fg = theme.fg_3;
     let focus = theme.focus;
@@ -482,18 +496,25 @@ fn paint_base_variant(
     let transparent = gpui_kit::transparent_black();
     let disabled_fg = theme.fg_3.opacity(0.65);
     match variant {
-        MonoButtonVariant::Primary => {
-            solid_fill(button, theme.accent, theme.accent_fg, disabled_fg)
-        }
-        MonoButtonVariant::Danger => solid_fill(button, theme.err, theme.err_fg, disabled_fg),
-        MonoButtonVariant::Accent => {
-            let hover = theme.send_accent_hover;
+        MonoButtonVariant::Danger => solid_fill(
+            button,
+            theme.err_fill,
+            theme.err_fill_hover,
+            theme.err_fill_active,
+            theme.err_fill_fg,
+            theme.err_fill.opacity(0.2),
+            disabled_fg,
+        ),
+        MonoButtonVariant::Primary | MonoButtonVariant::Accent => {
+            let hover = theme.accent_fill_hover;
+            let active = theme.accent_fill_active;
             let disabled_bg = theme.send_disabled_bg;
             let disabled_fg = theme.send_disabled_fg;
             button
-                .bg(theme.send_accent)
-                .text_color(theme.send_accent_fg)
+                .bg(theme.accent_fill)
+                .text_color(theme.accent_fill_fg)
                 .hover(move |s| s.bg(hover))
+                .active(move |s| s.bg(active))
                 .styles(move |styles| {
                     styles.disabled(move |d| {
                         d.bg(disabled_bg).text_color(disabled_fg).cursor_default()
@@ -503,12 +524,8 @@ fn paint_base_variant(
         MonoButtonVariant::Secondary => {
             let bg = theme.surface_button;
             let hover = theme.surface_button_hover;
-            let active = theme.bg_sel;
-            let border = if theme.is_dark {
-                transparent
-            } else {
-                theme.border
-            };
+            let active = theme.surface_button_active;
+            let border = theme.border_strong;
             let fg = theme.fg;
             button
                 .bg(bg)
@@ -528,8 +545,8 @@ fn paint_base_variant(
                 })
         }
         MonoButtonVariant::Ghost | MonoButtonVariant::Subtle => {
-            let hover = theme.bg_hover;
-            let active = theme.bg_sel;
+            let hover = theme.surface_menu_hover;
+            let active = theme.surface_button_active;
             let fg = theme.fg_2;
             let hover_fg = theme.fg;
             button
@@ -550,8 +567,8 @@ fn paint_base_variant(
             let bg = theme.err_bg;
             let fg = theme.err;
             let border = theme.err.opacity(0.28);
-            let hover = theme.err.opacity(0.22);
-            let active = theme.err.opacity(0.30);
+            let hover = theme.err.opacity(if theme.is_dark { 0.18 } else { 0.14 });
+            let active = theme.err.opacity(if theme.is_dark { 0.22 } else { 0.16 });
             button
                 .bg(bg)
                 .text_color(fg)
@@ -594,11 +611,12 @@ fn paint_base_variant(
 fn solid_fill(
     button: BaseButton,
     fill: gpui_kit::Hsla,
+    hover: gpui_kit::Hsla,
+    active: gpui_kit::Hsla,
     fg: gpui_kit::Hsla,
+    disabled_bg: gpui_kit::Hsla,
     disabled_fg: gpui_kit::Hsla,
 ) -> BaseButton {
-    let hover = fill.opacity(0.9);
-    let active = fill.opacity(0.84);
     button
         .bg(fill)
         .text_color(fg)
@@ -607,11 +625,26 @@ fn solid_fill(
         .styles(move |styles| {
             styles.disabled(move |d| {
                 d.cursor_default()
-                    .bg(fill.opacity(0.2))
+                    .bg(disabled_bg)
                     .text_color(disabled_fg)
                     .opacity(0.75)
             })
         })
+}
+
+/// `gpui-component`'s `ButtonVariant::Custom` paints resting fill via
+/// `color.mix_oklab(transparent, 0.2)`, scaling alpha by `0.2`. Only translucent
+/// tints (`target.a <= 0.2`) can invert that scale without alpha clamping.
+const CUSTOM_VARIANT_REST_ALPHA_SCALE: f32 = 0.2;
+
+fn custom_rest_fill(target: Hsla) -> Hsla {
+    debug_assert!(
+        target.a <= CUSTOM_VARIANT_REST_ALPHA_SCALE,
+        "custom_rest_fill target alpha {} exceeds {} and would clamp",
+        target.a,
+        CUSTOM_VARIANT_REST_ALPHA_SCALE
+    );
+    target.alpha(target.a / CUSTOM_VARIANT_REST_ALPHA_SCALE)
 }
 
 fn paint_variant(
@@ -620,58 +653,37 @@ fn paint_variant(
     theme: &MonoTheme,
     cx: &App,
 ) -> Button {
-    // Never put `.cursor_pointer()`, `.bg()`, `.text_color()`, or `.border_color()` on
-    // `Button`'s instance style: `gpui-component::Button` replays `instance_style` inside
-    // `.disabled(...)`, which would override disabled cursor and dimmed colors.
+    // Button replays instance paint when disabled; keep cursor, fills and text in variants.
     let button = button.rounded(ButtonRounded::Size(px(theme.radius_sm)));
     match variant {
-        MonoButtonVariant::Primary => button.primary(),
-        MonoButtonVariant::Secondary => {
-            if theme.is_dark {
-                button.secondary()
-            } else {
-                button
-            }
-        }
+        MonoButtonVariant::Primary | MonoButtonVariant::Accent => button.primary(),
+        MonoButtonVariant::Secondary => button
+            .secondary()
+            .border_1()
+            .border_color(theme.border_strong),
         MonoButtonVariant::Ghost | MonoButtonVariant::Subtle => {
             button.group("mono-ghost-button").custom(
                 ButtonCustomVariant::new(cx)
                     .foreground(theme.fg_2)
-                    .hover(theme.bg_hover)
-                    .active(theme.bg_sel),
+                    .hover(theme.surface_menu_hover)
+                    .active(theme.surface_button_active),
             )
         }
         MonoButtonVariant::Danger => button.danger(),
-        MonoButtonVariant::DangerSoft => {
-            // Custom variants tint fills to 20%; an inset shadow keeps the border independent.
-            button
-                .custom(
-                    ButtonCustomVariant::new(cx)
-                        .color(theme.err_bg.alpha(theme.err_bg.a / 0.2))
-                        .foreground(theme.err)
-                        .hover(theme.err.opacity(0.22))
-                        .active(theme.err.opacity(0.30)),
-                )
-                .shadow(vec![
-                    gpui_kit::BoxShadow::new(px(0.), px(0.), theme.err.opacity(0.28))
-                        .spread_radius(px(1.))
-                        .inset(),
-                ])
-        }
+        MonoButtonVariant::DangerSoft => button.custom(
+            ButtonCustomVariant::new(cx)
+                .color(custom_rest_fill(theme.err_bg))
+                .foreground(theme.err)
+                .hover(theme.err.opacity(if theme.is_dark { 0.18 } else { 0.14 }))
+                .active(theme.err.opacity(if theme.is_dark { 0.22 } else { 0.16 })),
+        ),
         MonoButtonVariant::DangerGhost => button.custom(
             ButtonCustomVariant::new(cx)
                 .foreground(theme.err)
                 .hover(theme.err_bg)
                 .active(theme.err.opacity(0.22)),
         ),
-        MonoButtonVariant::Accent => button.custom(
-            ButtonCustomVariant::new(cx)
-                .color(theme.send_accent)
-                .foreground(theme.send_accent_fg)
-                .hover(theme.send_accent_hover)
-                .active(theme.send_accent_hover),
-        ),
-        MonoButtonVariant::Plain => button,
+        MonoButtonVariant::Plain => button.custom(ButtonCustomVariant::new(cx)),
     }
 }
 
@@ -733,47 +745,48 @@ mod tests {
                     );
                     assert!(style.background.is_none(), "{variant:?} background");
                     assert!(style.text.color.is_none(), "{variant:?} text colour");
-                    assert!(style.border_color.is_none(), "{variant:?} border colour");
-                    if variant == MonoButtonVariant::DangerSoft {
-                        let shadows = style.box_shadow.as_ref().expect("soft danger border");
-                        assert_eq!(shadows.len(), 1);
-                        assert!(shadows[0].inset);
-                        assert_eq!(shadows[0].spread_radius, px(1.));
-                        assert_eq!(shadows[0].color, theme.err.opacity(0.28));
-                    }
+                    assert_eq!(
+                        style.border_color,
+                        (variant == MonoButtonVariant::Secondary).then_some(theme.border_strong)
+                    );
+                    assert!(style.box_shadow.is_none(), "{variant:?} shadow");
                 }
             }
         });
     }
 
     #[gpui_kit::test]
-    fn soft_danger_and_secondary_share_fills_and_size_radii_across_flavours(
-        cx: &mut TestAppContext,
-    ) {
+    fn button_variants_share_fills_and_size_radii_across_flavours(cx: &mut TestAppContext) {
         struct SurfaceHarness(MonoTheme);
         impl Render for SurfaceHarness {
             fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
                 div().size_full().p_4().flex().gap_2().children(
-                    [MonoButtonVariant::Secondary, MonoButtonVariant::DangerSoft]
-                        .into_iter()
-                        .enumerate()
-                        .map(|(ix, variant)| {
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .child(
-                                    MonoButton::new(("styled", ix), "Action")
-                                        .variant(variant)
-                                        .build(&self.0, cx),
-                                )
-                                .child(
-                                    MonoButton::new(("base", ix), "Action")
-                                        .variant(variant)
-                                        .size(MonoButtonSize::Xs)
-                                        .build_base(&self.0),
-                                )
-                        }),
+                    [
+                        MonoButtonVariant::Secondary,
+                        MonoButtonVariant::DangerSoft,
+                        MonoButtonVariant::Primary,
+                        MonoButtonVariant::Accent,
+                        MonoButtonVariant::Danger,
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(ix, variant)| {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                MonoButton::new(("styled", ix), "Action")
+                                    .variant(variant)
+                                    .build(&self.0, cx),
+                            )
+                            .child(
+                                MonoButton::new(("base", ix), "Action")
+                                    .variant(variant)
+                                    .size(MonoButtonSize::Xs)
+                                    .build_base(&self.0),
+                            )
+                    }),
                 )
             }
         }
@@ -791,7 +804,16 @@ mod tests {
             });
             cx.update_window(window, |_, window, cx| {
                 window.render_frame(cx);
-                for (ix, fill) in [theme.surface_button, theme.err_bg].into_iter().enumerate() {
+                for (ix, fill) in [
+                    theme.surface_button,
+                    theme.err_bg,
+                    theme.accent_fill,
+                    theme.accent_fill,
+                    theme.err_fill,
+                ]
+                .into_iter()
+                .enumerate()
+                {
                     for (kind, height, radius) in [
                         ("styled", 28., theme.radius_md),
                         ("base", 24., theme.radius_sm),
@@ -810,6 +832,29 @@ mod tests {
                                         )
                             }),
                             "{kind} {ix} must paint {fill:?} with radius {radius}"
+                        );
+                    }
+                }
+                for (ix, hover_fill) in [
+                    (0_usize, theme.surface_button_hover),
+                    (2, theme.accent_fill_hover),
+                    (3, theme.accent_fill_hover),
+                    (4, theme.err_fill_hover),
+                ] {
+                    for kind in ["styled", "base"] {
+                        window.hover((kind, ix), cx);
+                        window.render_frame(cx);
+                        let bounds = window
+                            .find((kind, ix))
+                            .bounds()
+                            .scale(window.scale_factor());
+                        let paints = solid(hover_fill);
+                        assert!(
+                            window
+                                .painted_quads()
+                                .iter()
+                                .any(|quad| quad.bounds == bounds && paints(quad)),
+                            "{kind} {ix} must paint the semantic hover fill"
                         );
                     }
                 }
@@ -956,7 +1001,7 @@ mod tests {
             })
             .unwrap()
         });
-        for (enabled, fill) in [(true, theme.send_accent), (false, theme.send_disabled_bg)] {
+        for (enabled, fill) in [(true, theme.accent_fill), (false, theme.send_disabled_bg)] {
             cx.update(|cx| view.update(cx, |view, _| view.enabled = enabled));
             cx.update_window(window, |_, window, cx| {
                 window.render_frame(cx);
@@ -977,6 +1022,22 @@ mod tests {
                 );
             })
             .unwrap();
+        }
+    }
+
+    #[test]
+    fn danger_soft_rest_fill_inverts_custom_variant_alpha_without_clamping() {
+        for pref in [ThemePreference::Light, ThemePreference::Dark] {
+            let theme = MonoTheme::resolve(pref, false);
+            assert!(
+                theme.err_bg.a <= CUSTOM_VARIANT_REST_ALPHA_SCALE,
+                "{pref:?} err_bg alpha {} must stay <= {}",
+                theme.err_bg.a,
+                CUSTOM_VARIANT_REST_ALPHA_SCALE
+            );
+            let encoded = custom_rest_fill(theme.err_bg);
+            assert!(encoded.a <= 1.0);
+            assert!((encoded.a * CUSTOM_VARIANT_REST_ALPHA_SCALE - theme.err_bg.a).abs() < 1e-6);
         }
     }
 }

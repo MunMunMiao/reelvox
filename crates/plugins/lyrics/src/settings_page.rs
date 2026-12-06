@@ -6,20 +6,25 @@
 //! change without reopening anything.
 
 use gpui_kit::TestSupportExt as _;
+use gpui_kit::base::LogicalStyledExt as _;
 use gpui_kit::component::input::InputState;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyView, App, Context, Entity, FocusHandle, IntoElement, ParentElement, Render, Styled,
     Subscription, Window, div, px,
 };
+use rv_core::RpcErrorPayload;
 use rv_media::lyrics::{LyricsPluginSettings, LyricsReadSource, LyricsSaveTarget};
 use rv_plugin_api::settings::{SettingsPage, SettingsPageChrome, SettingsPageView};
+use rv_plugin_api::tasks::spawn_blocking;
 use rv_plugin_api::{HostEvent, PluginHost, SettingsSearchContribution};
 use rv_ui_kit::components::{
-    FieldRow, MonoButton, MonoButtonSize, MonoButtonVariant, SectionHeader, compact_select_end,
+    FieldRow, MonoButton, MonoButtonSize, MonoButtonVariant, SectionHeader, ToastTone,
+    compact_select_end,
 };
+use rv_ui_kit::theme::metrics;
 
-use crate::state::LYRICS_PLUGIN;
+use crate::state::{LYRICS_PLUGIN, LyricsSettingsSync};
 
 /// The manifest's settings-page id (`"general"`).
 #[cfg_attr(
@@ -41,7 +46,7 @@ pub const LYRICS_SETTINGS_PAGE_ID: &str = "general";
 )]
 pub struct LyricsSettingsPage {
     host: PluginHost,
-    settings: LyricsPluginSettings,
+    settings_sync: LyricsSettingsSync,
     _events: Subscription,
 }
 
@@ -55,56 +60,126 @@ impl std::fmt::Debug for LyricsSettingsPage {
 
 impl LyricsSettingsPage {
     pub(crate) fn new(host: PluginHost, _focus: FocusHandle, cx: &mut Context<Self>) -> Self {
-        let settings = host
-            .services()
-            .app(cx)
-            .get_lyrics_settings()
-            .unwrap_or_default();
         let events = host.services().events(cx);
         let subscription = cx.subscribe(&events, |page: &mut Self, _, event, cx| {
             if let HostEvent::PluginSettingsChanged { plugin } = event
                 && *plugin == LYRICS_PLUGIN
             {
-                page.settings = page
-                    .host
-                    .services()
-                    .app(cx)
-                    .get_lyrics_settings()
-                    .unwrap_or_default();
-                cx.notify();
+                page.load_settings(cx);
             }
         });
-        Self {
+        let mut page = Self {
             host,
-            settings,
+            settings_sync: LyricsSettingsSync::default(),
             _events: subscription,
+        };
+        page.load_settings(cx);
+        page
+    }
+
+    fn settings(&self) -> LyricsPluginSettings {
+        self.settings_sync.current()
+    }
+
+    fn load_settings(&mut self, cx: &mut Context<Self>) {
+        let Some(generation) = self.settings_sync.begin_read() else {
+            return;
+        };
+        let app = self.host.services().app(cx);
+        spawn_blocking(
+            &self.host,
+            cx,
+            move || app.get_lyrics_settings(),
+            move |page, result, cx| page.finish_load(generation, result, cx),
+        );
+    }
+
+    fn finish_load(
+        &mut self,
+        generation: u64,
+        result: Result<LyricsPluginSettings, RpcErrorPayload>,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok(loaded) = result else {
+            return;
+        };
+        if self.settings_sync.finish_read(generation, loaded) {
+            cx.notify();
         }
     }
 
     fn apply(&mut self, next: LyricsPluginSettings, cx: &mut Context<Self>) {
-        if next == self.settings {
+        if next == self.settings() {
             return;
         }
-        self.settings = self
-            .host
-            .services()
-            .app(cx)
-            .set_lyrics_settings(next)
-            .unwrap_or(next);
-        self.host
-            .services()
-            .notify_plugin_settings_changed(LYRICS_PLUGIN, cx);
+        if let Some((generation, settings)) = self.settings_sync.enqueue_write(next) {
+            self.flush_write(generation, settings, cx);
+        }
         cx.notify();
     }
 
+    fn flush_write(
+        &mut self,
+        generation: u64,
+        settings: LyricsPluginSettings,
+        cx: &mut Context<Self>,
+    ) {
+        let app = self.host.services().app(cx);
+        spawn_blocking(
+            &self.host,
+            cx,
+            move || app.set_lyrics_settings(settings),
+            move |page, result, cx| page.finish_write(generation, result, cx),
+        );
+    }
+
+    fn finish_write(
+        &mut self,
+        generation: u64,
+        result: Result<LyricsPluginSettings, RpcErrorPayload>,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(persisted) => {
+                let outcome = self.settings_sync.finish_write_ok(generation, persisted);
+                if outcome.broadcast {
+                    self.host
+                        .services()
+                        .notify_plugin_settings_changed(LYRICS_PLUGIN, cx);
+                }
+                if let Some((next_gen, next_settings)) = outcome.next_write {
+                    self.flush_write(next_gen, next_settings, cx);
+                } else if outcome.changed {
+                    cx.notify();
+                }
+            }
+            Err(error) => {
+                let outcome = self.settings_sync.finish_write_err(generation);
+                if let Some((next_gen, next_settings)) = outcome.next_write {
+                    self.flush_write(next_gen, next_settings, cx);
+                    return;
+                }
+                if outcome.rolled_back {
+                    let message = self.host.t_args(
+                        "lyrics.error.saveFailed",
+                        &[("reason", error.message.as_str())],
+                        cx,
+                    );
+                    self.host.services().push_toast(message, ToastTone::Err, cx);
+                    cx.notify();
+                }
+            }
+        }
+    }
+
     fn set_read_source(&mut self, value: LyricsReadSource, cx: &mut Context<Self>) {
-        let mut next = self.settings;
+        let mut next = self.settings();
         next.read_source = value;
         self.apply(next, cx);
     }
 
     fn set_save_target(&mut self, value: LyricsSaveTarget, cx: &mut Context<Self>) {
-        let mut next = self.settings;
+        let mut next = self.settings();
         next.save_target = value;
         self.apply(next, cx);
     }
@@ -113,19 +188,19 @@ impl LyricsSettingsPage {
 impl Render for LyricsSettingsPage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.host.services().theme(cx);
+        let settings = self.settings();
 
         let read_trigger = MonoButton::new(
             "lyrics-settings-read-source",
-            read_source_label(self.settings.read_source, &self.host, cx),
+            read_source_label(settings.read_source, &self.host, cx),
         )
         .size(MonoButtonSize::Xs)
         .build(&theme, cx);
         let read_view = cx.weak_entity();
         let read_control = compact_select_end(
             read_trigger,
-            read_options(self.settings.read_source, &self.host, cx),
+            read_options(settings.read_source, &self.host, cx),
             theme,
-            cx,
             move |value, cx| {
                 let _ = read_view.update(cx, |page, cx| page.set_read_source(value, cx));
             },
@@ -133,16 +208,15 @@ impl Render for LyricsSettingsPage {
 
         let save_trigger = MonoButton::new(
             "lyrics-settings-save-target",
-            save_target_label(self.settings.save_target, &self.host, cx),
+            save_target_label(settings.save_target, &self.host, cx),
         )
         .size(MonoButtonSize::Xs)
         .build(&theme, cx);
         let save_view = cx.weak_entity();
         let save_control = compact_select_end(
             save_trigger,
-            save_options(self.settings.save_target, &self.host, cx),
+            save_options(settings.save_target, &self.host, cx),
             theme,
-            cx,
             move |value, cx| {
                 let _ = save_view.update(cx, |page, cx| page.set_save_target(value, cx));
             },
@@ -163,7 +237,6 @@ impl Render for LyricsSettingsPage {
             .size_full()
             .min_w(px(0.))
             .overflow_y_scroll()
-            .p_4()
             .flex()
             .flex_col()
             .gap_4()
@@ -194,7 +267,13 @@ impl Render for LyricsSettingsPage {
                 ))
                 .control(save_control),
             )
-            .child(div().flex().justify_end().child(reset))
+            .child(
+                div()
+                    .px(metrics::SPACE_24)
+                    .flex_row_dir(cx)
+                    .justify_end()
+                    .child(reset),
+            )
     }
 }
 

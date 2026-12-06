@@ -1,7 +1,7 @@
 //! Quit confirmation while tag edits, AI runs, or transcodes are active.
 
 use crate::state::WorkbenchState;
-use gpui_kit::base::{Disableable, TestSupportExt};
+use gpui_kit::base::TestSupportExt;
 use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -118,21 +118,14 @@ impl Render for QuitGuardDialog {
         }
         if let Some(error) = error {
             modal = modal.child(
-                AlertBanner::new(
-                    "quit-guard-error",
-                    AlertTone::Err,
-                    self.state.read(cx).t("shell.quit.error"),
-                    error,
-                    theme,
-                )
-                .compact(),
+                AlertBanner::new("quit-guard-error", AlertTone::Err, "", error, theme).compact(),
             );
         }
         modal = modal.footer(
             DialogFooter::new()
                 .child(
                     MonoButton::new("quit-keep", self.state.read(cx).t("shell.quit.cancel"))
-                        .build(&theme, cx)
+                        .build_base(&theme)
                         .track_focus(&self.cancel_focus)
                         .disabled(submitting)
                         .on_click(move |_, _, cx| {
@@ -142,7 +135,7 @@ impl Render for QuitGuardDialog {
                 .child(
                     MonoButton::new("quit-anyway", self.state.read(cx).t("shell.quit.leave"))
                         .variant(MonoButtonVariant::Danger)
-                        .build(&theme, cx)
+                        .build_base(&theme)
                         .disabled(submitting)
                         .on_click(move |_, _, cx| {
                             anyway_view.update(cx, |this, cx| this.respond(true, cx));

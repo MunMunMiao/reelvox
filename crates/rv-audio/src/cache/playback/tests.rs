@@ -228,3 +228,83 @@ fn batched_pcm_invalidation_scans_once() {
     assert_eq!(pcm.pcm().scanned, 64, "one pass over the PCM entries");
     assert_eq!(pcm.status(1 << 20).unwrap().files, 32);
 }
+
+#[test]
+fn pcm_key_rejects_non_finite_floats_and_canonicalizes_signed_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("track.flac");
+    fs::write(&source, b"pcm").unwrap();
+    let cache = PlaybackCache::new(dir.path().join("pcm"));
+    cache.set_limit(1 << 20);
+
+    // Non-finite float options never create unmatchable entries.
+    let bad_options = [
+        DecodeOptions {
+            start_ms: Some(f64::NAN),
+            ..DecodeOptions::default()
+        },
+        DecodeOptions {
+            duration_ms: Some(f64::INFINITY),
+            ..DecodeOptions::default()
+        },
+        DecodeOptions {
+            replay_gain_db: Some(f64::NEG_INFINITY),
+            ..DecodeOptions::default()
+        },
+        DecodeOptions {
+            eq_bands: vec![EqBand {
+                freq_hz: 1000.0,
+                gain_db: f64::NAN,
+                q: Some(1.0),
+            }],
+            ..DecodeOptions::default()
+        },
+        DecodeOptions {
+            eq_bands: vec![EqBand {
+                freq_hz: 1000.0,
+                gain_db: 0.0,
+                q: Some(f64::INFINITY),
+            }],
+            ..DecodeOptions::default()
+        },
+    ];
+    for opts in &bad_options {
+        assert!(matches!(
+            cache.decoded_pcm(Some(1), &source, opts, false),
+            DecodedPcm::Miss(None)
+        ));
+    }
+    assert!(cache.pcm().entries.is_empty());
+
+    // -0.0 and +0.0 canonicalize to the same key across all float fields.
+    let neg_zero = DecodeOptions {
+        start_ms: Some(-0.0),
+        replay_gain_db: Some(-0.0),
+        eq_bands: vec![EqBand {
+            freq_hz: 1000.0,
+            gain_db: -0.0,
+            q: Some(1.0),
+        }],
+        ..DecodeOptions::default()
+    };
+    let DecodedPcm::Miss(Some(fill)) = cache.decoded_pcm(Some(1), &source, &neg_zero, false) else {
+        panic!("expected initial fill");
+    };
+    fill.push(Arc::from([0.25_f32, 0.5_f32]));
+    fill.finish();
+
+    let pos_zero = DecodeOptions {
+        start_ms: Some(0.0),
+        replay_gain_db: Some(0.0),
+        eq_bands: vec![EqBand {
+            freq_hz: 1000.0,
+            gain_db: 0.0,
+            q: Some(1.0),
+        }],
+        ..DecodeOptions::default()
+    };
+    let DecodedPcm::Hit(chunks) = cache.decoded_pcm(Some(1), &source, &pos_zero, false) else {
+        panic!("expected +0.0 to hit -0.0 entry");
+    };
+    assert_eq!(&*chunks[0], &[0.25_f32, 0.5_f32]);
+}

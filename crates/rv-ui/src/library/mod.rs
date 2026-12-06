@@ -82,7 +82,7 @@ use rows::{RowPaint, render_track_row};
 use sorting::{BACKGROUND_SORT_MIN, SortInput, TypeFindKeys, next_type_find_match, sort_selection};
 use width_cache::CachedResolvedWidths;
 
-/// Virtualized Monochrome Pro track table.
+/// Virtualized track table.
 pub struct TrackTableView {
     state: Entity<WorkbenchState>,
     selection_slice: Entity<TrackSelectionSlice>,

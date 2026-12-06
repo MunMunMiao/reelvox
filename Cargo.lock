@@ -10598,6 +10598,7 @@ dependencies = [
  "gpui-kit",
  "rv-core",
  "rv-i18n",
+ "serde_json",
 ]
 
 [[package]]

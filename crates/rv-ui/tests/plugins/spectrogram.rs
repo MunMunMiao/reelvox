@@ -9,14 +9,16 @@ use std::sync::{Arc, Mutex};
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{AnyWindowHandle, AppContext, ScrollDelta, TestAppContext, point, px, size};
 use rv_audio::{
-    PlayerStateSnapshot, PlayerStatus, SpectrogramData, WindowKind, compute_spectrogram_from_pcm,
+    PlayerStateSnapshot, PlayerStatus, SpectrogramData, SpectrogramTimeAlign, WindowKind,
+    compute_spectrogram_from_pcm,
 };
 use rv_core::{DockZoneId, Locale};
 use rv_plugin_api::{Invocation, decode_state};
 use rv_plugin_spectrogram::test_support::set_export_sink_for_test;
 use rv_plugin_spectrogram::{CompareLayout, SpectrogramTabState, SpectrogramView};
 use rv_ui::test_support::{
-    Boot, BootOptions, boot, boot_with, open_pane, sample_track, seed_one_track, until,
+    Boot, BootOptions, boot, boot_with, open_pane, painted_under, sample_track, seed_one_track,
+    until,
 };
 use rv_ui::ui_tree_audit::{assert_no_unexpected_text_overlap, assert_within_viewport};
 use rv_ui_kit::components::ToastTone;
@@ -615,6 +617,7 @@ fn responsive_layout_audits_cleanly_across_locales_and_narrow_widths(cx: &mut Te
     let root = format!("spectrogram-{tab}");
     let header = format!("spectrogram-{tab}-header");
     let readout = format!("spectrogram-{tab}-readout");
+    let probe = format!("spectrogram-{tab}-probe");
     for locale in [Locale::EnUs, Locale::ZhHans, Locale::Ar] {
         cx.update(|cx| {
             boot.state
@@ -625,7 +628,15 @@ fn responsive_layout_audits_cleanly_across_locales_and_narrow_widths(cx: &mut Te
             render(window, cx);
             cx.update_window(window, |_, window, cx| {
                 window.render_frame(cx);
-                assert_within_viewport(window, &[root.as_str(), header.as_str(), readout.as_str()]);
+                assert_within_viewport(
+                    window,
+                    &[
+                        root.as_str(),
+                        header.as_str(),
+                        readout.as_str(),
+                        probe.as_str(),
+                    ],
+                );
                 assert_no_unexpected_text_overlap(window, Some(&root));
             })
             .expect("workbench");
@@ -697,5 +708,265 @@ fn export_png_button_produces_valid_wysiwyg_png_bytes(cx: &mut TestAppContext) {
     assert!(
         rgba.pixels().any(|pixel| *pixel != first),
         "the exported heatmap must not be a uniform fill"
+    );
+}
+
+#[gpui_kit::test]
+fn normalized_time_align_hover_probe_and_seek_use_each_track_duration(cx: &mut TestAppContext) {
+    let boot = boot(cx);
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // Seed two tracks with unequal durations (4.0 s vs 8.0 s) and identical tone frequency so
+    // normalized-50% probes land at 0:02.0 on Alpha and 0:04.0 on Bravo (not 0:04.0 on both).
+    let alpha = seed_playable_track(
+        &boot,
+        cx,
+        1,
+        "Alpha",
+        dir.path(),
+        4.0,
+        synthetic_spectrum(44_100, &[4_000.0], 4.0),
+    );
+    let bravo = seed_playable_track(
+        &boot,
+        cx,
+        2,
+        "Bravo",
+        dir.path(),
+        8.0,
+        synthetic_spectrum(44_100, &[4_000.0], 8.0),
+    );
+    let tab = open_command(&boot, cx, "inspect", vec![alpha, bravo]);
+    let (window, pane) = open_pane::<SpectrogramView>(cx, &boot.state, &tab);
+    render(window, cx);
+    until(cx, |cx| {
+        render(window, cx);
+        cx.read(|cx| {
+            pane.read(cx).all_slots_ready_for_test()
+                && pane.read(cx).displayed_track_ids(cx) == vec![alpha, bravo]
+        })
+    });
+
+    // Switch time alignment to Normalized via the config popover.
+    click(window, format!("spectrogram-{tab}-config-btn"), cx);
+    choose_option(
+        window,
+        format!("spectrogram-{tab}-time-align"),
+        format!("spectrogram-{tab}-opt-time-align-normalized"),
+        cx,
+    );
+    click(window, format!("spectrogram-{tab}-config-btn"), cx);
+    assert_eq!(
+        tab_state(&boot, &tab, cx).config.time_align,
+        SpectrogramTimeAlign::Normalized
+    );
+
+    let canvas = canvas_id(&tab);
+    let bounds = cx
+        .update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.find(canvas.clone()).bounds()
+        })
+        .expect("workbench");
+    let canvas_w = bounds.size.width.as_f32();
+    let canvas_h = bounds.size.height.as_f32();
+    let plot_x = |frac: f32| 40.0 + frac * (canvas_w - 68.0);
+
+    // Stack layout: hovering 50% X in top slot probes Alpha at 0:02; bottom slot probes Bravo at 0:04.
+    let y_top = canvas_h * 0.25;
+    let y_bot = canvas_h * 0.75;
+    cx.update(|cx| {
+        pane.update(cx, |view, cx| {
+            view.set_hover_for_test(plot_x(0.5), y_top, canvas_w, canvas_h, cx);
+        });
+    });
+    let probe_top = cx.read(|cx| pane.read(cx).probe_text_for_test(cx));
+    assert!(
+        probe_top.contains("0:02") && !probe_top.contains('—'),
+        "normalized hover in 4s slot A must read 0:02 with a valid dB sample, got: {probe_top}"
+    );
+
+    cx.update(|cx| {
+        pane.update(cx, |view, cx| {
+            view.set_hover_for_test(plot_x(0.5), y_bot, canvas_w, canvas_h, cx);
+        });
+    });
+    let probe_bot = cx.read(|cx| pane.read(cx).probe_text_for_test(cx));
+    assert!(
+        probe_bot.contains("0:04") && !probe_bot.contains('—'),
+        "normalized hover in 8s slot B must read 0:04 with a valid dB sample, got: {probe_bot}"
+    );
+
+    // Clicking 50% X in slot A seeks Alpha to ~2.0 s (not 4.0 s); clicking slot B seeks Bravo to ~4.0 s.
+    cx.update_window(window, |_, window, cx| {
+        window.click_at(
+            canvas.clone(),
+            point(
+                bounds.origin.x + px(plot_x(0.5)),
+                bounds.origin.y + px(y_top),
+            ),
+            cx,
+        );
+    })
+    .expect("workbench");
+    until(cx, |cx| {
+        cx.read(|cx| {
+            let snapshot = boot.state.read(cx).player_snapshot();
+            snapshot.track_id == Some(alpha) && (1.2..=2.8).contains(&snapshot.current_time)
+        })
+    });
+
+    cx.update_window(window, |_, window, cx| {
+        window.click_at(
+            canvas.clone(),
+            point(
+                bounds.origin.x + px(plot_x(0.5)),
+                bounds.origin.y + px(y_bot),
+            ),
+            cx,
+        );
+    })
+    .expect("workbench");
+    until(cx, |cx| {
+        cx.read(|cx| {
+            let snapshot = boot.state.read(cx).player_snapshot();
+            snapshot.track_id == Some(bravo) && (3.2..=4.8).contains(&snapshot.current_time)
+        })
+    });
+
+    // Wipe layout: left of wipe (25% X) probes 4s Track A at 0:01; right of wipe (75% X) probes 8s Track B at 0:06.
+    click(window, format!("spectrogram-{tab}-config-btn"), cx);
+    choose_option(
+        window,
+        format!("spectrogram-{tab}-compare-layout"),
+        format!("spectrogram-{tab}-opt-compare-layout-wipe"),
+        cx,
+    );
+    click(window, format!("spectrogram-{tab}-config-btn"), cx);
+    render(window, cx);
+
+    let y_mid = canvas_h * 0.5;
+    cx.update(|cx| {
+        pane.update(cx, |view, cx| {
+            view.set_hover_for_test(plot_x(0.25), y_mid, canvas_w, canvas_h, cx);
+        });
+    });
+    let probe_wipe_a = cx.read(|cx| pane.read(cx).probe_text_for_test(cx));
+    assert!(
+        probe_wipe_a.contains("0:01"),
+        "normalized Wipe hover left of divider must probe 4s Track A at 0:01, got: {probe_wipe_a}"
+    );
+
+    cx.update(|cx| {
+        pane.update(cx, |view, cx| {
+            view.set_hover_for_test(plot_x(0.75), y_mid, canvas_w, canvas_h, cx);
+        });
+    });
+    let probe_wipe_b = cx.read(|cx| pane.read(cx).probe_text_for_test(cx));
+    assert!(
+        probe_wipe_b.contains("0:06"),
+        "normalized Wipe hover right of divider must probe 8s Track B at 0:06, got: {probe_wipe_b}"
+    );
+
+    // Diff layout: normalized hover displays percentage and delta.
+    click(window, format!("spectrogram-{tab}-config-btn"), cx);
+    choose_option(
+        window,
+        format!("spectrogram-{tab}-compare-layout"),
+        format!("spectrogram-{tab}-opt-compare-layout-diff"),
+        cx,
+    );
+    click(window, format!("spectrogram-{tab}-config-btn"), cx);
+    render(window, cx);
+
+    cx.update(|cx| {
+        pane.update(cx, |view, cx| {
+            view.set_hover_for_test(plot_x(0.5), y_mid, canvas_w, canvas_h, cx);
+        });
+    });
+    let probe_diff = cx.read(|cx| pane.read(cx).probe_text_for_test(cx));
+    assert!(
+        probe_diff.contains("50%") && probe_diff.contains('Δ'),
+        "normalized Diff hover must show % and delta: {probe_diff}"
+    );
+}
+
+#[gpui_kit::test]
+fn show_diagnostics_switch_toggles_readout_and_skips_texture_rebuild(cx: &mut TestAppContext) {
+    let boot = boot(cx);
+    let track = seed_track(
+        &boot,
+        cx,
+        1,
+        "Alpha",
+        synthetic_spectrum(96_000, &[1_000.0, 30_000.0], 4.0),
+    );
+    let tab = open_command(&boot, cx, "inspect", vec![track]);
+    let (window, pane) = open_pane::<SpectrogramView>(cx, &boot.state, &tab);
+    let readout_id = format!("spectrogram-{tab}-readout");
+    until(cx, |cx| {
+        let readout = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                painted_under(window, &readout_id)
+            })
+            .expect("workbench");
+        cx.read(|cx| pane.read(cx).texture_generation_for_test() > 0) && readout.contains("Alpha")
+    });
+
+    let readout_on = cx
+        .update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            painted_under(window, &readout_id)
+        })
+        .expect("workbench");
+    assert!(
+        readout_on.contains('~'),
+        "default show_diagnostics=true paints estimated cutoff: {readout_on}"
+    );
+    let gen_before = cx.read(|cx| pane.read(cx).texture_generation_for_test());
+
+    // Toggle diagnostics off: cutoff disappears, base specs stay, and zero textures rebuild.
+    click(window, format!("spectrogram-{tab}-config-btn"), cx);
+    click(window, format!("spectrogram-{tab}-diag"), cx);
+    assert!(!tab_state(&boot, &tab, cx).config.show_diagnostics);
+
+    let readout_off = cx
+        .update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            painted_under(window, &readout_id)
+        })
+        .expect("workbench");
+    assert!(
+        !readout_off.contains('~'),
+        "show_diagnostics=false must hide estimated cutoff: {readout_off}"
+    );
+    assert!(
+        readout_off.contains("Alpha") && readout_off.contains("0:04"),
+        "base format metadata stays visible: {readout_off}"
+    );
+    assert_eq!(
+        cx.read(|cx| pane.read(cx).texture_generation_for_test()),
+        gen_before,
+        "toggling show_diagnostics must not rebuild heatmap textures"
+    );
+
+    // Toggle back on: cutoff returns, still zero texture rebuilds.
+    click(window, format!("spectrogram-{tab}-diag"), cx);
+    assert!(tab_state(&boot, &tab, cx).config.show_diagnostics);
+    let readout_restored = cx
+        .update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            painted_under(window, &readout_id)
+        })
+        .expect("workbench");
+    assert!(
+        readout_restored.contains('~'),
+        "re-enabling show_diagnostics restores cutoff: {readout_restored}"
+    );
+    assert_eq!(
+        cx.read(|cx| pane.read(cx).texture_generation_for_test()),
+        gen_before,
+        "re-enabling show_diagnostics must not rebuild heatmap textures"
     );
 }

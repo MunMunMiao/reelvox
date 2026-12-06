@@ -1,0 +1,408 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <title>01 品牌标识与 Studio 图标 — Reelvox Design System</title>
+  <link rel="stylesheet" href="tokens.css">
+  <script src="shell.js"></script>
+  <style>
+    .brand-hero-stage {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 16px;
+    }
+    .surface-box {
+      border-radius: var(--radius-lg);
+      padding: 28px 24px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 16px;
+      border: 1px solid var(--border);
+    }
+    .surface-box.is-dark  { background: #141416; color: #f5f5f7; border-color: #2a2a30; }
+    .surface-box.is-light { background: #f5f4f1; color: #18181b; border-color: #dad8d2; }
+    .size-ladder {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-end;
+      gap: 24px;
+      padding: 20px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+    }
+    .size-step {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 8px;
+    }
+    .size-step span {
+      font-family: var(--font-mono);
+      font-size: var(--font-xs);
+      color: var(--fg-3);
+    }
+    .lockup-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 16px;
+    }
+    .lockup-card {
+      flex: 1 1 280px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 20px 24px;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--border);
+    }
+    .lockup-card.dark-bg  { background: #1c1c20; color: #f5f5f7; border-color: #303038; }
+    .lockup-card.light-bg { background: #ffffff; color: #18181b; border-color: #dad8d2; }
+    .wordmark {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 18px;
+      font-weight: 650;
+      letter-spacing: -0.02em;
+    }
+    .icon-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(156px, 1fr));
+      gap: 10px;
+    }
+    .icon-tile {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 10px;
+      padding: 16px 12px 12px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      cursor: pointer;
+      transition: background-color 100ms ease, border-color 100ms ease;
+    }
+    .icon-tile:hover {
+      background: var(--bg-hover);
+      border-color: var(--border-strong);
+    }
+    .icon-tile-glyph {
+      width: 36px;
+      height: 36px;
+      border-radius: var(--radius-sm);
+      background: var(--bg-panel);
+      border: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--fg);
+    }
+    .icon-tile-name {
+      font-family: var(--font-mono);
+      font-size: var(--font-xs);
+      color: var(--fg);
+      font-weight: 500;
+    }
+    .icon-tile-use {
+      font-size: 11px;
+      color: var(--fg-3);
+      text-align: center;
+    }
+    .anatomy-grid {
+      display: grid;
+      grid-template-columns: 220px 1fr;
+      gap: 24px;
+      align-items: center;
+    }
+    @media (max-width: 720px) {
+      .anatomy-grid { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <div id="doc-header"></div>
+
+  <main class="doc-main">
+    <div class="doc-hero">
+      <div>
+        <div class="doc-kicker">01 · Brand Identity &amp; Studio Iconography</div>
+        <h1 class="doc-h1">NAB Hub V2 · Soft Flange &amp; Studio 图标规范</h1>
+        <p class="doc-lead">
+          纯平几何双色卷盘标识（无渐变、无拟物阴影、无高光），配合 19 枚定制 Studio SVG 图标（5 枚实心播放传输 + 14 枚 1.65px 线性界面图标），保证桌面级专业音频软件的 crisp 光学一致性。
+        </p>
+      </div>
+      <div class="doc-row">
+        <span class="rv-badge ok"><span class="rv-dot"></span>100% 矢量同步自 Rust</span>
+        <span class="rv-badge neutral mono">viewBox 64×64 / 24×24</span>
+      </div>
+    </div>
+
+    <!-- Section 1: Canonical App Icon -->
+    <section class="doc-section">
+      <div class="doc-section-head">
+        <h2 class="doc-h2">1.1 应用图标（Canonical Dark Tile）</h2>
+        <span class="doc-source">resources/icons/reelvox-app-icon.svg · ThemeTokens.brand_tile_*</span>
+      </div>
+
+      <div class="brand-hero-stage">
+        <div class="surface-box is-dark">
+          <div style="width:128px;height:128px" data-rv-brand="app-icon"></div>
+          <div class="doc-note" style="color:#b8b8c2;text-align:center">
+            <strong>深色工作台表面</strong>（<code class="mono">#141416</code>）<br>
+            深炭圆角底座 <code class="mono">#1C1C20</code> + <code class="mono">1.5px #303038</code> 描边
+          </div>
+        </div>
+        <div class="surface-box is-light">
+          <div style="width:128px;height:128px" data-rv-brand="app-icon"></div>
+          <div class="doc-note" style="color:#505058;text-align:center">
+            <strong>浅色工作台表面</strong>（<code class="mono">#F5F4F1</code>）<br>
+            浅色与深色模式均保持 Canonical Dark Tile，确保极强品牌锚点
+          </div>
+        </div>
+      </div>
+
+      <div class="doc-card mt-16">
+        <div class="doc-label">几何参数解剖（64×64 坐标系）</div>
+        <div class="anatomy-grid">
+          <div style="display:flex;justify-content:center">
+            <svg viewBox="0 0 64 64" width="188" height="188" aria-label="NAB Hub V2 几何标注图">
+              <rect x="0.75" y="0.75" width="62.5" height="62.5" rx="14.5" fill="#1C1C20" stroke="#303038" stroke-width="1.5"/>
+              <g id="anatomy-reel"></g>
+              <!-- Measurement guides -->
+              <circle cx="32" cy="32" r="20.6" fill="none" stroke="#4ade80" stroke-width="0.5" stroke-dasharray="2 2"/>
+              <circle cx="32" cy="32" r="5.6" fill="none" stroke="#38bdf8" stroke-width="0.5" stroke-dasharray="1.5 1.5"/>
+              <line x1="32" y1="0" x2="32" y2="64" stroke="rgba(255,255,255,0.16)" stroke-width="0.4"/>
+              <line x1="0" y1="32" x2="64" y2="32" stroke="rgba(255,255,255,0.16)" stroke-width="0.4"/>
+            </svg>
+          </div>
+          <table class="doc-table">
+            <thead>
+              <tr><th>图层 / 几何特征</th><th>精确数值</th><th>Token / 颜色</th><th>用途说明</th></tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>圆角底座（Tile）</td>
+                <td class="mono">62.5×62.5, rx=14.5</td>
+                <td class="mono">#1C1C20 / #303038 (1.5px)</td>
+                <td><span class="doc-code">brand_tile_bg</span> / <span class="doc-code">brand_tile_border</span></td>
+              </tr>
+              <tr>
+                <td>金属盘片（Flange）</td>
+                <td class="mono">r=20.6, 3×120° 软倒角扇窗 (r=1.6)</td>
+                <td class="mono">#F5F5F7 (Tile) / fg (裸标)</td>
+                <td><span class="doc-code">reelvox-reel.svg</span>（单一 evenodd 路径，支持无损旋转）</td>
+              </tr>
+              <tr>
+                <td>中心轴环（NAB Hub）</td>
+                <td class="mono">r=3.75, stroke=3.3 (外径 5.4 / 内孔 2.1)</td>
+                <td class="mono">#F07D4F (Tile) / accent (裸标)</td>
+                <td><span class="doc-code">reelvox-hub.svg</span> · <span class="doc-code">brand_tile_hub</span></td>
+              </tr>
+              <tr>
+                <td>静止与旋转动画</td>
+                <td class="mono">9s linear infinite</td>
+                <td>仅旋转盘片层，轴环静止</td>
+                <td>仅在无封面播放态启动，遵守 <span class="doc-code">prefers-reduced-motion</span></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="mt-16">
+        <div class="doc-label">多尺寸清晰度阶梯（16px Dock / 标题栏 → 256px 安装包）</div>
+        <div class="size-ladder">
+          <div class="size-step"><div style="width:16px;height:16px" data-rv-brand="app-icon"></div><span>16px</span></div>
+          <div class="size-step"><div style="width:24px;height:24px" data-rv-brand="app-icon"></div><span>24px</span></div>
+          <div class="size-step"><div style="width:32px;height:32px" data-rv-brand="app-icon"></div><span>32px</span></div>
+          <div class="size-step"><div style="width:44px;height:44px" data-rv-brand="app-icon"></div><span>44px (Footer)</span></div>
+          <div class="size-step"><div style="width:64px;height:64px" data-rv-brand="app-icon"></div><span>64px (About)</span></div>
+          <div class="size-step"><div style="width:96px;height:96px" data-rv-brand="app-icon"></div><span>96px</span></div>
+          <div class="size-step"><div style="width:128px;height:128px" data-rv-brand="app-icon"></div><span>128px</span></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 2: Interactive BrandMark & Lockups -->
+    <section class="doc-section">
+      <div class="doc-section-head">
+        <h2 class="doc-h2">1.2 动态 BrandMark 与文字组合（Lockups）</h2>
+        <span class="doc-source">crates/rv-ui-kit/src/components/brand_mark.rs</span>
+      </div>
+
+      <div class="doc-card">
+        <div class="doc-row justify-between" style="margin-bottom:16px">
+          <div>
+            <div class="doc-h3" style="margin-bottom:2px">播放旋转与减弱动态（Reduced Motion）实时演示</div>
+            <div class="doc-note">Footer 无封面播放时，仅外圈 <span class="doc-code">reelvox-reel.svg</span> 匀速旋转，中心琥珀轴环保持静止。</div>
+          </div>
+          <div class="doc-row">
+            <button id="toggle-spin" class="rv-btn primary sm" type="button">
+              <span data-rv-icon="pause" data-size="13"></span><span>暂停旋转</span>
+            </button>
+            <button id="toggle-rm" class="rv-chip sm" type="button" aria-pressed="false">模拟 prefers-reduced-motion</button>
+          </div>
+        </div>
+
+        <div class="doc-grid cols-3">
+          <div class="doc-stage flex items-center gap-12">
+            <div class="rv-brand-tile" style="width:44px;height:44px;border-radius:10px">
+              <div id="demo-mark-1" style="width:44px;height:44px" data-rv-brand="mark" data-spin="true"></div>
+            </div>
+            <div>
+              <div style="font-weight:600;font-size:13px">Footer 播放态（Tile 44px）</div>
+              <div class="doc-note">无内嵌封面时作为默认视觉锚点</div>
+            </div>
+          </div>
+          <div class="doc-stage flex items-center gap-12">
+            <div class="rv-brand-tile" style="width:36px;height:36px;border-radius:8px">
+              <div id="demo-mark-2" style="width:36px;height:36px" data-rv-brand="mark" data-spin="false"></div>
+            </div>
+            <div>
+              <div style="font-weight:600;font-size:13px">静止态（Tile 36px）</div>
+              <div class="doc-note">暂停 / 停止 / 空状态展示</div>
+            </div>
+          </div>
+          <div class="doc-stage flex items-center gap-12">
+            <div id="demo-mark-3" class="on-surface" style="width:36px;height:36px" data-rv-brand="mark" data-spin="true"></div>
+            <div>
+              <div style="font-weight:600;font-size:13px">无底框裸标（On-Surface）</div>
+              <div class="doc-note">盘片取 <span class="doc-code">fg</span>，轴环取 <span class="doc-code">accent</span></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="lockup-row mt-16">
+          <div class="lockup-card dark-bg">
+            <div class="wordmark">
+              <span class="rv-brand-tile" style="width:28px;height:28px;border-radius:7px" data-rv-brand="app-icon"></span>
+              <span>Reelvox</span>
+            </div>
+            <span class="mono" style="font-size:11px;color:#92929e">Dark Lockup · 标题栏 / 关于页</span>
+          </div>
+          <div class="lockup-card light-bg">
+            <div class="wordmark">
+              <span class="rv-brand-tile" style="width:28px;height:28px;border-radius:7px" data-rv-brand="app-icon"></span>
+              <span>Reelvox</span>
+            </div>
+            <span class="mono" style="font-size:11px;color:#64646e">Light Lockup · 标题栏 / 关于页</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 3: 19 Studio SVG Icons -->
+    <section class="doc-section">
+      <div class="doc-section-head">
+        <h2 class="doc-h2">1.3 定制 Studio 图标库（19 枚高频覆盖资产）</h2>
+        <span class="doc-source">crates/rv-ui-kit/assets/icons/*.svg</span>
+      </div>
+
+      <div class="rv-alert info compact" style="margin-bottom:16px">
+        <span class="rv-alert-icon" data-rv-icon="info" data-size="14"></span>
+        <div class="rv-alert-body">
+          <div class="rv-alert-title">图标分层原则：点击任意卡片可复制文件名</div>
+          <div class="rv-alert-desc">
+            核心高频传输控制采用<strong>实心几何填充</strong>（与硬件播放按键一致），界面框架高频图标统一使用 <strong>1.65px 线性圆头描边</strong>，其余长尾语义图标由 <span class="doc-code">gpui-kit</span> Lucide 集合自动回退。禁止手写 Unicode 字符（如 ✕ / ☑ / ◀ ▶）替代图标。
+          </div>
+        </div>
+      </div>
+
+      <div class="doc-label">A. 实心播放传输图标（5 枚 · fill="currentColor"）</div>
+      <div id="filled-icons" class="icon-grid" style="margin-bottom:20px"></div>
+
+      <div class="doc-label">B. 界面框架 Studio 线性图标（14 枚 · stroke-width="1.65" round）</div>
+      <div id="studio-icons" class="icon-grid"></div>
+    </section>
+  </main>
+
+  <script>
+    document.addEventListener("DOMContentLoaded", () => {
+      // Inject reel + hub inside anatomy SVG
+      const anatomyGroup = document.getElementById("anatomy-reel");
+      if (anatomyGroup) {
+        anatomyGroup.innerHTML =
+          `<g style="color:#F5F5F7">${window.RV_BRAND.reel}</g>` +
+          `<g style="color:#F07D4F">${window.RV_BRAND.hub}</g>`;
+      }
+
+      // Spin & reduced-motion demo
+      let spinning = true;
+      const spinBtn = document.getElementById("toggle-spin");
+      const rmBtn = document.getElementById("toggle-rm");
+      const mark1 = document.getElementById("demo-mark-1");
+      const mark3 = document.getElementById("demo-mark-3");
+
+      spinBtn.addEventListener("click", () => {
+        spinning = !spinning;
+        [mark1, mark3].forEach((m) => {
+          const reel = m.querySelector(".rv-brand-reel");
+          if (reel) reel.classList.toggle("rv-brand-spin", spinning);
+        });
+        spinBtn.innerHTML = `<span data-rv-icon="${spinning ? "pause" : "play"}" data-size="13"></span><span>${spinning ? "暂停旋转" : "开始旋转"}</span>`;
+        window.rvHydrateIcons(spinBtn);
+      });
+
+      rmBtn.addEventListener("click", () => {
+        const next = rmBtn.getAttribute("aria-pressed") !== "true";
+        rmBtn.setAttribute("aria-pressed", String(next));
+        document.documentElement.dataset.reducedMotion = String(next);
+      });
+
+      // Render 19 exact Studio icons
+      const FILLED_META = [
+        ["play", "播放 · Footer 主按钮"],
+        ["pause", "暂停 · Footer 主按钮"],
+        ["square", "停止 (■) · Footer / AI 停止生成"],
+        ["skip-back", "上一曲 · 播放传输"],
+        ["skip-forward", "下一曲 · 播放传输"]
+      ];
+      const STUDIO_META = [
+        ["search", "顶部命令中心 / 设置与技能搜索"],
+        ["settings", "打开设置弹窗"],
+        ["panel-left", "切换左侧停靠面板"],
+        ["panel-bottom", "切换底部停靠面板"],
+        ["panel-right", "切换右侧停靠面板"],
+        ["plus", "新建工作列表 / 新对话 / 添加项"],
+        ["x", "关闭标签 / 关闭弹窗 / 清除输入"],
+        ["arrow-up", "AI 发送消息按钮"],
+        ["arrow-up-right", "外链 / 文档跳转"],
+        ["chevron-down", "下拉选择器 / 折叠展开"],
+        ["chevron-left", "后退 / 翻页"],
+        ["chevron-right", "面包屑分隔 / 折叠指示"],
+        ["volume-2", "有声 / 音量指示"],
+        ["volume-x", "静音状态"]
+      ];
+
+      function mountIconCards(containerId, list) {
+        const host = document.getElementById(containerId);
+        host.innerHTML = list.map(([name, desc]) => `
+          <button class="icon-tile" type="button" data-copy="${name}.svg" title="点击复制 ${name}.svg">
+            <span class="icon-tile-glyph">${window.RV_ICONS[name].svg}</span>
+            <span class="icon-tile-name">${name}.svg</span>
+            <span class="icon-tile-use">${desc}</span>
+          </button>
+        `).join("");
+        host.querySelectorAll(".icon-tile svg").forEach((s) => {
+          s.setAttribute("width", "18");
+          s.setAttribute("height", "18");
+        });
+        host.querySelectorAll("[data-copy]").forEach((el) => {
+          el.addEventListener("click", () => {
+            if (navigator.clipboard) navigator.clipboard.writeText(el.dataset.copy).catch(() => {});
+            window.rvToast(`已复制 ${el.dataset.copy}`);
+          });
+        });
+      }
+
+      mountIconCards("filled-icons", FILLED_META);
+      mountIconCards("studio-icons", STUDIO_META);
+    });
+  </script>
+</body>
+</html>

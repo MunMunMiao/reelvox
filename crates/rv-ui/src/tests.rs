@@ -456,14 +456,26 @@ fn assert_token_parity(theme: MonoTheme, tokens: ThemeTokens) {
         (theme.bg_row_alt, tokens.bg_row_alt),
         (theme.bg_sel, tokens.bg_sel),
         (theme.bg_play, tokens.bg_play),
+        (theme.tab_active_bg, tokens.tab_active_bg),
+        (theme.tab_active_border, tokens.tab_active_border),
+        (theme.tab_hover_bg, tokens.tab_hover_bg),
         (theme.border, tokens.border),
         (theme.border_strong, tokens.border_strong),
+        (theme.slider_thumb, tokens.slider_thumb),
+        (theme.slider_thumb_border, tokens.slider_thumb_border),
+        (theme.input_border, tokens.input_border),
+        (theme.switch_track, tokens.switch_track),
+        (theme.selection_bg, tokens.selection_bg),
         (theme.fg, tokens.fg),
         (theme.fg_2, tokens.fg_2),
         (theme.fg_3, tokens.fg_3),
         (theme.accent, tokens.accent),
         (theme.accent_soft, tokens.accent_soft),
         (theme.accent_fg, tokens.accent_fg),
+        (theme.accent_fill, tokens.accent_fill),
+        (theme.accent_fill_hover, tokens.accent_fill_hover),
+        (theme.accent_fill_active, tokens.accent_fill_active),
+        (theme.accent_fill_fg, tokens.accent_fill_fg),
         (theme.ok, tokens.ok),
         (theme.ok_bg, tokens.ok_bg),
         (theme.warn, tokens.warn),
@@ -473,13 +485,50 @@ fn assert_token_parity(theme: MonoTheme, tokens: ThemeTokens) {
         (theme.err_fg, tokens.err_fg),
         (theme.cue, tokens.cue),
         (theme.cue_bg, tokens.cue_bg),
+        (theme.err_fill, tokens.err_fill),
+        (theme.err_fill_hover, tokens.err_fill_hover),
+        (theme.err_fill_active, tokens.err_fill_active),
+        (theme.err_fill_fg, tokens.err_fill_fg),
+        (theme.ok_fill, tokens.ok_fill),
+        (theme.ok_fill_hover, tokens.ok_fill_hover),
+        (theme.ok_fill_active, tokens.ok_fill_active),
+        (theme.ok_fill_fg, tokens.ok_fill_fg),
+        (theme.warn_fill, tokens.warn_fill),
+        (theme.warn_fill_hover, tokens.warn_fill_hover),
+        (theme.warn_fill_active, tokens.warn_fill_active),
+        (theme.warn_fill_fg, tokens.warn_fill_fg),
+        (theme.cue_fill, tokens.cue_fill),
+        (theme.cue_fill_hover, tokens.cue_fill_hover),
+        (theme.cue_fill_active, tokens.cue_fill_active),
+        (theme.cue_fill_fg, tokens.cue_fill_fg),
         (theme.focus, tokens.focus),
         (theme.sb_thumb, tokens.sb_thumb),
         (theme.sb_thumb_hover, tokens.sb_thumb_hover),
         (theme.sb_thumb_active, tokens.sb_thumb_active),
         (theme.sb_track, tokens.sb_track),
+        (theme.send_disabled_bg, tokens.send_disabled_bg),
+        (theme.send_disabled_fg, tokens.send_disabled_fg),
+        (theme.surface_bubble, tokens.surface_bubble),
+        (theme.surface_code, tokens.surface_code),
+        (theme.surface_button, tokens.surface_button),
+        (theme.surface_button_hover, tokens.surface_button_hover),
+        (theme.surface_button_active, tokens.surface_button_active),
+        (theme.surface_menu_hover, tokens.surface_menu_hover),
+        (theme.scrim, tokens.scrim),
+        (theme.scrim_overlay, tokens.scrim_overlay),
+        (theme.shadow_soft, tokens.shadow_soft),
+        (theme.shadow_float, tokens.shadow_float),
+        (theme.shadow_deep, tokens.shadow_deep),
+        (theme.brand_tile_bg, tokens.brand_tile_bg),
+        (theme.brand_tile_border, tokens.brand_tile_border),
+        (theme.brand_tile_hub, tokens.brand_tile_hub),
+        (theme.viewer_backdrop, tokens.viewer_backdrop),
+        (theme.viewer_surface, tokens.viewer_surface),
+        (theme.viewer_control_hover, tokens.viewer_control_hover),
+        (theme.viewer_control_active, tokens.viewer_control_active),
+        (theme.viewer_fg, tokens.viewer_fg),
+        (theme.viewer_shadow, tokens.viewer_shadow),
     ];
-    assert_eq!(pairs.len(), 31);
     for (actual, token) in pairs {
         assert!(theme::hsla_near(actual, theme::rgba_to_hsla(token)));
     }
@@ -725,15 +774,9 @@ fn deterministic_cover_art_layout_with_sized_images(cx: &mut TestAppContext) {
             let interactive = window.find(gpui_kit::SharedString::from(interactive_id));
             assert!(interactive.visible());
             assert_eq!(interactive.focused(), Some(false));
-            // The preview puts the ID on the inner button inside the 1px-bordered frame.
-            assert!(height_near(
-                interactive.bounds().size.width,
-                outer_side - 2.0
-            ));
-            assert!(height_near(
-                interactive.bounds().size.height,
-                outer_side - 2.0
-            ));
+            // The preview button owns the single bordered frame.
+            assert!(height_near(interactive.bounds().size.width, outer_side));
+            assert!(height_near(interactive.bounds().size.height, outer_side));
 
             let static_id = format!("cover-778-{side_str}");
             let static_frame = window.find(gpui_kit::SharedString::from(static_id));
@@ -753,20 +796,46 @@ fn gpui_component_theme_maps_monochrome_overlay_and_status_tokens(cx: &mut TestA
             theme::apply_theme_to_gpui(preference, Locale::EnUs, false, cx);
             let mono = MonoTheme::resolve(preference, false);
             let colors = &cx.theme().colors;
-            assert_eq!(colors.overlay.l, 0., "scrim must darken the background");
-            assert!(colors.overlay.a >= if mono.is_dark { 0.55 } else { 0.28 });
+            assert!(
+                colors.overlay.l <= 0.15,
+                "scrim must darken the background: {:?}",
+                colors.overlay
+            );
+            assert!(colors.overlay.a >= if mono.is_dark { 0.52 } else { 0.22 });
             for (name, actual, expected) in [
-                ("success", colors.success, mono.ok),
-                ("success_foreground", colors.success_foreground, mono.bg),
-                ("warning", colors.warning, mono.warn),
-                ("warning_foreground", colors.warning_foreground, mono.bg),
-                ("info", colors.info, mono.cue),
-                ("info_foreground", colors.info_foreground, mono.bg),
-                ("danger", colors.danger, mono.err),
-                ("danger_foreground", colors.danger_foreground, mono.err_fg),
-                ("tab", colors.tab, mono.bg_panel),
+                ("overlay", colors.overlay, mono.scrim),
+                ("primary", colors.primary, mono.accent_fill),
+                (
+                    "primary_foreground",
+                    colors.primary_foreground,
+                    mono.accent_fill_fg,
+                ),
+                ("slider_bar", colors.slider_bar, mono.accent),
+                ("switch", colors.switch, mono.switch_track),
+                ("switch_thumb", colors.switch_thumb, mono.accent_fill_fg),
+                ("success", colors.success, mono.ok_fill),
+                (
+                    "success_foreground",
+                    colors.success_foreground,
+                    mono.ok_fill_fg,
+                ),
+                ("warning", colors.warning, mono.warn_fill),
+                (
+                    "warning_foreground",
+                    colors.warning_foreground,
+                    mono.warn_fill_fg,
+                ),
+                ("info", colors.info, mono.cue_fill),
+                ("info_foreground", colors.info_foreground, mono.cue_fill_fg),
+                ("danger", colors.danger, mono.err_fill),
+                (
+                    "danger_foreground",
+                    colors.danger_foreground,
+                    mono.err_fill_fg,
+                ),
+                ("tab", colors.tab, mono.bg_chrome),
                 ("tab_foreground", colors.tab_foreground, mono.fg_2),
-                ("tab_active", colors.tab_active, mono.bg_sel),
+                ("tab_active", colors.tab_active, mono.tab_active_bg),
                 (
                     "tab_active_foreground",
                     colors.tab_active_foreground,
@@ -788,6 +857,15 @@ fn gpui_component_theme_maps_monochrome_overlay_and_status_tokens(cx: &mut TestA
                     "{preference:?}: {name}: {actual:?} != {expected:?}"
                 );
             }
+            assert!(!cx.theme().focus_ring);
+            assert!(theme::hsla_near(
+                cx.theme()
+                    .highlight_theme
+                    .style
+                    .editor_background
+                    .expect("editor background"),
+                mono.surface_code,
+            ));
             assert!(theme::hsla_near(
                 cx.theme().tokens.muted.color,
                 mono.bg_subtle
@@ -1679,6 +1757,15 @@ fn footer_player_controls_and_error_dismiss(cx: &mut TestAppContext) {
     render(cx, window);
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
+        for id in ["player-previous", "player-stop", "player-next"] {
+            assert_eq!(
+                window.find(id).checked(),
+                None,
+                "transport actions are not toggles"
+            );
+        }
+        assert_eq!(window.find("playback-mode-trigger").checked(), Some(true));
+
         window.click("player-play-pause", cx);
         window.click("player-next", cx);
         window.click("player-mute", cx);
@@ -1853,6 +1940,7 @@ fn shell_titlebars_keep_native_non_mac_caption_and_platform_insets() {
         assert!(options.is_resizable);
         assert!(options.is_minimizable);
         assert!(options.window_decorations.is_none());
+        assert_eq!(options.app_id.as_deref(), Some("dev.reelvox.desktop"));
         assert_eq!(
             crate::layout::TopTitlebar::leading_padding(mac),
             if mac {
@@ -2020,7 +2108,6 @@ fn drag_areas_dispatch_platform_caption_actions(cx: &mut TestAppContext) {
                     for (handle, target, hit_area) in [
                         (main, "top-titlebar", "titlebar-drag-leading"),
                         (popout, "popout-title", "popout-title"),
-                        (main, "dock-left-drag-spacer", "dock-left-drag-spacer"),
                     ] {
                         cx.update_window(handle, |_, window, cx| {
                             let test = cx
@@ -2796,15 +2883,10 @@ fn footer_previews_the_first_cover_added_during_playback(cx: &mut TestAppContext
     let cover = format!("cover-{id}-44");
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
-        let preview = window.find(cover.clone());
-        assert_eq!(preview.role(), Some(gpui_kit::Role::Button));
-        assert_eq!(preview.disabled(), Some(true));
+        assert!(window.try_find(cover.clone()).is_none());
         assert_eq!(
-            preview.label(),
-            Some(rv_i18n::t(
-                state.read(cx).locale(),
-                "shell.viewer.previewCover",
-            )),
+            window.find("footer-brand-mark").bounds().size,
+            size(px(28.), px(28.))
         );
     })
     .unwrap();
@@ -3215,9 +3297,8 @@ fn footer_mute_modes_and_narrow_width(cx: &mut TestAppContext) {
         assert!(children.len() >= 12, "footer controls {children:?}");
         for element in children {
             let bounds = element.bounds();
-            let hidden_thumb = element.path().last()
-                == Some(&gpui_kit::ElementId::named_usize("slider-thumb", 0))
-                && element.disabled() == Some(true);
+            let hidden_thumb =
+                element.path().last() == Some(&gpui_kit::ElementId::named_usize("slider-thumb", 0));
             assert!(hidden_thumb || element.visible(), "{element:?}");
             assert!(
                 bounds.left() >= footer.left()
@@ -3356,99 +3437,106 @@ fn near(actual: f32, expected: f32) -> bool {
 }
 
 #[gpui_kit::test]
-fn workspace_grid_puts_chrome_in_the_center_column(cx: &mut TestAppContext) {
+fn workspace_layout_titlebar_spans_docks_and_owns_traffic_clearance(cx: &mut TestAppContext) {
     let Boot { window, state, .. } = boot(cx);
-    cx.update(|cx| {
-        state.update(cx, |state, cx| {
-            state.set_dock_open(DockZoneId::Left, true, cx);
-            state.set_dock_open(DockZoneId::Right, true, cx);
-            state.set_dock_width(DockZoneId::Left, 300.0, cx);
-            state.set_dock_width(DockZoneId::Right, 360.0, cx);
-        });
-    });
-    render(cx, window);
-    cx.update_window(window, |_, window, cx| {
-        window.render_frame(cx);
-        let left = window.find("dock-left-panel").bounds();
-        let right = window.find("dock-right-panel").bounds();
-        let title = window.find("top-titlebar").bounds();
-        let tabs = window.find("project-tabs-bar").bounds();
-        let footer = window.find("unified-footer").bounds();
-        let center = window.find("center-column").bounds();
-        let top = crate::menu::IN_WINDOW_MENU_HEIGHT;
-        assert!(near(left.origin.y.as_f32(), top), "left {:?}", left);
-        assert!(near(right.origin.y.as_f32(), top), "right {:?}", right);
-        assert!(
-            near(
-                left.origin.y.as_f32() + left.size.height.as_f32(),
-                footer.origin.y.as_f32()
-            ),
-            "left should end at the footer {left:?} {footer:?}"
-        );
-        assert!(
-            near(
-                right.origin.y.as_f32() + right.size.height.as_f32(),
-                footer.origin.y.as_f32()
-            ),
-            "right should end at the footer {right:?} {footer:?}"
-        );
-        assert!(title.origin.x.as_f32() >= left.origin.x.as_f32() + left.size.width.as_f32() - 1.0);
-        assert!(
-            title.origin.x.as_f32() + title.size.width.as_f32() <= right.origin.x.as_f32() + 1.0
-        );
-        assert!(near(tabs.origin.x.as_f32(), title.origin.x.as_f32()));
-        assert!(
-            center.origin.x.as_f32() + 1.0 >= left.origin.x.as_f32() + left.size.width.as_f32()
-        );
-        assert!(title.origin.y.as_f32() >= left.origin.y.as_f32());
-        assert!(title.origin.y.as_f32() < footer.origin.y.as_f32());
-        let darwin = current_platform() == SupportedPlatform::Darwin;
-        let title_label = window.find("titlebar-leading").bounds();
-        let inset = title_label.origin.x.as_f32() - title.origin.x.as_f32();
-        if darwin {
-            assert!(
-                inset < 70.0,
-                "open left dock owns the traffic-light inset, title inset {inset}"
-            );
-            let add = window
-                .find(dock_control_id(state.read(cx), DockZoneId::Left, "add"))
-                .bounds();
-            let dock_inset = add.origin.x.as_f32() - left.origin.x.as_f32();
-            assert!(
-                dock_inset >= rv_core::MAC_TRAFFIC_LIGHTS_INSET_PX as f32 - 4.0,
-                "left dock inset {dock_inset}"
-            );
-        } else {
-            assert!(inset < 70.0, "non-darwin title inset {inset}");
+    for locale in [Locale::EnUs, Locale::Ar] {
+        for left_open in [true, false] {
+            cx.update(|cx| {
+                state.update(cx, |state, cx| {
+                    state.set_locale(locale, cx);
+                    state.set_dock_open(DockZoneId::Left, left_open, cx);
+                    state.set_dock_open(DockZoneId::Right, true, cx);
+                    state.set_dock_width(DockZoneId::Left, 300.0, cx);
+                    state.set_dock_width(DockZoneId::Right, 360.0, cx);
+                })
+            });
+            render(cx, window);
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                let title = window.find("top-titlebar").bounds();
+                let tabs = window.find("project-tabs-bar").bounds();
+                let footer = window.find("unified-footer").bounds();
+                let top = crate::menu::IN_WINDOW_MENU_HEIGHT;
+                assert_eq!(title.left(), px(0.));
+                assert_eq!(title.top(), px(top));
+                assert_eq!(title.size.width, window.viewport_size().width);
+                assert_eq!(title.size.height, px(rv_core::TOP_BAR_HEIGHT as f32));
+                assert_eq!(tabs.top(), title.bottom());
+                assert_eq!(tabs.size.height, px(34.));
+                let zones = if left_open {
+                    vec!["left", "right"]
+                } else {
+                    vec!["right"]
+                };
+                for zone in zones {
+                    let dock = window.find(format!("dock-{zone}-panel")).bounds();
+                    assert_eq!(dock.top(), title.bottom(), "{locale:?} {zone}");
+                    assert_eq!(dock.bottom(), footer.top());
+                }
+                if current_platform() == SupportedPlatform::Darwin {
+                    let inset = rv_core::MAC_TRAFFIC_LIGHTS_INSET_PX as f32;
+                    let leading = window.find("titlebar-leading").bounds();
+                    if locale == Locale::Ar {
+                        let trailing = window.find("titlebar-trailing").bounds();
+                        assert!(near(trailing.left().as_f32(), inset + rv_core::SPACE_8));
+                        assert!(near(
+                            (title.right() - leading.right()).as_f32(),
+                            inset + rv_core::SPACE_8
+                        ));
+                    } else {
+                        assert!(near(leading.left().as_f32(), inset + rv_core::SPACE_4));
+                    }
+                }
+            })
+            .unwrap();
         }
-    })
-    .unwrap();
-    cx.update(|cx| {
-        state.update(cx, |state, cx| {
-            state.set_dock_open(DockZoneId::Left, false, cx)
-        });
-    });
+    }
+}
+
+#[gpui_kit::test]
+fn titlebar_root_rerenders_for_workbench_changes(cx: &mut TestAppContext) {
+    let Boot {
+        window,
+        view,
+        state,
+    } = boot_with(cx, BootOptions::NO_BRIDGES);
     render(cx, window);
-    cx.update_window(window, |_, window, cx| {
-        window.render_frame(cx);
-        let title = window.find("top-titlebar").bounds();
-        let footer = window.find("unified-footer").bounds();
-        assert!(near(title.origin.x.as_f32(), 0.0), "{title:?}");
-        assert!(
-            near(title.origin.y.as_f32(), crate::menu::IN_WINDOW_MENU_HEIGHT),
-            "{title:?}"
-        );
-        assert!(title.origin.y.as_f32() < footer.origin.y.as_f32());
-        if current_platform() == SupportedPlatform::Darwin {
-            let label = window.find("titlebar-leading").bounds();
-            let inset = label.origin.x.as_f32() - title.origin.x.as_f32();
+    for change in 0..4 {
+        let before = cx.read(|cx| view.read(cx).render_count_for_test);
+        cx.update(|cx| {
+            state.update(cx, |state, cx| match change {
+                0 => state.toggle_dock(DockZoneId::Left, cx),
+                1 => state.set_search_text("titlebar search", cx),
+                2 => state.set_theme(ThemePreference::Light, cx),
+                _ => state.set_locale(Locale::Ar, cx),
+            })
+        });
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.draw(cx).clear(cx);
             assert!(
-                inset >= rv_core::MAC_TRAFFIC_LIGHTS_INSET_PX as f32 - 4.0,
-                "closed left dock leaves the title bar at x=0 with inset {inset}"
+                view.read(cx).render_count_for_test > before,
+                "change {change}"
             );
-        }
-    })
-    .unwrap();
+            if change == 0 {
+                assert!(window.try_find("dock-left-panel").is_some());
+            } else if change == 1 {
+                assert_eq!(
+                    window.find("command-trigger-text").label(),
+                    Some("titlebar search")
+                );
+                assert!(window.find("titlebar-search-clear").visible());
+            } else if change == 2 {
+                assert!(!state.read(cx).mono_theme().is_dark);
+            } else {
+                assert!(
+                    window.find("titlebar-leading").bounds().left()
+                        > window.find("titlebar-trailing").bounds().left()
+                );
+            }
+        })
+        .unwrap();
+    }
 }
 
 #[gpui_kit::test]
@@ -6520,7 +6608,7 @@ fn locate_is_applied_once_for_local_and_backend_requests(cx: &mut TestAppContext
         let row = window.find(format!("track-row-{}", ids[2]));
         assert!(row.visible());
         let bounds = row.bounds().scale(window.scale_factor());
-        let highlight = gpui_kit::Background::from(state.read(cx).mono_theme().accent_soft);
+        let highlight = gpui_kit::Background::from(state.read(cx).mono_theme().bg_sel);
         assert!(
             window
                 .painted_quads()
@@ -7326,7 +7414,10 @@ fn pass2_theme_slots_and_scrollbar(cx: &mut TestAppContext) {
             theme.colors.muted_foreground,
             mono.fg_3
         ));
-        assert!(rv_ui_kit::theme::hsla_near(theme.colors.input, mono.border));
+        assert!(rv_ui_kit::theme::hsla_near(
+            theme.colors.input,
+            mono.input_border
+        ));
         assert!(rv_ui_kit::theme::hsla_near(
             theme.colors.sidebar,
             mono.bg_chrome
@@ -8016,6 +8107,77 @@ fn restored_popout_bounds_fit_negative_origin_displays() {
 }
 
 #[gpui_kit::test]
+fn library_column_resize_60_steps_keeps_parent_renders_at_zero(cx: &mut TestAppContext) {
+    use gpui_kit::{
+        MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, point,
+    };
+
+    let Boot {
+        window,
+        view,
+        state,
+    } = boot(cx);
+    seed_tracks(&state, cx);
+    for auto_size in [true, false] {
+        cx.update(|cx| {
+            state.update(cx, |state, cx| state.set_auto_size_columns(auto_size, cx));
+        });
+        let (handle, width_before, root_before, stage_before) = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                let handle = window.find("col-resize-title").bounds().center();
+                let width = window.find("col-header-title").bounds().size.width;
+                window.dispatch_event(
+                    PlatformInput::MouseDown(MouseDownEvent {
+                        position: handle,
+                        button: MouseButton::Left,
+                        click_count: 1,
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+                window.draw(cx).clear(cx);
+                (
+                    handle,
+                    width,
+                    view.read(cx).render_count_for_test,
+                    view.read(cx).stage_render_count_for_test(cx),
+                )
+            })
+            .unwrap();
+        for step in 1..=60 {
+            cx.update_window(window, |_, window, cx| {
+                window.dispatch_event(
+                    PlatformInput::MouseMove(MouseMoveEvent {
+                        position: point(handle.x + px(step as f32), handle.y),
+                        pressed_button: Some(MouseButton::Left),
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+                window.draw(cx).clear(cx);
+            })
+            .unwrap();
+        }
+        cx.update_window(window, |_, window, cx| {
+            assert!(window.find("col-header-title").bounds().size.width > width_before);
+            assert_eq!(view.read(cx).render_count_for_test, root_before);
+            assert_eq!(view.read(cx).stage_render_count_for_test(cx), stage_before);
+            window.dispatch_event(
+                PlatformInput::MouseUp(MouseUpEvent {
+                    position: point(handle.x + px(60.), handle.y),
+                    button: MouseButton::Left,
+                    click_count: 1,
+                    ..Default::default()
+                }),
+                cx,
+            );
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
 fn worklist_switch_delete_and_footer_locate_leave_no_stale_selection(cx: &mut TestAppContext) {
     let Boot { window, state, .. } = boot(cx);
     let ids = seed_tracks(&state, cx);
@@ -8074,7 +8236,8 @@ fn worklist_switch_delete_and_footer_locate_leave_no_stale_selection(cx: &mut Te
     cx.run_until_parked();
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
-        window.click("player-locate", cx);
+        assert!(window.try_find("player-locate").is_none());
+        window.click("footer-title", cx);
         let workbench = state.read(cx);
         assert_ne!(workbench.active_worklist_id(), Some(home));
         assert_eq!(workbench.selected_track_ids(), &[ids[0]]);
@@ -9656,7 +9819,9 @@ fn footer_seek_stays_with_its_track_and_gain_is_live(cx: &mut TestAppContext) {
     render(cx, window);
     let position = cx
         .update_window(window, |_, window, cx| {
-            assert!(element_texts(window, "footer-audio-info")[0].starts_with("WAV"));
+            assert!(window.try_find("footer-audio-info").is_none());
+            assert_eq!(window.find("footer-title").label(), Some("Short"));
+            assert!(!element_texts(window, "footer-meta").is_empty());
             let seek = window.find("player-seek");
             assert_eq!(seek.role(), Some(gpui_kit::Role::Slider));
             assert_eq!(seek.label(), Some(state.read(cx).t("player.seek").as_str()));
@@ -11522,7 +11687,7 @@ fn right_dock_clamps_proportionally_on_1280px_viewport_without_squeezing_library
     cx.update_window(window, |_, window, cx| {
         let right = window.find("dock-right-panel").bounds();
         let center = window.find("center-column").bounds();
-        let widths = state.read(cx).dock_track_widths(false);
+        let widths = state.read(cx).dock_layout_slice().read(cx).dock_track_widths(false);
         assert!(
             right.size.width <= px(540.) && widths.right <= 538,
             "right dock at 1280px must clamp <=42% (~537px), got bounds={right:?}, resolved={widths:?}"
@@ -11762,12 +11927,12 @@ fn titlebar_omits_app_name_and_anchors_three_flex_groups(cx: &mut TestAppContext
             let right_btn = window.find("titlebar-dock-right").bounds();
             let trigger = window.find("command-trigger").bounds();
 
-            // Left dock toggle lives in group 1 on the left edge, clearing macOS traffic lights when left dock is closed.
+            // The titlebar always owns the physical traffic-light clearance.
             assert!(
                 left_btn.left() >= leading.left() && left_btn.right() <= leading.right(),
                 "left toggle {left_btn:?} must stay inside titlebar-leading {leading:?}"
             );
-            if !left_open && rv_core::current_platform() == SupportedPlatform::Darwin {
+            if rv_core::current_platform() == SupportedPlatform::Darwin {
                 assert!(
                     left_btn.left() >= px(rv_core::MAC_TRAFFIC_LIGHTS_INSET_PX as f32),
                     "left toggle {left_btn:?} must clear macOS traffic lights"
@@ -13260,6 +13425,28 @@ fn worklist_tabs_have_no_action_button_right_click_menu_and_unbounded_max_width(
             name_snap.bounds()
         );
 
+        let bar = window.find("project-tabs-bar").bounds();
+        for text in gpui_kit::base::test_support::texts(window)
+            .iter()
+            .filter(|text| {
+                let bounds = text.bounds();
+                text.visible()
+                    && bounds.top() >= bar.top()
+                    && bounds.bottom() <= bar.bottom()
+                    && bounds.left() >= bar.left()
+                    && bounds.right() <= bar.right()
+            })
+        {
+            assert!(
+                state
+                    .read(cx)
+                    .worklists()
+                    .iter()
+                    .any(|list| list.name == text.text()),
+                "only worklist labels belong on the bar, found {}",
+                text.text()
+            );
+        }
         window.right_click(format!("worklist-tab-{long_id}"), cx);
         assert!(window.find("popup-menu").visible());
     })
@@ -13483,6 +13670,98 @@ fn settings_locale_select_stays_above_modal_and_escapes_before_settings(cx: &mut
         assert!(window.find("settings-dialog").visible());
         window.press("escape", cx);
         assert!(window.try_find("settings-dialog").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn worklist_strip_wheel_and_pan_keep_tab_reorder_and_background_menu(cx: &mut TestAppContext) {
+    use gpui_kit::{
+        MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, ScrollDelta,
+        point,
+    };
+    let Boot { window, state, .. } = boot_with(cx, BootOptions::NO_BRIDGES);
+    let ids = cx.update(|cx| {
+        state.update(cx, |state, cx| {
+            state.set_dock_open(DockZoneId::Right, false, cx);
+            (0..12)
+                .map(|i| {
+                    state
+                        .create_worklist_now(Some(format!("Worklist {i:02}")), None, cx)
+                        .unwrap()
+                        .id
+                })
+                .collect::<Vec<_>>()
+        })
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let first = format!("worklist-tab-{}", ids[0]);
+        let before = window.find(first.clone()).bounds();
+        window.scroll(
+            "worklist-tabs",
+            ScrollDelta::Pixels(point(px(0.), px(-80.))),
+            cx,
+        );
+        let scrolled = window.find(first.clone()).bounds();
+        assert!(scrolled.left() < before.left());
+        let strip = window.find("worklist-tabs").bounds();
+        let from = strip.center();
+        let to = from - point(px(30.), px(0.));
+        window.dispatch_event(
+            PlatformInput::MouseDown(MouseDownEvent {
+                position: from,
+                button: MouseButton::Middle,
+                click_count: 1,
+                ..Default::default()
+            }),
+            cx,
+        );
+        window.dispatch_event(
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position: to,
+                pressed_button: Some(MouseButton::Middle),
+                ..Default::default()
+            }),
+            cx,
+        );
+        window.dispatch_event(
+            PlatformInput::MouseUp(MouseUpEvent {
+                position: to,
+                button: MouseButton::Middle,
+                click_count: 1,
+                ..Default::default()
+            }),
+            cx,
+        );
+        window.render_frame(cx);
+        assert!(window.find(first.clone()).bounds().left() < scrolled.left());
+        assert!(!cx.has_active_drag());
+        window.scroll(
+            "worklist-tabs",
+            ScrollDelta::Pixels(point(px(0.), px(10_000.))),
+            cx,
+        );
+        window.drag_to(first, format!("worklist-tab-{}", ids[1]), cx);
+        let order = state
+            .read(cx)
+            .worklists()
+            .iter()
+            .map(|list| list.id)
+            .collect::<Vec<_>>();
+        assert!(
+            order.iter().position(|id| *id == ids[0]).unwrap()
+                > order.iter().position(|id| *id == ids[1]).unwrap()
+        );
+        // A tall gap above the chips still belongs to the strip background.
+        window.click_with_options(
+            "worklist-tabs",
+            gpui_kit::test::ClickOptions::new()
+                .with_button(MouseButton::Right)
+                .with_offset(point(px(8.), px(1.))),
+            cx,
+        );
+        assert!(window.find("worklist-actions").visible());
     })
     .unwrap();
 }

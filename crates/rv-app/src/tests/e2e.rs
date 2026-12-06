@@ -1139,7 +1139,7 @@ async fn library_agent_playback_and_shell_flow() {
     )
     .unwrap();
     app.dispatch("skills.list", json!({})).await.unwrap();
-    app.dispatch("skills.get", json!({"name": "music-tag-cleanup"}))
+    app.dispatch("skills.get", json!({"name": "album-cleanup"}))
         .await
         .unwrap();
     app.dispatch(

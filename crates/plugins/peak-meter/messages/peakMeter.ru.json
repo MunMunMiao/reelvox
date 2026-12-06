@@ -4,6 +4,7 @@
   "peakMeter.bar.smooth": "Плавный",
   "peakMeter.canvas.a11y": "Пиковый индикатор",
   "peakMeter.channel.all": "Все каналы",
+  "peakMeter.channel.midSide": "Мид / Сайд",
   "peakMeter.channel.monoMix": "Мономикс",
   "peakMeter.channel.stereoLr": "Стерео L/R",
   "peakMeter.clip": "Клиппинг",

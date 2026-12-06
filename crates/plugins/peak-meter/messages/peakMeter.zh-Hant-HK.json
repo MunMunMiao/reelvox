@@ -4,6 +4,7 @@
   "peakMeter.bar.smooth": "平滑",
   "peakMeter.canvas.a11y": "峰值錶",
   "peakMeter.channel.all": "全部聲道",
+  "peakMeter.channel.midSide": "中 / 側",
   "peakMeter.channel.monoMix": "單聲道混音",
   "peakMeter.channel.stereoLr": "立體聲 左/右",
   "peakMeter.clip": "削波",

@@ -29,8 +29,8 @@ use rusqlite::StatementStatus;
 use rusqlite::trace::{TraceEvent, TraceEventCodes};
 use rusqlite::types::Null;
 use rv_core::{
-    LibraryFilters, LibraryQuery, PasteMode, PasteTracksParams, ReorderWorklistParams, SortDir,
-    SortField, SortSpec, WorklistReorder,
+    LibraryFilters, LibraryQuery, LibraryView, PasteMode, PasteTracksParams, ReorderWorklistParams,
+    SortDir, SortField, SortSpec, WorklistReorder,
 };
 use rv_db::{LibraryDatabase, LibraryRepository};
 use std::collections::BTreeMap;
@@ -226,11 +226,113 @@ const FORMAT_FILTER_PAGE: Op = Op {
     temp_btree_allowed: false,
     plan_must_contain: &["(container=?)"],
 };
+const TITLE_ASC_PAGE: Op = Op {
+    name: "deep page by title",
+    read_only: true,
+    temp_btree_allowed: false,
+    plan_must_contain: &["tracks_title_id"],
+};
+const TITLE_DESC_PAGE: Op = Op {
+    name: "deep page by title, descending",
+    read_only: true,
+    temp_btree_allowed: false,
+    plan_must_contain: &["tracks_title_desc_id"],
+};
+const ARTIST_ASC_PAGE: Op = Op {
+    name: "deep page by artist",
+    read_only: true,
+    temp_btree_allowed: false,
+    plan_must_contain: &["tracks_artist_idx"],
+};
+const ARTIST_DESC_PAGE: Op = Op {
+    name: "deep page by artist, descending",
+    read_only: true,
+    temp_btree_allowed: false,
+    plan_must_contain: &["tracks_artist_desc_id"],
+};
+const ALBUM_ASC_PAGE: Op = Op {
+    name: "deep page by album",
+    read_only: true,
+    temp_btree_allowed: false,
+    plan_must_contain: &["tracks_album_id"],
+};
+const ALBUM_DESC_PAGE: Op = Op {
+    name: "deep page by album, descending",
+    read_only: true,
+    temp_btree_allowed: false,
+    plan_must_contain: &["tracks_album_desc_id"],
+};
+const ALBUM_ARTIST_ASC_PAGE: Op = Op {
+    name: "deep page by album artist",
+    read_only: true,
+    temp_btree_allowed: false,
+    plan_must_contain: &["tracks_album_artist_id"],
+};
+const ALBUM_ARTIST_DESC_PAGE: Op = Op {
+    name: "deep page by album artist, descending",
+    read_only: true,
+    temp_btree_allowed: false,
+    plan_must_contain: &["tracks_album_artist_desc_id"],
+};
+const DURATION_ASC_PAGE: Op = Op {
+    name: "deep page by duration",
+    read_only: true,
+    temp_btree_allowed: false,
+    plan_must_contain: &["tracks_duration_id"],
+};
+const DURATION_DESC_PAGE: Op = Op {
+    name: "deep page by duration, descending",
+    read_only: true,
+    temp_btree_allowed: false,
+    plan_must_contain: &["tracks_duration_desc_id"],
+};
 const FORMAT_ASC_PAGE: Op = Op {
     name: "deep page by format",
     read_only: true,
     temp_btree_allowed: false,
     plan_must_contain: &["tracks_container_id"],
+};
+const FORMAT_DESC_PAGE: Op = Op {
+    name: "deep page by format, descending",
+    read_only: true,
+    temp_btree_allowed: false,
+    plan_must_contain: &["tracks_container_desc_id"],
+};
+const ADDED_AT_ASC_PAGE: Op = Op {
+    name: "deep page by added_at",
+    read_only: true,
+    temp_btree_allowed: false,
+    plan_must_contain: &["tracks_added_at_idx"],
+};
+const ADDED_AT_DESC_PAGE: Op = Op {
+    name: "deep page by added_at, descending",
+    read_only: true,
+    temp_btree_allowed: false,
+    plan_must_contain: &["tracks_added_desc_id"],
+};
+const PATH_ASC_PAGE: Op = Op {
+    name: "deep page by path",
+    read_only: true,
+    temp_btree_allowed: false,
+    plan_must_contain: &["tracks_path_id"],
+};
+const PATH_DESC_PAGE: Op = Op {
+    name: "deep page by path, descending",
+    read_only: true,
+    temp_btree_allowed: false,
+    plan_must_contain: &["tracks_path_desc_id"],
+};
+const YEAR_ASC_PAGE: Op = Op {
+    name: "deep page by year",
+    read_only: true,
+    temp_btree_allowed: false,
+    plan_must_contain: &["tracks_year_id"],
+};
+const YEAR_DESC_PAGE: Op = Op {
+    name: "deep page by year, descending",
+    read_only: true,
+    temp_btree_allowed: false,
+    plan_must_contain: &["tracks_year_desc_id"],
 };
 const DISC_ASC_PAGE: Op = Op {
     name: "deep page by disc number",
@@ -255,6 +357,39 @@ const TRACK_NO_DESC_PAGE: Op = Op {
     read_only: true,
     temp_btree_allowed: false,
     plan_must_contain: &["tracks_track_no_desc_id"],
+};
+const NEEDS_ATTENTION_PAGE: Op = Op {
+    name: "needs-attention view page",
+    read_only: true,
+    temp_btree_allowed: false,
+    plan_must_contain: &[
+        "USING INDEX tracks_contract_order",
+        "COVERING INDEX tracks_id_facet_cover",
+    ],
+};
+const MISSING_VIEW_PAGE: Op = Op {
+    name: "missing view page",
+    read_only: true,
+    temp_btree_allowed: false,
+    plan_must_contain: &[
+        "USING INDEX tracks_contract_order",
+        "COVERING INDEX tracks_missing_idx",
+    ],
+};
+const RECENTLY_ADDED_PAGE: Op = Op {
+    name: "recently-added view page",
+    read_only: true,
+    temp_btree_allowed: false,
+    plan_must_contain: &[
+        "USING INDEX tracks_contract_order",
+        "COVERING INDEX tracks_added_at_idx",
+    ],
+};
+const UNSCOPED_STATS: Op = Op {
+    name: "unscoped library counts and overview",
+    read_only: true,
+    temp_btree_allowed: true,
+    plan_must_contain: &["tracks USING "],
 };
 const WORKLIST_TRACK_IDS: Op = Op {
     name: "worklist ids in manual order",
@@ -429,7 +564,28 @@ fn run_workload(tracks: usize) -> (LibraryDatabase, Vec<(Op, Cost)>) {
     );
 
     for (op, field, dir) in [
+        (TITLE_ASC_PAGE, SortField::Title, SortDir::Asc),
+        (TITLE_DESC_PAGE, SortField::Title, SortDir::Desc),
+        (ARTIST_ASC_PAGE, SortField::Artist, SortDir::Asc),
+        (ARTIST_DESC_PAGE, SortField::Artist, SortDir::Desc),
+        (ALBUM_ASC_PAGE, SortField::Album, SortDir::Asc),
+        (ALBUM_DESC_PAGE, SortField::Album, SortDir::Desc),
+        (ALBUM_ARTIST_ASC_PAGE, SortField::AlbumArtist, SortDir::Asc),
+        (
+            ALBUM_ARTIST_DESC_PAGE,
+            SortField::AlbumArtist,
+            SortDir::Desc,
+        ),
+        (DURATION_ASC_PAGE, SortField::Duration, SortDir::Asc),
+        (DURATION_DESC_PAGE, SortField::Duration, SortDir::Desc),
         (FORMAT_ASC_PAGE, SortField::Format, SortDir::Asc),
+        (FORMAT_DESC_PAGE, SortField::Format, SortDir::Desc),
+        (ADDED_AT_ASC_PAGE, SortField::AddedAt, SortDir::Asc),
+        (ADDED_AT_DESC_PAGE, SortField::AddedAt, SortDir::Desc),
+        (PATH_ASC_PAGE, SortField::Path, SortDir::Asc),
+        (PATH_DESC_PAGE, SortField::Path, SortDir::Desc),
+        (YEAR_ASC_PAGE, SortField::Year, SortDir::Asc),
+        (YEAR_DESC_PAGE, SortField::Year, SortDir::Desc),
         (DISC_ASC_PAGE, SortField::DiscNo, SortDir::Asc),
         (DISC_DESC_PAGE, SortField::DiscNo, SortDir::Desc),
         (TRACK_NO_ASC_PAGE, SortField::TrackNo, SortDir::Asc),
@@ -446,6 +602,42 @@ fn run_workload(tracks: usize) -> (LibraryDatabase, Vec<(Op, Cost)>) {
             tracks,
         );
     }
+
+    // Half of `make_tracks` lacks cover art (`i % 2 != 0`), so NeedsAttention matches half.
+    page(
+        NEEDS_ATTENTION_PAGE,
+        LibraryQuery {
+            view: Some(LibraryView::NeedsAttention),
+            offset: Some((tracks / 4) as i64),
+            limit: Some(100),
+            ..LibraryQuery::default()
+        },
+        tracks / 2,
+    );
+    // All tracks are freshly inserted, so RecentlyAdded matches every track.
+    page(
+        RECENTLY_ADDED_PAGE,
+        LibraryQuery {
+            view: Some(LibraryView::RecentlyAdded),
+            offset: Some((tracks / 2) as i64),
+            limit: Some(100),
+            ..LibraryQuery::default()
+        },
+        tracks,
+    );
+    // Non-zero offset forces both the ordered data scan and the covering `COUNT(*)` query.
+    let (missing_page, cost) = measure(&db, || {
+        repo.query_tracks(&LibraryQuery {
+            view: Some(LibraryView::Missing),
+            offset: Some(1),
+            limit: Some(100),
+            ..LibraryQuery::default()
+        })
+        .expect(MISSING_VIEW_PAGE.name)
+    });
+    assert_eq!(missing_page.total, 0);
+    assert!(missing_page.rows.is_empty());
+    costs.push((MISSING_VIEW_PAGE, cost));
 
     let (order, cost) = measure(&db, || repo.worklist_track_ids(worklist).expect("ids"));
     assert_eq!(order, ids);
@@ -491,6 +683,10 @@ fn run_workload(tracks: usize) -> (LibraryDatabase, Vec<(Op, Cost)>) {
         ]
     );
     costs.push((MEMBERSHIP_COUNTS, cost));
+
+    let (counts, cost) = measure(&db, || repo.view_counts(None).expect("unscoped counts"));
+    assert_eq!(counts.all, tracks as i64);
+    costs.push((UNSCOPED_STATS, cost));
 
     let (counts, cost) = measure(&db, || repo.view_counts(Some(worklist)).expect("counts"));
     assert_eq!(counts.all, tracks as i64);

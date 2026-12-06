@@ -18,14 +18,15 @@ use crate::shared::{cover_art, encode_cover, read_cover_file, spawn_write};
 pub use apply::PREVIEW_DEBOUNCE;
 use form_view::{shared_text, summary_key, toggle_line};
 use gpui_kit::assets::IconName;
-use gpui_kit::base::{Disableable, LogicalStyledExt, Selectable, TestSupportExt};
+use gpui_kit::base::{Disableable, LogicalStyledExt, TestSupportExt};
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::InputState;
 use gpui_kit::component::{Icon, Sizable};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     App, Context, Entity, ExternalPaths, Image, ImageFormat, IntoElement, ObjectFit, ParentElement,
-    Render, Role, SharedString, Styled, Subscription, Task, Window, div, img, px,
+    Render, Role, ScrollStrategy, SharedString, Styled, Subscription, Task,
+    UniformListScrollHandle, Window, div, img, px,
 };
 use inputs::{PreviewInputs, detail_ids};
 use rules::parse_auto;
@@ -249,6 +250,8 @@ pub struct BatchView {
     tracks: I64Map<TrackDetail>,
     track_ids: Arc<[i64]>,
     preview: Option<BatchEditPreview>,
+    filtered_preview: Vec<usize>,
+    preview_scroll: UniformListScrollHandle,
     preview_error: Option<String>,
     preview_loading: bool,
     preview_key: Option<PreviewInputs>,
@@ -312,6 +315,8 @@ impl BatchView {
             tracks: I64Map::default(),
             track_ids: tab.track_ids.into(),
             preview: None,
+            filtered_preview: Vec::new(),
+            preview_scroll: UniformListScrollHandle::new(),
             preview_error: None,
             preview_loading: false,
             preview_key: None,
@@ -363,8 +368,12 @@ impl BatchView {
             if let Some(entry) = pane.batch_history(cx)
                 && entry.draft != pane.draft
             {
+                let filter_changed = entry.draft.only_changed != pane.draft.only_changed;
                 pane.draft = entry.draft.clone();
                 pane.preview_key = None;
+                if filter_changed {
+                    pane.rebuild_filtered_preview();
+                }
             }
             cx.notify();
         }));
@@ -495,6 +504,25 @@ impl BatchView {
         self.note_edit(cx);
     }
 
+    pub(super) fn set_preview(&mut self, preview: Option<BatchEditPreview>) {
+        self.preview = preview;
+        self.rebuild_filtered_preview();
+    }
+
+    pub(super) fn rebuild_filtered_preview(&mut self) {
+        let only = self.draft.only_changed;
+        self.filtered_preview = self.preview.as_ref().map_or_else(Vec::new, |preview| {
+            preview
+                .items
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| !only || !item.diffs.is_empty() || item.cover_changed)
+                .map(|(index, _)| index)
+                .collect()
+        });
+        self.preview_scroll.scroll_to_item(0, ScrollStrategy::Top);
+    }
+
     fn reset_form(&mut self, cx: &mut Context<Self>) {
         self.draft.values.clear();
         self.draft
@@ -508,7 +536,7 @@ impl BatchView {
         }
         self.rule_inputs.clear();
         self.draft.only_changed = true;
-        self.preview = None;
+        self.set_preview(None);
         self.preview_error = None;
         self.note_edit(cx);
     }

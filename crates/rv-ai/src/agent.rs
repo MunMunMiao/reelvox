@@ -212,7 +212,9 @@ impl Drop for ConversationGuard<'_> {
                 .repair_dangling_tool_calls_in_db(self.conversation_id)
             {
                 Ok(repaired) if repaired > 0 => {
-                    if let Ok(mut telemetry) = self.service.telemetry.lock() {
+                    {
+                        let mut telemetry =
+                            crate::lock_unpoisoned(&self.service.telemetry, "agent telemetry");
                         telemetry.total_repaired_tool_calls = telemetry
                             .total_repaired_tool_calls
                             .saturating_add(repaired as u64);
@@ -229,7 +231,7 @@ impl Drop for ConversationGuard<'_> {
                 }
             }
         }
-        let mut active = self.service.active.lock().expect("runs");
+        let mut active = crate::lock_unpoisoned(&self.service.active, "agent active runs");
         if let Some(stream_id) = self.stream_id {
             active.streams.remove(stream_id);
             drop(active);
@@ -305,13 +307,11 @@ impl AgentService {
     }
 
     pub fn telemetry_snapshot(&self) -> AgentTelemetrySummary {
-        self.telemetry.lock().expect("telemetry").snapshot()
+        crate::lock_unpoisoned(&self.telemetry, "agent telemetry").snapshot()
     }
 
     pub fn last_turn_telemetry(&self, conversation_id: i64) -> Option<AgentTurnTelemetry> {
-        self.telemetry
-            .lock()
-            .expect("telemetry")
+        crate::lock_unpoisoned(&self.telemetry, "agent telemetry")
             .recent
             .iter()
             .rev()
@@ -320,7 +320,7 @@ impl AgentService {
     }
 
     pub fn get_status(&self) -> AgentRunStatus {
-        let active = self.active.lock().expect("runs");
+        let active = crate::lock_unpoisoned(&self.active, "agent active runs");
         let mut ids: Vec<i64> = active
             .streams
             .values()
@@ -343,7 +343,7 @@ impl AgentService {
     }
 
     pub fn cancel_stream(&self, stream_id: &str) -> bool {
-        let active = self.active.lock().expect("runs");
+        let active = crate::lock_unpoisoned(&self.active, "agent active runs");
         let Some(run) = active.streams.get(stream_id) else {
             return false;
         };
@@ -354,7 +354,7 @@ impl AgentService {
     }
 
     pub fn cancel_conversation(&self, conversation_id: i64) -> i64 {
-        let active = self.active.lock().expect("runs");
+        let active = crate::lock_unpoisoned(&self.active, "agent active runs");
         let mut cancelled = 0_i64;
         for run in active.streams.values() {
             if run.conversation_id == conversation_id {
@@ -368,7 +368,7 @@ impl AgentService {
     }
 
     pub fn dispose(&self) {
-        let active = self.active.lock().expect("runs");
+        let active = crate::lock_unpoisoned(&self.active, "agent active runs");
         for run in active.streams.values() {
             if run.cancel.send(true).is_err() {
                 tracing::debug!("cancel watcher already dropped");
@@ -412,7 +412,7 @@ impl AgentService {
         let incoming = extract_incoming_messages(&params)?;
         let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
         let run_guard = {
-            let mut active = self.active.lock().expect("runs");
+            let mut active = crate::lock_unpoisoned(&self.active, "agent active runs");
             if active.streams.contains_key(stream_id)
                 || active
                     .streams
@@ -870,7 +870,10 @@ impl AgentService {
             let RunCheckpoints {
                 native,
                 mut portable,
-            } = std::mem::take(&mut *checkpoints.lock().expect("checkpoint"));
+            } = std::mem::take(&mut *crate::lock_unpoisoned(
+                &checkpoints,
+                "agent checkpoints",
+            ));
             let saved = if replaces_stored_turn && succeeded {
                 if let Some(checkpoint) = &mut portable {
                     checkpoint.refresh_source_hash(&persisted);
@@ -946,9 +949,7 @@ impl AgentService {
             failed: saw_error || run_error.is_some(),
             repaired_tool_calls,
         };
-        if let Ok(mut telemetry) = self.telemetry.lock() {
-            telemetry.record_turn(turn_telemetry);
-        }
+        crate::lock_unpoisoned(&self.telemetry, "agent telemetry").record_turn(turn_telemetry);
 
         drop(run_guard);
         if cancelled {
@@ -976,7 +977,7 @@ impl AgentService {
         conversation_id: i64,
     ) -> ServiceResult<AgentCompactResult> {
         let _guard = {
-            let mut active = self.active.lock().expect("runs");
+            let mut active = crate::lock_unpoisoned(&self.active, "agent active runs");
             if active
                 .streams
                 .values()
@@ -1065,9 +1066,8 @@ impl AgentService {
             persistence.clear_compaction_metadata(conversation_id)
         })
         .await?;
-        if let Ok(mut telemetry) = self.telemetry.lock() {
-            telemetry.record_manual_compaction(tokens_before - tokens_after);
-        }
+        crate::lock_unpoisoned(&self.telemetry, "agent telemetry")
+            .record_manual_compaction(tokens_before - tokens_after);
         Ok(AgentCompactResult {
             compacted: true,
             messages_before,
@@ -2029,9 +2029,7 @@ impl AgentHook for ContextBudgetHook {
             let apply = |checkpoint: &ContextCheckpoint| {
                 checkpoint.apply(&history, summarizer.provider.id, &summarizer.model, budget)
             };
-            let staged = checkpoints
-                .lock()
-                .expect("checkpoint")
+            let staged = crate::lock_unpoisoned(&checkpoints, "agent checkpoints")
                 .native
                 .as_ref()
                 .and_then(apply);
@@ -2065,7 +2063,8 @@ impl AgentHook for ContextBudgetHook {
                 )
             {
                 if defer_checkpoints {
-                    checkpoints.lock().expect("checkpoint").native = Some(checkpoint);
+                    crate::lock_unpoisoned(&checkpoints, "agent checkpoints").native =
+                        Some(checkpoint);
                 } else if let Err(error) = persistence.save_context_checkpoint(
                     conversation_id,
                     CHECKPOINT_NAMESPACE,
@@ -2100,7 +2099,8 @@ impl AgentHook for ContextBudgetHook {
                     {
                         tracing::warn!(%error, "failed to save TanStack context checkpoint");
                     } else {
-                        checkpoints.lock().expect("checkpoint").portable = Some(checkpoint);
+                        crate::lock_unpoisoned(&checkpoints, "agent checkpoints").portable =
+                            Some(checkpoint);
                     }
                 }
             }
@@ -2130,4 +2130,98 @@ pub fn wire_end(stream_id: &str, error: Option<RpcErrorPayload>) -> AgentStreamW
 pub fn chat_usage_from_metadata(metadata: Option<&Map<String, Value>>) -> Option<ChatTurnUsage> {
     let usage = metadata?.get("usage")?;
     ChatTurnUsage::deserialize(usage).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::library_tools::{BoxFuture, LibraryToolMediaOps};
+    use rv_core::{
+        ApplyEditsResult, ScanReport, TrackEditPlan, TranscodeStartParams, TranscodeTracksResult,
+        UndoBatchResult,
+    };
+    use rv_secrets::{AesGcmCipher, SecretStore};
+
+    struct NoopMediaOps;
+
+    impl LibraryToolMediaOps for NoopMediaOps {
+        fn apply_track_edits<'a>(
+            &'a self,
+            _summary: &'a str,
+            _edits: &'a [TrackEditPlan],
+        ) -> BoxFuture<'a, Result<ApplyEditsResult, String>> {
+            Box::pin(async { Err("unused".to_owned()) })
+        }
+
+        fn undo_edit_batch<'a>(
+            &'a self,
+            _batch_id: i64,
+        ) -> BoxFuture<'a, Result<UndoBatchResult, String>> {
+            Box::pin(async { Err("unused".to_owned()) })
+        }
+
+        fn import_library_paths<'a>(
+            &'a self,
+            _paths: &'a [String],
+            _worklist_id: i64,
+        ) -> BoxFuture<'a, Result<ScanReport, String>> {
+            Box::pin(async { Err("unused".to_owned()) })
+        }
+
+        fn transcode_tracks<'a>(
+            &'a self,
+            _params: &'a TranscodeStartParams,
+        ) -> BoxFuture<'a, Result<TranscodeTracksResult, String>> {
+            Box::pin(async { Err("unused".to_owned()) })
+        }
+    }
+
+    #[test]
+    fn agent_service_recovers_from_poisoned_active_and_telemetry_mutexes() {
+        let db = LibraryDatabase::open_in_memory().unwrap();
+        let secrets = SecretStore::new(db.connection().clone(), Arc::new(AesGcmCipher::generate()));
+        let providers = ProvidersRepository::new(db.clone(), secrets.clone());
+        let skills = SkillsService::new(db.clone(), std::env::temp_dir().join("rv-agent-poison"));
+        let persistence = ChatPersistence::new(db.clone());
+        let mcp = Arc::new(McpManager::new(
+            db.clone(),
+            secrets,
+            Arc::new(|_| {}),
+            Arc::new(|_| {}),
+        ));
+        let service = AgentService::new(
+            db.clone(),
+            providers,
+            skills,
+            persistence,
+            mcp,
+            Arc::new(|_| {}),
+            LibraryToolsDeps {
+                db,
+                default_worklist_id: None,
+                media: Arc::new(NoopMediaOps),
+                emit: Arc::new(|_| {}),
+                on_edit: Arc::new(|_| {}),
+            },
+        );
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut active = service.active.lock().unwrap();
+            active.compacting.insert(99);
+            panic!("poison active mutex");
+        }));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut telemetry = service.telemetry.lock().unwrap();
+            telemetry.total_runs = 7;
+            panic!("poison telemetry mutex");
+        }));
+        assert!(service.active.is_poisoned());
+        assert!(service.telemetry.is_poisoned());
+
+        let status = service.get_status();
+        assert_eq!(status.active_streams, 0);
+        let summary = service.telemetry_snapshot();
+        assert_eq!(summary.total_runs, 7);
+        service.dispose();
+        assert_eq!(service.get_status().active_streams, 0);
+    }
 }

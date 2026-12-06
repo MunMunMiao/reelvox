@@ -38,12 +38,8 @@ pub(super) fn row_background(
     index: usize,
     theme: MonoTheme,
 ) -> Hsla {
-    if located {
-        theme.accent_soft
-    } else if selected {
-        theme
-            .accent
-            .opacity(if theme.is_dark { 0.22 } else { 0.14 })
+    if located || selected {
+        theme.bg_sel
     } else if current {
         theme.bg_play
     } else if index % 2 == 1 {

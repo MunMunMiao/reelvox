@@ -1,5 +1,6 @@
 //! Rule list rendering and the per-rule toggle/text commands.
 use rv_ui_kit::components::MonoButton;
+use rv_ui_kit::components::{MonoInput, MonoInputSize};
 
 use super::*;
 use rv_ui_kit::theme::metrics;
@@ -80,11 +81,13 @@ impl BatchView {
                         uid,
                         "start",
                         &self.host.t("properties.batch.rule.autoNumberStart", cx),
+                        theme,
                     ))
                     .child(self.rule_field(
                         uid,
                         "pad",
                         &self.host.t("properties.batch.rule.autoNumberPad", cx),
+                        theme,
                     ))
                     .child(toggle_line(
                         &cx.entity(),
@@ -130,11 +133,13 @@ impl BatchView {
                     uid,
                     "pattern",
                     &self.host.t("properties.batch.rule.findPattern", cx),
+                    theme,
                 ))
                 .child(self.rule_field(
                     uid,
                     "replacement",
                     &self.host.t("properties.batch.rule.replaceWith", cx),
+                    theme,
                 ))
                 .child(toggle_line(
                     &cx.entity(),
@@ -188,6 +193,7 @@ impl BatchView {
                         uid,
                         "pattern",
                         &self.host.t("properties.batch.rule.template", cx),
+                        theme,
                     ))
                     .child(div().flex_row_dir(cx).gap_1().flex_wrap().children(
                         FILENAME_TOKENS.iter().map(|token| {
@@ -214,7 +220,13 @@ impl BatchView {
         }
     }
 
-    fn rule_field(&self, uid: u64, field: &str, label: &str) -> gpui_kit::AnyElement {
+    fn rule_field(
+        &self,
+        uid: u64,
+        field: &str,
+        label: &str,
+        theme: rv_ui_kit::theme::MonoTheme,
+    ) -> gpui_kit::AnyElement {
         let slot = format!("{uid}:{field}");
         let input = self.rule_inputs.get(&slot).map(|(input, _)| input.clone());
         div()
@@ -225,13 +237,14 @@ impl BatchView {
             .child(
                 div()
                     .text_size(metrics::FONT_SIZE_2XS)
+                    .text_color(theme.fg_3)
                     .child(label.to_owned()),
             )
             .children(input.map(|input| {
                 div().min_w(px(0.)).child(
-                    Input::new(&input)
+                    MonoInput::new(&input, theme)
+                        .size(MonoInputSize::Md)
                         .id(SharedString::from(format!("multi-rule-input-{slot}")))
-                        .h(metrics::CONTROL_H_MD)
                         .aria_label(SharedString::from(label.to_owned())),
                 )
             }))
@@ -310,30 +323,21 @@ impl BatchView {
             ),
         ];
         let pane = cx.entity();
-        div()
-            .flex_row_dir(cx)
-            .gap_1()
-            .flex_wrap()
-            .children(modes.into_iter().map(|(mode, id, label)| {
-                let pane = pane.clone();
-                MonoButton::new(
-                    SharedString::from(format!("multi-case-{tab_id}-{uid}-{id}")),
+        dock_segmented_tabs(
+            format!("multi-case-{tab_id}-{uid}"),
+            None,
+            modes.map(|(mode, id, label)| {
+                (
+                    format!("multi-case-{tab_id}-{uid}-{id}").into(),
                     label,
+                    mode,
                 )
-                .variant(if mode == current {
-                    MonoButtonVariant::Secondary
-                } else {
-                    MonoButtonVariant::Ghost
-                })
-                .size(MonoButtonSize::Xs)
-                .build(&theme, cx)
-                .selected(mode == current)
-                .toggled(mode == current)
-                .on_click(move |_e, _w, cx| {
-                    pane.update(cx, |this, cx| this.set_case(uid, mode, cx))
-                })
-            }))
-            .into_any_element()
+            }),
+            current,
+            theme,
+            move |mode, cx| pane.update(cx, |this, cx| this.set_case(uid, mode, cx)),
+        )
+        .into_any_element()
     }
 
     fn toggle_auto(&mut self, uid: u64, total: bool, cx: &mut Context<Self>) {

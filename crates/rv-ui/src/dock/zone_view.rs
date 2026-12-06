@@ -12,7 +12,7 @@ use gpui_kit::{
     AnyElement, Context, Entity, IntoElement, Pixels, Render, SharedString, Size, Subscription,
     Window, div, px, size,
 };
-use rv_core::{DockNode, DockZoneId, SplitAxis, SupportedPlatform, current_platform};
+use rv_core::{DockNode, DockZoneId, SplitAxis};
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 #[derive(Debug)]
@@ -51,7 +51,8 @@ impl DockZoneView {
         let popout = zone == DockZoneId::Bottom && layout.bottom_popped_out();
         let widths = layout.dock_track_widths(in_drawer);
         let resize = DOCK_RESIZE_HANDLE_THICKNESS + px(1.);
-        let stage_height = content_height - px(rv_core::FOOTER_HEIGHT as f32);
+        let stage_height =
+            content_height - px(rv_core::TOP_BAR_HEIGHT as f32) - px(rv_core::FOOTER_HEIGHT as f32);
         let zone_size = match zone {
             DockZoneId::Left => size(px(widths.left as f32) - resize, stage_height),
             DockZoneId::Right => size(px(widths.right as f32) - resize, stage_height),
@@ -62,7 +63,7 @@ impl DockZoneView {
             ),
         };
         let rtl = layout.is_rtl();
-        let chrome = zone_chrome(zone, popout, in_drawer, rtl);
+        let chrome = zone_chrome(popout, in_drawer);
         docks
             .zone(zone)
             .root
@@ -278,7 +279,7 @@ impl Render for DockZoneView {
                 .any(|group| matches!(group, DockNode::Group { id: current, .. } if current == id))
         });
 
-        let chrome = zone_chrome(zone, self.is_popout, in_drawer, rtl);
+        let chrome = zone_chrome(self.is_popout, in_drawer);
         let body = if let Some(tree) = tree {
             self.empty = None;
             self.render_node(&tree, chrome, rtl, window, cx).0
@@ -333,17 +334,10 @@ impl Render for DockZoneView {
     }
 }
 
-fn zone_chrome(zone: DockZoneId, popout: bool, in_drawer: bool, rtl: bool) -> GroupChrome {
-    let physical_left = if rtl {
-        DockZoneId::Right
-    } else {
-        DockZoneId::Left
-    };
+fn zone_chrome(popout: bool, in_drawer: bool) -> GroupChrome {
     GroupChrome {
-        traffic: !popout
-            && zone == physical_left
-            && current_platform() == SupportedPlatform::Darwin,
-        drag_spacer: !popout && zone != DockZoneId::Bottom && !in_drawer,
+        traffic: false,
+        drag_spacer: false,
         drawer_close: !popout && in_drawer,
     }
 }

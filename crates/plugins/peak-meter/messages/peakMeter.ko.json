@@ -4,6 +4,7 @@
   "peakMeter.bar.smooth": "부드럽게",
   "peakMeter.canvas.a11y": "피크 미터",
   "peakMeter.channel.all": "모든 채널",
+  "peakMeter.channel.midSide": "미드 / 사이드",
   "peakMeter.channel.monoMix": "모노 믹스",
   "peakMeter.channel.stereoLr": "스테레오 L/R",
   "peakMeter.clip": "클리핑",

@@ -42,9 +42,9 @@ pub use lyrics::{
     strip_timestamps,
 };
 pub use metadata_edit::{
-    ApplyEditsRequest, EditError, EditErrorCode, GLOBAL_WRITE_GATE, WriteGate, apply_track_edits,
-    detect_id3v2_major_version, detect_image_mime, diff_property_maps, get_edit_batch_diff,
-    normalize_tag_key, undo_edit_batch,
+    ApplyEditsRequest, EditError, EditErrorCode, GLOBAL_WRITE_GATE, PartialEditCommit, WriteGate,
+    apply_track_edits, detect_id3v2_major_version, detect_image_mime, diff_property_maps,
+    get_edit_batch_diff, normalize_tag_key, undo_edit_batch,
 };
 pub use probe::{
     AudioProbeInfo, MediaProbeError, MediaProbeErrorCode, probe_audio_file, probe_media,

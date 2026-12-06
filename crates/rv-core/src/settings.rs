@@ -62,7 +62,7 @@ impl Default for AppSettings {
             library: LibrarySettings {
                 columns: CORE_COLUMN_IDS.to_vec(),
                 column_widths: BTreeMap::new(),
-                auto_size_columns: false,
+                auto_size_columns: true,
                 column_weights: BTreeMap::new(),
             },
             playback: PlaybackSettings {

@@ -241,6 +241,12 @@ fn synced_row(
         theme.fg_2
     };
     let mut row = lyric_row(index, center, cx)
+        .border_s(metrics::SPACE_2, cx)
+        .border_color(if active {
+            theme.accent
+        } else {
+            gpui_kit::transparent_black()
+        })
         .when(active, |row| row.bg(theme.bg_sel))
         .when(group.time_ms.is_some(), |row| row.cursor_pointer());
 
@@ -378,6 +384,101 @@ fn format_timestamp(time_ms: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui_kit::test::TestWindowExt;
+    use gpui_kit::{AppContext, Context, Render, TestAppContext};
+    use rv_core::ThemePreference;
+
+    struct SyncedRowHarness {
+        active: bool,
+    }
+
+    impl Render for SyncedRowHarness {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let tab_id = SharedString::from("lyrics-test");
+            let group = LrcDisplayGroup {
+                time_ms: Some(1_000),
+                primary: "First line".into(),
+                translation: None,
+            };
+            let scroll = ScrollHandle::new();
+            let props = ViewerProps {
+                tab_id: &tab_id,
+                track_id: None,
+                loaded: None,
+                groups: std::slice::from_ref(&group),
+                active_index: self.active.then_some(0),
+                config: LyricsConfig::default(),
+                doc_offset_ms: 0,
+                scroll_handle: &scroll,
+                show_return_pill: false,
+                narrow: false,
+                load_error: None,
+                loading: false,
+            };
+            let callbacks = ViewerCallbacks {
+                on_seek_secs: Rc::new(|_, _, _| {}),
+                on_return_active: Rc::new(|_, _| {}),
+                on_manual_scroll: Rc::new(|_, _| {}),
+                on_start_edit: Rc::new(|_, _| {}),
+                on_import_lrc: Rc::new(|_, _| {}),
+            };
+            let theme = MonoTheme::resolve(ThemePreference::Dark, true);
+            div()
+                .size_full()
+                .child(synced_row(0, &group, &props, &callbacks, &theme, cx))
+        }
+    }
+
+    #[gpui_kit::test]
+    fn active_stripe_mirrors_without_changing_row_geometry(cx: &mut TestAppContext) {
+        let (window, view) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            gpui_kit::open_window(Default::default(), cx, |_, cx| {
+                cx.new(|_| SyncedRowHarness { active: false })
+            })
+            .expect("lyrics test window")
+        });
+        for direction in [LayoutDirection::Ltr, LayoutDirection::Rtl] {
+            cx.update(|cx| direction.set_global(cx));
+            let mut previous = None;
+            for active in [false, true, false] {
+                cx.update(|cx| {
+                    view.update(cx, |view, cx| {
+                        view.active = active;
+                        cx.notify();
+                    })
+                });
+                cx.update_window(window, |_, window, cx| {
+                    window.render_frame(cx);
+                    let bounds = window.find("lyrics-line-0").bounds();
+                    if let Some(previous) = previous {
+                        assert_eq!(bounds, previous);
+                    }
+                    previous = Some(bounds);
+                    if active {
+                        let scale = window.scale_factor();
+                        let theme = MonoTheme::resolve(ThemePreference::Dark, true);
+                        let stripe = window
+                            .painted_quads()
+                            .into_iter()
+                            .find(|quad| {
+                                quad.bounds == bounds.scale(scale)
+                                    && quad.border_color == theme.accent
+                            })
+                            .expect("active lyric accent stripe");
+                        let mut expected = gpui_kit::Edges::all(px(0.).scale(scale));
+                        if direction.is_rtl() {
+                            expected.right = metrics::SPACE_2.scale(scale);
+                        } else {
+                            expected.left = metrics::SPACE_2.scale(scale);
+                        }
+                        assert_eq!(stripe.border_widths, expected);
+                    }
+                })
+                .expect("lyrics test window");
+            }
+        }
+    }
 
     #[test]
     fn timestamps_use_centisecond_lrc_format() {

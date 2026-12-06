@@ -6,8 +6,7 @@ use gpui_kit::Focusable;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{Disableable, LogicalStyledExt, TestSupportExt, TestTextExt};
 use gpui_kit::component::command::{Command, CommandGroup, CommandItem, CommandState};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::kbd::Kbd;
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme as _, Icon};
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -16,8 +15,10 @@ use gpui_kit::{
 };
 use rv_core::{LibraryQuery, MenuAction, TrackRow};
 use rv_plugin_api::PluginCategory;
+use rv_ui_kit::components::MonoKbd;
 use rv_ui_kit::components::{AlertBanner, AlertTone, EmptyDensity, EmptyState, ModalDialog};
 use rv_ui_kit::components::{MonoButton, MonoButtonSize, MonoButtonVariant};
+use rv_ui_kit::components::{MonoInput, MonoInputSize};
 use rv_ui_kit::theme::metrics;
 use rv_ui_kit::theme::tabular_font_features;
 
@@ -222,11 +223,11 @@ impl Render for CommandCenter {
                             )
                             .child(
                                 div().flex_1().min_w(px(0.)).child(
-                                    Input::new(&input_state)
+                                    MonoInput::new(&input_state, theme)
+                                        .size(MonoInputSize::Md)
                                         .id("command-center-input")
                                         .aria_label(state.read(cx).t("shell.command.open"))
-                                        .appearance(false)
-                                        .h(metrics::CONTROL_H_MD),
+                                        .appearance(false),
                                 ),
                             )
                             .when(show_clear, |this| {
@@ -340,14 +341,14 @@ impl Render for CommandCenter {
                                             entry.kind,
                                             EntryKind::Menu(_) | EntryKind::PluginCommand { .. }
                                         ) {
-                                            Kbd::new(
+                                            MonoKbd::new(
                                                 gpui_kit::Keystroke::parse_with_os(
                                                     &hint,
                                                     cx.platform_info().os,
                                                 )
                                                 .expect("command shortcut"),
+                                                theme,
                                             )
-                                            .text_size(metrics::FONT_SIZE_2XS)
                                             .into_any_element()
                                         } else {
                                             div()

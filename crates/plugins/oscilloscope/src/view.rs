@@ -1,8 +1,6 @@
 //! The oscilloscope tab: a real-time audio tap, the analyser, and the `⚙` configuration popover.
 
 use gpui_kit::TestSupportExt as _;
-use gpui_kit::component::Sizable as _;
-use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, Context, IntoElement, Render, SharedString, Subscription, Window, div,
@@ -13,11 +11,11 @@ use rv_audio::analysis::{
 };
 use rv_audio::{AudioTap, AudioTapLease, AudioTapSnapshot, TapPoint};
 use rv_core::MeterPaletteChoice;
-use rv_plugin_api::pane::observed_text;
 use rv_plugin_api::realtime::{
-    analyzer_config_popover, analyzer_header, config_row, schedule_realtime_frame,
+    StartupPump, analyzer_config_popover, analyzer_header, config_row, schedule_realtime_frame,
 };
 use rv_plugin_api::{HostEvent, PluginHost};
+use rv_ui_kit::components::MonoSwitch;
 use rv_ui_kit::components::{MonoButton, MonoButtonSize, PlotCanvas, compact_select_end};
 use rv_ui_kit::theme::{MonoTheme, metrics};
 
@@ -149,6 +147,7 @@ pub struct OscilloscopeView {
     lanes: Vec<Vec<f32>>,
     analyzer: OscilloscopeAnalyzer,
     config_open: bool,
+    startup_pump: StartupPump,
     _events: Subscription,
 }
 
@@ -169,8 +168,9 @@ impl OscilloscopeView {
         let tap = host.services().app(cx).transport().audio_tap();
         let lease = tap.subscribe();
         let events = host.services().events(cx);
-        let subscription = cx.subscribe(&events, |_, _, event, cx| {
+        let subscription = cx.subscribe(&events, |view: &mut Self, _, event, cx| {
             if matches!(event, HostEvent::PlayerChanged { .. }) {
+                view.startup_pump.arm();
                 cx.notify();
             }
         });
@@ -185,6 +185,7 @@ impl OscilloscopeView {
             lanes: Vec::new(),
             analyzer: OscilloscopeAnalyzer::new(),
             config_open: false,
+            startup_pump: StartupPump::new(),
             _events: subscription,
         }
     }
@@ -224,7 +225,7 @@ impl OscilloscopeView {
             MAX_SCOPE_POINTS,
             active,
         );
-        !self.analyzer.is_settled(active)
+        self.startup_pump.step(!self.analyzer.is_settled(active))
     }
 
     fn effective_channel_mode(&self) -> ChannelMode {
@@ -326,7 +327,6 @@ impl OscilloscopeView {
                 .build(theme, cx),
             options,
             *theme,
-            cx,
             move |value, cx| {
                 let _ = pane.update(cx, |view, cx| apply(view, value, cx));
             },
@@ -404,12 +404,11 @@ impl OscilloscopeView {
     fn grid_row(&self, theme: &MonoTheme, cx: &mut Context<Self>) -> AnyElement {
         let pane = cx.entity().downgrade();
         let label = self.host.t("oscilloscope.config.showGrid", cx);
-        let checkbox = Checkbox::new(SharedString::from(self.option_id("grid")))
-            .xsmall()
+        let checkbox = MonoSwitch::new(SharedString::from(self.option_id("grid")), *theme)
+            .small()
             .checked(self.state.show_grid)
             .accessibility_label(label.clone())
             .cursor_pointer()
-            .child(observed_text(label.clone()))
             .on_change(move |checked, _, cx| {
                 let _ = pane.update(cx, |view, cx| view.set_show_grid(*checked, cx));
             });
@@ -614,7 +613,6 @@ impl Render for OscilloscopeView {
             };
             analyzer_config_popover(
                 format!("{}-config-popover", self.id),
-                format!("{}-config-btn", self.id),
                 title,
                 format!("{}-reset", self.id),
                 reset_label,

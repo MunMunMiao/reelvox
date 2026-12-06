@@ -19,8 +19,8 @@
 
 use gpui_kit::{App, Pixels, SharedString};
 use rv_media::lyrics::{
-    LoadedLyrics, LrcDocument, LyricsKind, bake_offset_ms, format_lrc, format_plain_text,
-    parse_lyrics, sort_lines_by_time, strip_timestamps,
+    LoadedLyrics, LrcDocument, LyricsKind, LyricsPluginSettings, bake_offset_ms, format_lrc,
+    format_plain_text, parse_lyrics, sort_lines_by_time, strip_timestamps,
 };
 use rv_plugin_api::PluginHost;
 use rv_plugin_api::tab_store::{existing_tab_store, tab_store};
@@ -320,6 +320,149 @@ impl LyricsDraft {
     }
 }
 
+/// Outcome of completing an in-flight persisted-settings write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SettingsWriteOutcome {
+    /// Next queued write to flush immediately, if the user edited again mid-flight.
+    pub next_write: Option<(u64, LyricsPluginSettings)>,
+    /// Whether this view's effective settings changed (for example due to server normalization).
+    pub changed: bool,
+    /// Whether `HostEvent::PluginSettingsChanged` should be broadcast to sibling views.
+    pub broadcast: bool,
+}
+
+/// Outcome of a failed persisted-settings write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SettingsWriteErrorOutcome {
+    /// Newer queued write to attempt before surfacing an error or rolling back.
+    pub next_write: Option<(u64, LyricsPluginSettings)>,
+    /// Whether the failure belonged to the latest requested value and rolled back to `confirmed`.
+    pub rolled_back: bool,
+    /// Whether rolling back changed the visible `current()` value.
+    pub changed: bool,
+}
+
+/// Coordinates async SQLite reads and single-flight coalesced writes for [`LyricsPluginSettings`].
+///
+/// Tracks the optimistic value shown in the UI (`current`), the last value confirmed persisted
+/// (`confirmed`), a monotonic generation counter that discards stale reads, and at most one
+/// queued follow-up write (`pending_write`) so rapid `A -> B` toggles never race or flicker.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LyricsSettingsSync {
+    current: LyricsPluginSettings,
+    confirmed: LyricsPluginSettings,
+    generation: u64,
+    write_active: bool,
+    pending_write: Option<LyricsPluginSettings>,
+}
+
+impl LyricsSettingsSync {
+    /// The optimistic settings currently displayed and applied by the view.
+    pub(crate) const fn current(&self) -> LyricsPluginSettings {
+        self.current
+    }
+
+    /// Starts an async load unless a local write is already in flight.
+    pub(crate) fn begin_read(&mut self) -> Option<u64> {
+        if self.write_active {
+            return None;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        Some(self.generation)
+    }
+
+    /// Applies an async load result if its generation is still current and no write started.
+    /// Returns `true` when `current()` changed.
+    pub(crate) fn finish_read(&mut self, generation: u64, loaded: LyricsPluginSettings) -> bool {
+        if generation != self.generation || self.write_active {
+            return false;
+        }
+        self.confirmed = loaded;
+        let changed = self.current != loaded;
+        self.current = loaded;
+        changed
+    }
+
+    /// Records an optimistic local change and returns `(generation, settings)` if a new write
+    /// should be dispatched now, or `None` if coalesced behind an active write (or unchanged).
+    pub(crate) fn enqueue_write(
+        &mut self,
+        next: LyricsPluginSettings,
+    ) -> Option<(u64, LyricsPluginSettings)> {
+        if next == self.current {
+            return None;
+        }
+        self.current = next;
+        self.generation = self.generation.wrapping_add(1);
+        if self.write_active {
+            self.pending_write = Some(next);
+            None
+        } else {
+            self.write_active = true;
+            Some((self.generation, next))
+        }
+    }
+
+    /// Completes a successful write and drains any newer coalesced value.
+    pub(crate) fn finish_write_ok(
+        &mut self,
+        generation: u64,
+        persisted: LyricsPluginSettings,
+    ) -> SettingsWriteOutcome {
+        self.confirmed = persisted;
+        if let Some(next) = self.pending_write.take()
+            && next != persisted
+        {
+            return SettingsWriteOutcome {
+                next_write: Some((self.generation, next)),
+                changed: false,
+                broadcast: true,
+            };
+        }
+        self.write_active = false;
+        let changed = if generation == self.generation {
+            let changed = self.current != persisted;
+            self.current = persisted;
+            changed
+        } else {
+            false
+        };
+        SettingsWriteOutcome {
+            next_write: None,
+            changed,
+            broadcast: true,
+        }
+    }
+
+    /// Completes a failed write: flushes a newer queued write if present, otherwise rolls back
+    /// to the last confirmed value.
+    pub(crate) fn finish_write_err(&mut self, generation: u64) -> SettingsWriteErrorOutcome {
+        if let Some(next) = self.pending_write.take() {
+            return SettingsWriteErrorOutcome {
+                next_write: Some((self.generation, next)),
+                rolled_back: false,
+                changed: false,
+            };
+        }
+        self.write_active = false;
+        if generation == self.generation {
+            let changed = self.current != self.confirmed;
+            self.current = self.confirmed;
+            SettingsWriteErrorOutcome {
+                next_write: None,
+                rolled_back: true,
+                changed,
+            }
+        } else {
+            SettingsWriteErrorOutcome {
+                next_write: None,
+                rolled_back: false,
+                changed: false,
+            }
+        }
+    }
+}
+
 /// Marker so this plugin owns its own `TabStore` global (never colliding with another
 /// plugin that happens to store a `bool` per tab).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -534,5 +677,90 @@ mod tests {
         assert_eq!(empty.doc.lines.len(), 1);
         assert_eq!(empty.doc.lines[0].time_ms, None);
         assert!(empty.is_dirty());
+    }
+
+    #[test]
+    fn settings_sync_discards_stale_read_after_local_write() {
+        use rv_media::lyrics::{LyricsReadSource, LyricsSaveTarget};
+
+        let mut sync = LyricsSettingsSync::default();
+        let read_gen = sync.begin_read().expect("initial read starts");
+
+        let next = LyricsPluginSettings {
+            read_source: LyricsReadSource::SidecarOnly,
+            save_target: LyricsSaveTarget::EmbeddedOnly,
+        };
+        let (write_gen, payload) = sync.enqueue_write(next).expect("write dispatches");
+        assert_eq!(payload, next);
+        assert_eq!(sync.current(), next);
+        assert_eq!(
+            sync.begin_read(),
+            None,
+            "reads are suppressed while a write is active"
+        );
+
+        let stale = LyricsPluginSettings {
+            read_source: LyricsReadSource::SidecarFirst,
+            save_target: LyricsSaveTarget::SidecarOnly,
+        };
+        assert!(
+            !sync.finish_read(read_gen, stale),
+            "stale read must not overwrite pending local edit"
+        );
+        assert_eq!(sync.current(), next);
+
+        let outcome = sync.finish_write_ok(write_gen, next);
+        assert_eq!(outcome.next_write, None);
+        assert!(outcome.broadcast);
+        assert_eq!(sync.current(), next);
+    }
+
+    #[test]
+    fn settings_sync_coalesces_rapid_writes_and_rolls_back_only_latest_error() {
+        use rv_media::lyrics::{LyricsReadSource, LyricsSaveTarget};
+
+        let mut sync = LyricsSettingsSync::default();
+        let a = LyricsPluginSettings {
+            read_source: LyricsReadSource::SidecarFirst,
+            save_target: LyricsSaveTarget::EmbeddedOnly,
+        };
+        let b = LyricsPluginSettings {
+            read_source: LyricsReadSource::SidecarOnly,
+            save_target: LyricsSaveTarget::EmbeddedAndSidecar,
+        };
+        let c = LyricsPluginSettings {
+            read_source: LyricsReadSource::EmbeddedOnly,
+            save_target: LyricsSaveTarget::SidecarOnly,
+        };
+
+        let (gen_a, payload_a) = sync.enqueue_write(a).expect("first write runs");
+        assert_eq!(payload_a, a);
+        assert_eq!(sync.enqueue_write(b), None, "B queues behind active A");
+        assert_eq!(sync.enqueue_write(c), None, "C replaces queued B");
+        assert_eq!(sync.current(), c);
+
+        // Even if A fails, newer C is flushed next without rolling back to default.
+        let err_a = sync.finish_write_err(gen_a);
+        assert!(!err_a.rolled_back);
+        assert!(!err_a.changed);
+        let (gen_c, payload_c) = err_a.next_write.expect("C flushes after A fails");
+        assert_eq!(payload_c, c);
+        assert_eq!(sync.current(), c);
+
+        // If C succeeds, confirmed becomes C.
+        let ok_c = sync.finish_write_ok(gen_c, c);
+        assert_eq!(ok_c.next_write, None);
+        assert!(ok_c.broadcast);
+        assert_eq!(sync.current(), c);
+
+        // A later write D that fails with nothing queued rolls back to confirmed C.
+        let (gen_d, payload_d) = sync.enqueue_write(a).expect("D runs");
+        assert_eq!(payload_d, a);
+        assert_eq!(sync.current(), a);
+        let err_d = sync.finish_write_err(gen_d);
+        assert_eq!(err_d.next_write, None);
+        assert!(err_d.rolled_back);
+        assert!(err_d.changed);
+        assert_eq!(sync.current(), c, "rolled back to last confirmed value C");
     }
 }

@@ -15,7 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache};
 use image::{Rgba, RgbaImage};
-use rv_audio::{SpectrogramData, SpectrogramFreqScale};
+use rv_audio::{SpectrogramData, SpectrogramFreqScale, SpectrogramTimeAlign};
 use rv_core::{RgbaColor, SpectrogramOverlayTokens, ThemeTokens};
 
 use crate::colormap::{TextureParams, render_diff_rgba, render_track_rgba};
@@ -154,19 +154,31 @@ pub(crate) fn render_export_png_image(
     let mut canvas = RgbaImage::from_pixel(IMG_WIDTH, height, Rgba(rgba8(overlay.bg)));
     let mut text = TextRenderer::new();
 
+    let normalized_percent = multi && config.time_align == SpectrogramTimeAlign::Normalized;
     let mut title = header_title.to_owned();
     if viewport.is_zoomed() {
-        let (t0, t1) = viewport.visible_time_range(total);
         let (f0, f1) = viewport.visible_freq_norm();
         let hz0 = SpectrogramData::y_frac_to_hz(f0, max_hz, config.freq_scale);
         let hz1 = SpectrogramData::y_frac_to_hz(f1, max_hz, config.freq_scale);
-        title.push_str(&format!(
-            "  [{}–{} · {:.1}–{:.1} kHz]",
-            mmss(t0),
-            mmss(t1),
-            hz0 / 1000.0,
-            hz1 / 1000.0
-        ));
+        if normalized_percent {
+            let (t0, t1) = viewport.visible_time_norm();
+            title.push_str(&format!(
+                "  [{}–{} · {:.1}–{:.1} kHz]",
+                percent_label(t0),
+                percent_label(t1),
+                hz0 / 1000.0,
+                hz1 / 1000.0
+            ));
+        } else {
+            let (t0, t1) = viewport.visible_time_range(total);
+            title.push_str(&format!(
+                "  [{}–{} · {:.1}–{:.1} kHz]",
+                mmss(t0),
+                mmss(t1),
+                hz0 / 1000.0,
+                hz1 / 1000.0
+            ));
+        }
     }
     text.draw(
         &mut canvas,
@@ -317,6 +329,7 @@ pub(crate) fn render_export_png_image(
             t_range.0,
             t_range.1,
             total,
+            normalized_percent,
             overlay.axis_label,
         );
         if config.show_cutoff_guides {
@@ -471,15 +484,24 @@ fn guide_y(
     max_hz: f32,
     scale: SpectrogramFreqScale,
 ) -> Option<u32> {
-    if !hz.is_finite() || hz <= 0.0 || hz > max_hz {
+    if rect.h == 0 || !hz.is_finite() || hz <= 0.0 || hz > max_hz {
+        return None;
+    }
+    if !f0.is_finite() || !f1.is_finite() {
+        return None;
+    }
+    let span = f1 - f0;
+    if span <= 1.0e-6 {
         return None;
     }
     let frac = SpectrogramData::hz_to_y_frac(hz, max_hz, scale);
     if !(f0..=f1).contains(&frac) {
         return None;
     }
-    let y = rect.y as f32 + (1.0 - frac) * rect.h as f32;
-    let y = y.round().clamp(rect.y as f32, rect.bottom() as f32 - 1.0) as u32;
+    let norm = ((frac - f0) / span).clamp(0.0, 1.0);
+    let max_y = rect.bottom().saturating_sub(1);
+    let y = rect.y as f32 + (1.0 - norm) * rect.h.saturating_sub(1) as f32;
+    let y = y.round().clamp(rect.y as f32, max_y as f32) as u32;
     Some(y)
 }
 
@@ -520,16 +542,22 @@ fn draw_time_axis(
     t0: f32,
     t1: f32,
     total: f64,
+    normalized_percent: bool,
     color: RgbaColor,
 ) {
     let span = (t1 - t0).max(1.0e-6);
     for step in 0..=6u32 {
         let fraction = t0 + span * step as f32 / 6.0;
         let x = rect.x + rect.w * step / 6;
-        let seconds = f64::from(fraction) * total;
+        let label = if normalized_percent {
+            percent_label(fraction)
+        } else {
+            let seconds = f64::from(fraction) * total;
+            mmss(seconds)
+        };
         text.draw(
             canvas,
-            &mmss(seconds),
+            &label,
             x.saturating_sub(18) as i32,
             rect.bottom() as i32 + 6,
             AXIS_SIZE,
@@ -743,6 +771,15 @@ fn mmss(seconds: f64) -> String {
     format!("{}:{:02}", whole / 60, whole % 60)
 }
 
+fn percent_label(fraction: f32) -> String {
+    let pct = if fraction.is_finite() {
+        (fraction.clamp(0.0, 1.0) * 100.0).round() as u32
+    } else {
+        0
+    };
+    format!("{pct}%")
+}
+
 fn freq_label(hz: f32) -> String {
     if !hz.is_finite() || hz <= 0.0 {
         "0".to_owned()
@@ -915,5 +952,189 @@ mod tests {
         let path = directory.path().join("out.png");
         write_png_atomic(&path, &bytes).expect("atomic write");
         assert_eq!(std::fs::read(&path).expect("read back"), bytes);
+    }
+
+    #[test]
+    fn guide_y_normalizes_within_zoomed_frequency_window() {
+        let rect = PixelRect {
+            x: 100,
+            y: 200,
+            w: 1000,
+            h: 301,
+        };
+        let max_hz = 24_000.0;
+
+        // Unzoomed linear 16 kHz = 2/3 up -> 1/3 down from rect.y (200 + 100 = 300).
+        assert_eq!(
+            guide_y(
+                rect,
+                16_000.0,
+                0.0,
+                1.0,
+                max_hz,
+                SpectrogramFreqScale::Linear
+            ),
+            Some(300)
+        );
+        // Vertically zoomed into top half (0.5..=1.0, i.e. 12..=24 kHz):
+        // 16 kHz is 1/3 up from bottom of zoomed window -> 2/3 down from rect.y (200 + 200 = 400).
+        assert_eq!(
+            guide_y(
+                rect,
+                16_000.0,
+                0.5,
+                1.0,
+                max_hz,
+                SpectrogramFreqScale::Linear
+            ),
+            Some(400)
+        );
+        // 20 kHz is 2/3 up from bottom of zoomed window -> 1/3 down from rect.y (200 + 100 = 300).
+        assert_eq!(
+            guide_y(
+                rect,
+                20_000.0,
+                0.5,
+                1.0,
+                max_hz,
+                SpectrogramFreqScale::Linear
+            ),
+            Some(300)
+        );
+        // Out-of-window frequencies return None.
+        assert_eq!(
+            guide_y(
+                rect,
+                16_000.0,
+                0.0,
+                0.5,
+                max_hz,
+                SpectrogramFreqScale::Linear
+            ),
+            None
+        );
+
+        // Log and Mel scales normalize identically into any sub-window.
+        for scale in [SpectrogramFreqScale::Log, SpectrogramFreqScale::Mel] {
+            let frac = SpectrogramData::hz_to_y_frac(16_000.0, max_hz, scale);
+            let f0 = (frac - 0.1).max(0.0);
+            let f1 = (frac + 0.1).min(1.0);
+            let expected_norm = (frac - f0) / (f1 - f0);
+            let expected_y = (rect.y as f32 + (1.0 - expected_norm) * 300.0).round() as u32;
+            assert_eq!(
+                guide_y(rect, 16_000.0, f0, f1, max_hz, scale),
+                Some(expected_y)
+            );
+        }
+
+        // Degenerate rects or frequency spans never panic.
+        let zero_h = PixelRect { h: 0, ..rect };
+        assert_eq!(
+            guide_y(
+                zero_h,
+                16_000.0,
+                0.0,
+                1.0,
+                max_hz,
+                SpectrogramFreqScale::Linear
+            ),
+            None
+        );
+        assert_eq!(
+            guide_y(
+                rect,
+                16_000.0,
+                0.5,
+                0.5,
+                max_hz,
+                SpectrogramFreqScale::Linear
+            ),
+            None
+        );
+        assert_eq!(
+            guide_y(
+                rect,
+                16_000.0,
+                0.8,
+                0.2,
+                max_hz,
+                SpectrogramFreqScale::Linear
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn export_zoomed_cutoff_guide_lands_on_normalized_row() {
+        let sample_rate = 48_000u32;
+        let frames = sample_rate as usize;
+        let samples = vec![0.0f32; frames];
+        let data = Arc::new(compute_spectrogram_from_pcm(
+            &samples,
+            sample_rate,
+            1,
+            2048,
+            WindowKind::Hann,
+            128,
+        ));
+        let tracks = vec![ExportTrackMeta {
+            title: "Zoom guide".to_owned(),
+            specs_line: String::new(),
+            data,
+        }];
+        let viewport = ViewportState {
+            freq_zoom: 2.0,
+            freq_pan: 0.5,
+            ..ViewportState::default()
+        };
+        let with_guides = SpectrogramConfig {
+            show_grid: false,
+            show_cutoff_guides: true,
+            ..SpectrogramConfig::default()
+        };
+        let without_guides = SpectrogramConfig {
+            show_cutoff_guides: false,
+            ..with_guides
+        };
+        let a = render_export_png_image(&tracks, &with_guides, &viewport, 0.5, false, "Zoom");
+        let b = render_export_png_image(&tracks, &without_guides, &viewport, 0.5, false, "Zoom");
+
+        let header_h = TOP_PAD + 2 * LINE_H + 12;
+        let plot_h = a.height().saturating_sub(header_h + MARGIN_BOTTOM).max(1);
+        let rect = PixelRect {
+            x: MARGIN_LEFT,
+            y: header_h,
+            w: IMG_WIDTH - MARGIN_LEFT - MARGIN_RIGHT,
+            h: plot_h,
+        };
+        let y_16k = guide_y(
+            rect,
+            16_000.0,
+            0.5,
+            1.0,
+            24_000.0,
+            SpectrogramFreqScale::Linear,
+        )
+        .expect("16 kHz guide in top half");
+        let y_20k = guide_y(
+            rect,
+            20_000.0,
+            0.5,
+            1.0,
+            24_000.0,
+            SpectrogramFreqScale::Linear,
+        )
+        .expect("20 kHz guide in top half");
+
+        let diff_rows: Vec<u32> = (rect.y..rect.bottom())
+            .filter(|&y| {
+                (rect.x + 1..rect.right() - 1).any(|x| a.get_pixel(x, y) != b.get_pixel(x, y))
+            })
+            .collect();
+        assert_eq!(
+            diff_rows,
+            vec![y_20k, y_16k],
+            "cutoff guides must paint strictly at the normalized 20 kHz and 16 kHz rows"
+        );
     }
 }

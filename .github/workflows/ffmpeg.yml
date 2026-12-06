@@ -41,7 +41,7 @@ jobs:
         with:
           path: |
             scripts/build-ffmpeg/work
-          key: ffmpeg-${{ runner.os }}-${{ env.TRIPLE }}-${{ hashFiles('scripts/build-ffmpeg/versions.env', 'scripts/build-ffmpeg/build.sh', 'scripts/build-ffmpeg/build-windows.sh') }}
+          key: ffmpeg-${{ runner.os }}-${{ env.TRIPLE }}-${{ hashFiles('scripts/build-ffmpeg/versions.env', 'scripts/build-ffmpeg/components.env', 'scripts/build-ffmpeg/build.sh', 'scripts/build-ffmpeg/build-windows.sh') }}
           restore-keys: |
             ffmpeg-${{ runner.os }}-${{ env.TRIPLE }}-
 
@@ -76,6 +76,8 @@ jobs:
           SYS_FFPROBE="$(command -v ffprobe)"
           export SYS_FFMPEG SYS_FFPROBE
           scripts/build-ffmpeg/verify.sh "$TRIPLE"
+          scripts/build-ffmpeg/tests/check-build.sh "$TRIPLE"
+          scripts/build-ffmpeg/tests/test-verify-negative.sh
 
       - name: Upload sidecars and checksums
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -99,7 +101,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          find scripts -type f \( -name '*.sh' -o -name 'versions.env' \) -exec sed -i 's/\r$//' {} +
+          find scripts -type f \( -name '*.sh' -o -name '*.env' \) -exec sed -i 's/\r$//' {} +
 
       # Order matters: the MSVC environment must be exported before the MSYS2
       # shell runs, and that shell must inherit the Windows PATH so cl.exe,
@@ -138,7 +140,7 @@ jobs:
         with:
           path: |
             scripts/build-ffmpeg/work
-          key: ffmpeg-${{ runner.os }}-x86_64-pc-windows-msvc-${{ hashFiles('scripts/build-ffmpeg/versions.env', 'scripts/build-ffmpeg/build.sh', 'scripts/build-ffmpeg/build-windows.sh') }}
+          key: ffmpeg-${{ runner.os }}-x86_64-pc-windows-msvc-${{ hashFiles('scripts/build-ffmpeg/versions.env', 'scripts/build-ffmpeg/components.env', 'scripts/build-ffmpeg/build.sh', 'scripts/build-ffmpeg/build-windows.sh') }}
           restore-keys: |
             ffmpeg-${{ runner.os }}-x86_64-pc-windows-msvc-
 
@@ -156,17 +158,9 @@ jobs:
         shell: msys2 {0}
         run: ./scripts/build-ffmpeg/build-windows.sh x86_64-pc-windows-msvc
 
-      - name: Smoke-test the Windows binaries
-        # scripts/build-ffmpeg/verify.sh is macOS-only (it uses otool, Rosetta
-        # and BSD stat), so it cannot run here. This checks that the binaries
-        # start and that the build is the expected LGPL configuration.
+      - name: Verify the Windows binaries
         shell: msys2 {0}
-        run: |
-          set -euo pipefail
-          out=scripts/build-ffmpeg/out/x86_64-pc-windows-msvc
-          "$out/ffmpeg-x86_64-pc-windows-msvc.exe" -version | head -n 1
-          "$out/ffmpeg-x86_64-pc-windows-msvc.exe" -version | grep -q -- '--disable-gpl'
-          "$out/ffprobe-x86_64-pc-windows-msvc.exe" -version | head -n 1
+        run: ./scripts/build-ffmpeg/tests/verify-windows.sh x86_64-pc-windows-msvc
 
       - name: Upload sidecars and checksums
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

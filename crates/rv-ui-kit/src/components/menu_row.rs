@@ -1,4 +1,4 @@
-//! Monochrome Pro menu surface, semantic menu rows, and keyboard focus navigation.
+//! Menu surface, semantic menu rows, and keyboard focus navigation.
 use super::button::{MonoButton, MonoButtonVariant};
 
 use crate::theme::MonoTheme;
@@ -19,9 +19,9 @@ use gpui_kit::{
 use std::rc::Rc;
 
 /// Height of a non-interactive section label inside a menu surface.
-const SECTION_LABEL_H: gpui_kit::Pixels = px(22.);
+const SECTION_LABEL_H: gpui_kit::Pixels = metrics::CONTROL_H_XS;
 
-/// Monochrome Pro elevated container for menu rows and popovers.
+/// Elevated container for menu rows and popovers.
 ///
 /// `.test_support()` is attached before return so callers may safely chain
 /// `.track_focus(...)` or `.focus_trap(...)`.
@@ -36,7 +36,7 @@ pub fn mono_menu_surface(
         .flex()
         .flex_col()
         .gap(metrics::SPACE_2)
-        .p(metrics::SPACE_6)
+        .p(metrics::SPACE_4)
         .bg(theme.bg_elev)
         .border_1()
         .border_color(theme.border_strong)
@@ -63,6 +63,7 @@ pub fn mono_menu_section_label(
         .test_support()
         .px_2()
         .h(SECTION_LABEL_H)
+        .font_weight(gpui_kit::FontWeight::MEDIUM)
         .flex_shrink_0()
         .flex_row_dir(cx)
         .justify_flex_start()
@@ -81,7 +82,7 @@ pub fn mono_menu_section_label(
 type MenuClickHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 type MenuHoverHandler = Rc<dyn Fn(&bool, &mut Window, &mut App)>;
 
-/// Semantic Monochrome Pro menu row preserving per-row `.id(...)`, `.test_support()`,
+/// Semantic menu row preserving per-row `.id(...)`, `.test_support()`,
 /// and `Role::MenuItem` / `MenuItemCheckBox` / `MenuItemRadio` / `ListBoxOption`.
 #[derive(IntoElement)]
 pub struct MonoMenuRow {
@@ -269,6 +270,11 @@ impl RenderOnce for MonoMenuRow {
             gpui_kit::transparent_black()
         };
         let hover_bg = selected_bg;
+        let active_bg = if self.destructive {
+            self.theme.err.opacity(0.18)
+        } else {
+            self.theme.surface_button_hover
+        };
         let aria_label = self.aria_label.unwrap_or_else(|| self.label.clone());
         let check_on = self.checked == Some(true);
         let id_for_scroll = SharedString::from(format!("{:?}", self.id));
@@ -307,6 +313,7 @@ impl RenderOnce for MonoMenuRow {
             })
             .when_some(self.focus_handle, |this, handle| this.track_focus(&handle))
             .hover(move |style| style.bg(hover_bg))
+            .active(move |style| style.bg(active_bg))
             .when_some(self.on_hover, |this, on_hover| {
                 this.on_hover(move |hovered, window, cx| on_hover(hovered, window, cx))
             })
@@ -523,7 +530,7 @@ pub fn mono_popup_menu_header(
     .disabled(true)
 }
 
-/// Compact Monochrome Pro `PopupMenu` item builder (`12px`, single or two-line, stable ID).
+/// Compact `PopupMenu` item builder (`12px`, single or two-line, stable ID).
 ///
 /// Implements `Into<PopupMenuItem>` so callers can pass it directly to `PopupMenu::item(...)`.
 pub struct MonoPopupMenuItem {
@@ -665,7 +672,7 @@ impl MonoPopupMenuItem {
                     )
                     .into_any_element()
             } else {
-                row.min_h(metrics::CONTROL_H_SM)
+                row.min_h(metrics::CONTROL_H_MD)
                     .py(metrics::SPACE_2)
                     .flex_row_dir(cx)
                     .items_center()
@@ -684,7 +691,13 @@ impl MonoPopupMenuItem {
         .disabled(disabled);
 
         if let Some(icon) = self.icon {
-            item = item.icon(Icon::new(icon));
+            item = item.icon(Icon::new(icon).text_color(if disabled {
+                theme.fg_3
+            } else if destructive {
+                theme.err
+            } else {
+                theme.fg_2
+            }));
         }
         if let Some(checked) = checked {
             item = item.checked(checked);

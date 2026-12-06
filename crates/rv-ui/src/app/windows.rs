@@ -17,6 +17,8 @@ use gpui_kit::{
 };
 use rv_core::{PopoutWindowKind, WindowBounds as StoredBounds};
 
+/// Canonical desktop application ID (matches macOS bundle ID and Linux `.desktop` / hicolor icons).
+const APP_ID: &str = "dev.reelvox.desktop";
 /// Display bounds assumed when the platform reports no display (headless tests).
 const FALLBACK_DISPLAY_SIZE: gpui_kit::Size<Pixels> = size(px(960.), px(720.));
 /// macOS traffic-light inset inside the custom titlebar.
@@ -388,6 +390,7 @@ fn open_image_viewer_window(state: &Entity<WorkbenchState>, cx: &mut App) -> boo
             is_movable: false,
             focus: true,
             show: true,
+            app_id: Some(APP_ID.to_owned()),
             ..WindowOptions::default()
         },
         true,
@@ -422,11 +425,15 @@ pub(crate) fn shell_window_options(mac: bool) -> WindowOptions {
                 appears_transparent: true,
                 traffic_light_position: Some(TRAFFIC_LIGHT_POSITION),
             }),
+            app_id: Some(APP_ID.to_owned()),
             ..TitleBar::window_options()
         }
     } else {
         // None also hides the native caption on Windows.
-        WindowOptions::default()
+        WindowOptions {
+            app_id: Some(APP_ID.to_owned()),
+            ..WindowOptions::default()
+        }
     }
 }
 

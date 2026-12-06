@@ -7,7 +7,6 @@ use super::dock_tab_body::{BodyTab, DockTabBody};
 use super::drop_zone::{DropZone, drop_zone, mirror_edge};
 use super::zone_view::zone_id;
 use crate::actions::CloseActiveTab;
-use crate::layout::client_caption_controls::titlebar_mouse_down;
 use crate::plugins::{PluginRegistry, tab_icon};
 use crate::state::{WorkbenchState, active_group_placement, localized_tab_title, split_placement};
 use context_menu::TabContextMenu;
@@ -18,12 +17,12 @@ use gpui_kit::component::menu::{DropdownMenu, PopupMenu};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, Bounds, Context, Entity, FocusHandle, IntoElement, MouseButton, ParentElement,
-    Pixels, Render, SharedString, Styled, Subscription, Window, WindowControlArea, div, px,
-    relative,
+    Pixels, Render, SharedString, Styled, Subscription, Window, div, px, relative,
 };
-use rv_core::{DockZoneId, DropEdge, MAC_TRAFFIC_LIGHTS_INSET_PX, Placement, TabRecord};
+use rv_core::{DockZoneId, DropEdge, Placement, TabRecord};
 use rv_ui_kit::components::{
-    MonoButton, MonoButtonSize, MonoButtonVariant, MonoPopupMenuItem, strip_tab, tab_strip,
+    HorizontalTabStrip, HorizontalTabStripState, MonoButton, MonoButtonSize, MonoButtonVariant,
+    MonoPopupMenuItem, strip_tab, strip_tab_overlay_close, tab_strip_bar,
 };
 use rv_ui_kit::theme::{MonoTheme, metrics};
 use std::{cell::Cell, rc::Rc};
@@ -34,17 +33,25 @@ const POPOUT_MENU_MIN_W: Pixels = px(220.);
 const EMPTY_HINT_MAX_W: Pixels = px(260.);
 const EMPTY_TOOL_BUTTON_H: Pixels = px(40.);
 const GROUP_HEADER_HEIGHT: Pixels = px(34.);
-const TOP_DOCK_HEADER_HEIGHT: Pixels = px(40.);
-const TRAFFIC_INSET: Pixels = px(MAC_TRAFFIC_LIGHTS_INSET_PX as f32);
 
 struct DragGhost {
     label: SharedString,
+    theme: rv_ui_kit::theme::MonoTheme,
     icon: IconName,
 }
 
 impl Render for DragGhost {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme;
         div()
+            .bg(theme.bg_elev)
+            .border_1()
+            .border_color(theme.border_strong)
+            .rounded(px(theme.radius_sm))
+            .shadow_md()
+            .text_color(theme.fg)
+            .text_size(metrics::FONT_SIZE_SM)
+            .flex_row_dir(cx)
             .px_2()
             .py_1()
             .flex()
@@ -64,11 +71,7 @@ pub(super) struct GroupChrome {
 
 impl GroupChrome {
     pub(super) fn header_height(self) -> Pixels {
-        if self.drag_spacer || self.traffic {
-            TOP_DOCK_HEADER_HEIGHT
-        } else {
-            GROUP_HEADER_HEIGHT
-        }
+        GROUP_HEADER_HEIGHT
     }
 
     pub(super) fn split_child(
@@ -99,6 +102,7 @@ pub(crate) struct DockGroupView {
     _focus_watch: Subscription,
     body: Option<Entity<DockTabBody>>,
     context: TabContextMenu,
+    tabs_strip: HorizontalTabStripState,
     drop_preview: Option<DropZone>,
 }
 
@@ -133,6 +137,7 @@ impl DockGroupView {
             _focus_watch,
             body,
             context: TabContextMenu::new(cx),
+            tabs_strip: HorizontalTabStripState::new(),
             drop_preview: None,
         }
     }
@@ -361,67 +366,73 @@ impl DockGroupView {
     ) -> impl IntoElement + use<> {
         let state = self.state.clone();
         let zone = self.zone;
-        let height = self.chrome.header_height();
         let tab_count = tabs.len();
         let side_empty = matches!(zone, DockZoneId::Left | DockZoneId::Right) && tabs.is_empty();
         let panel = cx.entity();
-        div()
-            .id(self.element_id("header"))
-            .test_support()
-            .h(height)
+        tab_strip_bar(self.element_id("header"), theme, cx)
             .flex_shrink_0()
             .min_w_0()
             .overflow_hidden()
-            .flex_row_dir(cx)
-            .items_center()
             .justify_between()
             .gap_1()
             .px_1()
-            .bg(theme.bg_chrome)
-            .border_b(px(1.))
-            .border_color(theme.border.opacity(0.65))
-            .when(self.chrome.traffic, |this| this.pl(TRAFFIC_INSET))
+            .when(tabs.is_empty(), |this| {
+                this.on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, event: &gpui_kit::MouseDownEvent, window, cx| {
+                        this.show_add_context(event.position, window, cx);
+                        cx.stop_propagation();
+                    }),
+                )
+            })
+            .on_drag_move::<DockTabDragPayload>(cx.listener(
+                |this, event: &gpui_kit::DragMoveEvent<DockTabDragPayload>, _, cx| {
+                    let viewport = this.tabs_strip.scroll_handle().bounds();
+                    if viewport.contains(&event.event.position) {
+                        this.tabs_strip.edge_auto_scroll(
+                            event.event.position.x,
+                            viewport,
+                            this.state.read(cx).is_rtl(),
+                        );
+                        cx.notify();
+                    }
+                },
+            ))
             .on_drop(
                 cx.listener(move |group, payload: &DockTabDragPayload, _, cx| {
                     group.receive_drop(payload, DropZone::Strip { index: tab_count }, cx);
                 }),
             )
             .child(
-                tab_strip(self.element_id("tabs"), None)
-                    .when(!self.chrome.drag_spacer, |this| this.flex_1())
-                    .min_w(px(0.))
-                    .h_full()
-                    .flex_row_dir(cx)
-                    .items_center()
-                    .gap_1()
-                    .overflow_x_scroll()
-                    .children(tabs.iter().map(|tab| {
-                        tab_chip(
-                            tab,
-                            active,
-                            self.id.as_deref().expect("tabs belong to a group"),
-                            tabs.len() > 1,
-                            theme,
-                            state.clone(),
-                            panel.clone(),
-                            window,
-                            cx,
-                        )
-                    })),
-            )
-            .when(self.chrome.drag_spacer, |this| {
-                this.child(
-                    div()
-                        .id(self.element_id("drag-spacer"))
-                        .flex_1()
-                        .min_w(metrics::SPACE_4)
-                        .h_full()
-                        .window_control_area(WindowControlArea::Drag)
-                        .on_mouse_down(MouseButton::Left, titlebar_mouse_down)
-                        .on_mouse_down(MouseButton::Right, titlebar_mouse_down)
-                        .test_support(),
+                HorizontalTabStrip::new(
+                    self.element_id("tabs"),
+                    None,
+                    self.tabs_strip.clone(),
+                    *theme,
                 )
-            })
+                .on_background_right_click({
+                    let panel = panel.clone();
+                    move |event, window, cx| {
+                        panel.update(cx, |this, cx| {
+                            this.show_add_context(event.position, window, cx)
+                        });
+                        cx.stop_propagation();
+                    }
+                })
+                .children(tabs.iter().map(|tab| {
+                    tab_chip(
+                        tab,
+                        active,
+                        self.id.as_deref().expect("tabs belong to a group"),
+                        tabs.len() > 1,
+                        theme,
+                        state.clone(),
+                        panel.clone(),
+                        window,
+                        cx,
+                    )
+                })),
+            )
             .child(
                 div()
                     .id(self.element_id("actions"))
@@ -564,7 +575,6 @@ fn tab_chip(
         )
         .read(cx)
         .clone();
-    let show_close = selected || focus.contains_focused(window, cx);
     let bounds = Rc::new(Cell::new(Bounds::default()));
     strip_tab(
         SharedString::from(format!("dock-tab-{id}")),
@@ -583,8 +593,7 @@ fn tab_chip(
     .when(scroll_multiple, |this| this.flex_shrink_0())
     .max_w(TAB_MAX_W)
     .min_w(px(0.))
-    .ps(metrics::SPACE_8, cx)
-    .pe(metrics::SPACE_2, cx)
+    .px(metrics::SPACE_8)
     .on_key_down({
         let group_view = group_view.clone();
         let bounds = bounds.clone();
@@ -626,10 +635,12 @@ fn tab_chip(
         }
     })
     .on_drag(drag, {
+        let theme = *theme;
         let title = title.clone();
         move |_payload, _offset, _window, cx| {
             cx.new(|_| DragGhost {
                 label: title.clone().into(),
+                theme,
                 icon,
             })
         }
@@ -665,6 +676,8 @@ fn tab_chip(
     .when(dirty, |this| {
         this.child(
             div()
+                .id(SharedString::from(format!("dock-tab-dirty-{id}")))
+                .test_support()
                 .flex_shrink_0()
                 .size(metrics::ICON_SIZE_3XS)
                 .rounded_full()
@@ -672,34 +685,33 @@ fn tab_chip(
         )
     })
     .child({
-        let close = div().flex_shrink_0().child(
-            MonoButton::icon_only(
-                SharedString::from(format!("dock-tab-close-{id}")),
-                IconName::X,
-                state.read(cx).t("shell.dock.closeTab"),
-            )
-            .variant(MonoButtonVariant::Ghost)
-            .size(MonoButtonSize::Xs)
-            .build(theme, cx)
-            .on_click({
-                let state = state.clone();
-                let id = id.clone();
-                move |_event, _window, cx| {
-                    cx.stop_propagation();
-                    state.update(cx, |state, cx| state.request_close_dock_tab(id.clone(), cx));
-                    if state.read(cx).modal_open() {
-                        cx.defer(crate::app::focus_main_window);
-                    }
+        let close = MonoButton::icon_only(
+            SharedString::from(format!("dock-tab-close-{id}")),
+            IconName::X,
+            state.read(cx).t("shell.dock.closeTab"),
+        )
+        .variant(MonoButtonVariant::Ghost)
+        .size(MonoButtonSize::Xs)
+        .build_base(theme)
+        .on_click({
+            let state = state.clone();
+            let id = id.clone();
+            move |_event, _window, cx| {
+                cx.stop_propagation();
+                state.update(cx, |state, cx| state.request_close_dock_tab(id.clone(), cx));
+                if state.read(cx).modal_open() {
+                    cx.defer(crate::app::focus_main_window);
                 }
-            }),
-        );
-        if show_close {
-            close
-        } else {
-            close
-                .opacity(0.)
-                .group_hover(group, |style| style.opacity(1.))
-        }
+            }
+        });
+        strip_tab_overlay_close(
+            group,
+            selected,
+            focus.contains_focused(window, cx),
+            theme,
+            cx,
+            close,
+        )
     })
     .into_any_element()
 }

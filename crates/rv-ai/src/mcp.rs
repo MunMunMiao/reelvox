@@ -4,7 +4,7 @@
 //! transport is a small `reqwest` client that still satisfies
 //! `Transport<RoleClient>`.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -25,13 +25,15 @@ use rv_core::{
 };
 use rv_db::{LibraryDatabase, OptionalExtension};
 use rv_secrets::SecretStore;
-use serde::Deserialize;
 use serde_json::json;
 use serde_json::{Map, Value};
 use tokio::sync::{Notify, watch};
 use url::Url;
 
 use crate::error::{ServiceError, ServiceResult};
+use crate::mcp_import::{
+    is_valid_mcp_header_name, is_valid_mcp_header_value, parse_mcp_import_json,
+};
 use crate::oauth::{self, McpOAuthProvider};
 use crate::url_policy::{UrlProblem, mcp_url_problem};
 
@@ -181,11 +183,8 @@ impl Transport<RoleClient> for StreamableHttpTransport {
                 // cannot notify between the empty check and the wait.
                 let notified = shared.notify.notified();
                 tokio::pin!(notified);
-                if let Some(message) = shared
-                    .inbox
-                    .lock()
-                    .ok()
-                    .and_then(|mut inbox| inbox.pop_front())
+                if let Some(message) =
+                    crate::lock_unpoisoned(&shared.inbox, "MCP inbox").pop_front()
                 {
                     return Some(message);
                 }
@@ -202,11 +201,7 @@ impl Transport<RoleClient> for StreamableHttpTransport {
         async move {
             shared.closed.send_replace(true);
             shared.notify.notify_waiters();
-            let session = shared
-                .session_id
-                .lock()
-                .ok()
-                .and_then(|guard| guard.clone());
+            let session = crate::lock_unpoisoned(&shared.session_id, "MCP session id").clone();
             if let Some(session) = session {
                 let mut request = shared
                     .client
@@ -214,16 +209,14 @@ impl Transport<RoleClient> for StreamableHttpTransport {
                     .timeout(HTTP_TIMEOUT)
                     .headers(shared.headers.clone())
                     .header("mcp-session-id", session);
-                if let Some(version) = shared
-                    .protocol_version
-                    .lock()
-                    .ok()
-                    .and_then(|value| value.clone())
+                if let Some(version) =
+                    crate::lock_unpoisoned(&shared.protocol_version, "MCP protocol version").clone()
                 {
                     request = request.header("MCP-Protocol-Version", version);
                 }
                 if let Some(oauth) = &shared.oauth
-                    && let Some(token) = oauth.last_token.lock().expect("MCP access token").clone()
+                    && let Some(token) =
+                        crate::lock_unpoisoned(&oauth.last_token, "MCP access token").clone()
                 {
                     request = request.bearer_auth(token);
                 }
@@ -276,9 +269,8 @@ async fn post_message(
         .headers()
         .get("mcp-session-id")
         .and_then(|value| value.to_str().ok())
-        && let Ok(mut session) = shared.session_id.lock()
     {
-        *session = Some(received.to_owned());
+        *crate::lock_unpoisoned(&shared.session_id, "MCP session id") = Some(received.to_owned());
     }
     if message.get("method").and_then(Value::as_str) == Some("notifications/initialized") {
         start_session_stream(shared.clone());
@@ -335,13 +327,11 @@ fn session_headers(
     request: reqwest::RequestBuilder,
 ) -> reqwest::RequestBuilder {
     let mut request = request.headers(shared.headers.clone());
-    if let Ok(session) = shared.session_id.lock()
-        && let Some(session) = session.as_deref()
-    {
+    if let Some(session) = crate::lock_unpoisoned(&shared.session_id, "MCP session id").as_deref() {
         request = request.header("Mcp-Session-Id", session);
     }
-    if let Ok(version) = shared.protocol_version.lock()
-        && let Some(version) = version.as_deref()
+    if let Some(version) =
+        crate::lock_unpoisoned(&shared.protocol_version, "MCP protocol version").as_deref()
     {
         request = request.header("MCP-Protocol-Version", version);
     }
@@ -558,7 +548,7 @@ async fn send_http_request(
             .await
             .map_err(http_error)?
     {
-        *auth.last_token.lock().expect("MCP access token") = Some(new_token.clone());
+        *crate::lock_unpoisoned(&auth.last_token, "MCP access token") = Some(new_token.clone());
         return retry
             .bearer_auth(new_token)
             .send()
@@ -590,7 +580,8 @@ fn deliver_messages(shared: &HttpShared, messages: Vec<RxJsonRpcMessage<RoleClie
     for message in &messages {
         note_protocol_version(shared, message);
     }
-    if let Ok(mut inbox) = shared.inbox.lock() {
+    {
+        let mut inbox = crate::lock_unpoisoned(&shared.inbox, "MCP inbox");
         for message in messages {
             if inbox.len() >= MAX_INBOX_MESSAGES {
                 inbox.pop_front();
@@ -611,9 +602,8 @@ fn note_protocol_version(shared: &HttpShared, message: &RxJsonRpcMessage<RoleCli
     else {
         return;
     };
-    if let Ok(mut guard) = shared.protocol_version.lock() {
-        *guard = Some(version.to_owned());
-    }
+    *crate::lock_unpoisoned(&shared.protocol_version, "MCP protocol version") =
+        Some(version.to_owned());
 }
 
 async fn read_sse_response(
@@ -918,7 +908,7 @@ impl McpManager {
             });
             return Err(error);
         }
-        self.states.lock().expect("states").insert(
+        crate::lock_unpoisoned(&self.states, "states").insert(
             id,
             RecordedState {
                 state: if enabled {
@@ -933,10 +923,10 @@ impl McpManager {
     }
 
     pub fn update_server(&self, input: UpdateMcpServerInput) -> ServiceResult<McpServerSummary> {
-        let mut leases = self.leases.lock().expect("MCP leases");
+        let mut leases = crate::lock_unpoisoned(&self.leases, "MCP leases");
         let mut lease = leases
             .get(&input.id)
-            .map(|lease| lease.lock().expect("MCP lease"));
+            .map(|lease| crate::lock_unpoisoned(lease, "MCP lease"));
         let current = self.get_server(input.id)?;
         let next_name = input
             .name
@@ -1030,11 +1020,11 @@ impl McpManager {
 
     pub async fn delete_server(&self, id: i64) -> ServiceResult<()> {
         let connection = {
-            let mut leases = self.leases.lock().expect("MCP leases");
+            let mut leases = crate::lock_unpoisoned(&self.leases, "MCP leases");
             self.get_server(id)?;
             let mut lease = leases
                 .get(&id)
-                .map(|lease| lease.lock().expect("MCP lease"));
+                .map(|lease| crate::lock_unpoisoned(lease, "MCP lease"));
             self.db.with_transaction(|tx| {
                 rv_secrets::delete_namespace_on(tx, &format!("mcp:{id}"))?;
                 rv_secrets::delete_namespace_on(tx, &format!("mcp-oauth:{id}"))?;
@@ -1052,7 +1042,7 @@ impl McpManager {
                 scope_id: Arc::as_ptr(self.db.connection()) as usize,
                 server_id: id,
             });
-            self.states.lock().expect("states").remove(&id);
+            crate::lock_unpoisoned(&self.states, "states").remove(&id);
             self.take_connection(id)
         };
         Self::close_connection(connection).await;
@@ -1066,8 +1056,33 @@ impl McpManager {
         headers: Option<&BTreeMap<String, String>>,
         client_secret: Option<&str>,
     ) -> ServiceResult<()> {
-        let _leases = self.leases.lock().expect("MCP leases");
+        let _leases = crate::lock_unpoisoned(&self.leases, "MCP leases");
         self.get_server(id)?;
+        let clean_headers = if let Some(headers) = headers {
+            let mut clean = BTreeMap::new();
+            for (key, value) in headers {
+                let trimmed = key.trim();
+                if trimmed.is_empty() || value.is_empty() {
+                    continue;
+                }
+                if !is_valid_mcp_header_name(trimmed) {
+                    return Err(ServiceError::new(
+                        RpcErrorCode::InvalidArgument,
+                        format!("Invalid MCP header name \"{trimmed}\""),
+                    ));
+                }
+                if !is_valid_mcp_header_value(value) {
+                    return Err(ServiceError::new(
+                        RpcErrorCode::InvalidArgument,
+                        format!("Invalid MCP header value for \"{trimmed}\""),
+                    ));
+                }
+                clean.insert(trimmed.to_owned(), value.clone());
+            }
+            Some(clean)
+        } else {
+            None
+        };
         let ns = format!("mcp:{id}");
         if let Some(token) = token {
             if token.is_empty() {
@@ -1077,12 +1092,7 @@ impl McpManager {
             }
         }
         let mut next_header_names = None;
-        if let Some(headers) = headers {
-            let clean: BTreeMap<_, _> = headers
-                .iter()
-                .filter(|(key, value)| !key.trim().is_empty() && !value.is_empty())
-                .map(|(key, value)| (key.trim().to_owned(), value.clone()))
-                .collect();
+        if let Some(clean) = clean_headers {
             if clean.is_empty() {
                 self.secrets.delete_secret(&ns, "headers")?;
                 next_header_names = Some(Vec::new());
@@ -1132,7 +1142,7 @@ impl McpManager {
         id: i64,
         oauth: Option<watch::Sender<bool>>,
     ) -> ServiceResult<ConnectionAttempt> {
-        let mut leases = self.leases.lock().expect("MCP leases");
+        let mut leases = crate::lock_unpoisoned(&self.leases, "MCP leases");
         let server = self.get_server(id)?;
         if oauth.is_some() && server.auth_kind != McpAuthKind::Oauth {
             return Err(ServiceError::new(
@@ -1151,11 +1161,11 @@ impl McpManager {
         }
         self.oauth_cancel(id);
         if let Some(oauth) = oauth {
-            self.cancels.lock().expect("cancels").insert(id, oauth);
+            crate::lock_unpoisoned(&self.cancels, "cancels").insert(id, oauth);
         }
         let lease = Arc::new(Mutex::new(true));
         if let Some(previous) = leases.insert(id, lease.clone()) {
-            *previous.lock().expect("MCP lease") = false;
+            *crate::lock_unpoisoned(&previous, "MCP lease") = false;
         }
         let previous = self.take_connection(id);
         self.set_status(&server, McpConnectionState::Connecting, None);
@@ -1182,11 +1192,11 @@ impl McpManager {
 
     pub async fn disconnect(&self, id: i64) -> ServiceResult<McpServerStatus> {
         let (status, connection) = {
-            let mut leases = self.leases.lock().expect("MCP leases");
+            let mut leases = crate::lock_unpoisoned(&self.leases, "MCP leases");
             let server = self.get_server(id)?;
             self.oauth_cancel(id);
             if let Some(lease) = leases.remove(&id) {
-                *lease.lock().expect("MCP lease") = false;
+                *crate::lock_unpoisoned(&lease, "MCP lease") = false;
             }
             let connection = self.take_connection(id);
             (
@@ -1213,7 +1223,7 @@ impl McpManager {
             result = self.oauth_flow(&server, &flow_cancel, lease.clone()) => result,
         };
         {
-            let mut cancels = self.cancels.lock().expect("cancels");
+            let mut cancels = crate::lock_unpoisoned(&self.cancels, "cancels");
             if cancels
                 .get(&id)
                 .is_some_and(|current| current.same_channel(&tx))
@@ -1231,7 +1241,7 @@ impl McpManager {
         result: ServiceResult<(McpConnection, Vec<CachedTool>)>,
         oauth: bool,
     ) -> ServiceResult<McpServerStatus> {
-        let mut leases = self.leases.lock().expect("MCP leases");
+        let mut leases = crate::lock_unpoisoned(&self.leases, "MCP leases");
         if !leases
             .get(&id)
             .is_some_and(|current| Arc::ptr_eq(current, lease))
@@ -1252,15 +1262,13 @@ impl McpManager {
                 if oauth {
                     self.mark_secret(id)?;
                 }
-                self.connections
-                    .lock()
-                    .expect("connections")
+                crate::lock_unpoisoned(&self.connections, "connections")
                     .insert(id, ActiveConnection { connection, tools });
                 Ok(self.set_status(&server, McpConnectionState::Connected, None))
             }
             Err(error) => {
                 leases.remove(&id);
-                *lease.lock().expect("MCP lease") = false;
+                *crate::lock_unpoisoned(lease, "MCP lease") = false;
                 if !oauth && error.code == RpcErrorCode::McpAuthRequired {
                     return Ok(self.set_status(
                         &server,
@@ -1287,15 +1295,15 @@ impl McpManager {
     }
 
     pub fn oauth_cancel(&self, id: i64) {
-        if let Some(sender) = self.cancels.lock().expect("cancels").get(&id) {
+        if let Some(sender) = crate::lock_unpoisoned(&self.cancels, "cancels").get(&id) {
             sender.send_replace(true);
         }
     }
 
     pub fn statuses(&self) -> ServiceResult<Vec<McpServerStatus>> {
         let servers = self.list_servers()?;
-        let connections = self.connections.lock().expect("connections");
-        let states = self.states.lock().expect("states");
+        let connections = crate::lock_unpoisoned(&self.connections, "connections");
+        let states = crate::lock_unpoisoned(&self.states, "states");
         Ok(servers
             .into_iter()
             .map(|server| {
@@ -1333,7 +1341,7 @@ impl McpManager {
         } else {
             self.list_servers()?
         };
-        let connections = self.connections.lock().expect("connections");
+        let connections = crate::lock_unpoisoned(&self.connections, "connections");
         let mut out = Vec::new();
         for server in servers {
             let Some(conn) = connections.get(&server.id) else {
@@ -1356,7 +1364,7 @@ impl McpManager {
 
     pub fn build_agent_tools(&self) -> ServiceResult<Vec<DynamicTool>> {
         let servers = self.list_servers()?;
-        let connections = self.connections.lock().expect("connections");
+        let connections = crate::lock_unpoisoned(&self.connections, "connections");
         let mut tools = Vec::new();
         for server in servers {
             if !server.enabled {
@@ -1407,45 +1415,47 @@ impl McpManager {
     }
 
     pub fn import_servers_from_json(&self, raw: &str) -> ServiceResult<Vec<McpServerSummary>> {
-        let value: Value = serde_json::from_str(raw)
+        let import = parse_mcp_import_json(raw)
             .map_err(|error| ServiceError::new(RpcErrorCode::InvalidArgument, error.to_string()))?;
-        let mut created = Vec::new();
-        if let Some(servers) = value.get("mcpServers").and_then(Value::as_object) {
-            for (name, spec) in servers {
-                created.push(self.create_server(server_spec_input(name, spec)?)?);
+        let existing = self.list_servers()?;
+        let mut seen_names: HashSet<String> =
+            existing.iter().map(|item| item.name.clone()).collect();
+        let mut seen_prefixes: HashSet<String> = existing
+            .iter()
+            .map(|item| normalize_mcp_prefix(&item.name))
+            .collect();
+        for input in &import.servers {
+            let name = input.name.trim();
+            if !seen_names.insert(name.to_owned()) {
+                return Err(ServiceError::new(
+                    RpcErrorCode::AlreadyExists,
+                    format!("MCP server \"{name}\" already exists"),
+                ));
             }
-            return Ok(created);
+            let prefix = normalize_mcp_prefix(name);
+            if !seen_prefixes.insert(prefix.clone()) {
+                return Err(ServiceError::new(
+                    RpcErrorCode::AlreadyExists,
+                    format!("MCP server name \"{name}\" collides with prefix \"{prefix}\""),
+                ));
+            }
         }
-        let Some(list) = value.as_array() else {
-            return Err(ServiceError::new(
-                RpcErrorCode::InvalidArgument,
-                "MCP import JSON must contain mcpServers or an array of servers",
-            ));
-        };
-        for item in list {
-            let input = CreateMcpServerInput::deserialize(item).map_err(|error| {
-                ServiceError::new(RpcErrorCode::InvalidArgument, error.to_string())
-            })?;
+        let mut created = Vec::with_capacity(import.servers.len());
+        for input in import.servers {
             created.push(self.create_server(input)?);
         }
         Ok(created)
     }
 
     pub async fn dispose(&self) {
-        let ids: Vec<i64> = self
-            .cancels
-            .lock()
-            .expect("cancels")
+        let ids: Vec<i64> = crate::lock_unpoisoned(&self.cancels, "cancels")
             .keys()
             .copied()
             .collect();
         for id in ids {
             self.oauth_cancel(id);
         }
-        let ids: Vec<i64> = self
-            .leases
-            .lock()
-            .expect("MCP leases")
+        let ids: Vec<i64> = crate::lock_unpoisoned(&self.leases, "MCP leases")
             .keys()
             .copied()
             .collect();
@@ -1486,9 +1496,7 @@ impl McpManager {
     }
 
     fn take_connection(&self, id: i64) -> Option<McpConnection> {
-        self.connections
-            .lock()
-            .expect("connections")
+        crate::lock_unpoisoned(&self.connections, "connections")
             .remove(&id)
             .map(|active| active.connection)
     }
@@ -1499,7 +1507,7 @@ impl McpManager {
         lease: ConnectionLease,
     ) -> Result<(McpConnection, Vec<CachedTool>), ConnectError> {
         let headers = {
-            let current = lease.lock().expect("MCP lease");
+            let current = crate::lock_unpoisoned(&lease, "MCP lease");
             if !*current {
                 return Err(ServiceError::new(
                     RpcErrorCode::Conflict,
@@ -1631,17 +1639,14 @@ impl McpManager {
         state: McpConnectionState,
         last_error: Option<String>,
     ) -> McpServerStatus {
-        self.states.lock().expect("states").insert(
+        crate::lock_unpoisoned(&self.states, "states").insert(
             server.id,
             RecordedState {
                 state,
                 last_error: last_error.clone(),
             },
         );
-        let tool_count = self
-            .connections
-            .lock()
-            .expect("connections")
+        let tool_count = crate::lock_unpoisoned(&self.connections, "connections")
             .get(&server.id)
             .map(|conn| conn.tools.len() as i64)
             .unwrap_or(0);
@@ -1716,7 +1721,7 @@ impl OAuthTransportAuth {
     }
 
     async fn access_token(&self) -> ServiceResult<Option<String>> {
-        if !*self.lease.lock().expect("MCP lease") {
+        if !*crate::lock_unpoisoned(&self.lease, "MCP lease") {
             return Err(ServiceError::new(
                 RpcErrorCode::Conflict,
                 "MCP connection was superseded",
@@ -1749,7 +1754,7 @@ impl OAuthTransportAuth {
             Some(tokens.access_token)
         };
         if let Some(token) = &token {
-            *self.last_token.lock().expect("MCP access token") = Some(token.clone());
+            *crate::lock_unpoisoned(&self.last_token, "MCP access token") = Some(token.clone());
         }
         Ok(token)
     }
@@ -1868,101 +1873,6 @@ fn classify_init_error(error: rig_rmcp::rmcp::service::ClientInitializeError) ->
         };
     }
     http_error(error)
-}
-
-fn server_spec_input(name: &str, spec: &Value) -> ServiceResult<CreateMcpServerInput> {
-    let object = spec.as_object().ok_or_else(|| {
-        ServiceError::new(
-            RpcErrorCode::InvalidArgument,
-            format!("MCP server \"{name}\" must be an object"),
-        )
-    })?;
-    let url = object
-        .get("url")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_owned();
-    if url.is_empty() {
-        return Err(ServiceError::new(
-            RpcErrorCode::InvalidArgument,
-            format!("MCP server \"{name}\" requires a url"),
-        ));
-    }
-    let headers = object.get("headers").and_then(Value::as_object).map(|map| {
-        map.iter()
-            .filter_map(|(key, value)| value.as_str().map(|text| (key.clone(), text.to_owned())))
-            .collect::<BTreeMap<_, _>>()
-    });
-    let token = object
-        .get("token")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned);
-    let client_secret = object
-        .get("clientSecret")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned);
-    let client_id = object
-        .get("clientId")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned);
-    let auth_kind = match object.get("authKind").and_then(Value::as_str) {
-        Some(raw) => Some(parse_auth_name(raw).ok_or_else(|| {
-            ServiceError::new(
-                RpcErrorCode::InvalidArgument,
-                format!("MCP server \"{name}\" has unknown authKind \"{raw}\""),
-            )
-        })?),
-        None if token.is_some() => Some(McpAuthKind::Token),
-        None if headers.as_ref().is_some_and(|map| !map.is_empty()) => Some(McpAuthKind::Headers),
-        None => None,
-    };
-    let tool_policy = object
-        .get("toolPolicy")
-        .and_then(Value::as_object)
-        .map(|map| {
-            map.iter()
-                .filter_map(|(key, value)| value.as_bool().map(|enabled| (key.clone(), enabled)))
-                .collect::<BTreeMap<_, _>>()
-        });
-    let secret = if token.is_some()
-        || client_secret.is_some()
-        || headers.as_ref().is_some_and(|map| !map.is_empty())
-    {
-        Some(rv_core::McpSecretInput {
-            token,
-            headers,
-            client_secret,
-        })
-    } else {
-        None
-    };
-    Ok(CreateMcpServerInput {
-        name: name.to_owned(),
-        url,
-        enabled: object.get("enabled").and_then(Value::as_bool),
-        tool_policy,
-        auth_kind,
-        client_id,
-        allow_insecure_http: object.get("allowInsecureHttp").and_then(Value::as_bool),
-        secret,
-    })
-}
-
-fn parse_auth_name(raw: &str) -> Option<McpAuthKind> {
-    match raw.to_ascii_lowercase().as_str() {
-        "none" => Some(McpAuthKind::None),
-        "token" | "bearer" => Some(McpAuthKind::Token),
-        "headers" => Some(McpAuthKind::Headers),
-        "oauth" => Some(McpAuthKind::Oauth),
-        _ => None,
-    }
 }
 
 fn classify_tool_error(error: rig_rmcp::McpClientError) -> TransportError {

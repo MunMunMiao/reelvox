@@ -110,7 +110,7 @@ fi
   die "could not generate $VWORK/source24.wav with the system ffmpeg"
 
 # ---------------------------------------------------------------------------
-# 1. Transcode presets from docs/desktop-redesign.md section 6.4
+# 1. Built-in transcode presets (rv-media)
 # ---------------------------------------------------------------------------
 
 transcode_check() {

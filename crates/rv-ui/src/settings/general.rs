@@ -2,19 +2,18 @@
 
 use crate::state::WorkbenchState;
 use gpui_kit::assets::IconName;
-use gpui_kit::base::{LogicalStyledExt as _, Selectable, TestSupportExt};
-use gpui_kit::component::button::ButtonRounded;
-use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{
-    Sizable,
-    select::{Select, SelectItem},
-};
+use gpui_kit::base::{LogicalStyledExt as _, TestSupportExt};
+use gpui_kit::component::select::{Select, SelectItem};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, App, Entity, IntoElement, SharedString, Window, div, px};
+use gpui_kit::{
+    AnyElement, App, Entity, Focusable as _, IntoElement, SharedString, Window, div, px,
+};
 use rv_core::{
     CORE_COLUMN_IDS, ColumnId, OPTIONAL_COLUMN_IDS, SettingsPatch, StartupSettings, ThemePreference,
 };
 use rv_i18n::{column_label, t};
+use rv_ui_kit::components::MonoSwitch;
+use rv_ui_kit::components::MonoToggleChip;
 use rv_ui_kit::components::{
     FieldRow, InlineConfirm, MonoButton, MonoButtonSize, MonoButtonVariant, SectionHeader,
 };
@@ -112,7 +111,6 @@ pub(super) fn render_rows(
         ],
         settings_theme,
         &theme,
-        cx,
         move |pref, cx| theme_state.update(cx, |state, cx| state.set_theme(pref, cx)),
     );
     rows.push(
@@ -128,18 +126,43 @@ pub(super) fn render_rows(
             select.set_selected_value(&locale, window, cx)
         });
     }
-    let locale_body = div().w(LOCALE_SELECT_W).h(metrics::CONTROL_H_MD).child(
-        Select::new(&view.locale_select)
-            .id("settings-locale-trigger")
-            .small()
-            .h(metrics::CONTROL_H_MD)
-            .bg(theme.bg_subtle)
-            .border_1()
-            .border_color(theme.border)
-            .rounded(px(theme.radius_md))
-            .text_size(metrics::FONT_SIZE_SM)
-            .accessibility_label(text("settings.general.language")),
-    );
+    let locale_body = div()
+        .w(LOCALE_SELECT_W)
+        .h(metrics::CONTROL_H_LG)
+        .bg(if theme.is_dark {
+            theme.bg
+        } else {
+            theme.bg_elev
+        })
+        .rounded(px(theme.radius_md))
+        .hover(move |style| style.bg(theme.surface_menu_hover))
+        .child(
+            Select::new(&view.locale_select)
+                .id("settings-locale-trigger")
+                .appearance(false)
+                .h(metrics::CONTROL_H_LG)
+                .py(metrics::SPACE_0)
+                .px(metrics::SPACE_10)
+                .text_size(metrics::FONT_SIZE_MD)
+                .text_color(theme.fg)
+                .rounded(px(theme.radius_md))
+                .border_1()
+                .border_color(
+                    if view
+                        .locale_select
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(window)
+                        && window.last_input_was_keyboard()
+                    {
+                        theme.focus
+                    } else {
+                        theme.input_border
+                    },
+                )
+                .cursor_pointer()
+                .accessibility_label(text("settings.general.language")),
+        );
     view.reveal_row(&view.scroll, "language", rows.len());
     rows.push(
         FieldRow::new("language", text("settings.general.language"), theme)
@@ -182,7 +205,7 @@ pub(super) fn render_rows(
             .hint(Some(text("settings.general.restoreHint").into()))
             .highlighted(mark("restore"))
             .control(
-                Switch::new("settings-restore-workspace")
+                MonoSwitch::new("settings-restore-workspace", theme)
                     .checked(restore)
                     .accessibility_label(text("settings.general.restore"))
                     .on_click(move |checked, _window, cx| {
@@ -229,7 +252,7 @@ pub(super) fn render_rows(
             ids: &OPTIONAL_COLUMN_IDS,
             visible: &columns,
             locale,
-            highlighted: false,
+            highlighted: mark("columns"),
         },
         &theme,
         state.clone(),
@@ -242,7 +265,7 @@ pub(super) fn render_rows(
         FieldRow::new("settings-auto-size-columns-row", auto_label.clone(), theme)
             .highlighted(mark("columns"))
             .control(
-                Switch::new("settings-auto-size-columns")
+                MonoSwitch::new("settings-auto-size-columns", theme)
                     .checked(auto_size)
                     .accessibility_label(auto_label)
                     .on_click(move |checked, _window, cx| {
@@ -401,9 +424,7 @@ fn column_group(
         .border_b(px(1.))
         .border_color(theme.border)
         .when(highlighted, |this| {
-            this.bg(theme.accent_soft)
-                .border_1()
-                .border_color(theme.accent)
+            this.bg(theme.accent_soft).border_color(theme.accent)
         })
         .child(
             div()
@@ -419,26 +440,13 @@ fn column_group(
                 .children(ids.iter().copied().map(|column| {
                     let active = visible.contains(&column);
                     let state = state.clone();
-                    MonoButton::new(
+                    MonoToggleChip::new(
                         format!("settings-column-{}", column.as_str()),
                         column_label(locale, column).to_owned(),
                     )
-                    .variant(if active {
-                        MonoButtonVariant::Secondary
-                    } else {
-                        MonoButtonVariant::Ghost
-                    })
-                    .size(MonoButtonSize::Xs)
-                    .build(theme, cx)
-                    .rounded(ButtonRounded::Size(metrics::RADIUS_FULL))
-                    .when(!active, |this| this.border_1().border_color(theme.border))
-                    .when(active, |this| {
-                        this.bg(theme.bg_sel)
-                            .border_1()
-                            .border_color(theme.border_strong)
-                    })
                     .selected(active)
-                    .toggled(active)
+                    .size(MonoButtonSize::Xs)
+                    .build_base(theme)
                     .on_click(move |_event, _window, cx| {
                         state.update(cx, |state, cx| state.toggle_column(column, cx));
                     })

@@ -78,16 +78,8 @@ impl PlaybackCache {
         let Some(stamp) = FileStamp::read(path) else {
             return DecodedPcm::Miss(None);
         };
-        let key = PcmKey {
-            track_id,
-            stamp,
-            sample_rate: options.sample_rate,
-            channels: options.channels,
-            start_ms: options.start_ms,
-            duration_ms: options.duration_ms,
-            gain_db: options.replay_gain_db,
-            eq: options.eq_bands.clone(),
-            limit_peaks,
+        let Some(key) = PcmKey::try_from_options(track_id, stamp, options, limit_peaks) else {
+            return DecodedPcm::Miss(None);
         };
         let mut pcm = self.pcm();
         if let Some(index) = pcm.entries.iter().position(|entry| entry.key == key) {
@@ -186,6 +178,8 @@ impl PlaybackCache {
         })
     }
 
+    /// Trims legacy on-disk playback cache files so the combined disk + in-memory PCM usage stays
+    /// within the user's configured byte budget.
     fn trim_disk(&self, limit: u64) -> Result<u64, AudioCacheError> {
         let mut files = self.direct_cache_files()?;
         let mut total: u64 = files.iter().map(|(_, size)| *size).sum();
@@ -213,7 +207,7 @@ fn remove_cache_file(path: &Path) -> Result<(), AudioCacheError> {
     }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Eq, Hash)]
 struct FileStamp {
     path: PathBuf,
     size: u64,
@@ -235,17 +229,75 @@ impl FileStamp {
     }
 }
 
-#[derive(Debug, PartialEq)]
+fn canonical_f64(value: f64) -> Option<u64> {
+    if !value.is_finite() {
+        return None;
+    }
+    let normalized = if value == 0.0 { 0.0 } else { value };
+    Some(normalized.to_bits())
+}
+
+fn canonical_opt_f64(value: Option<f64>) -> Option<Option<u64>> {
+    match value {
+        Some(v) => canonical_f64(v).map(Some),
+        None => Some(None),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct CanonicalEqBand {
+    freq_hz: u64,
+    gain_db: u64,
+    q: Option<u64>,
+}
+
+impl CanonicalEqBand {
+    fn try_from_band(band: &EqBand) -> Option<Self> {
+        Some(Self {
+            freq_hz: canonical_f64(band.freq_hz)?,
+            gain_db: canonical_f64(band.gain_db)?,
+            q: canonical_opt_f64(band.q)?,
+        })
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
 struct PcmKey {
     track_id: Option<i64>,
     stamp: FileStamp,
     sample_rate: Option<u32>,
     channels: Option<u16>,
-    start_ms: Option<f64>,
-    duration_ms: Option<f64>,
-    gain_db: Option<f64>,
-    eq: Vec<EqBand>,
+    start_ms_bits: Option<u64>,
+    duration_ms_bits: Option<u64>,
+    gain_db_bits: Option<u64>,
+    eq: Vec<CanonicalEqBand>,
     limit_peaks: bool,
+}
+
+impl PcmKey {
+    fn try_from_options(
+        track_id: Option<i64>,
+        stamp: FileStamp,
+        options: &DecodeOptions,
+        limit_peaks: bool,
+    ) -> Option<Self> {
+        let eq = options
+            .eq_bands
+            .iter()
+            .map(CanonicalEqBand::try_from_band)
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self {
+            track_id,
+            stamp,
+            sample_rate: options.sample_rate,
+            channels: options.channels,
+            start_ms_bits: canonical_opt_f64(options.start_ms)?,
+            duration_ms_bits: canonical_opt_f64(options.duration_ms)?,
+            gain_db_bits: canonical_opt_f64(options.replay_gain_db)?,
+            eq,
+            limit_peaks,
+        })
+    }
 }
 
 #[derive(Debug, Default)]

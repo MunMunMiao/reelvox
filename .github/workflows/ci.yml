@@ -98,6 +98,9 @@ jobs:
           bash scripts/build-ffmpeg/tests/test-build-scripts.sh
           bash scripts/build-ffmpeg/tests/test-configure-stamp.sh
 
+      - name: Verify bundled license and FFmpeg resource parity
+        run: python3 licenses/check-bundle-resources.py
+
   lint:
     name: lint (${{ matrix.os }})
     needs: checks

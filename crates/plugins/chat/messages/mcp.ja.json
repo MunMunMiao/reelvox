@@ -82,6 +82,7 @@
   "mcp.form.oauth.clientSecret.placeholder": "任意",
   "mcp.import.error.objectRequired": "{field} には JSON オブジェクトを指定してください。",
   "mcp.import.error.headerNotString": "ヘッダー {name} には文字列を指定してください。",
+  "mcp.import.error.headerValueInvalid": "ヘッダー {name} に無効な制御文字が含まれています。",
   "mcp.import.error.toolPolicyNotBoolean": "toolPolicy.{name} には真偽値を指定してください。",
   "mcp.import.error.unknownAuthKind": "不明な authKind です。",
   "mcp.import.error.invalidJson": "無効な JSON",

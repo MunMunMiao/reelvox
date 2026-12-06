@@ -8,9 +8,7 @@
 use super::overlay_layer::OverlayLayerRegistry;
 use crate::theme::MonoTheme;
 use crate::theme::metrics;
-use gpui_kit::base::{
-    Disableable as _, LayoutDirection, LogicalStyledExt as _, TestSupportExt, TestTextExt,
-};
+use gpui_kit::base::{Disableable as _, LogicalStyledExt as _, TestSupportExt, TestTextExt};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::prelude::*;
@@ -28,6 +26,7 @@ pub fn compact_select<T: Copy + 'static>(
     theme: MonoTheme,
     on_select: impl Fn(T, &mut App) + 'static,
 ) -> impl IntoElement {
+    // GPUI's Popover mirrors logical anchors in RTL.
     compact_select_with_anchor(trigger, Anchor::TopLeft, options, theme, on_select)
 }
 
@@ -37,15 +36,9 @@ pub fn compact_select_end<T: Copy + 'static>(
     trigger: Button,
     options: Vec<(String, String, T, bool)>,
     theme: MonoTheme,
-    cx: &App,
     on_select: impl Fn(T, &mut App) + 'static,
 ) -> impl IntoElement {
-    let anchor = if LayoutDirection::global(cx).is_rtl() {
-        Anchor::TopLeft
-    } else {
-        Anchor::TopRight
-    };
-    compact_select_with_anchor(trigger, anchor, options, theme, on_select)
+    compact_select_with_anchor(trigger, Anchor::TopRight, options, theme, on_select)
 }
 
 fn compact_select_with_anchor<T: Copy + 'static>(
@@ -84,7 +77,7 @@ fn compact_select_with_anchor<T: Copy + 'static>(
                                 .cursor_pointer()
                                 .min_w(px(0.))
                                 .max_w(PICKER_ROW_MAX_W)
-                                .min_h(metrics::CONTROL_H_SM)
+                                .min_h(metrics::CONTROL_H_MD)
                                 .py(metrics::SPACE_2)
                                 .flex_row_dir(cx)
                                 .items_center()
@@ -104,4 +97,64 @@ fn compact_select_with_anchor<T: Copy + 'static>(
         .on_open_change(move |&open, window, cx| {
             OverlayLayerRegistry::set_dropdown_menu_open(window, menu_id.clone(), open, cx);
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{components::MonoButton, theme::apply_theme_to_gpui};
+    use gpui_kit::test::TestWindowExt;
+    use gpui_kit::{Context, Render, TestAppContext, Window, size};
+    use rv_core::{Locale, ThemePreference};
+
+    struct Picker(MonoTheme, bool);
+    impl Render for Picker {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let trigger = MonoButton::new("picker", "Pick").build(&self.0, cx);
+            let options = vec![("choice".into(), "A wider menu option".into(), 1, true)];
+            let picker = if self.1 {
+                compact_select_end(trigger, options, self.0, |_, _| {}).into_any_element()
+            } else {
+                compact_select(trigger, options, self.0, |_, _| {}).into_any_element()
+            };
+            div()
+                .size_full()
+                .p_4()
+                .flex()
+                .justify_center()
+                .items_start()
+                .child(picker)
+        }
+    }
+
+    #[gpui_kit::test]
+    fn picker_menu_aligns_with_both_logical_edges(cx: &mut TestAppContext) {
+        for locale in [Locale::EnUs, Locale::Ar] {
+            for end in [false, true] {
+                cx.update(|cx| {
+                    gpui_kit::init(cx);
+                    apply_theme_to_gpui(ThemePreference::Light, locale, false, cx);
+                });
+                let theme = MonoTheme::resolve(ThemePreference::Light, false);
+                let window = cx.open_window(size(px(600.), px(300.)), |_, _| Picker(theme, end));
+                cx.update_window(window.into(), |_, window, cx| {
+                    window.render_frame(cx);
+                    let trigger = window.find("picker").bounds();
+                    window.click("picker", cx);
+                    window.render_frame(cx);
+                    let option = window.find("choice").bounds();
+                    assert!(option.origin.y >= trigger.bottom());
+                    assert_eq!(option.size.height, metrics::CONTROL_H_MD);
+                    if (locale == Locale::Ar) != end {
+                        assert!(option.origin.x < trigger.origin.x);
+                        assert!(option.right() <= trigger.right());
+                    } else {
+                        assert!(option.origin.x >= trigger.origin.x);
+                        assert!(option.right() > trigger.right());
+                    }
+                })
+                .unwrap();
+            }
+        }
+    }
 }

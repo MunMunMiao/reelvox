@@ -1,4 +1,5 @@
 use super::*;
+use rv_ui_kit::components::MonoSwitch;
 use rv_ui_kit::components::{InlineConfirm, MonoButton, Panel};
 use rv_ui_kit::theme::metrics;
 
@@ -122,7 +123,7 @@ pub(super) fn preview(
                     ))
                 })
                 .child(
-                    Switch::new("skill-preview-enabled")
+                    MonoSwitch::new("skill-preview-enabled", *theme)
                         .checked(enabled)
                         .disabled(view.skills.mutation_pending)
                         .label(text(if enabled {
@@ -285,7 +286,6 @@ pub(super) fn preview(
                 ],
                 show_raw,
                 theme,
-                cx,
                 move |next_raw, cx| {
                     let _ = toggle_view.update(cx, |this, cx| {
                         this.skills.show_raw = next_raw;

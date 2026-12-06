@@ -103,9 +103,7 @@ impl OAuthRefreshFlight {
 
     fn bump_generation(&self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
-        if let Ok(mut guard) = self.completed.lock() {
-            *guard = None;
-        }
+        *crate::lock_unpoisoned(&self.completed, "OAuth completed refresh") = None;
     }
 }
 
@@ -117,7 +115,7 @@ fn flights_registry() -> &'static Mutex<HashMap<OAuthFlightKey, std::sync::Weak<
 }
 
 pub(crate) fn acquire_refresh_flight(key: OAuthFlightKey) -> Arc<OAuthRefreshFlight> {
-    let mut map = flights_registry().lock().expect("OAuth refresh flights");
+    let mut map = crate::lock_unpoisoned(flights_registry(), "OAuth refresh flights");
     map.retain(|_, weak| weak.strong_count() > 0);
     if let Some(existing) = map.get(&key).and_then(std::sync::Weak::upgrade) {
         return existing;
@@ -128,7 +126,7 @@ pub(crate) fn acquire_refresh_flight(key: OAuthFlightKey) -> Arc<OAuthRefreshFli
 }
 
 pub(crate) fn clear_refresh_flight(key: OAuthFlightKey) {
-    let mut map = flights_registry().lock().expect("OAuth refresh flights");
+    let mut map = crate::lock_unpoisoned(flights_registry(), "OAuth refresh flights");
     map.retain(|_, weak| weak.strong_count() > 0);
     if let Some(weak) = map.remove(&key)
         && let Some(active) = weak.upgrade()
@@ -139,7 +137,7 @@ pub(crate) fn clear_refresh_flight(key: OAuthFlightKey) {
 
 #[cfg(test)]
 pub(crate) fn has_live_refresh_flight(key: OAuthFlightKey) -> bool {
-    let mut map = flights_registry().lock().expect("OAuth refresh flights");
+    let mut map = crate::lock_unpoisoned(flights_registry(), "OAuth refresh flights");
     map.retain(|_, weak| weak.strong_count() > 0);
     map.get(&key).and_then(std::sync::Weak::upgrade).is_some()
 }
@@ -247,7 +245,7 @@ impl<'a> McpOAuthProvider<'a> {
         let lease = self
             .lease
             .as_ref()
-            .map(|lease| lease.lock().expect("OAuth lease"));
+            .map(|lease| crate::lock_unpoisoned(lease, "OAuth lease"));
         if lease.as_deref() == Some(&false) {
             return Err(oauth_failure(
                 "MCP configuration changed during authorization",
@@ -685,10 +683,8 @@ impl<'a> McpOAuthProvider<'a> {
         *self.pending_verifier.lock().await = Some(verifier);
         let state = random_state();
         *self.pending_state.lock().await = Some(state.clone());
-        if let Some(slot) = &self.expected_state
-            && let Ok(mut guard) = slot.lock()
-        {
-            *guard = Some(state.clone());
+        if let Some(slot) = &self.expected_state {
+            *crate::lock_unpoisoned(slot, "OAuth expected state") = Some(state.clone());
         }
         let mut url = validate_oauth_endpoint(&metadata.authorization_endpoint)?;
         url.query_pairs_mut()
@@ -764,12 +760,14 @@ impl<'a> McpOAuthProvider<'a> {
         // Single-flight deduplication: reuse the fresh result ONLY if another concurrent
         // caller completed a refresh for `refresh_token` while we waited on `flight.lock`
         // (`completed_epoch > arrival_epoch`), never serving stale results to sequential calls.
-        if let Ok(guard) = flight.completed.lock()
-            && let Some((completed_epoch, prev_refresh, fresh_tokens)) = guard.as_ref()
-            && *completed_epoch > arrival_epoch
-            && prev_refresh == refresh_token
         {
-            return Ok(fresh_tokens.clone());
+            let guard = crate::lock_unpoisoned(&flight.completed, "OAuth completed refresh");
+            if let Some((completed_epoch, prev_refresh, fresh_tokens)) = guard.as_ref()
+                && *completed_epoch > arrival_epoch
+                && prev_refresh == refresh_token
+            {
+                return Ok(fresh_tokens.clone());
+            }
         }
         if let Some(stored) = self.stored_tokens()?
             && !token_expired(&stored)
@@ -810,9 +808,8 @@ impl<'a> McpOAuthProvider<'a> {
         }
         self.save_tokens_internal(&tokens)?;
         let next_epoch = flight.generation.fetch_add(1, Ordering::AcqRel) + 1;
-        if let Ok(mut guard) = flight.completed.lock() {
-            *guard = Some((next_epoch, refresh_token.to_owned(), tokens.clone()));
-        }
+        *crate::lock_unpoisoned(&flight.completed, "OAuth completed refresh") =
+            Some((next_epoch, refresh_token.to_owned(), tokens.clone()));
         Ok(tokens)
     }
 
@@ -883,7 +880,7 @@ impl<'a> McpOAuthProvider<'a> {
         resource_metadata_url: Option<String>,
         scope: Option<String>,
     ) {
-        *self.discovery.lock().expect("OAuth discovery") = Some(OAuthDiscovery {
+        *crate::lock_unpoisoned(&self.discovery, "OAuth discovery") = Some(OAuthDiscovery {
             binding: OAuthBinding {
                 issuer: auth.issuer.clone(),
                 mcp_endpoint: endpoint.to_string(),
@@ -896,17 +893,13 @@ impl<'a> McpOAuthProvider<'a> {
     }
 
     pub(crate) fn discovered_binding(&self) -> Option<OAuthBinding> {
-        self.discovery
-            .lock()
-            .expect("OAuth discovery")
+        crate::lock_unpoisoned(&self.discovery, "OAuth discovery")
             .as_ref()
             .map(|data| data.binding.clone())
     }
 
     fn requested_scope(&self) -> Option<String> {
-        self.discovery
-            .lock()
-            .expect("OAuth discovery")
+        crate::lock_unpoisoned(&self.discovery, "OAuth discovery")
             .as_ref()
             .and_then(|data| data.scope.clone())
     }
@@ -1186,7 +1179,7 @@ async fn read_callback(
         len += read;
     }
     let request = String::from_utf8_lossy(&buf[..len]);
-    let expected = expected.lock().ok().and_then(|guard| guard.clone());
+    let expected = crate::lock_unpoisoned(&expected, "OAuth expected state").clone();
     let (status, body, outcome) = handle_callback_request(&request, expected.as_deref());
     let reason = reqwest::StatusCode::from_u16(status)
         .ok()

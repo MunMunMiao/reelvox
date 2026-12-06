@@ -1,0 +1,515 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <title>05 设置中心与弹窗系统 — Reelvox Design System</title>
+  <link rel="stylesheet" href="tokens.css">
+  <script src="shell.js"></script>
+  <style>
+    .settings-shell {
+      display: grid;
+      grid-template-columns: var(--settings-sidebar-w) 1fr;
+      width: 100%;
+      max-width: var(--settings-w);
+      height: var(--settings-h);
+      margin: 0 auto;
+      background: var(--bg-elev);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-lg);
+      box-shadow: 0 20px 54px var(--shadow-deep);
+      overflow: hidden;
+    }
+    .settings-sidebar {
+      background: var(--bg-panel);
+      border-inline-end: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      padding: 12px 10px;
+      gap: 4px;
+      overflow-y: auto;
+    }
+    .settings-main {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      min-height: 0;
+      background: var(--bg-elev);
+    }
+    .settings-header {
+      height: var(--settings-header-h);
+      padding-inline: 20px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-shrink: 0;
+    }
+    .settings-scroll {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 20px 24px 28px;
+    }
+    .settings-page[hidden] { display: none !important; }
+
+    .master-detail {
+      display: grid;
+      grid-template-columns: 224px 1fr;
+      gap: 16px;
+      min-height: 460px;
+    }
+    .master-list {
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      background: var(--bg-panel);
+      padding: 6px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .master-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 8px 10px;
+      border-radius: var(--radius-sm);
+      border: 1px solid transparent;
+      background: transparent;
+      cursor: pointer;
+      text-align: start;
+      width: 100%;
+    }
+    .master-row:hover { background: var(--bg-hover); }
+    .master-row.active { background: var(--bg-sel); border-color: var(--accent-border); }
+
+    /* Always-Dark Image Viewer Preview */
+    .viewer-preview {
+      background: var(--viewer-backdrop);
+      color: var(--viewer-fg);
+      border: 1px solid #2a2a30;
+      border-radius: var(--radius-lg);
+      overflow: hidden;
+    }
+    .viewer-bar {
+      height: 40px;
+      background: var(--viewer-surface);
+      border-bottom: 1px solid #262730;
+      padding-inline: 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+    }
+    .viewer-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      height: 26px;
+      padding-inline: 8px;
+      border-radius: 6px;
+      border: 0;
+      background: transparent;
+      color: #f5f5f7;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .viewer-btn:hover { background: var(--viewer-control-hover); }
+    .viewer-btn:active { background: var(--viewer-control-active); }
+
+    @media (max-width: 860px) {
+      .settings-shell { grid-template-columns: 1fr; height: auto; }
+      .master-detail { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <div id="doc-header"></div>
+
+  <main class="doc-main">
+    <div class="doc-hero">
+      <div>
+        <div class="doc-kicker">05 · Settings Dialog (1040×700) &amp; System Overlays</div>
+        <h1 class="doc-h1">设置中心全 7 页与核心弹窗规范</h1>
+        <p class="doc-lead">
+          1040×700 固定桌面尺寸，左侧 216px <span class="doc-code">NavTabs</span> 导航配 32px <span class="doc-code">MonoInput::Lg</span> 搜索框，顶部 44px <span class="doc-code">MonoBreadcrumb</span>。点击左侧导航即可在全部 7 个真实设置页间切换。
+        </p>
+      </div>
+      <div class="doc-row">
+        <span class="rv-badge neutral mono">1040 × 700</span>
+        <span class="rv-badge neutral mono">Sidebar 216px</span>
+        <span class="rv-badge neutral mono">Header 44px</span>
+      </div>
+    </div>
+
+    <!-- Interactive 1040×700 Settings Shell -->
+    <section class="doc-section">
+      <div class="settings-shell" role="region" aria-label="设置弹窗交互原型">
+        <!-- Left 216px Sidebar -->
+        <aside class="settings-sidebar" aria-label="设置分类">
+          <div class="rv-input-wrap lg" style="margin-bottom:6px">
+            <span class="rv-input-icon" data-rv-icon="search" data-size="14"></span>
+            <input id="settings-filter" type="text" placeholder="搜索设置…">
+          </div>
+
+          <div class="rv-nav-group-label">应用偏好</div>
+          <button class="rv-nav-item" type="button" data-page="general" aria-selected="false"><span data-rv-icon="settings" data-size="14"></span><span>通用</span></button>
+          <button class="rv-nav-item" type="button" data-page="playback" aria-selected="true"><span data-rv-icon="volume-2" data-size="14"></span><span>播放</span></button>
+          <button class="rv-nav-item" type="button" data-page="about" aria-selected="false"><span data-rv-icon="info" data-size="14"></span><span>关于与诊断</span></button>
+
+          <div class="rv-nav-group-label">AI 聊天</div>
+          <button class="rv-nav-item" type="button" data-page="providers" aria-selected="false"><span data-rv-icon="server" data-size="14"></span><span>供应商</span></button>
+          <button class="rv-nav-item" type="button" data-page="skills" aria-selected="false"><span data-rv-icon="zap" data-size="14"></span><span>技能</span></button>
+          <button class="rv-nav-item" type="button" data-page="mcp" aria-selected="false"><span data-rv-icon="plug" data-size="14"></span><span>MCP</span></button>
+
+          <div class="rv-nav-group-label">歌词</div>
+          <button class="rv-nav-item" type="button" data-page="lyrics" aria-selected="false"><span data-rv-icon="file-text" data-size="14"></span><span>歌词</span></button>
+        </aside>
+
+        <!-- Right Detail Pane -->
+        <div class="settings-main">
+          <div class="settings-header">
+            <nav class="rv-breadcrumb" aria-label="设置面包屑">
+              <span class="rv-breadcrumb-link">设置</span>
+              <span class="rv-breadcrumb-sep" data-rv-icon="chevron-right" data-size="12"></span>
+              <span id="settings-crumb" class="rv-breadcrumb-current">播放</span>
+            </nav>
+            <button class="rv-btn ghost xs icon-only" type="button" aria-label="关闭设置"><span data-rv-icon="x" data-size="13"></span></button>
+          </div>
+
+          <div class="settings-scroll">
+            <!-- Page 1: General -->
+            <div id="sp-general" class="settings-page" hidden>
+              <h3 class="rv-section-header">外观与语言</h3>
+              <div class="rv-field-row">
+                <div class="rv-field-meta">
+                  <div class="rv-field-title">外观主题</div>
+                  <div class="rv-field-hint">实时切换 Amber Warm-Neutral 浅色、深色或跟随系统偏好。</div>
+                </div>
+                <div class="rv-segmented sm" role="tablist" data-auto="true">
+                  <button role="tab" aria-selected="true">跟随系统</button>
+                  <button role="tab" aria-selected="false">浅色</button>
+                  <button role="tab" aria-selected="false">深色</button>
+                </div>
+              </div>
+              <div class="rv-field-row">
+                <div class="rv-field-meta">
+                  <div class="rv-field-title">界面语言</div>
+                  <div class="rv-field-hint">内置 10 种编译期多语言目录（含阿拉伯语 RTL 镜像）。</div>
+                </div>
+                <button class="rv-select-trigger" type="button">
+                  <span>简体中文 (zh-Hans)</span><span data-rv-icon="chevron-down" data-size="13"></span>
+                </button>
+              </div>
+              <div class="rv-field-row">
+                <div class="rv-field-meta">
+                  <div class="rv-field-title">启动时恢复上次打开的工作列表</div>
+                  <div class="rv-field-hint">重新打开应用时自动恢复标签顺序与当前激活列表。</div>
+                </div>
+                <button class="rv-switch" type="button" role="switch" aria-checked="true" data-auto="true"><span class="rv-switch-track"><span class="rv-switch-thumb"></span></span></button>
+              </div>
+
+              <h3 class="rv-section-header mt-16">曲目表默认可见列</h3>
+              <p class="doc-note" style="margin-bottom:10px">使用 <span class="doc-code">MonoToggleChip</span> 统一多选开关，点击切换显示状态：</p>
+              <div class="doc-row">
+                <button class="rv-chip" type="button" aria-pressed="true" data-auto="true">曲名</button>
+                <button class="rv-chip" type="button" aria-pressed="true" data-auto="true">艺术家</button>
+                <button class="rv-chip" type="button" aria-pressed="true" data-auto="true">专辑</button>
+                <button class="rv-chip" type="button" aria-pressed="true" data-auto="true">格式</button>
+                <button class="rv-chip" type="button" aria-pressed="true" data-auto="true">标签状态</button>
+                <button class="rv-chip" type="button" aria-pressed="true" data-auto="true">时长</button>
+                <button class="rv-chip" type="button" aria-pressed="false" data-auto="true">采样率</button>
+                <button class="rv-chip" type="button" aria-pressed="false" data-auto="true">比特率</button>
+                <button class="rv-chip" type="button" aria-pressed="false" data-auto="true">年份</button>
+              </div>
+            </div>
+
+            <!-- Page 2: Playback (Default Active — mirrors the exact fixed layout!) -->
+            <div id="sp-playback" class="settings-page">
+              <h3 class="rv-section-header">音频与播放顺序</h3>
+              <div class="rv-field-row">
+                <div class="rv-field-meta">
+                  <div class="rv-field-title">默认播放模式</div>
+                  <div class="rv-field-hint">控制当前曲目播完后的切歌顺序。</div>
+                </div>
+                <div class="rv-segmented sm" role="tablist" data-auto="true" aria-label="默认播放模式">
+                  <button role="tab" aria-selected="true">顺序播放</button>
+                  <button role="tab" aria-selected="false">列表循环</button>
+                  <button role="tab" aria-selected="false">单曲循环</button>
+                  <button role="tab" aria-selected="false">随机</button>
+                  <button role="tab" aria-selected="false">无重复洗牌</button>
+                </div>
+              </div>
+
+              <div class="rv-field-row">
+                <div class="rv-field-meta">
+                  <div class="rv-field-title">默认音量</div>
+                  <div class="rv-field-hint">开始播放时使用；本次会话中播放器仍可调整。</div>
+                </div>
+                <div class="flex items-center gap-10">
+                  <div class="rv-slider always-thumb" style="width:196px">
+                    <input type="range" min="0" max="100" value="100" data-output="sp-vol-val" aria-label="默认音量">
+                    <div class="rv-slider-track">
+                      <div class="rv-slider-fill"></div>
+                      <div class="rv-slider-thumb"></div>
+                    </div>
+                  </div>
+                  <span id="sp-vol-val" class="mono" style="font-size:12px;color:var(--fg-2);min-width:38px;text-align:end">100%</span>
+                </div>
+              </div>
+
+              <div class="rv-field-row">
+                <div class="rv-field-meta">
+                  <div class="rv-field-title">为内置解码器无法播放的格式启用转码回退</div>
+                  <div class="rv-field-hint">APE、WavPack 等格式会通过 FFmpeg 解码到播放缓存，而不是直接失败。</div>
+                </div>
+                <button class="rv-switch" type="button" role="switch" aria-checked="true" data-auto="true" aria-label="转码回退">
+                  <span class="rv-switch-track"><span class="rv-switch-thumb"></span></span>
+                </button>
+              </div>
+
+              <h3 class="rv-section-header mt-16">播放缓存</h3>
+              <div class="rv-field-row">
+                <div class="rv-field-meta">
+                  <div class="rv-field-title">缓存上限</div>
+                  <div class="rv-field-hint">用于临时解码试听文件的最大磁盘空间；超出时自动清理最旧缓存。</div>
+                </div>
+                <div class="rv-segmented sm" role="tablist" data-auto="true" aria-label="缓存上限">
+                  <button role="tab" aria-selected="true">512 MB</button>
+                  <button role="tab" aria-selected="false">1 GB</button>
+                  <button role="tab" aria-selected="false">2 GB</button>
+                  <button role="tab" aria-selected="false">5 GB</button>
+                  <button role="tab" aria-selected="false">无限制</button>
+                </div>
+              </div>
+
+              <div class="rv-panel mt-12">
+                <div class="flex-col gap-4" style="font-size:12px;color:var(--fg-2)">
+                  <div>大小：<strong class="mono" style="color:var(--fg)">148.2 MB</strong></div>
+                  <div>文件：<span class="mono">14</span></div>
+                  <div>上限：<span class="mono">512.0 MB</span></div>
+                </div>
+                <div class="rv-progress sm mt-12"><div class="rv-progress-bar" style="width:29%"></div></div>
+                <div class="mono mt-8" style="font-size:11px;color:var(--fg-3)">封面缓存：5.1 MB · 23 项</div>
+              </div>
+
+              <div class="doc-row mt-12">
+                <button class="rv-btn secondary sm" type="button" onclick="window.rvToast('已清除播放缓存')">清除缓存</button>
+                <button class="rv-btn secondary sm" type="button" onclick="window.rvToast('已清除封面缓存')">清除封面缓存</button>
+              </div>
+            </div>
+
+            <!-- Page 3: About & Diagnostics -->
+            <div id="sp-about" class="settings-page" hidden>
+              <div class="flex items-center gap-16" style="padding-bottom:16px;border-bottom:1px solid var(--border)">
+                <div style="width:64px;height:64px" data-rv-brand="app-icon"></div>
+                <div>
+                  <div style="font-size:20px;font-weight:650">Reelvox</div>
+                  <div class="doc-note">纯 Rust 原生桌面音频曲库管理、标签编辑、无损播放、批量转码与 AI 助手。</div>
+                  <div class="doc-row mt-8">
+                    <span class="rv-badge ok mono">v0.9.0</span>
+                    <span class="rv-badge neutral mono">GPUI · TagLib 2.3.2 · FFmpeg LGPL</span>
+                  </div>
+                </div>
+              </div>
+              <div class="rv-panel mt-16">
+                <div class="rv-field-row">
+                  <div class="rv-field-meta"><div class="rv-field-title">数据目录</div><div class="rv-field-hint mono">~/Library/Application Support/reelvox</div></div>
+                  <button class="rv-btn secondary xs" type="button">在访达中显示</button>
+                </div>
+                <div class="rv-field-row">
+                  <div class="rv-field-meta"><div class="rv-field-title">导出脱敏诊断包</div><div class="rv-field-hint">自动剔除所有 API Key、OAuth Token 与用户隐私路径。</div></div>
+                  <button class="rv-btn primary xs" type="button" onclick="window.rvToast('已导出脱敏诊断包')">导出 ZIP</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Page 4: Providers -->
+            <div id="sp-providers" class="settings-page" hidden>
+              <div class="flex items-center justify-between" style="margin-bottom:12px">
+                <h3 class="rv-section-header" style="margin:0;padding:0">模型供应商</h3>
+                <button class="rv-btn primary sm" type="button"><span data-rv-icon="plus" data-size="13"></span><span>添加供应商</span></button>
+              </div>
+              <div class="master-detail">
+                <div class="master-list">
+                  <button class="master-row active" type="button">
+                    <div><div style="font-weight:600;font-size:13px">OpenAI</div><div class="mono" style="font-size:11px;color:var(--fg-3)">gpt-5.2</div></div>
+                    <span class="rv-badge ok">默认</span>
+                  </button>
+                  <button class="master-row" type="button">
+                    <div><div style="font-weight:500;font-size:13px">Anthropic</div><div class="mono" style="font-size:11px;color:var(--fg-3)">claude-sonnet-4</div></div>
+                    <span class="rv-badge cue">Messages</span>
+                  </button>
+                  <button class="master-row" type="button">
+                    <div><div style="font-weight:500;font-size:13px">Local Ollama</div><div class="mono" style="font-size:11px;color:var(--fg-3)">localhost:11434</div></div>
+                    <span class="rv-badge neutral">本地</span>
+                  </button>
+                </div>
+                <div class="rv-panel flex-col gap-12">
+                  <div class="flex items-center justify-between">
+                    <strong style="font-size:14px">OpenAI</strong>
+                    <span class="rv-badge cue">Responses API</span>
+                  </div>
+                  <div>
+                    <label class="rv-field-label">Base URL</label>
+                    <div class="rv-input-wrap lg"><input type="text" value="https://api.openai.com/v1" class="mono"></div>
+                  </div>
+                  <div>
+                    <label class="rv-field-label">API Key（加密保存至系统钥匙串）</label>
+                    <div class="rv-input-wrap lg"><input type="password" value="sk-proj-xxxxxxxxxxxx"></div>
+                  </div>
+                  <div class="flex gap-8">
+                    <button class="rv-btn secondary sm" type="button">测试连接</button>
+                    <button class="rv-btn primary sm" type="button" onclick="window.rvToast('供应商配置已保存')">保存</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Page 5: Skills (Aligned 32px Toolbar!) -->
+            <div id="sp-skills" class="settings-page" hidden>
+              <div class="flex items-center gap-8" style="margin-bottom:14px">
+                <div class="rv-input-wrap lg" style="flex:1">
+                  <span class="rv-input-icon" data-rv-icon="search" data-size="14"></span>
+                  <input type="text" placeholder="搜索内置或自定义技能…">
+                </div>
+                <div class="rv-segmented md" role="tablist" data-auto="true">
+                  <button role="tab" aria-selected="true">全部</button>
+                  <button role="tab" aria-selected="false">内置</button>
+                  <button role="tab" aria-selected="false">用户</button>
+                </div>
+                <button class="rv-btn primary md" type="button"><span data-rv-icon="plus" data-size="13"></span><span>新建技能</span></button>
+              </div>
+              <div class="rv-panel flex-col gap-8">
+                <div class="rv-field-row">
+                  <div class="rv-field-meta"><div class="rv-field-title">music-tag-cleanup <span class="rv-badge neutral">内置</span></div><div class="rv-field-hint">规范化标题括号、艺术家分隔符与专辑年份。</div></div>
+                  <button class="rv-switch" type="button" role="switch" aria-checked="true" data-auto="true"><span class="rv-switch-track"><span class="rv-switch-thumb"></span></span></button>
+                </div>
+                <div class="rv-field-row">
+                  <div class="rv-field-meta"><div class="rv-field-title">classical-composer-sort <span class="rv-badge ok">用户</span></div><div class="rv-field-hint">自动按作曲家、作品号 (Op./BWV) 与指挥整理古典曲目。</div></div>
+                  <button class="rv-switch" type="button" role="switch" aria-checked="true" data-auto="true"><span class="rv-switch-track"><span class="rv-switch-thumb"></span></span></button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Page 6: MCP -->
+            <div id="sp-mcp" class="settings-page" hidden>
+              <div class="flex items-center justify-between" style="margin-bottom:12px">
+                <h3 class="rv-section-header" style="margin:0;padding:0">远程 MCP 服务器</h3>
+                <div class="flex gap-8">
+                  <button class="rv-btn secondary sm" type="button">导入 JSON</button>
+                  <button class="rv-btn primary sm" type="button"><span data-rv-icon="plus" data-size="13"></span><span>添加服务器</span></button>
+                </div>
+              </div>
+              <div class="rv-panel">
+                <div class="rv-field-row">
+                  <div class="rv-field-meta">
+                    <div class="rv-field-title">MusicBrainz Bridge <span class="rv-badge ok"><span class="rv-dot"></span>已连接</span></div>
+                    <div class="rv-field-hint mono">https://mcp.musicbrainz.local/stream · Streamable HTTP · 8 个工具</div>
+                  </div>
+                  <button class="rv-switch" type="button" role="switch" aria-checked="true" data-auto="true"><span class="rv-switch-track"><span class="rv-switch-thumb"></span></span></button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Page 7: Lyrics -->
+            <div id="sp-lyrics" class="settings-page" hidden>
+              <h3 class="rv-section-header">歌词读取与匹配</h3>
+              <div class="rv-field-row">
+                <div class="rv-field-meta"><div class="rv-field-title">优先读取音频内嵌歌词 (SYLT / USLT)</div><div class="rv-field-hint">找不到内嵌歌词时自动回退至同目录同名 .lrc 文件。</div></div>
+                <button class="rv-switch" type="button" role="switch" aria-checked="true" data-auto="true"><span class="rv-switch-track"><span class="rv-switch-thumb"></span></span></button>
+              </div>
+              <div class="rv-field-row">
+                <div class="rv-field-meta"><div class="rv-field-title">歌词高亮滚屏模式</div><div class="rv-field-hint">同步歌词播放时自动居中当前唱句。</div></div>
+                <div class="rv-segmented sm" role="tablist" data-auto="true">
+                  <button role="tab" aria-selected="true">居中跟随</button>
+                  <button role="tab" aria-selected="false">柔和滚动</button>
+                  <button role="tab" aria-selected="false">手动</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Other System Overlays: Always-Dark Image Viewer & Import Path Dialog -->
+    <section class="doc-section">
+      <div class="doc-section-head">
+        <h2 class="doc-h2">5.2 独立媒体查看器（Always-Dark）与导入弹窗</h2>
+        <span class="doc-source">viewer_backdrop (#08090c) · viewer_surface (#121216)</span>
+      </div>
+      <div class="doc-grid cols-2">
+        <div class="viewer-preview">
+          <div class="viewer-bar">
+            <span style="font-weight:500">十一月的萧邦 — 封面原图 (1400×1400)</span>
+            <div class="flex items-center gap-4">
+              <button class="viewer-btn mono" type="button">100%</button>
+              <button class="viewer-btn" type="button" aria-label="旋转"><span data-rv-icon="rotate-cw" data-size="13"></span></button>
+              <button class="viewer-btn" type="button" aria-label="保存"><span data-rv-icon="download" data-size="13"></span></button>
+              <button class="viewer-btn" type="button" aria-label="关闭"><span data-rv-icon="x" data-size="13"></span></button>
+            </div>
+          </div>
+          <div style="height:220px;display:flex;align-items:center;justify-content:center;padding:18px">
+            <div class="rv-cover rv-cover-art-1" style="width:176px;height:176px;border-color:#262730;border-radius:8px">
+              <div style="width:68px;height:68px" data-rv-brand="mark" data-spin="false"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="doc-card flex-col justify-between gap-12">
+          <div>
+            <div class="doc-h3">导入目录弹窗（ImportPathDialog）</div>
+            <p class="doc-note">当系统文件选择器不可用或需要手动输入绝对路径时展示，使用 32px <span class="doc-code">MonoInput::Lg</span> 与标准弹窗底栏。</p>
+            <div class="mt-12">
+              <label class="rv-field-label">本地音乐文件夹绝对路径</label>
+              <div class="rv-input-wrap lg">
+                <span class="rv-input-icon" data-rv-icon="folder" data-size="14"></span>
+                <input type="text" value="/Users/music/Lossless-FLAC" class="mono">
+              </div>
+            </div>
+          </div>
+          <div class="flex items-center justify-between" style="padding-top:12px;border-top:1px solid var(--border)">
+            <span class="rv-badge neutral">递归扫描 · 跳过隐藏文件</span>
+            <div class="flex gap-8">
+              <button class="rv-btn secondary sm" type="button">取消</button>
+              <button class="rv-btn primary sm" type="button" onclick="window.rvToast('开始扫描目录')">导入并扫描</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    document.addEventListener("DOMContentLoaded", () => {
+      const TITLES = {
+        general: "通用", playback: "播放", about: "关于与诊断",
+        providers: "供应商", skills: "技能", mcp: "MCP", lyrics: "歌词"
+      };
+      const navItems = document.querySelectorAll(".settings-sidebar .rv-nav-item");
+      const pages = document.querySelectorAll(".settings-page");
+      const crumb = document.getElementById("settings-crumb");
+
+      navItems.forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const key = btn.dataset.page;
+          navItems.forEach((b) => b.setAttribute("aria-selected", String(b === btn)));
+          pages.forEach((p) => { p.hidden = p.id !== "sp-" + key; });
+          crumb.textContent = TITLES[key] || key;
+        });
+      });
+
+      document.getElementById("settings-filter").addEventListener("input", (e) => {
+        const q = e.target.value.trim().toLowerCase();
+        navItems.forEach((btn) => {
+          const match = !q || btn.textContent.toLowerCase().includes(q);
+          btn.style.display = match ? "" : "none";
+        });
+      });
+    });
+  </script>
+</body>
+</html>

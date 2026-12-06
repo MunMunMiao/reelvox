@@ -1,5 +1,6 @@
 //! Loaded-track layout and the common-fields grid.
 use rv_ui_kit::components::{CoverSize, MonoButton, cover_placeholder};
+use rv_ui_kit::components::{MonoInput, MonoInputSize};
 
 use super::*;
 use crate::view_mode;
@@ -133,7 +134,7 @@ impl SingleView {
                             }
                         })
                     })
-                    .child(cover)
+                    .child(div().w_full().flex().justify_center().child(cover))
                     .when(
                         editing && native && track.row.has_cover && !cover_cleared,
                         |column| {
@@ -145,6 +146,7 @@ impl SingleView {
                                 )
                                 .size(MonoButtonSize::Xs)
                                 .build(&theme, cx)
+                                .w_full()
                                 .on_click(move |_, _, cx| {
                                     pane.update(cx, |this, cx| this.extract_cover(track_id, cx))
                                 }),
@@ -172,6 +174,7 @@ impl SingleView {
                                 )
                                 .size(MonoButtonSize::Xs)
                                 .build(&theme, cx)
+                                .w_full()
                                 .on_click(
                                     move |_event, window, cx| {
                                         pane.update(cx, |this, cx| this.pick_cover(window, cx));
@@ -180,9 +183,12 @@ impl SingleView {
                             })
                             .when(show_path, |this| {
                                 this.child(
-                                    Input::new(&self.cover_path).small().id(SharedString::from(
-                                        format!("track-cover-path-{tab_id}"),
-                                    )),
+                                    MonoInput::new(&self.cover_path, theme)
+                                        .size(MonoInputSize::Sm)
+                                        .id(SharedString::from(format!(
+                                            "track-cover-path-{tab_id}"
+                                        )))
+                                        .aria_label(self.host.t("inspector.cover.replace", cx)),
                                 )
                                 .child({
                                     let pane = pane.clone();
@@ -193,6 +199,7 @@ impl SingleView {
                                     .variant(MonoButtonVariant::Primary)
                                     .size(MonoButtonSize::Xs)
                                     .build(&theme, cx)
+                                    .w_full()
                                     .on_click(
                                         move |_event, _window, cx| {
                                             pane.update(cx, |this, cx| this.use_cover_path(cx));
@@ -210,6 +217,7 @@ impl SingleView {
                                     .variant(MonoButtonVariant::DangerGhost)
                                     .size(MonoButtonSize::Xs)
                                     .build(&theme, cx)
+                                    .w_full()
                                     .on_click(
                                         move |_event, _window, cx| {
                                             pane.update(cx, |this, cx| {
@@ -238,6 +246,7 @@ impl SingleView {
                                         .variant(MonoButtonVariant::Ghost)
                                         .size(MonoButtonSize::Xs)
                                         .build(&theme, cx)
+                                        .w_full()
                                         .on_click(
                                             move |_event, _window, cx| {
                                                 pane.update(cx, |this, cx| {
@@ -269,66 +278,78 @@ impl SingleView {
         cx: &mut Context<Self>,
     ) -> gpui_kit::Div {
         let specs = field_specs();
-        let mut grid = div()
-            .grid()
-            .grid_cols(form_grid_cols(width))
-            .gap_2()
-            .min_w(px(0.))
-            .flex_1();
-        for (index, spec) in specs.into_iter().enumerate() {
-            let disabled = self.draft.saving
-                || self.read_only()
-                || (self.is_cue() && !CUE_KEYS.contains(&spec.key));
-            let label = if spec.label_key.is_empty() {
-                spec.key.to_owned()
-            } else {
-                self.host.t(spec.label_key, cx)
-            };
-            let cell = grid_cell(index, form_grid_cols(width), cx);
-            if self.mode == PropertiesMode::View {
-                let value = self
-                    .draft
-                    .baseline_fields
-                    .get(spec.key)
-                    .cloned()
-                    .unwrap_or_default();
-                grid = grid.child(cell.child(view_mode::field(
-                    format!("track-value-{tab_id}-{}", spec.key),
-                    label,
-                    value,
-                    theme,
-                    cx,
-                )));
-                continue;
+        let text_columns = form_grid_cols(width);
+        let numeric_columns = if width >= 520. {
+            5
+        } else if width >= 360. {
+            3
+        } else {
+            2
+        };
+        let mut form = div().flex().flex_col().gap_3().min_w_0().flex_1();
+        for (specs, columns) in [
+            (&specs[..6], text_columns),
+            (&specs[6..11], numeric_columns),
+            (&specs[11..13], text_columns),
+            (&specs[13..], 1),
+        ] {
+            let mut grid = div().grid().grid_cols(columns).gap_2().min_w_0().w_full();
+            for (index, spec) in specs.iter().enumerate() {
+                let disabled = self.draft.saving
+                    || self.read_only()
+                    || (self.is_cue() && !CUE_KEYS.contains(&spec.key));
+                let label = if spec.label_key.is_empty() {
+                    spec.key.to_owned()
+                } else {
+                    self.host.t(spec.label_key, cx)
+                };
+                let cell = grid_cell(index, columns, cx);
+                if self.mode == PropertiesMode::View {
+                    let value = self
+                        .draft
+                        .baseline_fields
+                        .get(spec.key)
+                        .cloned()
+                        .unwrap_or_default();
+                    grid = grid.child(cell.child(view_mode::field(
+                        format!("track-value-{tab_id}-{}", spec.key),
+                        label,
+                        value,
+                        theme,
+                        cx,
+                    )));
+                    continue;
+                }
+                let input = self.inputs.get(spec.key).cloned();
+                grid = grid.child(
+                    cell.flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(metrics::FONT_SIZE_2XS)
+                                .text_color(theme.fg_3)
+                                .child(observed_text(label.clone())),
+                        )
+                        .children(input.map(|input| {
+                            let mut field = MonoInput::new(&input, theme)
+                                .size(MonoInputSize::Md)
+                                .id(SharedString::from(format!(
+                                    "track-field-{tab_id}-{}",
+                                    spec.key
+                                )))
+                                .disabled(disabled)
+                                .aria_label(SharedString::from(label));
+                            if spec.mono {
+                                field = field.font_family(rv_ui_kit::theme::mono_font_family(cx));
+                            }
+                            field
+                        })),
+                );
             }
-            let input = self.inputs.get(spec.key).cloned();
-            grid = grid.child(
-                cell.flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_size(metrics::FONT_SIZE_2XS)
-                            .text_color(theme.fg_3)
-                            .child(observed_text(label.clone())),
-                    )
-                    .children(input.map(|input| {
-                        let mut field = Input::new(&input)
-                            .id(SharedString::from(format!(
-                                "track-field-{tab_id}-{}",
-                                spec.key
-                            )))
-                            .h(metrics::CONTROL_H_MD)
-                            .disabled(disabled)
-                            .aria_label(SharedString::from(label));
-                        if spec.mono {
-                            field = field.font_family(rv_ui_kit::theme::mono_font_family(cx));
-                        }
-                        field
-                    })),
-            );
+            form = form.child(grid);
         }
-        grid
+        form
     }
 }
 
@@ -366,6 +387,11 @@ fn field_specs() -> [FieldSpec; 14] {
             mono: false,
         },
         FieldSpec {
+            key: "COMPOSER",
+            label_key: "properties.single.field.composer",
+            mono: false,
+        },
+        FieldSpec {
             key: "DATE",
             label_key: "inspector.field.year",
             mono: true,
@@ -376,29 +402,19 @@ fn field_specs() -> [FieldSpec; 14] {
             mono: true,
         },
         FieldSpec {
-            key: "DISCNUMBER",
-            label_key: "inspector.field.discNo",
+            key: "TRACKTOTAL",
+            label_key: "properties.single.field.trackTotal",
             mono: true,
         },
         FieldSpec {
-            key: "COMMENT",
-            label_key: "inspector.field.comment",
-            mono: false,
-        },
-        FieldSpec {
-            key: "TRACKTOTAL",
-            label_key: "properties.single.field.trackTotal",
+            key: "DISCNUMBER",
+            label_key: "inspector.field.discNo",
             mono: true,
         },
         FieldSpec {
             key: "DISCTOTAL",
             label_key: "properties.single.field.discTotal",
             mono: true,
-        },
-        FieldSpec {
-            key: "COMPOSER",
-            label_key: "properties.single.field.composer",
-            mono: false,
         },
         FieldSpec {
             key: "LYRICIST",
@@ -409,6 +425,11 @@ fn field_specs() -> [FieldSpec; 14] {
             key: "BPM",
             label_key: "properties.single.field.bpm",
             mono: true,
+        },
+        FieldSpec {
+            key: "COMMENT",
+            label_key: "inspector.field.comment",
+            mono: false,
         },
     ]
 }

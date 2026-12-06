@@ -82,6 +82,7 @@
   "mcp.form.oauth.clientSecret.placeholder": "Opcional",
   "mcp.import.error.objectRequired": "{field} debe ser un objeto JSON.",
   "mcp.import.error.headerNotString": "El encabezado {name} debe ser una cadena.",
+  "mcp.import.error.headerValueInvalid": "El valor del encabezado {name} contiene caracteres no válidos.",
   "mcp.import.error.toolPolicyNotBoolean": "toolPolicy.{name} debe ser un valor booleano.",
   "mcp.import.error.unknownAuthKind": "authKind desconocido.",
   "mcp.import.error.invalidJson": "JSON no válido",

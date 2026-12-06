@@ -1,7 +1,7 @@
 //! Cover and playback file caches.
 //!
-//! [`CoverCache`] keeps extracted cover art: versions are prefixes of [`cover_hash`]
-//! (`rv_core::hash`), the same hash the scanner stores in the library. [`PlaybackCache`] keeps
+//! [`CoverCache`] keeps extracted cover art: versions are full 64-hex [`cover_hash`] digests
+//! (`rv_core::hash`), matching the hash the scanner stores in the library. [`PlaybackCache`] keeps
 //! FFmpeg-decoded PCM of CUE slices and transcoded tracks. Neither holds a mutex while doing
 //! filesystem, TagLib or FFmpeg work.
 

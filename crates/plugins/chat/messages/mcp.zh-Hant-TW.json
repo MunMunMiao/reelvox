@@ -82,6 +82,7 @@
   "mcp.form.oauth.clientSecret.placeholder": "選填",
   "mcp.import.error.objectRequired": "{field} 必須為 JSON 物件。",
   "mcp.import.error.headerNotString": "標頭 {name} 必須為字串。",
+  "mcp.import.error.headerValueInvalid": "標頭 {name} 包含無效控制字元。",
   "mcp.import.error.toolPolicyNotBoolean": "toolPolicy.{name} 必須為布林值。",
   "mcp.import.error.unknownAuthKind": "未知的 authKind。",
   "mcp.import.error.invalidJson": "JSON 格式無效",

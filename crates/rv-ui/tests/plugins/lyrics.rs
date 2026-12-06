@@ -22,6 +22,7 @@ use rv_ui::test_support::{
 use rv_ui::ui_tree_audit::{
     assert_no_unexpected_text_overlap, assert_visible_not_clipped, assert_within_viewport,
 };
+use rv_ui_kit::components::ToastTone;
 
 const PLUGIN: &str = "lyrics";
 
@@ -652,22 +653,22 @@ fn lyrics_settings_page_and_gear_popover_sync_read_source_and_save_target_across
         "lyrics-settings-read-sidecar-only",
         cx,
     );
-    assert_eq!(
-        plugin_settings(&boot, cx).read_source,
-        LyricsReadSource::SidecarOnly
-    );
+    until(cx, |cx| {
+        plugin_settings(&boot, cx).read_source == LyricsReadSource::SidecarOnly
+    });
     choose_option(
         boot.window,
         "lyrics-settings-save-target",
         "lyrics-settings-save-both",
         cx,
     );
-    assert_eq!(
-        plugin_settings(&boot, cx).save_target,
-        LyricsSaveTarget::EmbeddedAndSidecar
-    );
+    until(cx, |cx| {
+        plugin_settings(&boot, cx).save_target == LyricsSaveTarget::EmbeddedAndSidecar
+    });
     click(boot.window, "lyrics-settings-reset", cx);
-    assert_eq!(plugin_settings(&boot, cx), LyricsPluginSettings::default());
+    until(cx, |cx| {
+        plugin_settings(&boot, cx) == LyricsPluginSettings::default()
+    });
     cx.update(|cx| boot.state.update(cx, |state, cx| state.close_settings(cx)));
 
     // Phase 2: a mounted tab follows the same broadcast live and the gear mirrors it.
@@ -727,7 +728,9 @@ fn lyrics_settings_page_and_gear_popover_sync_read_source_and_save_target_across
         subject,
         "reset keeps the tab subject"
     );
-    assert_eq!(plugin_settings(&boot, cx), LyricsPluginSettings::default());
+    until(cx, |cx| {
+        plugin_settings(&boot, cx) == LyricsPluginSettings::default()
+    });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -755,11 +758,10 @@ fn lyrics_read_from_lrc_and_save_to_embedded_decoupling_in_ui(cx: &mut TestAppCo
     assert_eq!(window_label(window, "lyrics-source-badge", cx), ".lrc");
 
     click(window, "lyrics-edit-toggle", cx);
-    until(cx, |cx| visible(window, "lyrics-kind-tabs", cx));
-    assert!(
-        window_label(window, "lyrics-target-badge", cx).contains("LYRICS"),
-        "the save target is the embedded tag, never the .lrc"
-    );
+    until(cx, |cx| {
+        visible(window, "lyrics-kind-tabs", cx)
+            && window_label(window, "lyrics-target-badge", cx).contains("LYRICS")
+    });
 
     click(window, "lyrics-tap-row-0", cx);
     click(window, "lyrics-tap-nudge-plus", cx);
@@ -880,4 +882,109 @@ fn lyrics_responsive_layout_audit_ltr_cjk_rtl_wide_and_narrow(cx: &mut TestAppCo
         })
         .expect("workbench");
     }
+}
+
+#[gpui_kit::test]
+fn lyrics_header_done_toasts_block_reason_when_dirty_cannot_save(cx: &mut TestAppContext) {
+    let boot = boot(cx);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("blocked.wav");
+    write_silence_wav(&path, 30);
+    write_sidecar(&path, "[00:01.00]First line\n[00:02.00]Second line\n");
+    let track = seed_track(&boot, cx, 1, "Alpha", &path);
+    let (tab, window, _pane) = open_lyrics_tab(&boot, cx, "edit", vec![track]);
+    until(cx, |cx| visible(window, "lyrics-kind-tabs", cx));
+
+    // Strip timestamps (Synced -> Unsynced -> Synced) so the draft is dirty and blocked.
+    click(window, "lyrics-kind-unsynced", cx);
+    click(window, "lyrics-kind-synced", cx);
+    until(cx, |cx| visible(window, "lyrics-save-blocked", cx));
+
+    let expected_warning = cx.read(|cx| {
+        rv_ui::test_support::plugin_host(boot.state.read(cx), None)
+            .t("lyrics.editor.blockMissingTimestamps", cx)
+    });
+    click(window, "lyrics-edit-toggle", cx);
+
+    assert_eq!(
+        tab_state(&boot, &tab, cx).mode,
+        LyricsMode::Edit,
+        "header Done must stay in Edit mode when dirty and blocked"
+    );
+    assert!(
+        cx.read(|cx| boot.state.read(cx).tab_dirty(&tab, cx)),
+        "blocked draft remains dirty"
+    );
+    let toast = cx.read(|cx| {
+        boot.state
+            .read(cx)
+            .toasts()
+            .iter()
+            .find(|toast| toast.tone == ToastTone::Warn && toast.message == expected_warning)
+            .cloned()
+    });
+    assert!(
+        toast.is_some(),
+        "header Done must surface block reason via a Warn toast ({expected_warning:?})"
+    );
+}
+
+#[gpui_kit::test]
+fn lyrics_uncached_track_title_backfills_asynchronously(cx: &mut TestAppContext) {
+    let boot = boot(cx);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = copy_fixture(dir.path(), "silence-44-s.flac");
+    write_sidecar(&path, "[00:01.00]Off-page lyric\n");
+
+    // Insert track directly into SQLite without loading it into `WorkbenchState::tracks_page`.
+    let track_id = cx.read(|cx| {
+        let mut track = sample_track(99, "Off-Page Lyrics Title");
+        track.path = path.to_string_lossy().into_owned();
+        track.container = "flac".into();
+        track.codec = "flac".into();
+        let key = track.track_key.clone();
+        let repo = boot.state.read(cx).app().repo();
+        let ids = repo.upsert_tracks(&[track]).expect("insert uncached track");
+        ids.track_ids_by_key[&key]
+    });
+    assert!(cx.read(|cx| boot.state.read(cx).track_by_id(track_id).is_none()));
+
+    cx.update(|cx| {
+        boot.state.update(cx, |state, cx| {
+            state.run_plugin_command(
+                PLUGIN,
+                "view",
+                Invocation {
+                    track_ids: vec![track_id],
+                    worklist_id: None,
+                    arg: None,
+                },
+                None,
+                cx,
+            );
+        });
+    });
+    let tab = cx.read(|cx| {
+        boot.state
+            .read(cx)
+            .active_tab(DockZoneId::Right)
+            .filter(|tab| tab.plugin == PLUGIN)
+            .expect("active lyrics tab")
+            .id
+            .clone()
+    });
+    assert_eq!(
+        cx.read(|cx| boot.state.read(cx).workspace().tabs[&tab].title.clone()),
+        None,
+        "uncached track opens with title=None instead of querying SQLite on the UI thread"
+    );
+
+    let (window, _pane) = open_pane::<LyricsView>(cx, &boot.state, &tab);
+    render(cx, window);
+    until(cx, |cx| {
+        cx.read(|cx| {
+            boot.state.read(cx).workspace().tabs[&tab].title.as_deref()
+                == Some("Off-Page Lyrics Title")
+        })
+    });
 }

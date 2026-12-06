@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Structural checks that verify.sh does not cover.
 #
-# - every component named in docs/desktop-redesign.md section 3.4 is compiled in
+# - every component named in scripts/build-ffmpeg/components.env is compiled in
 # - the build policy flags are the LGPL, offline, no-autodetect set
 # - only the file and pipe protocols are compiled in
 # - no GPL-only encoders are present
@@ -14,8 +14,8 @@
 set -uo pipefail
 
 HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-ROOT="$HERE/../../.."
-DOC="$ROOT/docs/desktop-redesign.md"
+VERSIONS="$HERE/../versions.env"
+COMPONENTS="$HERE/../components.env"
 SYS_FF=${SYS_FFMPEG:-/opt/homebrew/bin/ffmpeg}
 
 TRIPLE=${1:-aarch64-apple-darwin}
@@ -35,7 +35,12 @@ fail() { FAILED=$((FAILED + 1)); printf 'FAIL  %s\n' "$*" >&2; }
 pass() { printf 'ok    %s\n' "$*"; }
 skip() { printf 'skip  %s\n' "$*"; }
 
-[ -f "$DOC" ] || { printf 'error: missing %s\n' "$DOC" >&2; exit 2; }
+[ -f "$VERSIONS" ] || { printf 'error: missing %s\n' "$VERSIONS" >&2; exit 2; }
+[ -f "$COMPONENTS" ] || { printf 'error: missing %s\n' "$COMPONENTS" >&2; exit 2; }
+# shellcheck source=../versions.env
+. "$VERSIONS"
+# shellcheck source=../components.env
+. "$COMPONENTS"
 [ -x "$FF" ] && [ -x "$FP" ] || {
   printf 'error: missing sidecars under %s; run build.sh %s first\n' "$OUT" "$TRIPLE" >&2
   exit 2
@@ -79,7 +84,7 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# Component lists named in the design document
+# Component lists from scripts/build-ffmpeg/components.env
 # ---------------------------------------------------------------------------
 list_names() {
   "$FF" -hide_banner "-$1" 2>/dev/null |
@@ -94,10 +99,19 @@ component_present() {
   [ "$(list_names "$1" | tr ',' '\n' | grep -cxF -- "$2")" -ne 0 ]
 }
 
-doc_components() {
-  sed -n '/^### 3\.4/,/^### 3\.5/p' "$DOC" |
-    grep -o -- "--enable-$1=[a-z0-9_,]*" |
-    head -1 | cut -d= -f2 | tr ',' '\n'
+expected_components() {
+  local csv=
+  case "$1" in
+    protocol) csv=$FFMPEG_PROTOCOLS ;;
+    demuxer)  csv=$FFMPEG_DEMUXERS ;;
+    decoder)  csv=$FFMPEG_DECODERS ;;
+    encoder)  csv=$FFMPEG_ENCODERS ;;
+    muxer)    csv=$FFMPEG_MUXERS ;;
+    parser)   csv=$FFMPEG_PARSERS ;;
+    filter)   csv=$FFMPEG_FILTERS ;;
+    *) return 1 ;;
+  esac
+  printf '%s\n' "$csv" | tr ',' '\n'
 }
 
 if [ "$CAN_RUN" = 1 ]; then
@@ -116,33 +130,33 @@ if [ "$CAN_RUN" = 1 ]; then
       query=$name
       [ "$listing" = demuxers ] && [ "$name" = shorten ] && query=shn
       if ! component_present "$listing" "$query"; then
-        fail "missing $kind from docs 3.4: $name"
+        fail "missing $kind from components.env: $name"
         missing=1
       fi
-    done < <(doc_components "$kind")
-    [ "$missing" = 0 ] && pass "all docs 3.4 $kind components present"
+    done < <(expected_components "$kind")
+    [ "$missing" = 0 ] && pass "all components.env $kind components present"
   done
 
   # Parsers have no listing flag in the ffmpeg CLI. Configure rejects unknown
   # parser names, so a successful build already proves they exist; this checks
-  # that the configure line still matches the document.
-  doc_parsers=$(doc_components parser | tr '\n' ',' | sed 's/,$//')
+  # that the configure line still matches components.env.
   case "$VERSION_FLAT" in
-  *"--enable-parser=$doc_parsers"*)
-    pass "parser list matches docs 3.4 ($doc_parsers)" ;;
+  *"--enable-parser=$FFMPEG_PARSERS"*)
+    pass "parser list matches components.env ($FFMPEG_PARSERS)" ;;
   *)
-    fail "parser list does not match docs 3.4 ($doc_parsers)" ;;
+    fail "parser list does not match components.env ($FFMPEG_PARSERS)" ;;
   esac
 
   # -------------------------------------------------------------------------
   # Protocols: offline only
   # -------------------------------------------------------------------------
+  expected_protocols=$(expected_components protocol | sort -u | tr '\n' ' ')
   protocols=$("$FF" -hide_banner -protocols 2>/dev/null |
     awk '/^ +[a-z0-9]+ *$/ { gsub(/ /, ""); print }' | sort -u | tr '\n' ' ')
-  if [ "$protocols" = "file pipe " ]; then
-    pass "protocols are limited to file and pipe"
+  if [ "$protocols" = "$expected_protocols" ]; then
+    pass "protocols match components.env ($FFMPEG_PROTOCOLS)"
   else
-    fail "unexpected protocol set: '$protocols'"
+    fail "unexpected protocol set: '$protocols' (expected '$expected_protocols')"
   fi
 
   # -------------------------------------------------------------------------
@@ -167,7 +181,7 @@ fi
 # ---------------------------------------------------------------------------
 # Static codec libraries (file inspection, works for cross builds too)
 # ---------------------------------------------------------------------------
-for symbol in LAME3.100 'libopus 1.6.1'; do
+for symbol in "LAME$LAME_VERSION" "libopus $OPUS_VERSION"; do
   if grep -qF -- "$symbol" "$TMP/strings.txt"; then
     pass "ffmpeg contains $symbol (static link)"
   else
@@ -192,10 +206,10 @@ case "$file_info" in
   *) fail "ffmpeg architecture is not arm64: $file_info" ;;
 esac
 minos=$(otool -l "$FF" | awk '/LC_BUILD_VERSION/ { found = 1 } found && /minos/ { print $2; exit }')
-if [ "$minos" = "13.0" ]; then
-  pass "minimum macOS version is 13.0"
+if [ "$minos" = "$MACOS_MIN" ]; then
+  pass "minimum macOS version is $MACOS_MIN"
 else
-  fail "minimum macOS version is '$minos', expected 13.0"
+  fail "minimum macOS version is '$minos', expected $MACOS_MIN"
 fi
 
 # ---------------------------------------------------------------------------
@@ -206,8 +220,8 @@ if (cd "$OUT" && shasum -a 256 -c SHA256SUMS >"$TMP/sha.log" 2>&1); then
 else
   fail "SHA256SUMS does not match: $(cat "$TMP/sha.log")"
 fi
-for expected in "FFmpeg version: 9.0.2" "LAME version: 3.100" \
-                "Opus version: 1.6.1" "Configure line:"; do
+for expected in "FFmpeg version: $FFMPEG_VERSION" "LAME version: $LAME_VERSION" \
+                "Opus version: $OPUS_VERSION" "Configure line:"; do
   if grep -qF -- "$expected" "$OUT/BUILD_INFO.txt" 2>/dev/null; then
     pass "BUILD_INFO.txt has '$expected'"
   else

@@ -386,10 +386,44 @@ pub fn has_fill(window: &Window, id: String, color: impl Into<Background>) -> bo
         .bounds()
         .scale(window.scale_factor());
     let color = color.into();
-    window
-        .painted_quads()
-        .iter()
-        .any(|quad| quad.bounds == bounds && quad.background == color)
+    // Custom button fills round-trip through Oklab; compare their sRGB channels within rounding.
+    let matches = |quad: &gpui_kit::Quad| {
+        quad.bounds == bounds
+            && (quad.background == color
+                || quad
+                    .background
+                    .as_solid()
+                    .zip(color.as_solid())
+                    .is_some_and(|(actual, expected)| {
+                        let actual = gpui_kit::Rgba::from(actual);
+                        let expected = gpui_kit::Rgba::from(expected);
+                        [
+                            actual.r - expected.r,
+                            actual.g - expected.g,
+                            actual.b - expected.b,
+                            actual.a - expected.a,
+                        ]
+                        .into_iter()
+                        .all(|difference| difference.abs() < 0.0001)
+                    }))
+    };
+    #[cfg(feature = "gpui-fast")]
+    {
+        fn in_scene(scene: &gpui_kit::Scene, matches: &impl Fn(&gpui_kit::Quad) -> bool) -> bool {
+            scene.quads.iter().any(matches)
+                || scene.layers.frames.iter().any(|frame| {
+                    frame
+                        .content
+                        .scene()
+                        .is_some_and(|child| in_scene(child, matches))
+                })
+        }
+        in_scene(window.painted_scene(), &matches)
+    }
+    #[cfg(not(feature = "gpui-fast"))]
+    {
+        window.painted_quads().iter().any(matches)
+    }
 }
 
 pub fn create_worklist(cx: &mut TestAppContext, state: &Entity<WorkbenchState>, name: &str) -> i64 {

@@ -16,7 +16,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 use rtrb::{Consumer, Producer, PushError};
 
 use super::telemetry::GLOBAL_BUFFER_UNDERRUNS;
-use crate::dsp::{BiquadEqBank, EqPlan, finalize_block_and_rms};
+use crate::dsp::{
+    BiquadEqBank, DEFAULT_SMOOTH_FRAMES, EqPlan, SmoothedGain, finalize_block_and_rms,
+};
 use crate::tap::{AudioTapHub, TapWriter, next_tap_generation};
 
 /// Maximum channel count whose DSP block is stored inline in [`DspStage`].
@@ -291,6 +293,7 @@ pub(super) struct Voice {
     eq_plans: Consumer<EqPlan>,
     dsp: DspStage,
     gain_bits: Arc<AtomicU32>,
+    gain_smoother: SmoothedGain,
     underruns: Arc<AtomicU64>,
     generation: u64,
     /// Bumped when a new voice or a seek ring arrives, so the tap flushes stale samples.
@@ -318,6 +321,7 @@ impl Voice {
         let (swaps_tx, swaps) = rtrb::RingBuffer::new(SWAP_CAPACITY);
         let (retired_rings, retired_rx) = rtrb::RingBuffer::new(RETIRED_RING_CAPACITY);
         let (eq_tx, eq_plans) = rtrb::RingBuffer::new(EQ_PLAN_CAPACITY);
+        let initial_gain = f32::from_bits(gain_bits.load(Ordering::Relaxed));
         let voice = Box::new(Self {
             control,
             ring,
@@ -326,6 +330,7 @@ impl Voice {
             eq_plans,
             dsp,
             gain_bits,
+            gain_smoother: SmoothedGain::new(initial_gain, DEFAULT_SMOOTH_FRAMES),
             underruns,
             generation: 0,
             tap_generation: next_tap_generation(),
@@ -404,15 +409,20 @@ impl Voice {
         let frames_len = (out.len() / channels) * channels;
         out[frames_len..].fill(0.0);
         let out = &mut out[..frames_len];
+        let target_gain = f32::from_bits(self.gain_bits.load(Ordering::Relaxed));
         if self.control.ended() || self.control.paused.load(Ordering::Acquire) {
+            self.gain_smoother.set_immediate(target_gain);
             out.fill(0.0);
             if let Some(writer) = tap.as_deref_mut() {
                 writer.set_signal_active(false);
             }
             return;
         }
-        let gain = f32::from_bits(self.gain_bits.load(Ordering::Relaxed));
-        let apply_gain = (gain - 1.0).abs() > f32::EPSILON;
+        if !self.started {
+            self.gain_smoother.set_immediate(target_gain);
+        } else {
+            self.gain_smoother.set_target(target_gain);
+        }
         let mut written = 0;
         while written < out.len() {
             if self.dsp.is_drained() && !self.refill() {
@@ -431,23 +441,18 @@ impl Voice {
             }
             let pending = self.dsp.pending();
             let take = pending.len().min(out.len() - written);
+            let target = &mut out[written..written + take];
+            self.gain_smoother
+                .apply_copy(target, &pending[..take], channels);
             if let Some(writer) = tap.as_deref_mut() {
                 writer.set_signal_active(true);
                 writer.push_samples(
                     &pending[..take],
                     channels,
                     self.sample_rate(),
-                    gain,
+                    self.gain_smoother.current(),
                     self.tap_generation,
                 );
-            }
-            let target = &mut out[written..written + take];
-            if apply_gain {
-                for (dst, src) in target.iter_mut().zip(&pending[..take]) {
-                    *dst = src * gain;
-                }
-            } else {
-                target.copy_from_slice(&pending[..take]);
             }
             self.dsp.consume(take);
             self.control

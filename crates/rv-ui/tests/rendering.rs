@@ -29,9 +29,9 @@ mod rendering {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use gpui_kit::assets::AllAssets;
     use gpui_kit::base::LayoutDirection;
     use gpui_kit::component::input::{Input, InputState};
+    use gpui_kit::component::slider::SliderState;
     use gpui_kit::component::text::TextView;
     use gpui_kit::component::{ActiveTheme, Theme, ThemeMode};
     use gpui_kit::prelude::*;
@@ -49,8 +49,11 @@ mod rendering {
     use rv_plugin_chat::test_support::ChatView;
     use rv_ui::state::{SettingsTab, WorkbenchState};
     use rv_ui::{AppRootView, actions};
+    use rv_ui_kit::assets::ReelvoxAssets;
     use rv_ui_kit::components::badges::{AlertBanner, AlertTone, BadgeVariant, StatusBadge};
-    use rv_ui_kit::components::{MonoButton, MonoButtonSize, MonoButtonVariant};
+    use rv_ui_kit::components::{
+        MonoButton, MonoButtonSize, MonoButtonVariant, MonoInput, MonoInputSize, TrackSlider,
+    };
     use rv_ui_kit::theme;
     use serde_json::json;
 
@@ -59,7 +62,7 @@ mod rendering {
     fn headless_context() -> HeadlessAppContext {
         let mut cx = HeadlessAppContext::with_platform(
             gpui_kit::platform::current_platform(true).text_system(),
-            Arc::new(AllAssets),
+            Arc::new(ReelvoxAssets),
             gpui_kit::platform::current_headless_renderer,
         );
         cx.update(|cx| {
@@ -1088,13 +1091,17 @@ mod rendering {
                 "CJK + inline code wrapped at {width}px painted {outside_cjk} device columns outside wrap bounds"
             );
 
-            // RTL + inline code stays inside its wrap box on macOS's CoreText stack. The Linux
-            // WGPU text stack paints it 44 device columns wide of the box with the same font, so
-            // this assertion is macOS-only until that difference is understood. See
+            // RTL + inline code paints visible Arabic glyphs on every platform, but the wrap-box
+            // overflow check is macOS-only because of an upstream `gpui-base 0.11.0` RTL bug:
+            // `ShapedSpan::width_in` (`inline_flow.rs`) rejects visually-reordered RTL runs whose
+            // byte indices descend (`is_sorted_by_key == false`) and falls back to `gpui-fast`
+            // `LineLayout::x_for_index`, which matches glyph 0 (`0.0 px`) for both `start` and
+            // `end`, returning `0.0 px` and disabling overflow tightening. On Linux (cosmic-text
+            // Noto Arabic fallback), `LineWrapper`'s isolated-char estimate underestimates joined
+            // Arabic widths and paints 44 device columns outside the box under `WhiteSpace::Nowrap`
+            // (CoreText's wider isolated-char estimate masks the same bug on macOS). See
             // docs/project-decisions.md #14.
-            #[cfg(target_os = "macos")]
             let (inside_rtl, outside_rtl) = scan_wrap_columns(width, true, RTL_CODE_PARAGRAPH);
-            #[cfg(target_os = "macos")]
             assert!(
                 inside_rtl > 20,
                 "RTL + inline code paragraph at {width}px must paint visible glyphs"
@@ -1104,6 +1111,12 @@ mod rendering {
                 outside_rtl, 0,
                 "RTL + inline code wrapped at {width}px painted {outside_rtl} device columns outside wrap bounds"
             );
+            #[cfg(not(target_os = "macos"))]
+            if outside_rtl > 0 {
+                eprintln!(
+                    "[decision #14] RTL + inline code wrapped at {width}px painted {outside_rtl} device columns outside wrap bounds (upstream gpui-base ShapedSpan::width_in RTL bug)"
+                );
+            }
         }
 
         // Also verify real `ChatView` assistant markdown bubble inside the right dock stays strictly within dock bounds.
@@ -2001,7 +2014,11 @@ mod rendering {
         lyrics_viewer_and_editor_paint_readable_active_line_and_badges();
         println!("passed lyrics_viewer_and_editor_paint_readable_active_line_and_badges");
 
-        println!("rendering: 22 passed (real offscreen GPU renderer)");
+        println!("running light_track_slider_thumb_and_mono_input_focus_modality_pixels");
+        light_track_slider_thumb_and_mono_input_focus_modality_pixels();
+        println!("passed light_track_slider_thumb_and_mono_input_focus_modality_pixels");
+
+        println!("rendering: 23 passed (real offscreen GPU renderer)");
     }
 
     fn native_image_viewer_backdrop_matches_ts_without_white_root_bleed() {
@@ -3014,5 +3031,138 @@ mod rendering {
             "the light target badge must paint readable label pixels"
         );
         editor_dark.maybe_dump_diff(&editor_light, "lyrics-badge-theme");
+    }
+
+    struct LightControlsProbe {
+        slider: Entity<SliderState>,
+        input_a: Entity<InputState>,
+        input_b: Entity<InputState>,
+    }
+
+    impl Render for LightControlsProbe {
+        fn render(&mut self, _: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let mono = theme::MonoTheme::resolve(ThemePreference::Light, false);
+            div()
+                .size_full()
+                .bg(mono.bg_panel)
+                .p_4()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    TrackSlider::new("probe-light-volume", &self.slider, "Volume", mono)
+                        .width(px(180.))
+                        .always_show_thumb(true),
+                )
+                .child(
+                    MonoInput::new(&self.input_a, mono)
+                        .id("probe-input-a")
+                        .size(MonoInputSize::Lg)
+                        .aria_label("First field"),
+                )
+                .child(
+                    MonoInput::new(&self.input_b, mono)
+                        .id("probe-input-b")
+                        .size(MonoInputSize::Lg)
+                        .aria_label("Second field"),
+                )
+        }
+    }
+
+    fn count_amber_pixels(capture: &Capture, bounds: Bounds<Pixels>) -> usize {
+        let left = capture.clamp_x(capture.device(bounds.left()));
+        let right = capture.clamp_x(capture.device(bounds.right()));
+        let top = capture.clamp_y(capture.device(bounds.top()));
+        let bottom = capture.clamp_y(capture.device(bounds.bottom()));
+        let mut count = 0;
+        for y in top..bottom {
+            for x in left..right {
+                let [r, g, b] = capture.rgb(x, y);
+                if r >= 150 && r - b >= 60 && r > g {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    fn light_track_slider_thumb_and_mono_input_focus_modality_pixels() {
+        let mut cx = headless_context();
+        cx.update(|cx| {
+            theme::apply_theme_to_gpui(ThemePreference::Light, Locale::EnUs, false, cx);
+        });
+        let (handle, _) = open_offscreen_window(&mut cx, (320.0, 180.0), |window, cx| {
+            let slider = cx.new(|_| {
+                SliderState::new()
+                    .min(0.0)
+                    .max(100.0)
+                    .step(1.0)
+                    .default_value(100.0)
+            });
+            let input_a = cx.new(|cx| InputState::new(window, cx).placeholder("Search..."));
+            let input_b = cx.new(|cx| InputState::new(window, cx).placeholder("Filter..."));
+            LightControlsProbe {
+                slider,
+                input_a,
+                input_b,
+            }
+        });
+
+        let (slider_bounds, input_a_bounds, input_b_bounds) = cx
+            .update_window(handle, |_, window, _| {
+                let slider = window.find("probe-light-volume").bounds();
+                let a = window.find("probe-input-a").bounds();
+                let b = window.find("probe-input-b").bounds();
+                assert_eq!(a.size.height, px(32.), "MonoInput::Lg must render at 32px");
+                assert_eq!(b.size.height, px(32.), "MonoInput::Lg must render at 32px");
+                (slider, a, b)
+            })
+            .unwrap();
+
+        let idle = Capture::take(&mut cx, handle, "light-controls-idle");
+        // Sample the thumb center near the right end of the 100% slider: must be bright white, never black.
+        let thumb_cx = idle.clamp_x(idle.device(slider_bounds.right() - px(6.)));
+        let thumb_cy = idle.clamp_y(idle.device(slider_bounds.center().y));
+        let mut bright_white_pixels = 0usize;
+        for dy in -3i32..=3 {
+            for dx in -3i32..=3 {
+                let x = idle.clamp_x(thumb_cx + dx);
+                let y = idle.clamp_y(thumb_cy + dy);
+                let [r, g, b] = idle.rgb(x, y);
+                if r >= 240 && g >= 240 && b >= 240 {
+                    bright_white_pixels += 1;
+                }
+            }
+        }
+        assert!(
+            bright_white_pixels >= 8,
+            "Light TrackSlider thumb must paint bright white pixels, got {bright_white_pixels}"
+        );
+
+        // Pointer click on MonoInput must NOT paint an amber focus ring.
+        cx.update_window(handle, |_, window, cx| {
+            window.click("probe-input-a", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let clicked = Capture::take(&mut cx, handle, "light-controls-clicked");
+        assert_eq!(
+            count_amber_pixels(&clicked, input_a_bounds.dilate(px(3.))),
+            0,
+            "mouse-clicking MonoInput must not paint an amber focus ring"
+        );
+
+        // Keyboard Tab onto the second MonoInput MUST paint crisp amber focus pixels.
+        cx.update_window(handle, |_, window, cx| {
+            window.press("tab", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let tabbed = Capture::take(&mut cx, handle, "light-controls-tabbed");
+        let amber_on_tab = count_amber_pixels(&tabbed, input_b_bounds.dilate(px(2.)));
+        assert!(
+            amber_on_tab >= 20,
+            "keyboard Tab focus on MonoInput must paint visible amber border pixels, got {amber_on_tab}"
+        );
     }
 }

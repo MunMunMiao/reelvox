@@ -5,17 +5,15 @@ use super::message_parts::format_context_budget;
 use super::{CONTEXT_BUDGET, ChatView};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{LogicalStyledExt, TestSupportExt, TestTextExt};
-use gpui_kit::component::progress::Progress;
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, IntoElement, SharedString, div, px};
 use rv_ui_kit::components::{MonoButton, MonoButtonVariant};
+use rv_ui_kit::components::{MonoProgress, MonoProgressSize};
 use rv_ui_kit::theme::metrics;
 use rv_ui_kit::theme::{mono_font_family, tabular_font_features};
 
 /// AI pane header bar height.
 const HEADER_H: gpui_kit::Pixels = px(38.);
-/// Thickness of the context-usage progress bar under the usage chip.
-const USAGE_BAR_H: gpui_kit::Pixels = px(2.);
 
 pub(crate) fn render_header(
     pane: &ChatView,
@@ -134,13 +132,11 @@ fn context_budget(
         })
         .child(short.clone().test_text(short))
         .child(
-            Progress::new("chat-context-usage-bar")
+            MonoProgress::new("chat-context-usage-bar", *theme)
                 .value(ratio * 100.)
                 .color(bar_color)
                 .accessibility_label(pane.t(cx, "agent.compaction.label"))
                 .w_full()
-                .h(USAGE_BAR_H)
-                .rounded(px(1.))
-                .bg(theme.border),
+                .size(MonoProgressSize::Xs),
         )
 }
