@@ -4422,17 +4422,29 @@ fn titlebar_command_trigger_does_not_collide_with_traffic_lights_when_narrow(
                 window.render_frame(cx);
                 let trigger = window.find("command-trigger").bounds();
                 let titlebar = window.find("top-titlebar").bounds();
+                let leading = window.find("titlebar-leading").bounds();
                 let toggles = window.find("titlebar-trailing").bounds();
+                if current_platform() == SupportedPlatform::Darwin {
+                    assert!(
+                        trigger.left().as_f32()
+                            >= rv_core::MAC_TRAFFIC_LIGHTS_INSET_PX as f32 + 8.0,
+                        "trigger overlaps traffic lights: {trigger:?}"
+                    );
+                }
                 assert!(
-                    trigger.left().as_f32() >= rv_core::MAC_TRAFFIC_LIGHTS_INSET_PX as f32 + 8.0,
-                    "trigger overlaps traffic lights: {trigger:?}"
+                    trigger.left() >= titlebar.left() && trigger.right() <= titlebar.right(),
+                    "trigger escapes titlebar: trigger={trigger:?}, titlebar={titlebar:?}"
                 );
-                assert!(
-                    trigger.right() <= titlebar.right(),
-                    "trigger escapes titlebar"
-                );
-                if locale != Locale::Ar {
-                    assert!(trigger.right() <= toggles.left());
+                if locale == Locale::Ar {
+                    assert!(
+                        trigger.left() >= toggles.right() && trigger.right() <= leading.left(),
+                        "RTL trigger overlaps dock controls: trigger={trigger:?}, toggles={toggles:?}, leading={leading:?}"
+                    );
+                } else {
+                    assert!(
+                        trigger.left() >= leading.right() && trigger.right() <= toggles.left(),
+                        "LTR trigger overlaps dock controls: trigger={trigger:?}, leading={leading:?}, toggles={toggles:?}"
+                    );
                 }
                 let clear = window.find("titlebar-search-clear").bounds();
                 assert!(clear.left() >= trigger.left() && clear.right() <= trigger.right());

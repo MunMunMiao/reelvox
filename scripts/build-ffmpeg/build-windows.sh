@@ -15,7 +15,7 @@
 #
 # Prerequisites (GitHub Actions windows-latest):
 #   - MSYS2 with bash, curl, tar, make, cmake, pkg-config, nasm, gawk, sed, sha256sum
-#   - Visual Studio 2022 Build Tools (cl.exe, nmake.exe, lib.exe, dumpbin.exe on PATH,
+#   - MSVC Build Tools (NMake) (cl.exe, nmake.exe, lib.exe, dumpbin.exe on PATH,
 #     INCLUDE/LIB/LIBPATH set by the MSVC developer environment)
 #   - gpg is optional: when present the FFmpeg signature is verified against
 #     the pinned release key, as build.sh does on macOS.
@@ -112,7 +112,7 @@ LAME_NMAKE_ARGS=(MSVCVER=Win64 ASM=NO COMP=MS)
 LAME_SIGNATURE=$(printf '%s\n' \
   "version=$LAME_VERSION" \
   "sha256=$LAME_SHA256" \
-  "mode=msvc-nmake-no-mpglib" \
+  "mode=msvc-nmake-no-mpglib-md-nogl" \
   "${LAME_NMAKE_ARGS[@]}")
 
 CONFIG_STAMP="$FFMPEG_BUILD_DIR/.configure-args"
@@ -302,8 +302,9 @@ patch_lame_no_mpglib() {
     "$src/configMS.h" >"$src/configMS.h.patched"
   mv "$src/configMS.h.patched" "$src/configMS.h"
 
-  # Strip /DHAVE_MPGLIB, /DDECODE_ON_THE_FLY, $(MPG_OBJ), and multiline MPG_OBJ
-  # assignments in Makefile.MSVC without passing empty macros through cmd.exe.
+  # Strip /DHAVE_MPGLIB, /DDECODE_ON_THE_FLY, $(MPG_OBJ), multiline MPG_OBJ
+  # assignments, and /GL / /LTCG (so dumpbin /SYMBOLS reads COFF tables rather
+  # than LTCG IR), and align CRT to /MD to match FFmpeg and Opus.
   awk '
     BEGIN { skip_mpg = 0 }
     skip_mpg {
@@ -318,6 +319,9 @@ patch_lame_no_mpglib() {
       gsub(/\/DHAVE_MPGLIB/, "")
       gsub(/\/DDECODE_ON_THE_FLY/, "")
       gsub(/\$\(MPG_OBJ\)/, "")
+      gsub(/\/GL/, "")
+      gsub(/\/LTCG/, "")
+      gsub(/\/MT/, "/MD")
       print
     }
   ' "$src/Makefile.MSVC" >"$src/Makefile.MSVC.patched"
@@ -326,8 +330,8 @@ patch_lame_no_mpglib() {
   if grep -Eq '^[[:space:]]*#[[:space:]]*define[[:space:]]+(HAVE_MPGLIB|DECODE_ON_THE_FLY)([^A-Za-z0-9_]|$)' "$src/configMS.h"; then
     die "failed to undefine HAVE_MPGLIB / DECODE_ON_THE_FLY in $src/configMS.h"
   fi
-  if grep -Eq '/D(HAVE_MPGLIB|DECODE_ON_THE_FLY)([^A-Za-z0-9_]|$)|\$\(MPG_OBJ\)|^[[:space:]]*MPG_OBJ[[:space:]]*=' "$src/Makefile.MSVC"; then
-    die "failed to strip mpglib flags/objects from $src/Makefile.MSVC"
+  if grep -Eq '/D(HAVE_MPGLIB|DECODE_ON_THE_FLY)([^A-Za-z0-9_]|$)|\$\(MPG_OBJ\)|^[[:space:]]*MPG_OBJ[[:space:]]*=|/GL([^A-Za-z0-9_]|$)|/LTCG([^A-Za-z0-9_]|$)' "$src/Makefile.MSVC"; then
+    die "failed to strip mpglib/WPO flags/objects from $src/Makefile.MSVC"
   fi
 }
 
@@ -341,6 +345,8 @@ build_lame() {
   rm -rf "$LAME_SRC"
   ensure_extracted "$LAME_ARCHIVE" "$LAME_SRC"
   patch_lame_no_mpglib "$LAME_SRC"
+  cp "$LAME_SRC/configMS.h" "$LAME_SRC/config.h"
+  mkdir -p "$LAME_SRC/output"
   (
     cd "$LAME_SRC"
     cmd //c "nmake -f Makefile.MSVC ${LAME_NMAKE_ARGS[*]} libmp3lame-static.lib"
@@ -353,27 +359,31 @@ build_lame() {
 }
 
 # ---------------------------------------------------------------------------
-# Opus: static opus.lib via CMake + VS 2022
+# Opus: static opus.lib via CMake + MSVC Build Tools (NMake)
 # ---------------------------------------------------------------------------
 
 build_opus() {
   local stamp="$PREFIX/.opus-$OPUS_VERSION.stamp"
-  if [ -f "$stamp" ] && [ -f "$PREFIX/lib/opus.lib" ]; then
+  local win_opus_src win_opus_build
+  if [ -f "$stamp" ] && [ -f "$PREFIX/lib/opus.lib" ] && [ -f "$PREFIX/lib/pkgconfig/opus.pc" ]; then
     log "Opus $OPUS_VERSION already built for $TRIPLE"
     return 0
   fi
   rm -f "$stamp"
   log "Building Opus $OPUS_VERSION (static libopus)"
-  cmake -S "$OPUS_SRC" -B "$WORK_DIR/build-opus-$TRIPLE" \
-    -G "Visual Studio 17 2022" -A x64 \
+  rm -rf "$WORK_DIR/build-opus-$TRIPLE"
+  win_opus_src=$(cygpath -m "$OPUS_SRC")
+  win_opus_build=$(cygpath -m "$WORK_DIR/build-opus-$TRIPLE")
+  cmake -S "$win_opus_src" -B "$win_opus_build" \
+    -G "NMake Makefiles" \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_INSTALL_PREFIX="$WIN_PREFIX" \
     -DOPUS_BUILD_SHARED_LIBRARY=OFF \
     -DOPUS_BUILD_TESTING=OFF \
     -DOPUS_BUILD_PROGRAMS=OFF \
     -DBUILD_TESTING=OFF
-  cmake --build "$WORK_DIR/build-opus-$TRIPLE" --config Release -j "$JOBS"
-  cmake --install "$WORK_DIR/build-opus-$TRIPLE" --config Release
+  cmake --build "$win_opus_build"
+  cmake --install "$win_opus_build"
   touch "$stamp"
 }
 

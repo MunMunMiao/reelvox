@@ -113,8 +113,8 @@ jobs:
 
       - name: Set up MSYS2
         # CMake is deliberately not installed here: the inherited Windows PATH
-        # supplies the runner image's CMake, which drives the Visual Studio
-        # generator that the Opus build in build-windows.sh asks for.
+        # supplies the runner image's CMake, which drives the NMake Makefiles
+        # generator for Opus using the MSVC environment exported above.
         uses: msys2/setup-msys2@ec48f7c5447b3140e2b088413ae3a55687bccb6e # v2.33.0
         with:
           msystem: MINGW64

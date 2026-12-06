@@ -214,10 +214,27 @@ else
 fi
 if grep -qF '/* #undef HAVE_MPGLIB */' "$WINDOWS" &&
    grep -qF '/* #undef DECODE_ON_THE_FLY */' "$WINDOWS" &&
-   grep -qF 'failed to strip mpglib flags/objects' "$WINDOWS"; then
+   grep -qF 'failed to strip mpglib/WPO flags/objects' "$WINDOWS"; then
   pass "build-windows.sh: strips HAVE_MPGLIB/DECODE_ON_THE_FLY and guards with post-patch grep gate"
 else
   fail "build-windows.sh: missing mpglib stripping or post-patch grep gate"
+fi
+if grep -qF 'cp "$LAME_SRC/configMS.h" "$LAME_SRC/config.h"' "$WINDOWS"; then
+  pass "build-windows.sh: copies configMS.h to config.h before LAME nmake"
+else
+  fail "build-windows.sh: missing configMS.h -> config.h copy before LAME nmake"
+fi
+if grep -qF 'gsub(/\/GL/, "")' "$WINDOWS" &&
+   grep -qF 'gsub(/\/MT/, "/MD")' "$WINDOWS"; then
+  pass "build-windows.sh: strips /GL and aligns LAME CRT to /MD"
+else
+  fail "build-windows.sh: missing /GL strip or /MT -> /MD CRT alignment"
+fi
+if grep -qF -- '-G "NMake Makefiles"' "$WINDOWS" &&
+   ! grep -qF 'Visual Studio 17 2022' "$WINDOWS"; then
+  pass "build-windows.sh: builds Opus with NMake Makefiles (no hardcoded VS version)"
+else
+  fail "build-windows.sh: Opus must use NMake Makefiles without hardcoded VS generator"
 fi
 if grep -qE 'cmd //c.*MPG_OBJ=' "$WINDOWS"; then
   fail "build-windows.sh: must not pass MPG_OBJ= inside cmd //c (causes MSVC LNK1181)"
