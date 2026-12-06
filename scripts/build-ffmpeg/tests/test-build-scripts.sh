@@ -244,6 +244,13 @@ if grep -qF -- '-G "NMake Makefiles"' "$WINDOWS" &&
 else
   fail "build-windows.sh: Opus must use NMake Makefiles without hardcoded VS generator"
 fi
+if grep -qF -- '--extra-ldflags="-libpath:$WIN_PREFIX/lib"' "$WINDOWS" &&
+   ! grep -qF -- '--extra-ldflags="-L' "$WINDOWS" &&
+   grep -qF 'export PATH="$MSVC_BIN_DIR:$PATH"' "$WINDOWS"; then
+  pass "build-windows.sh: uses MSVC -libpath: ldflag and prepends MSVC bin dir to PATH"
+else
+  fail "build-windows.sh: must pass MSVC -libpath: (not -L) and prepend MSVC_BIN_DIR to PATH"
+fi
 if grep -qE 'cmd //c.*MPG_OBJ=' "$WINDOWS"; then
   fail "build-windows.sh: must not pass MPG_OBJ= inside cmd //c (causes MSVC LNK1181)"
 else

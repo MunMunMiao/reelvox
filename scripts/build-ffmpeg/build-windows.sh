@@ -44,6 +44,8 @@ case "$(uname -s)" in
   *) die "this script must run in an MSYS2/MINGW bash on Windows" ;;
 esac
 command -v cl >/dev/null 2>&1 || die "cl.exe not found: export the MSVC developer environment first"
+MSVC_BIN_DIR=$(dirname "$(command -v cl)")
+export PATH="$MSVC_BIN_DIR:$PATH"
 command -v nmake >/dev/null 2>&1 || die "nmake.exe not found: export the MSVC developer environment first"
 command -v lib >/dev/null 2>&1 || die "lib.exe not found: export the MSVC developer environment first"
 command -v dumpbin >/dev/null 2>&1 || die "dumpbin.exe not found: export the MSVC developer environment first"
@@ -100,7 +102,7 @@ CONFIGURE_ARGS=(
   --enable-filter="$FFMPEG_FILTERS"
   --pkg-config-flags=--static
   --extra-cflags="-I$WIN_PREFIX/include"
-  --extra-ldflags="-L$WIN_PREFIX/lib"
+  --extra-ldflags="-libpath:$WIN_PREFIX/lib"
 )
 
 LAME_DIR="$WORK_DIR/lame-$LAME_VERSION"
@@ -419,8 +421,14 @@ if [ "$NEED_CONFIGURE" = 1 ]; then
   log "Configuring FFmpeg $FFMPEG_VERSION for $TRIPLE"
   (
     cd "$FFMPEG_BUILD_DIR"
-    PKG_CONFIG_LIBDIR="$PREFIX/lib/pkgconfig" \
-      "$FFMPEG_SRC/configure" "${CONFIGURE_ARGS[@]}"
+    if ! PKG_CONFIG_LIBDIR="$PREFIX/lib/pkgconfig" \
+      "$FFMPEG_SRC/configure" "${CONFIGURE_ARGS[@]}"; then
+      if [ -f ffbuild/config.log ]; then
+        printf '=== tail ffbuild/config.log ===\n' >&2
+        tail -n 60 ffbuild/config.log >&2
+      fi
+      exit 1
+    fi
   )
 fi
 
