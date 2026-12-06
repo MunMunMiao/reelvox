@@ -112,7 +112,7 @@ LAME_NMAKE_ARGS=(MSVCVER=Win64 ASM=NO COMP=MS)
 LAME_SIGNATURE=$(printf '%s\n' \
   "version=$LAME_VERSION" \
   "sha256=$LAME_SHA256" \
-  "mode=msvc-nmake-no-mpglib-md-nogl" \
+  "mode=msvc-nmake-no-mpglib-x64-md-nogl" \
   "${LAME_NMAKE_ARGS[@]}")
 
 CONFIG_STAMP="$FFMPEG_BUILD_DIR/.configure-args"
@@ -296,29 +296,45 @@ patch_lame_no_mpglib() {
   [ -f "$src/configMS.h" ] || die "missing $src/configMS.h"
   [ -f "$src/Makefile.MSVC" ] || die "missing $src/Makefile.MSVC"
 
-  sed -E \
-    -e 's|^[[:space:]]*#[[:space:]]*define[[:space:]]+HAVE_MPGLIB\b.*$|/* #undef HAVE_MPGLIB */|' \
-    -e 's|^[[:space:]]*#[[:space:]]*define[[:space:]]+DECODE_ON_THE_FLY\b.*$|/* #undef DECODE_ON_THE_FLY */|' \
-    "$src/configMS.h" >"$src/configMS.h.patched"
+  tr -d '\r' <"$src/configMS.h" | sed -E \
+    -e 's|^[[:space:]]*#[[:space:]]*define[[:space:]]+HAVE_MPGLIB([^A-Za-z0-9_].*)?$|/* #undef HAVE_MPGLIB */|' \
+    -e 's|^[[:space:]]*#[[:space:]]*define[[:space:]]+DECODE_ON_THE_FLY([^A-Za-z0-9_].*)?$|/* #undef DECODE_ON_THE_FLY */|' \
+    >"$src/configMS.h.patched"
   mv "$src/configMS.h.patched" "$src/configMS.h"
 
-  # Strip /DHAVE_MPGLIB, /DDECODE_ON_THE_FLY, $(MPG_OBJ), multiline MPG_OBJ
-  # assignments, and /GL / /LTCG (so dumpbin /SYMBOLS reads COFF tables rather
-  # than LTCG IR), and align CRT to /MD to match FFmpeg and Opus.
+  # Patch LAME 3.100 Makefile.MSVC for x64 static library without mpglib:
+  # - switch MACHINE from /machine:I386 to /machine:X64
+  # - drop mpglib_sources, empty HIP_OBJ, drop libB and -Impglib
+  # - strip /DHAVE_MPGLIB, /DDECODE_ON_THE_FLY, and /GL / /LTCG (so dumpbin
+  #   /SYMBOLS reads COFF symbol tables instead of LTCG IR)
+  # - align CRT to /MD to match FFmpeg (--toolchain=msvc) and Opus
   awk '
     BEGIN { skip_mpg = 0 }
+    { sub(/\r$/, "") }
     skip_mpg {
       if ($0 !~ /\\[[:space:]]*$/) skip_mpg = 0
       next
     }
-    /^[[:space:]]*MPG_OBJ[[:space:]]*=/ {
+    /^[[:space:]]*mpglib_sources[[:space:]]*=/ {
       if ($0 ~ /\\[[:space:]]*$/) skip_mpg = 1
       next
+    }
+    /^[[:space:]]*HIP_OBJ[[:space:]]*=/ {
+      print "HIP_OBJ ="
+      next
+    }
+    /^[[:space:]]*MACHINE[[:space:]]*=[[:space:]]*\/machine:I386([[:space:]]|$)/ {
+      print "MACHINE = /machine:X64"
+      next
+    }
+    /^[[:space:]]*lib:[[:space:]]/ {
+      gsub(/[[:space:]]+libB([[:space:]]|$)/, "")
     }
     {
       gsub(/\/DHAVE_MPGLIB/, "")
       gsub(/\/DDECODE_ON_THE_FLY/, "")
-      gsub(/\$\(MPG_OBJ\)/, "")
+      gsub(/\$\(HIP_OBJ\)/, "")
+      gsub(/[[:space:]]*-Impglib/, "")
       gsub(/\/GL/, "")
       gsub(/\/LTCG/, "")
       gsub(/\/MT/, "/MD")
@@ -326,13 +342,18 @@ patch_lame_no_mpglib() {
     }
   ' "$src/Makefile.MSVC" >"$src/Makefile.MSVC.patched"
   mv "$src/Makefile.MSVC.patched" "$src/Makefile.MSVC"
+  rm -rf "$src/mpglib"
 
   if grep -Eq '^[[:space:]]*#[[:space:]]*define[[:space:]]+(HAVE_MPGLIB|DECODE_ON_THE_FLY)([^A-Za-z0-9_]|$)' "$src/configMS.h"; then
     die "failed to undefine HAVE_MPGLIB / DECODE_ON_THE_FLY in $src/configMS.h"
   fi
-  if grep -Eq '/D(HAVE_MPGLIB|DECODE_ON_THE_FLY)([^A-Za-z0-9_]|$)|\$\(MPG_OBJ\)|^[[:space:]]*MPG_OBJ[[:space:]]*=|/GL([^A-Za-z0-9_]|$)|/LTCG([^A-Za-z0-9_]|$)' "$src/Makefile.MSVC"; then
-    die "failed to strip mpglib/WPO flags/objects from $src/Makefile.MSVC"
+  if ! grep -Eq '^[[:space:]]*MACHINE[[:space:]]*=[[:space:]]*/machine:X64([[:space:]]|$)' "$src/Makefile.MSVC"; then
+    die "failed to switch MACHINE to /machine:X64 in $src/Makefile.MSVC"
   fi
+  if grep -Eq '/machine:I386|/D(HAVE_MPGLIB|DECODE_ON_THE_FLY)([^A-Za-z0-9_]|$)|\$\(HIP_OBJ\)|mpglib/|^[[:space:]]*mpglib_sources[[:space:]]*=|-Impglib|/GL([^A-Za-z0-9_]|$)|/LTCG([^A-Za-z0-9_]|$)' "$src/Makefile.MSVC"; then
+    die "failed to strip mpglib/WPO/x86 flags from $src/Makefile.MSVC"
+  fi
+  [ ! -e "$src/mpglib" ] || die "failed to remove $src/mpglib"
 }
 
 build_lame() {

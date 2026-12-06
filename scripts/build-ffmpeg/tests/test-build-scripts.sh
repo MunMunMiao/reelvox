@@ -214,10 +214,18 @@ else
 fi
 if grep -qF '/* #undef HAVE_MPGLIB */' "$WINDOWS" &&
    grep -qF '/* #undef DECODE_ON_THE_FLY */' "$WINDOWS" &&
-   grep -qF 'failed to strip mpglib/WPO flags/objects' "$WINDOWS"; then
+   grep -qF 'failed to strip mpglib/WPO/x86 flags' "$WINDOWS"; then
   pass "build-windows.sh: strips HAVE_MPGLIB/DECODE_ON_THE_FLY and guards with post-patch grep gate"
 else
   fail "build-windows.sh: missing mpglib stripping or post-patch grep gate"
+fi
+if grep -qF 'print "MACHINE = /machine:X64"' "$WINDOWS" &&
+   grep -qF 'print "HIP_OBJ ="' "$WINDOWS" &&
+   grep -qF 'mpglib_sources' "$WINDOWS" &&
+   grep -qF 'rm -rf "$src/mpglib"' "$WINDOWS"; then
+  pass "build-windows.sh: sets MACHINE=/machine:X64 and strips mpglib_sources/HIP_OBJ/libB/mpglib dir"
+else
+  fail "build-windows.sh: missing /machine:X64 switch or HIP_OBJ/mpglib stripping"
 fi
 if grep -qF 'cp "$LAME_SRC/configMS.h" "$LAME_SRC/config.h"' "$WINDOWS"; then
   pass "build-windows.sh: copies configMS.h to config.h before LAME nmake"
