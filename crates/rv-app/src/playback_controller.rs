@@ -57,6 +57,9 @@ pub struct PlaybackUiSnapshot {
     pub committed: bool,
 }
 
+type SerializedReply = Box<dyn FnOnce() + Send>;
+type SerializedOp = Box<dyn FnOnce(&crate::AppService) -> SerializedReply + Send>;
+
 enum PlaybackCommand {
     PlayOrToggle {
         seq: u64,
@@ -102,6 +105,10 @@ enum PlaybackCommand {
     ResolvePlayingTrack {
         track_id: i64,
         force: bool,
+    },
+    RunSerialized {
+        seq: u64,
+        task: SerializedOp,
     },
     Shutdown,
 }
@@ -225,7 +232,8 @@ impl PlaybackController {
         repo: LibraryRepository,
         settings: SettingsService,
     ) -> Self {
-        let initial_player_state = player.state();
+        let mut player_rx = player.subscribe();
+        let initial_player_state = player_rx.borrow_and_update().clone();
         let initial_snapshot = PlaybackUiSnapshot {
             position_sec: initial_player_state.current_time,
             player_state: initial_player_state,
@@ -238,7 +246,7 @@ impl PlaybackController {
 
         let shared = Arc::new(ControllerShared {
             app,
-            player: player.clone(),
+            player,
             repo,
             settings,
             state: Mutex::new(InternalState {
@@ -267,7 +275,7 @@ impl PlaybackController {
         let watch_cmd_tx = cmd_tx.clone();
         let watch_handle = thread::Builder::new()
             .name("rv-playback-watch".into())
-            .spawn(move || run_watch_bridge(watch_shared, watch_cmd_tx, player, shutdown_rx))
+            .spawn(move || run_watch_bridge(watch_shared, watch_cmd_tx, player_rx, shutdown_rx))
             .ok();
 
         let threads = match (ctrl_handle, watch_handle) {
@@ -455,6 +463,31 @@ impl PlaybackController {
         self.shared.player.dismiss_error();
     }
 
+    /// Runs an operation in FIFO order on the playback command worker thread.
+    ///
+    /// Keeps playback-related settings writes and resets ordered with queued transport and
+    /// volume/mute commands so live gain adjustments are never overwritten by concurrent writes.
+    pub fn run_serialized<T: Send + 'static>(
+        &self,
+        op: impl FnOnce(&crate::AppService) -> T + Send + 'static,
+    ) -> futures::channel::oneshot::Receiver<T> {
+        let (tx, rx) = futures::channel::oneshot::channel();
+        self.shared.enqueue_command(
+            &self.cmd_tx,
+            move |seq, _| PlaybackCommand::RunSerialized {
+                seq,
+                task: Box::new(move |app| {
+                    let result = op(app);
+                    Box::new(move || {
+                        let _ = tx.send(result);
+                    })
+                }),
+            },
+            None,
+        );
+        rx
+    }
+
     /// Invalidates cached queue/track metadata when library mutations occur.
     pub(crate) fn on_library_changed(&self, reason: LibraryChangeReason, track_ids: &[i64]) {
         let refresh_track_id = {
@@ -524,10 +557,9 @@ impl Drop for PlaybackController {
 fn run_watch_bridge(
     shared: Arc<ControllerShared>,
     cmd_tx: Sender<PlaybackCommand>,
-    player: AudioPlayer,
+    mut player_rx: watch::Receiver<PlayerStateSnapshot>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
-    let mut player_rx = player.subscribe();
     futures::executor::block_on(async {
         loop {
             if *shutdown_rx.borrow() {
@@ -661,6 +693,16 @@ fn run_command_worker(shared: Arc<ControllerShared>, cmd_rx: Receiver<PlaybackCo
                     shared.player.set_volume_preserving_mute(preview_gain);
                 }
                 finish_command(&shared, seq);
+            }
+            PlaybackCommand::RunSerialized { seq, task } => {
+                let send_reply = shared
+                    .app
+                    .upgrade()
+                    .map(|app| task(&crate::AppService::from_inner(app)));
+                finish_command(&shared, seq);
+                if let Some(send_reply) = send_reply {
+                    send_reply();
+                }
             }
         }
     }

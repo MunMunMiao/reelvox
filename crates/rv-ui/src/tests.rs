@@ -230,11 +230,12 @@ fn image_viewer_controls_fit_without_clipping_or_overlap(cx: &mut TestAppContext
     }
 }
 
+#[track_caller]
 pub(crate) fn wait_until(
     cx: &mut TestAppContext,
     mut ready: impl FnMut(&mut TestAppContext) -> bool,
 ) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + crate::test_support::UI_WAIT;
     loop {
         cx.run_until_parked();
         if ready(cx) {

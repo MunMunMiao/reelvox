@@ -1,6 +1,8 @@
 use std::time::Duration;
 
-use rv_core::{BackendEvent, LibraryChangeReason, LibraryQuery, PlaybackMode, SettingsKey};
+use rv_core::{
+    BackendEvent, LibraryChangeReason, LibraryQuery, PlaybackMode, SettingsKey, SettingsPatch,
+};
 use serde_json::json;
 
 use crate::{AppService, PlayerStatus};
@@ -344,4 +346,40 @@ async fn playback_controller_extrapolates_position_and_refreshes_metadata_after_
         resumed.playing_track.unwrap().title.as_deref(),
         Some("Track 0 Reloaded After Stop")
     );
+}
+
+#[tokio::test]
+async fn playback_controller_observes_settings_changed_immediately_after_open() {
+    for _ in 0..16 {
+        let test = open_app();
+        let mut playback = test.app.get_settings().unwrap().playback;
+        playback.mode = PlaybackMode::RepeatOne;
+        playback.volume = 0.25;
+        test.app
+            .set_settings(SettingsPatch {
+                playback: Some(Some(playback)),
+                ..SettingsPatch::default()
+            })
+            .unwrap();
+        let mut rx = test.app.playback().subscribe();
+        wait_committed(&mut rx, |snap| {
+            snap.player_state.mode == PlaybackMode::RepeatOne
+                && (snap.player_state.volume - 0.25).abs() < 0.001
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn playback_controller_run_serialized_orders_with_mute_commands() {
+    let test = open_app();
+    let playback = test.app.playback();
+    for step in 0..16 {
+        playback.toggle_mute();
+        let muted = playback
+            .run_serialized(|app| app.transport().state().muted)
+            .await
+            .expect("serialized op reply");
+        assert_eq!(muted, step % 2 == 0, "step {step}");
+    }
 }

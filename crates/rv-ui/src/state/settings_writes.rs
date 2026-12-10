@@ -220,7 +220,7 @@ impl WorkbenchState {
         };
         let id = self.settings_sync.next_id;
         self.settings_sync.next_id += 1;
-        let _on_player_queue = write.op.touches_playback();
+        let on_player_queue = write.op.touches_playback();
         let runner = self.settings_runner(&write.op);
         let superseded = Arc::new(Mutex::new(false));
         let gate = Arc::clone(&superseded);
@@ -233,13 +233,22 @@ impl WorkbenchState {
             write,
             superseded,
         });
-        let app = Arc::clone(&self.app);
-        let task = cx.background_spawn(async move { run(&app) });
-        cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            let result = task.await;
-            let _ = this.update(cx, |state, cx| state.finish_settings_write(id, result, cx));
-        })
-        .detach();
+        if on_player_queue {
+            let rx = self.app.playback().run_serialized(run);
+            cx.spawn(async move |this: WeakEntity<Self>, cx| {
+                let result = rx.await.ok().flatten();
+                let _ = this.update(cx, |state, cx| state.finish_settings_write(id, result, cx));
+            })
+            .detach();
+        } else {
+            let app = Arc::clone(&self.app);
+            let task = cx.background_spawn(async move { run(&app) });
+            cx.spawn(async move |this: WeakEntity<Self>, cx| {
+                let result = task.await;
+                let _ = this.update(cx, |state, cx| state.finish_settings_write(id, result, cx));
+            })
+            .detach();
+        }
     }
 
     /// The service call for `op`. A workspace persist captures the local workspace now.

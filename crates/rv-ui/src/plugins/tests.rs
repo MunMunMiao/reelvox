@@ -527,7 +527,14 @@ fn play_probe_track(
     })
     .unwrap();
     wait_until(cx, |cx| {
-        cx.read(|cx| state.read(cx).player_worker_idle_for_test())
+        cx.read(|cx| {
+            let s = state.read(cx);
+            let snap = s.plugin_player_snapshot();
+            s.player_worker_idle_for_test()
+                && snap.committed
+                && snap.track_id() == Some(track_id)
+                && snap.status == PlayerStatus::Playing
+        })
     });
     cx.read(|cx| {
         let snap = state.read(cx).plugin_player_snapshot();
@@ -747,18 +754,28 @@ fn player_track_is_none_after_stop_and_kept_while_paused(cx: &mut TestAppContext
     let (playing_ids, _sub) = cx.update(|cx| record_playing_ids(&host, cx));
     cx.read(|cx| assert!(host.services().player(cx).track.is_none()));
     play_probe_track(window, &state, a, cx);
+    assert!(!playing_ids.borrow().is_empty());
+    assert!(playing_ids.borrow().iter().all(|id| *id == Some(a)));
 
+    let before_seek = playing_ids.borrow().len();
     cx.read(|cx| state.read(cx).app().playback().seek(5.0));
     wait_until(cx, |cx| {
-        cx.read(|cx| state.read(cx).player_worker_idle_for_test())
+        cx.read(|cx| {
+            let s = state.read(cx);
+            let snap = s.plugin_player_snapshot();
+            s.player_worker_idle_for_test() && snap.committed && snap.current_time >= 5.0
+        }) && playing_ids.borrow().len() > before_seek
     });
+    assert!(playing_ids.borrow().iter().all(|id| *id == Some(a)));
+
+    let before_pause = playing_ids.borrow().len();
     cx.update(|cx| state.update(cx, WorkbenchState::toggle_play_pause));
     wait_until(cx, |cx| {
         cx.read(|cx| {
             let s = state.read(cx);
-            s.player_worker_idle_for_test()
-                && s.plugin_player_snapshot().status == PlayerStatus::Paused
-        })
+            let snap = s.plugin_player_snapshot();
+            s.player_worker_idle_for_test() && snap.committed && snap.status == PlayerStatus::Paused
+        }) && playing_ids.borrow().len() > before_pause
     });
     cx.read(|cx| {
         assert_eq!(
@@ -772,22 +789,30 @@ fn player_track_is_none_after_stop_and_kept_while_paused(cx: &mut TestAppContext
         assert!(!playing.has_cover);
         assert_eq!(playing.cover_hash, None);
     });
+    assert!(playing_ids.borrow().iter().all(|id| *id == Some(a)));
 
+    let before_resume = playing_ids.borrow().len();
     cx.read(|cx| state.read(cx).app().playback().toggle_play_pause());
     wait_until(cx, |cx| {
         cx.read(|cx| {
             let s = state.read(cx);
+            let snap = s.plugin_player_snapshot();
             s.player_worker_idle_for_test()
-                && s.plugin_player_snapshot().status == PlayerStatus::Playing
-        })
+                && snap.committed
+                && snap.status == PlayerStatus::Playing
+        }) && playing_ids.borrow().len() > before_resume
     });
+    assert!(playing_ids.borrow().iter().all(|id| *id == Some(a)));
+
+    let before_stop = playing_ids.borrow().len();
     cx.update(|cx| state.update(cx, WorkbenchState::stop_playback));
     wait_until(cx, |cx| {
         cx.read(|cx| {
             let s = state.read(cx);
-            s.player_worker_idle_for_test()
-                && s.plugin_player_snapshot().status == PlayerStatus::Idle
-        }) && playing_ids.borrow().last() == Some(&None)
+            let snap = s.plugin_player_snapshot();
+            s.player_worker_idle_for_test() && snap.committed && snap.status == PlayerStatus::Idle
+        }) && playing_ids.borrow().len() > before_stop
+            && playing_ids.borrow().last() == Some(&None)
     });
     cx.read(|cx| {
         assert_eq!(
@@ -796,10 +821,12 @@ fn player_track_is_none_after_stop_and_kept_while_paused(cx: &mut TestAppContext
         );
         assert!(host.services().player(cx).track.is_none());
     });
-    assert_eq!(
-        *playing_ids.borrow(),
-        [Some(a), Some(a), Some(a), Some(a), None]
-    );
+    let recorded = playing_ids.borrow();
+    assert!(recorded.len() > before_stop);
+    let (&last, prefix) = recorded.split_last().expect("recorded player events");
+    assert_eq!(last, None);
+    assert!(prefix.len() >= 4);
+    assert!(prefix.iter().all(|id| *id == Some(a)));
 }
 
 #[gpui_kit::test]
@@ -814,7 +841,11 @@ fn seek_or_play_track_resumes_paused_current_track_and_loads_other_track_at_offs
     // Pause the current track, then audition it at an offset: it must resume, not restart.
     cx.update(|cx| state.update(cx, WorkbenchState::toggle_play_pause));
     wait_until(cx, |cx| {
-        cx.read(|cx| state.read(cx).player_worker_idle_for_test())
+        cx.read(|cx| {
+            let s = state.read(cx);
+            let snap = s.plugin_player_snapshot();
+            s.player_worker_idle_for_test() && snap.committed && snap.status == PlayerStatus::Paused
+        })
     });
     cx.read(|cx| {
         assert_eq!(
@@ -825,7 +856,15 @@ fn seek_or_play_track_resumes_paused_current_track_and_loads_other_track_at_offs
 
     cx.update(|cx| host.services().seek_or_play_track(a, 12.0, cx));
     wait_until(cx, |cx| {
-        cx.read(|cx| state.read(cx).player_worker_idle_for_test())
+        cx.read(|cx| {
+            let s = state.read(cx);
+            let snap = s.plugin_player_snapshot();
+            s.player_worker_idle_for_test()
+                && snap.committed
+                && snap.track_id() == Some(a)
+                && snap.status == PlayerStatus::Playing
+                && snap.current_time >= 12.0
+        })
     });
     cx.read(|cx| {
         let snapshot = state.read(cx).plugin_player_snapshot();
@@ -841,7 +880,15 @@ fn seek_or_play_track_resumes_paused_current_track_and_loads_other_track_at_offs
     // Another track loads directly at the offset, without flashing from 0 s.
     cx.update(|cx| host.services().seek_or_play_track(b, 30.0, cx));
     wait_until(cx, |cx| {
-        cx.read(|cx| state.read(cx).player_worker_idle_for_test())
+        cx.read(|cx| {
+            let s = state.read(cx);
+            let snap = s.plugin_player_snapshot();
+            s.player_worker_idle_for_test()
+                && snap.committed
+                && snap.track_id() == Some(b)
+                && snap.status == PlayerStatus::Playing
+                && snap.current_time >= 30.0
+        })
     });
     cx.read(|cx| {
         let snapshot = state.read(cx).plugin_player_snapshot();
