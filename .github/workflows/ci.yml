@@ -153,9 +153,24 @@ jobs:
         run: |
           choco install -y cmake ninja ffmpeg
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Point directly at Chocolatey's real binaries rather than its ShimGen wrappers in
+          # C:\ProgramData\chocolatey\bin: killing a ShimGen wrapper on transcode cancel leaves
+          # the grandchild ffmpeg.exe running and holding staging files open (os error 32).
+          $ffmpegRoot = "C:\ProgramData\chocolatey\lib\ffmpeg"
+          $ffmpeg = Get-ChildItem -Path $ffmpegRoot -Filter "ffmpeg.exe" -Recurse |
+            Select-Object -First 1 -ExpandProperty FullName
+          $ffprobe = Get-ChildItem -Path $ffmpegRoot -Filter "ffprobe.exe" -Recurse |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $ffmpeg -or -not $ffprobe) {
+            Write-Error "Failed to locate real ffmpeg.exe and ffprobe.exe under $ffmpegRoot"
+            exit 1
+          }
+          Write-Host "Resolved FFmpeg: $ffmpeg"
+          Write-Host "Resolved FFprobe: $ffprobe"
           "C:\ProgramData\chocolatey\bin" >> $env:GITHUB_PATH
-          "RV_FFMPEG_PATH=C:\ProgramData\chocolatey\bin\ffmpeg.exe" >> $env:GITHUB_ENV
-          "RV_FFPROBE_PATH=C:\ProgramData\chocolatey\bin\ffprobe.exe" >> $env:GITHUB_ENV
+          (Split-Path -Parent $ffmpeg) >> $env:GITHUB_PATH
+          "RV_FFMPEG_PATH=$ffmpeg" >> $env:GITHUB_ENV
+          "RV_FFPROBE_PATH=$ffprobe" >> $env:GITHUB_ENV
 
       - name: Ensure Rust components
         run: rustup component add clippy rustfmt && rustc --version && cargo --version
@@ -238,9 +253,24 @@ jobs:
         run: |
           choco install -y cmake ninja ffmpeg
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Point directly at Chocolatey's real binaries rather than its ShimGen wrappers in
+          # C:\ProgramData\chocolatey\bin: killing a ShimGen wrapper on transcode cancel leaves
+          # the grandchild ffmpeg.exe running and holding staging files open (os error 32).
+          $ffmpegRoot = "C:\ProgramData\chocolatey\lib\ffmpeg"
+          $ffmpeg = Get-ChildItem -Path $ffmpegRoot -Filter "ffmpeg.exe" -Recurse |
+            Select-Object -First 1 -ExpandProperty FullName
+          $ffprobe = Get-ChildItem -Path $ffmpegRoot -Filter "ffprobe.exe" -Recurse |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $ffmpeg -or -not $ffprobe) {
+            Write-Error "Failed to locate real ffmpeg.exe and ffprobe.exe under $ffmpegRoot"
+            exit 1
+          }
+          Write-Host "Resolved FFmpeg: $ffmpeg"
+          Write-Host "Resolved FFprobe: $ffprobe"
           "C:\ProgramData\chocolatey\bin" >> $env:GITHUB_PATH
-          "RV_FFMPEG_PATH=C:\ProgramData\chocolatey\bin\ffmpeg.exe" >> $env:GITHUB_ENV
-          "RV_FFPROBE_PATH=C:\ProgramData\chocolatey\bin\ffprobe.exe" >> $env:GITHUB_ENV
+          (Split-Path -Parent $ffmpeg) >> $env:GITHUB_PATH
+          "RV_FFMPEG_PATH=$ffmpeg" >> $env:GITHUB_ENV
+          "RV_FFPROBE_PATH=$ffprobe" >> $env:GITHUB_ENV
 
       - name: Check Rust toolchain
         run: rustc --version && cargo --version
@@ -373,9 +403,24 @@ jobs:
         run: |
           choco install -y cmake ninja ffmpeg
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Point directly at Chocolatey's real binaries rather than its ShimGen wrappers in
+          # C:\ProgramData\chocolatey\bin: killing a ShimGen wrapper on transcode cancel leaves
+          # the grandchild ffmpeg.exe running and holding staging files open (os error 32).
+          $ffmpegRoot = "C:\ProgramData\chocolatey\lib\ffmpeg"
+          $ffmpeg = Get-ChildItem -Path $ffmpegRoot -Filter "ffmpeg.exe" -Recurse |
+            Select-Object -First 1 -ExpandProperty FullName
+          $ffprobe = Get-ChildItem -Path $ffmpegRoot -Filter "ffprobe.exe" -Recurse |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $ffmpeg -or -not $ffprobe) {
+            Write-Error "Failed to locate real ffmpeg.exe and ffprobe.exe under $ffmpegRoot"
+            exit 1
+          }
+          Write-Host "Resolved FFmpeg: $ffmpeg"
+          Write-Host "Resolved FFprobe: $ffprobe"
           "C:\ProgramData\chocolatey\bin" >> $env:GITHUB_PATH
-          "RV_FFMPEG_PATH=C:\ProgramData\chocolatey\bin\ffmpeg.exe" >> $env:GITHUB_ENV
-          "RV_FFPROBE_PATH=C:\ProgramData\chocolatey\bin\ffprobe.exe" >> $env:GITHUB_ENV
+          (Split-Path -Parent $ffmpeg) >> $env:GITHUB_PATH
+          "RV_FFMPEG_PATH=$ffmpeg" >> $env:GITHUB_ENV
+          "RV_FFPROBE_PATH=$ffprobe" >> $env:GITHUB_ENV
 
       - name: Check Rust toolchain
         run: rustc --version && cargo --version
