@@ -1798,7 +1798,7 @@ mod tests {
         until(cx, |_| {
             let snap = app.playback().snapshot();
             snap.player_state.status == PlayerStatus::Playing
-                && snap.player_state.track_id.is_some()
+                && snap.player_state.track_id == Some(track_a)
         });
 
         // Stop returns status to Idle with track_id = None, while keeping queue populated.
@@ -1813,7 +1813,7 @@ mod tests {
         });
         assert!(!app.playback().snapshot().player_state.queue.is_empty());
 
-        // Next and Play/Pause remain enabled after Stop and resume playback cleanly.
+        // After Stop (`track_id = None`), Next resumes from queue[0] (`track_a`).
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.click("player-next", cx);
@@ -1822,10 +1822,22 @@ mod tests {
         until(cx, |_| {
             let snap = app.playback().snapshot();
             snap.player_state.status == PlayerStatus::Playing
+                && snap.player_state.track_id == Some(track_a)
+        });
+
+        // Next while playing `track_a` advances to `track_b` immediately without waiting for EOF.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("player-next", cx);
+        })
+        .expect("click next while playing");
+        until(cx, |_| {
+            let snap = app.playback().snapshot();
+            snap.player_state.status == PlayerStatus::Playing
                 && snap.player_state.track_id == Some(track_b)
         });
 
-        // Stop again and resume via play/pause.
+        // Stop again and resume via play/pause (`queue[0]` == `track_a`).
         cx.update_window(window, |_, window, cx| {
             window.click("player-stop", cx);
         })
@@ -1842,9 +1854,8 @@ mod tests {
         until(cx, |_| {
             let snap = app.playback().snapshot();
             snap.player_state.status == PlayerStatus::Playing
-                && snap.player_state.track_id.is_some()
+                && snap.player_state.track_id == Some(track_a)
         });
-        let _ = track_a;
     }
 
     const LONG_TITLE: &str = "深海的回声与城市的霓虹在午夜交织成一首永不落幕的长歌 The Long and Winding Title That Keeps Going";

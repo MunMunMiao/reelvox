@@ -323,6 +323,12 @@ else
   fail "build-linux.sh: missing nm mpglib/mp3 symbol screen"
 fi
 
+if grep -qF -- '--disable-stripping' "$LINUX"; then
+  pass "build-linux.sh: passes --disable-stripping so make keeps .symtab for nm_screen"
+else
+  fail "build-linux.sh: missing --disable-stripping (make strips static ELFs before nm_screen)"
+fi
+
 screen_line=$(first_line "$LINUX" '^check_sidecars "\$STAGE/ffmpeg-\$PLATFORM"')
 strip_call_line=$(first_line "$LINUX" '^strip_binary "\$STAGE/ffmpeg-\$PLATFORM"')
 if [ -n "$screen_line" ] && [ -n "$strip_call_line" ] && [ "$screen_line" -lt "$strip_call_line" ]; then
@@ -566,7 +572,7 @@ else
   pass "ffmpeg.yml: macos job has no legacy triple, Rosetta, or matrix"
 fi
 
-if grep -qF 'PLATFORM: macos-arm64' <<<"$ffmpeg_macos" &&
+if grep -qF 'SIDECAR_PLATFORM: macos-arm64' <<<"$ffmpeg_macos" &&
    grep -qF 'scripts/build-ffmpeg/build-macos.sh' <<<"$ffmpeg_macos" &&
    grep -qF 'scripts/build-ffmpeg/verify.sh' <<<"$ffmpeg_macos" &&
    grep -qF 'scripts/build-ffmpeg/tests/test-verify-negative.sh' <<<"$ffmpeg_macos"; then
@@ -575,15 +581,16 @@ else
   fail "ffmpeg.yml: macos job missing macos-arm64 build/verify/negative-test steps"
 fi
 
-if grep -qF 'PLATFORM: windows-amd64' <<<"$ffmpeg_windows" &&
+if grep -qF 'SIDECAR_PLATFORM: windows-amd64' <<<"$ffmpeg_windows" &&
+   ! grep -qE '^[[:space:]]+PLATFORM:' <<<"$ffmpeg_windows" &&
    grep -qF 'scripts/build-ffmpeg/build-windows.sh' <<<"$ffmpeg_windows" &&
    grep -qF 'scripts/build-ffmpeg/verify.sh' <<<"$ffmpeg_windows"; then
-  pass "ffmpeg.yml: windows job runs build-windows.sh and verify.sh for windows-amd64"
+  pass "ffmpeg.yml: windows job runs build-windows.sh and verify.sh for windows-amd64 without PLATFORM collision"
 else
-  fail "ffmpeg.yml: windows job missing windows-amd64 build/verify steps"
+  fail "ffmpeg.yml: windows job missing windows-amd64 build/verify steps or reintroduces PLATFORM env collision"
 fi
 
-if grep -qF 'PLATFORM: linux-amd64' <<<"$ffmpeg_linux" &&
+if grep -qF 'SIDECAR_PLATFORM: linux-amd64' <<<"$ffmpeg_linux" &&
    grep -qF 'versions.env' <<<"$ffmpeg_linux" &&
    grep -qF 'ALPINE_IMAGE' <<<"$ffmpeg_linux" &&
    grep -qF 'docker run' <<<"$ffmpeg_linux" &&

@@ -38,8 +38,8 @@ license = "MIT"
 # Internal desktop workspace: keep `publish = false` so crates are never published to crates.io accidentally.
 publish = false
 version = "0.1.0"
-# Declare the version supported today; lowering it requires measurement with `cargo msrv`.
-rust-version = "1.98"
+# `gpui-kit 0.13.0` (`gpui-pre 0.3.16`) calls `str::trim_prefix`, stabilized in Rust 1.100.
+rust-version = "1.100"
 
 [workspace.dependencies]
 rv-core = { path = "crates/rv-core", version = "=0.1.0" }

@@ -2433,7 +2433,10 @@ mod rendering {
 
     /// The player's iOS square widget must fill a square tile with visible artwork and transport.
     fn player_square_widget_renders_proportionally() {
-        let mut harness = boot_shell((1280.0, 820.0), ThemePreference::Dark);
+        let mut harness = boot_shell(
+            (1280.0, 820.0 + rv_ui::menu::IN_WINDOW_MENU_HEIGHT),
+            ThemePreference::Dark,
+        );
         harness.cx.update(|cx| {
             harness.state.update(cx, |state, cx| {
                 state.commit_canvas_items(

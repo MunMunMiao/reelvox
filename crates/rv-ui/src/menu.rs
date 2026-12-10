@@ -12,7 +12,8 @@ use rv_i18n::{
 };
 use rv_plugin_api::NativeMenuSlot;
 
-pub(crate) const IN_WINDOW_MENU_HEIGHT: f32 = if cfg!(target_os = "macos") { 0. } else { 28. };
+/// Height reserved for the in-window menu bar on non-macOS platforms (0 on macOS).
+pub const IN_WINDOW_MENU_HEIGHT: f32 = if cfg!(target_os = "macos") { 0. } else { 28. };
 
 /// Convert the i18n menu template into GPUI menus for the current workbench.
 pub(crate) fn build_gpui_menus(state: ApplicationMenuState<'_>, cx: &App) -> Vec<Menu> {

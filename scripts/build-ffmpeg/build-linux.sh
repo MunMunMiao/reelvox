@@ -85,6 +85,7 @@ CONFIGURE_ARGS=(
   --disable-network
   --disable-doc
   --disable-ffplay
+  --disable-stripping
   --enable-small
   --disable-gpl
   --disable-version3

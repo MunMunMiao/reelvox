@@ -23,6 +23,7 @@ impl WorkbenchState {
         self.spawn_player_bridge(cx);
         Self::start_tab_maintenance(cx);
         self.drain_events(cx);
+        self.refresh_playback_snapshot(cx);
         self.sync_quit_guard(cx);
     }
 

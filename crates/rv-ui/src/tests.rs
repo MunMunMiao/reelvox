@@ -4203,6 +4203,42 @@ fn startup_restore_playback_and_play_do_not_unmute(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn start_bridges_catches_playback_update_published_before_subscribe(cx: &mut TestAppContext) {
+    let (dir, handle) = test_runtime(cx);
+    let app = Arc::new(
+        AppService::open(AppServiceConfig::in_memory_for_testing(&dir)).expect("app service"),
+    );
+    let state = cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+        cx.new(|cx| WorkbenchState::new_with_library_loading(app.clone(), handle.clone(), true, cx))
+    });
+    assert_eq!(
+        cx.update(|cx| state.read(cx).playback_snapshot().player_state.mode),
+        PlaybackMode::Sequential
+    );
+
+    let mut playback = app.get_settings().unwrap().playback;
+    playback.mode = PlaybackMode::RepeatOne;
+    app.set_settings(SettingsPatch {
+        playback: Some(Some(playback)),
+        ..SettingsPatch::default()
+    })
+    .unwrap();
+    wait_until(cx, |_| {
+        app.playback().snapshot().player_state.mode == PlaybackMode::RepeatOne
+    });
+
+    cx.update(|cx| {
+        state.update(cx, WorkbenchState::start_bridges);
+    });
+    assert_eq!(
+        cx.update(|cx| state.read(cx).playback_snapshot().player_state.mode),
+        PlaybackMode::RepeatOne
+    );
+}
+
+#[gpui_kit::test]
 fn startup_and_reload_fall_back_to_the_default_worklist(cx: &mut TestAppContext) {
     let (dir, tokio) = test_runtime(cx);
     let app = Arc::new(AppService::open(AppServiceConfig::in_memory_for_testing(&dir)).unwrap());

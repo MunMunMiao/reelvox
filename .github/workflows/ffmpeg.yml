@@ -41,7 +41,7 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 120
     env:
-      PLATFORM: macos-arm64
+      SIDECAR_PLATFORM: macos-arm64
     steps:
       - name: Check out with TagLib submodule
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -55,9 +55,9 @@ jobs:
         with:
           path: |
             scripts/build-ffmpeg/work
-          key: ffmpeg-${{ runner.os }}-${{ env.PLATFORM }}-${{ hashFiles('scripts/build-ffmpeg/versions.env', 'scripts/build-ffmpeg/components.env', 'scripts/build-ffmpeg/build-macos.sh') }}
+          key: ffmpeg-${{ runner.os }}-${{ env.SIDECAR_PLATFORM }}-${{ hashFiles('scripts/build-ffmpeg/versions.env', 'scripts/build-ffmpeg/components.env', 'scripts/build-ffmpeg/build-macos.sh') }}
           restore-keys: |
-            ffmpeg-${{ runner.os }}-${{ env.PLATFORM }}-
+            ffmpeg-${{ runner.os }}-${{ env.SIDECAR_PLATFORM }}-
 
       - name: Confirm no build output came from the cache
         run: |
@@ -78,19 +78,19 @@ jobs:
           cmake --version | head -n 1
 
       - name: Build ffmpeg and ffprobe
-        run: scripts/build-ffmpeg/build-macos.sh "$PLATFORM"
+        run: scripts/build-ffmpeg/build-macos.sh "$SIDECAR_PLATFORM"
 
       - name: Verify the sidecars
         run: |
           set -euo pipefail
-          scripts/build-ffmpeg/verify.sh "$PLATFORM"
+          scripts/build-ffmpeg/verify.sh "$SIDECAR_PLATFORM"
           scripts/build-ffmpeg/tests/test-verify-negative.sh
 
       - name: Upload sidecars and checksums
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ffmpeg-${{ env.PLATFORM }}
-          path: scripts/build-ffmpeg/out/${{ env.PLATFORM }}/
+          name: ffmpeg-${{ env.SIDECAR_PLATFORM }}
+          path: scripts/build-ffmpeg/out/${{ env.SIDECAR_PLATFORM }}/
           if-no-files-found: error
 
   windows:
@@ -98,7 +98,8 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 120
     env:
-      PLATFORM: windows-amd64
+      # Avoid `PLATFORM`, which ilammy/msvc-dev-cmd overwrites via Windows' case-insensitive `Platform=x64`.
+      SIDECAR_PLATFORM: windows-amd64
     steps:
       - name: Check out with TagLib submodule
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -146,9 +147,9 @@ jobs:
         with:
           path: |
             scripts/build-ffmpeg/work
-          key: ffmpeg-${{ runner.os }}-${{ env.PLATFORM }}-${{ hashFiles('scripts/build-ffmpeg/versions.env', 'scripts/build-ffmpeg/components.env', 'scripts/build-ffmpeg/build-windows.sh') }}
+          key: ffmpeg-${{ runner.os }}-${{ env.SIDECAR_PLATFORM }}-${{ hashFiles('scripts/build-ffmpeg/versions.env', 'scripts/build-ffmpeg/components.env', 'scripts/build-ffmpeg/build-windows.sh') }}
           restore-keys: |
-            ffmpeg-${{ runner.os }}-${{ env.PLATFORM }}-
+            ffmpeg-${{ runner.os }}-${{ env.SIDECAR_PLATFORM }}-
 
       - name: Confirm no build output came from the cache
         shell: bash
@@ -161,17 +162,17 @@ jobs:
 
       - name: Build ffmpeg.exe and ffprobe.exe
         shell: msys2 {0}
-        run: ./scripts/build-ffmpeg/build-windows.sh "$PLATFORM"
+        run: ./scripts/build-ffmpeg/build-windows.sh "$SIDECAR_PLATFORM"
 
       - name: Verify the Windows binaries
         shell: msys2 {0}
-        run: ./scripts/build-ffmpeg/verify.sh "$PLATFORM"
+        run: ./scripts/build-ffmpeg/verify.sh "$SIDECAR_PLATFORM"
 
       - name: Upload sidecars and checksums
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ffmpeg-${{ env.PLATFORM }}
-          path: scripts/build-ffmpeg/out/${{ env.PLATFORM }}/
+          name: ffmpeg-${{ env.SIDECAR_PLATFORM }}
+          path: scripts/build-ffmpeg/out/${{ env.SIDECAR_PLATFORM }}/
           if-no-files-found: error
 
   linux:
@@ -179,7 +180,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
-      PLATFORM: linux-amd64
+      SIDECAR_PLATFORM: linux-amd64
     steps:
       - name: Check out with TagLib submodule
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -192,9 +193,9 @@ jobs:
         with:
           path: |
             scripts/build-ffmpeg/work
-          key: ffmpeg-${{ runner.os }}-${{ env.PLATFORM }}-${{ hashFiles('scripts/build-ffmpeg/versions.env', 'scripts/build-ffmpeg/components.env', 'scripts/build-ffmpeg/build-linux.sh') }}
+          key: ffmpeg-${{ runner.os }}-${{ env.SIDECAR_PLATFORM }}-${{ hashFiles('scripts/build-ffmpeg/versions.env', 'scripts/build-ffmpeg/components.env', 'scripts/build-ffmpeg/build-linux.sh') }}
           restore-keys: |
-            ffmpeg-${{ runner.os }}-${{ env.PLATFORM }}-
+            ffmpeg-${{ runner.os }}-${{ env.SIDECAR_PLATFORM }}-
 
       - name: Confirm no build output came from the cache
         run: |
@@ -220,7 +221,7 @@ jobs:
           HOST_UID="$(id -u)"
           HOST_GID="$(id -g)"
           docker run --rm --platform linux/amd64 \
-            -e PLATFORM="$PLATFORM" \
+            -e SIDECAR_PLATFORM="$SIDECAR_PLATFORM" \
             -e HOST_UID="$HOST_UID" \
             -e HOST_GID="$HOST_GID" \
             -v "${GITHUB_WORKSPACE:-$PWD}:/work" \
@@ -231,8 +232,8 @@ jobs:
                 bash build-base cmake pkgconf nasm curl tar xz gzip sed gawk \
                 coreutils binutils file python3 gnupg ca-certificates
               rc=0
-              if bash scripts/build-ffmpeg/build-linux.sh "$PLATFORM"; then
-                bash scripts/build-ffmpeg/verify.sh "$PLATFORM" || rc=$?
+              if bash scripts/build-ffmpeg/build-linux.sh "$SIDECAR_PLATFORM"; then
+                bash scripts/build-ffmpeg/verify.sh "$SIDECAR_PLATFORM" || rc=$?
               else
                 rc=$?
               fi
@@ -243,8 +244,8 @@ jobs:
       - name: Upload sidecars and checksums
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ffmpeg-${{ env.PLATFORM }}
-          path: scripts/build-ffmpeg/out/${{ env.PLATFORM }}/
+          name: ffmpeg-${{ env.SIDECAR_PLATFORM }}
+          path: scripts/build-ffmpeg/out/${{ env.SIDECAR_PLATFORM }}/
           if-no-files-found: error
 
   publish:
