@@ -1,6 +1,6 @@
 # 持续集成与打包工作流
 
-本文件说明 `.github/workflows/` 下的四个纯 Rust GPUI 桌面工作区 GitHub Actions 工作流（`ci.yml`、`cache-warm.yml`、`ffmpeg.yml`、`bundle.yml`）、仓库级反漂移门禁 `scripts/guardrails.sh`、可选签名密钥，以及在本地 macOS 上复现 CI 检查的完整命令。
+本文件说明 `.github/workflows/` 下的三个纯 Rust GPUI 桌面工作区 GitHub Actions 工作流（`ci.yml`、`ffmpeg.yml`、`bundle.yml`）、仓库级反漂移门禁 `scripts/guardrails.sh`、可选签名密钥，以及在本地 macOS 上复现 CI 检查的完整命令。
 
 > **架构基线说明**：当前工作区已完全迁移为纯 Rust（edition 2024）+ `gpui-kit` 0.13.0 桌面应用（`reelvox` 二进制位于 `crates/rv-ui`）。仓库中不再存在 `src-tauri`、Node/npm、Vite、Paraglide 或 `rv-api`；多语言目录由 `crates/rv-i18n/build.rs` 在编译期直接合并 `messages/parts/<area>.<locale>.json` 到 `$OUT_DIR`。工程规范详见根目录 [AGENTS.md](../AGENTS.md)。
 
@@ -47,29 +47,17 @@ cargo test --locked --doc --workspace
 - **离屏 GPU 像素探针**：`test` 在 macOS（Metal）和 Linux（WGPU/lavapipe）上、`crates/rv-ui/tests/rendering.rs` 存在时执行 `cargo test --locked -p rv-ui --features test-support --test rendering`。Windows 缺少当前 GPUI 的无头渲染器，跳过此步。
 - **clean-tree 断言**：保留在 `test`，全部测试完成后通过 `git status --porcelain` 检查构建是否污染仓库。Windows 继续归一化 `scripts` 下 `.sh`/`.env` 的行尾；`.gitattributes` 本身也固定这些文件为 LF。
 
-### 2. `cache-warm.yml` 与缓存策略
+#### 缓存策略
 
-在推送到 `main`、每天 **02:43 UTC**（`43 2 * * *`）及 `workflow_dispatch` 时触发。job `cache-warm` 使用 macOS/Ubuntu/Windows 原生矩阵，`fail-fast: false`，之后由 `prune` job 清理旧缓存；没有任何其他 workflow 依赖它们；其失败不阻塞 CI 或打包。
+所有构建缓存均在正常 `ci.yml` 运行过程中按需自动保存，不再维护独立的定时/推送预热工作流；旧缓存依赖 GitHub Actions 自带的 10 GB 配额 LRU 淘汰与 7 天未访问过期机制自动回收。缓存分为三层：
 
-预热递归检出子模块，安装与 CI 相同的原生依赖，按仓库固定工具链依次执行下列命令，**只编译测试二进制，绝不执行测试**：
-
-```bash
-cargo fetch --locked
-cargo build --locked --workspace --tests
-cargo build --locked -p xtask
-```
-
-预热也设置上述三个 Cargo 体积控制环境变量。缓存分为三层：
-
-- **Rust 依赖缓存**：`Swatinem/rust-cache` 在 `checks`、`lint`、`test`、`release-build` 和预热中共用 `shared-key: reelvox-${{ runner.os }}-${{ runner.arch }}`，让独立预热能供 CI 恢复；action 继续按 Rust 工具链、Cargo 配置及锁文件区分缓存。所有步骤设置 `cache-bin: false`，不缓存 `~/.cargo/bin`；`cache-workspace-crates: false`，工作区自身的产物不保留。`checks`/`release-build` 只恢复（`save-if: false`），`lint`/`test` 与预热采用默认保存。`lint`/`test` 同时设置 job 级 `CACHE_ON_FAILURE: 'true'` 和输入 `cache-on-failure: true`：固定版本 action 会根据该输入重写环境变量，二者一致才能使失败后的保存生效。已有精确键命中时 action 不重写缓存。实现依据：[固定版本 rust-cache](https://github.com/Swatinem/rust-cache/tree/d1527c8f67ef9af357290475d4af4b0fab8f12e0)。
-- **独立 TagLib 缓存**：`lint`、`test` 和预热在构建前将 `git submodule status taglib | awk '{print $1}'` 写入 `TAGLIB_SHA`，通过 `actions/cache` 缓存 `target/taglib`，键为 `${{ runner.os }}-${{ runner.arch }}-taglib-${{ env.TAGLIB_SHA }}`；该目录按 target/profile 存放 CMake 输出。它在 Rust cache 恢复之后恢复，并在 Rust cache 清理之前保存。TagLib 使用 `actions/cache` 默认的成功后保存；Rust 的失败保存选项不作用于这个独立缓存。预热没有测试步骤，因此测试失败不会阻止预热保存。
-- **Linux 软件包缓存**：`ci.yml` 与预热的 Linux 步骤统一调用本地 composite action `.github/actions/linux-deps`（包列表只在这里维护）。它把下载的 `.deb` 缓存在 `/tmp/apt-archives`，键为 `apt-<os>-<arch>-<runner 镜像版本与 action 文件的哈希>`，并按 `apt-<os>-<arch>-` 前缀回退，缺的包才下载。只有预热写缓存（`save-cache: "true"`），`ci.yml` 只恢复。命中时仍执行 `apt-get update` 与解包安装。
-
-`prune` job 在矩阵结束后运行，是仓库里唯一持有 `actions: write` 的 job：按 ref 和“去掉末尾哈希的键名”分组，每组只保留最新一份缓存。它是事后清理，不是硬上限：锁文件变化后、下次清理前总量可能暂时超过配额，超出部分由 GitHub 按最久未访问淘汰。
+- **Rust 依赖缓存**：`Swatinem/rust-cache` 在 `checks`、`lint`、`test`、`release-build` 中共用 `shared-key: reelvox-${{ runner.os }}-${{ runner.arch }}`，action 继续按 Rust 工具链、Cargo 配置及锁文件区分缓存。所有步骤设置 `cache-bin: false`，不缓存 `~/.cargo/bin`；`cache-workspace-crates: false`，工作区自身的产物不保留。`checks`/`release-build` 只恢复（`save-if: false`），`lint`/`test` 自动保存并同时设置 job 级 `CACHE_ON_FAILURE: 'true'` 和输入 `cache-on-failure: true`：固定版本 action 会根据该输入重写环境变量，二者一致才能使失败后的保存生效。已有精确键命中时 action 不重写缓存。实现依据：[固定版本 rust-cache](https://github.com/Swatinem/rust-cache/tree/d1527c8f67ef9af357290475d4af4b0fab8f12e0)。
+- **独立 TagLib 缓存**：`lint` 与 `test` 在构建前将 `git submodule status taglib | awk '{print $1}'` 写入 `TAGLIB_SHA`，通过 `actions/cache` 缓存 `target/taglib`，键为 `${{ runner.os }}-${{ runner.arch }}-taglib-${{ env.TAGLIB_SHA }}`；该目录按 target/profile 存放 CMake 输出。它在 Rust cache 恢复之后恢复，并在 Rust cache 清理之前保存。TagLib 使用 `actions/cache` 默认的成功后保存；Rust 的失败保存选项不作用于这个独立缓存。
+- **Linux 软件包缓存**：`ci.yml` 的 Linux 步骤统一调用本地 composite action `.github/actions/linux-deps`（包列表只在这里维护）。它把下载的 `.deb` 缓存在 `/tmp/apt-archives`，键为 `apt-<os>-<arch>-<runner 镜像版本与 action 文件的哈希>`，并按 `apt-<os>-<arch>-` 前缀回退，缺的包才下载。`checks` 在 `refs/heads/main` 上启用 `save-cache: "true"`（其余 job 与 PR 只恢复）。命中时仍执行 `apt-get update` 与解包安装。
 
 ---
 
-### 3. `ffmpeg.yml`
+### 2. `ffmpeg.yml`
 
 为三个桌面分发目标构建纯音频 LGPL 2.1+ sidecar（`ffmpeg` 与 `ffprobe`）：Apple Silicon macOS（`macos-arm64`）、Windows x64（`windows-amd64`）与静态 Linux x64（`linux-amd64`）。
 
@@ -84,7 +72,7 @@ cargo build --locked -p xtask
 
 ---
 
-### 4. `bundle.yml`
+### 3. `bundle.yml`
 
 仅限手动触发（`workflow_dispatch`），调用 `ffmpeg.yml` 获取 Apple Silicon 与 Windows x64 的音频 sidecar，随后构建原生 GPUI 发布包并作为 workflow artifact 上传：
 
@@ -100,7 +88,7 @@ cargo build --locked -p xtask
 
 ### 可选密钥（无需任何 Secret 即可运行全部工作流）
 
-`ci.yml`、`cache-warm.yml` 与 `ffmpeg.yml` 不读取任何 Secret；`bundle.yml` 在未配置签名密钥时自动产出未签名安装包：
+`ci.yml` 与 `ffmpeg.yml` 不读取任何 Secret；`bundle.yml` 在未配置签名密钥时自动产出未签名安装包：
 
 | Secret | 用途 | 未配置时行为 |
 | :--- | :--- | :--- |

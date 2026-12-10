@@ -1,7 +1,7 @@
 name: CI
 
 # Platform-independent checks run once; native lint and test jobs run on all three OSes.
-# Release builds run only on main. Cache warming is independent in cache-warm.yml.
+# Release builds run only on main. Caches are saved automatically during CI runs.
 on:
   pull_request:
   push:
@@ -35,6 +35,8 @@ jobs:
 
       - name: Install native build dependencies and FFmpeg (Linux)
         uses: ./.github/actions/linux-deps
+        with:
+          save-cache: ${{ github.ref == 'refs/heads/main' && 'true' || 'false' }}
 
       - name: Ensure Rust components
         run: rustup component add clippy rustfmt && rustc --version && cargo --version

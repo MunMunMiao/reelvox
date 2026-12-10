@@ -5,7 +5,7 @@ description: >-
 
 inputs:
   save-cache:
-    description: Save the downloaded packages to the cache. Only cache-warm.yml sets this.
+    description: Save the downloaded packages to the cache. Enabled on main in ci.yml.
     default: "false"
 
 runs:
