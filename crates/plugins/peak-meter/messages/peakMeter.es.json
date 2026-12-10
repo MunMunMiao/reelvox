@@ -12,6 +12,7 @@
   "peakMeter.config.barStyle": "Estilo de barra",
   "peakMeter.config.channelMode": "Canales",
   "peakMeter.config.falloff": "Velocidad de caída",
+  "peakMeter.config.latchReset": "Reinicio de retención",
   "peakMeter.config.orientation": "Orientación",
   "peakMeter.config.palette": "Paleta",
   "peakMeter.config.peakHold": "Retención de picos",
@@ -28,6 +29,8 @@
   "peakMeter.hold.hold3s": "Retener 3 s",
   "peakMeter.hold.infinite": "Infinito",
   "peakMeter.hold.off": "Desactivado",
+  "peakMeter.latchReset.manual": "Solo manual",
+  "peakMeter.latchReset.onTrackChange": "Al cambiar pista",
   "peakMeter.name": "Medidor de picos",
   "peakMeter.orientation.auto": "Automática",
   "peakMeter.orientation.horizontal": "Horizontal",
@@ -36,7 +39,8 @@
   "peakMeter.palette.darkScope": "Osciloscopio oscuro",
   "peakMeter.palette.monochrome": "Monocromo",
   "peakMeter.range.value": "{db} dB",
-  "peakMeter.readout.idle": "Esperando reproducción…",
   "peakMeter.tap.postFader": "Después del fader",
-  "peakMeter.tap.preFader": "Antes del fader"
+  "peakMeter.tap.preFader": "Antes del fader",
+  "peakMeter.config.sectionDisplay": "Visualización",
+  "peakMeter.config.sectionMetering": "Medición"
 }

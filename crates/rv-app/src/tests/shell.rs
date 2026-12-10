@@ -1,17 +1,13 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use rv_core::{
-    BackendEvent, DockZoneId, Locale, PopoutWindowKind, PopoutWindowState, RpcErrorCode,
-    TabLocation, TabRecord, WindowBounds, WorkspaceState,
-};
+use rv_core::{BackendEvent, LayoutPresetId, Locale, RpcErrorCode, WindowBounds, WorkspaceState};
 use serde_json::json;
 
 use crate::{
-    AppServiceConfig, DesktopShellHooks, HeadlessDesktopShellHooks, PopoutOpenParams,
-    PopoutWindowHandle, PopoutWindowHooks, PopoutWindowManager, PopoutWindowManagerDeps,
-    ProductionDesktopShellHooks, QuitGuard, apply_dock_back_to_workspace,
-    dispatch_external_auth_url_with, is_safe_external_url,
+    AppServiceConfig, DesktopShellHooks, HeadlessDesktopShellHooks, ProductionDesktopShellHooks,
+    QuitGuard, ToolWindowHandle, ToolWindowHooks, ToolWindowManager, ToolWindowManagerDeps,
+    ToolWindowOpenParams, dispatch_external_auth_url_with, is_safe_external_url,
 };
 
 use super::support::open_app;
@@ -199,16 +195,17 @@ fn quit_guard_thread_fallback_auto_allows() {
 }
 
 #[tokio::test]
-async fn popout_manager_docks_back_and_shell_records_windows() {
+async fn tool_window_manager_and_shell_record_windows() {
     let broadcasts = Arc::new(Mutex::new(Vec::<BackendEvent>::new()));
-    let dock_backs = Arc::new(Mutex::new(Vec::<String>::new()));
+    let closed_notifications = Arc::new(Mutex::new(Vec::<String>::new()));
+    let bounds_updates = Arc::new(Mutex::new(Vec::<(String, WindowBounds)>::new()));
     let focused = Arc::new(Mutex::new(Vec::<String>::new()));
     let hooks = Arc::new(Mutex::new(std::collections::HashMap::<
         String,
-        PopoutWindowHooks,
+        ToolWindowHooks,
     >::new()));
     let closed = Arc::new(Mutex::new(Vec::<String>::new()));
-    let manager = PopoutWindowManager::new(PopoutWindowManagerDeps {
+    let manager = ToolWindowManager::new(ToolWindowManagerDeps {
         create_window: {
             let hooks = Arc::clone(&hooks);
             let closed = Arc::clone(&closed);
@@ -222,7 +219,7 @@ async fn popout_manager_docks_back_and_shell_records_windows() {
                 let closed_flag = Arc::clone(&closed);
                 let focused_log = Arc::clone(&focused);
                 let focus_id = window_id.clone();
-                Ok(PopoutWindowHandle {
+                Ok(ToolWindowHandle {
                     is_destroyed: Arc::new({
                         let closed_flag = Arc::clone(&closed_flag);
                         let window_id = window_id.clone();
@@ -250,7 +247,7 @@ async fn popout_manager_docks_back_and_shell_records_windows() {
             let focused = Arc::clone(&focused);
             Arc::new(move || {
                 let focused = Arc::clone(&focused);
-                Some(PopoutWindowHandle {
+                Some(ToolWindowHandle {
                     is_destroyed: Arc::new(|| false),
                     is_minimized: None,
                     restore: None,
@@ -265,24 +262,35 @@ async fn popout_manager_docks_back_and_shell_records_windows() {
             let broadcasts = Arc::clone(&broadcasts);
             Arc::new(move |event| broadcasts.lock().expect("events").push(event))
         },
-        on_dock_back: {
-            let dock_backs = Arc::clone(&dock_backs);
-            Arc::new(move |window_id| dock_backs.lock().expect("dock").push(window_id.to_owned()))
-        },
-        on_bounds_updated: None,
+        on_closed: Some({
+            let closed_notifications = Arc::clone(&closed_notifications);
+            Arc::new(move |window_id| {
+                closed_notifications
+                    .lock()
+                    .expect("closed_notifications")
+                    .push(window_id.to_owned());
+            })
+        }),
+        on_bounds_updated: Some({
+            let bounds_updates = Arc::clone(&bounds_updates);
+            Arc::new(move |window_id, bounds| {
+                bounds_updates
+                    .lock()
+                    .expect("bounds_updates")
+                    .push((window_id.to_owned(), bounds));
+            })
+        }),
     });
 
-    let params = PopoutOpenParams {
+    let params = ToolWindowOpenParams {
         window_id: "win-1".into(),
-        kind: PopoutWindowKind::Tab,
-        tab_id: Some("tab-1".into()),
-        origin_dock: DockZoneId::Right,
-        title: "Chat".into(),
+        tab_id: "tab-1".into(),
+        title: "Inspector".into(),
         bounds: None,
     };
-    manager.open_popout(params.clone()).unwrap();
+    manager.open_tool_window(params.clone()).unwrap();
     assert_eq!(manager.open_window_ids(), vec!["win-1".to_owned()]);
-    manager.open_popout(params).unwrap();
+    manager.open_tool_window(params).unwrap();
     assert!(
         focused
             .lock()
@@ -290,18 +298,23 @@ async fn popout_manager_docks_back_and_shell_records_windows() {
             .iter()
             .any(|id| id == "win-1")
     );
+    let updated_bounds = WindowBounds {
+        x: 10,
+        y: 20,
+        width: 520,
+        height: 640,
+    };
     hooks
         .lock()
         .expect("hooks")
         .get("win-1")
         .unwrap()
         .on_bounds_changed
-        .as_ref()(WindowBounds {
-        x: 10,
-        y: 20,
-        width: 520,
-        height: 640,
-    });
+        .as_ref()(updated_bounds.clone());
+    assert_eq!(
+        bounds_updates.lock().expect("bounds").clone(),
+        vec![("win-1".to_owned(), updated_bounds)]
+    );
     hooks
         .lock()
         .expect("hooks")
@@ -310,110 +323,48 @@ async fn popout_manager_docks_back_and_shell_records_windows() {
         .on_closed_by_user
         .as_ref()();
     assert_eq!(
-        dock_backs.lock().expect("dock").clone(),
+        closed_notifications.lock().expect("closed").clone(),
         vec!["win-1".to_owned()]
     );
-    assert!(focused.lock().expect("focus").iter().any(|id| id == "main"));
+    assert!(manager.open_window_ids().is_empty());
 
     manager
-        .open_popout(PopoutOpenParams {
+        .open_tool_window(ToolWindowOpenParams {
             window_id: "win-2".into(),
-            kind: PopoutWindowKind::BottomDock,
-            tab_id: None,
-            origin_dock: DockZoneId::Bottom,
-            title: "Bottom".into(),
-            bounds: None,
-        })
-        .unwrap();
-    manager.close_popout("win-2");
-    assert_eq!(
-        dock_backs.lock().expect("dock").clone(),
-        vec!["win-1".to_owned()]
-    );
-
-    manager
-        .open_popout(PopoutOpenParams {
-            window_id: "win-3".into(),
-            kind: PopoutWindowKind::Tab,
-            tab_id: Some("tab-3".into()),
-            origin_dock: DockZoneId::Left,
+            tab_id: "tab-2".into(),
             title: "Transcode".into(),
             bounds: None,
         })
         .unwrap();
-    manager.dock_back("win-3");
+    manager.close_tool_window("win-2");
     assert_eq!(
-        dock_backs.lock().expect("dock").clone(),
-        vec!["win-1".to_owned(), "win-3".to_owned()]
+        closed_notifications.lock().expect("closed").clone(),
+        vec!["win-1".to_owned()]
     );
+    assert!(manager.open_window_ids().is_empty());
+
+    manager
+        .open_tool_window(ToolWindowOpenParams {
+            window_id: "win-3".into(),
+            tab_id: "tab-3".into(),
+            title: "Lyrics".into(),
+            bounds: None,
+        })
+        .unwrap();
     manager.sync_workspace(WorkspaceState::default(), "win-3");
     assert!(broadcasts.lock().expect("events").iter().any(|event| {
         matches!(event, BackendEvent::WorkspaceChanged(payload) if payload.sender_window_id == "win-3")
     }));
-
-    let mut workspace = WorkspaceState::default();
-    workspace.tabs.insert(
-        "t1".into(),
-        TabRecord {
-            id: "t1".into(),
-            plugin: "chat".into(),
-            title: Some("Chat 1".into()),
-            state: json!({}),
-        },
-    );
-    workspace.popouts.insert(
-        "wTab".into(),
-        PopoutWindowState {
-            window_id: "wTab".into(),
-            kind: PopoutWindowKind::Tab,
-            tab_id: Some("t1".into()),
-            origin_dock: DockZoneId::Right,
-            bounds: None,
-        },
-    );
-    workspace.popouts.insert(
-        "wBot".into(),
-        PopoutWindowState {
-            window_id: "wBot".into(),
-            kind: PopoutWindowKind::BottomDock,
-            tab_id: None,
-            origin_dock: DockZoneId::Bottom,
-            bounds: None,
-        },
-    );
-    workspace.bottom_dock_popped_out_window_id = Some("wBot".into());
-    let after_tab = apply_dock_back_to_workspace(&workspace, "wTab", "restored");
-    assert_eq!(
-        after_tab.docks.locate("t1"),
-        Some(TabLocation {
-            zone: DockZoneId::Right,
-            group_id: "restored".into(),
-            index: 0
-        })
-    );
-    assert_eq!(
-        after_tab.docks.right.active_group_id.as_deref(),
-        Some("restored")
-    );
-    assert!(!after_tab.popouts.contains_key("wTab"));
-    let after_bottom = apply_dock_back_to_workspace(&after_tab, "wBot", "unused");
-    assert!(after_bottom.bottom_dock_popped_out_window_id.is_none());
-    assert!(after_bottom.docks.bottom.open);
-    assert_eq!(
-        apply_dock_back_to_workspace(&after_bottom, "missing", "unused")
-            .popouts
-            .len(),
-        after_bottom.popouts.len()
-    );
     manager.close_all();
+    assert!(manager.open_window_ids().is_empty());
 
     let minimized = Arc::new(Mutex::new(true));
     let restored = Arc::new(Mutex::new(0_i32));
     let focused_count = Arc::new(Mutex::new(0_i32));
     let events = Arc::new(Mutex::new(Vec::new()));
-    let locator = PopoutWindowManager::new(PopoutWindowManagerDeps {
+    let locator = ToolWindowManager::new(ToolWindowManagerDeps {
         create_window: Arc::new(|_, _| {
-            Ok(PopoutWindowHandle {
+            Ok(ToolWindowHandle {
                 is_destroyed: Arc::new(|| false),
                 is_minimized: None,
                 restore: None,
@@ -430,7 +381,7 @@ async fn popout_manager_docks_back_and_shell_records_windows() {
                 let minimized_restore = Arc::clone(&minimized);
                 let restored = Arc::clone(&restored);
                 let focused_count = Arc::clone(&focused_count);
-                Some(PopoutWindowHandle {
+                Some(ToolWindowHandle {
                     is_destroyed: Arc::new(|| false),
                     is_minimized: Some(Arc::new(move || *minimized.lock().expect("min"))),
                     restore: Some(Arc::new(move || {
@@ -446,7 +397,7 @@ async fn popout_manager_docks_back_and_shell_records_windows() {
             let events = Arc::clone(&events);
             Arc::new(move |event| events.lock().expect("events").push(event))
         },
-        on_dock_back: Arc::new(|_| {}),
+        on_closed: None,
         on_bounds_updated: None,
     });
     locator.locate_track(42, Some(3));
@@ -475,23 +426,17 @@ async fn popout_manager_docks_back_and_shell_records_windows() {
         .unwrap();
     test.app
         .dispatch(
-            "windows.openPopout",
+            "windows.openToolWindow",
             json!({
                 "windowId": "pop",
-                "kind": "tab",
                 "tabId": "t",
-                "originDock": "right",
                 "title": "Chat"
             }),
         )
         .await
         .unwrap();
     test.app
-        .dispatch("windows.dockBack", json!({"windowId": "pop"}))
-        .await
-        .unwrap();
-    test.app
-        .dispatch("windows.closePopout", json!({"windowId": "pop"}))
+        .dispatch("windows.closeToolWindow", json!({"windowId": "pop"}))
         .await
         .unwrap();
     test.app
@@ -524,9 +469,10 @@ async fn popout_manager_docks_back_and_shell_records_windows() {
         .unwrap();
     let log = test.hooks.log();
     assert_eq!(log.revealed_paths.len(), 2);
-    assert_eq!(log.opened_popouts.len(), 1);
-    assert_eq!(log.docked_back, vec!["pop".to_owned()]);
-    assert_eq!(log.closed_popouts, vec!["pop".to_owned()]);
+    assert_eq!(log.opened_tool_windows.len(), 1);
+    assert_eq!(log.opened_tool_windows[0].window_id, "pop");
+    assert_eq!(log.opened_tool_windows[0].tab_id, "t");
+    assert_eq!(log.closed_tool_windows, vec!["pop".to_owned()]);
     assert_eq!(log.synced_workspaces.len(), 1);
     assert_eq!(log.opened_image_viewers.len(), 1);
     assert_eq!(log.image_viewer_closes, 1);
@@ -539,6 +485,19 @@ async fn popout_manager_docks_back_and_shell_records_windows() {
             .reveal_in_file_manager(std::path::Path::new("/tmp"))
             .is_err()
     );
+    headless.set_fail_open_tool_window(true);
+    assert!(
+        headless
+            .open_tool_window(&ToolWindowOpenParams {
+                window_id: "w".into(),
+                tab_id: "t".into(),
+                title: "Chat".into(),
+                bounds: None,
+            })
+            .is_err()
+    );
+    headless.set_fail_close_tool_window(true);
+    assert!(headless.close_tool_window("w").is_err());
     headless.set_open_image_viewer_result(false);
     let opened = headless
         .open_image_viewer(&rv_core::OpenImageViewerInput {
@@ -554,16 +513,22 @@ async fn popout_manager_docks_back_and_shell_records_windows() {
 #[tokio::test]
 async fn settings_set_validates_workspace_and_preserves_opaque_plugin_state() {
     let test = open_app();
-    let mut workspace = json!(WorkspaceState::default());
-    workspace["docks"]["right"]["activeGroupId"] = json!("group");
-    workspace["docks"]["right"]["root"] = json!({
-        "type":"group", "id":"group", "tabIds":["tab"], "activeTabId":"tab"
-    });
+    let mut workspace = json!(WorkspaceState::from_preset(LayoutPresetId::Blank));
+    workspace["items"] = json!([{
+        "type": "group",
+        "id": "group",
+        "tabIds": ["tab", "tab2"],
+        "activeTabId": "tab",
+        "rect": {"col": 0, "row": 0, "colSpan": 8, "rowSpan": 8}
+    }]);
     workspace["tabs"]["tab"] = json!({
-        "id":"tab", "plugin":"example", "title":null, "state":{"size":0.5,"trackIds":[-1]}
+        "id":"tab", "plugin":"example", "runId":"default", "title":null, "state":{"size":0.5,"trackIds":[-1]}
+    });
+    workspace["tabs"]["tab2"] = json!({
+        "id":"tab2", "plugin":"chat", "runId":"session:1", "title":null, "state":{}
     });
     let mut invalid = workspace.clone();
-    invalid["docks"]["right"]["root"]["tabIds"] = json!(["tab", "tab"]);
+    invalid["items"][0]["tabIds"] = json!(["tab", "tab"]);
     assert!(
         test.app
             .dispatch(
@@ -647,14 +612,14 @@ async fn settings_set_validates_workspace_and_preserves_opaque_plugin_state() {
             .unwrap()["workspace"],
         json!(WorkspaceState::default())
     );
-    workspace["docks"]["right"]["size"] = json!(139);
+    workspace["mainWindowBounds"] = json!({"x": 0, "y": 0, "width": 100, "height": 100});
     assert!(
         test.app
             .dispatch("settings.set", json!({"workspace": workspace}))
             .await
             .is_err()
     );
-    workspace["docks"]["right"]["size"] = json!(360);
+    workspace["mainWindowBounds"] = serde_json::Value::Null;
     workspace["tabs"]["tab"]["id"] = json!("");
     assert!(
         test.app

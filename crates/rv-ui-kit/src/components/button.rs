@@ -22,16 +22,22 @@
 use crate::theme::MonoTheme;
 use crate::theme::metrics;
 use gpui_kit::assets::IconName;
-use gpui_kit::base::{Button as BaseButton, LogicalStyledExt as _, TestTextExt};
+use gpui_kit::base::{
+    Button as BaseButton, Disableable, LogicalStyledExt as _, Placement, RoleOverride, Selectable,
+    TestTextExt,
+};
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonRounded, ButtonVariants};
+use gpui_kit::component::menu::DropdownMenu;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Icon, Sizable};
+use gpui_kit::component::{FocusableExt, Icon, Sizable};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, ElementId, Hsla, InteractiveElement as _, ParentElement, Pixels, SharedString,
-    StatefulInteractiveElement as _, Styled, Window, accesskit, px,
+    Action, AnyElement, App, ClickEvent, ElementId, FocusHandle, Hsla, InteractiveElement as _,
+    Interactivity, IntoElement, ParentElement, Pixels, Rems, RenderOnce, SharedString,
+    StatefulInteractiveElement as _, StyleRefinement, Styled, Window, accesskit, px,
 };
 use std::rc::Rc;
+use std::time::Duration;
 
 /// Visual weight of a shell button.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,6 +54,9 @@ pub enum MonoButtonVariant {
     /// Transparent, focus-ringed foundation for disclosures, chips, menu rows and icon
     /// toolbars: `fg_2` text, `bg_hover` hover, `bg_sel` when selected.
     Subtle,
+    /// Field-shaped trigger that reads like an input: `surface_field` fill, `input_border`
+    /// resting border, `surface_menu_hover`/`border_strong` hover and the 3-layer focus halo.
+    Field,
     /// No paint at all: a bare foundation the caller styles completely
     /// (the default for [`MonoButton::bare`]).
     Plain,
@@ -63,7 +72,7 @@ pub enum MonoButtonSize {
 
 impl MonoButtonSize {
     /// Control height on the `CONTROL_H_*` scale.
-    fn pixels(self) -> Pixels {
+    fn height(self) -> Rems {
         match self {
             Self::Xs => metrics::CONTROL_H_SM,
             Self::Sm => metrics::CONTROL_H_MD,
@@ -72,7 +81,7 @@ impl MonoButtonSize {
     }
 
     /// Horizontal label padding and label type size for a text button of this height.
-    pub(crate) fn label_metrics(self) -> (Pixels, Pixels) {
+    pub(crate) fn label_metrics(self) -> (Rems, Rems) {
         match self {
             Self::Xs => (metrics::SPACE_8, metrics::FONT_SIZE_XS),
             Self::Sm => (metrics::SPACE_12, metrics::FONT_SIZE_SM),
@@ -81,18 +90,18 @@ impl MonoButtonSize {
     }
 
     /// Height and label type size of a segmented-tabs bar of this size.
-    pub(crate) fn segmented_metrics(self) -> (Pixels, Pixels) {
+    pub(crate) fn segmented_metrics(self) -> (Rems, Rems) {
         let font = match self {
             Self::Xs => metrics::FONT_SIZE_XS,
             Self::Sm | Self::Md => metrics::FONT_SIZE_SM,
         };
-        (self.pixels(), font)
+        (self.height(), font)
     }
 
-    fn radius(self, theme: &MonoTheme) -> f32 {
+    fn radius(self) -> Pixels {
         match self {
-            Self::Xs => theme.radius_sm,
-            Self::Sm | Self::Md => theme.radius_md,
+            Self::Xs => metrics::RADIUS_SM,
+            Self::Sm | Self::Md => metrics::RADIUS_MD,
         }
     }
 
@@ -270,13 +279,14 @@ impl MonoButton {
             .unwrap_or_else(|| self.label.clone())
     }
 
-    /// Styled `gpui-component` [`Button`].
-    pub fn build(self, theme: &MonoTheme, cx: &App) -> Button {
+    /// Styled `gpui-component` [`Button`] wrapped in [`BuiltButton`] so enabled buttons show a
+    /// pointer cursor while disabled and loading buttons keep the default arrow cursor.
+    pub fn build(self, theme: &MonoTheme, cx: &App) -> BuiltButton {
         debug_assert!(
             self.on_press.is_none(),
             "MonoButton::on_press is headless-only; use Button::on_click"
         );
-        let height = self.size.pixels();
+        let height = self.size.height();
         let name = self.accessible_name();
         let ghost = matches!(
             self.variant,
@@ -350,8 +360,10 @@ impl MonoButton {
                     .font_weight(gpui_kit::FontWeight::MEDIUM)
             }
         };
-        paint_variant(button, self.variant, theme, cx)
-            .rounded(ButtonRounded::Size(px(self.size.radius(theme))))
+        BuiltButton::new(
+            paint_variant(button, self.variant, theme, cx)
+                .rounded(ButtonRounded::Size(self.size.radius())),
+        )
     }
 
     /// Headless `gpui-base` [`BaseButton`] painted with the shell palette.
@@ -370,7 +382,7 @@ impl MonoButton {
             ..
         } = self;
         let glyph = |icon: IconName| Self::glyph(size, icon_size, icon);
-        let height = size.pixels();
+        let height = size.height();
         let button = match (&content, variant) {
             (Content::Bare, MonoButtonVariant::Subtle) => subtle_base(id, theme),
             (Content::Bare, MonoButtonVariant::Plain) => {
@@ -390,9 +402,9 @@ impl MonoButton {
                 let hover_fg = theme.fg;
                 let hover = theme.surface_menu_hover;
                 subtle_base(id, theme)
-                    .rounded(px(size.radius(theme)))
+                    .rounded(size.radius())
                     .role(gpui_kit::Role::Button)
-                    .accessibility_label(name)
+                    .accessibility_label(name.clone())
                     .w(height)
                     .h(height)
                     .hover(move |style| style.bg(hover).text_color(hover_fg))
@@ -401,14 +413,13 @@ impl MonoButton {
             (content, variant) => {
                 let (padding, font_size) = size.label_metrics();
                 let button = with_focus_ring(plain_base(id), theme)
-                    .accessibility_label(name)
+                    .accessibility_label(name.clone())
                     .role(gpui_kit::Role::Button)
                     .h(height)
                     .px(padding)
                     .text_size(font_size)
                     .font_weight(gpui_kit::FontWeight::MEDIUM);
-                let button =
-                    paint_base_variant(button, variant, theme).rounded(px(size.radius(theme)));
+                let button = paint_base_variant(button, variant, theme).rounded(size.radius());
                 match content {
                     Content::IconOnly(icon) => button.w(height).px(px(0.)).child(glyph(*icon)),
                     Content::Label(icon) => button
@@ -425,6 +436,11 @@ impl MonoButton {
                     Content::Custom | Content::Bare => button,
                 }
             }
+        };
+        let button = if matches!(content, Content::Bare) && !name.is_empty() {
+            button.accessibility_label(name)
+        } else {
+            button
         };
         let button = match &content {
             Content::IconOnly(_) if tooltip => {
@@ -447,6 +463,223 @@ impl MonoButton {
     }
 }
 
+/// Styled `gpui-component` [`Button`] returned by [`MonoButton::build`].
+///
+/// Upstream `gpui-component` defaults non-link buttons to `cursor_default()` and replays
+/// instance styles onto disabled buttons. Deferring the pointer/default cursor until render
+/// lets every enabled button show a pointing hand while disabled and loading buttons stay arrow.
+#[derive(IntoElement)]
+pub struct BuiltButton {
+    inner: Button,
+    disabled: bool,
+    loading: bool,
+}
+
+impl std::fmt::Debug for BuiltButton {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("BuiltButton")
+            .field("disabled", &self.disabled)
+            .field("loading", &self.loading)
+            .finish_non_exhaustive()
+    }
+}
+
+impl BuiltButton {
+    fn new(inner: Button) -> Self {
+        Self {
+            inner,
+            disabled: false,
+            loading: false,
+        }
+    }
+
+    pub fn role(mut self, role: impl Into<RoleOverride>) -> Self {
+        self.inner = self.inner.role(role);
+        self
+    }
+
+    pub fn outline(mut self) -> Self {
+        self.inner = self.inner.outline();
+        self
+    }
+
+    pub fn rounded(mut self, rounded: impl Into<ButtonRounded>) -> Self {
+        self.inner = self.inner.rounded(rounded);
+        self
+    }
+
+    pub fn label(mut self, label: impl Into<SharedString>) -> Self {
+        self.inner = self.inner.label(label);
+        self
+    }
+
+    pub fn accessibility_id(mut self, id: impl Into<SharedString>) -> Self {
+        self.inner = self.inner.accessibility_id(id);
+        self
+    }
+
+    pub fn accessibility_label(mut self, label: impl Into<SharedString>) -> Self {
+        self.inner = self.inner.accessibility_label(label);
+        self
+    }
+
+    pub fn icon(mut self, icon: impl Into<Icon>) -> Self {
+        self.inner = self.inner.icon(icon.into());
+        self
+    }
+
+    pub fn tooltip(mut self, tooltip: impl Into<SharedString>) -> Self {
+        self.inner = self.inner.tooltip(tooltip);
+        self
+    }
+
+    pub fn tooltip_placement(mut self, placement: Placement) -> Self {
+        self.inner = self.inner.tooltip_placement(placement);
+        self
+    }
+
+    pub fn tooltip_show_delay(mut self, delay: Duration) -> Self {
+        self.inner = self.inner.tooltip_show_delay(delay);
+        self
+    }
+
+    pub fn tooltip_with_action(
+        mut self,
+        tooltip: impl Into<SharedString>,
+        action: &dyn Action,
+        context: Option<&str>,
+    ) -> Self {
+        self.inner = self.inner.tooltip_with_action(tooltip, action, context);
+        self
+    }
+
+    pub fn loading(mut self, loading: bool) -> Self {
+        self.loading = loading;
+        self.inner = self.inner.loading(loading);
+        self
+    }
+
+    pub fn compact(mut self) -> Self {
+        self.inner = self.inner.compact();
+        self
+    }
+
+    pub fn on_click(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.inner = self.inner.on_click(handler);
+        self
+    }
+
+    pub fn on_hover(mut self, handler: impl Fn(&bool, &mut Window, &mut App) + 'static) -> Self {
+        self.inner = self.inner.on_hover(handler);
+        self
+    }
+
+    pub fn track_focus(mut self, focus_handle: &FocusHandle) -> Self {
+        self.inner = self.inner.track_focus(focus_handle);
+        self
+    }
+
+    pub fn aria_expanded(mut self, expanded: bool) -> Self {
+        self.inner = self.inner.aria_expanded(expanded);
+        self
+    }
+
+    pub fn tab_index(mut self, tab_index: isize) -> Self {
+        self.inner = self.inner.tab_index(tab_index);
+        self
+    }
+
+    pub fn tab_stop(mut self, tab_stop: bool) -> Self {
+        self.inner = self.inner.tab_stop(tab_stop);
+        self
+    }
+
+    pub fn dropdown_caret(mut self, dropdown_caret: bool) -> Self {
+        self.inner = self.inner.dropdown_caret(dropdown_caret);
+        self
+    }
+
+    pub fn toggled(mut self, toggled: bool) -> Self {
+        self.inner = self.inner.toggled(toggled);
+        self
+    }
+}
+
+impl Disableable for BuiltButton {
+    fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self.inner = self.inner.disabled(disabled);
+        self
+    }
+}
+
+impl FocusableExt for BuiltButton {
+    fn focus_ring(mut self, enabled: bool) -> Self {
+        self.inner = self.inner.focus_ring(enabled);
+        self
+    }
+
+    fn is_focus_ring_enabled(&self) -> bool {
+        self.inner.is_focus_ring_enabled()
+    }
+}
+
+impl Selectable for BuiltButton {
+    fn selected(mut self, selected: bool) -> Self {
+        self.inner = self.inner.selected(selected);
+        self
+    }
+
+    fn is_selected(&self) -> bool {
+        self.inner.is_selected()
+    }
+
+    fn open(mut self, open: bool) -> Self {
+        self.inner = self.inner.open(open);
+        self
+    }
+
+    fn is_open(&self) -> bool {
+        self.inner.is_open()
+    }
+}
+
+impl Styled for BuiltButton {
+    fn style(&mut self) -> &mut StyleRefinement {
+        self.inner.style()
+    }
+}
+
+impl ParentElement for BuiltButton {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        self.inner.extend(elements);
+    }
+}
+
+impl gpui_kit::InteractiveElement for BuiltButton {
+    fn interactivity(&mut self) -> &mut Interactivity {
+        self.inner.interactivity()
+    }
+}
+
+impl DropdownMenu for BuiltButton {}
+
+impl RenderOnce for BuiltButton {
+    fn render(mut self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        if self.disabled || self.loading {
+            self.inner.cursor_default()
+        } else if self.inner.style().mouse_cursor.is_none() {
+            self.inner.cursor_pointer()
+        } else {
+            self.inner
+        }
+    }
+}
+
 /// Headless button with a pointer cursor on hover and the default cursor when disabled.
 fn plain_base(id: ElementId) -> BaseButton {
     BaseButton::new(id)
@@ -454,13 +687,15 @@ fn plain_base(id: ElementId) -> BaseButton {
         .styles(|styles| styles.disabled(|style| style.cursor_default()))
 }
 
-/// Permanent 1 px transparent border that turns `theme.focus` on keyboard focus.
+/// Permanent 1 px transparent border that turns `theme.focus` on keyboard focus, plus the
+/// full 3-layer focus halo.
 fn with_focus_ring(button: BaseButton, theme: &MonoTheme) -> BaseButton {
     let focus = theme.focus;
+    let ring = crate::elevation::focus_ring_on_surface(theme);
     button
         .border_1()
         .border_color(gpui_kit::transparent_black())
-        .focus_visible(move |style| style.border_color(focus))
+        .focus_visible(move |style| style.border_color(focus).shadow(ring))
 }
 
 /// Transparent focus-ringed foundation for disclosures, chips, and menu rows.
@@ -471,15 +706,16 @@ fn subtle_base(id: ElementId, theme: &MonoTheme) -> BaseButton {
     let selected = theme.bg_sel;
     let disabled_fg = theme.fg_3;
     let focus = theme.focus;
+    let ring = crate::elevation::focus_ring_on_surface(theme);
     BaseButton::new(id)
-        .rounded(px(theme.radius_sm))
+        .rounded(metrics::RADIUS_SM)
         .border_1()
         .border_color(gpui_kit::transparent_black())
         .text_color(theme.fg_2)
         .cursor_pointer()
         .hover(move |style| style.bg(hover).text_color(hover_fg))
         .active(move |style| style.bg(active))
-        .focus_visible(move |style| style.border_color(focus))
+        .focus_visible(move |style| style.border_color(focus).shadow(ring))
         .styles(move |styles| {
             styles
                 .selected(move |s| s.bg(selected))
@@ -492,10 +728,37 @@ fn paint_base_variant(
     variant: MonoButtonVariant,
     theme: &MonoTheme,
 ) -> BaseButton {
-    let button = button.rounded(px(theme.radius_sm));
+    let button = button.rounded(metrics::RADIUS_SM);
     let transparent = gpui_kit::transparent_black();
     let disabled_fg = theme.fg_3.opacity(0.65);
     match variant {
+        MonoButtonVariant::Field => {
+            let bg = theme.surface_field;
+            let fg = theme.fg;
+            let border = theme.input_border;
+            let hover = theme.surface_menu_hover;
+            let hover_border = theme.border_strong;
+            let active = theme.surface_button_active;
+            let focus = theme.focus;
+            let ring = crate::elevation::focus_ring_shadows(theme, bg);
+            button
+                .bg(bg)
+                .text_color(fg)
+                .border_1()
+                .border_color(border)
+                .hover(move |s| s.bg(hover).border_color(hover_border))
+                .active(move |s| s.bg(active))
+                .focus_visible(move |s| s.border_color(focus).shadow(ring))
+                .styles(move |styles| {
+                    styles.disabled(move |d| {
+                        d.cursor_default()
+                            .bg(bg.opacity(0.5))
+                            .border_color(border.opacity(0.5))
+                            .text_color(disabled_fg)
+                            .opacity(0.75)
+                    })
+                })
+        }
         MonoButtonVariant::Danger => solid_fill(
             button,
             theme.err_fill,
@@ -654,8 +917,18 @@ fn paint_variant(
     cx: &App,
 ) -> Button {
     // Button replays instance paint when disabled; keep cursor, fills and text in variants.
-    let button = button.rounded(ButtonRounded::Size(px(theme.radius_sm)));
+    let button = button.rounded(ButtonRounded::Size(metrics::RADIUS_SM));
     match variant {
+        MonoButtonVariant::Field => button
+            .custom(
+                ButtonCustomVariant::new(cx)
+                    .foreground(theme.fg)
+                    .hover(theme.surface_menu_hover)
+                    .active(theme.surface_button_active),
+            )
+            .bg(theme.surface_field)
+            .border_1()
+            .border_color(theme.input_border),
         MonoButtonVariant::Primary | MonoButtonVariant::Accent => button.primary(),
         MonoButtonVariant::Secondary => button
             .secondary()
@@ -695,10 +968,10 @@ mod tests {
     use gpui_kit::prelude::*;
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{Context, CursorStyle, IntoElement, Render, Role, TestAppContext, div, size};
-    use rv_core::{Locale, ThemePreference};
+    use rv_core::{ColorThemeId, Locale, ThemePreference, UiFontSize};
     use std::cell::Cell;
 
-    const STYLED_VARIANTS: [MonoButtonVariant; 9] = [
+    const STYLED_VARIANTS: [MonoButtonVariant; 10] = [
         MonoButtonVariant::Primary,
         MonoButtonVariant::Secondary,
         MonoButtonVariant::Ghost,
@@ -707,6 +980,7 @@ mod tests {
         MonoButtonVariant::DangerGhost,
         MonoButtonVariant::Accent,
         MonoButtonVariant::Subtle,
+        MonoButtonVariant::Field,
         MonoButtonVariant::Plain,
     ];
 
@@ -724,13 +998,137 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn buttons_show_pointer_cursor_when_enabled_and_default_when_disabled_or_loading(
+        cx: &mut TestAppContext,
+    ) {
+        struct CursorHarness(MonoTheme);
+        impl Render for CursorHarness {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .p_4()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .children(
+                        STYLED_VARIANTS
+                            .into_iter()
+                            .enumerate()
+                            .map(|(ix, variant)| {
+                                MonoButton::new(("cursor-styled", ix), "Action")
+                                    .variant(variant)
+                                    .build(&self.0, cx)
+                            }),
+                    )
+                    .child(
+                        MonoButton::icon_only("cursor-styled-icon", IconName::Plus, "Add")
+                            .variant(MonoButtonVariant::Ghost)
+                            .size(MonoButtonSize::Xs)
+                            .build(&self.0, cx),
+                    )
+                    .child(
+                        MonoButton::new("cursor-styled-disabled", "Disabled")
+                            .variant(MonoButtonVariant::Primary)
+                            .build(&self.0, cx)
+                            .disabled(true),
+                    )
+                    .child(
+                        MonoButton::new("cursor-styled-loading", "Loading")
+                            .variant(MonoButtonVariant::Primary)
+                            .build(&self.0, cx)
+                            .loading(true),
+                    )
+                    .child(
+                        MonoButton::new("cursor-base-enabled", "Base")
+                            .variant(MonoButtonVariant::Secondary)
+                            .build_base(&self.0),
+                    )
+                    .child(
+                        MonoButton::new("cursor-base-disabled", "BaseDisabled")
+                            .variant(MonoButtonVariant::Secondary)
+                            .build_base(&self.0)
+                            .disabled(true),
+                    )
+            }
+        }
+
+        let theme = MonoTheme::resolve(ColorThemeId::StudioStone, ThemePreference::Dark, true);
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            apply_theme_to_gpui(
+                ColorThemeId::StudioStone,
+                ThemePreference::Dark,
+                Locale::EnUs,
+                true,
+                UiFontSize::Default,
+                cx,
+            );
+        });
+        let (window, _) =
+            crate::test_support::open_test_window(cx, Some(size(px(640.), px(240.))), |_, cx| {
+                cx.new(|_| CursorHarness(theme))
+            });
+
+        let cursor_after_hover = |cx: &mut TestAppContext, id: ElementId| -> Option<String> {
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.hover(id, cx);
+                window.render_frame(cx);
+            })
+            .expect("hover element");
+            cx.update(|cx| {
+                cx.debug_state()["windows"][0]["cursor_style"]
+                    .as_str()
+                    .map(str::to_owned)
+            })
+        };
+
+        for (ix, variant) in STYLED_VARIANTS.into_iter().enumerate() {
+            assert_eq!(
+                cursor_after_hover(cx, ("cursor-styled", ix).into()).as_deref(),
+                Some("PointingHand"),
+                "enabled styled {variant:?} must show PointingHand cursor"
+            );
+        }
+        assert_eq!(
+            cursor_after_hover(cx, "cursor-styled-icon".into()).as_deref(),
+            Some("PointingHand"),
+            "enabled styled icon button must show PointingHand cursor"
+        );
+        assert_eq!(
+            cursor_after_hover(cx, "cursor-base-enabled".into()).as_deref(),
+            Some("PointingHand"),
+            "enabled base button must show PointingHand cursor"
+        );
+        for id in [
+            "cursor-styled-disabled",
+            "cursor-styled-loading",
+            "cursor-base-disabled",
+        ] {
+            let cursor = cursor_after_hover(cx, id.into());
+            assert_ne!(
+                cursor.as_deref(),
+                Some("PointingHand"),
+                "{id} must not show PointingHand cursor, got {cursor:?}"
+            );
+        }
+    }
+
+    #[gpui_kit::test]
     fn styled_variants_keep_instance_style_free_of_cursor_and_fill_overrides(
         cx: &mut TestAppContext,
     ) {
-        let theme = MonoTheme::resolve(ThemePreference::Dark, true);
+        let theme = MonoTheme::resolve(ColorThemeId::StudioStone, ThemePreference::Dark, true);
         cx.update(|cx| {
             gpui_kit::init(cx);
-            apply_theme_to_gpui(ThemePreference::Dark, Locale::EnUs, true, cx);
+            apply_theme_to_gpui(
+                ColorThemeId::StudioStone,
+                ThemePreference::Dark,
+                Locale::EnUs,
+                true,
+                UiFontSize::Default,
+                cx,
+            );
             for variant in STYLED_VARIANTS {
                 for builder in [
                     MonoButton::new("probe", "Probe"),
@@ -743,12 +1141,21 @@ mod tests {
                         Some(CursorStyle::PointingHand),
                         "{variant:?} must not set pointer cursor in Button instance_style"
                     );
-                    assert!(style.background.is_none(), "{variant:?} background");
+                    if variant == MonoButtonVariant::Field {
+                        assert!(
+                            style.background.is_some(),
+                            "Field paints its surface_field fill"
+                        );
+                    } else {
+                        assert!(style.background.is_none(), "{variant:?} background");
+                    }
                     assert!(style.text.color.is_none(), "{variant:?} text colour");
-                    assert_eq!(
-                        style.border_color,
-                        (variant == MonoButtonVariant::Secondary).then_some(theme.border_strong)
-                    );
+                    let expected_border = match variant {
+                        MonoButtonVariant::Secondary => Some(theme.border_strong),
+                        MonoButtonVariant::Field => Some(theme.input_border),
+                        _ => None,
+                    };
+                    assert_eq!(style.border_color, expected_border);
                     assert!(style.box_shadow.is_none(), "{variant:?} shadow");
                 }
             }
@@ -792,15 +1199,19 @@ mod tests {
         }
         cx.update(gpui_kit::init);
         for preference in [ThemePreference::Dark, ThemePreference::Light] {
-            let theme = MonoTheme::resolve(preference, false);
-            let (window, _) = cx.update(|cx| {
-                let opened =
-                    gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |_, cx| {
-                        cx.new(|_| SurfaceHarness(theme))
-                    })
-                    .unwrap();
-                apply_theme_to_gpui(preference, Locale::EnUs, false, cx);
-                opened
+            let theme = MonoTheme::resolve(ColorThemeId::StudioStone, preference, false);
+            let (window, _) = crate::test_support::open_test_window(cx, None, |_, cx| {
+                cx.new(|_| SurfaceHarness(theme))
+            });
+            cx.update(|cx| {
+                apply_theme_to_gpui(
+                    ColorThemeId::StudioStone,
+                    preference,
+                    Locale::EnUs,
+                    false,
+                    UiFontSize::Default,
+                    cx,
+                );
             });
             cx.update_window(window, |_, window, cx| {
                 window.render_frame(cx);
@@ -815,8 +1226,8 @@ mod tests {
                 .enumerate()
                 {
                     for (kind, height, radius) in [
-                        ("styled", 28., theme.radius_md),
-                        ("base", 24., theme.radius_sm),
+                        ("styled", 28., rv_core::RADIUS_MD),
+                        ("base", 24., rv_core::RADIUS_SM),
                     ] {
                         let node = window.find((kind, ix));
                         assert_eq!(node.bounds().size.height, px(height));
@@ -925,29 +1336,26 @@ mod tests {
             }
         }
 
-        let theme = MonoTheme::resolve(ThemePreference::Dark, true);
+        let theme = MonoTheme::resolve(ColorThemeId::StudioStone, ThemePreference::Dark, true);
         let clicks = Rc::new(Cell::new(0));
-        let (window, _) = cx.update(|cx| {
+        cx.update(|cx| {
             gpui_kit::init(cx);
-            apply_theme_to_gpui(ThemePreference::Dark, Locale::EnUs, true, cx);
-            gpui_kit::open_window(
-                gpui_kit::WindowOptions {
-                    window_bounds: Some(gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds::new(
-                        gpui_kit::Point::default(),
-                        size(px(480.), px(160.)),
-                    ))),
-                    ..Default::default()
-                },
+            apply_theme_to_gpui(
+                ColorThemeId::StudioStone,
+                ThemePreference::Dark,
+                Locale::EnUs,
+                true,
+                UiFontSize::Default,
                 cx,
-                |_, cx| {
-                    cx.new(|_| ButtonStatesHarness {
-                        theme,
-                        clicks: Rc::clone(&clicks),
-                    })
-                },
-            )
-            .expect("open button states window")
+            );
         });
+        let (window, _) =
+            crate::test_support::open_test_window(cx, Some(size(px(480.), px(160.))), |_, cx| {
+                cx.new(|_| ButtonStatesHarness {
+                    theme,
+                    clicks: Rc::clone(&clicks),
+                })
+            });
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
@@ -989,17 +1397,23 @@ mod tests {
                 )
             }
         }
-        let theme = MonoTheme::resolve(ThemePreference::Light, false);
-        let (window, view) = cx.update(|cx| {
+        let theme = MonoTheme::resolve(ColorThemeId::StudioStone, ThemePreference::Light, false);
+        cx.update(|cx| {
             gpui_kit::init(cx);
-            apply_theme_to_gpui(ThemePreference::Light, Locale::EnUs, false, cx);
-            gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |_, cx| {
-                cx.new(|_| AccentHarness {
-                    theme,
-                    enabled: true,
-                })
+            apply_theme_to_gpui(
+                ColorThemeId::StudioStone,
+                ThemePreference::Light,
+                Locale::EnUs,
+                false,
+                UiFontSize::Default,
+                cx,
+            );
+        });
+        let (window, view) = crate::test_support::open_test_window(cx, None, |_, cx| {
+            cx.new(|_| AccentHarness {
+                theme,
+                enabled: true,
             })
-            .unwrap()
         });
         for (enabled, fill) in [(true, theme.accent_fill), (false, theme.send_disabled_bg)] {
             cx.update(|cx| view.update(cx, |view, _| view.enabled = enabled));
@@ -1009,8 +1423,9 @@ mod tests {
                 assert_eq!(send.role(), Some(Role::Button));
                 assert_eq!(send.label(), Some("Send message"));
                 assert_eq!(send.disabled().unwrap_or(false), !enabled);
-                assert_eq!(send.bounds().size.width, metrics::CONTROL_H_MD);
-                assert_eq!(send.bounds().size.height, metrics::CONTROL_H_MD);
+                let control_h = metrics::CONTROL_H_MD.to_pixels(window.rem_size());
+                assert_eq!(send.bounds().size.width, control_h);
+                assert_eq!(send.bounds().size.height, control_h);
                 let bounds = send.bounds().scale(window.scale_factor());
                 let paints = solid(fill);
                 assert!(
@@ -1028,7 +1443,7 @@ mod tests {
     #[test]
     fn danger_soft_rest_fill_inverts_custom_variant_alpha_without_clamping() {
         for pref in [ThemePreference::Light, ThemePreference::Dark] {
-            let theme = MonoTheme::resolve(pref, false);
+            let theme = MonoTheme::resolve(ColorThemeId::StudioStone, pref, false);
             assert!(
                 theme.err_bg.a <= CUSTOM_VARIANT_REST_ALPHA_SCALE,
                 "{pref:?} err_bg alpha {} must stay <= {}",

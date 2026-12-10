@@ -7,7 +7,9 @@
 //! relative and custom-anchor-bounds overlay positioning.
 
 use super::focus_scope::FocusScope;
-use super::overlay_layer::{BackgroundPopoverToken, OverlayLayerRegistry};
+use super::overlay_layer::{
+    BackgroundPopoverToken, ExtendBeyondWindow as _, OverlayLayerRegistry, beyond_window_area,
+};
 use crate::theme::MonoTheme;
 use crate::theme::metrics;
 use gpui_kit::base::actions::Cancel;
@@ -18,10 +20,12 @@ use gpui_kit::base::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, AvailableSpace, Bounds, ElementId, Empty, FocusHandle, IntoElement,
-    KeyDownEvent, MouseButton, ParentElement, Pixels, RenderOnce, Role, ScrollHandle, SharedString,
-    StyleRefinement, Styled, WeakFocusHandle, Window, canvas, deferred, div, point, px, size,
+    AbsoluteLength, AnimationExt, AnyElement, App, AvailableSpace, Bounds, ElementId, Empty,
+    FocusHandle, IntoElement, KeyDownEvent, MouseButton, ParentElement, Pixels, RenderOnce, Role,
+    ScrollHandle, SharedString, StyleRefinement, Styled, WeakFocusHandle, Window, canvas, deferred,
+    div, point, px, size,
 };
+use rv_core::ElevationLevel;
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -77,8 +81,8 @@ pub struct AnchoredPopover {
     placement: Option<Placement>,
     prefer_above: bool,
     align: PopoverAlign,
-    offset: Pixels,
-    margin: Pixels,
+    offset: AbsoluteLength,
+    margin: AbsoluteLength,
     max_height: Option<Pixels>,
     match_trigger_width: bool,
     scrollable: bool,
@@ -125,8 +129,8 @@ impl AnchoredPopover {
             placement: None,
             prefer_above: false,
             align: PopoverAlign::Start,
-            offset: metrics::SPACE_4,
-            margin: metrics::SPACE_8,
+            offset: metrics::SPACE_4.into(),
+            margin: metrics::SPACE_8.into(),
             max_height: None,
             match_trigger_width: false,
             scrollable: true,
@@ -237,13 +241,13 @@ impl AnchoredPopover {
         self
     }
 
-    pub fn offset(mut self, offset: Pixels) -> Self {
-        self.offset = offset;
+    pub fn offset(mut self, offset: impl Into<AbsoluteLength>) -> Self {
+        self.offset = offset.into();
         self
     }
 
-    pub fn margin(mut self, margin: Pixels) -> Self {
-        self.margin = margin;
+    pub fn margin(mut self, margin: impl Into<AbsoluteLength>) -> Self {
+        self.margin = margin.into();
         self
     }
 
@@ -273,7 +277,8 @@ impl AnchoredPopover {
         self
     }
 
-    /// Paints the elevated popover surface (`bg_elev`, `border_strong`, `radius_lg`, shadow).
+    /// Paints the elevated popover surface (`bg_elev`, `border_strong`, `RADIUS_XL`, popover
+    /// elevation).
     /// Set `false` when passing an already-styled surface such as `mono_menu_surface`.
     pub fn surface(mut self, surface: bool) -> Self {
         self.surface = surface;
@@ -513,9 +518,16 @@ impl RenderOnce for AnchoredPopover {
 
         if !in_modal {
             let dismiss = dismiss.clone();
+            let weak_state = state.downgrade();
             let token = OverlayLayerRegistry::register_background_dismisser(
                 window,
-                Rc::new(move |window, cx| dismiss(false, window, cx)),
+                Rc::new(move |window, cx| {
+                    let _ = weak_state.update(cx, |state, _| {
+                        state.deferred_token = None;
+                        state.bg_token = None;
+                    });
+                    dismiss(false, window, cx);
+                }),
                 cx,
             );
             state.update(cx, |state, _| state.bg_token = Some(token));
@@ -550,6 +562,9 @@ impl RenderOnce for AnchoredPopover {
         let overlay = deferred(
             canvas(
                 move |container_bounds, window, cx| {
+                    let rem_size = window.rem_size();
+                    let offset = offset.to_pixels(rem_size);
+                    let margin = margin.to_pixels(rem_size);
                     if !in_modal && OverlayLayerRegistry::has_active_modal(window, cx) {
                         return None;
                     }
@@ -561,10 +576,19 @@ impl RenderOnce for AnchoredPopover {
                         None => base_anchor,
                     };
 
-                    let viewport = window.viewport_size();
-                    let above = (anchor.top() - offset - margin).max(px(0.));
-                    let below = (viewport.height - anchor.bottom() - offset - margin).max(px(0.));
-                    let limit = max_height.unwrap_or_else(|| viewport.height.max(px(0.)));
+                    let (area_top, area_bottom, area_width, area_height) =
+                        match beyond_window_area(window) {
+                            Some(area) => {
+                                (area.top(), area.bottom(), area.size.width, area.size.height)
+                            }
+                            None => {
+                                let viewport = window.viewport_size();
+                                (px(0.), viewport.height, viewport.width, viewport.height)
+                            }
+                        };
+                    let above = (anchor.top() - area_top - offset - margin).max(px(0.));
+                    let below = (area_bottom - anchor.bottom() - offset - margin).max(px(0.));
+                    let limit = max_height.unwrap_or_else(|| area_height.max(px(0.)));
 
                     let effective_placement = match explicit_placement {
                         Some(p @ (Placement::Left | Placement::Right)) => p,
@@ -600,14 +624,14 @@ impl RenderOnce for AnchoredPopover {
                         Placement::Top => above,
                         Placement::Bottom => below,
                         Placement::Left | Placement::Right => {
-                            (viewport.height - margin * 2.0).max(px(0.))
+                            (area_height - margin * 2.0).max(px(0.))
                         }
                     };
                     let resolved_max_h = match max_height {
                         Some(limit) => room.min(limit),
                         None => room,
                     };
-                    let max_viewport_w = (viewport.width - margin * 2.0).max(px(0.));
+                    let max_viewport_w = (area_width - margin * 2.0).max(px(0.));
 
                     let key_scope = scope.clone();
                     let escape_dismiss = Rc::clone(&dismiss);
@@ -615,6 +639,7 @@ impl RenderOnce for AnchoredPopover {
                     let cancel_dismiss = Rc::clone(&dismiss);
                     let outside_dismiss = Rc::clone(&dismiss);
 
+                    let panel_id = id.clone();
                     let mut panel = div()
                         .id(id)
                         .test_support()
@@ -639,8 +664,11 @@ impl RenderOnce for AnchoredPopover {
                                 .bg(theme.bg_elev)
                                 .border_1()
                                 .border_color(theme.border_strong)
-                                .rounded(px(theme.radius_lg))
-                                .shadow(crate::theme::mono_popover_shadow(&theme))
+                                .rounded(metrics::RADIUS_XL)
+                                .shadow(crate::elevation::elevation_shadows(
+                                    ElevationLevel::Popover,
+                                    &theme,
+                                ))
                         })
                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                             cx.stop_propagation();
@@ -694,6 +722,31 @@ impl RenderOnce for AnchoredPopover {
                         panel = panel.overflow_hidden();
                     }
 
+                    let panel = if crate::motion::should_animate(cx) {
+                        let placement = effective_placement;
+                        panel
+                            .with_animation(
+                                (panel_id, "popover-enter"),
+                                crate::motion::enter_animation(
+                                    crate::motion::dur_snap(),
+                                    rv_core::EASE_SNAP,
+                                ),
+                                move |panel, delta| {
+                                    let offset = metrics::MOTION_SLIDE_SM * (1.0 - delta);
+                                    let panel = panel.opacity(delta);
+                                    match placement {
+                                        Placement::Bottom => panel.mt(-offset),
+                                        Placement::Top => panel.mt(offset),
+                                        Placement::Left => panel.ml(offset),
+                                        Placement::Right => panel.ml(-offset),
+                                    }
+                                },
+                            )
+                            .into_any_element()
+                    } else {
+                        panel.into_any_element()
+                    };
+
                     let mut positioned = Positioner::side(anchor)
                         .placement(effective_placement)
                         .align(align)
@@ -712,6 +765,7 @@ impl RenderOnce for AnchoredPopover {
                 },
                 |_, positioned, window, cx| {
                     if let Some(mut positioned) = positioned {
+                        OverlayLayerRegistry::mark_popup_painted(window, cx);
                         positioned.paint(window, cx);
                     }
                 },
@@ -720,6 +774,7 @@ impl RenderOnce for AnchoredPopover {
             .inset_0(),
         )
         .with_priority(POPUP_PRIORITY)
+        .extend_beyond_window()
         .into_any_element();
 
         match trigger_host {
@@ -736,7 +791,7 @@ mod tests {
     use crate::theme::apply_theme_to_gpui;
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{Context, Render, TestAppContext};
-    use rv_core::{Locale, ThemePreference};
+    use rv_core::{ColorThemeId, Locale, ThemePreference, UiFontSize};
     use std::cell::Cell;
 
     struct TriggerPopoverHarness {
@@ -853,35 +908,33 @@ mod tests {
         gpui_kit::Entity<TriggerPopoverHarness>,
         gpui_kit::AnyWindowHandle,
     ) {
-        let theme = MonoTheme::resolve(ThemePreference::Dark, true);
+        let theme = MonoTheme::resolve(ColorThemeId::StudioStone, ThemePreference::Dark, true);
         let underlying_clicks = Rc::new(Cell::new(0));
-        let (window, entity) = cx.update(|cx| {
+        cx.update(|cx| {
             gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
             let locale = if rtl { Locale::Ar } else { Locale::EnUs };
-            apply_theme_to_gpui(ThemePreference::Dark, locale, true, cx);
-            gpui_kit::open_window(
-                gpui_kit::WindowOptions {
-                    window_bounds: Some(gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds::new(
-                        gpui_kit::Point::default(),
-                        size(px(500.), px(400.)),
-                    ))),
-                    ..Default::default()
-                },
+            apply_theme_to_gpui(
+                ColorThemeId::StudioStone,
+                ThemePreference::Dark,
+                locale,
+                true,
+                UiFontSize::Default,
                 cx,
-                |_, cx| {
-                    cx.new(|cx| TriggerPopoverHarness {
-                        underlying_clicks: Rc::clone(&underlying_clicks),
-                        prefer_above,
-                        align_end,
-                        trigger_top,
-                        trigger_left,
-                        trigger_focus: cx.focus_handle(),
-                        theme,
-                    })
-                },
-            )
-            .expect("open popover window")
+            );
         });
+        let (window, entity) =
+            crate::test_support::open_test_window(cx, Some(size(px(500.), px(400.))), |_, cx| {
+                cx.new(|cx| TriggerPopoverHarness {
+                    underlying_clicks: Rc::clone(&underlying_clicks),
+                    prefer_above,
+                    align_end,
+                    trigger_top,
+                    trigger_left,
+                    trigger_focus: cx.focus_handle(),
+                    theme,
+                })
+            });
         (underlying_clicks, entity, window)
     }
 
@@ -931,6 +984,33 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn anchored_popover_enter_animates_and_closes_synchronously(cx: &mut TestAppContext) {
+        let (_, _, window) = setup_popover_window(cx, false, px(40.), px(40.), false, false);
+        cx.update(|cx| cx.set_reduce_motion(false));
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("pop-trigger", cx);
+            window.render_frame(cx);
+            assert!(
+                window.try_find("pop-test").is_some(),
+                "the popover mounts on the first frame"
+            );
+            assert!(
+                window.simulate_next_frame(cx) > 0,
+                "the popover enter animation must schedule frames"
+            );
+
+            window.press("escape", cx);
+            window.render_frame(cx);
+            assert!(
+                window.try_find("pop-test").is_none(),
+                "closing unmounts synchronously instead of animating out"
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
     fn anchored_popover_flips_above_near_bottom_and_mirrors_rtl(cx: &mut TestAppContext) {
         // Near bottom edge in LTR: must flip above the trigger despite prefer_above=false.
         let (_, _, ltr_window) = setup_popover_window(cx, false, px(340.), px(420.), false, false);
@@ -965,23 +1045,23 @@ mod tests {
     fn anchored_popover_supports_custom_resolve_anchor_and_scroll_clamping(
         cx: &mut TestAppContext,
     ) {
-        let theme = MonoTheme::resolve(ThemePreference::Dark, true);
-        let (window, _) = cx.update(|cx| {
+        let theme = MonoTheme::resolve(ColorThemeId::StudioStone, ThemePreference::Dark, true);
+        cx.update(|cx| {
             gpui_kit::init(cx);
-            apply_theme_to_gpui(ThemePreference::Dark, Locale::EnUs, true, cx);
-            gpui_kit::open_window(
-                gpui_kit::WindowOptions {
-                    window_bounds: Some(gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds::new(
-                        gpui_kit::Point::default(),
-                        size(px(500.), px(500.)),
-                    ))),
-                    ..Default::default()
-                },
+            cx.set_reduce_motion(true);
+            apply_theme_to_gpui(
+                ColorThemeId::StudioStone,
+                ThemePreference::Dark,
+                Locale::EnUs,
+                true,
+                UiFontSize::Default,
                 cx,
-                |_, cx| cx.new(|_| OverlayAnchorHarness { open: true, theme }),
-            )
-            .expect("open overlay anchor window")
+            );
         });
+        let (window, _) =
+            crate::test_support::open_test_window(cx, Some(size(px(500.), px(500.))), |_, cx| {
+                cx.new(|_| OverlayAnchorHarness { open: true, theme })
+            });
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
@@ -1041,52 +1121,53 @@ mod tests {
             }
         }
 
-        let theme = MonoTheme::resolve(ThemePreference::Dark, true);
+        let theme = MonoTheme::resolve(ColorThemeId::StudioStone, ThemePreference::Dark, true);
         let picked = Rc::new(Cell::new(0));
-        let (window, entity) = cx.update(|cx| {
+        cx.update(|cx| {
             gpui_kit::init(cx);
-            apply_theme_to_gpui(ThemePreference::Dark, Locale::EnUs, true, cx);
-            gpui_kit::open_window(
-                gpui_kit::WindowOptions {
-                    window_bounds: Some(gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds::new(
-                        gpui_kit::Point::default(),
-                        size(px(400.), px(320.)),
-                    ))),
-                    ..Default::default()
-                },
+            cx.set_reduce_motion(true);
+            apply_theme_to_gpui(
+                ColorThemeId::StudioStone,
+                ThemePreference::Dark,
+                Locale::EnUs,
+                true,
+                UiFontSize::Default,
                 cx,
-                |window, cx| {
-                    let picked_click = Rc::clone(&picked);
-                    let menu = PopupMenu::build(window, cx, |menu, _, _| {
-                        menu.item(mono_popup_menu_header("pop-hdr", "Section", theme))
-                            .item(
-                                MonoPopupMenuItem::new("pop-row-one", "First", theme)
-                                    .mono(true)
-                                    .checked(true)
-                                    .on_click(move |_, _, _| {
-                                        picked_click.set(picked_click.get() + 1);
-                                    }),
-                            )
-                    });
-                    cx.new(|cx| {
-                        let sub = cx.subscribe(
-                            &menu,
-                            |this: &mut PopupMenuPopoverHarness, _, _: &DismissEvent, cx| {
-                                this.open = false;
-                                cx.notify();
-                            },
-                        );
-                        PopupMenuPopoverHarness {
-                            open: true,
-                            menu,
-                            _sub: sub,
-                            theme,
-                        }
-                    })
-                },
-            )
-            .expect("open popup menu popover window")
+            );
         });
+        let (window, entity) = crate::test_support::open_test_window(
+            cx,
+            Some(size(px(400.), px(320.))),
+            |window, cx| {
+                let picked_click = Rc::clone(&picked);
+                let menu = PopupMenu::build(window, cx, |menu, _, _| {
+                    menu.item(mono_popup_menu_header("pop-hdr", "Section", theme))
+                        .item(
+                            MonoPopupMenuItem::new("pop-row-one", "First", theme)
+                                .mono(true)
+                                .checked(true)
+                                .on_click(move |_, _, _| {
+                                    picked_click.set(picked_click.get() + 1);
+                                }),
+                        )
+                });
+                cx.new(|cx| {
+                    let sub = cx.subscribe(
+                        &menu,
+                        |this: &mut PopupMenuPopoverHarness, _, _: &DismissEvent, cx| {
+                            this.open = false;
+                            cx.notify();
+                        },
+                    );
+                    PopupMenuPopoverHarness {
+                        open: true,
+                        menu,
+                        _sub: sub,
+                        theme,
+                    }
+                })
+            },
+        );
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);

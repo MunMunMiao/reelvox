@@ -1,15 +1,16 @@
 //! Field and cover sections of the batch editor form.
-use rv_ui_kit::components::{CoverArt, CoverSize, MonoButton, compact_select};
+use rv_ui_kit::components::{CoverArt, CoverSize, MonoButton, SurfaceCard, compact_select};
 use rv_ui_kit::components::{MonoInput, MonoInputSize};
 use rv_ui_kit::components::{MonoSegmentedTab, MonoSegmentedTabs};
+use rv_ui_kit::theme::metrics;
 
 use super::*;
 use crate::view_mode;
 use rv_plugin_api::pane::form_grid_cols;
 
 /// Label column of the batch-edit form, and the cover thumbnail beside its cover field.
-const FIELD_LABEL_W: gpui_kit::Pixels = px(88.);
-const COVER_PREVIEW_SIZE: gpui_kit::Pixels = px(44.);
+const FIELD_LABEL_W: gpui_kit::Rems = gpui_kit::rems(88. / rv_core::REM_BASE_PX);
+const COVER_PREVIEW_SIZE: gpui_kit::Rems = gpui_kit::rems(44. / rv_core::REM_BASE_PX);
 
 impl BatchView {
     pub(super) fn render_body(
@@ -282,10 +283,11 @@ impl BatchView {
             .children(self.draft.cover_preview.as_ref().map(|(_, image)| {
                 div()
                     .id(SharedString::from(format!("multi-cover-preview-{tab_id}")))
+                    .test_support()
                     .relative()
                     .size(COVER_PREVIEW_SIZE)
+                    .rounded(metrics::RADIUS_MD)
                     .bg(theme.bg_subtle)
-                    .rounded(px(theme.radius_md))
                     .overflow_hidden()
                     .child(
                         img(image.clone())
@@ -295,14 +297,12 @@ impl BatchView {
                             .test_support(),
                     )
                     .child(
-                        div()
+                        SurfaceCard::recessed(theme)
                             .absolute()
                             .inset_0()
-                            .rounded(px(theme.radius_md))
-                            .border_1()
-                            .border_color(theme.border),
+                            .bg(gpui_kit::transparent_black())
+                            .rounded(metrics::RADIUS_MD),
                     )
-                    .test_support()
             }))
             .when(self.draft.cover_preview.is_none(), |this| {
                 this.child(self.current_cover(clear, cx))
@@ -453,13 +453,12 @@ pub(super) fn toggle_line(
     _theme: rv_ui_kit::theme::MonoTheme,
     _cx: &App,
     toggle: impl Fn(&mut BatchView, &mut Context<BatchView>) + 'static,
-) -> Checkbox {
+) -> MonoCheckbox {
     let pane = pane.clone();
-    Checkbox::new(SharedString::from(id))
+    MonoCheckbox::new(SharedString::from(id))
         .xsmall()
         .checked(on)
         .accessibility_label(label.clone())
-        .cursor_pointer()
         .child(observed_text(label))
         .on_change(move |_, _w, cx| pane.update(cx, |this, cx| toggle(this, cx)))
 }

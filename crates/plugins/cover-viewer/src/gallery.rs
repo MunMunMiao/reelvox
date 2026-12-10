@@ -4,7 +4,8 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::{LogicalStyledExt, TestTextExt};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, IntoElement, ListSizingBehavior, Pixels, SharedString, WeakEntity, div, px, uniform_list,
+    App, IntoElement, ListSizingBehavior, Pixels, Rems, SharedString, WeakEntity, div, px,
+    uniform_list,
 };
 use rv_plugin_api::PluginHost;
 use rv_ui_kit::components::{CoverArt, CoverSize, MonoButton, cover_placeholder};
@@ -13,7 +14,7 @@ use rv_ui_kit::theme::metrics;
 use crate::view::{CoverTrack, CoverViewerView};
 
 const TILE: Pixels = px(rv_core::SPACE_32 * 3.);
-const GAP: Pixels = metrics::SPACE_8;
+const GAP: Rems = metrics::SPACE_8;
 
 pub(super) fn gallery(
     id: SharedString,
@@ -21,9 +22,11 @@ pub(super) fn gallery(
     width: Pixels,
     host: PluginHost,
     view: WeakEntity<CoverViewerView>,
+    rem_size: Pixels,
 ) -> impl IntoElement {
-    let inner_width = width - GAP * 2;
-    let columns = (((inner_width + GAP) / (TILE + GAP)).floor() as usize).max(1);
+    let gap = GAP.to_pixels(rem_size);
+    let inner_width = width - gap * 2.;
+    let columns = (((inner_width + gap) / (TILE + gap)).floor() as usize).max(1);
     let cover_size = if inner_width < TILE {
         CoverSize::Md
     } else {
@@ -75,7 +78,7 @@ pub(super) fn gallery(
                             .items_center()
                             .justify_center()
                             .overflow_hidden()
-                            .rounded(px(theme.radius_md))
+                            .rounded(metrics::RADIUS_MD)
                             .child(art);
                         div()
                             .w(tile_width)

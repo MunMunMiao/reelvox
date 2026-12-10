@@ -1,6 +1,9 @@
 {
   "$schema": "https://inlang.com/schema/inlang-message-format",
   "lyrics.name": "Lyrics",
+  "lyrics.live.name": "Live Lyrics",
+  "lyrics.live.open": "Open Live Lyrics",
+  "lyrics.track.name": "Lyrics Viewer & Editor",
   "lyrics.command.open": "Open Lyrics",
   "lyrics.menu.view": "View Lyrics",
   "lyrics.menu.edit": "Edit Lyrics",
@@ -24,6 +27,7 @@
   "lyrics.empty.noTrackDesc": "Start playback to follow lyrics, or right-click any track to view or edit lyrics.",
   "lyrics.empty.noLyricsTitle": "No lyrics yet",
   "lyrics.empty.noLyricsDesc": "Add timed LRC or plain-text lyrics, or import an existing .lrc file.",
+  "lyrics.live.noLyricsDesc": "This track has no lyrics yet. Open the track editor to add timed LRC or plain-text lyrics.",
   "lyrics.empty.startEdit": "Edit Lyrics",
   "lyrics.empty.importLrc": "Import .lrc",
   "lyrics.editor.kindSynced": "Timed (LRC)",

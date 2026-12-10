@@ -1,6 +1,7 @@
 //! Scroll-only input never starts a GPUI drag, leaving tab payloads to callers.
 
 use super::{MonoTheme, tab_strip};
+use crate::components::overlay_layer::OverlayLayerRegistry;
 use crate::theme::metrics;
 use gpui_kit::base::{LayoutDirection, LogicalStyledExt as _};
 use gpui_kit::prelude::*;
@@ -19,12 +20,13 @@ mod tests;
 const EDGE_FADE_W: Pixels = px(20.);
 const AUTO_SCROLL_EDGE: Pixels = px(28.);
 const AUTO_SCROLL_STEP: Pixels = px(12.);
+const PAN_DRAG_THRESHOLD_PX: f32 = 3.0;
 
 /// Caller-owned scroll and pointer-pan state; clones share one viewport.
 #[derive(Clone, Debug, Default)]
 pub struct HorizontalTabStripState {
     scroll: ScrollHandle,
-    pan: Rc<Cell<Option<(Pixels, Pixels)>>>,
+    pan: Rc<Cell<Option<(Pixels, Pixels, bool)>>>,
     direction: Rc<Cell<Option<bool>>>,
 }
 
@@ -207,7 +209,10 @@ impl RenderOnce for HorizontalTabStrip {
                         });
                         let state = input.clone();
                         window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
-                            if !phase.capture() || !hitbox.is_hovered(window) {
+                            if !phase.capture()
+                                || !hitbox.is_hovered(window)
+                                || OverlayLayerRegistry::has_active_popup(window, cx)
+                            {
                                 return;
                             }
                             state.pan.set(None);
@@ -216,11 +221,17 @@ impl RenderOnce for HorizontalTabStrip {
                                 || (event.button == MouseButton::Left
                                     && (event.modifiers.shift || background))
                             {
-                                state
-                                    .pan
-                                    .set(Some((event.position.x, state.scroll.offset().x)));
-                                window.prevent_default();
-                                cx.stop_propagation();
+                                let immediate =
+                                    event.button == MouseButton::Middle || event.modifiers.shift;
+                                state.pan.set(Some((
+                                    event.position.x,
+                                    state.scroll.offset().x,
+                                    immediate,
+                                )));
+                                if immediate {
+                                    window.prevent_default();
+                                    cx.stop_propagation();
+                                }
                             } else if event.button == MouseButton::Right
                                 && background
                                 && let Some(handler) = &background_right_click
@@ -233,21 +244,32 @@ impl RenderOnce for HorizontalTabStrip {
                             if !phase.capture() {
                                 return;
                             }
-                            if let Some((pointer, offset)) = state.pan.get() {
+                            if let Some((pointer, offset, started)) = state.pan.get() {
                                 if matches!(
                                     event.pressed_button,
                                     Some(MouseButton::Left | MouseButton::Middle)
                                 ) {
-                                    state.set_x(offset + event.position.x - pointer);
-                                    window.refresh();
-                                    cx.stop_propagation();
+                                    let delta = event.position.x - pointer;
+                                    let active =
+                                        started || delta.abs() >= px(PAN_DRAG_THRESHOLD_PX);
+                                    if active {
+                                        if !started {
+                                            state.pan.set(Some((pointer, offset, true)));
+                                        }
+                                        state.set_x(offset + delta);
+                                        window.refresh();
+                                        cx.stop_propagation();
+                                    }
                                 } else {
                                     state.pan.set(None);
                                 }
                             }
                         });
                         window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
-                            if phase.capture() && input.pan.take().is_some() {
+                            if phase.capture()
+                                && let Some((_, _, started)) = input.pan.take()
+                                && started
+                            {
                                 cx.stop_propagation();
                             }
                         });

@@ -13,6 +13,9 @@ use rv_ui::state::WorkbenchState;
 use rv_ui_kit::theme;
 
 fn main() {
+    if let Some(code) = rv_app::worker::maybe_run_worker_from_args() {
+        std::process::exit(code);
+    }
     tracing_subscriber::fmt::try_init().ok();
     let data_dir = resolve_data_dir();
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -56,18 +59,17 @@ fn main() {
         actions::bind_global_keys(cx);
         let restore = state.update(cx, |workbench, cx| {
             theme::apply_theme_to_gpui(
+                workbench.color_theme(),
                 workbench.settings().theme,
                 workbench.locale(),
-                workbench.is_dark(),
+                system_dark,
+                workbench.ui_font_size(),
                 cx,
             );
             rv_ui::menu::sync_app_menus(workbench, cx);
             workbench.settings().startup.restore_workspace
         });
         let _main = GpuiShellRuntime::open_main(state.clone(), restore, cx);
-        if restore {
-            GpuiShellRuntime::restore_popouts(&state, cx);
-        }
         rv_ui::app::focus_main_window(cx);
         let state_for_shell = state.clone();
         cx.spawn(async move |cx| {

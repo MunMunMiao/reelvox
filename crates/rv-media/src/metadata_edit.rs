@@ -17,17 +17,14 @@ use rv_core::{
 use rv_db::{
     DatabaseError, LibraryDatabase, LibraryRepository, NewTrack, OptionalExtension, cover_hash,
 };
-use rv_taglib::{
-    TaglibMetadata, TaglibPictureInput, TaglibWriteOptions, read_audio_metadata,
-    write_audio_metadata, write_audio_metadata_parts,
-};
+use rv_taglib::{TaglibError, TaglibErrorKind, TaglibExecutor, TaglibMetadata, TaglibPictureInput};
 use serde::{Deserialize, Serialize};
 use tokio::sync::OwnedMutexGuard;
 use uuid::Uuid;
 
 use crate::cue::{
     CueError, CueErrorCode, CueFieldPatch, CueSheet, CueTrackPatch, cue_sheet_to_new_tracks,
-    decode_cue_buffer, parse_cue_sheet, rewrite_cue_text, validate_cue_file_path,
+    decode_cue_buffer, parse_cue_sheet_with_taglib, rewrite_cue_text, validate_cue_file_path,
 };
 use crate::lyrics::{
     SidecarWriteOp, decode_lyrics_bytes, read_sidecar_lrc_bytes, write_sidecar_lrc_atomic,
@@ -37,6 +34,8 @@ use crate::support::{
     ordinary_path, parse_int_pair, parse_year_prop, path_to_string, read_regular_file,
     require_regular_file, sync_parent_dirs_off_thread, sync_regular_file,
 };
+
+use crate::taglib_exec::default_taglib_executor;
 
 const MAX_COVER_BYTES: usize = 16 * 1024 * 1024;
 const COVER_BASE64: GeneralPurpose = GeneralPurpose::new(
@@ -53,6 +52,7 @@ pub enum EditErrorCode {
     Permission,
     Io,
     Corrupt,
+    Timeout,
     Unsupported,
     AlreadyUndone,
 }
@@ -65,6 +65,7 @@ impl EditErrorCode {
             Self::Permission => "permission",
             Self::Io => "io",
             Self::Corrupt => "corrupt",
+            Self::Timeout => "timeout",
             Self::Unsupported => "unsupported",
             Self::AlreadyUndone => "already-undone",
         }
@@ -122,6 +123,14 @@ impl EditError {
         Self::new(EditErrorCode::Io, message)
     }
 
+    pub fn corrupt(message: impl Into<String>) -> Self {
+        Self::new(EditErrorCode::Corrupt, message)
+    }
+
+    pub fn timeout(message: impl Into<String>) -> Self {
+        Self::new(EditErrorCode::Timeout, message)
+    }
+
     pub fn unsupported(message: impl Into<String>) -> Self {
         Self::new(EditErrorCode::Unsupported, message)
     }
@@ -144,6 +153,7 @@ impl EditError {
             EditErrorCode::Permission => RpcErrorCode::PermissionDenied,
             EditErrorCode::Io => RpcErrorCode::IoError,
             EditErrorCode::Corrupt => RpcErrorCode::WriteFailed,
+            EditErrorCode::Timeout => RpcErrorCode::Timeout,
             EditErrorCode::Unsupported => RpcErrorCode::InvalidArgument,
             EditErrorCode::AlreadyUndone => RpcErrorCode::Conflict,
         }
@@ -248,6 +258,7 @@ pub static GLOBAL_WRITE_GATE: LazyLock<WriteGate> = LazyLock::new(WriteGate::new
 
 #[derive(Debug, Clone)]
 pub struct ApplyEditsRequest {
+    pub taglib: Option<Arc<dyn TaglibExecutor>>,
     pub source: EditSource,
     pub summary: String,
     pub data_dir: PathBuf,
@@ -439,6 +450,15 @@ pub async fn apply_track_edits(
     handle: &LibraryDatabase,
     request: &ApplyEditsRequest,
 ) -> Result<ApplyEditsResult, EditError> {
+    apply_track_edits_with_progress(handle, request, None).await
+}
+
+/// Reports (processed, total) after each successful track edit, before the batch is journaled.
+pub async fn apply_track_edits_with_progress(
+    handle: &LibraryDatabase,
+    request: &ApplyEditsRequest,
+    on_progress: Option<Arc<dyn Fn(usize, usize) + Send + Sync>>,
+) -> Result<ApplyEditsResult, EditError> {
     if request.edits.is_empty() {
         return Err(EditError::invalid_input(
             "Edit request must include at least one track",
@@ -508,19 +528,23 @@ pub async fn apply_track_edits(
     let mut refreshed_rows = Vec::new();
     let mut cover_cache: Vec<(CoverEdit, Option<SharedPictures>)> = Vec::new();
     let undo_covers = UndoCoverFiles::new(undo_cover_dir);
+    let taglib = request
+        .taglib
+        .clone()
+        .unwrap_or_else(default_taglib_executor);
     let mut renamed_cue_sheets = Vec::new();
     let mut loop_error = None;
 
-    for &(plan, detail) in &validated {
+    for (index, &(plan, detail)) in validated.iter().enumerate() {
         let step = if let Some(cue_path) = &detail.row.cue_path
             && detail.row.cue_track_no.is_some()
         {
             let step = apply_cue_edit(
                 &mut recorded,
-                &mut updated_track_ids,
                 &mut refreshed_rows,
                 plan,
                 detail,
+                Arc::clone(&taglib),
             )
             .await;
             if step.is_ok() {
@@ -528,17 +552,18 @@ pub async fn apply_track_edits(
             }
             step
         } else {
-            match resolve_cover_cached(&repo, &mut cover_cache, plan.cover.as_ref()).await {
+            match resolve_cover_cached(&repo, &mut cover_cache, plan.cover.as_ref(), &taglib).await
+            {
                 Ok(resolved_cover) => {
                     let res = apply_file_edit(
                         &undo_covers,
                         &mut recorded,
-                        &mut updated_track_ids,
                         &mut unsaved_warnings,
                         &mut refreshed_rows,
                         plan,
                         detail,
                         resolved_cover,
+                        &taglib,
                     )
                     .await;
                     if res.is_ok() && resolved_cover.is_some() {
@@ -558,6 +583,10 @@ pub async fn apply_track_edits(
         if let Err(error) = step {
             loop_error = Some(error);
             break;
+        }
+        updated_track_ids.push(detail.row.id);
+        if let Some(report) = &on_progress {
+            report(index + 1, validated.len());
         }
     }
     // Make the atomic CUE replacements durable before the database records them (audio
@@ -611,6 +640,7 @@ pub(crate) async fn apply_single_track_lyrics_edit(
     embedded_fields: &BTreeMap<String, FieldAction>,
     sidecar_path: Option<&Path>,
     sidecar_op: &SidecarWriteOp,
+    taglib: Arc<dyn TaglibExecutor>,
 ) -> Result<i64, EditError> {
     if embedded_fields.is_empty() && matches!(sidecar_op, SidecarWriteOp::Unchanged) {
         return Err(EditError::invalid_input("Lyrics edit includes no changes"));
@@ -679,9 +709,9 @@ pub(crate) async fn apply_single_track_lyrics_edit(
         let path = PathBuf::from(&detail.row.path);
         let (before_meta, id3v2_version) = {
             let path = path.clone();
+            let taglib = Arc::clone(&taglib);
             edit_off_thread(move || {
-                let meta =
-                    read_audio_metadata(&path).map_err(|error| EditError::io(error.to_string()))?;
+                let meta = taglib.read_metadata(&path).map_err(map_taglib_error)?;
                 Ok((meta, detect_id3v2_major_version(&path)))
             })
             .await?
@@ -692,7 +722,8 @@ pub(crate) async fn apply_single_track_lyrics_edit(
             .first()
             .map(|picture| picture.mime_type.clone());
         let next_properties = compute_next_properties(&before_meta.properties, embedded_fields);
-        let outcome = write_file_in_place(&path, &next_properties, None, id3v2_version).await?;
+        let outcome =
+            write_file_in_place(&path, &next_properties, None, id3v2_version, taglib).await?;
         if !outcome.unsaved_fields.is_empty() {
             return Err(EditError::io(format!(
                 "Unable to save lyrics fields: {}",
@@ -835,6 +866,7 @@ async fn resolve_cover_cached<'a>(
     repo: &LibraryRepository,
     cache: &'a mut Vec<(CoverEdit, Option<SharedPictures>)>,
     cover_edit: Option<&CoverEdit>,
+    taglib: &Arc<dyn TaglibExecutor>,
 ) -> Result<Option<&'a SharedPictures>, EditError> {
     let Some(cover_edit) = cover_edit else {
         return Ok(None);
@@ -845,7 +877,7 @@ async fn resolve_cover_cached<'a>(
     if let Some(pos) = cache.iter().position(|(cached, _)| cached == cover_edit) {
         return Ok(cache[pos].1.as_ref());
     }
-    let resolved = resolve_target_cover(repo, Some(cover_edit))
+    let resolved = resolve_target_cover(repo, Some(cover_edit), Arc::clone(taglib))
         .await?
         .map(SharedPictures::from);
     cache.push((cover_edit.clone(), resolved));
@@ -1012,6 +1044,27 @@ pub async fn undo_edit_batch(
     handle: &LibraryDatabase,
     batch_id: i64,
 ) -> Result<UndoBatchResult, EditError> {
+    undo_edit_batch_inner(handle, batch_id, None, None).await
+}
+
+/// Reports (processed, total) after each successful restore. The journal supplies the paths.
+pub async fn undo_edit_batch_with_progress(
+    handle: &LibraryDatabase,
+    batch_id: i64,
+    _data_dir: &Path,
+    on_progress: Option<Arc<dyn Fn(usize, usize) + Send + Sync>>,
+    taglib: Option<Arc<dyn TaglibExecutor>>,
+) -> Result<UndoBatchResult, EditError> {
+    undo_edit_batch_inner(handle, batch_id, on_progress, taglib).await
+}
+
+async fn undo_edit_batch_inner(
+    handle: &LibraryDatabase,
+    batch_id: i64,
+    on_progress: Option<Arc<dyn Fn(usize, usize) + Send + Sync>>,
+    taglib: Option<Arc<dyn TaglibExecutor>>,
+) -> Result<UndoBatchResult, EditError> {
+    let taglib = taglib.unwrap_or_else(default_taglib_executor);
     let already_undone =
         move || EditError::already_undone(format!("Edit batch {batch_id} has already been undone"));
     let items = {
@@ -1062,7 +1115,7 @@ pub async fn undo_edit_batch(
     let mut all_refreshed_rows = Vec::with_capacity(items.len());
     let mut replaced_paths = Vec::with_capacity(items.len());
     let mut loop_error = None;
-    for row in &items {
+    for (index, row) in items.iter().enumerate() {
         let step = async {
             let before = parse_snapshot(&row.before)?;
             let after = parse_snapshot(&row.after)?;
@@ -1073,7 +1126,13 @@ pub async fn undo_edit_batch(
                     raw_base64,
                     ..
                 } => {
-                    restore_cue_bytes(&cue_path, &raw_base64, &mut all_refreshed_rows).await?;
+                    restore_cue_bytes(
+                        &cue_path,
+                        &raw_base64,
+                        &mut all_refreshed_rows,
+                        Arc::clone(&taglib),
+                    )
+                    .await?;
                     replaced_paths.push(PathBuf::from(cue_path));
                     restored_track_ids.push(row.track_id);
                 }
@@ -1097,6 +1156,7 @@ pub async fn undo_edit_batch(
                         },
                         detail,
                         &mut all_refreshed_rows,
+                        Arc::clone(&taglib),
                     )
                     .await?;
                     if let Some(cover_file) = &row.before_cover_file {
@@ -1128,6 +1188,9 @@ pub async fn undo_edit_batch(
         if let Err(error) = step {
             loop_error = Some(error);
             break;
+        }
+        if let Some(report) = &on_progress {
+            report(index + 1, items.len());
         }
     }
     // Every restore is an atomic rename; make them durable before the database records them.
@@ -1307,10 +1370,10 @@ fn renamed_cue_sheet(mut staged: CueSheet, cue_path: &Path) -> Result<CueSheet, 
 
 async fn apply_cue_edit(
     recorded: &mut Vec<RecordedItem>,
-    updated_track_ids: &mut Vec<i64>,
     refreshed_rows: &mut Vec<NewTrack>,
     plan: &TrackEditPlan,
     detail: &TrackDetail,
+    taglib: Arc<dyn TaglibExecutor>,
 ) -> Result<(), EditError> {
     let cue_path = detail.row.cue_path.clone().unwrap_or_default();
     let cue_track_no = detail.row.cue_track_no.unwrap_or(0);
@@ -1336,7 +1399,7 @@ async fn apply_cue_edit(
         })
         .await?
     };
-    let staged_sheet = match parse_cue_sheet(&tmp_guard.path)
+    let staged_sheet = match parse_cue_sheet_with_taglib(&tmp_guard.path, taglib)
         .await
         .map_err(map_cue_error)
     {
@@ -1415,27 +1478,26 @@ async fn apply_cue_edit(
         before_cover_file: None,
         backup_cover_files: Vec::new(),
     });
-    updated_track_ids.push(detail.row.id);
     Ok(())
 }
 
 async fn apply_file_edit(
     undo_covers: &Arc<UndoCoverFiles>,
     recorded: &mut Vec<RecordedItem>,
-    updated_track_ids: &mut Vec<i64>,
     unsaved_warnings: &mut Vec<UnsavedWarning>,
     refreshed_rows: &mut Vec<NewTrack>,
     plan: &TrackEditPlan,
     detail: &TrackDetail,
     resolved_cover: Option<&SharedPictures>,
+    taglib: &Arc<dyn TaglibExecutor>,
 ) -> Result<(), EditError> {
     let path = PathBuf::from(&detail.row.path);
     let (before_meta, id3v2_version, before_pictures, created_files) = {
         let (path, undo_covers) = (path.clone(), Arc::clone(undo_covers));
         let replaces_cover = resolved_cover.is_some();
+        let taglib = Arc::clone(taglib);
         edit_off_thread(move || {
-            let before_meta =
-                read_audio_metadata(&path).map_err(|error| EditError::io(error.to_string()))?;
+            let before_meta = taglib.read_metadata(&path).map_err(map_taglib_error)?;
             let id3v2_version = detect_id3v2_major_version(&path);
             let mut refs = Vec::new();
             let mut created_files = Vec::new();
@@ -1492,6 +1554,7 @@ async fn apply_file_edit(
         &next_properties,
         resolved_cover.cloned(),
         id3v2_version,
+        Arc::clone(taglib),
     )
     .await;
     let outcome = match outcome {
@@ -1556,7 +1619,6 @@ async fn apply_file_edit(
         before_cover_file,
         backup_cover_files,
     });
-    updated_track_ids.push(detail.row.id);
     Ok(())
 }
 
@@ -1567,6 +1629,15 @@ struct WriteOutcome {
     mtime: i64,
 }
 
+fn map_taglib_error(error: TaglibError) -> EditError {
+    let message = error.to_string();
+    match error.kind() {
+        TaglibErrorKind::Crashed => EditError::corrupt(message),
+        TaglibErrorKind::Timeout => EditError::timeout(message),
+        _ => EditError::io(message),
+    }
+}
+
 /// Writes the tags (and the shared artwork, if any) in place and reads the result back, all
 /// on the blocking pool.
 async fn write_file_in_place(
@@ -1574,6 +1645,7 @@ async fn write_file_in_place(
     properties: &BTreeMap<String, Vec<String>>,
     pictures: Option<SharedPictures>,
     id3v2_version: i32,
+    taglib: Arc<dyn TaglibExecutor>,
 ) -> Result<WriteOutcome, EditError> {
     let target = target_path.to_path_buf();
     let properties = properties.clone();
@@ -1583,15 +1655,14 @@ async fn write_file_in_place(
             .metadata()
             .and_then(require_regular_file)
             .map_err(|error| EditError::io(error.to_string()))?;
-        let unsaved = write_audio_metadata_parts(
-            &target,
-            Some(&properties),
-            pictures.as_deref(),
-            Some(id3v2_version),
-        )
-        .map_err(|error| EditError::io(error.to_string()))?;
-        let after_meta =
-            read_audio_metadata(&target).map_err(|error| EditError::io(error.to_string()))?;
+        let (unsaved, after_meta) = taglib
+            .write_metadata_and_read(
+                &target,
+                Some(&properties),
+                pictures.as_deref(),
+                Some(id3v2_version),
+            )
+            .map_err(map_taglib_error)?;
         let stat = fs::metadata(&target).map_err(|error| EditError::io(error.to_string()))?;
         Ok(WriteOutcome {
             after_meta,
@@ -1609,13 +1680,11 @@ async fn restore_file_atomically_and_verify(
     properties: &BTreeMap<String, Vec<String>>,
     pictures: Option<&[TaglibPictureInput]>,
     id3v2_version: i32,
+    taglib: Arc<dyn TaglibExecutor>,
 ) -> Result<WriteOutcome, EditError> {
     let target = target_path.to_path_buf();
-    let options = TaglibWriteOptions {
-        properties: Some(properties.clone()),
-        pictures: pictures.map(<[TaglibPictureInput]>::to_vec),
-        id3v2_version: Some(id3v2_version),
-    };
+    let properties = properties.clone();
+    let pictures = pictures.map(<[TaglibPictureInput]>::to_vec);
     // The whole atomic restore (stat, full-file copy, tag write, verification read, fsync,
     // permission restore, rename, and final stat) runs inside one blocking task owning
     // `TempFileGuard` so a Tokio worker never blocks and an error never publishes unverified data.
@@ -1649,16 +1718,20 @@ async fn restore_file_atomically_and_verify(
             )
             .map_err(|error| EditError::io(error.to_string()))?;
         }
-        let unsaved = write_audio_metadata(&tmp_guard.path, &options)
-            .map_err(|error| EditError::io(error.to_string()))?;
+        let (unsaved, after_meta) = taglib
+            .write_metadata_and_read(
+                &tmp_guard.path,
+                Some(&properties),
+                pictures.as_deref(),
+                Some(id3v2_version),
+            )
+            .map_err(map_taglib_error)?;
         if !unsaved.unsaved_fields.is_empty() {
             return Err(EditError::io(format!(
                 "Unable to restore fields: {}",
                 unsaved.unsaved_fields.join(", "),
             )));
         }
-        let after_meta = read_audio_metadata(&tmp_guard.path)
-            .map_err(|error| EditError::io(error.to_string()))?;
         sync_regular_file(&tmp_guard.path).map_err(|error| EditError::io(error.to_string()))?;
         #[cfg(unix)]
         {
@@ -1679,18 +1752,20 @@ async fn restore_file_atomically_and_verify(
     .await
     .map_err(|error| EditError::io(error.to_string()))
     .and_then(|inner| inner);
-    result.map_err(|error| {
-        EditError::io(format!(
+    result.map_err(|mut error| {
+        error.message = format!(
             "Failed atomic metadata write for {}: {}",
             path_to_string(target_path),
             error.message
-        ))
+        );
+        error
     })
 }
 
 async fn resolve_target_cover(
     repo: &LibraryRepository,
     cover_edit: Option<&CoverEdit>,
+    taglib: Arc<dyn TaglibExecutor>,
 ) -> Result<Option<Vec<TaglibPictureInput>>, EditError> {
     let bytes = match cover_edit {
         None | Some(CoverEdit::Keep) => return Ok(None),
@@ -1725,8 +1800,9 @@ async fn resolve_target_cover(
                             "Source track {source_track_id} for cover copy not found"
                         ))
                     })?;
-                let meta = read_audio_metadata(Path::new(&source.row.path))
-                    .map_err(|error| EditError::io(error.to_string()))?;
+                let meta = taglib
+                    .read_metadata(Path::new(&source.row.path))
+                    .map_err(map_taglib_error)?;
                 let picture = meta
                     .pictures
                     .into_iter()
@@ -2119,6 +2195,7 @@ async fn restore_cue_bytes(
     cue_path: &str,
     raw_base64: &str,
     refreshed_rows: &mut Vec<NewTrack>,
+    taglib: Arc<dyn TaglibExecutor>,
 ) -> Result<(), EditError> {
     let bytes = STANDARD
         .decode(raw_base64)
@@ -2138,7 +2215,7 @@ async fn restore_cue_bytes(
         })
         .await?
     };
-    let staged_sheet = match parse_cue_sheet(&tmp_guard.path)
+    let staged_sheet = match parse_cue_sheet_with_taglib(&tmp_guard.path, taglib)
         .await
         .map_err(map_cue_error)
     {
@@ -2199,6 +2276,7 @@ async fn restore_file_snapshot(
     restore: FileRestore<'_>,
     detail: Option<&TrackDetail>,
     refreshed_rows: &mut Vec<NewTrack>,
+    taglib: Arc<dyn TaglibExecutor>,
 ) -> Result<(), EditError> {
     let cover_changed = match restore.after {
         TrackSnapshot::File {
@@ -2284,6 +2362,7 @@ async fn restore_file_snapshot(
         restore.properties,
         pictures.as_deref(),
         id3v2_version,
+        taglib,
     )
     .await?;
     if let Some(detail) = detail {
@@ -2354,6 +2433,7 @@ async fn normal_edit_preserves_inode_with_an_open_reader() {
     let applied = apply_track_edits(
         &db,
         &ApplyEditsRequest {
+            taglib: None,
             source: EditSource::UiSingle,
             summary: "in-place edit".into(),
             data_dir: scratch.path("data"),
@@ -2382,7 +2462,7 @@ async fn normal_edit_preserves_inode_with_an_open_reader() {
     assert_eq!(read_back, fs::read(&path).unwrap());
     assert_eq!(read_back, fs::read(&link).unwrap());
     assert_eq!(
-        read_audio_metadata(&path).unwrap().properties["TITLE"],
+        rv_taglib::read_audio_metadata(&path).unwrap().properties["TITLE"],
         vec!["Updated title"]
     );
     assert_eq!(
@@ -2415,10 +2495,13 @@ fn metadata_reads_reject_fifo_audio_and_covers_without_blocking() {
             .block_on(async {
                 let path = path_to_string(&fifo);
                 let repo = LibraryRepository::new(LibraryDatabase::open_in_memory().unwrap());
-                let error =
-                    resolve_target_cover(&repo, Some(&CoverEdit::SetFile { path: path.clone() }))
-                        .await
-                        .unwrap_err();
+                let error = resolve_target_cover(
+                    &repo,
+                    Some(&CoverEdit::SetFile { path: path.clone() }),
+                    default_taglib_executor(),
+                )
+                .await
+                .unwrap_err();
                 assert!(error.message.contains("not a regular file"));
 
                 let after = TrackSnapshot::File {
@@ -2441,21 +2524,34 @@ fn metadata_reads_reject_fifo_audio_and_covers_without_blocking() {
                     },
                     None,
                     &mut Vec::new(),
+                    default_taglib_executor(),
                 )
                 .await
                 .unwrap_err();
                 assert!(error.message.contains("not a regular file"));
 
-                let error = write_file_in_place(&fifo, &BTreeMap::new(), None, 4)
-                    .await
-                    .err()
-                    .unwrap();
+                let error = write_file_in_place(
+                    &fifo,
+                    &BTreeMap::new(),
+                    None,
+                    4,
+                    default_taglib_executor(),
+                )
+                .await
+                .err()
+                .unwrap();
                 assert!(error.message.contains("not a regular file"));
 
-                let error = restore_file_atomically_and_verify(&fifo, &BTreeMap::new(), None, 4)
-                    .await
-                    .err()
-                    .unwrap();
+                let error = restore_file_atomically_and_verify(
+                    &fifo,
+                    &BTreeMap::new(),
+                    None,
+                    4,
+                    default_taglib_executor(),
+                )
+                .await
+                .err()
+                .unwrap();
                 assert!(error.message.contains("not a regular file"));
             });
         send.send(()).unwrap();

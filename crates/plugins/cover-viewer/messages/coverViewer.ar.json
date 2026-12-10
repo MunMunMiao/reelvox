@@ -2,10 +2,12 @@
   "$schema": "https://inlang.com/schema/inlang-message-format",
   "coverViewer.command.open": "فتح عارض الغلاف",
   "coverViewer.empty": "لا توجد صورة غلاف",
+  "coverViewer.live.name": "الغلاف المباشر",
   "coverViewer.loading": "جارٍ تحميل الغلاف…",
   "coverViewer.menu.view": "عرض الغلاف",
   "coverViewer.name": "عارض الغلاف",
   "coverViewer.tab.count": "عدد المقاطع: {count}",
   "coverViewer.tab.following": "♪ الغلاف",
+  "coverViewer.track.name": "عارض الغلاف",
   "coverViewer.untitled": "بدون عنوان"
 }

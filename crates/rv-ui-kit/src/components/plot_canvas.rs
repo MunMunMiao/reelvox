@@ -727,7 +727,7 @@ mod tests {
     use gpui_kit::{
         AppContext as _, Context, ImageSource, Modifiers, Render, ScrollDelta, SharedUri,
     };
-    use rv_core::{MeterPaletteChoice, ThemePreference, ThemeTokens};
+    use rv_core::{ColorThemeId, MeterPaletteChoice, ThemePreference, ThemeTokens};
     use std::cell::RefCell;
 
     #[derive(Default)]
@@ -829,18 +829,15 @@ mod tests {
 
         cx.update(gpui_kit::init);
         let events = Rc::new(RefCell::new(ProbeEvents::default()));
-        let stroke = MonoTheme::resolve(ThemePreference::Dark, true).fg;
-        let (window, _) = cx.update(|cx| {
-            let events = Rc::clone(&events);
-            gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, move |window, cx| {
-                let image = solid_image(window, cx);
-                cx.new(|_| PlotProbe {
-                    events: Rc::clone(&events),
-                    image,
-                    stroke,
-                })
+        let stroke = MonoTheme::resolve(ColorThemeId::StudioStone, ThemePreference::Dark, true).fg;
+        let events_for_window = Rc::clone(&events);
+        let (window, _) = crate::test_support::open_test_window(cx, None, move |window, cx| {
+            let image = solid_image(window, cx);
+            cx.new(|_| PlotProbe {
+                events: Rc::clone(&events_for_window),
+                image,
+                stroke,
             })
-            .expect("headless window opens")
         });
 
         cx.update_window(window, |_, window, cx| {
@@ -969,12 +966,12 @@ mod tests {
 
     #[test]
     fn meter_palette_projection_follows_choice_and_theme() {
-        let light = MonoTheme::from_tokens(ThemeTokens::light(), false);
-        let dark = MonoTheme::from_tokens(ThemeTokens::dark(), true);
+        let light = MonoTheme::from_tokens(ThemeTokens::light(ColorThemeId::StudioStone), false);
+        let dark = MonoTheme::from_tokens(ThemeTokens::dark(ColorThemeId::StudioStone), true);
         let light_mono = light.meter_palette(MeterPaletteChoice::Monochrome);
         assert_eq!(
             light_mono.bg,
-            crate::theme::rgba_to_hsla(ThemeTokens::light().meter_mono.bg)
+            crate::theme::rgba_to_hsla(ThemeTokens::light(ColorThemeId::StudioStone).meter_mono.bg)
         );
         assert_ne!(
             light.meter_palette(MeterPaletteChoice::Monochrome).bg,

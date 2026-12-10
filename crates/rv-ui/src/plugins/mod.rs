@@ -1,50 +1,119 @@
+use std::collections::HashMap;
 use std::fmt;
 use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::{App, Global};
-use rv_core::TabRecord;
-use rv_plugin_api::{CommandContribution, MenuContext, MenuContribution, Plugin};
+use rv_core::{TabRecord, WorkspaceState};
+use rv_plugin_api::{
+    CommandContribution, MenuContext, MenuContribution, PluginEntry, PluginModule,
+};
 
 mod host;
 
-pub(crate) use host::WorkbenchHost;
+pub(crate) use host::{HostSnapshotSlice, HostStateQueue, WorkbenchHost};
 
 #[cfg(test)]
 mod tests;
 
+pub(crate) type PluginEntryMap = Rc<HashMap<&'static str, Rc<dyn PluginEntry>>>;
+
+/// Host registry indexing built-in plugin modules and their contributed launch entries.
 pub(crate) struct PluginRegistry {
-    plugins: Vec<Rc<dyn Plugin>>,
+    modules: Vec<Rc<dyn PluginModule>>,
+    entries: Vec<Rc<dyn PluginEntry>>,
+    entries_map: PluginEntryMap,
+    module_by_id: HashMap<&'static str, usize>,
+    entry_by_id: HashMap<&'static str, usize>,
 }
 
 impl fmt::Debug for PluginRegistry {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
-            .debug_list()
-            .entries(self.plugins.iter().map(|plugin| plugin.manifest().id))
+            .debug_struct("PluginRegistry")
+            .field(
+                "modules",
+                &self
+                    .modules
+                    .iter()
+                    .map(|module| module.id())
+                    .collect::<Vec<_>>(),
+            )
+            .field(
+                "entries",
+                &self
+                    .entries
+                    .iter()
+                    .map(|entry| entry.manifest().id)
+                    .collect::<Vec<_>>(),
+            )
             .finish()
     }
 }
 
 impl Global for PluginRegistry {}
 
-pub(crate) fn builtin_plugins() -> Vec<Rc<dyn Plugin>> {
+pub(crate) fn builtin_modules() -> Vec<Rc<dyn PluginModule>> {
     vec![
-        rv_plugin_chat::plugin(),
-        rv_plugin_transcode::plugin(),
-        rv_plugin_properties::plugin(),
-        rv_plugin_cover_viewer::plugin(),
-        rv_plugin_peak_meter::plugin(),
-        rv_plugin_spectrum::plugin(),
-        rv_plugin_oscilloscope::plugin(),
-        rv_plugin_spectrogram::plugin(),
-        rv_plugin_lyrics::plugin(),
+        rv_plugin_library::module(),
+        rv_plugin_player::module(),
+        rv_plugin_chat::module(),
+        rv_plugin_transcode::module(),
+        rv_plugin_properties::module(),
+        rv_plugin_cover_viewer::module(),
+        rv_plugin_peak_meter::module(),
+        rv_plugin_spectrum::module(),
+        rv_plugin_oscilloscope::module(),
+        rv_plugin_spectrogram::module(),
+        rv_plugin_lyrics::module(),
     ]
 }
 
 impl PluginRegistry {
-    pub(crate) fn install(cx: &mut App, plugins: Vec<Rc<dyn Plugin>>) {
-        cx.set_global(Self { plugins });
+    pub(crate) fn build(modules: Vec<Rc<dyn PluginModule>>) -> Self {
+        let mut entries = Vec::new();
+        let mut module_by_id = HashMap::with_capacity(modules.len());
+        let mut entry_by_id = HashMap::new();
+        for (module_idx, module) in modules.iter().enumerate() {
+            assert!(
+                module_by_id.insert(module.id(), module_idx).is_none(),
+                "duplicate plugin module id `{}`",
+                module.id()
+            );
+            for entry in module.entries() {
+                let manifest = entry.manifest();
+                assert_eq!(
+                    manifest.module_id,
+                    module.id(),
+                    "plugin entry `{}` declared module `{}` inside `{}`",
+                    manifest.id,
+                    manifest.module_id,
+                    module.id()
+                );
+                let entry_idx = entries.len();
+                assert!(
+                    entry_by_id.insert(manifest.id, entry_idx).is_none(),
+                    "duplicate plugin entry id `{}`",
+                    manifest.id
+                );
+                entries.push(Rc::clone(entry));
+            }
+        }
+        let entries_map = entries
+            .iter()
+            .map(|entry| (entry.manifest().id, Rc::clone(entry)))
+            .collect();
+        Self {
+            modules,
+            entries,
+            entries_map: Rc::new(entries_map),
+            module_by_id,
+            entry_by_id,
+        }
+    }
+
+    pub(crate) fn install(cx: &mut App, modules: Vec<Rc<dyn PluginModule>>) {
+        cx.set_global(Self::build(modules));
     }
 
     pub(crate) fn global(cx: &App) -> &Self {
@@ -52,40 +121,65 @@ impl PluginRegistry {
             .expect("workbench construction installs the plugin registry")
     }
 
-    pub(crate) fn get(&self, id: &str) -> Option<&Rc<dyn Plugin>> {
-        self.plugins
-            .iter()
-            .find(|plugin| plugin.manifest().id == id)
+    pub(crate) fn entry(&self, entry_id: &str) -> Option<&Rc<dyn PluginEntry>> {
+        let index = *self.entry_by_id.get(entry_id)?;
+        self.entries.get(index)
     }
 
-    pub(crate) fn settings_plugins(&self) -> impl Iterator<Item = &Rc<dyn Plugin>> {
-        self.plugins
-            .iter()
-            .filter(|plugin| !plugin.manifest().settings_pages.is_empty())
+    pub(crate) fn entry_map(&self) -> PluginEntryMap {
+        Rc::clone(&self.entries_map)
     }
 
-    pub(crate) fn new_tab_entries(&self) -> Vec<(&'static str, &'static str)> {
-        let mut entries: Vec<_> = self
-            .plugins
+    pub(crate) fn module(&self, module_id: &str) -> Option<&Rc<dyn PluginModule>> {
+        let index = *self.module_by_id.get(module_id)?;
+        self.modules.get(index)
+    }
+
+    pub(crate) fn settings_modules(&self) -> impl Iterator<Item = &Rc<dyn PluginModule>> {
+        self.modules
             .iter()
-            .filter_map(|plugin| {
-                let manifest = plugin.manifest();
-                Some((manifest.category, manifest.id, manifest.new_tab_command?))
+            .filter(|module| !module.settings_pages().is_empty())
+    }
+
+    pub(crate) fn all_launchers(&self) -> Vec<&Rc<dyn PluginEntry>> {
+        let mut launchers: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|entry| {
+                let manifest = entry.manifest();
+                manifest.launcher.is_some()
+                    && matches!(
+                        manifest.surface,
+                        rv_plugin_api::SurfaceKind::CanvasBlock { .. }
+                    )
             })
             .collect();
-        entries.sort_by_key(|(category, _, _)| *category);
-        entries
+        launchers.sort_by_key(|entry| entry.manifest().category);
+        launchers
+    }
+
+    pub(crate) fn available_launchers(
+        &self,
+        workspace: &WorkspaceState,
+    ) -> Vec<&Rc<dyn PluginEntry>> {
+        self.all_launchers()
             .into_iter()
-            .map(|(_, plugin, command)| (plugin, command))
+            .filter(|entry| {
+                entry.manifest().launcher.as_ref().is_some_and(|launcher| {
+                    !workspace.has_run_id(entry.manifest().id, launcher.run_id)
+                })
+            })
             .collect()
     }
 
-    pub(crate) fn menu_items(&self, _ctx: &MenuContext) -> Vec<(&'static str, &MenuContribution)> {
+    pub(crate) fn menu_items(&self, ctx: &MenuContext) -> Vec<(&'static str, &MenuContribution)> {
+        let selection_len = ctx.track_ids.len();
         let mut entries: Vec<_> = self
-            .plugins
+            .entries
             .iter()
-            .flat_map(|plugin| {
-                let manifest = plugin.manifest();
+            .filter(|entry| entry.manifest().selection.matches(selection_len))
+            .flat_map(|entry| {
+                let manifest = entry.manifest();
                 manifest.menu_items.iter().map(|item| (manifest.id, item))
             })
             .collect();
@@ -94,10 +188,10 @@ impl PluginRegistry {
     }
 
     pub(crate) fn commands(&self) -> Vec<(&'static str, &CommandContribution)> {
-        self.plugins
+        self.entries
             .iter()
-            .flat_map(|plugin| {
-                let manifest = plugin.manifest();
+            .flat_map(|entry| {
+                let manifest = entry.manifest();
                 manifest
                     .commands
                     .iter()
@@ -107,13 +201,13 @@ impl PluginRegistry {
     }
 
     pub(crate) fn has_unsaved_changes(&self, tab: &TabRecord, cx: &App) -> bool {
-        self.get(&tab.plugin)
-            .is_some_and(|plugin| plugin.has_unsaved_changes(tab, cx))
+        self.entry(&tab.plugin)
+            .is_some_and(|entry| entry.has_unsaved_changes(tab, cx))
     }
 }
 
 pub(crate) fn tab_icon(tab: &TabRecord, cx: &App) -> IconName {
     PluginRegistry::global(cx)
-        .get(&tab.plugin)
-        .map_or(IconName::PanelRight, |plugin| plugin.manifest().icon)
+        .entry(&tab.plugin)
+        .map_or(IconName::PanelRight, |entry| entry.manifest().icon)
 }

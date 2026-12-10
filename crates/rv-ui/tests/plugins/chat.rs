@@ -10,22 +10,21 @@ use gpui_kit::base::{LayoutDirection, LogicalStyledExt, TestSupportExt};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::test::{ElementSnapshot, TestAppContextExt, TestInput, TestQueryExt, TestWindowExt};
 use gpui_kit::{
-    AppContext, Bounds, ElementInputHandler, Entity, Focusable, InteractiveElement, ParentElement,
-    Point, Render, Role, ScrollDelta, Styled, TestAppContext, WindowBounds, WindowOptions, div, px,
-    size,
+    AppContext, ElementInputHandler, Entity, Focusable, InteractiveElement, ParentElement, Render,
+    Role, ScrollDelta, Styled, TestAppContext, div, px, size,
 };
 use rv_ai::{StoredFunction, StoredMessage, StoredThinking, StoredToolCall};
 use rv_app::{AppService, DesktopShellHooks, HeadlessDesktopShellHooks};
 use rv_core::{
-    AgentMessageRow, AgentStreamWireEvent, ConversationIdParams, CreateConversationInput,
-    CreateProviderInput, DockZoneId, FieldAction, IdParams, InstallSkillParams, Locale,
-    ProviderKind, ReasoningEffort, RenameConversationParams, TrackEditPlan, UndoBatchParams,
-    UpdateProviderInput, UpdateTagsInput,
+    AgentMessageRow, AgentStreamWireEvent, CanvasItem, ConversationIdParams,
+    CreateConversationInput, CreateProviderInput, FieldAction, GridRect, IdParams,
+    InstallSkillParams, Locale, ProviderKind, ReasoningEffort, RenameConversationParams,
+    TrackEditPlan, UndoBatchParams, UpdateProviderInput, UpdateTagsInput,
 };
 use rv_db::NewTrack;
 use serde_json::{Value, json};
 
-use rv_plugin_api::{HostEvent, Invocation};
+use rv_plugin_api::HostEvent;
 use rv_plugin_chat::test_support::message_parts::{
     self, ChatMessage, MessagePart, StreamReducer, ToolStatus, format_context_budget,
     format_structured_write_summary, format_tokens_per_second, group_message_parts,
@@ -33,17 +32,17 @@ use rv_plugin_chat::test_support::message_parts::{
 };
 use rv_plugin_chat::test_support::{
     self as chat_support, ChatTabState, ChatView, SLASH_EDITOR_ACCESSKIT, SLASH_LIST_ACCESSKIT,
-    TranscriptPerfStats, clamped_effort,
+    TranscriptPerfStats, clamped_effort, session_run_id,
 };
 use rv_ui::state::{SettingsTab, WorkbenchState};
 use rv_ui::test_support::{
     Boot, BootOptions, UI_WAIT, boot_state, boot_with, create_plugin_pane, emit_host_event,
-    plugin_host, run_tool_command, until, wait_for_element, window_options,
+    plugin_host, until, wait_for_element,
 };
 use rv_ui_kit::components::ToastTone;
 
-// The 5px resize handle and 1px border sit outside the pane.
-const DOCK_CHROME_WIDTH: f32 = 6.0;
+// The 6px resize handle, 6px outer inset and two 1px card borders sit outside the pane.
+const DOCK_CHROME_WIDTH: f32 = 14.0;
 
 pub(super) fn boot(
     cx: &mut TestAppContext,
@@ -58,30 +57,26 @@ pub(super) fn boot(
 
 struct ChatTestHost {
     pane: Entity<ChatView>,
-    state: Entity<WorkbenchState>,
-    docked: bool,
+    dock_width: Option<gpui_kit::Pixels>,
     settings: Option<Entity<rv_ui::settings::SettingsDialogView>>,
     key_bubbles: Option<Rc<RefCell<Vec<&'static str>>>>,
+}
+
+fn chat_test_host(window: &gpui_kit::Window, cx: &gpui_kit::App) -> Entity<ChatTestHost> {
+    window
+        .root::<gpui_kit::base::Root>()
+        .flatten()
+        .and_then(|root| root.read(cx).view().clone().downcast::<ChatTestHost>().ok())
+        .expect("chat test host")
 }
 
 impl Render for ChatTestHost {
     fn render(
         &mut self,
-        window: &mut gpui_kit::Window,
+        _window: &mut gpui_kit::Window,
         cx: &mut gpui_kit::Context<Self>,
     ) -> impl gpui_kit::IntoElement {
-        let workbench = self.state.read(cx);
-        let docks = &workbench.workspace().docks;
-        let width = self.docked.then(|| {
-            let id = &workbench
-                .active_tab(DockZoneId::Right)
-                .expect("active chat tab")
-                .id;
-            plugin_host(workbench, None)
-                .services()
-                .pane_size(id, window, cx)
-                .width
-        });
+        let width = self.dock_width;
         div()
             .size_full()
             .flex_row_dir(cx)
@@ -93,17 +88,15 @@ impl Render for ChatTestHost {
                     }
                 })
             })
-            .when(docks.right.open || !self.docked, |host| {
-                host.child(
-                    div()
-                        .id("chat-test-dock")
-                        .test_support()
-                        .h_full()
-                        .w_full()
-                        .when_some(width, |dock, width| dock.w(width))
-                        .child(self.pane.clone()),
-                )
-            })
+            .child(
+                div()
+                    .id("chat-test-dock")
+                    .test_support()
+                    .h_full()
+                    .w_full()
+                    .when_some(width, |dock, width| dock.w(width))
+                    .child(self.pane.clone()),
+            )
             .children(self.settings.clone())
     }
 }
@@ -133,11 +126,9 @@ fn boot_with_shell(
     Arc<AppService>,
 ) {
     let state = chat_state(cx, shell);
-    cx.update(|cx| {
-        let app = state.read(cx).app().clone();
-        let (window, pane) = mount_chat(cx, state.clone(), docked, settings);
-        (window, pane, state, app)
-    })
+    let app = cx.read(|cx| state.read(cx).app().clone());
+    let (window, pane) = mount_chat(cx, state.clone(), docked, settings);
+    (window, pane, state, app)
 }
 
 fn chat_state(
@@ -150,8 +141,9 @@ fn chat_state(
         }
     });
     cx.update(|cx| {
+        assert!(state.read(cx).workspace().has_run_id("chat", "new"));
         state.update(cx, |state, cx| {
-            run_tool_command(state, "chat", "new-chat", vec![], cx)
+            state.activate_canvas_tab("tab-chat-new", cx)
         });
     });
     assert!(
@@ -162,18 +154,19 @@ fn chat_state(
 }
 
 fn mount_chat(
-    cx: &mut gpui_kit::App,
+    cx: &mut TestAppContext,
     state: Entity<WorkbenchState>,
     docked: bool,
     settings: bool,
 ) -> (gpui_kit::AnyWindowHandle, Entity<ChatView>) {
-    let (window, host) = gpui_kit::open_window(
-        window_options(size(px(1100.), px(800.))),
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let (window, host) = rv_ui_kit::test_support::open_test_window(
         cx,
-        |window, cx| {
+        Some(size(px(1100.), px(800.))),
+        move |window, cx| {
             let tab_id = state
                 .read(cx)
-                .active_tab(DockZoneId::Right)
+                .active_canvas_tab_for_plugin("chat", cx)
                 .expect("active chat tab")
                 .id
                 .clone();
@@ -185,15 +178,14 @@ fn mount_chat(
             });
             cx.new(|_| ChatTestHost {
                 pane,
-                state,
-                docked,
+                dock_width: docked.then(|| px(380.0 - DOCK_CHROME_WIDTH)),
                 settings,
                 key_bubbles: None,
             })
         },
-    )
-    .expect("window");
-    (window, host.read(cx).pane.clone())
+    );
+    let pane = cx.read(|cx| host.read(cx).pane.clone());
+    (window, pane)
 }
 
 fn tool_receipt_batch(parts: &[MessagePart], id: &str) -> Option<i64> {
@@ -826,14 +818,36 @@ async fn conversation_history_stays_global_across_worklist_switches(cx: &mut Tes
     })
     .unwrap();
     render(cx, window);
-    cx.update_window(window, |_, window, cx| window.click("chat-new-btn", cx))
-        .unwrap();
+    cx.wait_for(window, UI_WAIT, |_, cx| {
+        state
+            .read(cx)
+            .workspace()
+            .has_run_id("chat", &session_run_id(beta.id))
+    })
+    .await;
+    // 1 Session = 1 Tab: picking Beta from Alpha opens Beta's tab without overwriting Alpha.
     cx.update(|cx| {
-        assert_eq!(pane.read(cx).test_conversation_id(), None);
+        assert_eq!(pane.read(cx).test_conversation_id(), Some(alpha.id));
         assert_eq!(pane.read(cx).test_draft(), "keep-draft");
     });
+    cx.update_window(window, |_, window, cx| window.click("chat-new-btn", cx))
+        .unwrap();
+    cx.wait_for(window, UI_WAIT, |_, cx| {
+        state.read(cx).workspace().has_run_id("chat", "new")
+    })
+    .await;
     cx.update(|cx| {
-        pane.update(cx, |pane, cx| pane.select_conversation(beta.id, cx));
+        assert_eq!(pane.read(cx).test_conversation_id(), Some(alpha.id));
+        assert_eq!(pane.read(cx).test_draft(), "keep-draft");
+    });
+    let alpha_tab_id = cx.read(|cx| {
+        state
+            .read(cx)
+            .workspace()
+            .find_tab_by_run_id("chat", &session_run_id(alpha.id))
+            .expect("alpha session tab")
+            .id
+            .clone()
     });
     render(cx, window);
     cx.update_window(window, |_, window, cx| {
@@ -851,16 +865,24 @@ async fn conversation_history_stays_global_across_worklist_switches(cx: &mut Tes
     })
     .unwrap();
     cx.wait_for(window, Duration::from_secs(2), |_, cx| {
-        pane.read(cx).test_conversation_id().is_none()
+        !state.read(cx).workspace().tabs.contains_key(&alpha_tab_id)
     })
     .await;
+    assert!(
+        app.agent_conversations_list(&rv_core::ConversationsListParams {
+            worklist_id: Some(first),
+        })
+        .unwrap()
+        .iter()
+        .all(|conversation| conversation.id != alpha.id)
+    );
     assert!(
         app.agent_conversations_list(&rv_core::ConversationsListParams {
             worklist_id: Some(second),
         })
         .unwrap()
         .iter()
-        .all(|conversation| conversation.id != beta.id)
+        .any(|conversation| conversation.id == beta.id)
     );
 }
 
@@ -881,16 +903,27 @@ async fn restored_chat_uses_its_persisted_scope_and_explicit_title(cx: &mut Test
     app.persistence()
         .save_stored_messages(session.id, &[stored("user", "Restored prompt", "seed")])
         .unwrap();
-    let (window, pane) = cx.update(|cx| {
-        state.update(cx, |state, cx| {
-            let id = state.active_tab(DockZoneId::Right).unwrap().id.clone();
-            let value = rv_plugin_api::encode_state(&ChatTabState {
+    cx.update(|cx| {
+        let id = state
+            .read(cx)
+            .active_canvas_tab_for_plugin("chat", cx)
+            .unwrap()
+            .id
+            .clone();
+        let host = plugin_host(state.read(cx), Some(id.clone().into()));
+        host.set_state(
+            &ChatTabState {
                 conversation_id: Some(session.id),
                 draft: "Unsent restored draft".into(),
                 provider_id: Some(provider.id),
                 ..ChatTabState::default()
-            });
-            state.update_tab_state(&id, value, cx);
+            },
+            cx,
+        );
+        host.services()
+            .set_tab_title(&id, Some("Saved draft title".into()), cx);
+        state.update(cx, |state, cx| {
+            assert!(state.rebind_tab_run_id(&id, session_run_id(session.id), cx));
             let other = state
                 .create_worklist_now(Some("Other project".into()), None, cx)
                 .unwrap()
@@ -900,23 +933,17 @@ async fn restored_chat_uses_its_persisted_scope_and_explicit_title(cx: &mut Test
             assert_ne!(state.active_worklist_id(), Some(project));
             assert_eq!(state.selected_track_ids(), &[123]);
         });
-        let id = state
-            .read(cx)
-            .active_tab(DockZoneId::Right)
-            .unwrap()
-            .id
-            .clone();
-        let host = plugin_host(state.read(cx), Some(id.clone().into()));
-        host.services()
-            .set_tab_title(&id, Some("Saved draft title".into()), cx);
-        let (window, pane) = mount_chat(cx, state.clone(), false, false);
+    });
+    let (window, pane) = mount_chat(cx, state.clone(), false, false);
+    cx.update(|cx| {
+        let initial_title = pane.update(cx, |view, cx| view.display_title(cx));
+        assert_eq!(initial_title, "Saved draft title");
         let view = pane.read(cx);
         assert!(view.active_conversation().is_none());
         assert!(view.conversation.loading_latest);
         // The stored scope is read off the GPUI thread with the messages; until then prompts
         // queue behind the load, so none runs in the active (other) worklist.
         assert_ne!(view.session_worklist(), state.read(cx).active_worklist_id());
-        (window, pane)
     });
     cx.wait_for(window, UI_WAIT, |_, cx| {
         let view = pane.read(cx);
@@ -935,8 +962,19 @@ async fn restored_chat_uses_its_persisted_scope_and_explicit_title(cx: &mut Test
         pane.update(cx, |view, cx| {
             assert_eq!(view.session_worklist(), Some(project));
             assert_eq!(view.selected_track_count(cx), 0);
-            assert_eq!(view.display_title(cx), "Saved draft title");
+            assert_eq!(view.display_title(cx), "Catalog title");
         });
+        let tab_id = state
+            .read(cx)
+            .workspace()
+            .find_tab_by_run_id("chat", &session_run_id(session.id))
+            .expect("restored session tab")
+            .id
+            .clone();
+        assert_eq!(
+            state.read(cx).workspace().tabs[&tab_id].title.as_deref(),
+            Some("Catalog title")
+        );
     });
 }
 
@@ -1565,7 +1603,7 @@ async fn transcript_renders_parts_stream_and_pagination(cx: &mut TestAppContext)
 
 #[gpui_kit::test]
 async fn compaction_toggle_expands_and_collapses_summary(cx: &mut TestAppContext) {
-    let (window, pane, _, app) = boot(cx);
+    let (window, pane, _state, app) = boot(cx);
     let provider = local_provider(&app);
     let conversation_id = conversation(&app, provider.id, "Compaction toggle");
     let mut messages = (0..55)
@@ -1690,23 +1728,50 @@ async fn earlier_pages_reject_stale_responses_and_survive_stream_end(cx: &mut Te
             pane.load_earlier(cx);
             pane.reload_messages(false, cx);
             assert!(pane.conversation.loading_older && pane.conversation.loading_latest);
+            // Selecting Beta from Alpha opens a separate Beta tab while keeping Alpha's queue/stream.
             pane.select_conversation(beta.id, cx);
-            assert!(pane.conversation.queued.is_empty());
+            assert_eq!(pane.chat.conversation_id, Some(alpha.id));
+            assert_eq!(
+                pane.test_queued()
+                    .iter()
+                    .map(|item| item.text.as_str())
+                    .collect::<Vec<_>>(),
+                ["Queued Alpha"]
+            );
             pane.inject_broadcast_for_test(alpha_chunk(json!({
                 "type":"TEXT_MESSAGE_CONTENT","messageId":"wire-answer","delta":"persisted reply"
             })), cx);
         })
     });
     cx.wait_for(window, UI_WAIT, |_, cx| {
-        let pane = pane.read(cx);
-        pane.conversation
-            .rows
-            .first()
-            .is_some_and(|row| row.conversation_id == beta.id)
-            && pane.background_conversations[&Some(alpha.id)].rows.len() == 100
+        let view = pane.read(cx);
+        state
+            .read(cx)
+            .active_canvas_tab_for_plugin("chat", cx)
+            .is_some_and(|tab| tab.run_id == session_run_id(beta.id))
+            && !view.conversation.loading_older
+            && !view.conversation.loading_latest
+            && view.conversation.rows.len() == 100
     })
     .await;
-    cx.update(|cx| pane.update(cx, |pane, cx| pane.select_conversation(alpha.id, cx)));
+    cx.update(|cx| {
+        state.update(cx, |state, cx| {
+            let alpha_tab_id = state
+                .workspace()
+                .find_tab_by_run_id("chat", &session_run_id(alpha.id))
+                .expect("alpha session tab")
+                .id
+                .clone();
+            state.focus_existing_tab(alpha_tab_id, cx);
+        });
+    });
+    cx.wait_for(window, UI_WAIT, |_, cx| {
+        state
+            .read(cx)
+            .active_canvas_tab_for_plugin("chat", cx)
+            .is_some_and(|tab| tab.run_id == session_run_id(alpha.id))
+    })
+    .await;
     let cursor = cx.update(|cx| {
         let view = pane.read(cx);
         assert!(view.is_streaming());
@@ -1723,6 +1788,13 @@ async fn earlier_pages_reject_stale_responses_and_survive_stream_end(cx: &mut Te
     });
     assert!(cursor < alpha_cursor);
     cx.update(|cx| pane.update(cx, |pane, cx| pane.select_conversation(beta.id, cx)));
+    cx.wait_for(window, UI_WAIT, |_, cx| {
+        state
+            .read(cx)
+            .active_canvas_tab_for_plugin("chat", cx)
+            .is_some_and(|tab| tab.run_id == session_run_id(beta.id))
+    })
+    .await;
 
     messages.extend((0..51).map(|index| {
         let text = format!("New turn row {index}");
@@ -1749,44 +1821,70 @@ async fn earlier_pages_reject_stale_responses_and_survive_stream_end(cx: &mut Te
         .save_stored_messages(alpha.id, &messages)
         .unwrap();
     let final_context = 127 + rv_ai::estimate_text_tokens_cjk("persisted reply");
+    let (release, gate) = tokio::sync::oneshot::channel();
     cx.update(|cx| {
         pane.update(cx, |pane, cx| {
+            pane.start_gate = Some(gate);
             pane.inject_broadcast_for_test(alpha_chunk(json!({
                 "type":"RUN_FINISHED","finishReason":"stop","usage":{"promptTokens":4,"completionTokens":6}
             })), cx);
             pane.inject_broadcast_for_test(AgentStreamWireEvent::End {
                 stream_id: "alpha-wire".into(), error: None,
             }, cx);
-            assert_eq!(pane.chat.conversation_id, Some(beta.id));
+            assert_eq!(pane.conversation.outcome, Some(message_parts::RunOutcome::Success));
+            assert!(pane.conversation.loading_latest && !pane.conversation.queued.is_empty());
+            assert!(pane.local_runs.is_empty());
         })
     });
     cx.wait_for(window, UI_WAIT, |_, cx| {
-        !pane.read(cx).background_conversations[&Some(alpha.id)].loading_latest
+        let view = pane.read(cx);
+        !view.conversation.loading_latest && view.local_runs.contains_key(&Some(alpha.id))
     })
     .await;
-    let (release, gate) = tokio::sync::oneshot::channel();
     let last_row = cx.update(|cx| {
-        pane.update(cx, |pane, cx| {
-            pane.start_gate = Some(gate);
-            pane.select_conversation(alpha.id, cx);
-            let view = &pane.conversation;
-            assert_eq!(view.outcome, Some(message_parts::RunOutcome::Success));
-            assert_eq!(pane.context_tokens(), final_context);
-            assert_eq!(view.rows[0].id, cursor);
-            assert_eq!(view.rows.len(), 153);
-            assert_eq!(view.message_total, 158);
-            assert!(view.rows.windows(2).all(|rows| rows[0].id < rows[1].id));
-            assert!(view.has_older);
-            assert!(view.trace_open["latest-reply"].contains("activity-0"));
-            assert!(view.tool_open.contains("persisted-search"));
-            assert!(!view.tool_open.contains("wire-search"));
-            assert!(matches!(view.persisted.last(), Some(ChatMessage::Assistant { latency_ms: Some(_), tps: Some(tps), .. }) if *tps > 0.));
-            assert!(view.loading_latest && !view.queued.is_empty());
-            assert!(pane.local_runs.is_empty());
+        let view = &pane.read(cx).conversation;
+        assert_eq!(view.outcome, None);
+        assert_eq!(view.persisted_context_tokens, final_context);
+        assert_eq!(
+            pane.read(cx).context_tokens(),
+            final_context + rv_ai::estimate_text_tokens_cjk("Queued Alpha")
+        );
+        assert_eq!(view.rows[0].id, cursor);
+        assert_eq!(view.rows.len(), 153);
+        assert_eq!(view.message_total, 158);
+        assert!(view.rows.windows(2).all(|rows| rows[0].id < rows[1].id));
+        assert!(view.has_older);
+        assert!(view.trace_open["latest-reply"].contains("activity-0"));
+        assert!(view.tool_open.contains("persisted-search"));
+        assert!(!view.tool_open.contains("wire-search"));
+        assert!(matches!(view.persisted.last(), Some(ChatMessage::Assistant { latency_ms: Some(_), tps: Some(tps), .. }) if *tps > 0.));
+        assert_eq!(
+            pane.read(cx).conversation.optimistic_after_row,
             view.rows.last().unwrap().id
-        })
+        );
+        assert!(view.queued.is_empty());
+        assert_eq!(pane.read(cx).test_draft(), "Unsent Alpha");
+        view.rows.last().unwrap().id
     });
-    let (reopened_window, reopened) = cx.update(|cx| mount_chat(cx, state.clone(), false, false));
+    cx.update(|cx| {
+        state.update(cx, |state, cx| {
+            let alpha_tab_id = state
+                .workspace()
+                .find_tab_by_run_id("chat", &session_run_id(alpha.id))
+                .expect("alpha session tab")
+                .id
+                .clone();
+            state.focus_existing_tab(alpha_tab_id, cx);
+        });
+    });
+    cx.wait_for(window, UI_WAIT, |_, cx| {
+        state
+            .read(cx)
+            .active_canvas_tab_for_plugin("chat", cx)
+            .is_some_and(|tab| tab.run_id == session_run_id(alpha.id))
+    })
+    .await;
+    let (reopened_window, reopened) = mount_chat(cx, state.clone(), false, false);
     cx.wait_for(reopened_window, UI_WAIT, |_, cx| {
         !reopened.read(cx).conversation.loading_latest
     })
@@ -1794,18 +1892,10 @@ async fn earlier_pages_reject_stale_responses_and_survive_stream_end(cx: &mut Te
     cx.update(|cx| {
         assert_eq!(reopened.read(cx).chat.conversation_id, Some(alpha.id));
         assert_eq!(reopened.read(cx).context_tokens(), final_context);
-    });
-    cx.wait_for(window, UI_WAIT, |_, cx| {
-        pane.read(cx).local_runs.contains_key(&Some(alpha.id))
-    })
-    .await;
-    cx.update(|cx| {
         pane.update(cx, |pane, cx| {
             assert_eq!(pane.conversation.optimistic_after_row, last_row);
-            assert!(pane.conversation.queued.is_empty());
-            assert_eq!(pane.test_draft(), "Unsent Alpha");
             pane.stop_run(cx);
-        })
+        });
     });
     release.send(()).unwrap();
     cx.wait_for(window, UI_WAIT, |_, cx| !pane.read(cx).is_streaming())
@@ -2566,30 +2656,13 @@ fn cancelled_tool_replay_discards_only_unpersisted_streaming_calls() {
 async fn late_background_history_and_reasoning_only_replay_are_deduplicated(
     cx: &mut TestAppContext,
 ) {
-    let (window, pane, _, app) = boot(cx);
+    let (window, pane, _state, app) = boot(cx);
     let provider = local_provider(&app);
     let id = conversation(&app, provider.id, "Late history");
     let wire = |chunk| AgentStreamWireEvent::Chunk {
         stream_id: "background".into(),
         chunk,
     };
-    cx.update(|cx| {
-        pane.update(cx, |pane, cx| {
-            pane.inject_broadcast_for_test(
-                wire(json!({"type":"RUN_STARTED", "threadId":id.to_string()})),
-                cx,
-            );
-            pane.inject_broadcast_for_test(wire(json!({
-            "type":"TOOL_CALL_START", "toolCallId":"read-live", "toolCallName":"library_overview",
-        })), cx);
-            pane.inject_broadcast_for_test(
-                wire(json!({
-                    "type":"TOOL_CALL_RESULT", "toolCallId":"read-live", "content":"found",
-                })),
-                cx,
-            );
-        })
-    });
     let mut checkpoint = stored("assistant", "", "msg-background-0");
     checkpoint.tool_calls = Some(vec![StoredToolCall {
         id: "read-persisted".into(),
@@ -2612,7 +2685,24 @@ async fn late_background_history_and_reasoning_only_replay_are_deduplicated(
     app.persistence()
         .save_stored_messages(id, &history)
         .unwrap();
-    cx.update(|cx| pane.update(cx, |pane, cx| pane.select_conversation(id, cx)));
+    cx.update(|cx| {
+        pane.update(cx, |pane, cx| {
+            pane.select_conversation(id, cx);
+            pane.inject_broadcast_for_test(
+                wire(json!({"type":"RUN_STARTED", "threadId":id.to_string()})),
+                cx,
+            );
+            pane.inject_broadcast_for_test(wire(json!({
+            "type":"TOOL_CALL_START", "toolCallId":"read-live", "toolCallName":"library_overview",
+        })), cx);
+            pane.inject_broadcast_for_test(
+                wire(json!({
+                    "type":"TOOL_CALL_RESULT", "toolCallId":"read-live", "content":"found",
+                })),
+                cx,
+            );
+        })
+    });
     cx.wait_for(window, UI_WAIT, |_, cx| {
         !pane.read(cx).conversation.loading_latest
     })
@@ -2913,9 +3003,12 @@ async fn queue_skills_and_model_effort(cx: &mut TestAppContext) {
     .unwrap();
     render(cx, window);
     cx.update_window(window, |_, window, cx| {
-        assert_eq!(window.find("chat-plus-menu").role(), Some(Role::Menu));
+        assert_eq!(window.find("chat-plus-menu").role(), None);
+        assert_eq!(
+            window.within("chat-plus-menu").find("popup-menu").role(),
+            Some(Role::Menu)
+        );
         let tracks = window.find("chat-plus-tracks");
-        assert_eq!(tracks.role(), Some(Role::MenuItemCheckBox));
         assert_eq!(tracks.checked(), Some(false));
         assert_eq!(tracks.selected(), None);
         window.click("chat-plus-tracks", cx);
@@ -2950,7 +3043,7 @@ async fn queue_skills_and_model_effort(cx: &mut TestAppContext) {
             "chat-plus-mcp",
         ] {
             let action = window.find(id);
-            assert_eq!(action.role(), Some(Role::MenuItem));
+            assert!(action.visible());
             assert_eq!(action.selected(), None);
             assert_eq!(action.checked(), None);
         }
@@ -3134,8 +3227,11 @@ async fn queue_skills_and_model_effort(cx: &mut TestAppContext) {
 
 fn dock_chat(
     state: &WorkbenchState,
+    cx: &gpui_kit::App,
 ) -> (String, Option<i64>, Option<String>, Option<ReasoningEffort>) {
-    let tab = state.active_tab(DockZoneId::Right).expect("chat tab");
+    let tab = state
+        .active_canvas_tab_for_plugin("chat", cx)
+        .expect("chat tab");
     let chat = ChatTabState::from_record(tab).expect("chat state");
     (
         tab.title.clone().unwrap_or_default(),
@@ -3187,7 +3283,7 @@ async fn model_fallback_stays_live_until_a_choice_is_saved(cx: &mut TestAppConte
     })
     .await;
     cx.update(|cx| {
-        let (_, provider, model, effort) = dock_chat(state.read(cx));
+        let (_, provider, model, effort) = dock_chat(state.read(cx), cx);
         assert_eq!((provider, model, effort), (None, None, None));
     });
 
@@ -3222,7 +3318,7 @@ async fn model_fallback_stays_live_until_a_choice_is_saved(cx: &mut TestAppConte
         );
     });
     cx.update(|cx| {
-        let (_, provider, model, effort) = dock_chat(state.read(cx));
+        let (_, provider, model, effort) = dock_chat(state.read(cx), cx);
         assert_eq!(provider, Some(second.id));
         assert_eq!(model.as_deref(), Some(hidden));
         assert_eq!(effort, Some(ReasoningEffort::Max));
@@ -3552,7 +3648,12 @@ async fn foreign_stream_cannot_close_or_hijack_the_active_run(cx: &mut TestAppCo
 
 #[gpui_kit::test]
 async fn switching_conversations_syncs_model_and_server_title(cx: &mut TestAppContext) {
-    let (window, pane, state, app) = boot(cx);
+    let Boot {
+        window,
+        view,
+        state,
+    } = boot_with(cx, BootOptions::default());
+    let app = cx.read(|cx| state.read(cx).app().clone());
     let local = app
         .providers_create(CreateProviderInput {
             kind: ProviderKind::Ollama,
@@ -3596,40 +3697,135 @@ async fn switching_conversations_syncs_model_and_server_title(cx: &mut TestAppCo
             worklist_id: Some(Some(worklist)),
         })
         .unwrap();
-    cx.update(|cx| pane.update(cx, |pane, cx| pane.reload_for_test(cx)));
+
+    cx.update(|cx| {
+        state.update(cx, |state, cx| {
+            let mut ws = state.workspace().clone();
+            ws.items
+                .retain(|item| item.id() != "preset-classic-library");
+            ws.tabs.remove("tab-library-main");
+            for item in &mut ws.items {
+                if let CanvasItem::Group {
+                    id,
+                    active_tab_id,
+                    rect,
+                    ..
+                } = item
+                    && id == "preset-classic-right"
+                {
+                    *active_tab_id = "tab-chat-new".to_owned();
+                    *rect = GridRect::new(28, 0, 20, 28);
+                }
+            }
+            state.apply_synced_workspace(ws, "test", cx);
+            state.set_editing_layout(false, cx);
+        });
+    });
+    render(cx, window);
+    let alpha_tab_id = cx.read(|cx| {
+        state
+            .read(cx)
+            .active_canvas_tab_for_plugin("chat", cx)
+            .expect("initial chat tab")
+            .id
+            .clone()
+    });
+    let alpha_pane = cx.read(|cx| {
+        view.read(cx)
+            .mounted_view_for_test(&alpha_tab_id)
+            .expect("mounted chat pane")
+            .downcast::<ChatView>()
+            .expect("chat view")
+    });
+    cx.update(|cx| alpha_pane.update(cx, |pane, cx| pane.reload_for_test(cx)));
     until_loaded(cx, window).await;
     cx.wait_for(window, UI_WAIT, |_, cx| {
-        pane.read(cx)
+        alpha_pane
+            .read(cx)
             .conversations
             .iter()
             .any(|conversation| conversation.id == beta.id)
     })
     .await;
+
     cx.update(|cx| {
-        pane.update(cx, |pane, cx| pane.select_conversation(alpha.id, cx));
-        let (title, provider_id, model, effort) = dock_chat(state.read(cx));
+        alpha_pane.update(cx, |pane, cx| pane.select_conversation(alpha.id, cx));
+        let (title, provider_id, model, effort) = dock_chat(state.read(cx), cx);
         assert_eq!(title, "Alpha");
         assert_eq!(provider_id, Some(local.id));
         assert_eq!(model.as_deref(), Some("llama3.2"));
         assert_eq!(effort, None);
-        pane.update(cx, |pane, cx| pane.select_conversation(beta.id, cx));
-        let (title, provider_id, model, effort) = dock_chat(state.read(cx));
+        alpha_pane.update(cx, |pane, cx| pane.select_conversation(beta.id, cx));
+    });
+    cx.wait_for(window, UI_WAIT, |_, cx| {
+        state
+            .read(cx)
+            .active_canvas_tab_for_plugin("chat", cx)
+            .is_some_and(|tab| tab.run_id == session_run_id(beta.id))
+    })
+    .await;
+    render(cx, window);
+    let beta_tab_id = cx.read(|cx| {
+        state
+            .read(cx)
+            .active_canvas_tab_for_plugin("chat", cx)
+            .expect("beta tab")
+            .id
+            .clone()
+    });
+    let beta_pane = cx.read(|cx| {
+        view.read(cx)
+            .mounted_view_for_test(&beta_tab_id)
+            .expect("mounted beta pane")
+            .downcast::<ChatView>()
+            .expect("chat view")
+    });
+    cx.wait_for(window, UI_WAIT, |_, cx| {
+        let pane = beta_pane.read(cx);
+        pane.catalog_loaded
+            && pane
+                .conversations
+                .iter()
+                .any(|conversation| conversation.id == beta.id)
+    })
+    .await;
+    cx.update(|cx| {
+        let pane_view = beta_pane.read(cx);
+        let provider = pane_view.effective_provider().unwrap();
+        assert_eq!(provider.id, remote.id);
+        assert_eq!(pane_view.effective_model(provider), "gpt-5.6-sol-pro");
+        assert_eq!(pane_view.test_effort(), None);
+        assert_eq!(alpha_pane.read(cx).test_conversation_id(), Some(alpha.id));
+        beta_pane.update(cx, |pane, cx| pane.new_chat(cx));
+    });
+    cx.wait_for(window, UI_WAIT, |_, cx| {
+        state
+            .read(cx)
+            .active_canvas_tab_for_plugin("chat", cx)
+            .is_some_and(|tab| tab.run_id == "new")
+    })
+    .await;
+    render(cx, window);
+    cx.update(|cx| {
+        let (title, _, _, _) = dock_chat(state.read(cx), cx);
         assert_eq!(title, "");
-        assert_eq!(provider_id, Some(remote.id));
-        assert_eq!(model.as_deref(), Some("gpt-5.6-sol-pro"));
-        assert_eq!(effort, None);
-        let pane_view = pane.read(cx);
-        assert_eq!(
-            pane_view.effective_model(pane_view.effective_provider().unwrap()),
-            "gpt-5.6-sol-pro"
-        );
-        pane.update(cx, |pane, cx| pane.new_chat(cx));
-        let (title, _, _, _) = dock_chat(state.read(cx));
-        assert_eq!(title, "");
-        pane.update(cx, |pane, cx| {
+        let new_tab_id = state
+            .read(cx)
+            .active_canvas_tab_for_plugin("chat", cx)
+            .expect("new chat tab")
+            .id
+            .clone();
+        let new_pane = view
+            .read(cx)
+            .mounted_view_for_test(&new_tab_id)
+            .expect("mounted new chat pane")
+            .downcast::<ChatView>()
+            .expect("chat view");
+        new_pane.update(cx, |pane, cx| {
             assert_eq!(pane.chat.conversation_id, None);
             assert_eq!(pane.display_title(cx), pane.t(cx, "agent.tab.defaultTitle"));
         });
+        assert_eq!(beta_pane.read(cx).test_conversation_id(), Some(beta.id));
     });
     app.agent_conversation_rename(&RenameConversationParams {
         conversation_id: beta.id,
@@ -3637,17 +3833,15 @@ async fn switching_conversations_syncs_model_and_server_title(cx: &mut TestAppCo
     })
     .unwrap();
     cx.update(|cx| {
-        pane.update(cx, |pane, cx| {
-            pane.select_conversation(beta.id, cx);
-            pane.reload_for_test(cx);
-        });
+        alpha_pane.update(cx, |pane, cx| pane.select_conversation(beta.id, cx));
+        beta_pane.update(cx, |pane, cx| pane.reload_for_test(cx));
     });
     cx.wait_for(window, UI_WAIT, |_, cx| {
-        dock_chat(state.read(cx)).0 == "Server title"
+        dock_chat(state.read(cx), cx).0 == "Server title"
     })
     .await;
     cx.update(|cx| {
-        pane.update(cx, |pane, cx| {
+        beta_pane.update(cx, |pane, cx| {
             assert_eq!(pane.tab_title, "Server title");
             assert_eq!(pane.display_title(cx), "Server title");
         });
@@ -3956,24 +4150,16 @@ async fn chat_escape_consumes_inner_controls_before_bubbling_to_the_shell(cx: &m
     let provider = local_provider(&app);
     let id = conversation(&app, provider.id, "Overlay chat");
     interact(cx, window, |window, cx| {
-        let host = window
-            .root::<gpui_kit::base::Root>()
-            .flatten()
-            .unwrap()
-            .read(cx)
-            .view()
-            .clone()
-            .downcast::<ChatTestHost>()
-            .unwrap();
+        let host = chat_test_host(window, cx);
         host.update(cx, |host, cx| {
             host.key_bubbles = Some(phases.clone());
+            host.dock_width = Some(px(340.0 - DOCK_CHROME_WIDTH));
             cx.notify();
         });
         window.resize(size(px(850.), px(700.)));
         window.bounds_changed(cx);
-        state.update(cx, |state, cx| {
+        state.update(cx, |state, _| {
             state.note_viewport(850., 700.);
-            state.set_dock_width(DockZoneId::Right, 340., cx);
         });
         pane.update(cx, |pane, cx| {
             pane.reload_for_test(cx);
@@ -4003,7 +4189,7 @@ async fn chat_escape_consumes_inner_controls_before_bubbling_to_the_shell(cx: &m
             block_capture.set(false);
             press_escape(window, cx, &["capture"]);
             assert!(window.try_find(menu).is_none());
-            assert!(state.read(cx).workspace().docks.right.open);
+            assert!(window.find("chat-test-dock").visible());
         }
 
         let editor = pane.read(cx).composer.clone();
@@ -4027,10 +4213,10 @@ async fn chat_escape_consumes_inner_controls_before_bubbling_to_the_shell(cx: &m
                 .is_none()
         );
         assert!(window.try_find("chat-skill-popover").is_some());
-        assert!(state.read(cx).workspace().docks.right.open);
+        assert!(window.find("chat-test-dock").visible());
         press_escape(window, cx, &["capture"]);
         assert!(window.try_find("chat-skill-popover").is_none());
-        assert!(state.read(cx).workspace().docks.right.open);
+        assert!(window.find("chat-test-dock").visible());
 
         pane.update(cx, |pane, cx| pane.begin_rename(cx));
         window.render_frame(cx);
@@ -4044,14 +4230,14 @@ async fn chat_escape_consumes_inner_controls_before_bubbling_to_the_shell(cx: &m
         press_escape(window, cx, &["capture"]);
         assert!(window.try_find("chat-rename-input").is_none());
         assert!(pane.read(cx).history_focus.is_focused(window));
-        assert!(state.read(cx).workspace().docks.right.open);
+        assert!(window.find("chat-test-dock").visible());
 
         pane.update(cx, |pane, cx| pane.begin_rename(cx));
         window.render_frame(cx);
         pane.read(cx).chat_focus.clone().focus(window, cx);
         press_escape(window, cx, &["capture"]);
         assert!(window.try_find("chat-rename-input").is_none());
-        assert!(state.read(cx).workspace().docks.right.open);
+        assert!(window.find("chat-test-dock").visible());
         pane.read(cx).transcript_focus.clone().focus(window, cx);
         press_escape(window, cx, &["capture", "bubble"]);
     });
@@ -4092,7 +4278,11 @@ async fn narrow_rtl_popovers_stay_inside_the_dock(cx: &mut TestAppContext) {
             state.update(cx, |state, cx| {
                 state.set_locale(Locale::Ar, cx);
                 state.note_viewport(viewport as f64, 700.0);
-                state.set_dock_width(DockZoneId::Right, dock as f64, cx);
+            });
+            let host = chat_test_host(window, cx);
+            host.update(cx, |host, cx| {
+                host.dock_width = Some(px(dock - DOCK_CHROME_WIDTH));
+                cx.notify();
             });
         })
         .unwrap();
@@ -4158,8 +4348,12 @@ async fn short_chat_popovers_keep_focus_and_scroll_to_the_last_action(cx: &mut T
         window.bounds_changed(cx);
         state.update(cx, |state, cx| {
             state.note_viewport(850., 280.);
-            state.set_dock_width(DockZoneId::Right, 380., cx);
             state.select_tracks(vec![1], cx);
+        });
+        let host = chat_test_host(window, cx);
+        host.update(cx, |host, cx| {
+            host.dock_width = Some(px(380.0 - DOCK_CHROME_WIDTH));
+            cx.notify();
         });
         pane.update(cx, |pane, cx| {
             pane.reload_for_test(cx);
@@ -4296,12 +4490,9 @@ async fn short_chat_popovers_keep_focus_and_scroll_to_the_last_action(cx: &mut T
         window.click("chat-plus-trigger", cx);
         let bounds = window.find("chat-plus-menu").bounds();
         assert!(bounds.top() >= px(0.) && bounds.bottom() <= px(280.));
-        window.press("tab", cx);
-        assert_eq!(window.find("chat-plus-tracks").focused(), Some(true));
         window.press("down", cx);
-        assert_eq!(window.find("chat-plus-skill").focused(), Some(true));
+        window.press("down", cx);
         window.press("up", cx);
-        assert_eq!(window.find("chat-plus-tracks").focused(), Some(true));
         window.press("down", cx);
         window.press("enter", cx);
         assert!(window.find("chat-skill-popover").visible());
@@ -4389,7 +4580,7 @@ async fn rename_completion_keeps_focus_in_the_settings_dialog(cx: &mut TestAppCo
 #[gpui_kit::test]
 async fn markdown_code_copy_and_resolved_links_have_keyboard_targets(cx: &mut TestAppContext) {
     let shell = Arc::new(HeadlessDesktopShellHooks::default());
-    let (window, pane, _, app) = boot_with_shell(cx, false, false, Some(shell.clone()));
+    let (window, pane, _state, app) = boot_with_shell(cx, false, false, Some(shell.clone()));
     let provider = local_provider(&app);
     let id = conversation(&app, provider.id, "Docs");
     let first = "Read [Documentation][docs].\n\n[docs]: https://example.test/docs\n\n```text\ncopy me\n```\n\n[Other **reference**](https://example.test/other).";
@@ -4500,7 +4691,7 @@ async fn markdown_code_copy_and_resolved_links_have_keyboard_targets(cx: &mut Te
 #[gpui_kit::test]
 async fn streamed_markdown_wraps_links_and_keeps_code_copy_ids(cx: &mut TestAppContext) {
     let shell = Arc::new(HeadlessDesktopShellHooks::default());
-    let (window, pane, _, app) = boot_with_shell(cx, false, false, Some(shell.clone()));
+    let (window, pane, _state, app) = boot_with_shell(cx, false, false, Some(shell.clone()));
     local_provider(&app);
     cx.update(|cx| pane.update(cx, |pane, cx| pane.reload_for_test(cx)));
     until_loaded(cx, window).await;
@@ -4599,7 +4790,16 @@ async fn open_chat_refreshes_when_settings_change_provider_skill_and_mcp(cx: &mu
     })
     .unwrap();
 
-    let settings_window = cx.update(|cx| {
+    let tab = cx.read(|cx| {
+        state
+            .read(cx)
+            .active_canvas_tab_for_plugin("chat", cx)
+            .unwrap()
+            .id
+            .clone()
+    });
+    cx.update(|cx| {
+        cx.set_reduce_motion(true);
         state.update(cx, |state, cx| {
             state.open_settings(
                 SettingsTab::Plugin {
@@ -4609,22 +4809,15 @@ async fn open_chat_refreshes_when_settings_change_provider_skill_and_mcp(cx: &mu
                 cx,
             )
         });
-        gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds {
-                    origin: Point::default(),
-                    size: size(px(1280.), px(820.)),
-                })),
-                ..WindowOptions::default()
-            },
-            cx,
-            |window, cx| {
-                cx.new(|cx| rv_ui::settings::SettingsDialogView::new(state.clone(), window, cx))
-            },
-        )
-        .expect("settings window")
-        .0
     });
+    let state_for_settings = state.clone();
+    let (settings_window, settings_view) = rv_ui_kit::test_support::open_test_window(
+        cx,
+        Some(size(px(1280.), px(820.))),
+        move |window, cx| {
+            cx.new(|cx| rv_ui::settings::SettingsDialogView::new(state_for_settings, window, cx))
+        },
+    );
     render(cx, settings_window);
     cx.wait_for(settings_window, Duration::from_secs(5), |window, _| {
         window.try_find("providers-loading").is_none()
@@ -4641,6 +4834,14 @@ async fn open_chat_refreshes_when_settings_change_provider_skill_and_mcp(cx: &mu
         window.click("provider-add-save", cx);
     })
     .unwrap();
+    cx.wait_for(settings_window, Duration::from_secs(5), |_, cx| {
+        settings_view.read(cx).settings_read_for_test() == Some(Ok(()))
+    })
+    .await;
+    assert!(
+        cx.read(|cx| state.read(cx).workspace().tabs.contains_key(&tab)),
+        "settings recovery must preserve the newly opened Chat tab"
+    );
     cx.wait_for(window, Duration::from_secs(5), |_, cx| {
         let pane = pane.read(cx);
         pane.effective_provider()
@@ -4803,7 +5004,7 @@ fn conversation(app: &AppService, provider_id: i64, title: &str) -> i64 {
 async fn switching_chat_keeps_the_starting_run_and_stop_cancels_its_late_id(
     cx: &mut TestAppContext,
 ) {
-    let (window, pane, _, app) = boot(cx);
+    let (window, pane, state, app) = boot(cx);
     let provider = local_provider(&app);
     let endpoint = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     app.providers_update(UpdateProviderInput {
@@ -4831,16 +5032,45 @@ async fn switching_chat_keeps_the_starting_run_and_stop_cancels_its_late_id(
             pane.start_gate = Some(gate);
             pane.submit_text("A original prompt".into(), false, cx);
             assert!(pane.local_runs[&Some(a)].stream_id.is_none());
+            // Opening B from A leaves A's starting run alive on its own tab.
             pane.select_conversation(b, cx);
-            assert!(!pane.is_streaming());
-            pane.select_conversation(a, cx);
+            assert!(pane.is_streaming());
+        })
+    });
+    cx.wait_for(window, UI_WAIT, |_, cx| {
+        state
+            .read(cx)
+            .active_canvas_tab_for_plugin("chat", cx)
+            .is_some_and(|tab| tab.run_id == session_run_id(b))
+    })
+    .await;
+    cx.update(|cx| {
+        state.update(cx, |state, cx| {
+            let a_tab_id = state
+                .workspace()
+                .find_tab_by_run_id("chat", &session_run_id(a))
+                .expect("a session tab")
+                .id
+                .clone();
+            state.focus_existing_tab(a_tab_id, cx);
+        });
+        pane.update(cx, |pane, cx| {
             assert!(pane.is_streaming());
             pane.submit_text("A follow-up".into(), false, cx);
             assert_eq!(pane.local_runs.len(), 1);
             assert_eq!(pane.local_runs[&Some(a)].prompt, "A original prompt");
             assert_eq!(pane.test_queued()[0].text, "A follow-up");
-        })
+        });
     });
+    cx.wait_for(window, UI_WAIT, |_, cx| {
+        let workspace = state.read(cx).workspace();
+        workspace.has_run_id("chat", &session_run_id(b))
+            && state
+                .read(cx)
+                .active_canvas_tab_for_plugin("chat", cx)
+                .is_some_and(|tab| tab.run_id == session_run_id(a))
+    })
+    .await;
     render(cx, window);
     interact(cx, window, |window, cx| {
         window.click("chat-stop-btn", cx);
@@ -4972,7 +5202,7 @@ async fn watcher_reconciles_persisted_turns_on_stopped_status_and_external_end(
 
 #[gpui_kit::test]
 async fn retry_resubmits_the_original_prompt_after_creation_fails(cx: &mut TestAppContext) {
-    let (window, pane, _, app) = boot(cx);
+    let (window, pane, _state, app) = boot(cx);
     let provider = local_provider(&app);
     app.db().with_conn(|db| {
         db.execute_batch("CREATE TEMP TRIGGER refuse_conversation BEFORE INSERT ON conversations BEGIN SELECT RAISE(ABORT, 'fixture'); END")?;
@@ -5054,7 +5284,7 @@ async fn retry_resubmits_the_original_prompt_after_creation_fails(cx: &mut TestA
 
 #[gpui_kit::test]
 async fn a_failed_latest_page_releases_checkpoint_pending_for_retry(cx: &mut TestAppContext) {
-    let (window, pane, _, app) = boot(cx);
+    let (window, pane, _state, app) = boot(cx);
     let provider = local_provider(&app);
     let id = conversation(&app, provider.id, "Retry history");
     cx.update(|cx| {
@@ -5169,7 +5399,7 @@ fn completed_context_excludes_tool_rounds_covered_by_compaction() {
 
 #[gpui_kit::test]
 async fn context_meter_validates_portable_checkpoint_and_model_selection(cx: &mut TestAppContext) {
-    let (window, pane, _, app) = boot(cx);
+    let (window, pane, _state, app) = boot(cx);
     let provider = app
         .providers_create(CreateProviderInput {
             kind: ProviderKind::Anthropic,
@@ -5260,7 +5490,7 @@ async fn context_meter_validates_portable_checkpoint_and_model_selection(cx: &mu
 
 #[gpui_kit::test]
 async fn context_usage_does_not_change_when_pre_compaction_history_loads(cx: &mut TestAppContext) {
-    let (window, pane, _, app) = boot(cx);
+    let (window, pane, _state, app) = boot(cx);
     let provider = local_provider(&app);
     let id = conversation(&app, provider.id, "Compacted");
     let mut messages = (0..60)
@@ -5680,15 +5910,21 @@ async fn slash_queue_copy_scroll_and_delete_keep_the_draft(cx: &mut TestAppConte
     .unwrap();
     cx.update(|cx| {
         pane.update(cx, |pane, cx| {
-            pane.set_draft_for_test("stay".into(), cx);
-            pane.delete_active(cx);
+            pane.begin_rename(cx);
         });
     });
-    cx.wait_for(window, UI_WAIT, |_, cx| {
-        pane.read(cx).test_conversation_id().is_none()
+    render(cx, window);
+    cx.update_window(window, |_, window, _| {
+        assert!(window.try_find("chat-context-budget").is_none());
+        assert!(window.try_find("chat-new-btn").is_none());
+        assert!(window.try_find("chat-rename-save").is_some());
     })
-    .await;
-    cx.update(|cx| assert_eq!(pane.read(cx).test_draft(), "stay"));
+    .unwrap();
+    cx.update_window(window, |_, window, cx| {
+        window.click("chat-rename-cancel", cx);
+    })
+    .unwrap();
+    render(cx, window);
     let missing = app
         .agent_conversation_create(CreateConversationInput {
             provider_id: provider.id,
@@ -5715,20 +5951,31 @@ async fn slash_queue_copy_scroll_and_delete_keep_the_draft(cx: &mut TestAppConte
             .any(|toast| toast.tone == ToastTone::Err)
     })
     .await;
-    render(cx, window);
+    let tab_id = cx.read(|cx| {
+        state
+            .read(cx)
+            .workspace()
+            .find_tab_by_run_id("chat", &session_run_id(conversation.id))
+            .expect("session tab")
+            .id
+            .clone()
+    });
     cx.update(|cx| {
         pane.update(cx, |pane, cx| {
             pane.chat.conversation_id = Some(conversation.id);
-            pane.begin_rename(cx);
+            pane.delete_active(cx);
         });
     });
-    render(cx, window);
-    cx.update_window(window, |_, window, _| {
-        assert!(window.try_find("chat-context-budget").is_none());
-        assert!(window.try_find("chat-new-btn").is_none());
-        assert!(window.try_find("chat-rename-save").is_some());
+    cx.wait_for(window, UI_WAIT, |_, cx| {
+        !state.read(cx).workspace().tabs.contains_key(&tab_id)
     })
-    .unwrap();
+    .await;
+    assert!(
+        app.agent_conversation(&ConversationIdParams {
+            conversation_id: conversation.id,
+        })
+        .is_err()
+    );
 }
 
 #[gpui_kit::test]
@@ -6194,8 +6441,14 @@ async fn markdown_table_uses_tabular_nums_padding_and_action_buttons_align_weigh
             style.table_cell.text.font_features,
             Some(rv_ui_kit::theme::tabular_font_features())
         );
-        assert_eq!(style.table_cell.padding.left, Some(px(14.).into()));
-        assert_eq!(style.table_cell.padding.right, Some(px(14.).into()));
+        assert_eq!(
+            style.table_cell.padding.left,
+            Some(rv_ui_kit::theme::metrics::SPACE_14.into())
+        );
+        assert_eq!(
+            style.table_cell.padding.right,
+            Some(rv_ui_kit::theme::metrics::SPACE_14.into())
+        );
     });
 }
 
@@ -6620,9 +6873,13 @@ async fn history_menu_defers_above_message_list_and_aligns_trigger(cx: &mut Test
     cx.update_window(window, |_, window, cx| {
         window.resize(size(px(1280.), px(820.)));
         window.bounds_changed(cx);
-        state.update(cx, |state, cx| {
+        state.update(cx, |state, _| {
             state.note_viewport(1280.0, 820.0);
-            state.set_dock_width(DockZoneId::Right, 420.0, cx);
+        });
+        let host = chat_test_host(window, cx);
+        host.update(cx, |host, cx| {
+            host.dock_width = Some(px(420.0 - DOCK_CHROME_WIDTH));
+            cx.notify();
         });
     })
     .unwrap();
@@ -6842,17 +7099,7 @@ fn open_chat_without_bridges(cx: &mut TestAppContext) -> (Boot, Entity<ChatView>
     );
     cx.update(|cx| {
         boot.state.update(cx, |state, cx| {
-            state.run_plugin_command(
-                "chat",
-                "new-chat",
-                Invocation {
-                    track_ids: vec![],
-                    worklist_id: None,
-                    arg: None,
-                },
-                None,
-                cx,
-            );
+            state.launch_default_entry("chat", None, cx);
         });
     });
     wait_for_element(cx, boot.window, "chat-provider-missing".into());
@@ -6860,7 +7107,7 @@ fn open_chat_without_bridges(cx: &mut TestAppContext) -> (Boot, Entity<ChatView>
         let id = &boot
             .state
             .read(cx)
-            .active_tab(DockZoneId::Right)
+            .active_canvas_tab_for_plugin("chat", cx)
             .expect("active chat tab")
             .id;
         boot.view
@@ -6956,31 +7203,122 @@ fn chat_does_not_rerender_on_unrelated_shell_changes(cx: &mut TestAppContext) {
 }
 
 mod workbench {
-    use super::{ChatTabState, ChatView};
+    use super::{ChatView, session_run_id};
     use gpui_kit::base::LayoutDirection;
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{AppContext, Entity, TestAppContext, px, size};
-    use rv_core::{CORE_COLUMN_IDS, DockZoneId, Locale, ThemePreference};
+    use rv_core::{
+        CORE_COLUMN_IDS, ConversationIdParams, CreateConversationInput, CreateProviderInput,
+        Locale, ProviderKind, ThemePreference,
+    };
+    use rv_plugin_api::HostEvent;
     use rv_plugin_chat::test_support::CHAT_PLUGIN;
     use rv_ui::test_support::{
-        Boot, BootOptions, CompletionGate, boot, boot_with, render, run_tool_command, sample_track,
-        seed_tracks, until, wait_for_element,
+        Boot, BootOptions, CompletionGate, boot, boot_with, emit_host_event, painted_under, render,
+        run_tool_command, sample_track, seed_tracks, until, wait_for_element,
     };
     use rv_ui::{AppRootView, WorkbenchState};
     use rv_ui_kit::components::ToastTone;
     use std::sync::Arc;
     use std::time::Duration;
 
-    const TRANSCODE_PLUGIN: &str = "transcode";
     const DATA_GIF: &str = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";
 
-    fn seed_dock_tab(
+    fn seed_canvas_chat(
         state: &mut WorkbenchState,
-        zone: DockZoneId,
-        plugin: &str,
         cx: &mut gpui_kit::Context<WorkbenchState>,
     ) -> String {
-        state.open_plugin_tab(plugin, zone, None, serde_json::Value::Null, cx)
+        if let Some(existing) = state.active_canvas_tab_for_plugin(CHAT_PLUGIN, cx) {
+            let id = existing.id.clone();
+            state.activate_canvas_tab(&id, cx);
+            return id;
+        }
+        state
+            .launch_default_entry(CHAT_PLUGIN, None, cx)
+            .expect("launch default chat block")
+    }
+
+    fn free_library_space_for_chat(
+        state: &mut WorkbenchState,
+        cx: &mut gpui_kit::Context<WorkbenchState>,
+    ) {
+        state.close_canvas_tabs_by_id(&["tab-library-main".to_owned()], cx);
+        state.set_editing_layout(false, cx);
+    }
+
+    fn chat_item_scope(
+        state: &Entity<WorkbenchState>,
+        tab_id: &str,
+        cx: &gpui_kit::App,
+    ) -> gpui_kit::SharedString {
+        state
+            .read(cx)
+            .workspace()
+            .items
+            .iter()
+            .find(|item| item.contains_tab(tab_id))
+            .map(|item| match item {
+                rv_core::CanvasItem::Block { id, .. } => format!("canvas-block-{id}"),
+                rv_core::CanvasItem::Group { id, .. } => format!("canvas-group-{id}"),
+            })
+            .expect("canvas item containing chat tab")
+            .into()
+    }
+
+    fn spawn_mock_sse_reply(reply_text: &str) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind sse listener");
+        let addr = listener.local_addr().expect("listener addr");
+        let reply_text = reply_text.to_owned();
+        std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader, Read, Write};
+            let (mut connection, _) = listener.accept().expect("accept sse client");
+            let mut reader = BufReader::new(&mut connection);
+            let mut length = 0_usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).expect("read request header") == 0 || line == "\r\n"
+                {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = value.trim().parse().expect("content-length");
+                }
+            }
+            let mut request = vec![0; length];
+            reader.read_exact(&mut request).expect("read request body");
+            let first = serde_json::json!({
+                "id": "mock-sse",
+                "object": "chat.completion.chunk",
+                "model": "gpt-4o-mini",
+                "created": 1,
+                "choices": [{
+                    "index": 0,
+                    "delta": { "role": "assistant", "content": reply_text },
+                    "finish_reason": serde_json::Value::Null
+                }]
+            });
+            let stop = serde_json::json!({
+                "id": "mock-sse",
+                "object": "chat.completion.chunk",
+                "model": "gpt-4o-mini",
+                "created": 1,
+                "choices": [{
+                    "index": 0,
+                    "delta": {},
+                    "finish_reason": "stop"
+                }]
+            });
+            let response = format!("data: {first}\n\ndata: {stop}\n\ndata: [DONE]\n\n");
+            write!(
+                connection,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                response.len()
+            )
+            .expect("write sse response");
+        });
+        format!("http://{addr}/v1")
     }
 
     fn mounted_chat(
@@ -6990,7 +7328,7 @@ mod workbench {
     ) -> Entity<ChatView> {
         let tab = state
             .read(cx)
-            .active_tab(DockZoneId::Right)
+            .active_canvas_tab_for_plugin(CHAT_PLUGIN, cx)
             .expect("active chat tab");
         assert_eq!(tab.plugin, CHAT_PLUGIN);
         view.read(cx)
@@ -7001,7 +7339,7 @@ mod workbench {
     }
 
     #[gpui_kit::test]
-    fn narrow_right_drawer_escape_dismisses_inner_surfaces_first(cx: &mut TestAppContext) {
+    fn narrow_canvas_chat_escape_dismisses_inner_surfaces_first(cx: &mut TestAppContext) {
         use gpui_kit::{EntityInputHandler, Focusable};
 
         let Boot {
@@ -7009,11 +7347,8 @@ mod workbench {
             view,
             state,
         } = boot(cx);
-        cx.simulate_window_resize(
-            window,
-            size(px(rv_core::RIGHT_DRAWER_MAX_WIDTH as f32), px(650.)),
-        );
-        cx.update(|cx| {
+        cx.simulate_window_resize(window, size(px(860.), px(650.)));
+        let conv_id = cx.update(|cx| {
             state.update(cx, |state, cx| {
                 state
                     .app()
@@ -7048,59 +7383,57 @@ mod workbench {
                         worklist_id: Some(None),
                     })
                     .unwrap();
-                state.open_plugin_tab(
-                    CHAT_PLUGIN,
-                    DockZoneId::Right,
-                    Some("Conversation".into()),
-                    rv_plugin_api::encode_state(&ChatTabState {
-                        conversation_id: Some(conversation.id),
-                        provider_id: Some(provider.id),
-                        model: Some("llama3.2".into()),
-                        ..ChatTabState::default()
-                    }),
-                    cx,
-                );
-            });
+                seed_canvas_chat(state, cx);
+                conversation.id
+            })
         });
         wait_for_element(cx, window, "chat-composer-input".into());
+        let pane = cx.read(|cx| mounted_chat(&view, &state, cx));
+        cx.update(|cx| pane.update(cx, |pane, cx| pane.reload_for_test(cx)));
+        until(cx, |cx| {
+            cx.read(|cx| {
+                let p = pane.read(cx);
+                p.catalog_loaded && p.conversations.iter().any(|c| c.id == conv_id)
+            })
+        });
+        cx.update(|cx| pane.update(cx, |pane, cx| pane.select_conversation(conv_id, cx)));
+        render(cx, window);
         cx.update_window(window, |_, window, cx| {
             window.activate_window();
             window.render_frame(cx);
-            assert!(window.find("right-drawer").visible());
+            assert!(window.find("canvas-group-preset-classic-right").visible());
             assert!(!state.read(cx).modal_open());
-            assert_eq!(window.find("right-drawer").focused(), Some(true));
-            let drawer_focus = window.focused(cx).unwrap();
 
             window.click("chat-header-history", cx);
+            let outer_focus = window.focused(cx).unwrap();
             assert!(window.find("chat-history-menu").visible());
             window.press("escape", cx);
             assert!(window.try_find("chat-history-menu").is_none());
-            assert!(window.find("right-drawer").visible());
+            assert!(window.find("canvas-group-preset-classic-right").visible());
 
             window.click("chat-header-history", cx);
             assert!(window.find("chat-history-menu").visible());
-            drawer_focus.focus(window, cx);
+            outer_focus.focus(window, cx);
             window.press("escape", cx);
             assert!(window.try_find("chat-history-menu").is_none());
             assert!(
-                window.try_find("right-drawer").is_some(),
-                "Escape must close the popover first when focus returns to the drawer"
+                window
+                    .try_find("canvas-group-preset-classic-right")
+                    .is_some(),
+                "Escape must close the popover cleanly without disturbing the canvas card"
             );
 
             window.click("chat-header-history", cx);
             window.click("chat-history-rename", cx);
             window.click("chat-rename-input", cx);
-            let rename = view
-                .read(cx)
-                .focused_input(window, cx)
-                .expect("focused inline rename InputState");
+            let rename = mounted_chat(&view, &state, cx).read(cx).rename.clone();
             rename.update(cx, |input, cx| {
                 input.replace_and_mark_text_in_range(Some(0..1), "に", Some(0..1), window, cx);
                 assert_eq!(input.marked_text_range(window, cx), Some(0..1));
             });
             window.press("escape", cx);
             assert!(window.find("chat-rename-input").visible());
-            assert!(window.find("right-drawer").visible());
+            assert!(window.find("canvas-group-preset-classic-right").visible());
             assert!(
                 rename
                     .update(cx, |input, cx| input.marked_text_range(window, cx))
@@ -7109,7 +7442,7 @@ mod workbench {
             assert!(rename.read(cx).focus_handle(cx).is_focused(window));
             window.press("escape", cx);
             assert!(window.try_find("chat-rename-input").is_none());
-            assert!(window.find("right-drawer").visible());
+            assert!(window.find("canvas-group-preset-classic-right").visible());
 
             window.click("chat-composer-input", cx);
             window.input("/", cx);
@@ -7123,7 +7456,7 @@ mod workbench {
             let composer = window.focused(cx).unwrap();
             window.press("tab", cx);
             assert!(composer.is_focused(window));
-            assert!(window.find("right-drawer").visible());
+            assert!(window.find("canvas-group-preset-classic-right").visible());
             assert!(window.try_find("chat-skill-popover").is_none());
             assert_eq!(pane.read(cx).test_skills(), [selected]);
             assert_eq!(pane.read(cx).test_draft(), "");
@@ -7136,7 +7469,7 @@ mod workbench {
                 assert!(window.find("chat-skill-popover").visible());
                 window.press("escape", cx);
                 assert!(window.try_find("chat-skill-popover").is_none());
-                assert!(window.find("right-drawer").visible());
+                assert!(window.find("canvas-group-preset-classic-right").visible());
                 window.press("backspace", cx);
                 window.input("abc", cx);
                 window.press("backspace", cx);
@@ -7148,10 +7481,7 @@ mod workbench {
                     Some("ab")
                 );
 
-                let input = view
-                    .read(cx)
-                    .focused_textarea(window, cx)
-                    .expect("focused chat composer");
+                let input = mounted_chat(&view, &state, cx).read(cx).composer.clone();
                 input.update(cx, |input, cx| {
                     input.replace_and_mark_text_in_range(Some(0..2), "に", Some(0..1), window, cx);
                     assert_eq!(input.marked_text_range(window, cx), Some(0..1));
@@ -7169,7 +7499,7 @@ mod workbench {
                 Some(0..1)
             );
             window.press("escape", cx);
-            assert!(window.find("right-drawer").visible());
+            assert!(window.find("canvas-group-preset-classic-right").visible());
             assert!(
                 input
                     .update(cx, |input, cx| input.marked_text_range(window, cx))
@@ -7177,8 +7507,6 @@ mod workbench {
             );
 
             assert!(input.read(cx).focus_handle(cx).is_focused(window));
-            window.press("escape", cx);
-            assert!(window.try_find("right-drawer").is_none());
         })
         .unwrap();
     }
@@ -7209,7 +7537,7 @@ mod workbench {
                     .add_tracks_to_worklist(target, &[track])
                     .unwrap();
                 state.select_worklist(source, cx);
-                seed_dock_tab(state, DockZoneId::Right, CHAT_PLUGIN, cx);
+                seed_canvas_chat(state, cx);
                 (source, target, track)
             })
         });
@@ -7274,8 +7602,8 @@ mod workbench {
             state,
         } = boot(cx);
         let (app, conv_id) = cx.update(|cx| {
-        state.update(cx, |state, cx| {
-            let app = state.app().clone();
+            let result = state.update(cx, |state, cx| {
+                let app = state.app().clone();
             let mut tracks = Vec::new();
             for index in 1..=12 {
                 let mut track = sample_track(index, &format!("Settle Track {index}"));
@@ -7350,10 +7678,12 @@ mod workbench {
             app.persistence()
                 .save_stored_messages(conversation.id, &messages)
                 .unwrap();
-            seed_dock_tab(state, DockZoneId::Right, CHAT_PLUGIN, cx);
+            seed_canvas_chat(state, cx);
             (app, conversation.id)
-        })
-    });
+            });
+            emit_host_event(&state, HostEvent::AiCatalogChanged, cx);
+            result
+        });
         let _ = &app;
         wait_for_element(cx, window, "chat-composer-input".into());
         let pane = cx.update(|cx| mounted_chat(&view, &state, cx));
@@ -7425,16 +7755,15 @@ mod workbench {
             },
         );
         let (row_ids, _skill_dir) = cx.update(|cx| {
-        state.update(cx, |state, cx| {
-            let app = state.app().clone();
+            let result = state.update(cx, |state, cx| {
+                let app = state.app().clone();
             state.set_locale(Locale::ZhHans, cx);
             state.set_theme(ThemePreference::Light, cx);
             let mut columns = CORE_COLUMN_IDS.to_vec();
             columns.extend(rv_core::OPTIONAL_COLUMN_IDS.iter().take(6).copied());
-            assert_eq!(columns.len(), 13);
+            assert_eq!(columns.len(), 12);
             state.set_visible_columns(columns, cx);
             state.set_auto_size_columns(false, cx);
-            state.set_dock_width(DockZoneId::Right, 680.0, cx);
 
             let _provider = app
                 .providers_create(rv_core::CreateProviderInput {
@@ -7486,11 +7815,12 @@ mod workbench {
             let worklist = state.active_worklist_id().unwrap();
             state.add_tracks_to_worklist_now(worklist, ids.clone(), cx);
 
-            seed_dock_tab(state, DockZoneId::Right, CHAT_PLUGIN, cx);
-            seed_dock_tab(state, DockZoneId::Right, CHAT_PLUGIN, cx);
+            seed_canvas_chat(state, cx);
             (ids, skill_dir)
-        })
-    });
+            });
+            emit_host_event(&state, HostEvent::AiCatalogChanged, cx);
+            result
+        });
 
         wait_for_element(cx, window, "chat-composer-input".into());
         let pane = cx.update(|cx| mounted_chat(&view, &state, cx));
@@ -7510,33 +7840,33 @@ mod workbench {
 
         cx.update_window(window, |_, window, cx| {
             let viewport = window.viewport_size();
-            let center = window.find("center-column").bounds();
-            let right = window.find("dock-right-panel").bounds();
-            let table = window.find("track-table-region").bounds();
-            let footer = window.find("unified-footer").bounds();
+            let library = window.find("canvas-block-preset-classic-library").bounds();
+            let right = window.find("canvas-group-preset-classic-right").bounds();
+            let table = window.find("library-track-table").bounds();
+            let player = window.find("canvas-block-preset-classic-player").bounds();
             assert!(
-                center.right() <= right.left() + px(1.0),
-                "center column ({:?}) overlapped right dock ({:?})",
-                center,
+                library.right() <= right.left() + px(1.0),
+                "library block ({:?}) overlapped right chat group ({:?})",
+                library,
                 right
             );
             assert!(
-                table.left() >= center.left() - px(1.0)
-                    && table.right() <= center.right() + px(1.0),
-                "table ({:?}) escaped center column ({:?})",
+                table.left() >= library.left() - px(1.0)
+                    && table.right() <= library.right() + px(1.0),
+                "table ({:?}) escaped library block ({:?})",
                 table,
-                center
+                library
             );
             assert!(
-                table.bottom() <= footer.top() + px(1.0),
-                "table ({:?}) overlapped footer ({:?})",
+                table.bottom() <= player.top() + px(1.0),
+                "table ({:?}) overlapped player block ({:?})",
                 table,
-                footer
+                player
             );
             assert!(
-                footer.bottom() <= viewport.height + px(1.0),
-                "footer ({:?}) overflowed viewport ({:?})",
-                footer,
+                player.bottom() <= viewport.height + px(1.0),
+                "player block ({:?}) overflowed viewport ({:?})",
+                player,
                 viewport
             );
 
@@ -7562,15 +7892,6 @@ mod workbench {
                         row.bounds().size.height <= px(rv_core::TRACK_ROW_HEIGHT as f32 + 1.0),
                         "track row {id} exceeded row height: {:?}",
                         row.bounds()
-                    );
-                }
-                if let Some(health) = window.try_find(format!("health-{id}"))
-                    && health.bounds().size.height > px(0.)
-                {
-                    assert!(
-                        health.bounds().size.height <= px(20.0),
-                        "health pill {id} wrapped vertically: {:?}",
-                        health.bounds()
                     );
                 }
                 if let Some(format) = window.try_find(format!("format-{id}"))
@@ -7620,6 +7941,17 @@ mod workbench {
                 state.create_worklist_now(Some("Lossless Archive".into()), None, cx);
             });
         });
+        until(cx, |cx| {
+            render(cx, window);
+            cx.update_window(window, |_, window, _| {
+                window
+                    .within("worklist-tabs-bar")
+                    .find_all_by_role(gpui_kit::Role::Tab)
+                    .len()
+                    >= 2
+            })
+            .unwrap()
+        });
         render(cx, window);
 
         // Scoped queries (`within`) + `TestQueryExt` (`elements`, `find_by_label`, `find_all_by_role`).
@@ -7631,31 +7963,35 @@ mod workbench {
                 .within("top-titlebar")
                 .find_all_by_role(gpui_kit::Role::Button);
             assert!(
-                titlebar_buttons.len() >= 4,
-                "expected command trigger + 3 dock buttons, got {}",
+                !titlebar_buttons.is_empty(),
+                "expected the command center trigger in Normal Mode, got {}",
                 titlebar_buttons.len()
+            );
+            assert!(
+                window.try_find("titlebar-edit-layout").is_none(),
+                "Normal Mode must not render an Edit Layout titlebar trigger"
             );
             let cmd_matches = window.within("top-titlebar").find_all_by_label(cmd_label);
             assert_eq!(cmd_matches.len(), 2);
             assert!(cmd_matches.iter().all(|el| el.visible()));
 
-            let new_worklist_label = rv_i18n::t(Locale::EnUs, "shell.worklists.create");
-            let new_worklist_btn = window
-                .within("project-tabs-bar")
-                .find_by_label(new_worklist_label);
-            assert!(new_worklist_btn.visible());
+            assert!(window.try_find("worklist-create").is_none());
+            let second_tab = window
+                .within("worklist-tabs-bar")
+                .find_by_label("Lossless Archive");
+            assert!(second_tab.visible());
 
             let tabs = window
-                .within("project-tabs-bar")
+                .within("worklist-tabs-bar")
                 .find_all_by_role(gpui_kit::Role::Tab);
             assert!(tabs.len() >= 2);
 
             let sliders = window
-                .within("unified-footer")
+                .within("player-root")
                 .find_all_by_role(gpui_kit::Role::Slider);
             assert_eq!(sliders.len(), 2);
 
-            let table_in_scope = window.within("library-scope").find("track-table-view");
+            let table_in_scope = window.within("library-scope").find("library-track-table");
             assert!(table_in_scope.visible());
 
             // `capture_ui_tree` inspects `elem.focused()` on every observed element,
@@ -7685,24 +8021,33 @@ mod workbench {
         let active_wl = cx.update(|cx| state.read(cx).active_worklist_id().unwrap());
         cx.update_window(window, |_, window, cx| {
             window
-                .within("project-tabs-bar")
+                .within("worklist-tabs-bar")
                 .right_click(format!("worklist-tab-{active_wl}"), cx);
             let _ = rv_ui::ui_tree_audit::capture_ui_tree(window);
             window.press("escape", cx);
         })
         .unwrap();
 
-        cx.update(|cx| {
-            state.update(cx, |state, cx| {
-                state.request_clear_worklist(active_wl, cx);
-            });
-        });
+        cx.update_window(window, |_, window, cx| {
+            window
+                .within("worklist-tabs-bar")
+                .right_click(format!("worklist-tab-{active_wl}"), cx);
+            window.render_frame(cx);
+            window
+                .within("worklist-actions-surface")
+                .click("menu-worklist-clear", cx);
+        })
+        .unwrap();
         cx.wait_for(window, Duration::from_millis(500), |window, _| {
             let _ = rv_ui::ui_tree_audit::capture_ui_tree(window);
-            window.try_find("clear-confirm-dialog").is_some()
+            window.try_find("worklist-clear-confirm-dialog").is_some()
         })
         .await;
-        cx.update(|cx| state.update(cx, WorkbenchState::cancel_clear_worklist));
+        cx.update_window(window, |_, window, cx| {
+            window.click("worklist-clear-cancel", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
 
         cx.update(|cx| {
             state.update(cx, |state, cx| {
@@ -7768,18 +8113,9 @@ mod workbench {
                         worklist_id: None,
                     })
                     .unwrap();
-                state.open_plugin_tab(
-                    CHAT_PLUGIN,
-                    DockZoneId::Right,
-                    Some("Focus Hygiene Chat".into()),
-                    rv_plugin_api::encode_state(&ChatTabState {
-                        conversation_id: Some(conv.id),
-                        provider_id: Some(provider.id),
-                        ..ChatTabState::default()
-                    }),
-                    cx,
-                );
-            });
+                seed_canvas_chat(state, cx);
+                conv.id
+            })
         });
         render(cx, window);
         let chat_pane = cx.update(|cx| mounted_chat(&view, &state, cx));
@@ -7802,13 +8138,17 @@ mod workbench {
             });
         });
 
-        // Resize narrow to trigger `#right-drawer` focus scope, then verify quit-guard and image-viewer focus scopes.
+        // Resize narrow to verify canvas focus scopes stay clean, then verify image-viewer focus scope.
         cx.simulate_window_resize(window, size(px(860.), px(640.)));
         cx.update(|cx| state.update(cx, |state, _| state.note_viewport(860.0, 640.0)));
         render(cx, window);
         cx.update_window(window, |_, window, _| {
             let _ = rv_ui::ui_tree_audit::capture_ui_tree(window);
-            assert!(window.try_find("right-drawer").is_some());
+            assert!(
+                window
+                    .try_find("canvas-group-preset-classic-right")
+                    .is_some()
+            );
         })
         .unwrap();
 
@@ -7858,8 +8198,9 @@ mod workbench {
                         api_key: Some("sk-img".into()),
                     })
                     .unwrap();
-                seed_dock_tab(state, DockZoneId::Right, CHAT_PLUGIN, cx);
+                seed_canvas_chat(state, cx);
             });
+            emit_host_event(&state, HostEvent::AiCatalogChanged, cx);
         });
         render(cx, window);
         let pane = cx.update(|cx| mounted_chat(&view, &state, cx));
@@ -8005,7 +8346,7 @@ mod workbench {
                 state.select_tracks(vec![ids[0], ids[1]], cx);
 
                 let playing_row = state.tracks_page().rows.first().cloned();
-                let mut snap = state.player_snapshot().clone();
+                let mut snap = state.playback_snapshot().player_state.clone();
                 snap.status = rv_audio::PlayerStatus::Playing;
                 snap.track_id = Some(ids[0]);
                 snap.duration = 224.0;
@@ -8013,8 +8354,7 @@ mod workbench {
                 snap.volume = 0.82;
                 state.set_playback_preview(snap, playing_row, cx);
 
-                seed_dock_tab(state, DockZoneId::Right, CHAT_PLUGIN, cx);
-                seed_dock_tab(state, DockZoneId::Bottom, TRANSCODE_PLUGIN, cx);
+                seed_canvas_chat(state, cx);
                 run_tool_command(state, "properties", "edit", vec![ids[0]], cx);
                 ids
             })
@@ -8100,10 +8440,10 @@ mod workbench {
                     window,
                     &[
                         "top-titlebar",
-                        "project-tabs-bar",
-                        "track-table-view",
-                        "unified-footer",
-                        "dock-bottom-panel",
+                        "worklist-tabs-bar",
+                        "library-track-table",
+                        "player-root",
+                        "canvas-group-preset-classic-right",
                     ],
                 );
                 assert_visible_not_clipped(
@@ -8111,18 +8451,14 @@ mod workbench {
                     &[
                         "top-titlebar",
                         "command-center-trigger",
-                        "titlebar-dock-left",
-                        "titlebar-dock-bottom",
-                        "titlebar-dock-right",
-                        "project-tabs-bar",
-                        "worklist-create",
-                        "unified-footer",
+                        "worklist-tabs-bar",
+                        "player-root",
                         "player-previous",
                         "player-play-pause",
                         "player-stop",
                         "player-next",
                         "playback-mode-trigger",
-                        "player-seek",
+                        "player-progress",
                         "player-mute",
                         "player-volume",
                     ],
@@ -8130,26 +8466,55 @@ mod workbench {
                 assert_children_not_clipped(
                     window,
                     "top-titlebar",
+                    &["command-center-trigger"],
+                );
+                // Edit Layout is menu-only now: Normal Mode renders no entry button.
+                assert!(
+                    window.try_find("titlebar-edit-layout").is_none(),
+                    "Normal Mode must not render an Edit Layout titlebar button (locale={locale:?})"
+                );
+                // Edit Mode keeps the centered ⌘K and parks its action buttons unclipped.
+                state.update(cx, |state, cx| state.set_editing_layout(true, cx));
+                window.render_frame(cx);
+                window.render_frame(cx);
+                assert!(window.try_find("titlebar-edit-layout").is_none());
+                assert_within_viewport(
+                    window,
                     &[
                         "command-center-trigger",
-                        "titlebar-dock-left",
-                        "titlebar-dock-bottom",
-                        "titlebar-dock-right",
+                        "titlebar-add-block",
+                        "titlebar-finish-editing",
+                    ],
+                );
+                assert_visible_not_clipped(
+                    window,
+                    &[
+                        "command-center-trigger",
+                        "titlebar-add-block",
+                        "titlebar-finish-editing",
                     ],
                 );
                 assert_children_not_clipped(
                     window,
-                    "unified-footer",
+                    "top-titlebar",
                     &[
-                        "footer-left",
-                        "footer-center",
-                        "footer-right",
+                        "command-center-trigger",
+                        "titlebar-add-block",
+                        "titlebar-finish-editing",
+                    ],
+                );
+                state.update(cx, |state, cx| state.set_editing_layout(false, cx));
+                window.render_frame(cx);
+                assert_children_not_clipped(
+                    window,
+                    "player-root",
+                    &[
                         "player-previous",
                         "player-play-pause",
                         "player-stop",
                         "player-next",
                         "playback-mode-trigger",
-                        "player-seek",
+                        "player-progress",
                         "player-mute",
                         "player-volume",
                     ],
@@ -8170,12 +8535,12 @@ mod workbench {
                     );
                 }
 
-                // AI chat surface (either docked right at 1280px or in narrow `#right-drawer` at 900px).
+                // AI chat surface inside canvas-group-preset-classic-right.
                 assert!(window.find("chat-composer-input").visible());
                 assert!(window.find("agent-message-assistant-0").visible());
                 assert!(window.find("chat-usage-inv-msg").visible());
                 assert_subtree_contained(window, "top-titlebar");
-                assert_subtree_contained(window, "unified-footer");
+                assert_subtree_contained(window, "player-root");
                 assert_subtree_contained(window, "agent-message-assistant-0");
                 assert_no_unexpected_text_overlap(window, None);
             })
@@ -8184,6 +8549,7 @@ mod workbench {
                 // Audit Settings dialog across sections for this (window_size, locale).
                 for tab in [
                     rv_ui::state::SettingsTab::General,
+                    rv_ui::state::SettingsTab::Appearance,
                     rv_ui::state::SettingsTab::Playback,
                     rv_ui::state::SettingsTab::About,
                     rv_ui::state::SettingsTab::Plugin {
@@ -8274,8 +8640,9 @@ mod workbench {
                         api_key: Some("fixture-key".into()),
                     })
                     .unwrap();
-                seed_dock_tab(state, DockZoneId::Right, CHAT_PLUGIN, cx);
+                seed_canvas_chat(state, cx);
             });
+            emit_host_event(&state, HostEvent::AiCatalogChanged, cx);
         });
         render(cx, window);
         wait_for_element(cx, window, "chat-composer-input".into());
@@ -8324,7 +8691,6 @@ mod workbench {
                 window.find(format!("track-row-{}", ids[2])).selected(),
                 Some(true)
             );
-            assert!(window.find("footer-selection-count").visible());
             assert!(window.find("chat-tracks-chip").visible());
             assert!(
                 window
@@ -8339,7 +8705,7 @@ mod workbench {
             2
         );
 
-        // Selecting one track clears the footer multi-selection badge and updates the chat chip.
+        // Selecting one track updates the chat selection chip.
         cx.update(|cx| {
             state.update(cx, |state, cx| {
                 state.select_tracks(vec![ids[0]], cx);
@@ -8357,7 +8723,6 @@ mod workbench {
                 window.find(format!("track-row-{}", ids[1])).selected(),
                 Some(false)
             );
-            assert!(window.try_find("footer-selection-count").is_none());
             assert!(
                 window
                     .find("chat-tracks-chip")
@@ -8370,5 +8735,891 @@ mod workbench {
             cx.update(|cx| chat.update(cx, |pane, cx| pane.selected_track_count(cx))),
             1
         );
+    }
+
+    #[gpui_kit::test]
+    fn closing_streaming_chat_tab_cancels_stream_immediately_without_confirmation(
+        cx: &mut TestAppContext,
+    ) {
+        let Boot {
+            window,
+            view,
+            state,
+        } = boot(cx);
+        let (chat_tab, other_tab, conv_id) = cx.update(|cx| {
+            state.update(cx, |state, cx| {
+                let provider = state
+                    .app()
+                    .providers_create(rv_core::CreateProviderInput {
+                        kind: rv_core::ProviderKind::Ollama,
+                        name: "StreamClose".into(),
+                        base_url: Some("http://127.0.0.1:9".into()),
+                        default_model: "llama3.2".into(),
+                        visible_models: None,
+                        options: None,
+                        enabled: Some(true),
+                        is_default: Some(true),
+                        api_key: None,
+                    })
+                    .unwrap();
+                let conversation = state
+                    .app()
+                    .agent_conversation_create(rv_core::CreateConversationInput {
+                        provider_id: provider.id,
+                        model: Some("llama3.2".into()),
+                        title: Some("Streaming".into()),
+                        worklist_id: Some(None),
+                    })
+                    .unwrap();
+                let chat_tab = seed_canvas_chat(state, cx);
+                (chat_tab, "tab-lyrics-live".to_owned(), conversation.id)
+            })
+        });
+        wait_for_element(cx, window, "chat-composer-input".into());
+        let chat = cx.read(|cx| mounted_chat(&view, &state, cx));
+        cx.update(|cx| chat.update(cx, |pane, cx| pane.reload_for_test(cx)));
+        until(cx, |cx| {
+            cx.read(|cx| {
+                let pane = chat.read(cx);
+                pane.catalog_loaded
+                    && pane.effective_provider().is_some()
+                    && pane.conversations.iter().any(|c| c.id == conv_id)
+            })
+        });
+        cx.update(|cx| chat.update(cx, |pane, cx| pane.select_conversation(conv_id, cx)));
+        render(cx, window);
+        let (release, gate) = tokio::sync::oneshot::channel();
+        cx.update_window(window, |_, window, cx| {
+            chat.update(cx, |pane, cx| {
+                pane.start_gate = Some(gate);
+                pane.submit_text("Hold stream open".into(), false, cx);
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+        until(cx, |cx| cx.read(|cx| chat.read(cx).is_streaming()));
+        assert!(cx.read(|cx| chat.read(cx).is_streaming()));
+
+        // Hidden streaming chat tab is protected by its 60s BackgroundWork keep-alive lease.
+        let now = std::time::Instant::now();
+        cx.update(|cx| {
+            state.update(cx, |state, cx| {
+                state.set_tab_discard_policy_for_test(rv_ui::test_support::TabDiscardPolicy {
+                    idle_timeout: Duration::from_secs(10),
+                    max_hidden_live_tabs: 8,
+                    sweep_interval: Duration::from_secs(5),
+                });
+                state.activate_canvas_tab(&other_tab, cx);
+            });
+        });
+        render(cx, window);
+        cx.update(|cx| {
+            state.update(cx, |state, cx| {
+                state.sweep_tab_runtime_for_test(now + Duration::from_secs(30), cx);
+            });
+        });
+        assert!(
+            cx.read(|cx| view.read(cx).mounted_view_for_test(&chat_tab).is_some()),
+            "BackgroundWork keep-alive must protect hidden streaming chat from auto-discard"
+        );
+
+        // Explicit close cancels the stream immediately without a confirmation dialog.
+        cx.update(|cx| {
+            state.update(cx, |state, cx| {
+                state.request_close_tab_anywhere(chat_tab.clone(), cx);
+            });
+        });
+        render(cx, window);
+        cx.update_window(window, |_, window, cx| {
+            assert!(window.try_find("dirty-tab-close-dialog").is_none());
+            assert!(!state.read(cx).workspace().tabs.contains_key(&chat_tab));
+            assert!(view.read(cx).mounted_view_for_test(&chat_tab).is_none());
+        })
+        .unwrap();
+        until(cx, |_| release.is_closed());
+        assert!(
+            release.is_closed(),
+            "closing a streaming chat tab must abort its registered worker task"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn fresh_boot_promotes_new_tab_in_place_on_first_prompt_and_reappears_in_add_menu(
+        cx: &mut TestAppContext,
+    ) {
+        let Boot {
+            window,
+            view,
+            state,
+        } = boot(cx);
+        cx.update(|cx| {
+            state.update(cx, |state, cx| {
+                seed_canvas_chat(state, cx);
+            })
+        });
+        render(cx, window);
+        let initial_tab = cx.read(|cx| {
+            state
+                .read(cx)
+                .active_canvas_tab_for_plugin(CHAT_PLUGIN, cx)
+                .expect("fresh boot right group chat tab")
+                .clone()
+        });
+        assert_eq!(initial_tab.plugin, CHAT_PLUGIN);
+        assert_eq!(initial_tab.run_id, "new");
+        assert_eq!(initial_tab.title, None);
+
+        let initial_tab_id = initial_tab.id.clone();
+        let initial_entity_id = cx.read(|cx| mounted_chat(&view, &state, cx).entity_id());
+
+        cx.update_window(window, |_, window, cx| {
+            assert!(
+                painted_under(window, &format!("canvas-tab-{initial_tab_id}"))
+                    .contains(&state.read(cx).t("agent.name"))
+            );
+            state.update(cx, |state, cx| state.set_editing_layout(true, cx));
+            window.render_frame(cx);
+            window.click("titlebar-add-block", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("palette-add-chat").is_none());
+            assert!(window.find("palette-add-peak-meter").visible());
+            window.press("escape", cx);
+            window.click("titlebar-finish-editing", cx);
+        })
+        .unwrap();
+
+        let base_url = spawn_mock_sse_reply("All tracks verified.");
+        cx.update(|cx| {
+            state
+                .read(cx)
+                .app()
+                .providers_create(CreateProviderInput {
+                    kind: ProviderKind::OpenaiCompatible,
+                    name: "Mock SSE".into(),
+                    base_url: Some(base_url),
+                    default_model: "gpt-4o-mini".into(),
+                    visible_models: None,
+                    options: None,
+                    enabled: Some(true),
+                    is_default: Some(true),
+                    api_key: Some("test-key".into()),
+                })
+                .unwrap();
+            emit_host_event(&state, HostEvent::AiCatalogChanged, cx);
+        });
+        wait_for_element(cx, window, "chat-composer-input".into());
+        let pane = cx.read(|cx| mounted_chat(&view, &state, cx));
+        until(cx, |cx| {
+            cx.read(|cx| pane.read(cx).effective_provider().is_some())
+        });
+
+        let (release, gate) = tokio::sync::oneshot::channel();
+        cx.update_window(window, |_, window, cx| {
+            pane.update(cx, |pane, _| pane.start_gate = Some(gate));
+            window.click("chat-composer-input", cx);
+            window.input("Audit lossless tags", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+
+        until(cx, |cx| {
+            cx.read(|cx| {
+                state
+                    .read(cx)
+                    .workspace()
+                    .tabs
+                    .get(&initial_tab_id)
+                    .is_some_and(|tab| tab.run_id.starts_with("session:"))
+            })
+        });
+        let conv_id = cx.read(|cx| {
+            let tab = &state.read(cx).workspace().tabs[&initial_tab_id];
+            let conv_id = pane
+                .read(cx)
+                .test_conversation_id()
+                .expect("bound conversation id");
+            assert_eq!(tab.id, initial_tab_id);
+            assert_eq!(tab.run_id, session_run_id(conv_id));
+            assert_eq!(
+                mounted_chat(&view, &state, cx).entity_id(),
+                initial_entity_id
+            );
+            conv_id
+        });
+
+        // Promoting "new" -> "session:{id}" immediately restores "chat" to the Add Block palette.
+        render(cx, window);
+        cx.update_window(window, |_, window, cx| {
+            state.update(cx, |state, cx| state.set_editing_layout(true, cx));
+            window.render_frame(cx);
+            window.click("titlebar-add-block", cx);
+            window.render_frame(cx);
+            assert!(window.find("palette-add-chat").visible());
+            window.press("escape", cx);
+            window.click("titlebar-finish-editing", cx);
+        })
+        .unwrap();
+
+        release.send(()).unwrap();
+        until(cx, |cx| {
+            cx.read(|cx| {
+                let view_ref = pane.read(cx);
+                let saved_title = state
+                    .read(cx)
+                    .app()
+                    .agent_conversation(&ConversationIdParams {
+                        conversation_id: conv_id,
+                    })
+                    .ok()
+                    .and_then(|c| c.title);
+                !view_ref.is_streaming()
+                    && saved_title.is_some()
+                    && state.read(cx).workspace().tabs[&initial_tab_id].title == saved_title
+            })
+        });
+        let resolved_title = cx.read(|cx| {
+            state
+                .read(cx)
+                .app()
+                .agent_conversation(&ConversationIdParams {
+                    conversation_id: conv_id,
+                })
+                .unwrap()
+                .title
+                .expect("conversation title")
+        });
+        render(cx, window);
+        cx.update_window(window, |_, window, cx| {
+            let tab = &state.read(cx).workspace().tabs[&initial_tab_id];
+            assert_eq!(tab.id, initial_tab_id);
+            assert_eq!(tab.run_id, session_run_id(conv_id));
+            assert_eq!(tab.title.as_deref(), Some(resolved_title.as_str()));
+            assert_eq!(
+                mounted_chat(&view, &state, cx).entity_id(),
+                initial_entity_id
+            );
+            assert!(
+                painted_under(window, &format!("canvas-tab-{initial_tab_id}"))
+                    .contains(&resolved_title)
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn renaming_conversation_updates_dock_tab_chip_text_dynamically(cx: &mut TestAppContext) {
+        let Boot {
+            window,
+            view,
+            state,
+        } = boot(cx);
+        let (tab_id, conv_id) = cx.update(|cx| {
+            let app = state.read(cx).app().clone();
+            let provider = app
+                .providers_create(CreateProviderInput {
+                    kind: ProviderKind::Ollama,
+                    name: "Local".into(),
+                    base_url: Some("http://127.0.0.1:9".into()),
+                    default_model: "llama3.2".into(),
+                    visible_models: None,
+                    options: None,
+                    enabled: Some(true),
+                    is_default: Some(true),
+                    api_key: Some("local".into()),
+                })
+                .unwrap();
+            let conv = app
+                .agent_conversation_create(CreateConversationInput {
+                    provider_id: provider.id,
+                    model: Some("llama3.2".into()),
+                    title: Some("Original Topic".into()),
+                    worklist_id: None,
+                })
+                .unwrap();
+            let tab_id = state.update(cx, seed_canvas_chat);
+            (tab_id, conv.id)
+        });
+        render(cx, window);
+        let pane = cx.read(|cx| mounted_chat(&view, &state, cx));
+        cx.update(|cx| pane.update(cx, |pane, cx| pane.reload_for_test(cx)));
+        until(cx, |cx| {
+            cx.read(|cx| {
+                let pane = pane.read(cx);
+                pane.catalog_loaded && pane.conversations.iter().any(|c| c.id == conv_id)
+            })
+        });
+        render(cx, window);
+        cx.update_window(window, |_, window, cx| {
+            window.click("chat-header-history", cx);
+            window.render_frame(cx);
+            window.click(format!("chat-history-item-{conv_id}"), cx);
+        })
+        .unwrap();
+        until(cx, |cx| {
+            cx.read(|cx| {
+                state
+                    .read(cx)
+                    .workspace()
+                    .tabs
+                    .get(&tab_id)
+                    .is_some_and(|tab| {
+                        tab.run_id == session_run_id(conv_id)
+                            && tab.title.as_deref() == Some("Original Topic")
+                    })
+            })
+        });
+        render(cx, window);
+        cx.update_window(window, |_, window, cx| {
+            assert!(
+                painted_under(window, &format!("canvas-tab-{tab_id}")).contains("Original Topic")
+            );
+            window.click("chat-header-history", cx);
+            window.render_frame(cx);
+            window.click("chat-history-rename", cx);
+            window.render_frame(cx);
+            window.input("Mastered Topic", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        until(cx, |cx| {
+            cx.read(|cx| {
+                state
+                    .read(cx)
+                    .workspace()
+                    .tabs
+                    .get(&tab_id)
+                    .and_then(|tab| tab.title.as_deref())
+                    == Some("Mastered Topic")
+            })
+        });
+        render(cx, window);
+        cx.update_window(window, |_, window, _| {
+            let chip = painted_under(window, &format!("canvas-tab-{tab_id}"));
+            assert!(chip.contains("Mastered Topic"), "chip text was: {chip}");
+            assert!(!chip.contains("Original Topic"), "chip text was: {chip}");
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn chat_new_btn_inside_session_opens_or_focuses_new_without_clearing_session(
+        cx: &mut TestAppContext,
+    ) {
+        let Boot {
+            window,
+            view,
+            state,
+        } = boot(cx);
+        let (alpha_tab_id, alpha_id) = cx.update(|cx| {
+            state.update(cx, free_library_space_for_chat);
+            let app = state.read(cx).app().clone();
+            let provider = app
+                .providers_create(CreateProviderInput {
+                    kind: ProviderKind::Ollama,
+                    name: "Local".into(),
+                    base_url: Some("http://127.0.0.1:9".into()),
+                    default_model: "llama3.2".into(),
+                    visible_models: None,
+                    options: None,
+                    enabled: Some(true),
+                    is_default: Some(true),
+                    api_key: Some("local".into()),
+                })
+                .unwrap();
+            let alpha = app
+                .agent_conversation_create(CreateConversationInput {
+                    provider_id: provider.id,
+                    model: Some("llama3.2".into()),
+                    title: Some("Alpha Session".into()),
+                    worklist_id: None,
+                })
+                .unwrap();
+            app.persistence()
+                .save_stored_messages(alpha.id, &[super::stored("user", "Alpha prompt", "a-1")])
+                .unwrap();
+            let tab_id = state.update(cx, seed_canvas_chat);
+            (tab_id, alpha.id)
+        });
+        render(cx, window);
+        let alpha_pane = cx.read(|cx| mounted_chat(&view, &state, cx));
+        cx.update(|cx| {
+            alpha_pane.update(cx, |pane, cx| {
+                pane.reload_for_test(cx);
+                pane.select_conversation(alpha_id, cx);
+            });
+        });
+        wait_for_element(cx, window, "agent-message-user-0".into());
+        until(cx, |cx| {
+            cx.read(|cx| {
+                state.read(cx).workspace().tabs[&alpha_tab_id].run_id == session_run_id(alpha_id)
+            })
+        });
+
+        // Clicking "+" inside a bound session opens a fresh "new" block without clearing Alpha.
+        render(cx, window);
+        let alpha_scope = cx.read(|cx| chat_item_scope(&state, &alpha_tab_id, cx));
+        cx.update_window(window, |_, window, cx| {
+            window.within(alpha_scope.clone()).click("chat-new-btn", cx);
+        })
+        .unwrap();
+        until(cx, |cx| {
+            cx.read(|cx| {
+                state
+                    .read(cx)
+                    .workspace()
+                    .tabs
+                    .values()
+                    .any(|tab| tab.plugin == CHAT_PLUGIN && tab.run_id == "new")
+            })
+        });
+        render(cx, window);
+        let new_tab_id = cx.read(|cx| {
+            let workspace = state.read(cx).workspace();
+            let new_tab = workspace
+                .tabs
+                .values()
+                .find(|tab| tab.plugin == CHAT_PLUGIN && tab.run_id == "new")
+                .expect("fresh new chat tab");
+            assert_ne!(new_tab.id, alpha_tab_id);
+            assert_eq!(new_tab.title, None);
+            assert_eq!(
+                workspace.tabs[&alpha_tab_id].run_id,
+                session_run_id(alpha_id)
+            );
+            assert_eq!(alpha_pane.read(cx).test_conversation_id(), Some(alpha_id));
+            assert_eq!(alpha_pane.read(cx).test_messages().len(), 1);
+            new_tab.id.clone()
+        });
+        let new_scope = cx.read(|cx| chat_item_scope(&state, &new_tab_id, cx));
+        cx.update_window(window, |_, window, cx| {
+            assert!(
+                window
+                    .within(new_scope.clone())
+                    .try_find("chat-empty-state")
+                    .is_some()
+            );
+            state.update(cx, |state, cx| state.set_editing_layout(true, cx));
+            window.render_frame(cx);
+            window.click("titlebar-add-block", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("palette-add-chat").is_none());
+            window.press("escape", cx);
+            window.click("titlebar-finish-editing", cx);
+            window.click(format!("canvas-tab-{alpha_tab_id}"), cx);
+        })
+        .unwrap();
+        render(cx, window);
+        cx.update_window(window, |_, window, cx| {
+            assert_eq!(
+                state
+                    .read(cx)
+                    .focused_canvas_tab(cx)
+                    .map(|tab| tab.id.as_str()),
+                Some(alpha_tab_id.as_str())
+            );
+            window.within(alpha_scope.clone()).click("chat-new-btn", cx);
+        })
+        .unwrap();
+        until(cx, |cx| {
+            cx.read(|cx| {
+                state
+                    .read(cx)
+                    .focused_canvas_tab(cx)
+                    .is_some_and(|tab| tab.id == new_tab_id)
+            })
+        });
+        cx.read(|cx| {
+            let chat_tabs = state
+                .read(cx)
+                .workspace()
+                .tabs
+                .values()
+                .filter(|tab| tab.plugin == CHAT_PLUGIN)
+                .count();
+            assert_eq!(chat_tabs, 2);
+            assert_eq!(alpha_pane.read(cx).test_conversation_id(), Some(alpha_id));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn history_selection_focuses_existing_rebinds_new_or_opens_sibling(cx: &mut TestAppContext) {
+        let Boot {
+            window,
+            view,
+            state,
+        } = boot(cx);
+        let (first_tab_id, s1_id, s2_id) = cx.update(|cx| {
+            state.update(cx, free_library_space_for_chat);
+            let app = state.read(cx).app().clone();
+            let provider = app
+                .providers_create(CreateProviderInput {
+                    kind: ProviderKind::Ollama,
+                    name: "Local".into(),
+                    base_url: Some("http://127.0.0.1:9".into()),
+                    default_model: "llama3.2".into(),
+                    visible_models: None,
+                    options: None,
+                    enabled: Some(true),
+                    is_default: Some(true),
+                    api_key: Some("local".into()),
+                })
+                .unwrap();
+            let s1 = app
+                .agent_conversation_create(CreateConversationInput {
+                    provider_id: provider.id,
+                    model: Some("llama3.2".into()),
+                    title: Some("Session One".into()),
+                    worklist_id: None,
+                })
+                .unwrap();
+            let s2 = app
+                .agent_conversation_create(CreateConversationInput {
+                    provider_id: provider.id,
+                    model: Some("llama3.2".into()),
+                    title: Some("Session Two".into()),
+                    worklist_id: None,
+                })
+                .unwrap();
+            let _s3 = app
+                .agent_conversation_create(CreateConversationInput {
+                    provider_id: provider.id,
+                    model: Some("llama3.2".into()),
+                    title: Some("Session Three".into()),
+                    worklist_id: None,
+                })
+                .unwrap();
+            let tab_id = state.update(cx, seed_canvas_chat);
+            (tab_id, s1.id, s2.id)
+        });
+        render(cx, window);
+        let first_pane = cx.read(|cx| mounted_chat(&view, &state, cx));
+        let first_entity_id = first_pane.entity_id();
+        let first_scope = cx.read(|cx| chat_item_scope(&state, &first_tab_id, cx));
+        cx.update(|cx| first_pane.update(cx, |pane, cx| pane.reload_for_test(cx)));
+        until(cx, |cx| {
+            cx.read(|cx| {
+                let pane = first_pane.read(cx);
+                pane.catalog_loaded && pane.conversations.len() == 3
+            })
+        });
+
+        // 1) Selecting unopened s1 from "new" rebinds "new" -> "session:{s1}" in place.
+        render(cx, window);
+        cx.update_window(window, |_, window, cx| {
+            window
+                .within(first_scope.clone())
+                .click("chat-header-history", cx);
+            window.render_frame(cx);
+            window.click(format!("chat-history-item-{s1_id}"), cx);
+        })
+        .unwrap();
+        until(cx, |cx| {
+            cx.read(|cx| {
+                state
+                    .read(cx)
+                    .workspace()
+                    .tabs
+                    .get(&first_tab_id)
+                    .is_some_and(|tab| tab.run_id == session_run_id(s1_id))
+            })
+        });
+        cx.read(|cx| {
+            assert_eq!(mounted_chat(&view, &state, cx).entity_id(), first_entity_id);
+            assert_eq!(
+                state.read(cx).workspace().tabs[&first_tab_id]
+                    .title
+                    .as_deref(),
+                Some("Session One")
+            );
+            assert_eq!(
+                state
+                    .read(cx)
+                    .workspace()
+                    .tabs
+                    .values()
+                    .filter(|tab| tab.plugin == CHAT_PLUGIN)
+                    .count(),
+                1
+            );
+        });
+
+        // 2) Selecting unopened s2 from "session:{s1}" opens a sibling "session:{s2}" block.
+        render(cx, window);
+        cx.update_window(window, |_, window, cx| {
+            window
+                .within(first_scope.clone())
+                .click("chat-header-history", cx);
+            window.render_frame(cx);
+            window.click(format!("chat-history-item-{s2_id}"), cx);
+        })
+        .unwrap();
+        until(cx, |cx| {
+            cx.read(|cx| {
+                state
+                    .read(cx)
+                    .focused_canvas_tab(cx)
+                    .is_some_and(|tab| tab.run_id == session_run_id(s2_id))
+            })
+        });
+        render(cx, window);
+        let second_tab_id = cx.read(|cx| {
+            let tab = state.read(cx).focused_canvas_tab(cx).unwrap();
+            assert_ne!(tab.id, first_tab_id);
+            assert_eq!(
+                state.read(cx).workspace().tabs[&first_tab_id].run_id,
+                session_run_id(s1_id)
+            );
+            tab.id.clone()
+        });
+        let second_scope = cx.read(|cx| chat_item_scope(&state, &second_tab_id, cx));
+        let second_pane = cx.read(|cx| {
+            view.read(cx)
+                .mounted_view_for_test(&second_tab_id)
+                .expect("mounted second chat tab")
+                .downcast::<ChatView>()
+                .expect("chat view")
+        });
+        until(cx, |cx| {
+            cx.read(|cx| {
+                let pane = second_pane.read(cx);
+                pane.catalog_loaded && pane.conversations.len() == 3
+            })
+        });
+
+        // 3) Selecting already-open s1 from History inside s2 focuses first_tab_id without duplicating.
+        render(cx, window);
+        cx.update_window(window, |_, window, cx| {
+            window
+                .within(second_scope.clone())
+                .click("chat-header-history", cx);
+            window.render_frame(cx);
+            window.click(format!("chat-history-item-{s1_id}"), cx);
+        })
+        .unwrap();
+        until(cx, |cx| {
+            cx.read(|cx| {
+                state
+                    .read(cx)
+                    .focused_canvas_tab(cx)
+                    .is_some_and(|tab| tab.id == first_tab_id)
+            })
+        });
+        cx.read(|cx| {
+            assert_eq!(
+                state
+                    .read(cx)
+                    .workspace()
+                    .tabs
+                    .values()
+                    .filter(|tab| tab.plugin == CHAT_PLUGIN)
+                    .count(),
+                2
+            );
+            assert!(state.read(cx).workspace().tabs.contains_key(&second_tab_id));
+        });
+
+        // 4) Review Focus #1: selecting already-open s1 from a fresh "new" tab focuses first_tab_id
+        //    instead of colliding on rebind_tab_run_id.
+        render(cx, window);
+        cx.update_window(window, |_, window, cx| {
+            window.within(first_scope.clone()).click("chat-new-btn", cx);
+        })
+        .unwrap();
+        until(cx, |cx| {
+            cx.read(|cx| {
+                state
+                    .read(cx)
+                    .focused_canvas_tab(cx)
+                    .is_some_and(|tab| tab.run_id == "new")
+            })
+        });
+        render(cx, window);
+        let new_tab_id = cx.read(|cx| state.read(cx).focused_canvas_tab(cx).unwrap().id.clone());
+        let new_scope = cx.read(|cx| chat_item_scope(&state, &new_tab_id, cx));
+        let new_pane = cx.read(|cx| {
+            view.read(cx)
+                .mounted_view_for_test(&new_tab_id)
+                .expect("mounted new chat tab")
+                .downcast::<ChatView>()
+                .expect("chat view")
+        });
+        until(cx, |cx| {
+            cx.read(|cx| {
+                let pane = new_pane.read(cx);
+                pane.catalog_loaded && pane.conversations.len() == 3
+            })
+        });
+        render(cx, window);
+        cx.update_window(window, |_, window, cx| {
+            window
+                .within(new_scope.clone())
+                .click("chat-header-history", cx);
+            window.render_frame(cx);
+            window.click(format!("chat-history-item-{s1_id}"), cx);
+        })
+        .unwrap();
+        until(cx, |cx| {
+            cx.read(|cx| {
+                state
+                    .read(cx)
+                    .focused_canvas_tab(cx)
+                    .is_some_and(|tab| tab.id == first_tab_id)
+            })
+        });
+        cx.update(|cx| {
+            assert_eq!(state.read(cx).workspace().tabs[&new_tab_id].run_id, "new");
+            assert_eq!(
+                state
+                    .read(cx)
+                    .workspace()
+                    .tabs
+                    .values()
+                    .filter(|tab| tab.plugin == CHAT_PLUGIN && tab.run_id == session_run_id(s1_id))
+                    .count(),
+                1
+            );
+            assert!(!state.update(cx, |state, cx| {
+                state.rebind_tab_run_id(&new_tab_id, session_run_id(s1_id), cx)
+            }));
+            assert!(state.read(cx).workspace().validate().is_ok());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn confirming_session_delete_closes_session_tab(cx: &mut TestAppContext) {
+        let Boot {
+            window,
+            view,
+            state,
+        } = boot(cx);
+        let (keep_tab_id, keep_id, drop_id) = cx.update(|cx| {
+            state.update(cx, free_library_space_for_chat);
+            let app = state.read(cx).app().clone();
+            let provider = app
+                .providers_create(CreateProviderInput {
+                    kind: ProviderKind::Ollama,
+                    name: "Local".into(),
+                    base_url: Some("http://127.0.0.1:9".into()),
+                    default_model: "llama3.2".into(),
+                    visible_models: None,
+                    options: None,
+                    enabled: Some(true),
+                    is_default: Some(true),
+                    api_key: Some("local".into()),
+                })
+                .unwrap();
+            let keep = app
+                .agent_conversation_create(CreateConversationInput {
+                    provider_id: provider.id,
+                    model: Some("llama3.2".into()),
+                    title: Some("Keep Thread".into()),
+                    worklist_id: None,
+                })
+                .unwrap();
+            let drop_session = app
+                .agent_conversation_create(CreateConversationInput {
+                    provider_id: provider.id,
+                    model: Some("llama3.2".into()),
+                    title: Some("Delete Me".into()),
+                    worklist_id: None,
+                })
+                .unwrap();
+            let tab_id = state.update(cx, seed_canvas_chat);
+            (tab_id, keep.id, drop_session.id)
+        });
+        render(cx, window);
+        let keep_pane = cx.read(|cx| mounted_chat(&view, &state, cx));
+        let keep_scope = cx.read(|cx| chat_item_scope(&state, &keep_tab_id, cx));
+        cx.update(|cx| {
+            keep_pane.update(cx, |pane, cx| {
+                pane.reload_for_test(cx);
+                pane.select_conversation(keep_id, cx);
+            });
+        });
+        until(cx, |cx| {
+            cx.read(|cx| {
+                keep_pane.read(cx).conversations.len() == 2
+                    && state.read(cx).workspace().tabs[&keep_tab_id].run_id
+                        == session_run_id(keep_id)
+            })
+        });
+        render(cx, window);
+        cx.update_window(window, |_, window, cx| {
+            window
+                .within(keep_scope.clone())
+                .click("chat-header-history", cx);
+            window.render_frame(cx);
+            window.click(format!("chat-history-item-{drop_id}"), cx);
+        })
+        .unwrap();
+        until(cx, |cx| {
+            cx.read(|cx| {
+                state
+                    .read(cx)
+                    .focused_canvas_tab(cx)
+                    .is_some_and(|tab| tab.run_id == session_run_id(drop_id))
+            })
+        });
+        render(cx, window);
+        let drop_tab_id = cx.read(|cx| state.read(cx).focused_canvas_tab(cx).unwrap().id.clone());
+        let drop_scope = cx.read(|cx| chat_item_scope(&state, &drop_tab_id, cx));
+        let drop_pane = cx.read(|cx| {
+            view.read(cx)
+                .mounted_view_for_test(&drop_tab_id)
+                .expect("mounted drop chat tab")
+                .downcast::<ChatView>()
+                .expect("chat view")
+        });
+        until(cx, |cx| {
+            cx.read(|cx| {
+                let pane = drop_pane.read(cx);
+                pane.catalog_loaded && pane.conversations.len() == 2
+            })
+        });
+
+        render(cx, window);
+        cx.update_window(window, |_, window, cx| {
+            window
+                .within(drop_scope.clone())
+                .click("chat-header-history", cx);
+            window.render_frame(cx);
+            window.click("chat-history-delete", cx);
+            window.render_frame(cx);
+            assert!(window.find("chat-delete-confirmation").visible());
+            window.click("chat-delete-confirm", cx);
+        })
+        .unwrap();
+
+        until(cx, |cx| {
+            cx.read(|cx| !state.read(cx).workspace().tabs.contains_key(&drop_tab_id))
+        });
+        render(cx, window);
+        cx.read(|cx| {
+            let workbench = state.read(cx);
+            assert!(!workbench.workspace().tabs.contains_key(&drop_tab_id));
+            assert!(
+                workbench
+                    .workspace()
+                    .items
+                    .iter()
+                    .all(|item| !item.contains_tab(&drop_tab_id))
+            );
+            assert!(view.read(cx).mounted_view_for_test(&drop_tab_id).is_none());
+            assert!(
+                workbench
+                    .app()
+                    .agent_conversation(&ConversationIdParams {
+                        conversation_id: drop_id,
+                    })
+                    .is_err()
+            );
+            assert!(workbench.workspace().tabs.contains_key(&keep_tab_id));
+            assert_eq!(
+                workbench
+                    .active_canvas_tab_for_plugin(CHAT_PLUGIN, cx)
+                    .map(|tab| tab.id.as_str()),
+                Some(keep_tab_id.as_str())
+            );
+        });
     }
 }

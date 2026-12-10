@@ -1,0 +1,30 @@
+[package]
+name = "rv-plugin-player"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+description = "Audio playback controls and transport card plugin for Reelvox."
+
+[features]
+test-support = []
+
+[dependencies]
+gpui-kit = { workspace = true }
+rv-app = { workspace = true }
+rv-audio = { workspace = true }
+rv-core = { workspace = true }
+rv-i18n = { workspace = true }
+rv-plugin-api = { workspace = true }
+rv-ui-kit = { workspace = true }
+
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }
+rv-ui-kit = { workspace = true, features = ["test-support"] }
+rv-app = { workspace = true, features = ["test-support"] }
+tempfile = { workspace = true }
+tokio = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,7 +1,6 @@
 ---
 name: library-health-check
 description: "Read-only audit of the music library: track/format totals, missing tags, missing covers, unreadable/missing files, low bitrates, and artist spelling variants, ranked with sample track IDs. Trigger phrases: health check, check my library, what is missing, library report, audit my music, how bad is my library, 检查音乐库, 库体检, 哪里需要整理, 缺什么标签."
-license: CC0-1.0
 metadata:
   owner: reelvox
   version: "2"

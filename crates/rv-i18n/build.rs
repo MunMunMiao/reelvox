@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const AREAS: &[&str] = &["shell", "player", "library", "settings"];
+const AREAS: &[&str] = &["shell", "settings"];
 const LOCALES: &[&str] = &[
     "en-US",
     "zh-Hans",

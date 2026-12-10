@@ -160,6 +160,14 @@ impl ChatView {
             .unwrap_or(&provider.default_model)
     }
 
+    pub(super) fn resolve_session_title(&self, title: Option<&str>, cx: &gpui_kit::App) -> String {
+        title
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.t(cx, "agent.tab.defaultTitle"))
+    }
+
     #[cfg_attr(
         not(feature = "test-support"),
         expect(unreachable_pub, reason = "Exposed to chat integration tests")
@@ -183,13 +191,21 @@ impl ChatView {
         window: &Window,
         cx: &gpui_kit::App,
     ) -> f32 {
-        let size = self
-            .tab_id
-            .as_deref()
-            .map_or(window.viewport_size(), |tab_id| {
-                self.host.services().pane_size(tab_id, window, cx)
-            });
-        (size.width.as_f32() - horizontal_inset).clamp(140.0, desired)
+        let width = self
+            .pane_width
+            .get()
+            .filter(|w| *w > 1.0)
+            .or_else(|| {
+                self.tab_id.as_deref().map(|tab_id| {
+                    self.host
+                        .services()
+                        .pane_size(tab_id, window, cx)
+                        .width
+                        .as_f32()
+                })
+            })
+            .unwrap_or_else(|| window.viewport_size().width.as_f32());
+        (width - horizontal_inset).clamp(140.0, desired)
     }
 
     #[cfg_attr(
@@ -333,11 +349,5 @@ impl ChatView {
                         other.source == rv_core::SkillSourceKind::User && other.name == skill.name
                     }))
         })
-    }
-
-    pub(crate) fn is_in_popout(&self, cx: &Context<Self>) -> bool {
-        self.tab_id
-            .as_deref()
-            .is_some_and(|id| self.host.services().tab_is_popped_out(id, cx))
     }
 }

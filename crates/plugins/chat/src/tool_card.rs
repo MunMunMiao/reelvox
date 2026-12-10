@@ -4,7 +4,7 @@ use super::message_parts::{ToolCallState, ToolStatus, format_json_text, resolve_
 use gpui_kit::base::{LogicalStyledExt, SelectableText, TestSupportExt, TestTextExt};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, Entity, Hsla, IntoElement, SharedString, StyleRefinement, div};
-use rv_ui_kit::components::{Disclosure, DisclosureChevron};
+use rv_ui_kit::components::{Disclosure, DisclosureChevron, SurfaceCard};
 use rv_ui_kit::theme::metrics;
 use rv_ui_kit::theme::mono_font_family;
 
@@ -69,15 +69,13 @@ pub(super) fn render_tool_row(
             )
         });
     let view = pane_entity.clone();
-    Disclosure::new(card_id, toggle_id, theme)
+    let body_entity = pane_entity.clone();
+    let body_call = call.clone();
+    let disclosure = Disclosure::new(card_id, toggle_id, theme)
         .open(open)
         .chevron(DisclosureChevron::Trailing)
         .aria_label(label)
         .aria_description(status)
-        .bg(theme.bg_subtle)
-        .border_1()
-        .border_color(theme.border)
-        .rounded(metrics::RADIUS_MD)
         .trigger_style(
             StyleRefinement::default()
                 .min_h(metrics::CONTROL_H_MD)
@@ -89,7 +87,13 @@ pub(super) fn render_tool_row(
         .on_toggle(move |_, _, cx| {
             view.update(cx, |pane, cx| pane.toggle_tool_row(&call_id, cx));
         })
-        .when(open, |this| this.content(json_details(pane, call, cx)))
+        .content_fn(move |_, cx| {
+            let pane = body_entity.read(cx);
+            json_details(pane, &body_call, cx)
+        });
+    SurfaceCard::subtle(theme)
+        .id(format!("tool-card-shell-{}", call.id))
+        .child(disclosure)
         .into_any_element()
 }
 

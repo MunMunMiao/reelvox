@@ -1,15 +1,42 @@
 //! Persisted application settings and partial patches.
 
 use crate::columns::CORE_COLUMN_IDS;
-use crate::ids::{ColumnId, LogLevel, PlaybackMode, SettingsKey, ThemePreference};
+use crate::ids::{
+    ColorThemeId, ColumnId, LogLevel, PlaybackMode, SettingsKey, ThemePreference, UiFontSize,
+};
 use crate::locale::Locale;
 use crate::workspace::WorkspaceState;
+use serde::de::IntoDeserializer;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
+
+fn deserialize_columns<'de, D>(deserializer: D) -> Result<Vec<ColumnId>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = Vec::<String>::deserialize(deserializer)?;
+    let had_legacy_health = raw.iter().any(|key| key == "health");
+    let mut columns = Vec::with_capacity(raw.len());
+    for key in raw {
+        if key == "health" {
+            continue;
+        }
+        let column = ColumnId::deserialize(
+            IntoDeserializer::<serde::de::value::Error>::into_deserializer(key),
+        )
+        .map_err(serde::de::Error::custom)?;
+        columns.push(column);
+    }
+    if columns.is_empty() && had_legacy_health {
+        columns = CORE_COLUMN_IDS.to_vec();
+    }
+    Ok(columns)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LibrarySettings {
+    #[serde(deserialize_with = "deserialize_columns")]
     pub columns: Vec<ColumnId>,
     pub column_widths: BTreeMap<String, i64>,
     #[serde(default)]
@@ -46,6 +73,9 @@ pub struct DiagnosticSettings {
 pub struct AppSettings {
     pub locale: Locale,
     pub theme: ThemePreference,
+    pub color_theme: ColorThemeId,
+    #[serde(default)]
+    pub ui_font_size: UiFontSize,
     pub library: LibrarySettings,
     pub playback: PlaybackSettings,
     pub startup: StartupSettings,
@@ -59,6 +89,8 @@ impl Default for AppSettings {
         Self {
             locale: Locale::EnUs,
             theme: ThemePreference::System,
+            color_theme: ColorThemeId::StudioStone,
+            ui_font_size: UiFontSize::Default,
             library: LibrarySettings {
                 columns: CORE_COLUMN_IDS.to_vec(),
                 column_widths: BTreeMap::new(),
@@ -127,6 +159,18 @@ pub struct SettingsPatch {
         deserialize_with = "deserialize_optional_field"
     )]
     pub theme: Option<Option<ThemePreference>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_field"
+    )]
+    pub color_theme: Option<Option<ColorThemeId>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_field"
+    )]
+    pub ui_font_size: Option<Option<UiFontSize>>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

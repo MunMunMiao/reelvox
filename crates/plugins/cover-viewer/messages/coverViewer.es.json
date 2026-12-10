@@ -2,10 +2,12 @@
   "$schema": "https://inlang.com/schema/inlang-message-format",
   "coverViewer.command.open": "Abrir visor de portadas",
   "coverViewer.empty": "Sin portada",
+  "coverViewer.live.name": "Portada en vivo",
   "coverViewer.loading": "Cargando portada…",
   "coverViewer.menu.view": "Ver portada",
   "coverViewer.name": "Visor de portadas",
   "coverViewer.tab.count": "{count} pistas",
   "coverViewer.tab.following": "♪ Portada",
+  "coverViewer.track.name": "Visor de portadas",
   "coverViewer.untitled": "Sin título"
 }

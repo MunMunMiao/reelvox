@@ -47,6 +47,10 @@ impl ButtonCopy {
 }
 
 /// Inline "Are you sure? Confirm / Cancel" control. See the [module docs](self).
+///
+/// `gpui-kit 0.11.0` exposes no in-place arming control: `Dialog`/`AlertDialog` are modal
+/// overlays, so this two-step trigger, armed `Role::Group`, Cancel-first focus and
+/// caller-owned focus restore are composed from `MonoButton` plus the shell tokens.
 #[derive(IntoElement)]
 pub struct InlineConfirm {
     id: SharedString,
@@ -327,7 +331,7 @@ mod tests {
     use gpui_kit::base::test_support::texts;
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{Context, Render, TestAppContext, px, size};
-    use rv_core::{Locale, ThemePreference};
+    use rv_core::{ColorThemeId, Locale, ThemePreference, UiFontSize};
     use std::cell::Cell;
 
     #[derive(Default)]
@@ -383,30 +387,27 @@ mod tests {
 
     fn open(cx: &mut TestAppContext, locale: Locale) -> (gpui_kit::AnyWindowHandle, Rc<Counts>) {
         let counts = Rc::new(Counts::default());
-        let theme = MonoTheme::resolve(ThemePreference::Dark, true);
-        let (window, _) = cx.update(|cx| {
+        let theme = MonoTheme::resolve(ColorThemeId::StudioStone, ThemePreference::Dark, true);
+        cx.update(|cx| {
             gpui_kit::init(cx);
-            apply_theme_to_gpui(ThemePreference::Dark, locale, true, cx);
-            gpui_kit::open_window(
-                gpui_kit::WindowOptions {
-                    window_bounds: Some(gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds::new(
-                        gpui_kit::Point::default(),
-                        size(px(420.), px(200.)),
-                    ))),
-                    ..Default::default()
-                },
+            apply_theme_to_gpui(
+                ColorThemeId::StudioStone,
+                ThemePreference::Dark,
+                locale,
+                true,
+                UiFontSize::Default,
                 cx,
-                |_, cx| {
-                    cx.new(|cx| ConfirmHarness {
-                        armed: false,
-                        focus: cx.focus_handle(),
-                        counts: Rc::clone(&counts),
-                        theme,
-                    })
-                },
-            )
-            .expect("open inline confirm window")
+            );
         });
+        let (window, _) =
+            crate::test_support::open_test_window(cx, Some(size(px(420.), px(200.))), |_, cx| {
+                cx.new(|cx| ConfirmHarness {
+                    armed: false,
+                    focus: cx.focus_handle(),
+                    counts: Rc::clone(&counts),
+                    theme,
+                })
+            });
         (window, counts)
     }
 

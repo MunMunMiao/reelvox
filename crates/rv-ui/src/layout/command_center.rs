@@ -1,11 +1,11 @@
 //! Command palette. Search mode quick-finds tracks; `>` runs commands.
 
 use crate::plugins::{PluginRegistry, tab_icon};
-use crate::state::{CommandCenterMode, Modal, SettingsTab, WorkbenchState, localized_tab_title};
+use crate::state::{CommandCenterMode, Modal, SettingsTab, WorkbenchState};
 use gpui_kit::Focusable;
 use gpui_kit::assets::IconName;
-use gpui_kit::base::{Disableable, LogicalStyledExt, TestSupportExt, TestTextExt};
-use gpui_kit::component::command::{Command, CommandGroup, CommandItem, CommandState};
+use gpui_kit::base::{LogicalStyledExt, TestSupportExt};
+use gpui_kit::component::command::CommandState;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme as _, Icon};
 use gpui_kit::prelude::*;
@@ -13,17 +13,20 @@ use gpui_kit::{
     App, Context, Entity, IntoElement, KeyBinding, NoAction, ParentElement, Render, SharedString,
     Styled, Subscription, Window, div, px,
 };
-use rv_core::{LibraryQuery, MenuAction, TrackRow};
+use rv_core::{LibraryQuery, LibraryView, MenuAction, TrackRow};
 use rv_plugin_api::PluginCategory;
 use rv_ui_kit::components::MonoKbd;
-use rv_ui_kit::components::{AlertBanner, AlertTone, EmptyDensity, EmptyState, ModalDialog};
+use rv_ui_kit::components::{
+    AlertBanner, AlertTone, EmptyDensity, EmptyState, ModalDialog, MonoCommand, MonoCommandGroup,
+    MonoCommandItem,
+};
 use rv_ui_kit::components::{MonoButton, MonoButtonSize, MonoButtonVariant};
 use rv_ui_kit::components::{MonoInput, MonoInputSize};
 use rv_ui_kit::theme::metrics;
 use rv_ui_kit::theme::tabular_font_features;
 
 /// Command palette geometry: search row, result list and whole-dialog height caps.
-const SEARCH_ROW_H: gpui_kit::Pixels = px(48.);
+const SEARCH_ROW_H: gpui_kit::Rems = gpui_kit::rems(48. / rv_core::REM_BASE_PX);
 const RESULTS_MAX_H: gpui_kit::Pixels = px(360.);
 const PALETTE_MAX_H: gpui_kit::Pixels = px(480.);
 
@@ -31,7 +34,7 @@ const PALETTE_MAX_H: gpui_kit::Pixels = px(480.);
 pub struct CommandCenter {
     state: Entity<WorkbenchState>,
     input: Entity<InputState>,
-    search_key: Option<(i64, String, u64)>,
+    search_key: Option<(Option<i64>, String, u64)>,
     search_generation: u64,
     track_results: Option<Result<Vec<TrackRow>, rv_core::RpcErrorPayload>>,
     #[cfg(test)]
@@ -114,8 +117,7 @@ impl Render for CommandCenter {
                 "command-center-covered"
             };
             return div()
-                .id(closed_id)
-                .test_support()
+                .child(div().id(closed_id).test_support())
                 .child(ModalDialog::new("command-center-popover", theme).open(false))
                 .into_any_element();
         }
@@ -170,7 +172,7 @@ impl Render for CommandCenter {
             .and_then(|result| result.as_ref().err())
             .map(ToString::to_string);
         let has_error = error.is_some();
-        let mut command = Command::new(&self.command)
+        let mut command = MonoCommand::new(&self.command)
             .searchable(false)
             .filterable(false)
             .bordered(false)
@@ -303,19 +305,14 @@ impl Render for CommandCenter {
                     .collect::<Vec<_>>(),
             );
             command = command.group(
-                CommandGroup::new()
+                MonoCommandGroup::new()
                     .label(entries[0].group.to_uppercase())
                     .items(entries.iter().cloned().map(|entry| {
-                        CommandItem::new()
-                            .label(entry.label.clone())
+                        MonoCommandItem::new(entry.id.clone(), entry.label.clone())
                             .keywords(entry.keywords.clone())
                             .disabled(entry.disabled)
                             .child(move |_, cx| {
                                 div()
-                                    .id(entry.id.clone())
-                                    .test_support()
-                                    .aria_label(entry.label.clone())
-                                    .test_text(entry.label.clone())
                                     .flex_1()
                                     .min_w(px(0.))
                                     .flex_row_dir(cx)
@@ -340,16 +337,13 @@ impl Render for CommandCenter {
                                         if matches!(
                                             entry.kind,
                                             EntryKind::Menu(_) | EntryKind::PluginCommand { .. }
-                                        ) {
-                                            MonoKbd::new(
-                                                gpui_kit::Keystroke::parse_with_os(
-                                                    &hint,
-                                                    cx.platform_info().os,
-                                                )
-                                                .expect("command shortcut"),
-                                                theme,
+                                        ) && let Ok(keystroke) =
+                                            gpui_kit::Keystroke::parse_with_os(
+                                                &hint,
+                                                cx.platform_info().os,
                                             )
-                                            .into_any_element()
+                                        {
+                                            MonoKbd::new(keystroke, theme).into_any_element()
                                         } else {
                                             div()
                                                 .flex_shrink_0()
@@ -383,6 +377,7 @@ impl Render for CommandCenter {
             .width(px(width))
             .max_width(px(width))
             .max_height(PALETTE_MAX_H)
+            .radius(rv_core::RADIUS_2XL)
             .p_0()
             .gap_0()
             .overflow_hidden()
@@ -400,12 +395,15 @@ impl Render for CommandCenter {
                     .child(command),
             );
         div()
-            .id("command-center-backdrop")
-            .test_support()
-            .absolute()
-            .bottom(metrics::SPACE_2)
-            .left(metrics::SPACE_2)
-            .size(metrics::ICON_SIZE_2XS)
+            .child(
+                div()
+                    .id("command-center-backdrop")
+                    .test_support()
+                    .absolute()
+                    .bottom(metrics::SPACE_2)
+                    .left(metrics::SPACE_2)
+                    .size(metrics::ICON_SIZE_2XS),
+            )
             .child(modal)
             .into_any_element()
     }
@@ -430,7 +428,12 @@ impl CommandCenter {
         let gate = self.next_search_gate.take();
         let task = cx.background_spawn(async move {
             app.query_tracks(&LibraryQuery {
-                worklist_id: Some(worklist),
+                view: if worklist.is_some() {
+                    None
+                } else {
+                    Some(LibraryView::All)
+                },
+                worklist_id: worklist,
                 text: Some(text),
                 limit: Some(8),
                 ..LibraryQuery::default()
@@ -471,11 +474,23 @@ fn run_kind(kind: &EntryKind, state: &Entity<WorkbenchState>, cx: &mut App) {
         match kind {
             EntryKind::Worklist(id) => state.select_worklist(*id, cx),
             EntryKind::Track(id) => {
-                let worklist = state.active_worklist_id();
-                state.locate_track(*id, worklist, cx);
+                let worklist_id = state.active_worklist_id();
+                let queue_query = LibraryQuery {
+                    view: if worklist_id.is_some() {
+                        None
+                    } else {
+                        Some(LibraryView::All)
+                    },
+                    worklist_id,
+                    ..LibraryQuery::default()
+                };
+                state.play_or_toggle_track(*id, Some(queue_query), cx);
             }
             EntryKind::Menu(action) => state.apply_menu_action(*action, cx),
             EntryKind::Settings(tab) => state.open_settings(*tab, cx),
+            EntryKind::OpenPlugin(entry_id) => {
+                let _ = state.focus_or_place_canvas_entry(entry_id, cx);
+            }
             EntryKind::PluginCommand { plugin, command } => {
                 state.run_plugin_command(plugin, command, state.selection_invocation(), None, cx);
             }
@@ -491,6 +506,7 @@ enum EntryKind {
     Track(i64),
     Menu(MenuAction),
     Settings(SettingsTab),
+    OpenPlugin(&'static str),
     PluginCommand {
         plugin: &'static str,
         command: &'static str,
@@ -510,15 +526,19 @@ struct Entry {
     disabled: bool,
 }
 
-fn track_search_key(state: &WorkbenchState) -> Option<(i64, String, u64)> {
+fn track_search_key(state: &WorkbenchState) -> Option<(Option<i64>, String, u64)> {
     if !state.command_center_open() || !state.allows_modal(Modal::CommandCenter) {
         return None;
     }
     let text = state.command_center_query().trim();
-    state
-        .active_worklist_id()
-        .filter(|_| !text.is_empty() && state.command_center_mode() == CommandCenterMode::Search)
-        .map(|id| (id, text.to_owned(), state.library_revision()))
+    if text.is_empty() || state.command_center_mode() != CommandCenterMode::Search {
+        return None;
+    }
+    Some((
+        state.active_worklist_id(),
+        text.to_owned(),
+        state.library_revision(),
+    ))
 }
 
 fn palette_entries(state: &WorkbenchState, tracks: &[TrackRow], cx: &App) -> Vec<Entry> {
@@ -596,12 +616,15 @@ fn palette_entries(state: &WorkbenchState, tracks: &[TrackRow], cx: &App) -> Vec
         }
     }
     let tab_group = state.t("shell.dock.allTabs");
-    let mut tabs = state.workspace().tabs.values().collect::<Vec<_>>();
-    tabs.sort_by(|left, right| {
-        localized_tab_title(state, left, cx).cmp(&localized_tab_title(state, right, cx))
-    });
+    let mut tabs = state
+        .workspace()
+        .tabs
+        .values()
+        .chain(state.tool_windows().values().map(|tw| &tw.tab))
+        .collect::<Vec<_>>();
+    tabs.sort_by_key(|left| state.tab_title(left, cx));
     for tab in tabs {
-        let label = localized_tab_title(state, tab, cx);
+        let label = state.tab_title(tab, cx);
         if needle.is_empty() || label.to_lowercase().contains(&needle) {
             let id = tab.id.clone();
             items.push(Entry {
@@ -705,18 +728,45 @@ fn command_rows(state: &WorkbenchState, cx: &App) -> Vec<CommandRow> {
         }
     };
     let registry = PluginRegistry::global(cx);
-    let (mut rows, panel_commands): (Vec<_>, Vec<_>) = registry
+    let selected_len = state.selected_track_ids().len();
+    let group_for = |category| match category {
+        PluginCategory::Edit | PluginCategory::Tool => &worklists,
+        PluginCategory::View | PluginCategory::Analyze | PluginCategory::Ai => &panels,
+    };
+    let launcher_rows = registry.all_launchers().into_iter().filter_map(|entry| {
+        let manifest = entry.manifest();
+        let launcher = manifest.launcher.as_ref()?;
+        // Avoid duplicating an identical entry when a visible command owns the same command label
+        // (such as transcode's `add` command carrying the `Cmd+T` / `Ctrl+T` shortcut badge).
+        if manifest
+            .commands
+            .iter()
+            .any(|command| !command.hidden && command.label_key == launcher.command_label_key)
+        {
+            return None;
+        }
+        let mut row = plain(
+            launcher.command_label_key,
+            group_for(manifest.category),
+            manifest.icon,
+            EntryKind::OpenPlugin(manifest.id),
+            None,
+        );
+        for keyword in launcher.keywords {
+            row.search.push(' ');
+            row.search.push_str(&keyword.to_lowercase());
+        }
+        Some(row)
+    });
+    let command_plugin_rows = registry
         .commands()
         .into_iter()
+        .filter(|(_, command)| !command.hidden)
         .filter_map(|(plugin, command)| {
-            let manifest = registry.get(plugin)?.manifest();
-            let group = match manifest.category {
-                PluginCategory::Edit | PluginCategory::Tool => &worklists,
-                PluginCategory::View | PluginCategory::Analyze | PluginCategory::Ai => &panels,
-            };
+            let manifest = registry.entry(plugin)?.manifest();
             let mut row = plain(
                 command.label_key,
-                group,
+                group_for(manifest.category),
                 manifest.icon,
                 EntryKind::PluginCommand {
                     plugin,
@@ -731,9 +781,11 @@ fn command_rows(state: &WorkbenchState, cx: &App) -> Vec<CommandRow> {
                 row.search.push(' ');
                 row.search.push_str(&keyword.to_lowercase());
             }
-            row.disabled = command.needs_selection && state.selected_track_ids().is_empty();
+            row.disabled = !command.selection.matches(selected_len);
             Some(row)
-        })
+        });
+    let (mut rows, panel_commands): (Vec<_>, Vec<_>) = launcher_rows
+        .chain(command_plugin_rows)
         .partition(|row| row.group == worklists);
     rows.extend([
         plain(
@@ -761,25 +813,18 @@ fn command_rows(state: &WorkbenchState, cx: &App) -> Vec<CommandRow> {
     rows.extend(panel_commands);
     rows.extend([
         plain(
-            "shell.titlebar.toggleLeftDock",
+            "shell.layout.editLayout",
             &panels,
-            IconName::PanelLeft,
-            EntryKind::Menu(MenuAction::ViewToggleLeftDock),
-            Some(shortcut("b")),
+            IconName::Pencil,
+            EntryKind::Menu(MenuAction::ViewToggleEditLayout),
+            None,
         ),
         plain(
-            "shell.titlebar.toggleBottomDock",
+            "shell.layout.welcomeWalkthrough",
             &panels,
-            IconName::PanelBottom,
-            EntryKind::Menu(MenuAction::ViewToggleBottomDock),
-            Some(shortcut("j")),
-        ),
-        plain(
-            "shell.titlebar.toggleRightDock",
-            &panels,
-            IconName::PanelRight,
-            EntryKind::Menu(MenuAction::ViewToggleRightDock),
-            Some(shortcut("\\")),
+            IconName::Sparkles,
+            EntryKind::Menu(MenuAction::HelpWelcomeWalkthrough),
+            None,
         ),
         plain(
             "shell.command.settingsGeneral",
@@ -787,6 +832,13 @@ fn command_rows(state: &WorkbenchState, cx: &App) -> Vec<CommandRow> {
             IconName::Settings,
             EntryKind::Menu(MenuAction::SettingsGeneral),
             Some(shortcut(",")),
+        ),
+        plain(
+            "shell.command.settingsAppearance",
+            &panels,
+            IconName::Sun,
+            EntryKind::Settings(SettingsTab::Appearance),
+            None,
         ),
         plain(
             "shell.command.settingsPlayback",
@@ -805,11 +857,11 @@ fn command_rows(state: &WorkbenchState, cx: &App) -> Vec<CommandRow> {
     ]);
     let settings = state.t("settings.title");
     let english_settings = rv_i18n::t(rv_core::Locale::EnUs, "settings.title");
-    for plugin in registry.settings_plugins() {
-        let manifest = plugin.manifest();
-        let name = state.t(manifest.name_key);
-        let english_name = rv_i18n::t(rv_core::Locale::EnUs, manifest.name_key);
-        for page in &manifest.settings_pages {
+    for module in registry.settings_modules() {
+        let module_id = module.id();
+        let name = state.t(module.name_key());
+        let english_name = rv_i18n::t(rv_core::Locale::EnUs, module.name_key());
+        for page in module.settings_pages() {
             let label = format!("{name} › {}", state.t(page.label_key));
             let english_page = rv_i18n::t(rv_core::Locale::EnUs, page.label_key);
             rows.push(CommandRow {
@@ -822,7 +874,7 @@ fn command_rows(state: &WorkbenchState, cx: &App) -> Vec<CommandRow> {
                 hint: None,
                 icon: page.icon,
                 kind: EntryKind::Settings(SettingsTab::Plugin {
-                    plugin: manifest.id,
+                    plugin: module_id,
                     page: page.id,
                 }),
                 disabled: false,
@@ -896,6 +948,11 @@ mod tests {
             rv_app::AppService::open(rv_app::AppServiceConfig::in_memory_for_testing(dir.path()))
                 .unwrap(),
         );
+        app.set_settings(rv_core::SettingsPatch {
+            workspace: Some(Some(rv_core::WorkspaceState::default())),
+            ..Default::default()
+        })
+        .unwrap();
         let state = cx.update(|cx| {
             gpui_kit::init(cx);
             cx.new(|cx| WorkbenchState::new(app, runtime.handle().clone(), cx))
@@ -928,86 +985,129 @@ mod tests {
                     headings[0],
                     rv_i18n::t(locale, "shell.command.groupWorklistActions")
                 );
-                let ai = entries
+                let cover = entries
                     .iter()
                     .position(|entry| {
-                        matches!(
-                            entry.kind,
-                            EntryKind::PluginCommand {
-                                plugin: "chat",
-                                command: "new-chat"
-                            }
-                        )
+                        matches!(entry.kind, EntryKind::OpenPlugin("cover-viewer.live"))
                     })
                     .unwrap();
                 assert_eq!(
-                    entries[ai - 1].label,
+                    entries[cover - 3].label,
                     rv_i18n::t(locale, "shell.command.addFiles")
                 );
+                assert!(matches!(
+                    entries[cover - 2].kind,
+                    EntryKind::OpenPlugin("library")
+                ));
+                assert!(matches!(
+                    entries[cover - 1].kind,
+                    EntryKind::OpenPlugin("player")
+                ));
                 assert_eq!(
-                    entries[ai + 1].label,
+                    entries[cover].label,
                     rv_i18n::t(locale, "coverViewer.command.open")
                 );
                 assert!(matches!(
-                    entries[ai + 1].kind,
-                    EntryKind::PluginCommand {
-                        plugin: "cover-viewer",
-                        command: "open"
-                    }
+                    entries[cover + 1].kind,
+                    EntryKind::OpenPlugin("lyrics.live")
                 ));
                 assert!(matches!(
-                    entries[ai + 2].kind,
-                    EntryKind::PluginCommand {
-                        plugin: "peak-meter",
-                        command: "open"
-                    }
+                    entries[cover + 2].kind,
+                    EntryKind::OpenPlugin("peak-meter")
                 ));
                 assert!(matches!(
-                    entries[ai + 3].kind,
-                    EntryKind::PluginCommand {
-                        plugin: "spectrum",
-                        command: "open"
-                    }
+                    entries[cover + 3].kind,
+                    EntryKind::OpenPlugin("spectrum")
                 ));
                 assert!(matches!(
-                    entries[ai + 4].kind,
-                    EntryKind::PluginCommand {
-                        plugin: "oscilloscope",
-                        command: "open"
-                    }
+                    entries[cover + 4].kind,
+                    EntryKind::OpenPlugin("oscilloscope")
                 ));
                 assert!(matches!(
-                    entries[ai + 5].kind,
-                    EntryKind::PluginCommand {
-                        plugin: "spectrogram",
-                        command: "open"
-                    }
+                    entries[cover + 5].kind,
+                    EntryKind::OpenPlugin("spectrogram.live")
                 ));
                 assert!(matches!(
-                    entries[ai + 6].kind,
-                    EntryKind::PluginCommand {
-                        plugin: "lyrics",
-                        command: "open"
-                    }
+                    entries[cover + 6].kind,
+                    EntryKind::OpenPlugin("chat")
                 ));
                 assert!(matches!(
-                    entries[ai + 7].kind,
+                    entries[cover + 7].kind,
                     EntryKind::PluginCommand {
-                        plugin: "lyrics",
+                        plugin: "cover-viewer.track",
                         command: "view"
                     }
                 ));
                 assert!(matches!(
-                    entries[ai + 8].kind,
+                    entries[cover + 8].kind,
                     EntryKind::PluginCommand {
-                        plugin: "lyrics",
-                        command: "edit"
+                        plugin: "spectrogram.track",
+                        command: "inspect"
                     }
                 ));
                 assert_eq!(
-                    entries[ai + 9].label,
-                    rv_i18n::t(locale, "shell.titlebar.toggleLeftDock")
+                    entries[cover + 9].label,
+                    rv_i18n::t(locale, "shell.layout.editLayout")
                 );
+                assert_eq!(entries[cover + 9].hint, None);
+                // Review Focus #5: Command Center disables SelectionScope commands based on selection len.
+                let track_cmd_disabled = |entries: &[Entry], plugin_id: &str, cmd_id: &str| {
+                    entries
+                        .iter()
+                        .find(|entry| {
+                            matches!(
+                                entry.kind,
+                                EntryKind::PluginCommand { plugin, command }
+                                    if plugin == plugin_id && command == cmd_id
+                            )
+                        })
+                        .map(|entry| entry.disabled)
+                };
+                assert_eq!(
+                    track_cmd_disabled(&entries, "lyrics.track", "edit"),
+                    Some(true)
+                );
+                assert_eq!(
+                    track_cmd_disabled(&entries, "properties", "edit"),
+                    Some(true)
+                );
+                assert_eq!(
+                    track_cmd_disabled(&entries, "transcode.dispatch", "add"),
+                    Some(true)
+                );
+                state.update(cx, |state, cx| {
+                    state.select_tracks(vec![101], cx);
+                });
+                let one = palette_entries(state.read(cx), &[], cx);
+                assert_eq!(
+                    track_cmd_disabled(&one, "lyrics.track", "edit"),
+                    Some(false)
+                );
+                assert_eq!(track_cmd_disabled(&one, "properties", "edit"), Some(false));
+                assert_eq!(
+                    track_cmd_disabled(&one, "transcode.dispatch", "add"),
+                    Some(false)
+                );
+                state.update(cx, |state, cx| {
+                    state.select_tracks(vec![101, 102], cx);
+                });
+                let many = palette_entries(state.read(cx), &[], cx);
+                assert_eq!(
+                    track_cmd_disabled(&many, "lyrics.track", "edit"),
+                    Some(true)
+                );
+                assert_eq!(track_cmd_disabled(&many, "properties", "edit"), Some(false));
+                assert_eq!(
+                    track_cmd_disabled(&many, "cover-viewer.track", "view"),
+                    Some(false)
+                );
+                assert_eq!(
+                    track_cmd_disabled(&many, "spectrogram.track", "inspect"),
+                    Some(false)
+                );
+                state.update(cx, |state, cx| {
+                    state.select_tracks(Vec::new(), cx);
+                });
             });
         }
     }

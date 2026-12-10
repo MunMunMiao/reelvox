@@ -3,18 +3,19 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use encoding_rs::{BIG5, GB18030, SHIFT_JIS};
 use regex::Regex;
 use rv_core::is_ecmascript_whitespace;
 use rv_db::NewTrack;
-use rv_taglib::{TaglibErrorKind, read_audio_metadata_streaming_cover};
+use rv_taglib::{TaglibErrorKind, TaglibExecutor, TaglibPriority};
 use std::sync::LazyLock;
 
 use crate::probe::probe_audio_file;
 use crate::support::{
     JS_REGEX_WHITESPACE, canonicalize, ordinary_path, path_to_string, positive_i32,
-    read_regular_file, require_regular_file, streamed_cover_hash, year_in_text,
+    read_regular_file, require_regular_file, year_in_text,
 };
 
 static LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -353,12 +354,20 @@ fn cue_path_is_inside(directory: &Path, path: &Path) -> bool {
 }
 
 pub async fn parse_cue_sheet(cue_path: &Path) -> Result<CueSheet, CueError> {
-    parse_cue_sheet_with_cache(cue_path, None).await
+    parse_cue_sheet_with_taglib(cue_path, crate::taglib_exec::default_taglib_executor()).await
+}
+
+pub(crate) async fn parse_cue_sheet_with_taglib(
+    cue_path: &Path,
+    taglib: Arc<dyn TaglibExecutor>,
+) -> Result<CueSheet, CueError> {
+    parse_cue_sheet_with_cache(cue_path, None, taglib).await
 }
 
 pub(crate) async fn parse_cue_sheet_with_cache(
     cue_path: &Path,
     cached_backing: Option<&HashMap<String, CachedBackingAudio>>,
+    taglib: Arc<dyn TaglibExecutor>,
 ) -> Result<CueSheet, CueError> {
     let cue_path_owned = cue_path.to_path_buf();
     let (canonical_cue, raw_bytes) = tokio::task::spawn_blocking(move || {
@@ -551,7 +560,14 @@ pub(crate) async fn parse_cue_sheet_with_cache(
     for (rel, resolved, size, mtime) in resolved_backing {
         let key = path_to_string(&resolved);
         if !meta_cache.contains_key(&key) {
-            let meta = read_backing_audio_meta(&resolved, size, mtime, cached_backing).await?;
+            let meta = read_backing_audio_meta(
+                &resolved,
+                size,
+                mtime,
+                cached_backing,
+                Arc::clone(&taglib),
+            )
+            .await?;
             meta_cache.insert(key.clone(), meta);
             ordered_backing_paths.push(key.clone());
         }
@@ -1222,6 +1238,7 @@ async fn read_backing_audio_meta(
     size: i64,
     mtime: i64,
     cached_backing: Option<&HashMap<String, CachedBackingAudio>>,
+    taglib: Arc<dyn TaglibExecutor>,
 ) -> Result<BackingMeta, CueError> {
     let path_key = path_to_string(backing_path);
     if let Some(cached) = cached_backing.and_then(|map| map.get(&path_key))
@@ -1246,9 +1263,7 @@ async fn read_backing_audio_meta(
     }
     let blocking_path = backing_path.to_path_buf();
     let taglib_result = tokio::task::spawn_blocking(move || {
-        read_audio_metadata_streaming_cover(&blocking_path, |bytes, _mime| {
-            streamed_cover_hash(&blocking_path, bytes)
-        })
+        taglib.read_summary_with_cover_hash(&blocking_path, TaglibPriority::Background)
     })
     .await;
     match taglib_result {
@@ -1272,7 +1287,10 @@ async fn read_backing_audio_meta(
             if size == 0
                 || matches!(
                     error.kind(),
-                    TaglibErrorKind::Io | TaglibErrorKind::InvalidInput
+                    TaglibErrorKind::Io
+                        | TaglibErrorKind::InvalidInput
+                        | TaglibErrorKind::Crashed
+                        | TaglibErrorKind::Timeout
                 ) =>
         {
             return Err(CueError::new(

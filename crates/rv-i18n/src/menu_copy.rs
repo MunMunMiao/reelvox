@@ -12,7 +12,6 @@ pub struct ColumnLabels {
     pub disc_no: &'static str,
     pub year: &'static str,
     pub format: &'static str,
-    pub health: &'static str,
     pub duration: &'static str,
     pub cover: &'static str,
     pub sample_spec: &'static str,
@@ -67,9 +66,7 @@ pub struct MenuCopy {
     pub toggle_mute: &'static str,
     pub view: &'static str,
     pub plugins: &'static str,
-    pub toggle_left_dock: &'static str,
-    pub toggle_right_dock: &'static str,
-    pub toggle_bottom_dock: &'static str,
+    pub edit_layout: &'static str,
     pub filter: &'static str,
     pub filter_format: &'static str,
     pub filter_cover: &'static str,
@@ -94,6 +91,7 @@ pub struct MenuCopy {
     pub zoom: &'static str,
     pub front: &'static str,
     pub help: &'static str,
+    pub welcome_walkthrough: &'static str,
 }
 
 impl ColumnLabels {
@@ -108,7 +106,6 @@ impl ColumnLabels {
             ColumnId::DiscNo => self.disc_no,
             ColumnId::Year => self.year,
             ColumnId::Format => self.format,
-            ColumnId::Health => self.health,
             ColumnId::Duration => self.duration,
             ColumnId::Cover => self.cover,
             ColumnId::SampleSpec => self.sample_spec,
@@ -164,9 +161,7 @@ const ENUS: MenuCopy = MenuCopy {
     toggle_mute: "Mute / Unmute",
     view: "View",
     plugins: "Plugins",
-    toggle_left_dock: "Toggle Left Sidebar",
-    toggle_right_dock: "Toggle Right Sidebar",
-    toggle_bottom_dock: "Toggle Bottom Dock",
+    edit_layout: "Edit Layout",
     filter: "Filter",
     filter_format: "Format",
     filter_cover: "Cover",
@@ -186,7 +181,6 @@ const ENUS: MenuCopy = MenuCopy {
         disc_no: "Disc #",
         year: "Year",
         format: "Format",
-        health: "Health",
         duration: "Duration",
         cover: "Cover",
         sample_spec: "Sample rate",
@@ -209,6 +203,7 @@ const ENUS: MenuCopy = MenuCopy {
     zoom: "Zoom",
     front: "Bring All to Front",
     help: "Help",
+    welcome_walkthrough: "Welcome Walkthrough",
 };
 
 const ZHHANS: MenuCopy = MenuCopy {
@@ -255,9 +250,7 @@ const ZHHANS: MenuCopy = MenuCopy {
     toggle_mute: "静音 / 取消静音",
     view: "视图",
     plugins: "插件",
-    toggle_left_dock: "显示/隐藏左侧边栏",
-    toggle_right_dock: "显示/隐藏右侧边栏",
-    toggle_bottom_dock: "显示/隐藏底部工作栏",
+    edit_layout: "编辑布局",
     filter: "筛选",
     filter_format: "格式",
     filter_cover: "封面",
@@ -277,7 +270,6 @@ const ZHHANS: MenuCopy = MenuCopy {
         disc_no: "碟片号",
         year: "年份",
         format: "格式",
-        health: "健康状态",
         duration: "时长",
         cover: "封面",
         sample_spec: "采样率/位深",
@@ -300,6 +292,7 @@ const ZHHANS: MenuCopy = MenuCopy {
     zoom: "缩放",
     front: "前置全部窗口",
     help: "帮助",
+    welcome_walkthrough: "欢迎向导",
 };
 
 const ZHHANTHK: MenuCopy = MenuCopy {
@@ -346,9 +339,7 @@ const ZHHANTHK: MenuCopy = MenuCopy {
     toggle_mute: "靜音 / 取消靜音",
     view: "檢視",
     plugins: "外掛",
-    toggle_left_dock: "顯示/隱藏左側欄",
-    toggle_right_dock: "顯示/隱藏右側欄",
-    toggle_bottom_dock: "顯示/隱藏底部工作列",
+    edit_layout: "編輯版面",
     filter: "篩選",
     filter_format: "格式",
     filter_cover: "封面",
@@ -368,7 +359,6 @@ const ZHHANTHK: MenuCopy = MenuCopy {
         disc_no: "碟片編號",
         year: "年份",
         format: "格式",
-        health: "狀態",
         duration: "時長",
         cover: "封面",
         sample_spec: "取樣率/位深",
@@ -391,6 +381,7 @@ const ZHHANTHK: MenuCopy = MenuCopy {
     zoom: "縮放",
     front: "將所有視窗移至最前",
     help: "幫助",
+    welcome_walkthrough: "歡迎導覽",
 };
 
 const ZHHANTTW: MenuCopy = MenuCopy {
@@ -437,9 +428,7 @@ const ZHHANTTW: MenuCopy = MenuCopy {
     toggle_mute: "靜音 / 取消靜音",
     view: "顯示方式",
     plugins: "外掛",
-    toggle_left_dock: "顯示/隱藏左側欄",
-    toggle_right_dock: "顯示/隱藏右側欄",
-    toggle_bottom_dock: "顯示/隱藏底部工作列",
+    edit_layout: "編輯版面配置",
     filter: "篩選",
     filter_format: "格式",
     filter_cover: "封面",
@@ -459,7 +448,6 @@ const ZHHANTTW: MenuCopy = MenuCopy {
         disc_no: "光碟編號",
         year: "年份",
         format: "格式",
-        health: "檔案狀態",
         duration: "時間",
         cover: "封面",
         sample_spec: "取樣率/位深",
@@ -482,6 +470,7 @@ const ZHHANTTW: MenuCopy = MenuCopy {
     zoom: "縮放",
     front: "將全部視窗移至最前",
     help: "輔助說明",
+    welcome_walkthrough: "歡迎導覽",
 };
 
 const JA: MenuCopy = MenuCopy {
@@ -528,9 +517,7 @@ const JA: MenuCopy = MenuCopy {
     toggle_mute: "ミュート切替",
     view: "表示",
     plugins: "プラグイン",
-    toggle_left_dock: "左サイドバーを表示/非表示",
-    toggle_right_dock: "右サイドバーを表示/非表示",
-    toggle_bottom_dock: "下部パネルを表示/非表示",
+    edit_layout: "レイアウトを編集",
     filter: "絞り込み",
     filter_format: "形式",
     filter_cover: "ジャケット",
@@ -550,7 +537,6 @@ const JA: MenuCopy = MenuCopy {
         disc_no: "ディスク",
         year: "年",
         format: "形式",
-        health: "状態",
         duration: "時間",
         cover: "カバー",
         sample_spec: "サンプル仕様",
@@ -573,6 +559,7 @@ const JA: MenuCopy = MenuCopy {
     zoom: "拡大/縮小",
     front: "すべてを手前に移動",
     help: "ヘルプ",
+    welcome_walkthrough: "ようこそガイド",
 };
 
 const KO: MenuCopy = MenuCopy {
@@ -619,9 +606,7 @@ const KO: MenuCopy = MenuCopy {
     toggle_mute: "음소거 전환",
     view: "보기",
     plugins: "플러그인",
-    toggle_left_dock: "왼쪽 사이드바 전환",
-    toggle_right_dock: "오른쪽 사이드바 전환",
-    toggle_bottom_dock: "하단 도크 전환",
+    edit_layout: "레이아웃 편집",
     filter: "필터",
     filter_format: "포맷",
     filter_cover: "앨범 아트",
@@ -641,7 +626,6 @@ const KO: MenuCopy = MenuCopy {
         disc_no: "디스크 번호",
         year: "연도",
         format: "포맷",
-        health: "상태",
         duration: "재생 시간",
         cover: "커버",
         sample_spec: "샘플레이트",
@@ -664,6 +648,7 @@ const KO: MenuCopy = MenuCopy {
     zoom: "확대/축소",
     front: "모두 앞으로 가져오기",
     help: "도움말",
+    welcome_walkthrough: "시작 가이드",
 };
 
 const AR: MenuCopy = MenuCopy {
@@ -710,9 +695,7 @@ const AR: MenuCopy = MenuCopy {
     toggle_mute: "كتم / إلغاء الكتم",
     view: "عرض",
     plugins: "الإضافات",
-    toggle_left_dock: "إظهار/إخفاء الشريط الجانبي الأيسر",
-    toggle_right_dock: "إظهار/إخفاء الشريط الجانبي الأيمن",
-    toggle_bottom_dock: "إظهار/إخفاء اللوحة السفلية",
+    edit_layout: "تحرير التخطيط",
     filter: "تصفية",
     filter_format: "الصيغة",
     filter_cover: "الغلاف",
@@ -732,7 +715,6 @@ const AR: MenuCopy = MenuCopy {
         disc_no: "رقم القرص",
         year: "السنة",
         format: "الصيغة",
-        health: "الحالة",
         duration: "المدة",
         cover: "الغلاف",
         sample_spec: "معدل العينة",
@@ -755,6 +737,7 @@ const AR: MenuCopy = MenuCopy {
     zoom: "تكبير/تصغير",
     front: "إحضار الكل للأمام",
     help: "مساعدة",
+    welcome_walkthrough: "جولة الترحيب",
 };
 
 const ES: MenuCopy = MenuCopy {
@@ -801,9 +784,7 @@ const ES: MenuCopy = MenuCopy {
     toggle_mute: "Silenciar / Reactivar audio",
     view: "Ver",
     plugins: "Complementos",
-    toggle_left_dock: "Mostrar/ocultar barra izquierda",
-    toggle_right_dock: "Mostrar/ocultar barra derecha",
-    toggle_bottom_dock: "Mostrar/ocultar panel inferior",
+    edit_layout: "Editar diseño",
     filter: "Filtro",
     filter_format: "Formato",
     filter_cover: "Carátula",
@@ -823,7 +804,6 @@ const ES: MenuCopy = MenuCopy {
         disc_no: "N.º disco",
         year: "Año",
         format: "Formato",
-        health: "Estado",
         duration: "Duración",
         cover: "Carátula",
         sample_spec: "Muestreo",
@@ -846,6 +826,7 @@ const ES: MenuCopy = MenuCopy {
     zoom: "Zoom",
     front: "Traer todo al frente",
     help: "Ayuda",
+    welcome_walkthrough: "Guía de bienvenida",
 };
 
 const FR: MenuCopy = MenuCopy {
@@ -892,9 +873,7 @@ const FR: MenuCopy = MenuCopy {
     toggle_mute: "Couper / Rétablir le son",
     view: "Présentation",
     plugins: "Extensions",
-    toggle_left_dock: "Afficher/masquer le panneau gauche",
-    toggle_right_dock: "Afficher/masquer le panneau droit",
-    toggle_bottom_dock: "Afficher/masquer le panneau inférieur",
+    edit_layout: "Modifier l'agencement",
     filter: "Filtre",
     filter_format: "Format",
     filter_cover: "Pochette",
@@ -914,7 +893,6 @@ const FR: MenuCopy = MenuCopy {
         disc_no: "N° disque",
         year: "Année",
         format: "Format",
-        health: "État",
         duration: "Durée",
         cover: "Pochette",
         sample_spec: "Échantillonnage",
@@ -937,6 +915,7 @@ const FR: MenuCopy = MenuCopy {
     zoom: "Agrandir",
     front: "Tout ramener au premier plan",
     help: "Aide",
+    welcome_walkthrough: "Visite de bienvenue",
 };
 
 const RU: MenuCopy = MenuCopy {
@@ -983,9 +962,7 @@ const RU: MenuCopy = MenuCopy {
     toggle_mute: "Выключить / Включить звук",
     view: "Вид",
     plugins: "Плагины",
-    toggle_left_dock: "Показать/скрыть левую панель",
-    toggle_right_dock: "Показать/скрыть правую панель",
-    toggle_bottom_dock: "Показать/скрыть нижнюю панель",
+    edit_layout: "Изменить макет",
     filter: "Фильтр",
     filter_format: "Формат",
     filter_cover: "Обложка",
@@ -1005,7 +982,6 @@ const RU: MenuCopy = MenuCopy {
         disc_no: "Диск №",
         year: "Год",
         format: "Формат",
-        health: "Состояние",
         duration: "Длительность",
         cover: "Обложка",
         sample_spec: "Дискретизация",
@@ -1028,6 +1004,7 @@ const RU: MenuCopy = MenuCopy {
     zoom: "Масштаб",
     front: "Все окна на передний план",
     help: "Справка",
+    welcome_walkthrough: "Приветственное руководство",
 };
 
 pub fn menu_copy(locale: Locale) -> &'static MenuCopy {

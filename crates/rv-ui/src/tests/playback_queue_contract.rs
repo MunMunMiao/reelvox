@@ -1,5 +1,5 @@
-//! The playback queue holds track ids only, so building it runs one id query on the player
-//! thread instead of paging every full table row.
+//! The playback queue holds track ids only, so building it runs one id query on `AppService::playback()`
+//! instead of paging every full table row.
 
 use super::*;
 
@@ -20,12 +20,29 @@ fn playing_from_the_table_builds_the_queue_from_one_id_query(cx: &mut TestAppCon
     let ids = seed_tracks(&state, cx);
     cx.update(|cx| state.update(cx, WorkbenchState::clear_filters));
     wait_until(cx, |cx| cx.update(|cx| !state.read(cx).tracks_loading()));
-    settled_player(cx, &state);
+    let query = cx.update(|cx| Some(state.read(cx).query().clone()));
     cx.update(|cx| state.read(cx).app().reset_telemetry());
 
-    cx.update(|cx| state.update(cx, |state, cx| state.play_track(ids[1], cx)));
-    let player = settled_player(cx, &state);
+    cx.update(|cx| {
+        state.update(cx, |state, cx| {
+            state.play_or_toggle_track(ids[1], query, cx)
+        })
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        cx.run_until_parked();
+        let snap = cx.update(|cx| state.read(cx).app().playback().snapshot());
+        if snap.player_state.track_id == Some(ids[1]) && snap.committed {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "playback controller did not load track"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
 
+    let player = cx.update(|cx| state.read(cx).app().playback().snapshot().player_state);
     assert_eq!(
         player.queue.iter().map(|item| item.id).collect::<Vec<_>>(),
         ids,

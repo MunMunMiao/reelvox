@@ -8,9 +8,9 @@ use crate::{
 };
 use rusqlite::Connection;
 use rv_core::{
-    AppSettings, AttentionReason, ColumnId, LibraryFilters, LibraryQuery, ListField, Locale,
-    LogLevel, MissingField, PlaybackSettings, RpcErrorCode, SearchColumn, SettingsKey,
-    SettingsPatch, SortDir, SortField, SortSpec, ThemePreference, WorkspaceState,
+    AppSettings, AttentionReason, ColorThemeId, ColumnId, LibraryFilters, LibraryQuery, ListField,
+    Locale, LogLevel, MissingField, PlaybackSettings, RpcErrorCode, SearchColumn, SettingsKey,
+    SettingsPatch, SortDir, SortField, SortSpec, ThemePreference, UiFontSize, WorkspaceState,
 };
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -1689,6 +1689,8 @@ fn settings_round_trip_validation_and_reset() {
     assert_eq!(initial, AppSettings::default());
     assert_eq!(initial.locale, Locale::EnUs);
     assert_eq!(initial.theme, ThemePreference::System);
+    assert_eq!(initial.color_theme, ColorThemeId::StudioStone);
+    assert_eq!(initial.ui_font_size, UiFontSize::Default);
 
     repository.set_setting("locale", "\"zh-Hans\"").unwrap();
     assert_eq!(service.get().unwrap().locale, Locale::ZhHans);
@@ -1698,8 +1700,21 @@ fn settings_round_trip_validation_and_reset() {
     assert_eq!(service.get().unwrap().locale, Locale::EnUs);
     repository.set_setting("locale", "{bad-json").unwrap();
     repository.set_setting("theme", "\"neon\"").unwrap();
+    repository
+        .set_setting("colorTheme", "\"not-a-palette\"")
+        .unwrap();
+    repository
+        .set_setting("uiFontSize", "\"not-a-size\"")
+        .unwrap();
     assert_eq!(service.get().unwrap().locale, Locale::EnUs);
     assert_eq!(service.get().unwrap().theme, ThemePreference::System);
+    assert_eq!(
+        service.get().unwrap().color_theme,
+        ColorThemeId::StudioStone
+    );
+    assert_eq!(service.get().unwrap().ui_font_size, UiFontSize::Default);
+    repository.set_setting("uiFontSize", "{").unwrap();
+    assert_eq!(service.get().unwrap().ui_font_size, UiFontSize::Default);
     repository
         .set_setting(
             "playback",
@@ -1716,11 +1731,19 @@ fn settings_round_trip_validation_and_reset() {
     );
 
     let mut workspace = AppSettings::default().workspace;
-    workspace.docks.left.size = 10;
+    workspace.main_window_bounds = Some(rv_core::WindowBounds {
+        x: 0,
+        y: 0,
+        width: 100,
+        height: 100,
+    });
     repository
         .set_setting("workspace", &serde_json::to_string(&workspace).unwrap())
         .unwrap();
-    assert_eq!(service.get().unwrap().workspace.docks.left.size, 300);
+    assert_eq!(
+        service.get().unwrap().workspace,
+        AppSettings::default().workspace
+    );
 
     let mut library = AppSettings::default().library;
     library.columns = vec![ColumnId::Cover, ColumnId::Title, ColumnId::Artist];
@@ -1729,6 +1752,8 @@ fn settings_round_trip_validation_and_reset() {
         .set(SettingsPatch {
             locale: Some(Some(Locale::ZhHans)),
             theme: Some(Some(ThemePreference::Dark)),
+            color_theme: Some(Some(ColorThemeId::PhosphorJade)),
+            ui_font_size: Some(Some(UiFontSize::Large)),
             library: Some(Some(library)),
             playback: Some(Some(PlaybackSettings {
                 volume: 0.75,
@@ -1750,6 +1775,8 @@ fn settings_round_trip_validation_and_reset() {
         vec![
             SettingsKey::Locale,
             SettingsKey::Theme,
+            SettingsKey::ColorTheme,
+            SettingsKey::UiFontSize,
             SettingsKey::Library,
             SettingsKey::Playback,
             SettingsKey::Startup,
@@ -1757,6 +1784,8 @@ fn settings_round_trip_validation_and_reset() {
         ]
     );
     assert_eq!(updated.settings.locale, Locale::ZhHans);
+    assert_eq!(updated.settings.color_theme, ColorThemeId::PhosphorJade);
+    assert_eq!(updated.settings.ui_font_size, UiFontSize::Large);
     assert_eq!(updated.settings.diagnostics.log_level, LogLevel::Debug);
     assert_eq!(
         updated.settings.library.column_widths.get("title"),
@@ -1767,11 +1796,15 @@ fn settings_round_trip_validation_and_reset() {
         .set(SettingsPatch {
             locale: Some(None),
             theme: None,
+            color_theme: Some(None),
+            ui_font_size: Some(None),
             ..SettingsPatch::default()
         })
         .unwrap();
     assert!(ignored.changed_keys.is_empty());
     assert_eq!(ignored.settings.locale, Locale::ZhHans);
+    assert_eq!(ignored.settings.color_theme, ColorThemeId::PhosphorJade);
+    assert_eq!(ignored.settings.ui_font_size, UiFontSize::Large);
 
     let rejected = service
         .set(SettingsPatch {
@@ -1825,6 +1858,59 @@ fn settings_round_trip_validation_and_reset() {
     assert_eq!(reset.settings.locale, Locale::EnUs);
     assert_eq!(reset.settings.diagnostics.log_level, LogLevel::Info);
     assert_eq!(reset.settings.theme, ThemePreference::Dark);
+    assert_eq!(reset.settings.color_theme, ColorThemeId::PhosphorJade);
+    assert_eq!(reset.settings.ui_font_size, UiFontSize::Large);
+
+    // Every ColorThemeId persists under `"colorTheme"` and resets cleanly via SettingsKey::ALL.
+    for color_theme in ColorThemeId::ALL {
+        let patched = service
+            .set(SettingsPatch {
+                color_theme: Some(Some(color_theme)),
+                ..SettingsPatch::default()
+            })
+            .unwrap();
+        assert_eq!(patched.changed_keys, [SettingsKey::ColorTheme]);
+        assert_eq!(patched.settings.color_theme, color_theme);
+        assert_eq!(
+            repository.get_setting("colorTheme").unwrap(),
+            Some(serde_json::to_string(&color_theme).unwrap())
+        );
+        assert_eq!(service.get().unwrap().color_theme, color_theme);
+    }
+    // Every UiFontSize persists under `"uiFontSize"`. `Some(None)` leaves the last value alone.
+    for ui_font_size in UiFontSize::ALL {
+        let patched = service
+            .set(SettingsPatch {
+                ui_font_size: Some(Some(ui_font_size)),
+                ..SettingsPatch::default()
+            })
+            .unwrap();
+        assert_eq!(patched.changed_keys, [SettingsKey::UiFontSize]);
+        assert_eq!(patched.settings.ui_font_size, ui_font_size);
+        assert_eq!(
+            repository.get_setting("uiFontSize").unwrap(),
+            Some(serde_json::to_string(&ui_font_size).unwrap())
+        );
+        assert_eq!(service.get().unwrap().ui_font_size, ui_font_size);
+    }
+    let kept = service
+        .set(SettingsPatch {
+            ui_font_size: Some(None),
+            ..SettingsPatch::default()
+        })
+        .unwrap();
+    assert!(kept.changed_keys.is_empty());
+    assert_eq!(kept.settings.ui_font_size, UiFontSize::ExtraLarge);
+    assert_eq!(service.get().unwrap().ui_font_size, UiFontSize::ExtraLarge);
+
+    let reset_all = service.reset(SettingsKey::ALL.to_vec()).unwrap();
+    assert!(reset_all.changed_keys.contains(&SettingsKey::ColorTheme));
+    assert!(reset_all.changed_keys.contains(&SettingsKey::UiFontSize));
+    assert_eq!(reset_all.changed_keys.len(), SettingsKey::ALL.len());
+    assert_eq!(reset_all.settings, AppSettings::default());
+    assert_eq!(reset_all.settings.color_theme, ColorThemeId::StudioStone);
+    assert_eq!(reset_all.settings.ui_font_size, UiFontSize::Default);
+    assert!(repository.get_setting("uiFontSize").unwrap().is_none());
 }
 
 #[test]

@@ -51,6 +51,7 @@ pub(super) fn record_publish(snapshot: &PlayerStateSnapshot) {
 /// A headless player that can also take the FFmpeg path (when the machine has `ffmpeg`).
 fn headless_player() -> AudioPlayer {
     AudioPlayer::with_config(AudioPlayerConfig {
+        taglib: None,
         headless: true,
         ffmpeg_path: crate::test_support::configured_ffmpeg(),
     })
@@ -399,4 +400,34 @@ impl Drop for SimulatedOutput {
     fn drop(&mut self) {
         PUBLISHED.set(None);
     }
+}
+
+#[test]
+fn replay_gain_calls_the_injected_taglib_with_an_interactive_deadline() {
+    use rv_taglib::{TaglibCallOptions, TaglibPriority};
+
+    let taglib = Arc::new(crate::taglib_exec::tests::RecordingTaglib::default());
+    let player = AudioPlayer::with_config(AudioPlayerConfig {
+        taglib: Some(taglib.clone()),
+        headless: true,
+        ..AudioPlayerConfig::default()
+    });
+    player.set_replay_gain(ReplayGainSettings {
+        mode: crate::ReplayGainMode::Track,
+        ..ReplayGainSettings::default()
+    });
+    let source = source_for(Path::new("no-gain.wav"), 1, 1.0);
+    let engine = OutputEngine::new(Arc::clone(&player.shared), true);
+    let (resolved, _) = engine.decode_settings(&source);
+    assert_eq!(resolved.replay_gain_db, None);
+    assert_eq!(
+        *taglib.tag_calls.lock().unwrap(),
+        [(
+            source.file_path,
+            TaglibCallOptions {
+                priority: TaglibPriority::Interactive,
+                timeout: Some(Duration::from_secs(3)),
+            },
+        )]
+    );
 }

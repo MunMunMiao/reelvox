@@ -1,21 +1,23 @@
-//! Auxiliary popout and native image-viewer window lifecycle.
+//! Auxiliary tool-window and native image-viewer window lifecycle.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::rc::Rc;
 
 use super::AppRootView;
 use crate::actions;
 use crate::dialogs::ImageViewerWindow;
-use crate::dock::PopoutWindowView;
 use crate::state::{Modal, WorkbenchState};
+use crate::tool_window::ToolWindowView;
+use futures::channel::oneshot;
 use gpui_kit::component::TitleBar;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyWindowHandle, App, Bounds, DisplayId, Entity, Global, Pixels, Point, Render,
+    AnyWindowHandle, App, Bounds, DisplayId, Entity, Global, Pixels, Point, Render, Task,
     WeakFocusHandle, Window, WindowBackgroundAppearance, WindowBounds, WindowDecorations,
     WindowKind, WindowOptions, point, px, size,
 };
-use rv_core::{PopoutWindowKind, WindowBounds as StoredBounds};
+use rv_core::{MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, WindowBounds as StoredBounds};
 
 /// Canonical desktop application ID (matches macOS bundle ID and Linux `.desktop` / hicolor icons).
 const APP_ID: &str = "dev.reelvox.desktop";
@@ -23,27 +25,24 @@ const APP_ID: &str = "dev.reelvox.desktop";
 const FALLBACK_DISPLAY_SIZE: gpui_kit::Size<Pixels> = size(px(960.), px(720.));
 /// macOS traffic-light inset inside the custom titlebar.
 const TRAFFIC_LIGHT_POSITION: gpui_kit::Point<Pixels> = point(px(12.), px(12.));
-/// First-launch main window size, and the smallest the workbench layout supports.
+/// First-launch main window size, and minimum allowed (`FixedScroll` floor).
 const MAIN_WINDOW_DEFAULT_SIZE: gpui_kit::Size<Pixels> = size(px(1280.), px(820.));
-const MAIN_WINDOW_MIN_SIZE: gpui_kit::Size<Pixels> = size(px(720.), px(540.));
-/// Smallest settings / image-viewer / popout window.
+const MAIN_WINDOW_MIN_SIZE: gpui_kit::Size<Pixels> =
+    size(px(MIN_WINDOW_WIDTH as f32), px(MIN_WINDOW_HEIGHT as f32));
+/// Smallest settings / image-viewer / tool window.
 const AUXILIARY_WINDOW_MIN_SIZE: gpui_kit::Size<Pixels> = size(px(320.), px(280.));
-/// Default sizes of popped-out dock windows.
-const POPOUT_BOTTOM_DOCK_SIZE: gpui_kit::Size<Pixels> = size(px(780.), px(420.));
-const POPOUT_TAB_SIZE: gpui_kit::Size<Pixels> = size(px(480.), px(640.));
 
-/// Native popout and image-viewer windows opened by the shell.
-///
-/// `gpui_kit::open_window` roots each window in `gpui_base::Root`, so the
-/// tracked handle is an [`AnyWindowHandle`]. The popout view entity is stored
-/// beside it.
+/// Native tool windows and image-viewer windows opened by the shell.
 #[derive(Default)]
 pub(super) struct ShellWindows {
     pub(super) main: Option<AnyWindowHandle>,
-    popouts: HashMap<String, AnyWindowHandle>,
-    popout_views: HashMap<String, Entity<PopoutWindowView>>,
+    pending_main: Option<Task<()>>,
+    tool_windows: HashMap<String, AnyWindowHandle>,
+    tool_window_views: HashMap<String, Entity<ToolWindowView>>,
+    pending_tool_windows: HashMap<String, Task<()>>,
+    pending_tool_waiters: HashMap<String, Vec<oneshot::Sender<Option<AnyWindowHandle>>>>,
     image_viewer: Option<AnyWindowHandle>,
-    closing_popouts: HashSet<String>,
+    pending_image_viewer: Option<Task<()>>,
     closing_viewer: bool,
     viewer_origin: Option<(AnyWindowHandle, Option<WeakFocusHandle>)>,
     viewer_shown: Option<u64>,
@@ -61,8 +60,26 @@ pub(super) fn shell_windows(cx: &mut App) -> &mut ShellWindows {
     cx.global_mut::<ShellWindows>()
 }
 
-/// Shared by native and client-caption close requests; `remove_window` bypasses the native guard.
-pub(crate) fn request_main_window_close(state: &Entity<WorkbenchState>, cx: &mut App) -> bool {
+/// Whether closing the main window also quits the application.
+///
+/// macOS keeps the application, menu bar, audio playback, and auxiliary windows alive
+/// until `Cmd+Q`; Windows and Linux treat closing the main window as quitting the app.
+pub const fn main_window_close_quits_app(platform: rv_core::SupportedPlatform) -> bool {
+    !matches!(platform, rv_core::SupportedPlatform::Darwin)
+}
+
+pub(crate) fn request_main_window_close_for_platform(
+    state: &Entity<WorkbenchState>,
+    platform: rv_core::SupportedPlatform,
+    cx: &mut App,
+) -> bool {
+    if !main_window_close_quits_app(platform) {
+        return if state.read(cx).quit_confirmed() {
+            true
+        } else {
+            state.update(cx, |state, cx| state.handle_close_window_keep_alive(cx))
+        };
+    }
     let allow = if state.read(cx).quit_confirmed() {
         true
     } else {
@@ -77,11 +94,9 @@ pub(crate) fn request_main_window_close(state: &Entity<WorkbenchState>, cx: &mut
     allow
 }
 
-/// Mark a popout close that is already in `on_window_should_close`.
-pub fn note_popout_user_close(window_id: &str, cx: &mut App) {
-    shell_windows(cx)
-        .closing_popouts
-        .insert(window_id.to_owned());
+/// Shared by native and client-caption close requests; `remove_window` bypasses the native guard.
+pub(crate) fn request_main_window_close(state: &Entity<WorkbenchState>, cx: &mut App) -> bool {
+    request_main_window_close_for_platform(state, rv_core::current_platform(), cx)
 }
 
 /// Mark an image-viewer close that is already in `on_window_should_close`.
@@ -98,31 +113,41 @@ fn open_auxiliary_window<V: Render>(
     options: WindowOptions,
     transparent_root: bool,
     cx: &mut App,
-    build: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
-) -> gpui_kit::Result<(AnyWindowHandle, Entity<V>)> {
+    build: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
+) -> Task<gpui_kit::Result<(AnyWindowHandle, Entity<V>)>> {
     #[cfg(test)]
     if std::mem::take(&mut shell_windows(cx).fail_next_auxiliary_open) {
-        return Err(std::io::Error::other("test platform window open failed").into());
+        return Task::ready(Err(std::io::Error::other(
+            "test platform window open failed",
+        )
+        .into()));
     }
     if !transparent_root {
         return gpui_kit::open_window(options, cx, build);
     }
     // `gpui_kit::open_window` paints `cx.theme().tokens.background` via `WindowState::style`,
     // which seals off `WindowBackgroundAppearance::Blurred` on `image-viewer`.
-    let mut built = None;
-    let window = cx.open_window(options, |window, cx| {
-        let view = build(window, cx);
-        built = Some(view.clone());
-        cx.new(|cx| {
-            gpui_kit::base::Root::new(view, window, cx)
-                .bg(gpui_kit::transparent_black())
-                .rounded_none()
-        })
-    })?;
-    Ok((
-        window.into(),
-        built.expect("open_auxiliary_window ran its build closure"),
-    ))
+    let built = Rc::new(RefCell::new(None));
+    let window = cx.open_window(options, {
+        let built = Rc::clone(&built);
+        move |window, cx| {
+            let view = build(window, cx);
+            *built.borrow_mut() = Some(view.clone());
+            cx.new(|cx| {
+                gpui_kit::base::Root::new(view, window, cx)
+                    .bg(gpui_kit::transparent_black())
+                    .rounded_none()
+            })
+        }
+    });
+    cx.spawn(async move |_| {
+        let window = window.await?;
+        let view = built
+            .borrow_mut()
+            .take()
+            .expect("open_auxiliary_window ran its build closure");
+        Ok((window.into(), view))
+    })
 }
 
 fn restore_image_viewer_origin(
@@ -144,16 +169,16 @@ fn restore_image_viewer_origin(
     {
         return;
     }
-    focus_main_window(cx);
+    focus_existing_main_window(cx);
 }
 
 pub(crate) fn is_image_viewer_window(window: AnyWindowHandle, cx: &mut App) -> bool {
     shell_windows(cx).image_viewer == Some(window)
 }
 
-/// Whether a popout window id still has a live GPUI handle.
-pub fn popout_window_tracked(window_id: &str, cx: &mut App) -> bool {
-    shell_windows(cx).popouts.contains_key(window_id)
+/// Whether a tool window id still has a live GPUI handle.
+pub fn tool_window_tracked(window_id: &str, cx: &mut App) -> bool {
+    shell_windows(cx).tool_windows.contains_key(window_id)
 }
 
 /// Whether the native image viewer window is open.
@@ -176,43 +201,70 @@ pub fn active_image_viewer(cx: &mut App) -> bool {
     shell_windows(cx).image_viewer == Some(active)
 }
 
-/// The popout id whose GPUI window is active, when one is.
-pub fn active_popout_id(cx: &mut App) -> Option<String> {
+/// Whether `handle` is the tracked GPUI window for tool window `window_id`.
+pub(crate) fn is_tool_window_handle(window_id: &str, handle: AnyWindowHandle, cx: &App) -> bool {
+    cx.try_global::<ShellWindows>()
+        .and_then(|windows| windows.tool_windows.get(window_id).copied())
+        == Some(handle)
+}
+
+/// The tool window id whose GPUI window is active, when one is.
+pub fn active_tool_window_id(cx: &mut App) -> Option<String> {
     let active = cx.active_window()?;
-    let windows = shell_windows(cx);
-    windows
-        .popouts
+    shell_windows(cx)
+        .tool_windows
         .iter()
         .find(|(_, handle)| **handle == active)
         .map(|(id, _)| id.clone())
 }
 
-/// Open missing native windows and close handles whose workspace entries are gone.
+pub(crate) fn request_close_active_tool_window(window_id: &str, cx: &mut App) -> bool {
+    let (handle, view) = {
+        let windows = shell_windows(cx);
+        (
+            windows.tool_windows.get(window_id).copied(),
+            windows.tool_window_views.get(window_id).cloned(),
+        )
+    };
+    if let (Some(handle), Some(view)) = (handle, view) {
+        return handle
+            .update(cx, |_, window, cx| {
+                view.update(cx, |this, cx| this.request_close(window, cx))
+            })
+            .is_ok();
+    }
+    false
+}
+
+/// Open missing native tool windows and close handles whose records are gone.
 pub fn reconcile_shell_windows(state: &Entity<WorkbenchState>, cx: &mut App) {
-    let (popout_ids, native) = {
+    let (tool_ids, native) = {
         let workbench = state.read(cx);
-        let popout_ids = workbench
-            .workspace()
-            .popouts
+        let tool_ids = workbench
+            .tool_windows()
             .keys()
             .cloned()
             .collect::<HashSet<_>>();
-        (popout_ids, workbench.native_dialogs_enabled())
+        (tool_ids, workbench.native_dialogs_enabled())
     };
     let live_windows = cx.windows();
     let stale = shell_windows(cx)
-        .popouts
+        .tool_windows
         .iter()
-        .filter(|(id, window)| !popout_ids.contains(*id) || !live_windows.contains(window))
+        .filter(|(id, window)| !tool_ids.contains(*id) || !live_windows.contains(window))
         .map(|(id, _)| id.clone())
         .collect::<Vec<_>>();
     for window_id in stale {
-        close_tracked_popout(&window_id, cx);
+        close_tracked_tool_window(&window_id, cx);
     }
     if native {
-        for window_id in popout_ids {
-            if !shell_windows(cx).popouts.contains_key(&window_id) {
-                let _ = open_popout_window(state.clone(), window_id, cx);
+        for window_id in tool_ids {
+            let tracked = shell_windows(cx).tool_windows.contains_key(&window_id)
+                || shell_windows(cx)
+                    .pending_tool_windows
+                    .contains_key(&window_id);
+            if !tracked {
+                drop(open_tool_window(state.clone(), window_id, cx));
             }
         }
     }
@@ -224,28 +276,23 @@ pub fn reconcile_shell_windows(state: &Entity<WorkbenchState>, cx: &mut App) {
         && shell_windows(cx).viewer_shown != Some(viewer_revision)
     {
         shell_windows(cx).viewer_shown = Some(viewer_revision);
-        let opened = open_image_viewer_window(state, cx);
-        state.update(cx, |state, cx| {
-            if opened {
-                state.attach_image_viewer_window(cx);
-            } else {
-                state.attach_image_viewer_fallback(cx);
-            }
-        });
+        open_image_viewer_window(state, viewer_revision, cx);
     }
 }
 
-fn close_tracked_popout(window_id: &str, cx: &mut App) {
+fn close_tracked_tool_window(window_id: &str, cx: &mut App) {
     let windows = shell_windows(cx);
-    let closing = windows.closing_popouts.remove(window_id);
-    let Some(handle) = windows.popouts.remove(window_id) else {
-        windows.popout_views.remove(window_id);
+    windows.pending_tool_windows.remove(window_id);
+    if let Some(waiters) = windows.pending_tool_waiters.remove(window_id) {
+        for tx in waiters {
+            let _ = tx.send(None);
+        }
+    }
+    let Some(handle) = windows.tool_windows.remove(window_id) else {
+        windows.tool_window_views.remove(window_id);
         return;
     };
-    windows.popout_views.remove(window_id);
-    if closing {
-        return;
-    }
+    windows.tool_window_views.remove(window_id);
     cx.defer(move |cx| {
         let _ = handle.update(cx, |_view, window, _cx| window.remove_window());
     });
@@ -253,6 +300,7 @@ fn close_tracked_popout(window_id: &str, cx: &mut App) {
 
 fn close_tracked_image_viewer(cx: &mut App) {
     let windows = shell_windows(cx);
+    windows.pending_image_viewer = None;
     let closing = windows.closing_viewer;
     windows.closing_viewer = false;
     windows.viewer_shown = None;
@@ -272,19 +320,25 @@ fn close_tracked_image_viewer(cx: &mut App) {
 /// Close every auxiliary window. Used when the process is quitting.
 pub fn close_auxiliary_windows(cx: &mut App) {
     let windows = shell_windows(cx);
-    let popouts = windows
-        .popouts
+    windows.pending_tool_windows.clear();
+    for (_, waiters) in windows.pending_tool_waiters.drain() {
+        for tx in waiters {
+            let _ = tx.send(None);
+        }
+    }
+    windows.pending_image_viewer = None;
+    let tool_handles = windows
+        .tool_windows
         .drain()
         .map(|(_, handle)| handle)
         .collect::<Vec<_>>();
-    windows.popout_views.clear();
-    windows.closing_popouts.clear();
+    windows.tool_window_views.clear();
     let viewer = windows.image_viewer.take();
     windows.closing_viewer = false;
     windows.viewer_origin = None;
     windows.viewer_shown = None;
     windows.viewer_geometry = None;
-    for handle in popouts {
+    for handle in tool_handles {
         let _ = handle.update(cx, |_view, window, _cx| window.remove_window());
     }
     if let Some(handle) = viewer {
@@ -304,7 +358,7 @@ pub(crate) fn image_viewer_window_bounds(
     }
 }
 
-fn open_image_viewer_window(state: &Entity<WorkbenchState>, cx: &mut App) -> bool {
+fn open_image_viewer_window(state: &Entity<WorkbenchState>, viewer_revision: u64, cx: &mut App) {
     let origin = state
         .read(cx)
         .viewer_origin_window()
@@ -357,7 +411,8 @@ fn open_image_viewer_window(state: &Entity<WorkbenchState>, cx: &mut App) -> boo
                 .update(cx, |_, window, _| window.activate_window())
                 .is_ok()
         {
-            return true;
+            state.update(cx, |state, cx| state.attach_image_viewer_window(cx));
+            return;
         }
         let windows = shell_windows(cx);
         windows.image_viewer = None;
@@ -369,7 +424,7 @@ fn open_image_viewer_window(state: &Entity<WorkbenchState>, cx: &mut App) -> boo
         }
     }
     let state_for_window = state.clone();
-    let opened = open_auxiliary_window(
+    let open_task = open_auxiliary_window(
         WindowOptions {
             display_id,
             window_bounds: Some(if wayland_fullscreen {
@@ -397,20 +452,40 @@ fn open_image_viewer_window(state: &Entity<WorkbenchState>, cx: &mut App) -> boo
         cx,
         move |window, cx| cx.new(|cx| ImageViewerWindow::new_native(state_for_window, window, cx)),
     );
-    match opened {
-        Ok((handle, _view)) => {
-            let windows = shell_windows(cx);
-            windows.image_viewer = Some(handle);
-            windows.viewer_geometry = Some(geometry);
-            let _ = handle.update(cx, |_, window, _| window.activate_window());
-            true
-        }
-        Err(error) => {
-            shell_windows(cx).viewer_origin = None;
-            tracing::debug!(%error, "using in-window image viewer");
-            false
-        }
-    }
+    let state = state.clone();
+    let task = cx.spawn(async move |cx| {
+        let opened = open_task.await;
+        cx.update(|cx| {
+            shell_windows(cx).pending_image_viewer = None;
+            let still_wanted = {
+                let workbench = state.read(cx);
+                workbench.image_viewer().open
+                    && workbench.native_dialogs_enabled()
+                    && workbench.viewer_revision() == viewer_revision
+            };
+            if !still_wanted {
+                if let Ok((handle, _)) = opened {
+                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                }
+                return;
+            }
+            match opened {
+                Ok((handle, _view)) => {
+                    let windows = shell_windows(cx);
+                    windows.image_viewer = Some(handle);
+                    windows.viewer_geometry = Some(geometry);
+                    let _ = handle.update(cx, |_, window, _| window.activate_window());
+                    state.update(cx, |state, cx| state.attach_image_viewer_window(cx));
+                }
+                Err(error) => {
+                    shell_windows(cx).viewer_origin = None;
+                    tracing::debug!(%error, "using in-window image viewer");
+                    state.update(cx, |state, cx| state.attach_image_viewer_fallback(cx));
+                }
+            }
+        });
+    });
+    shell_windows(cx).pending_image_viewer = Some(task);
 }
 
 /// Opens the main window and any restored popouts.
@@ -442,7 +517,7 @@ impl GpuiShellRuntime {
         state: Entity<WorkbenchState>,
         restore: bool,
         cx: &mut App,
-    ) -> gpui_kit::AnyWindowHandle {
+    ) -> Task<gpui_kit::Result<gpui_kit::AnyWindowHandle>> {
         let stored = restore
             .then(|| state.read(cx).workspace().main_window_bounds.clone())
             .flatten();
@@ -452,12 +527,12 @@ impl GpuiShellRuntime {
         let save_geometry = display.is_none();
         let (bounds, display_id) = window_open_geometry(
             stored.map(stored_to_bounds),
-            display,
+            display.as_ref(),
             MAIN_WINDOW_DEFAULT_SIZE,
             cx,
         );
         let state_for_window = state.clone();
-        let (window, _view) = gpui_kit::open_window(
+        let open_task = gpui_kit::open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 display_id,
@@ -466,48 +541,84 @@ impl GpuiShellRuntime {
             },
             cx,
             move |window, cx| cx.new(|cx| AppRootView::new(state_for_window, window, cx)),
-        )
-        .expect("open main window");
-        if save_geometry {
-            save_open_geometry(&state, window, None, display_id, cx);
-        }
-        window
-    }
-
-    pub fn restore_popouts(state: &Entity<WorkbenchState>, cx: &mut App) {
-        let popouts = state.update(cx, |state, cx| state.prepare_popout_restore(cx));
-        for window_id in popouts {
-            let _ = open_popout_window(state.clone(), window_id, cx);
-        }
+        );
+        let (tx, rx) = oneshot::channel();
+        let task = cx.spawn(async move |cx| {
+            let opened = open_task.await;
+            let result = match opened {
+                Ok((window, _view)) => {
+                    cx.update(|cx| {
+                        let windows = shell_windows(cx);
+                        windows.pending_main = None;
+                        windows.main = Some(window);
+                        if save_geometry && state.read(cx).has_persisted_workspace() {
+                            save_open_geometry(&state, window, None, display_id, cx);
+                        }
+                        let _ = window.update(cx, |_view, window, _cx| window.activate_window());
+                    });
+                    Ok(window)
+                }
+                Err(error) => {
+                    cx.update(|cx| {
+                        shell_windows(cx).pending_main = None;
+                    });
+                    tracing::error!(%error, "failed to open main window");
+                    Err(error)
+                }
+            };
+            let _ = tx.send(result);
+        });
+        shell_windows(cx).pending_main = Some(task);
+        cx.spawn(async move |_| match rx.await {
+            Ok(result) => result,
+            Err(_) => Err(std::io::Error::other("main window open cancelled").into()),
+        })
     }
 }
 
-/// Open one popout window for an id already stored on the workspace.
-///
-/// An id that already has a window is focused instead of opened again.
-pub fn open_popout_window(
+/// Open or activate one standalone OS `ToolWindow` for a registered `SurfaceKind::ToolWindow` tab.
+pub fn open_tool_window(
     state: Entity<WorkbenchState>,
     window_id: String,
     cx: &mut App,
-) -> Option<gpui_kit::AnyWindowHandle> {
-    if let Some(handle) = shell_windows(cx).popouts.get(&window_id).copied()
+) -> Task<Option<gpui_kit::AnyWindowHandle>> {
+    if let Some(handle) = shell_windows(cx).tool_windows.get(&window_id).copied()
         && handle
             .update(cx, |_view, window, _cx| window.activate_window())
             .is_ok()
     {
-        return Some(handle);
+        return Task::ready(Some(handle));
     }
-    let popout = state.read(cx).workspace().popouts.get(&window_id).cloned();
-    let popout = popout?;
-    let save_geometry = popout
-        .bounds
-        .as_ref()
-        .and_then(|bounds| state.read(cx).saved_display(Some(&window_id), bounds))
-        .is_none();
-    let (bounds, display_id) = popout_open_geometry(state.read(cx), &popout, cx);
+    if shell_windows(cx)
+        .pending_tool_windows
+        .contains_key(&window_id)
+    {
+        let (tx, rx) = oneshot::channel();
+        shell_windows(cx)
+            .pending_tool_waiters
+            .entry(window_id)
+            .or_default()
+            .push(tx);
+        return cx.spawn(async move |_| rx.await.ok().flatten());
+    }
+    let Some(rec) = state.read(cx).tool_window(&window_id).cloned() else {
+        return Task::ready(None);
+    };
+    let (saved_bounds, saved_display, default_size) = state
+        .read(cx)
+        .tool_window_default_or_saved_bounds(&window_id, cx);
+    let save_geometry = saved_display.is_none();
+    let (bounds, display_id) = window_open_geometry(
+        saved_bounds.map(tool_stored_to_bounds),
+        saved_display.as_ref(),
+        default_size,
+        cx,
+    );
     let state_for_window = state.clone();
-    let id = window_id.clone();
-    let opened = open_auxiliary_window(
+    let wid = window_id.clone();
+    let tab_id = rec.tab.id.clone();
+    let entry_id = rec.entry_id.clone();
+    let open_task = open_auxiliary_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             display_id,
@@ -516,22 +627,107 @@ pub fn open_popout_window(
         },
         false,
         cx,
-        move |window, cx| cx.new(|cx| PopoutWindowView::new(state_for_window, id, window, cx)),
+        move |window, cx| {
+            cx.new(|cx| ToolWindowView::new(state_for_window, wid, tab_id, entry_id, window, cx))
+        },
     );
-    let (handle, view) = match opened {
-        Ok(opened) => opened,
-        Err(error) => {
-            tracing::warn!(%error, %window_id, "recovering dock after native popout failed to open");
-            state.update(cx, |state, cx| state.recover_failed_popout(&window_id, cx));
-            return None;
-        }
-    };
-    let windows = shell_windows(cx);
-    windows.popouts.insert(window_id.clone(), handle);
-    windows.popout_views.insert(window_id.clone(), view);
-    if save_geometry {
-        save_open_geometry(&state, handle, Some(&window_id), display_id, cx);
+    let (tx, rx) = oneshot::channel();
+    shell_windows(cx)
+        .pending_tool_waiters
+        .entry(window_id.clone())
+        .or_default()
+        .push(tx);
+    let task_window_id = window_id.clone();
+    let task = cx.spawn(async move |cx| {
+        let opened = open_task.await;
+        cx.update(|cx| {
+            let waiters = {
+                let windows = shell_windows(cx);
+                windows.pending_tool_windows.remove(&task_window_id);
+                windows
+                    .pending_tool_waiters
+                    .remove(&task_window_id)
+                    .unwrap_or_default()
+            };
+            let result = match opened {
+                Ok((handle, view)) => {
+                    if state.read(cx).tool_window(&task_window_id).is_none() {
+                        let _ = handle.update(cx, |_, window, _| window.remove_window());
+                        None
+                    } else {
+                        let windows = shell_windows(cx);
+                        windows.tool_windows.insert(task_window_id, handle);
+                        windows.tool_window_views.insert(rec.window_id, view);
+                        if save_geometry {
+                            save_open_geometry(&state, handle, Some(&rec.entry_id), display_id, cx);
+                        }
+                        Some(handle)
+                    }
+                }
+                Err(_) => None,
+            };
+            for waiter in waiters {
+                let _ = waiter.send(result);
+            }
+        });
+    });
+    shell_windows(cx)
+        .pending_tool_windows
+        .insert(window_id, task);
+    cx.spawn(async move |_| rx.await.ok().flatten())
+}
+
+/// Synchronously open or activate one tool window inside headless tests without pumping
+/// unrelated background tasks via `run_until_parked`.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn open_tool_window_sync_for_test(
+    cx: &mut gpui_kit::TestAppContext,
+    state: Entity<WorkbenchState>,
+    window_id: String,
+    window_size: gpui_kit::Size<Pixels>,
+) -> Option<AnyWindowHandle> {
+    if let Some(handle) = cx.update(|cx| shell_windows(cx).tool_windows.get(&window_id).copied())
+        && cx
+            .update_window(handle, |_, window, _| window.activate_window())
+            .is_ok()
+    {
+        return Some(handle);
     }
+    let rec = cx.read(|cx| state.read(cx).tool_window(&window_id).cloned())?;
+    let (_, saved_display, _) = cx.read(|cx| {
+        state
+            .read(cx)
+            .tool_window_default_or_saved_bounds(&window_id, cx)
+    });
+    let save_geometry = saved_display.is_none();
+    let state_for_window = state.clone();
+    let wid = window_id.clone();
+    let tab_id = rec.tab.id.clone();
+    let entry_id = rec.entry_id.clone();
+    let (handle, view) =
+        rv_ui_kit::test_support::open_test_window(cx, Some(window_size), move |window, cx| {
+            cx.new(|cx| ToolWindowView::new(state_for_window, wid, tab_id, entry_id, window, cx))
+        });
+    cx.update(|cx| {
+        let waiters = {
+            let windows = shell_windows(cx);
+            windows.pending_tool_windows.remove(&window_id);
+            windows.tool_windows.insert(window_id.clone(), handle);
+            windows
+                .tool_window_views
+                .insert(rec.window_id.clone(), view);
+            windows
+                .pending_tool_waiters
+                .remove(&window_id)
+                .unwrap_or_default()
+        };
+        if save_geometry {
+            save_open_geometry(&state, handle, Some(&rec.entry_id), None, cx);
+        }
+        for waiter in waiters {
+            let _ = waiter.send(Some(handle));
+        }
+    });
     Some(handle)
 }
 
@@ -587,24 +783,6 @@ pub(crate) fn capture_window_geometry(
     };
     let display = window.display(cx).as_deref().map(saved_display);
     (bounds, display)
-}
-
-pub(crate) fn popout_open_geometry(
-    state: &WorkbenchState,
-    popout: &rv_core::PopoutWindowState,
-    cx: &App,
-) -> (Bounds<Pixels>, Option<DisplayId>) {
-    let display = popout
-        .bounds
-        .as_ref()
-        .and_then(|bounds| state.saved_display(Some(&popout.window_id), bounds));
-    let requested = popout_bounds_for(popout.kind, popout.bounds.clone());
-    window_open_geometry(
-        popout.bounds.as_ref().map(|_| requested),
-        display,
-        requested.size,
-        cx,
-    )
 }
 
 fn window_open_geometry(
@@ -695,26 +873,7 @@ pub(crate) fn clamp_to_display(bounds: Bounds<Pixels>, display: Bounds<Pixels>) 
 ///
 /// Saved geometry is clamped to 320×260. A missing rect uses 780×420 for the
 /// bottom dock and 480×640 for a tab. The live window minimum is 320×280.
-pub(crate) fn popout_bounds_for(
-    kind: PopoutWindowKind,
-    stored: Option<StoredBounds>,
-) -> Bounds<Pixels> {
-    stored
-        .map(popout_stored_to_bounds)
-        .unwrap_or_else(|| Bounds {
-            origin: Point::default(),
-            size: popout_default_size(kind),
-        })
-}
-
-fn popout_default_size(kind: PopoutWindowKind) -> gpui_kit::Size<Pixels> {
-    match kind {
-        PopoutWindowKind::BottomDock => POPOUT_BOTTOM_DOCK_SIZE,
-        PopoutWindowKind::Tab => POPOUT_TAB_SIZE,
-    }
-}
-
-fn popout_stored_to_bounds(bounds: StoredBounds) -> Bounds<Pixels> {
+pub(crate) fn tool_stored_to_bounds(bounds: StoredBounds) -> Bounds<Pixels> {
     Bounds {
         origin: point(px(bounds.x as f32), px(bounds.y as f32)),
         size: size(
@@ -728,8 +887,8 @@ fn stored_to_bounds(bounds: StoredBounds) -> Bounds<Pixels> {
     Bounds {
         origin: point(px(bounds.x as f32), px(bounds.y as f32)),
         size: size(
-            px(bounds.width.max(720) as f32),
-            px(bounds.height.max(540) as f32),
+            px(bounds.width.max(i64::from(MIN_WINDOW_WIDTH)) as f32),
+            px(bounds.height.max(i64::from(MIN_WINDOW_HEIGHT)) as f32),
         ),
     }
 }
@@ -737,19 +896,38 @@ fn stored_to_bounds(bounds: StoredBounds) -> Bounds<Pixels> {
 fn is_auxiliary_window(window: &AnyWindowHandle, cx: &mut App) -> bool {
     let windows = shell_windows(cx);
     windows.image_viewer.as_ref() == Some(window)
-        || windows.popouts.values().any(|handle| handle == window)
+        || windows.tool_windows.values().any(|handle| handle == window)
 }
 
-/// Focus the main window after a dock click or a shell locate.
-///
-/// Activating the app is not enough when a popout or another process is key.
-/// The non-auxiliary GPUI window is brought forward as well.
-pub fn focus_main_window(cx: &mut App) {
+fn focus_existing_main_window(cx: &mut App) {
     if actions::installed_workbench(cx).is_some() {
         cx.activate(true);
         if let Some(window) = main_window(cx) {
             let _ = window.update(cx, |_view, window, _cx| window.activate_window());
         }
+    }
+}
+
+/// Focus the main window after a dock click or a shell locate.
+///
+/// On macOS, when the user closed the main window while keeping the process alive,
+/// reopens the main window instead of leaving the app windowless.
+pub fn focus_main_window(cx: &mut App) {
+    let Some(state) = actions::installed_workbench(cx) else {
+        return;
+    };
+    if state.read(cx).quit_confirmed() {
+        return;
+    }
+    cx.activate(true);
+    if let Some(window) = main_window(cx) {
+        let _ = window.update(cx, |_view, window, _cx| window.activate_window());
+        return;
+    }
+    if !main_window_close_quits_app(rv_core::current_platform())
+        && shell_windows(cx).pending_main.is_none()
+    {
+        drop(GpuiShellRuntime::open_main(state, true, cx));
     }
 }
 
@@ -763,6 +941,3 @@ pub(crate) fn main_window(cx: &mut App) -> Option<AnyWindowHandle> {
         .into_iter()
         .find(|window| !is_auxiliary_window(window, cx))
 }
-
-/// Shared service pointer used by the process entrypoint.
-pub type SharedApp = Arc<crate::state::WorkbenchState>;

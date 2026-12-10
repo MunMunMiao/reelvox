@@ -26,21 +26,21 @@ fn merged_english_catalog_area_counts_snapshot() {
         .join("\n");
     insta::assert_snapshot!(counts, @"
     agent: 169
-    coverViewer: 8
+    coverViewer: 10
     inspector: 76
-    library: 125
-    lyrics: 82
+    library: 129
+    lyrics: 86
     mcp: 87
-    oscilloscope: 37
-    peakMeter: 39
+    oscilloscope: 38
+    peakMeter: 43
     player: 24
     properties: 83
     providers: 77
-    settings: 99
-    shell: 98
+    settings: 131
+    shell: 172
     skills: 44
-    spectrogram: 66
-    spectrum: 44
-    transcode: 47
+    spectrogram: 70
+    spectrum: 49
+    transcode: 82
     ");
 }

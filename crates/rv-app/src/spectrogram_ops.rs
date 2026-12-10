@@ -11,8 +11,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rv_audio::{
-    DecodeCancelToken, SpectrogramData, SpectrogramRequest, WindowKind, compute_spectrogram,
-    is_native_rodio_format, sanitize_spectrogram_fft_size,
+    DecodeCancelToken, ProgressiveSpectrogramBuilder, SpectrogramData, SpectrogramRequest,
+    WindowKind, compute_spectrogram, compute_spectrogram_streaming, is_native_rodio_format,
+    sanitize_spectrogram_fft_size,
 };
 use rv_core::{RpcErrorCode, RpcErrorPayload};
 use rv_media::{probe_audio_file, resolve_ffmpeg_binary};
@@ -147,6 +148,13 @@ struct ProbePlan {
     needs_probe: bool,
 }
 
+#[derive(Clone, Copy)]
+struct SpectrogramSpec {
+    track_id: i64,
+    fft_size: usize,
+    window: WindowKind,
+}
+
 impl AppService {
     /// Analyses a track on the blocking pool. The async form probes a CUE or non-native file
     /// first; the `_blocking` form is for callers already on a blocking thread.
@@ -180,8 +188,14 @@ impl AppService {
         } else {
             (None, None)
         };
+        let spec = SpectrogramSpec {
+            track_id,
+            fft_size,
+            window,
+        };
         self.run_blocking(move |app| {
-            app.analyze_spectrogram_inner(track_id, fft_size, window, &cancel, probe, on_progress)
+            let mut on_progress = on_progress;
+            app.analyze_spectrogram_inner(spec, &cancel, probe, &mut on_progress, None)
         })
         .await
     }
@@ -193,28 +207,76 @@ impl AppService {
         fft_size: usize,
         window: WindowKind,
         cancel: &DecodeCancelToken,
-        on_progress: F,
+        mut on_progress: F,
     ) -> Result<Arc<SpectrogramData>, RpcErrorPayload>
     where
         F: FnMut(f32),
     {
-        let fft_size = sanitize_spectrogram_fft_size(fft_size);
+        let spec = SpectrogramSpec {
+            track_id,
+            fft_size: sanitize_spectrogram_fft_size(fft_size),
+            window,
+        };
+        self.analyze_spectrogram_blocking_inner(spec, cancel, &mut on_progress, None)
+    }
+
+    /// Blocking spectrogram analysis that also emits progressive partial snapshots during decode.
+    pub fn analyze_spectrogram_streaming_blocking<P, S>(
+        &self,
+        track_id: i64,
+        fft_size: usize,
+        window: WindowKind,
+        cancel: &DecodeCancelToken,
+        mut on_progress: P,
+        mut on_snapshot: S,
+    ) -> Result<Arc<SpectrogramData>, RpcErrorPayload>
+    where
+        P: FnMut(f32),
+        S: FnMut(Arc<SpectrogramData>),
+    {
+        let spec = SpectrogramSpec {
+            track_id,
+            fft_size: sanitize_spectrogram_fft_size(fft_size),
+            window,
+        };
+        self.analyze_spectrogram_blocking_inner(
+            spec,
+            cancel,
+            &mut on_progress,
+            Some(&mut on_snapshot),
+        )
+    }
+
+    fn analyze_spectrogram_blocking_inner(
+        &self,
+        spec: SpectrogramSpec,
+        cancel: &DecodeCancelToken,
+        on_progress: &mut dyn FnMut(f32),
+        on_snapshot: Option<&mut dyn FnMut(Arc<SpectrogramData>)>,
+    ) -> Result<Arc<SpectrogramData>, RpcErrorPayload> {
         #[cfg(any(test, feature = "test-support"))]
-        if let Some(seeded) = self.spectrogram_cache().seeded(track_id, fft_size, window) {
+        if let Some(seeded) =
+            self.spectrogram_cache()
+                .seeded(spec.track_id, spec.fft_size, spec.window)
+        {
             if cancel.is_cancelled() {
                 return Err(cancelled());
             }
-            let mut on_progress = on_progress;
             on_progress(1.0);
             return Ok(seeded);
         }
-        let plan = self.probe_plan(track_id)?;
+        let plan = self.probe_plan(spec.track_id)?;
         let probe = if plan.needs_probe {
             probe_native_format_blocking(&plan.file_path)
         } else {
             (None, None)
         };
-        self.analyze_spectrogram_inner(track_id, fft_size, window, cancel, probe, on_progress)
+        self.analyze_spectrogram_inner(spec, cancel, probe, on_progress, on_snapshot)
+    }
+
+    /// Hint to asynchronously prepare at most one warm standby spectrogram worker subprocess.
+    pub fn prewarm_spectrogram_worker(&self) {
+        self.workers().prewarm_spectrogram();
     }
 
     /// Seeds a deterministic analysis for UI tests, keyed by track and optionally FFT settings.
@@ -235,22 +297,20 @@ impl AppService {
         );
     }
 
-    fn analyze_spectrogram_inner<F>(
+    fn analyze_spectrogram_inner(
         &self,
-        track_id: i64,
-        fft_size: usize,
-        window: WindowKind,
+        spec: SpectrogramSpec,
         cancel: &DecodeCancelToken,
         probe: (Option<u32>, Option<u16>),
-        mut on_progress: F,
-    ) -> Result<Arc<SpectrogramData>, RpcErrorPayload>
-    where
-        F: FnMut(f32),
-    {
+        on_progress: &mut dyn FnMut(f32),
+        on_snapshot: Option<&mut dyn FnMut(Arc<SpectrogramData>)>,
+    ) -> Result<Arc<SpectrogramData>, RpcErrorPayload> {
         if cancel.is_cancelled() {
             return Err(cancelled());
         }
-        let fft_size = sanitize_spectrogram_fft_size(fft_size);
+        let fft_size = sanitize_spectrogram_fft_size(spec.fft_size);
+        let track_id = spec.track_id;
+        let window = spec.window;
         #[cfg(any(test, feature = "test-support"))]
         if let Some(seeded) = self.spectrogram_cache().seeded(track_id, fft_size, window) {
             if cancel.is_cancelled() {
@@ -318,8 +378,35 @@ impl AppService {
             window,
             max_columns: SPECTROGRAM_MAX_COLUMNS,
         };
-        let data = compute_spectrogram(&request, cancel, &mut on_progress)
-            .map_err(|error| map_domain_error_to_rpc(crate::AppError::AudioDecode(error)))?;
+        let data = match (self.workers().spectrogram_runner(), on_snapshot) {
+            (Some(runner), Some(on_snapshot)) => {
+                runner.analyze_streaming(&request, cancel, on_progress, &mut |snapshot| {
+                    on_snapshot(Arc::new(snapshot));
+                })
+            }
+            (Some(runner), None) => runner.analyze(&request, cancel, on_progress),
+            (None, Some(on_snapshot)) => {
+                let mut builder = ProgressiveSpectrogramBuilder::new();
+                compute_spectrogram_streaming(
+                    &request,
+                    cancel,
+                    &mut |fraction| on_progress(fraction),
+                    &mut |batch| {
+                        if builder.apply_batch(batch).is_ok()
+                            && let Some(snapshot) = builder.snapshot()
+                        {
+                            on_snapshot(Arc::new(snapshot));
+                        }
+                    },
+                    None,
+                )
+            }
+            (None, None) => compute_spectrogram(&request, cancel, on_progress),
+        }
+        .map_err(map_domain_error_to_rpc)?;
+        if cancel.is_cancelled() {
+            return Err(cancelled());
+        }
         let data = Arc::new(data);
         self.spectrogram_cache().insert(key, Arc::clone(&data));
         Ok(data)
@@ -502,5 +589,105 @@ mod tests {
             ..SpectrogramCache::default()
         };
         assert!(!single.should_evict(), "the newest entry always stays");
+    }
+
+    #[tokio::test]
+    async fn in_process_streaming_emits_snapshots_and_caches_only_completed() {
+        let dir = tempfile::tempdir().unwrap();
+        let app =
+            AppService::open(crate::AppServiceConfig::in_memory_for_testing(dir.path())).unwrap();
+        let wav = dir.path().join("inproc-stream.wav");
+        let sample_rate = 44_100_u32;
+        let frames = 264_600_u32;
+        let len = frames * 4;
+        let mut body = Vec::with_capacity(44 + len as usize);
+        body.extend_from_slice(b"RIFF");
+        body.extend_from_slice(&(36 + len).to_le_bytes());
+        body.extend_from_slice(b"WAVEfmt ");
+        body.extend_from_slice(&16_u32.to_le_bytes());
+        body.extend_from_slice(&1_u16.to_le_bytes());
+        body.extend_from_slice(&2_u16.to_le_bytes());
+        body.extend_from_slice(&sample_rate.to_le_bytes());
+        body.extend_from_slice(&(sample_rate * 4).to_le_bytes());
+        body.extend_from_slice(&4_u16.to_le_bytes());
+        body.extend_from_slice(&16_u16.to_le_bytes());
+        body.extend_from_slice(b"data");
+        body.extend_from_slice(&len.to_le_bytes());
+        for frame in 0..frames {
+            let phase = f64::from(frame % 100) * std::f64::consts::TAU / 100.0;
+            body.extend_from_slice(&((phase.sin() * 8192.0) as i16).to_le_bytes());
+            body.extend_from_slice(&((phase.cos() * 8192.0) as i16).to_le_bytes());
+        }
+        std::fs::write(&wav, body).unwrap();
+
+        let worklist_id = app
+            .list_worklists()
+            .unwrap()
+            .into_iter()
+            .find(|list| list.is_default)
+            .unwrap()
+            .id;
+        let report = app
+            .add_paths(&rv_core::AddPathsParams {
+                worklist_id,
+                paths: vec![wav.to_string_lossy().into_owned()],
+                full: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(report.added, 1);
+        let track_id = app
+            .query_tracks(&rv_core::LibraryQuery::default())
+            .unwrap()
+            .rows[0]
+            .id;
+
+        let cancel = DecodeCancelToken::new();
+        let mut cancel_snapshots = 0usize;
+        let err = app
+            .analyze_spectrogram_streaming_blocking(
+                track_id,
+                512,
+                WindowKind::Hann,
+                &cancel,
+                |_| {},
+                |_| {
+                    cancel_snapshots += 1;
+                    cancel.cancel();
+                },
+            )
+            .expect_err("cancel on snapshot must abort and skip cache");
+        assert_eq!(err.code, RpcErrorCode::Cancelled);
+        assert!(cancel_snapshots >= 1);
+
+        let mut snapshots = Vec::new();
+        let completed = app
+            .analyze_spectrogram_streaming_blocking(
+                track_id,
+                512,
+                WindowKind::Hann,
+                &DecodeCancelToken::new(),
+                |_| {},
+                |snapshot| snapshots.push(snapshot),
+            )
+            .expect("in-process streaming completion");
+        assert!(!snapshots.is_empty());
+        assert!(completed.stats().measured_cutoff_hz.is_some());
+
+        let mut cached_snapshots = Vec::new();
+        let mut cached_progress = Vec::new();
+        let cached = app
+            .analyze_spectrogram_streaming_blocking(
+                track_id,
+                512,
+                WindowKind::Hann,
+                &DecodeCancelToken::new(),
+                |p| cached_progress.push(p),
+                |snapshot| cached_snapshots.push(snapshot),
+            )
+            .expect("cache hit");
+        assert!(Arc::ptr_eq(&cached, &completed));
+        assert!(cached_snapshots.is_empty());
+        assert_eq!(cached_progress, [1.0]);
     }
 }

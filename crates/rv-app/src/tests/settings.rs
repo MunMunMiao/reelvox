@@ -4,8 +4,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rv_core::{
-    AppSettings, BackendEvent, PlaybackMode, PlaybackSettings, RpcErrorCode, SettingsKey,
-    SettingsPatch, SettingsResetParams,
+    AppSettings, BackendEvent, ColorThemeId, PlaybackMode, PlaybackSettings, RpcErrorCode,
+    SettingsKey, SettingsPatch, SettingsResetParams, UiFontSize,
 };
 use serde_json::json;
 
@@ -189,25 +189,44 @@ async fn settings_recover_reset_and_diagnostics_zip_redacts_secrets() {
         .repo()
         .set_setting("theme", "\"not-a-theme\"")
         .expect("invalid theme");
+    test.app
+        .repo()
+        .set_setting("colorTheme", "\"not-a-color-theme\"")
+        .expect("invalid color theme");
+    test.app
+        .repo()
+        .set_setting("uiFontSize", "\"not-a-size\"")
+        .expect("invalid font size");
     let settings = test.app.dispatch("settings.get", json!({})).await.unwrap();
     assert_eq!(settings["locale"], "en-US");
     assert_eq!(settings["theme"], "system");
+    assert_eq!(settings["colorTheme"], "studio-stone");
+    assert_eq!(settings["uiFontSize"], "default");
 
     let mut events = test.app.subscribe_events();
     let ignored = test
         .app
-        .dispatch("settings.set", json!({"locale": null, "theme": null}))
+        .dispatch(
+            "settings.set",
+            json!({"locale": null, "theme": null, "colorTheme": null, "uiFontSize": null}),
+        )
         .await
         .unwrap();
     assert_eq!(ignored["locale"], "en-US");
+    assert_eq!(ignored["colorTheme"], "studio-stone");
+    assert_eq!(ignored["uiFontSize"], "default");
     assert!(events.try_recv().is_err());
 
     let updated = test
         .app
-        .dispatch("settings.set", json!({"locale": "zh-Hans"}))
+        .dispatch(
+            "settings.set",
+            json!({"locale": "zh-Hans", "colorTheme": "phosphor-jade"}),
+        )
         .await
         .unwrap();
     assert_eq!(updated["locale"], "zh-Hans");
+    assert_eq!(updated["colorTheme"], "phosphor-jade");
     assert!(
         updated["revision"]
             .as_u64()
@@ -217,6 +236,7 @@ async fn settings_recover_reset_and_diagnostics_zip_redacts_secrets() {
     match events.recv().await.expect("settings event") {
         BackendEvent::SettingsChanged(payload) => {
             assert!(payload.keys.contains(&rv_core::SettingsKey::Locale));
+            assert!(payload.keys.contains(&rv_core::SettingsKey::ColorTheme));
             assert_eq!(Some(payload.revision), updated["revision"].as_u64());
         }
         other => panic!("unexpected {other:?}"),
@@ -224,13 +244,15 @@ async fn settings_recover_reset_and_diagnostics_zip_redacts_secrets() {
 
     let reset = test
         .app
-        .dispatch("settings.reset", json!({"keys": ["locale"]}))
+        .dispatch("settings.reset", json!({"keys": ["locale", "colorTheme"]}))
         .await
         .unwrap();
     assert_eq!(reset["locale"], "en-US");
+    assert_eq!(reset["colorTheme"], "studio-stone");
     match events.recv().await.expect("reset event") {
         BackendEvent::SettingsChanged(payload) => {
             assert!(payload.keys.contains(&rv_core::SettingsKey::Locale));
+            assert!(payload.keys.contains(&rv_core::SettingsKey::ColorTheme));
         }
         other => panic!("unexpected {other:?}"),
     }
@@ -299,8 +321,10 @@ async fn settings_recover_reset_and_diagnostics_zip_redacts_secrets() {
 fn settings_get_and_set_avoid_redundant_sqlite_queries() {
     let test = open_app();
     let app = &test.app;
-    let mut workspace = rv_core::WorkspaceState::default();
-    workspace.docks.right.size = 420;
+    let workspace = rv_core::WorkspaceState {
+        active_worklist_id: Some(42),
+        ..rv_core::WorkspaceState::default()
+    };
     app.set_settings(SettingsPatch {
         workspace: Some(Some(workspace.clone())),
         theme: Some(Some(rv_core::ThemePreference::Dark)),
@@ -310,7 +334,7 @@ fn settings_get_and_set_avoid_redundant_sqlite_queries() {
 
     app.reset_telemetry();
     let loaded = app.get_settings().unwrap();
-    assert_eq!(loaded.workspace.docks.right.size, 420);
+    assert_eq!(loaded.workspace.active_worklist_id, Some(42));
     assert_eq!(loaded.theme, rv_core::ThemePreference::Dark);
     let snap_get = app.telemetry_snapshot();
     assert_eq!(
@@ -326,7 +350,7 @@ fn settings_get_and_set_avoid_redundant_sqlite_queries() {
         })
         .unwrap();
     assert_eq!(updated.settings.locale, rv_core::Locale::ZhHans);
-    assert_eq!(updated.settings.workspace.docks.right.size, 420);
+    assert_eq!(updated.settings.workspace.active_worklist_id, Some(42));
     let snap_set = app.telemetry_snapshot();
     assert_eq!(
         snap_set.sqlite.query_count, 1,
@@ -791,4 +815,325 @@ async fn partial_apply_and_undo_invalidate_cover_cache_and_emit_library_changed(
         }
         other => panic!("expected LibraryChanged(Undo), got {other:?}"),
     }
+}
+
+#[test]
+fn color_theme_persists_across_reload_and_resets_with_all_keys() {
+    use crate::AppServiceConfig;
+
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let app = AppService::open(AppServiceConfig::for_testing(dir.path())).unwrap();
+        let mut events = app.subscribe_events();
+        let written = app
+            .set_settings(SettingsPatch {
+                color_theme: Some(Some(ColorThemeId::PhosphorJade)),
+                ..SettingsPatch::default()
+            })
+            .unwrap();
+        assert_eq!(written.settings.color_theme, ColorThemeId::PhosphorJade);
+        match events.try_recv().unwrap() {
+            BackendEvent::SettingsChanged(payload) => {
+                assert_eq!(payload.keys, [SettingsKey::ColorTheme]);
+                assert_eq!(payload.revision, written.revision);
+            }
+            other => panic!("expected SettingsChanged, got {other:?}"),
+        }
+        assert_eq!(
+            app.repo().get_setting("colorTheme").unwrap().as_deref(),
+            Some("\"phosphor-jade\"")
+        );
+    }
+
+    let reloaded = AppService::open(AppServiceConfig::for_testing(dir.path())).unwrap();
+    assert_eq!(
+        reloaded.get_settings().unwrap().color_theme,
+        ColorThemeId::PhosphorJade
+    );
+    let mut events = reloaded.subscribe_events();
+    let reset = reloaded
+        .reset_settings(&SettingsResetParams {
+            keys: SettingsKey::ALL.to_vec(),
+        })
+        .unwrap();
+    assert_eq!(reset.settings.color_theme, ColorThemeId::StudioStone);
+    match events.try_recv().unwrap() {
+        BackendEvent::SettingsChanged(payload) => {
+            assert!(payload.keys.contains(&SettingsKey::ColorTheme));
+            assert_eq!(payload.keys.len(), SettingsKey::ALL.len());
+        }
+        other => panic!("expected SettingsChanged, got {other:?}"),
+    }
+    assert_eq!(
+        reloaded.get_settings().unwrap().color_theme,
+        ColorThemeId::StudioStone
+    );
+}
+
+#[test]
+fn ui_font_size_persists_across_reload_and_resets_with_all_keys() {
+    use crate::AppServiceConfig;
+
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let app = AppService::open(AppServiceConfig::for_testing(dir.path())).unwrap();
+        assert_eq!(
+            app.get_settings().unwrap().ui_font_size,
+            UiFontSize::Default,
+            "a database with no uiFontSize row uses the 16px baseline"
+        );
+        app.repo()
+            .set_setting("uiFontSize", "{corrupt")
+            .expect("corrupt font size");
+        assert_eq!(
+            app.get_settings().unwrap().ui_font_size,
+            UiFontSize::Default
+        );
+
+        let mut events = app.subscribe_events();
+        let written = app
+            .set_settings(SettingsPatch {
+                ui_font_size: Some(Some(UiFontSize::ExtraLarge)),
+                ..SettingsPatch::default()
+            })
+            .unwrap();
+        assert_eq!(written.settings.ui_font_size, UiFontSize::ExtraLarge);
+        match events.try_recv().unwrap() {
+            BackendEvent::SettingsChanged(payload) => {
+                assert_eq!(payload.keys, [SettingsKey::UiFontSize]);
+                assert_eq!(payload.revision, written.revision);
+            }
+            other => panic!("expected SettingsChanged, got {other:?}"),
+        }
+        assert_eq!(
+            app.repo().get_setting("uiFontSize").unwrap().as_deref(),
+            Some("\"extra-large\"")
+        );
+
+        let ignored = app
+            .set_settings(SettingsPatch {
+                ui_font_size: Some(None),
+                ..SettingsPatch::default()
+            })
+            .unwrap();
+        assert_eq!(ignored.settings.ui_font_size, UiFontSize::ExtraLarge);
+        assert!(
+            events.try_recv().is_err(),
+            "JSON null is a no-op and must not emit SettingsChanged"
+        );
+        assert_eq!(
+            app.repo().get_setting("uiFontSize").unwrap().as_deref(),
+            Some("\"extra-large\"")
+        );
+    }
+
+    let reloaded = AppService::open(AppServiceConfig::for_testing(dir.path())).unwrap();
+    assert_eq!(
+        reloaded.get_settings().unwrap().ui_font_size,
+        UiFontSize::ExtraLarge
+    );
+    let mut events = reloaded.subscribe_events();
+    let reset = reloaded
+        .reset_settings(&SettingsResetParams {
+            keys: SettingsKey::ALL.to_vec(),
+        })
+        .unwrap();
+    assert_eq!(reset.settings.ui_font_size, UiFontSize::Default);
+    match events.try_recv().unwrap() {
+        BackendEvent::SettingsChanged(payload) => {
+            assert!(payload.keys.contains(&SettingsKey::UiFontSize));
+            assert_eq!(payload.keys.len(), SettingsKey::ALL.len());
+        }
+        other => panic!("expected SettingsChanged, got {other:?}"),
+    }
+    assert_eq!(
+        reloaded.get_settings().unwrap().ui_font_size,
+        UiFontSize::Default
+    );
+    assert!(reloaded.repo().get_setting("uiFontSize").unwrap().is_none());
+}
+
+#[test]
+fn initial_settings_reports_has_ws_only_for_valid_grid_workspace() {
+    use crate::AppServiceConfig;
+    use rv_core::{
+        CanvasItem, CanvasResizeMode, GridRect, LayoutPresetId, SettingsKey, SettingsResetParams,
+        TabRecord, WorkspaceState,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let app = AppService::open(AppServiceConfig::for_testing(dir.path())).unwrap();
+
+    // 1) Missing workspace row -> has_ws == false, fallback WorkspaceState::default().
+    app.reset_telemetry();
+    let (snap, has_ws) = app.initial_settings().unwrap();
+    assert!(!has_ws);
+    assert_eq!(snap.settings.workspace, WorkspaceState::default());
+    assert_eq!(app.telemetry_snapshot().sqlite.query_count, 1);
+
+    // 2) Corrupt JSON -> has_ws == false, fallback WorkspaceState::default().
+    app.db()
+        .with_conn(|conn| {
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES ('workspace', '{corrupt')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let (snap, has_ws) = app.initial_settings().unwrap();
+    assert!(!has_ws);
+    assert_eq!(snap.settings.workspace, WorkspaceState::default());
+
+    // 3) Legacy dock JSON -> has_ws == false, fallback WorkspaceState::default().
+    app.db()
+        .with_conn(|conn| {
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES ('workspace', ?1)",
+                [r#"{"docks":{"left":{"open":true,"size":240,"root":null,"activeGroupId":null},"right":{"open":true,"size":320,"root":null,"activeGroupId":null},"bottom":{"open":false,"size":220,"root":null,"activeGroupId":null}},"popouts":{},"tabs":{}}"#],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let (snap, has_ws) = app.initial_settings().unwrap();
+    assert!(!has_ws);
+    assert_eq!(snap.settings.workspace, WorkspaceState::default());
+
+    // 4) Structurally malformed canvas JSON (unplaced tab) -> has_ws == false.
+    let mut tabs = std::collections::BTreeMap::new();
+    tabs.insert(
+        "unplaced".into(),
+        TabRecord {
+            id: "unplaced".into(),
+            plugin: "chat".into(),
+            run_id: "default".into(),
+            title: None,
+            state: serde_json::json!({}),
+        },
+    );
+    let malformed = WorkspaceState {
+        resize_mode: CanvasResizeMode::FollowNoOverflow,
+        fixed_canvas_size: None,
+        items: Vec::new(),
+        tabs,
+        active_worklist_id: None,
+        main_window_bounds: None,
+        grid_version: rv_core::CURRENT_GRID_VERSION,
+    };
+    app.db()
+        .with_conn(|conn| {
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES ('workspace', ?1)",
+                [serde_json::to_string(&malformed).unwrap()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let (snap, has_ws) = app.initial_settings().unwrap();
+    assert!(!has_ws);
+    assert_eq!(snap.settings.workspace, WorkspaceState::default());
+
+    // 5) Valid grid WorkspaceState -> has_ws == true, exact persisted layout restored.
+    let mut valid = WorkspaceState::from_preset(LayoutPresetId::Blank);
+    valid.items.push(CanvasItem::Block {
+        id: "block-chat".into(),
+        tab_id: "tab-chat".into(),
+        rect: GridRect {
+            col: 0,
+            row: 0,
+            col_span: 24,
+            row_span: 24,
+        },
+    });
+    valid.tabs.insert(
+        "tab-chat".into(),
+        TabRecord {
+            id: "tab-chat".into(),
+            plugin: "chat".into(),
+            run_id: "session:init".into(),
+            title: Some("Chat".into()),
+            state: serde_json::json!({"draft": "hello"}),
+        },
+    );
+    app.set_settings(SettingsPatch {
+        workspace: Some(Some(valid.clone())),
+        ..SettingsPatch::default()
+    })
+    .unwrap();
+    let (snap, has_ws) = app.initial_settings().unwrap();
+    assert!(has_ws);
+    assert_eq!(snap.settings.workspace, valid);
+
+    // 6) Resetting only Workspace deletes row -> has_ws flips back to false.
+    app.reset_settings(&SettingsResetParams {
+        keys: vec![SettingsKey::Workspace],
+    })
+    .unwrap();
+    let (snap, has_ws) = app.initial_settings().unwrap();
+    assert!(!has_ws);
+    assert_eq!(snap.settings.workspace, WorkspaceState::default());
+}
+
+#[tokio::test]
+async fn settings_accepts_fixed_canvas_minimum_bounds_360x220_in_set_and_get() {
+    use rv_core::{CanvasResizeMode, CanvasSizePx, LayoutPresetId, WorkspaceState};
+
+    let test = open_app();
+    let fixed_min = WorkspaceState {
+        resize_mode: CanvasResizeMode::FixedScroll,
+        fixed_canvas_size: Some(CanvasSizePx {
+            width: 360,
+            height: 220,
+        }),
+        ..WorkspaceState::from_preset(LayoutPresetId::Blank)
+    };
+    let set_resp = test
+        .app
+        .dispatch("settings.set", serde_json::json!({"workspace": fixed_min}))
+        .await
+        .unwrap();
+    assert_eq!(
+        set_resp["workspace"]["fixedCanvasSize"],
+        serde_json::json!({"width": 360, "height": 220})
+    );
+
+    let get_resp = test
+        .app
+        .dispatch("settings.get", serde_json::json!({}))
+        .await
+        .unwrap();
+    assert_eq!(
+        get_resp["workspace"]["fixedCanvasSize"],
+        serde_json::json!({"width": 360, "height": 220})
+    );
+
+    // Values below 360x220 remain rejected symmetrically.
+    let too_short = WorkspaceState {
+        resize_mode: CanvasResizeMode::FixedScroll,
+        fixed_canvas_size: Some(CanvasSizePx {
+            width: 360,
+            height: 219,
+        }),
+        ..WorkspaceState::from_preset(LayoutPresetId::Blank)
+    };
+    assert!(
+        test.app
+            .dispatch("settings.set", serde_json::json!({"workspace": too_short}))
+            .await
+            .is_err()
+    );
+    let too_narrow = WorkspaceState {
+        resize_mode: CanvasResizeMode::FixedScroll,
+        fixed_canvas_size: Some(CanvasSizePx {
+            width: 359,
+            height: 220,
+        }),
+        ..WorkspaceState::from_preset(LayoutPresetId::Blank)
+    };
+    assert!(
+        test.app
+            .dispatch("settings.set", serde_json::json!({"workspace": too_narrow}))
+            .await
+            .is_err()
+    );
 }

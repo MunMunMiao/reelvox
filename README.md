@@ -2,7 +2,7 @@
 
 Reelvox is a native desktop audio library manager, tag editor, player,
 transcoder, and AI agent. The workspace is Rust (edition 2024): GPUI via
-`gpui-kit` 0.11.0, the agent runtime via `rig` 0.47.1, the library database via
+`gpui-kit` 0.13.0, the agent runtime via `rig` 0.47.2, the library database via
 `rusqlite` 0.43.0, and playback via `rodio` 0.23.0 / `cpal` 0.18.2. Tag reading
 and writing uses TagLib 2.3.2 (with utfcpp), linked statically through
 `rv-taglib`. Decode, probe, and transcode use audio-only LGPL FFmpeg and
@@ -37,9 +37,9 @@ FFprobe sidecars, either bundled or found on `PATH`.
 | `crates/rv-app` | `AppService`: RPC dispatch and the narrow methods the UI calls; wires the engines together. |
 | `crates/rv-ui-kit` | Shared GPUI components, theme, and formatting. |
 | `crates/rv-plugin-api` | Built-in plugin contract, contribution manifests, and host services. |
-| `crates/plugins/` | Chat, cover viewer, properties, transcode, lyrics, peak meter, spectrum, oscilloscope, and spectrogram plugins compiled into the app. Each plugin owns its UI and message catalogs. |
+| `crates/plugins/` | Library, player, chat, cover viewer, properties, transcode, lyrics, peak meter, spectrum, oscilloscope, and spectrogram plugins compiled into the app. Each plugin owns its UI and message catalogs. |
 | `crates/rv-ui` | GPUI workbench shell, plugin registry, and the `reelvox` binary. |
-| `crates/rig-sqlite-compat` | Unpublished `rig-sqlite` stand-in on `rusqlite` 0.43, so `rig` 0.47.1 does not pull `rusqlite` 0.32. |
+| `crates/rig-sqlite-compat` | Unpublished `rig-sqlite` stand-in on `rusqlite` 0.43, so `rig` 0.47.2 does not pull `rusqlite` 0.32. |
 | `taglib/` | TagLib 2.3.2 submodule, including nested `taglib/3rdparty/utfcpp`. |
 | `messages/parts/` | Host UI catalogs, one JSON file per area and locale. See `messages/README.md`. |
 | `assets/skills/` | Built-in assistant skills. |
@@ -119,9 +119,8 @@ DevTools renderer after Kit initializes.
 
 ## Licensing and third-party notices
 
-Original code, documentation, built-in skills, and original assets are dedicated
-under [CC0 1.0 Universal](CC0-1.0.txt). See [PUBLIC-DOMAIN.md](PUBLIC-DOMAIN.md).
-No attribution is required for those works.
+Original code, documentation, built-in skills, and original assets are licensed
+under the [MIT License](LICENSE).
 
 Third-party components keep their own terms:
 

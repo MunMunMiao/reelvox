@@ -13,12 +13,14 @@ mod scan_writer;
 pub mod scanner;
 pub mod scope;
 pub mod support;
+mod taglib_exec;
 pub mod transcoder;
 pub mod walk;
 
 pub use batch_rules::{
     AutoNumberError, BatchRuleError, InvalidFindPattern, MAX_PAD_WIDTH, apply_batch_edit,
-    preview_batch_edit, validate_auto_number, validate_batch_rules, validate_find_pattern,
+    apply_batch_edit_with_progress, preview_batch_edit, validate_auto_number, validate_batch_rules,
+    validate_find_pattern,
 };
 pub use binaries::{
     BinaryResolveError, BinaryResolveOptions, BundledMediaTool, ToolVersions,
@@ -38,18 +40,20 @@ pub use lyrics::{
     LyricsSourceKind, LyricsWritePlan, MAX_LYRICS_FILE_BYTES, SaveLyricsResult, SidecarWriteOp,
     TrackLyricsSnapshot, active_line_index, bake_offset_ms, build_display_groups,
     decode_lyrics_bytes, format_lrc, format_plain_text, has_valid_timestamps, load_track_lyrics,
-    parse_lyrics, plan_lyrics_write, save_track_lyrics, sidecar_lrc_path, sort_lines_by_time,
-    strip_timestamps,
+    load_track_lyrics_with_taglib, parse_lyrics, plan_lyrics_write, save_track_lyrics,
+    save_track_lyrics_with_taglib, sidecar_lrc_path, sort_lines_by_time, strip_timestamps,
 };
 pub use metadata_edit::{
     ApplyEditsRequest, EditError, EditErrorCode, GLOBAL_WRITE_GATE, PartialEditCommit, WriteGate,
-    apply_track_edits, detect_id3v2_major_version, detect_image_mime, diff_property_maps,
-    get_edit_batch_diff, normalize_tag_key, undo_edit_batch,
+    apply_track_edits, apply_track_edits_with_progress, detect_id3v2_major_version,
+    detect_image_mime, diff_property_maps, get_edit_batch_diff, normalize_tag_key, undo_edit_batch,
+    undo_edit_batch_with_progress,
 };
 pub use probe::{
     AudioProbeInfo, MediaProbeError, MediaProbeErrorCode, probe_audio_file, probe_media,
 };
 pub use scanner::{ScanError, ScanOptions, ScanProgress, import_library_paths, scan_library_root};
+pub use scope::{ScopeError, load_tracks_by_ids, load_tracks_in_worklist, worklist_member_ids};
 pub use transcoder::{
     TimeRange, TranscodeBatchUpdate, TranscodeError, TranscodeErrorCode, TranscodeFileOutput,
     TranscodeFileRequest, TranscodeTracksRequest, get_transcode_preset, list_transcode_presets,

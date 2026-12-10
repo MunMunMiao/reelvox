@@ -1,6 +1,9 @@
 {
   "$schema": "https://inlang.com/schema/inlang-message-format",
   "lyrics.name": "歌词",
+  "lyrics.live.name": "实时歌词",
+  "lyrics.live.open": "打开实时歌词",
+  "lyrics.track.name": "歌词查看/编辑",
   "lyrics.command.open": "打开歌词",
   "lyrics.menu.view": "查看歌词",
   "lyrics.menu.edit": "编辑歌词",
@@ -24,6 +27,7 @@
   "lyrics.empty.noTrackDesc": "开始播放即可跟随显示歌词，或在曲库中右键单曲查看或编辑歌词。",
   "lyrics.empty.noLyricsTitle": "暂无歌词",
   "lyrics.empty.noLyricsDesc": "可立即录入有轴或无轴歌词，或导入已有的 .lrc 文件。",
+  "lyrics.live.noLyricsDesc": "当前曲目暂无歌词，可打开单曲歌词编辑器录入或导入歌词。",
   "lyrics.empty.startEdit": "开始编辑歌词",
   "lyrics.empty.importLrc": "导入 .lrc",
   "lyrics.editor.kindSynced": "有时间轴",

@@ -4,7 +4,8 @@
 //! engineering convention the host does not mirror. Bars, curves and LED bricks all scale
 //! their geometry from the live plot size, so a 128-band pane stays legible when narrow.
 
-use rv_audio::analysis::{FreqScale, SpectrumAnalyzer};
+use gpui_kit::Pixels;
+use rv_audio::analysis::{FreqScale, SpectrumAnalyzer, SpectrumPeakMode};
 use rv_ui_kit::components::{PlotPainter, PlotPoint, PlotRect, PlotTextAlign};
 use rv_ui_kit::theme::{MeterPalette, metrics};
 
@@ -47,12 +48,12 @@ pub(crate) struct PaintData {
     pub freq_scale: FreqScale,
     pub range_db: i32,
     pub show_grid: bool,
-    pub peak_hold: bool,
+    pub peak_mode: SpectrumPeakMode,
     pub palette: MeterPalette,
     pub hover: Option<PlotPoint>,
+    #[cfg(any(test, feature = "test-support"))]
     pub active: bool,
     pub sample_rate: u32,
-    pub idle_hint: String,
 }
 
 /// Plot area inside the canvas after reserving the axis gutters.
@@ -83,14 +84,18 @@ pub(crate) fn compute_band_geometry(plot_w: f32, bands: usize) -> (f32, f32) {
     ((slot - gap).max(1.0), gap)
 }
 
-pub(crate) fn paint(painter: &mut PlotPainter<'_>, data: &PaintData) {
+fn label_font(rem_size: Pixels) -> Pixels {
+    metrics::FONT_SIZE_2XS.to_pixels(rem_size)
+}
+
+pub(crate) fn paint(painter: &mut PlotPainter<'_>, data: &PaintData, rem_size: Pixels) {
     let (width, height) = painter.size();
     if width <= 0.0 || height <= 0.0 {
         return;
     }
     let plot = plot_rect(width, height, data.show_grid);
     if data.show_grid {
-        draw_grid(painter, plot, data);
+        draw_grid(painter, plot, data, rem_size);
     }
     match data.display_mode {
         SpectrumDisplayMode::Bars => draw_bars(painter, plot, data),
@@ -99,18 +104,6 @@ pub(crate) fn paint(painter: &mut PlotPainter<'_>, data: &PaintData) {
     }
     draw_peak_caps(painter, plot, data);
     draw_crosshair(painter, plot, data);
-    if is_idle(data) {
-        painter.draw_text(
-            PlotPoint {
-                x: plot.x + plot.w * 0.5,
-                y: plot.y + plot.h * 0.5,
-            },
-            &data.idle_hint,
-            metrics::FONT_SIZE_SM,
-            data.palette.label.opacity(0.7),
-            PlotTextAlign::Center,
-        );
-    }
 }
 
 fn draw_bars(painter: &mut PlotPainter<'_>, plot: PlotRect, data: &PaintData) {
@@ -221,7 +214,7 @@ fn draw_segmented(painter: &mut PlotPainter<'_>, plot: PlotRect, data: &PaintDat
 }
 
 fn draw_peak_caps(painter: &mut PlotPainter<'_>, plot: PlotRect, data: &PaintData) {
-    if !data.peak_hold {
+    if data.peak_mode == SpectrumPeakMode::Off {
         return;
     }
     let bands = data.bands.max(1);
@@ -292,7 +285,7 @@ fn draw_crosshair(painter: &mut PlotPainter<'_>, plot: PlotRect, data: &PaintDat
     );
 }
 
-fn draw_grid(painter: &mut PlotPainter<'_>, plot: PlotRect, data: &PaintData) {
+fn draw_grid(painter: &mut PlotPainter<'_>, plot: PlotRect, data: &PaintData, rem_size: Pixels) {
     for db in db_ticks(data.range_db, plot.h) {
         let norm = (db + data.range_db) as f32 / data.range_db as f32;
         let y = plot.bottom() - norm * plot.h;
@@ -308,7 +301,7 @@ fn draw_grid(painter: &mut PlotPainter<'_>, plot: PlotRect, data: &PaintData) {
                 y: y - 5.0,
             },
             &db.to_string(),
-            metrics::FONT_SIZE_2XS,
+            label_font(rem_size),
             data.palette.label,
             PlotTextAlign::Right,
         );
@@ -342,7 +335,7 @@ fn draw_grid(painter: &mut PlotPainter<'_>, plot: PlotRect, data: &PaintData) {
                 y: plot.bottom() + 4.0,
             },
             &format_hz(frequency),
-            metrics::FONT_SIZE_2XS,
+            label_font(rem_size),
             data.palette.label,
             align,
         );
@@ -418,13 +411,13 @@ fn format_hz(hz: f32) -> String {
     }
 }
 
-fn is_idle(data: &PaintData) -> bool {
+#[cfg(any(test, feature = "test-support"))]
+pub(super) fn is_idle(data: &PaintData) -> bool {
     !data.active
         && data.series.iter().all(|(levels, caps)| {
-            levels
-                .iter()
-                .chain(caps.iter())
-                .all(|value| *value <= 0.002)
+            levels.iter().all(|value| *value <= 0.002)
+                && (data.peak_mode != SpectrumPeakMode::Infinite
+                    || caps.iter().all(|value| *value <= 0.002))
         })
 }
 

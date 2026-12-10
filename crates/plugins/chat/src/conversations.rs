@@ -24,23 +24,47 @@ impl ChatView {
             cx.notify();
             return;
         }
-        if let Some(conversation) = self
-            .conversations
-            .iter()
-            .find(|conversation| conversation.id == id)
-            .cloned()
+        let target = session_run_id(id);
+        let invocation = Invocation {
+            track_ids: vec![],
+            worklist_id: None,
+            arg: Some(id.to_string().into()),
+        };
+        if self
+            .host
+            .services()
+            .has_running_tab(CHAT_PLUGIN, &target, cx)
         {
-            self.tab_title = conversation
-                .title
-                .filter(|title| !title.trim().is_empty())
-                .unwrap_or_default();
-            self.chat.provider_id = Some(conversation.provider_id);
-            self.chat.model = Some(conversation.model);
-            self.chat.reasoning_effort = None;
-        } else {
-            self.tab_title = String::new();
+            self.host
+                .services()
+                .run_plugin_command(CHAT_PLUGIN, "open-session", invocation, cx);
+            cx.notify();
+            return;
         }
-        self.set_conversation(Some(id), cx);
+        if self.host.run_id(cx).as_deref() == Some("new")
+            && !self.is_streaming()
+            && self.host.rebind_run_id(target, cx)
+        {
+            if let Some(conversation) = self
+                .conversations
+                .iter()
+                .find(|conversation| conversation.id == id)
+                .cloned()
+            {
+                self.tab_title = self.resolve_session_title(conversation.title.as_deref(), cx);
+                self.chat.provider_id = Some(conversation.provider_id);
+                self.chat.model = Some(conversation.model);
+                self.chat.reasoning_effort = None;
+            } else {
+                self.tab_title = self.t(cx, "agent.tab.defaultTitle");
+            }
+            self.set_conversation(Some(id), cx);
+            return;
+        }
+        self.host
+            .services()
+            .run_plugin_command(CHAT_PLUGIN, "open-session", invocation, cx);
+        cx.notify();
     }
 
     fn set_conversation(&mut self, id: Option<i64>, cx: &mut Context<Self>) {
@@ -51,37 +75,17 @@ impl ChatView {
         cx.notify();
     }
 
-    /// Swaps in the view of conversation `id`. A scope not known from the loaded history is
-    /// read with the conversation's messages ([`Self::reload_messages_for`]), off the GPUI
-    /// thread, before any queued prompt runs.
+    /// Resets the single-session transcript view when binding this tab to conversation `id`.
     pub(super) fn switch_conversation_view(&mut self, id: Option<i64>) {
-        let next = self
-            .background_conversations
-            .remove(&id)
-            .unwrap_or_default();
-        let previous = std::mem::replace(&mut self.conversation, next);
-        if self.chat.conversation_id.is_some() && self.chat.conversation_id != id {
-            self.background_conversations
-                .insert(self.chat.conversation_id, previous);
-        }
+        self.conversation = ConversationView::default();
         self.chat.conversation_id = id;
-        if self.conversation.worklist.is_none() {
-            self.conversation.worklist = self.active_conversation().map(|item| item.worklist_id);
-        }
+        self.conversation.worklist = self.active_conversation().map(|item| item.worklist_id);
         self.retry_creation = None;
         self.busy_action = false;
         self.compacting = false;
         self.rename_open = false;
         self.pending_rename = None;
         self.delete_armed = false;
-    }
-
-    pub(super) fn conversation_view(&mut self, id: Option<i64>) -> &mut ConversationView {
-        if self.chat.conversation_id == id {
-            &mut self.conversation
-        } else {
-            self.background_conversations.entry(id).or_default()
-        }
     }
 
     #[cfg_attr(
@@ -92,9 +96,8 @@ impl ChatView {
         if self.busy_action {
             return;
         }
-        self.history_open = false;
-        self.tab_title = String::new();
-        self.set_conversation(None, cx);
+        self.close_popovers_without_focus(cx);
+        self.host.services().launch_default(CHAT_PLUGIN, cx);
     }
 
     #[cfg_attr(
@@ -163,10 +166,16 @@ impl ChatView {
                 match result {
                     Ok((summary, title)) => {
                         pane.conversations_epoch = pane.conversations_epoch.wrapping_add(1);
-                        pane.tab_title = title;
+                        let resolved = pane.resolve_session_title(
+                            summary.title.as_deref().or(Some(title.as_str())),
+                            cx,
+                        );
+                        if pane.tab_title != resolved {
+                            pane.tab_title = resolved.clone();
+                            pane.host.set_title(Some(resolved), cx);
+                        }
                         pane.rename_open = false;
                         pane.restore_history_focus = !pane.host.services().modal_open(cx);
-                        pane.write_chat(cx);
                         if let Some(slot) = pane
                             .conversations
                             .iter_mut()
@@ -215,9 +224,12 @@ impl ChatView {
                     Ok(_) => {
                         pane.conversations_epoch = pane.conversations_epoch.wrapping_add(1);
                         pane.conversations.retain(|item| item.id != conversation_id);
-                        pane.tab_title = String::new();
-                        pane.set_conversation(None, cx);
-                        pane.background_conversations.remove(&Some(conversation_id));
+                        if let Some(tab_id) = pane.tab_id.clone() {
+                            pane.host.services().close_tab(&tab_id, cx);
+                        } else {
+                            pane.tab_title = String::new();
+                            pane.set_conversation(None, cx);
+                        }
                     }
                     Err(error) => {
                         let message =

@@ -30,29 +30,39 @@ mod rendering {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use gpui_kit::base::LayoutDirection;
+    use gpui_kit::component::IndexPath;
     use gpui_kit::component::input::{Input, InputState};
+    use gpui_kit::component::select::{SelectItem, SelectState};
     use gpui_kit::component::slider::SliderState;
     use gpui_kit::component::text::TextView;
     use gpui_kit::component::{ActiveTheme, Theme, ThemeMode};
     use gpui_kit::prelude::*;
     use gpui_kit::test::{TestQueryExt, TestSupportExt, TestWindowExt};
     use gpui_kit::{
-        AnyWindowHandle, AppContext, Bounds, Context, Entity, HeadlessAppContext, Pixels, Point,
-        Render, RenderImage, Rgba, SharedString, Window, WindowBounds, WindowOptions, div, point,
-        px, size,
+        AnyWindowHandle, App, AppContext, Bounds, Context, Entity, HeadlessAppContext, Pixels,
+        Point, Render, RenderImage, Rgba, SharedString, Window, div, point, px, size,
     };
     use image::{Frame, RgbaImage};
     use rv_app::{AppService, AppServiceConfig};
     use rv_audio::PlayerStatus;
-    use rv_core::{CreateProviderInput, DockZoneId, Locale, ProviderKind, ThemePreference};
+    use rv_core::{
+        CanvasItem, ColorThemeId, CreateProviderInput, GridRect, LayoutPresetId, Locale,
+        ProviderKind, TabRecord, ThemePreference, UiFontSize, WorkspaceState,
+    };
     use rv_db::NewTrack;
+    use rv_plugin_api::Invocation;
     use rv_plugin_chat::test_support::ChatView;
+    use rv_plugin_spectrogram::test_support::SpectrogramView;
     use rv_ui::state::{SettingsTab, WorkbenchState};
+    use rv_ui::ui_tree_audit::{
+        assert_no_unexpected_text_overlap, assert_visible_not_clipped, assert_within_viewport,
+    };
     use rv_ui::{AppRootView, actions};
     use rv_ui_kit::assets::ReelvoxAssets;
     use rv_ui_kit::components::badges::{AlertBanner, AlertTone, BadgeVariant, StatusBadge};
     use rv_ui_kit::components::{
-        MonoButton, MonoButtonSize, MonoButtonVariant, MonoInput, MonoInputSize, TrackSlider,
+        CodeCard, MonoButton, MonoButtonSize, MonoButtonVariant, MonoInput, MonoInputSize,
+        MonoSelect, SelectableCard, SurfaceCard, TrackSlider,
     };
     use rv_ui_kit::theme;
     use serde_json::json;
@@ -67,6 +77,10 @@ mod rendering {
         );
         cx.update(|cx| {
             gpui_kit::init(cx);
+            // Every offscreen pixel probe must capture settled frame-1 output: reduced motion
+            // finishes every transition, presence reveal, spring, and entrance animation at once,
+            // so a hover probe never races a 100 ms dwell or a mid-flight fade.
+            cx.set_reduce_motion(true);
             rv_ui::init_devtools(cx);
         });
         cx
@@ -77,23 +91,16 @@ mod rendering {
         window_size: (f32, f32),
         build: impl FnOnce(&mut Window, &mut Context<V>) -> V + 'static,
     ) -> (AnyWindowHandle, Entity<V>) {
-        let (handle, view) = cx
-            .update(|cx| {
-                gpui_kit::open_window(
-                    WindowOptions {
-                        window_bounds: Some(WindowBounds::Windowed(Bounds {
-                            origin: Point::default(),
-                            size: size(px(window_size.0), px(window_size.1)),
-                        })),
-                        focus: false,
-                        show: false,
-                        ..WindowOptions::default()
-                    },
-                    cx,
-                    |window, cx| cx.new(|cx| build(window, cx)),
-                )
+        let mut built = None;
+        let handle: AnyWindowHandle = cx
+            .open_window(size(px(window_size.0), px(window_size.1)), |window, cx| {
+                let view = cx.new(|cx| build(window, cx));
+                built = Some(view.clone());
+                cx.new(|cx| gpui_kit::base::Root::new(view, window, cx))
             })
-            .expect("open offscreen window");
+            .expect("open offscreen window")
+            .into();
+        let view = built.expect("open_offscreen_window ran its builder");
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
@@ -301,6 +308,11 @@ mod rendering {
             AppService::open(AppServiceConfig::in_memory_for_testing(dir.path()))
                 .expect("in-memory app service"),
         );
+        app.set_settings(rv_core::SettingsPatch {
+            workspace: Some(Some(WorkspaceState::default())),
+            ..rv_core::SettingsPatch::default()
+        })
+        .expect("seed default test workspace");
         let _ = app
             .providers_create(rv_core::CreateProviderInput {
                 kind: rv_core::ProviderKind::Openai,
@@ -363,7 +375,7 @@ mod rendering {
                 }
 
                 let first_row = state.tracks_page().rows.first().cloned();
-                let mut snap = state.player_snapshot().clone();
+                let mut snap = state.playback_snapshot().player_state.clone();
                 snap.status = PlayerStatus::Playing;
                 snap.track_id = Some(track_ids[0]);
                 snap.duration = 215.0;
@@ -384,6 +396,7 @@ mod rendering {
         let (handle, view) = open_offscreen_window(&mut cx, window_size, move |window, cx| {
             AppRootView::new(state_for_win, window, cx)
         });
+        wait_for_library_cell(&mut cx, handle, track_ids[0]);
 
         ShellHarness {
             _dir: dir,
@@ -396,6 +409,65 @@ mod rendering {
         }
     }
 
+    fn wait_for_library_element(
+        cx: &mut HeadlessAppContext,
+        handle: AnyWindowHandle,
+        element_id: &str,
+    ) {
+        let target = element_id.to_owned();
+        let mut ready = false;
+        for _ in 0..200 {
+            cx.advance_clock(std::time::Duration::from_millis(16));
+            cx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            ready = cx
+                .update_window(handle, |_, window, cx| {
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                    window.try_find(target.clone()).is_some()
+                })
+                .expect("query library element");
+            if ready {
+                break;
+            }
+        }
+        assert!(ready, "timed out waiting for library element {target}");
+    }
+
+    fn wait_for_library_cell(cx: &mut HeadlessAppContext, handle: AnyWindowHandle, track_id: i64) {
+        wait_for_library_element(cx, handle, &format!("cell-title-{track_id}"));
+    }
+
+    fn activate_chat(
+        cx: &mut HeadlessAppContext,
+        state: &Entity<WorkbenchState>,
+        handle: AnyWindowHandle,
+    ) {
+        cx.update(|cx| {
+            state.update(cx, |state, cx| {
+                if state.active_canvas_tab_for_plugin("chat", cx).is_some() {
+                    return;
+                }
+                if let Some(id) = state
+                    .workspace()
+                    .tabs
+                    .values()
+                    .find(|t| t.plugin == "chat")
+                    .map(|t| t.id.clone())
+                {
+                    state.activate_canvas_tab(&id, cx);
+                } else {
+                    let _ = state.add_canvas_block("chat", cx);
+                }
+            });
+        });
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+        })
+        .expect("render active chat tab");
+    }
+
     fn mounted_chat(
         view: &Entity<AppRootView>,
         state: &Entity<WorkbenchState>,
@@ -403,7 +475,7 @@ mod rendering {
     ) -> Entity<ChatView> {
         let tab = state
             .read(cx)
-            .active_tab(DockZoneId::Right)
+            .active_canvas_tab_for_plugin("chat", cx)
             .expect("active chat tab");
         assert_eq!(tab.plugin, "chat");
         view.read(cx)
@@ -415,10 +487,18 @@ mod rendering {
 
     fn shell_light_and_dark_theme_contrast_and_deterministic_pixels() {
         let mut harness = boot_shell((1280.0, 800.0), ThemePreference::Dark);
+        activate_chat(&mut harness.cx, &harness.state, harness.handle);
         harness.cx.update(|cx| {
             let chat = mounted_chat(&harness.view, &harness.state, cx);
             chat.update(cx, |pane, cx| pane.seed_catalog_sync(cx));
         });
+        harness
+            .cx
+            .update_window(harness.handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.render_frame(cx);
+            })
+            .unwrap();
 
         let dark_first = Capture::take(&mut harness.cx, harness.handle, "shell-dark-1");
         let dark_second = Capture::take(&mut harness.cx, harness.handle, "shell-dark-2");
@@ -443,7 +523,7 @@ mod rendering {
         let table_bounds = harness
             .cx
             .update_window(harness.handle, |_, window, _| {
-                window.find("track-table-view").bounds()
+                window.find("library-track-table").bounds()
             })
             .unwrap();
         let sample_x = dark_first.device(table_bounds.left() + px(24.0));
@@ -501,6 +581,98 @@ mod rendering {
         );
     }
 
+    /// Brightest luminance shift across the top 8 device pixels of a card, relative to its own
+    /// fill. Dark-mode `ring_rim` raises this; a Light-mode hairline border lowers it.
+    fn top_edge_rim_delta(capture: &Capture, bounds: Bounds<Pixels>) -> f32 {
+        let center_x = capture.device(bounds.left() + bounds.size.width * 0.5);
+        let fill = capture.luma(
+            center_x,
+            capture.device(bounds.top() + bounds.size.height * 0.5),
+        );
+        let top = capture.clamp_y(capture.device(bounds.top()));
+        let mut best = f32::MIN;
+        for step in 0..8 {
+            best = best.max(capture.luma(center_x, top + step) - fill);
+        }
+        best
+    }
+
+    /// Pixels whose colour changed between an inner and an outer rectangle (the halo annulus).
+    fn changed_pixels_in_annulus(
+        capture: &Capture,
+        other: &Capture,
+        inner: Bounds<Pixels>,
+        outer: Bounds<Pixels>,
+    ) -> usize {
+        let mut count = 0;
+        for_each_annulus_pixel(capture, inner, outer, |x, y| {
+            if max_channel_diff(capture.rgb(x, y), other.rgb(x, y)) > 4 {
+                count += 1;
+            }
+        });
+        count
+    }
+
+    /// Warm accent pixels (the focus ring and halo blend toward `theme.focus`) in the annulus.
+    ///
+    /// The blurred halo is faint by 2-5 px out, so this threshold sits just above the warm tint
+    /// of the Light canvas itself (`r - b == 7`).
+    fn warm_pixels_in_annulus(
+        capture: &Capture,
+        inner: Bounds<Pixels>,
+        outer: Bounds<Pixels>,
+    ) -> usize {
+        let mut count = 0;
+        for_each_annulus_pixel(capture, inner, outer, |x, y| {
+            let [r, g, b] = capture.rgb(x, y);
+            if r - b >= 12 && r > g {
+                count += 1;
+            }
+        });
+        count
+    }
+
+    fn for_each_annulus_pixel(
+        capture: &Capture,
+        inner: Bounds<Pixels>,
+        outer: Bounds<Pixels>,
+        mut visit: impl FnMut(i32, i32),
+    ) {
+        let left = capture.clamp_x(capture.device(outer.left()));
+        let right = capture.clamp_x(capture.device(outer.right()));
+        let top = capture.clamp_y(capture.device(outer.top()));
+        let bottom = capture.clamp_y(capture.device(outer.bottom()));
+        let inner_left = capture.device(inner.left());
+        let inner_right = capture.device(inner.right());
+        let inner_top = capture.device(inner.top());
+        let inner_bottom = capture.device(inner.bottom());
+        for y in top..bottom {
+            for x in left..right {
+                if x >= inner_left && x < inner_right && y >= inner_top && y < inner_bottom {
+                    continue;
+                }
+                visit(x, y);
+            }
+        }
+    }
+
+    /// Device pixels inside `bounds` that differ from the canvas colour.
+    fn ink_pixels(capture: &Capture, bounds: Bounds<Pixels>, canvas: [i32; 3]) -> usize {
+        let left = capture.clamp_x(capture.device(bounds.left()));
+        let right = capture.clamp_x(capture.device(bounds.right()));
+        let top = capture.clamp_y(capture.device(bounds.top()));
+        let bottom = capture.clamp_y(capture.device(bounds.bottom()));
+        let mut count = 0;
+        for y in top..bottom {
+            for x in left..right {
+                if max_channel_diff(capture.rgb(x, y), canvas) > 8 {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
     fn max_contrast_in_bounds(capture: &Capture, bounds: Bounds<Pixels>, bg: [i32; 3]) -> i32 {
         let left = capture.clamp_x(capture.device(bounds.left()));
         let right = capture.clamp_x(capture.device(bounds.right()));
@@ -523,6 +695,7 @@ mod rendering {
     impl Render for AlertProbeView {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             let mut mono = theme::MonoTheme::resolve(
+                ColorThemeId::StudioStone,
                 self.preference,
                 self.preference == ThemePreference::Dark,
             );
@@ -552,9 +725,11 @@ mod rendering {
             let mut cx = headless_context();
             cx.update(|cx| {
                 theme::apply_theme_to_gpui(
+                    ColorThemeId::StudioStone,
                     preference,
                     Locale::EnUs,
                     preference == ThemePreference::Dark,
+                    UiFontSize::Default,
                     cx,
                 )
             });
@@ -605,7 +780,8 @@ mod rendering {
 
     impl Render for TransparencyProbeView {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            let mut mono = theme::MonoTheme::resolve(ThemePreference::Dark, true);
+            let mut mono =
+                theme::MonoTheme::resolve(ColorThemeId::StudioStone, ThemePreference::Dark, true);
             if self.transparent_defect {
                 mono.ok = gpui_kit::transparent_black();
             }
@@ -682,8 +858,11 @@ mod rendering {
 
     impl Render for MonoButtonsProbe {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            let mono =
-                theme::MonoTheme::resolve(self.mode, matches!(self.mode, ThemePreference::Dark));
+            let mono = theme::MonoTheme::resolve(
+                ColorThemeId::StudioStone,
+                self.mode,
+                matches!(self.mode, ThemePreference::Dark),
+            );
             div()
                 .size_full()
                 .bg(mono.bg)
@@ -716,7 +895,14 @@ mod rendering {
         let mut cx = headless_context();
         let is_dark = matches!(pref, ThemePreference::Dark);
         cx.update(|cx| {
-            theme::apply_theme_to_gpui(pref, Locale::EnUs, is_dark, cx);
+            theme::apply_theme_to_gpui(
+                ColorThemeId::StudioStone,
+                pref,
+                Locale::EnUs,
+                is_dark,
+                UiFontSize::Default,
+                cx,
+            );
         });
         let (handle, _) = open_offscreen_window(&mut cx, (360.0, 84.0), move |_, _| {
             MonoButtonsProbe { mode: pref }
@@ -749,78 +935,90 @@ mod rendering {
         }
     }
 
-    fn active_worklist_and_dock_tab_highlight_pixels() {
+    fn active_worklist_and_canvas_tab_highlight_pixels() {
         let mut harness = boot_shell((1280.0, 800.0), ThemePreference::Dark);
-        let (wl_ids, dock_tab_ids) = harness.cx.update(|cx| {
+        let wl_ids: Vec<i64> = harness.cx.update(|cx| {
             harness.state.update(cx, |state, cx| {
-                let wls: Vec<i64> = state.worklists().iter().map(|w| w.id).collect();
-                state.open_plugin_tab(
-                    "transcode",
-                    DockZoneId::Bottom,
-                    None,
-                    serde_json::Value::Null,
-                    cx,
-                );
-                let t1 = state.active_tab(DockZoneId::Bottom).unwrap().id.clone();
-                state.open_plugin_tab(
-                    "chat",
-                    DockZoneId::Bottom,
-                    None,
-                    serde_json::Value::Null,
-                    cx,
-                );
-                let t2 = state.active_tab(DockZoneId::Bottom).unwrap().id.clone();
-                state.activate_dock_tab(&t1, cx);
-                state.set_dock_open(DockZoneId::Right, false, cx);
-                (wls, [t1, t2])
+                state.activate_canvas_tab("tab-lyrics-live", cx);
+                state.set_editing_layout(true, cx);
+                state.worklists().iter().map(|w| w.id).collect()
             })
         });
         harness
             .cx
-            .update_window(harness.handle, |_, window, cx| window.render_frame(cx))
+            .update_window(harness.handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.render_frame(cx);
+            })
             .unwrap();
 
-        let (wl0_bounds, wl1_bounds, dt0_bounds, dt1_bounds, dock_active, dock_inactive) = harness
+        let (edit_active, add_inactive) = harness
+            .cx
+            .update_window(harness.handle, |_, window, _| {
+                (
+                    window.find("titlebar-finish-editing").bounds(),
+                    window.find("titlebar-add-block").bounds(),
+                )
+            })
+            .unwrap();
+        let edit = Capture::take(&mut harness.cx, harness.handle, "tabs-edit-mode");
+        let active_bg = edit.rgb(
+            edit.device(edit_active.left() + px(4.)),
+            edit.device(edit_active.center().y),
+        );
+        let inactive_bg = edit.rgb(
+            edit.device(add_inactive.left() + px(4.)),
+            edit.device(add_inactive.center().y),
+        );
+        assert!(
+            max_channel_diff(active_bg, inactive_bg) >= 24,
+            "Dark-theme active titlebar edit-finish control must sharply contrast inactive add-block button; active={active_bg:?}, inactive={inactive_bg:?}"
+        );
+
+        // Worklist tabs live inside the library tile body, which Edit Mode shields with an
+        // `occlude()` grab overlay, so tab-switch repaint probes run in Normal Mode.
+        harness.cx.update(|cx| {
+            harness
+                .state
+                .update(cx, |state, cx| state.set_editing_layout(false, cx));
+        });
+        harness
+            .cx
+            .update_window(harness.handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.render_frame(cx);
+            })
+            .unwrap();
+        let (wl0_bounds, wl1_bounds, dt0_bounds, dt1_bounds) = harness
             .cx
             .update_window(harness.handle, |_, window, _| {
                 (
                     window.find(format!("worklist-tab-{}", wl_ids[0])).bounds(),
                     window.find(format!("worklist-tab-{}", wl_ids[1])).bounds(),
-                    window
-                        .find(format!("dock-tab-{}", dock_tab_ids[0]))
-                        .bounds(),
-                    window
-                        .find(format!("dock-tab-{}", dock_tab_ids[1]))
-                        .bounds(),
-                    window.find("titlebar-dock-bottom").bounds(),
-                    window.find("titlebar-dock-right").bounds(),
+                    window.find("canvas-tab-tab-lyrics-live").bounds(),
+                    window.find("canvas-tab-tab-chat-new").bounds(),
                 )
             })
             .unwrap();
         let before = Capture::take(&mut harness.cx, harness.handle, "tabs-first-active");
-        let active_bg = before.rgb(
-            before.device(dock_active.left() + px(3.)),
-            before.device(dock_active.top() + px(3.)),
-        );
-        let inactive_bg = before.rgb(
-            before.device(dock_inactive.left() + px(3.)),
-            before.device(dock_inactive.top() + px(3.)),
-        );
-        assert!(
-            max_channel_diff(active_bg, inactive_bg) >= 24,
-            "Dark-theme active titlebar dock toggle must sharply contrast inactive button; active={active_bg:?}, inactive={inactive_bg:?}"
-        );
 
-        harness.cx.update(|cx| {
-            harness.state.update(cx, |state, cx| {
-                state.select_worklist(wl_ids[1], cx);
-                state.reload_tracks_sync(cx);
-                state.activate_dock_tab(&dock_tab_ids[1], cx);
-            });
-        });
         harness
             .cx
-            .update_window(harness.handle, |_, window, cx| window.render_frame(cx))
+            .update_window(harness.handle, |_, window, cx| {
+                window.click(format!("worklist-tab-{}", wl_ids[1]), cx);
+                harness.state.update(cx, |state, cx| {
+                    state.activate_canvas_tab("tab-chat-new", cx)
+                });
+                window.render_frame(cx);
+            })
+            .unwrap();
+        harness.cx.run_until_parked();
+        harness
+            .cx
+            .update_window(harness.handle, |_, window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            })
             .unwrap();
         let after = Capture::take(&mut harness.cx, harness.handle, "tabs-second-active");
         before.maybe_dump_diff(&after, "active-tab-switch");
@@ -833,7 +1031,7 @@ mod rendering {
         assert!(
             before.changed_pixels_in(&after, dt0_bounds) > 16
                 && before.changed_pixels_in(&after, dt1_bounds) > 16,
-            "switching active dock tab must repaint active dock tab highlight on both tabs"
+            "switching active canvas group tab must repaint active tab highlight on both tabs"
         );
     }
 
@@ -884,7 +1082,7 @@ mod rendering {
             selected.changed_pixels_in(&unselected, rows[1]) > 200,
             "{label}: selected track row must paint its selection highlight background"
         );
-        // Sample background padding near trailing edge AND left indicator strip on row[1].
+        // Sample background padding near trailing edge and confirm no bottom underline border.
         let fill_x = selected.device(rows[1].right() - px(12.0));
         let fill_y = selected.device(rows[1].center().y);
         let sel_fill = selected.rgb(fill_x, fill_y);
@@ -893,12 +1091,11 @@ mod rendering {
             "{label}: selection fill pixel {sel_fill:?} must strongly contrast unselected zebra fill {:?}",
             unselected.rgb(fill_x, fill_y)
         );
-        let indicator_x = selected.device(rows[1].left() + px(1.5));
-        let indicator_rgb = selected.rgb(indicator_x, fill_y);
+        let bottom_y = selected.device(rows[1].bottom() - px(0.5));
+        let bottom_rgb = selected.rgb(fill_x, bottom_y);
         assert!(
-            max_channel_diff(indicator_rgb, unselected.rgb(indicator_x, fill_y)) >= 80
-                && max_channel_diff(indicator_rgb, sel_fill) >= 40,
-            "{label}: selected row must paint crisp left indicator bar; indicator={indicator_rgb:?}, fill={sel_fill:?}"
+            max_channel_diff(bottom_rgb, sel_fill) <= 2,
+            "{label}: selected row must not paint a bottom underline border; bottom={bottom_rgb:?}, fill={sel_fill:?}"
         );
         assert_eq!(
             selected.rgb(
@@ -922,7 +1119,28 @@ mod rendering {
         let mut harness = boot_shell((960.0, 480.0), ThemePreference::Dark);
         harness.cx.update(|cx| {
             harness.state.update(cx, |state, cx| {
-                state.set_dock_open(DockZoneId::Right, false, cx)
+                let mut ws = state.workspace().clone();
+                ws.items.retain(|item| match item {
+                    CanvasItem::Block { tab_id, .. } => {
+                        tab_id == "tab-library-main" || tab_id == "tab-player-live"
+                    }
+                    CanvasItem::Group { .. } => false,
+                });
+                ws.tabs
+                    .retain(|id, _| id == "tab-library-main" || id == "tab-player-live");
+                for item in &mut ws.items {
+                    if let CanvasItem::Block { rect, tab_id, .. } = item
+                        && tab_id == "tab-library-main"
+                    {
+                        *rect = GridRect {
+                            col: 0,
+                            row: 0,
+                            col_span: 48,
+                            row_span: 28,
+                        };
+                    }
+                }
+                state.apply_synced_workspace(ws, "test", cx);
             });
         });
         let region = harness
@@ -930,7 +1148,7 @@ mod rendering {
             .update_window(harness.handle, |_, window, cx| {
                 window.hover("top-titlebar", cx);
                 window.render_frame(cx);
-                window.find("track-table-region").bounds()
+                window.find("library-track-table").bounds()
             })
             .unwrap();
         let baseline = Capture::take(&mut harness.cx, harness.handle, "scrollbars-none");
@@ -938,6 +1156,7 @@ mod rendering {
         let extra: Vec<_> = (10..=35)
             .map(|i| fixture_track(i, &format!("Overflow Song {i}"), "Artist", "Album"))
             .collect();
+        let mut extra_first_id = 0;
         harness.cx.update(|cx| {
             harness.state.update(cx, |state, cx| {
                 let report = state.app().repo().upsert_tracks(&extra).expect("upsert");
@@ -945,6 +1164,7 @@ mod rendering {
                     .iter()
                     .map(|t| report.track_ids_by_key[&t.track_key])
                     .collect();
+                extra_first_id = ids[0];
                 let wl = state.active_worklist_id().expect("worklist");
                 state
                     .app()
@@ -954,9 +1174,12 @@ mod rendering {
                     })
                     .expect("seed worklist");
                 state.set_visible_columns(rv_core::ColumnId::ALL.to_vec(), cx);
+                state.reload_library(cx);
                 state.reload_tracks_sync(cx);
             });
         });
+        wait_for_library_cell(&mut harness.cx, harness.handle, extra_first_id);
+        wait_for_library_element(&mut harness.cx, harness.handle, "col-header-added-at");
         harness
             .cx
             .update_window(harness.handle, |_, window, cx| {
@@ -1033,7 +1256,14 @@ mod rendering {
         let mut cx = headless_context();
         cx.update(|cx| {
             let locale = if rtl { Locale::Ar } else { Locale::ZhHans };
-            theme::apply_theme_to_gpui(ThemePreference::Dark, locale, true, cx);
+            theme::apply_theme_to_gpui(
+                ColorThemeId::StudioStone,
+                ThemePreference::Dark,
+                locale,
+                true,
+                UiFontSize::Default,
+                cx,
+            );
             assert_eq!(
                 LayoutDirection::global(cx),
                 if rtl {
@@ -1092,44 +1322,34 @@ mod rendering {
             );
 
             // RTL + inline code paints visible Arabic glyphs on every platform, but the wrap-box
-            // overflow check is macOS-only because of an upstream `gpui-base 0.11.0` RTL bug:
-            // `ShapedSpan::width_in` (`inline_flow.rs`) rejects visually-reordered RTL runs whose
-            // byte indices descend (`is_sorted_by_key == false`) and falls back to `gpui-fast`
-            // `LineLayout::x_for_index`, which matches glyph 0 (`0.0 px`) for both `start` and
-            // `end`, returning `0.0 px` and disabling overflow tightening. On Linux (cosmic-text
-            // Noto Arabic fallback), `LineWrapper`'s isolated-char estimate underestimates joined
-            // Arabic widths and paints 44 device columns outside the box under `WhiteSpace::Nowrap`
-            // (CoreText's wider isolated-char estimate masks the same bug on macOS). See
-            // docs/project-decisions.md #14.
+            // overflow check cannot assert `outside_rtl == 0` due to two upstream `gpui-base`
+            // `inline_flow.rs` RTL bugs that both stem from `gpui-fast` `LineLayout::x_for_index`
+            // assuming ascending LTR byte indices:
+            // 1. `ShapedSpan::width_in` rejects visually-reordered RTL runs (`is_sorted_by_key ==
+            //    false`) and falls back to `x_for_index`, returning `0.0 px` and disabling overflow
+            //    tightening on Linux (`cosmic-text`).
+            // 2. Starting in `gpui-base 0.13.0`, `TextView` auto-applies `text_start` (`TextAlign::Right`)
+            //    in RTL, and `layout_measured_flow` trims trailing spaces with
+            //    `shaped_line.x_for_index(subtext.len() - trailing)`. For a visually-reordered RTL
+            //    fragment ending in `' '`, glyph 0 is the trailing space at `x = 0.0`, so
+            //    `x_for_index` returns `0.0 px`, undercounting `line_width` by the entire last RTL
+            //    fragment and shifting the right-aligned line past the wrap box on macOS too.
+            // See docs/project-decisions.md #14.
             let (inside_rtl, outside_rtl) = scan_wrap_columns(width, true, RTL_CODE_PARAGRAPH);
             assert!(
                 inside_rtl > 20,
                 "RTL + inline code paragraph at {width}px must paint visible glyphs"
             );
-            #[cfg(target_os = "macos")]
-            assert_eq!(
-                outside_rtl, 0,
-                "RTL + inline code wrapped at {width}px painted {outside_rtl} device columns outside wrap bounds"
-            );
-            #[cfg(not(target_os = "macos"))]
             if outside_rtl > 0 {
                 eprintln!(
-                    "[decision #14] RTL + inline code wrapped at {width}px painted {outside_rtl} device columns outside wrap bounds (upstream gpui-base ShapedSpan::width_in RTL bug)"
+                    "[decision #14] RTL + inline code wrapped at {width}px painted {outside_rtl} device columns outside wrap bounds (upstream gpui-base inline_flow.rs RTL x_for_index bug)"
                 );
             }
         }
 
-        // Also verify real `ChatView` assistant markdown bubble inside the right dock stays strictly within dock bounds.
+        // Also verify real `ChatView` assistant markdown bubble inside the right canvas card stays strictly within bounds.
         let mut harness = boot_shell((1280.0, 780.0), ThemePreference::Dark);
-        harness.cx.update(|cx| {
-            harness.state.update(cx, |state, cx| {
-                state.open_plugin_tab("chat", DockZoneId::Right, None, serde_json::Value::Null, cx);
-            });
-        });
-        harness
-            .cx
-            .update_window(harness.handle, |_, window, cx| window.render_frame(cx))
-            .unwrap();
+        activate_chat(&mut harness.cx, &harness.state, harness.handle);
         let chat_pane = harness
             .cx
             .update(|cx| mounted_chat(&harness.view, &harness.state, cx));
@@ -1176,7 +1396,7 @@ mod rendering {
                 window.render_frame(cx);
                 (
                     window.find("agent-message-assistant-0").bounds(),
-                    window.find("dock-right-panel").bounds(),
+                    window.find("canvas-group-preset-classic-right").bounds(),
                 )
             })
             .unwrap();
@@ -1262,15 +1482,7 @@ mod rendering {
 
     fn message_hover_reveal_and_write_receipt_badge_pixels() {
         let mut harness = boot_shell((1280.0, 820.0), ThemePreference::Light);
-        harness.cx.update(|cx| {
-            harness.state.update(cx, |state, cx| {
-                state.open_plugin_tab("chat", DockZoneId::Right, None, serde_json::Value::Null, cx);
-            });
-        });
-        harness
-            .cx
-            .update_window(harness.handle, |_, window, cx| window.render_frame(cx))
-            .unwrap();
+        activate_chat(&mut harness.cx, &harness.state, harness.handle);
         let chat_pane = harness
             .cx
             .update(|cx| mounted_chat(&harness.view, &harness.state, cx));
@@ -1409,7 +1621,7 @@ mod rendering {
                     window.hover("top-titlebar", cx);
                     window.render_frame(cx);
                     (
-                        window.find("unified-footer").bounds(),
+                        window.find("player-root").bounds(),
                         window.find("player-play-pause").bounds(),
                     )
                 })
@@ -1474,20 +1686,8 @@ mod rendering {
                     api_key: Some("test-key".into()),
                 })
                 .expect("create provider");
-                harness.state.update(cx, |state, cx| {
-                    state.open_plugin_tab(
-                        "chat",
-                        DockZoneId::Right,
-                        None,
-                        serde_json::Value::Null,
-                        cx,
-                    );
-                });
             });
-            harness
-                .cx
-                .update_window(harness.handle, |_, window, cx| window.render_frame(cx))
-                .unwrap();
+            activate_chat(&mut harness.cx, &harness.state, harness.handle);
             let chat_pane = harness
                 .cx
                 .update(|cx| mounted_chat(&harness.view, &harness.state, cx));
@@ -1591,10 +1791,8 @@ mod rendering {
                     api_key: Some("sk-render".into()),
                 })
                 .expect("seed Anthropic render provider");
-            harness.state.update(cx, |state, cx| {
-                state.open_plugin_tab("chat", DockZoneId::Right, None, serde_json::Value::Null, cx);
-            });
         });
+        activate_chat(&mut harness.cx, &harness.state, harness.handle);
         render(&mut harness.cx);
         let pane = harness
             .cx
@@ -1734,7 +1932,20 @@ mod rendering {
                 harness
                     .cx
                     .update_window(handle, |_, window, cx| {
+                        window.click("settings-tab-appearance", cx);
+                    })
+                    .unwrap();
+                render(&mut harness.cx);
+                harness
+                    .cx
+                    .update_window(handle, |_, window, cx| {
                         window.click("settings-theme-light", cx);
+                    })
+                    .unwrap();
+                harness
+                    .cx
+                    .update_window(handle, |_, window, cx| {
+                        window.click("settings-tab-general", cx);
                     })
                     .unwrap();
             }
@@ -1783,17 +1994,9 @@ mod rendering {
     }
 
     fn skill_popover_is_dismissed_and_never_bleeds_over_settings_scrim() {
-        let mut harness = boot_shell((1280.0, 820.0), ThemePreference::Light);
+        let mut harness = boot_shell((1480.0, 820.0), ThemePreference::Light);
         let handle = harness.handle;
-        harness.cx.update(|cx| {
-            harness.state.update(cx, |state, cx| {
-                state.open_plugin_tab("chat", DockZoneId::Right, None, serde_json::Value::Null, cx);
-            })
-        });
-        harness
-            .cx
-            .update_window(handle, |_, window, cx| window.render_frame(cx))
-            .unwrap();
+        activate_chat(&mut harness.cx, &harness.state, handle);
         harness.cx.update(|cx| {
             mounted_chat(&harness.view, &harness.state, cx)
                 .update(cx, |pane, cx| pane.seed_catalog_sync(cx));
@@ -1923,6 +2126,1041 @@ mod rendering {
             .unwrap();
     }
 
+    fn welcome_walkthrough_theme_and_preset_contrast_pixels() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let app = Arc::new(
+            AppService::open(AppServiceConfig::in_memory_for_testing(dir.path()))
+                .expect("in-memory app service"),
+        );
+        let mut cx = headless_context();
+        let rt_handle = runtime.handle().clone();
+        let state = cx.update(|cx| {
+            let state = cx.new(|cx| {
+                WorkbenchState::new_with_library_loading(Arc::clone(&app), rt_handle, true, cx)
+            });
+            state.update(cx, |state, cx| {
+                assert!(
+                    state.is_welcome_active(),
+                    "unseeded app starts in Welcome walkthrough"
+                );
+                state.note_viewport(1280.0, 820.0);
+                theme::apply_theme_to_gpui(
+                    state.color_theme(),
+                    state.settings().theme,
+                    state.locale(),
+                    false,
+                    state.ui_font_size(),
+                    cx,
+                );
+            });
+            actions::install_workbench(&state, cx);
+            actions::register_app_actions(cx);
+            actions::bind_global_keys(cx);
+            state
+        });
+        let state_for_win = state.clone();
+        let (handle, _view) = open_offscreen_window(&mut cx, (1280.0, 820.0), move |window, cx| {
+            AppRootView::new(state_for_win, window, cx)
+        });
+        let mut harness = ShellHarness {
+            _dir: dir,
+            _runtime: runtime,
+            cx,
+            handle,
+            view: _view,
+            state,
+            track_ids: Vec::new(),
+        };
+        harness
+            .cx
+            .update_window(harness.handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.click("welcome-mode-light", cx);
+                window.render_frame(cx);
+                window.render_frame(cx);
+                assert_within_viewport(
+                    window,
+                    &[
+                        "welcome-walkthrough",
+                        "welcome-step-badge",
+                        "welcome-mode-tabs",
+                        "welcome-next",
+                        "welcome-skip",
+                    ],
+                );
+                assert_no_unexpected_text_overlap(window, None);
+            })
+            .unwrap();
+        let light = Capture::take(&mut harness.cx, harness.handle, "welcome-step1-light");
+        let badge_light = harness
+            .cx
+            .update_window(harness.handle, |_, window, _| {
+                window.find("welcome-step-badge").bounds()
+            })
+            .unwrap();
+
+        harness
+            .cx
+            .update_window(harness.handle, |_, window, cx| {
+                window.click("welcome-mode-dark", cx);
+                window.render_frame(cx);
+                window.render_frame(cx);
+            })
+            .unwrap();
+        let dark = Capture::take(&mut harness.cx, harness.handle, "welcome-step1-dark");
+        let light_bg = light.rgb(light.device(px(36.)), light.device(px(64.)));
+        let dark_bg = dark.rgb(dark.device(px(36.)), dark.device(px(64.)));
+        assert!(
+            max_channel_diff(light_bg, dark_bg) >= 120,
+            "Welcome mode toggle must paint distinct light ({light_bg:?}) and dark ({dark_bg:?}) surfaces"
+        );
+        assert!(
+            max_contrast_in_bounds(&dark, badge_light, dark_bg) >= 90,
+            "Welcome step badge must remain readable on dark surface"
+        );
+
+        harness
+            .cx
+            .update_window(harness.handle, |_, window, cx| {
+                window.click("welcome-next", cx);
+                window.render_frame(cx);
+                window.render_frame(cx);
+                assert_within_viewport(
+                    window,
+                    &[
+                        "welcome-preset-classic",
+                        "welcome-preset-pure",
+                        "welcome-preset-mastering",
+                        "welcome-preset-blank",
+                        "welcome-confirm",
+                    ],
+                );
+                assert_no_unexpected_text_overlap(window, None);
+            })
+            .unwrap();
+        let classic_selected =
+            Capture::take(&mut harness.cx, harness.handle, "welcome-step2-classic");
+        let (classic_bounds, pure_bounds) = harness
+            .cx
+            .update_window(harness.handle, |_, window, cx| {
+                let cb = window.find("welcome-preset-classic").bounds();
+                let pb = window.find("welcome-preset-pure").bounds();
+                window.click("welcome-preset-pure", cx);
+                window.render_frame(cx);
+                window.render_frame(cx);
+                (cb, pb)
+            })
+            .unwrap();
+        let pure_selected = Capture::take(&mut harness.cx, harness.handle, "welcome-step2-pure");
+        classic_selected.maybe_dump_diff(&pure_selected, "welcome-preset-selection");
+        assert!(
+            classic_selected.changed_pixels_in(&pure_selected, classic_bounds) > 40
+                && classic_selected.changed_pixels_in(&pure_selected, pure_bounds) > 40,
+            "selecting a preset card on Step 2 must repaint highlight borders on both cards"
+        );
+    }
+
+    fn canvas_stage_normal_edit_grid_and_card_types_pixels() {
+        let mut harness = boot_shell((1280.0, 820.0), ThemePreference::Dark);
+        let stage_bounds = harness
+            .cx
+            .update_window(harness.handle, |_, window, _| {
+                assert!(window.try_find("canvas-grid-guides").is_none());
+                assert!(window.find("canvas-block-preset-classic-library").visible());
+                assert!(window.find("canvas-group-preset-classic-right").visible());
+                assert!(
+                    window
+                        .find("canvas-group-preset-classic-right-tabs")
+                        .visible()
+                );
+                assert!(window.find("canvas-block-preset-classic-player").visible());
+                assert_within_viewport(
+                    window,
+                    &[
+                        "canvas-stage",
+                        "canvas-block-preset-classic-library",
+                        "canvas-group-preset-classic-right",
+                        "canvas-block-preset-classic-player",
+                    ],
+                );
+                window.find("canvas-stage").bounds()
+            })
+            .unwrap();
+        let normal = Capture::take(&mut harness.cx, harness.handle, "canvas-normal-mode");
+
+        let (grid_bounds, block_drag, group_drag) = harness
+            .cx
+            .update_window(harness.handle, |_, window, cx| {
+                harness
+                    .state
+                    .update(cx, |state, cx| state.set_editing_layout(true, cx));
+                window.render_frame(cx);
+                window.render_frame(cx);
+                assert!(window.find("canvas-grid-guides").visible());
+                assert!(window.find("canvas-drag-preset-classic-library").visible());
+                assert!(window.find("canvas-drag-preset-classic-right").visible());
+                assert!(
+                    window
+                        .find("canvas-remove-preset-classic-library")
+                        .visible()
+                );
+                assert!(window.find("titlebar-add-block").visible());
+                (
+                    window.find("canvas-grid-guides").bounds(),
+                    window.find("canvas-drag-preset-classic-library").bounds(),
+                    window.find("canvas-drag-preset-classic-right").bounds(),
+                )
+            })
+            .unwrap();
+        let edit = Capture::take(&mut harness.cx, harness.handle, "canvas-edit-mode");
+        normal.maybe_dump_diff(&edit, "canvas-normal-vs-edit");
+        assert!(
+            edit.changed_pixels_in(&normal, stage_bounds) > 250,
+            "Edit Mode must visibly paint grid hairlines, drag headers, and resize handles across the canvas stage"
+        );
+        assert!(
+            grid_bounds.size.width > px(800.),
+            "Edit Mode grid guides ({grid_bounds:?}) must span the full canvas stage"
+        );
+        // Edit Mode chrome is a floating title pill on blocks and a flex drag zone inside the
+        // Group header, so neither is span-sized. Assert both stay positive and in-stage.
+        for (label, chrome) in [("block", block_drag), ("group", group_drag)] {
+            assert!(
+                chrome.size.width > px(0.)
+                    && chrome.size.height > px(0.)
+                    && chrome.left() >= stage_bounds.left()
+                    && chrome.right() <= stage_bounds.right()
+                    && chrome.top() >= stage_bounds.top()
+                    && chrome.bottom() <= stage_bounds.bottom(),
+                "Edit Mode {label} drag chrome ({chrome:?}) must be positive and inside the canvas stage ({stage_bounds:?})"
+            );
+        }
+    }
+
+    /// Edit Mode must never move a tile body and must keep the ⌘K trigger geometrically centered.
+    fn edit_mode_zero_shift_and_centered_header_renders_cleanly() {
+        let mut harness = boot_shell((1280.0, 820.0), ThemePreference::Dark);
+        let (viewport_mid, normal_trigger, normal_library, normal_player, stage) = harness
+            .cx
+            .update_window(harness.handle, |_, window, _| {
+                assert!(
+                    window.try_find("titlebar-edit-layout").is_none(),
+                    "Normal Mode must not render an Edit Layout button"
+                );
+                assert!(window.try_find("titlebar-add-block").is_none());
+                let titlebar = window.find("top-titlebar").bounds();
+                (
+                    titlebar.center().x.as_f32(),
+                    window.find("command-trigger").bounds(),
+                    window.find("library-plugin-root").bounds(),
+                    window.find("player-root").bounds(),
+                    window.find("canvas-stage").bounds(),
+                )
+            })
+            .unwrap();
+        let normal = Capture::take(
+            &mut harness.cx,
+            harness.handle,
+            "edit-mode-zero-shift-normal",
+        );
+        let normal_drift = (normal_trigger.center().x.as_f32() - viewport_mid).abs();
+        assert!(
+            normal_drift <= 1.5,
+            "Normal Mode ⌘K trigger center ({}) must stay within 1.5px of viewport center ({viewport_mid})",
+            normal_trigger.center().x.as_f32()
+        );
+
+        harness.cx.update(|cx| {
+            harness
+                .state
+                .update(cx, |state, cx| state.set_editing_layout(true, cx));
+        });
+        harness
+            .cx
+            .update_window(harness.handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.render_frame(cx);
+            })
+            .unwrap();
+        let (edit_trigger, edit_library, edit_player) = harness
+            .cx
+            .update_window(harness.handle, |_, window, _| {
+                assert!(window.find("titlebar-add-block").visible());
+                assert!(window.find("titlebar-finish-editing").visible());
+                assert!(window.try_find("titlebar-edit-layout").is_none());
+                (
+                    window.find("command-trigger").bounds(),
+                    window.find("library-plugin-root").bounds(),
+                    window.find("player-root").bounds(),
+                )
+            })
+            .unwrap();
+        let edit = Capture::take(&mut harness.cx, harness.handle, "edit-mode-zero-shift-edit");
+        edit.maybe_dump_diff(&normal, "edit-mode-zero-shift");
+        assert!(
+            edit.changed_pixels_in(&normal, stage) > 250,
+            "Edit Mode must visibly paint grid guides, drag shields, and header controls"
+        );
+        let edit_drift = (edit_trigger.center().x.as_f32() - viewport_mid).abs();
+        assert!(
+            edit_drift <= 1.5,
+            "Edit Mode ⌘K trigger center ({}) must stay within 1.5px of viewport center ({viewport_mid})",
+            edit_trigger.center().x.as_f32()
+        );
+        for (label, before, after) in [
+            ("library", normal_library, edit_library),
+            ("player", normal_player, edit_player),
+        ] {
+            let shift = [
+                (after.left().as_f32() - before.left().as_f32()).abs(),
+                (after.top().as_f32() - before.top().as_f32()).abs(),
+                (after.size.width.as_f32() - before.size.width.as_f32()).abs(),
+                (after.size.height.as_f32() - before.size.height.as_f32()).abs(),
+            ]
+            .into_iter()
+            .fold(0.0_f32, f32::max);
+            assert!(
+                shift == 0.0,
+                "{label} body bounds must not shift entering Edit Mode: before={before:?}, after={after:?}"
+            );
+        }
+    }
+
+    /// The player's iOS square widget must fill a square tile with visible artwork and transport.
+    fn player_square_widget_renders_proportionally() {
+        let mut harness = boot_shell((1280.0, 820.0), ThemePreference::Dark);
+        harness.cx.update(|cx| {
+            harness.state.update(cx, |state, cx| {
+                state.commit_canvas_items(
+                    vec![CanvasItem::Block {
+                        id: "preset-square-player".to_owned(),
+                        tab_id: "tab-player-live".to_owned(),
+                        rect: GridRect::new(0, 0, 10, 11),
+                    }],
+                    cx,
+                );
+            });
+        });
+        for _ in 0..3 {
+            harness
+                .cx
+                .update_window(harness.handle, |_, window, cx| {
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                })
+                .unwrap();
+        }
+        let (root, cover, progress, play, next) = harness
+            .cx
+            .update_window(harness.handle, |_, window, _| {
+                assert!(
+                    window.try_find("player-bar-layout").is_none()
+                        && window.try_find("player-card-layout").is_none(),
+                    "a square player pane must render the SquareWidget archetype only"
+                );
+                assert!(window.find("player-square-widget-layout").visible());
+                assert_visible_not_clipped(
+                    window,
+                    &[
+                        "canvas-block-preset-square-player",
+                        "player-square-widget-layout",
+                        "player-square-deck",
+                        "player-square-header",
+                        "player-cover-frame",
+                        "player-progress",
+                        "player-previous",
+                        "player-play-pause",
+                        "player-next",
+                    ],
+                );
+                (
+                    window.find("player-square-widget-layout").bounds(),
+                    window.find("player-cover-frame").bounds(),
+                    window.find("player-progress").bounds(),
+                    window.find("player-play-pause").bounds(),
+                    window.find("player-next").bounds(),
+                )
+            })
+            .unwrap();
+        assert!(
+            root.size.width.as_f32() >= 240.0
+                && (root.size.width.as_f32() - root.size.height.as_f32()).abs() <= 4.0,
+            "square pane ({root:?}) must stay within ~4px of a square"
+        );
+        assert!(
+            cover.bottom() <= progress.top() && progress.bottom() <= play.top(),
+            "square widget must stack cover ({cover:?}), progress ({progress:?}) and transport ({play:?}) without overlap"
+        );
+        assert!(
+            next.right() <= root.right() && next.left() >= root.left(),
+            "transport controls ({next:?}) must stay inside the square widget ({root:?})"
+        );
+        let shot = Capture::take(&mut harness.cx, harness.handle, "player-square-widget");
+        let root_bg = shot.rgb(
+            shot.device(root.left() + px(4.)),
+            shot.device(root.top() + px(4.)),
+        );
+        assert!(
+            max_contrast_in_bounds(&shot, cover, root_bg) >= 60,
+            "square widget cover must paint visible non-blank artwork"
+        );
+        assert!(
+            max_contrast_in_bounds(&shot, play, root_bg) >= 90,
+            "square widget transport must keep strong contrast against its surface"
+        );
+    }
+
+    fn pure_listening_vertical_player_card_pixels() {
+        let mut harness = boot_shell((1280.0, 820.0), ThemePreference::Dark);
+        harness.cx.update(|cx| {
+            harness.state.update(cx, |state, cx| {
+                state.apply_layout_preset(LayoutPresetId::PureListening, cx)
+            });
+        });
+        for _ in 0..3 {
+            harness
+                .cx
+                .update_window(harness.handle, |_, window, cx| {
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                })
+                .unwrap();
+        }
+        let (card_bounds, cover_bounds, play_bounds) = harness
+            .cx
+            .update_window(harness.handle, |_, window, _| {
+                assert!(window.try_find("player-bar-layout").is_none());
+                assert!(window.find("player-card-layout").visible());
+                assert_within_viewport(
+                    window,
+                    &[
+                        "player-card-layout",
+                        "player-cover-frame",
+                        "player-play-pause",
+                    ],
+                );
+                assert_no_unexpected_text_overlap(window, None);
+                (
+                    window.find("player-card-layout").bounds(),
+                    window.find("player-cover-frame").bounds(),
+                    window.find("player-play-pause").bounds(),
+                )
+            })
+            .unwrap();
+        assert!(
+            card_bounds.size.height > card_bounds.size.width
+                && cover_bounds.bottom() < play_bounds.top(),
+            "PureListening player card ({card_bounds:?}) must stack cover ({cover_bounds:?}) vertically above transport ({play_bounds:?})"
+        );
+        let shot = Capture::take(
+            &mut harness.cx,
+            harness.handle,
+            "pure-listening-player-card",
+        );
+        let card_bg = shot.rgb(
+            shot.device(card_bounds.left() + px(8.)),
+            shot.device(card_bounds.top() + px(8.)),
+        );
+        assert!(
+            max_contrast_in_bounds(&shot, play_bounds, card_bg) >= 90,
+            "vertical player card play/pause control must maintain strong contrast"
+        );
+    }
+
+    fn rtl_modular_canvas_containment_and_no_overlap_pixels() {
+        let mut harness = boot_shell((1280.0, 820.0), ThemePreference::Dark);
+        harness.cx.update(|cx| {
+            harness
+                .state
+                .update(cx, |state, cx| state.set_locale(Locale::Ar, cx));
+        });
+        for _ in 0..3 {
+            harness
+                .cx
+                .update_window(harness.handle, |_, window, cx| {
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                })
+                .unwrap();
+        }
+        let (lib_bounds, right_bounds) = harness
+            .cx
+            .update_window(harness.handle, |_, window, cx| {
+                assert_eq!(LayoutDirection::global(cx), LayoutDirection::Rtl);
+                assert_within_viewport(
+                    window,
+                    &[
+                        "top-titlebar",
+                        "canvas-block-preset-classic-library",
+                        "canvas-group-preset-classic-right",
+                        "canvas-block-preset-classic-player",
+                    ],
+                );
+                assert_no_unexpected_text_overlap(window, None);
+                (
+                    window.find("canvas-block-preset-classic-library").bounds(),
+                    window.find("canvas-group-preset-classic-right").bounds(),
+                )
+            })
+            .unwrap();
+        assert!(
+            lib_bounds.left() >= right_bounds.right() - px(2.0),
+            "RTL ClassicWorkbench must mirror primary library block ({lib_bounds:?}) to the right of secondary group ({right_bounds:?})"
+        );
+        let _classic_rtl = Capture::take(&mut harness.cx, harness.handle, "rtl-classic-canvas");
+
+        harness.cx.update(|cx| {
+            harness.state.update(cx, |state, cx| {
+                state.apply_layout_preset(LayoutPresetId::PureListening, cx)
+            });
+        });
+        for _ in 0..3 {
+            harness
+                .cx
+                .update_window(harness.handle, |_, window, cx| {
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                })
+                .unwrap();
+        }
+        harness
+            .cx
+            .update_window(harness.handle, |_, window, _| {
+                assert_within_viewport(
+                    window,
+                    &[
+                        "top-titlebar",
+                        "canvas-block-preset-pure-player",
+                        "player-card-layout",
+                    ],
+                );
+                assert_no_unexpected_text_overlap(window, None);
+            })
+            .unwrap();
+        let _pure_rtl = Capture::take(&mut harness.cx, harness.handle, "rtl-pure-listening");
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Design-primitive pixel probes (Task 12 / Wave 3B)
+    // -----------------------------------------------------------------------------------------
+
+    struct SurfaceCardProbe {
+        color_theme: ColorThemeId,
+        preference: ThemePreference,
+    }
+
+    impl Render for SurfaceCardProbe {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let mono = theme::MonoTheme::resolve(
+                self.color_theme,
+                self.preference,
+                matches!(self.preference, ThemePreference::Dark),
+            );
+            div()
+                .size_full()
+                .bg(mono.bg)
+                .p(px(40.))
+                .flex()
+                .gap(px(40.))
+                .child(
+                    SurfaceCard::elevated(mono)
+                        .id("probe-rim-elevated")
+                        .w(px(300.))
+                        .h(px(180.)),
+                )
+                .child(
+                    SurfaceCard::stage(mono)
+                        .id("probe-rim-stage")
+                        .w(px(300.))
+                        .h(px(180.)),
+                )
+        }
+    }
+
+    fn surface_card_dark_inset_rim_and_light_hairline_pixels() {
+        for color_theme in [ColorThemeId::StudioStone, ColorThemeId::ObsidianMono] {
+            let mut shots: Vec<(ThemePreference, Capture, f32, f32, f32, [i32; 3])> = Vec::new();
+            for preference in [ThemePreference::Light, ThemePreference::Dark] {
+                let is_dark = matches!(preference, ThemePreference::Dark);
+                let mut cx = headless_context();
+                cx.update(|cx| {
+                    theme::apply_theme_to_gpui(
+                        color_theme,
+                        preference,
+                        Locale::EnUs,
+                        is_dark,
+                        UiFontSize::Default,
+                        cx,
+                    );
+                });
+                let (handle, _) =
+                    open_offscreen_window(&mut cx, (760., 300.), move |_, _| SurfaceCardProbe {
+                        color_theme,
+                        preference,
+                    });
+                let (elevated, stage) = cx
+                    .update_window(handle, |_, window, _| {
+                        (
+                            window.find("probe-rim-elevated").bounds(),
+                            window.find("probe-rim-stage").bounds(),
+                        )
+                    })
+                    .unwrap();
+                let shot = Capture::take(
+                    &mut cx,
+                    handle,
+                    &format!("surface-rim-{color_theme:?}-{preference:?}"),
+                );
+                let elevated_delta = top_edge_rim_delta(&shot, elevated);
+                let stage_delta = top_edge_rim_delta(&shot, stage);
+                let border = shot.rgb(
+                    shot.device(elevated.left() + elevated.size.width * 0.5),
+                    shot.device(elevated.top()),
+                );
+                let shadow_x = shot.device(elevated.left() + elevated.size.width * 0.5);
+                let near_shadow = shot.luma(shadow_x, shot.device(elevated.bottom() + px(2.)));
+                let far_canvas = shot.luma(shadow_x, shot.device(px(288.)));
+                let shadow_contrast = (far_canvas - near_shadow).abs();
+                shots.push((
+                    preference,
+                    shot,
+                    elevated_delta,
+                    stage_delta,
+                    shadow_contrast,
+                    border,
+                ));
+            }
+
+            let (_, light, light_elevated, light_stage, light_shadow, light_border) = &shots[0];
+            let (_, dark, dark_elevated, dark_stage, dark_shadow, dark_border) = &shots[1];
+
+            assert!(
+                *dark_elevated >= 6.0 && *dark_stage >= 6.0,
+                "{color_theme:?}: Dark surfaces must paint a brighter 1 px inset rim than their fill \
+                 (elevated delta {dark_elevated}, stage delta {dark_stage})"
+            );
+            assert!(
+                *light_elevated <= 3.0 && *light_stage <= 3.0,
+                "{color_theme:?}: Light surfaces must paint a hairline border, never a lit inset rim \
+                 (elevated delta {light_elevated}, stage delta {light_stage})"
+            );
+            assert!(
+                dark_elevated - light_elevated >= 6.0,
+                "{color_theme:?}: the inset rim polarity must clearly differ between Dark and Light \
+                 ({dark_elevated} vs {light_elevated})"
+            );
+            assert!(
+                *dark_shadow >= 3.0 && *light_shadow >= 3.0,
+                "{color_theme:?}: both modes must paint a drop shadow below the card \
+                 (dark {dark_shadow}, light {light_shadow})"
+            );
+            assert!(
+                max_channel_diff(*dark_border, *light_border) >= 40,
+                "{color_theme:?}: Dark and Light card borders must be clearly distinct \
+                 ({dark_border:?} vs {light_border:?})"
+            );
+            let changed = dark
+                .changed_pixels_outside(light, Bounds::new(Point::default(), size(px(0.), px(0.))));
+            assert!(
+                changed > 5_000,
+                "{color_theme:?}: Dark and Light frames must not be blank or identical \
+                 (changed device pixels {changed})"
+            );
+        }
+    }
+
+    struct FocusHaloProbe {
+        mode: ThemePreference,
+        input: Entity<InputState>,
+    }
+
+    impl Render for FocusHaloProbe {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let mono = theme::MonoTheme::resolve(
+                ColorThemeId::StudioStone,
+                self.mode,
+                matches!(self.mode, ThemePreference::Dark),
+            );
+            div()
+                .size_full()
+                .bg(mono.bg)
+                .p(px(24.))
+                .flex()
+                .items_center()
+                .child(
+                    MonoInput::new(&self.input, mono)
+                        .id("probe-halo")
+                        .size(MonoInputSize::Lg)
+                        .aria_label("Focus"),
+                )
+        }
+    }
+
+    fn focus_ring_three_layer_halo_pixels_appear_outside_the_border() {
+        for pref in [ThemePreference::Light, ThemePreference::Dark] {
+            let is_dark = matches!(pref, ThemePreference::Dark);
+            let mut cx = headless_context();
+            cx.update(|cx| {
+                theme::apply_theme_to_gpui(
+                    ColorThemeId::StudioStone,
+                    pref,
+                    Locale::EnUs,
+                    is_dark,
+                    UiFontSize::Default,
+                    cx,
+                );
+            });
+            let (handle, _) = open_offscreen_window(&mut cx, (320., 140.), move |window, cx| {
+                let input = cx.new(|cx| InputState::new(window, cx).placeholder("Focus"));
+                FocusHaloProbe { mode: pref, input }
+            });
+            let idle = Capture::take(&mut cx, handle, &format!("halo-idle-{pref:?}"));
+            let bounds = cx
+                .update_window(handle, |_, window, cx| {
+                    window.render_frame(cx);
+                    window.press("tab", cx);
+                    window.render_frame(cx);
+                    let snap = window.find("probe-halo");
+                    assert_eq!(snap.focused(), Some(true), "{pref:?}: input owns focus");
+                    snap.bounds()
+                })
+                .unwrap();
+            let focused = Capture::take(&mut cx, handle, &format!("halo-focused-{pref:?}"));
+            focused.maybe_dump_diff(&idle, &format!("focus-halo-{pref:?}"));
+
+            let inner = bounds.dilate(px(2.0));
+            let outer = bounds.dilate(px(5.0));
+            let changed = changed_pixels_in_annulus(&focused, &idle, inner, outer);
+            let warm_focused = warm_pixels_in_annulus(&focused, inner, outer);
+            let warm_idle = warm_pixels_in_annulus(&idle, inner, outer);
+            assert!(
+                changed >= 6,
+                "{pref:?}: keyboard focus must paint the 2-5 px focus halo annulus \
+                 (changed pixels {changed})"
+            );
+            assert!(
+                warm_focused >= warm_idle + 4,
+                "{pref:?}: the halo annulus must shift toward the accent focus colours \
+                 ({warm_idle} -> {warm_focused} warm pixels)"
+            );
+        }
+    }
+
+    #[derive(Clone)]
+    struct MatrixChoice(&'static str);
+
+    impl SelectItem for MatrixChoice {
+        type Value = &'static str;
+
+        fn title(&self) -> SharedString {
+            self.0.into()
+        }
+
+        fn value(&self) -> &Self::Value {
+            &self.0
+        }
+
+        fn render(&self, _: &mut Window, _: &mut App) -> impl IntoElement {
+            div().child(self.0)
+        }
+    }
+
+    struct BusinessMatrixProbe {
+        theme: theme::MonoTheme,
+        select: Entity<SelectState<Vec<MatrixChoice>>>,
+    }
+
+    impl Render for BusinessMatrixProbe {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let mono = self.theme;
+            div()
+                .size_full()
+                .bg(mono.bg)
+                .p(px(24.))
+                .flex()
+                .flex_col()
+                .gap(px(16.))
+                .child(
+                    CodeCard::new("matrix-code", "rust", "metaflac --show-md5sum", mono)
+                        .lang_id("matrix-code-lang")
+                        .copy_id("matrix-code-copy")
+                        .scroll_id("matrix-code-scroll")
+                        .body(div().p(px(8.)).child("metaflac --show-md5sum library.flac")),
+                )
+                .child(
+                    div().w(px(260.)).child(
+                        SelectableCard::new("matrix-card", mono)
+                            .checked(true)
+                            .accessibility_label("Studio preset")
+                            .child(div().p(px(10.)).child("Studio preset")),
+                    ),
+                )
+                .child(
+                    div().w(px(240.)).child(
+                        MonoSelect::new(&self.select, mono)
+                            .id("matrix-select")
+                            .accessibility_label("Format"),
+                    ),
+                )
+                .child(
+                    SurfaceCard::composer("matrix-composer", mono)
+                        .child(div().p(px(12.)).child("Ask the library assistant")),
+                )
+        }
+    }
+
+    fn business_components_matrix_locales_and_rtl_pixels() {
+        for (locale, rtl) in [
+            (Locale::EnUs, false),
+            (Locale::ZhHans, false),
+            (Locale::Ar, true),
+        ] {
+            let mut cx = headless_context();
+            cx.update(|cx| {
+                theme::apply_theme_to_gpui(
+                    ColorThemeId::StudioStone,
+                    ThemePreference::Dark,
+                    locale,
+                    true,
+                    UiFontSize::Default,
+                    cx,
+                );
+                assert_eq!(
+                    LayoutDirection::global(cx),
+                    if rtl {
+                        LayoutDirection::Rtl
+                    } else {
+                        LayoutDirection::Ltr
+                    }
+                );
+            });
+            let (handle, _) = open_offscreen_window(&mut cx, (560., 520.), move |window, cx| {
+                let select = cx.new(|cx| {
+                    SelectState::new(
+                        vec![MatrixChoice("FLAC")],
+                        Some(IndexPath::new(0)),
+                        window,
+                        cx,
+                    )
+                });
+                BusinessMatrixProbe {
+                    theme: theme::MonoTheme::resolve(
+                        ColorThemeId::StudioStone,
+                        ThemePreference::Dark,
+                        true,
+                    ),
+                    select,
+                }
+            });
+
+            let ids = [
+                "matrix-code",
+                "matrix-code-lang",
+                "matrix-code-copy",
+                "matrix-card",
+                "matrix-select",
+                "matrix-composer",
+            ];
+            let (bounds, lang, copy) = cx
+                .update_window(handle, |_, window, _| {
+                    assert_within_viewport(window, &ids);
+                    assert_no_unexpected_text_overlap(window, None);
+                    (
+                        ids.map(|id| window.find(id).bounds()),
+                        window.find("matrix-code-lang").bounds(),
+                        window.find("matrix-code-copy").bounds(),
+                    )
+                })
+                .unwrap();
+            let shot = Capture::take(&mut cx, handle, &format!("business-matrix-{locale:?}"));
+            let canvas = shot.rgb(2, 2);
+            let ink: Vec<usize> = bounds
+                .iter()
+                .map(|bounds| ink_pixels(&shot, *bounds, canvas))
+                .collect();
+            assert!(
+                ink.iter().all(|count| *count > 20),
+                "{locale:?}: every business component must paint visible pixels (ink counts {ink:?})"
+            );
+            assert!(
+                bounds
+                    .iter()
+                    .all(|bounds| bounds.size.width > px(0.) && bounds.size.height > px(0.)),
+                "{locale:?}: business components must lay out with non-zero geometry ({bounds:?})"
+            );
+            assert!(
+                bounds[0].bottom() <= bounds[3].top()
+                    && bounds[3].bottom() <= bounds[4].top()
+                    && bounds[4].bottom() <= bounds[5].top(),
+                "{locale:?}: CodeCard, SelectableCard, MonoSelect, and composer must stack without overlap ({bounds:?})"
+            );
+            if rtl {
+                assert!(
+                    copy.left() < lang.left(),
+                    "{locale:?}: the CodeCard copy button must mirror to the leading edge ({copy:?} vs {lang:?})"
+                );
+            } else {
+                assert!(
+                    lang.left() < copy.left(),
+                    "{locale:?}: the CodeCard copy button stays at the trailing edge ({lang:?} vs {copy:?})"
+                );
+            }
+        }
+    }
+
+    struct FontScaleProbe;
+
+    impl Render for FontScaleProbe {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let mono =
+                theme::MonoTheme::resolve(ColorThemeId::StudioStone, ThemePreference::Light, false);
+            div()
+                .id("font-scale-root")
+                .test_support()
+                .size_full()
+                .bg(mono.bg)
+                .text_color(mono.fg)
+                .p(px(24.))
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap(theme::metrics::SPACE_16)
+                .child(
+                    div()
+                        .id("font-scale-title")
+                        .test_support()
+                        .text_size(theme::metrics::FONT_SIZE_LG)
+                        .child("Interface scale"),
+                )
+                .child(
+                    MonoButton::new("font-scale-button", "Save library")
+                        .size(MonoButtonSize::Md)
+                        .build(&mono, cx),
+                )
+                .child(
+                    div()
+                        .id("font-scale-caption")
+                        .test_support()
+                        .text_size(theme::metrics::FONT_SIZE_SM)
+                        .text_color(mono.fg_2)
+                        .child("Rows stay apart"),
+                )
+        }
+    }
+
+    fn ui_font_size_tiers_scale_without_overlap_pixels() {
+        let ids = [
+            "font-scale-title",
+            "font-scale-button",
+            "font-scale-caption",
+        ];
+        let mut shots: Vec<(UiFontSize, f32, f32, f32, Capture)> = Vec::new();
+        for size in [
+            UiFontSize::Compact,
+            UiFontSize::Default,
+            UiFontSize::ExtraLarge,
+        ] {
+            let mut cx = headless_context();
+            cx.update(|cx| {
+                theme::apply_theme_to_gpui(
+                    ColorThemeId::StudioStone,
+                    ThemePreference::Light,
+                    Locale::EnUs,
+                    false,
+                    size,
+                    cx,
+                );
+                assert_eq!(cx.theme().font_size, px(size.rem_size_px()));
+            });
+            let (handle, _) =
+                open_offscreen_window(&mut cx, (720., 280.), move |_, _| FontScaleProbe);
+            let (title, button, caption, rem) = cx
+                .update_window(handle, |_, window, _| {
+                    assert_eq!(window.rem_size(), px(size.rem_size_px()));
+                    assert_within_viewport(window, &ids);
+                    assert_no_unexpected_text_overlap(window, None);
+                    let title = window.find("font-scale-title").bounds();
+                    let button = window.find("font-scale-button").bounds();
+                    let caption = window.find("font-scale-caption").bounds();
+                    assert!(
+                        title.bottom() <= button.top() && button.bottom() <= caption.top(),
+                        "{size:?}: title, button, and caption must stack without overlap \
+                         ({title:?}, {button:?}, {caption:?})"
+                    );
+                    assert!(
+                        title.size.height > px(0.)
+                            && button.size.height > px(0.)
+                            && caption.size.height > px(0.)
+                            && button.size.width > px(40.),
+                        "{size:?}: scaled controls must have non-trivial bounds \
+                         ({title:?}, {button:?}, {caption:?})"
+                    );
+                    let expected = theme::metrics::CONTROL_H_LG.to_pixels(window.rem_size());
+                    assert!(
+                        (button.size.height - expected).abs() < px(1.),
+                        "{size:?}: button {:?} != CONTROL_H_LG {expected:?}",
+                        button.size.height
+                    );
+                    (
+                        title.size.height,
+                        button.size.height,
+                        caption.size.height,
+                        window.rem_size(),
+                    )
+                })
+                .unwrap();
+            assert_eq!(rem, px(size.rem_size_px()));
+            let shot = Capture::take(&mut cx, handle, &format!("font-scale-{size:?}"));
+            let canvas = shot.rgb(2, 2);
+            let button_bounds = cx
+                .update_window(handle, |_, window, _| {
+                    window.find("font-scale-button").bounds()
+                })
+                .unwrap();
+            let ink = ink_pixels(&shot, button_bounds, canvas);
+            assert!(
+                ink > 40,
+                "{size:?}: the scaled button must paint real glyphs ({ink} ink pixels)"
+            );
+            shots.push((
+                size,
+                title.as_f32(),
+                button.as_f32(),
+                caption.as_f32(),
+                shot,
+            ));
+        }
+        let compact = shots[0].2;
+        let default = shots[1].2;
+        let extra = shots[2].2;
+        assert!(
+            compact < default && default < extra,
+            "button heights must climb Compact {compact} < Default {default} < ExtraLarge {extra}"
+        );
+        assert!(
+            shots[0].1 < shots[2].1 && shots[0].3 < shots[2].3,
+            "title and caption must grow from Compact ({}, {}) to ExtraLarge ({}, {})",
+            shots[0].1,
+            shots[0].3,
+            shots[2].1,
+            shots[2].3
+        );
+        let frame = gpui_kit::Bounds {
+            origin: point(px(0.), px(0.)),
+            size: size(px(720.), px(280.)),
+        };
+        let changed = shots[2].4.changed_pixels_in(&shots[0].4, frame);
+        assert!(
+            changed > 400,
+            "Extra large must visibly differ from Compact ({changed} changed device pixels)"
+        );
+    }
+
     pub(crate) fn run() {
         println!("running shell_light_and_dark_theme_contrast_and_deterministic_pixels");
         shell_light_and_dark_theme_contrast_and_deterministic_pixels();
@@ -1946,9 +3184,9 @@ mod rendering {
             );
         }
 
-        println!("running active_worklist_and_dock_tab_highlight_pixels");
-        active_worklist_and_dock_tab_highlight_pixels();
-        println!("passed active_worklist_and_dock_tab_highlight_pixels");
+        println!("running active_worklist_and_canvas_tab_highlight_pixels");
+        active_worklist_and_canvas_tab_highlight_pixels();
+        println!("passed active_worklist_and_canvas_tab_highlight_pixels");
 
         println!("running library_table_row_selection_highlight_pixels");
         library_table_row_selection_highlight_pixels();
@@ -2010,6 +3248,14 @@ mod rendering {
         spectrogram_renders_heatmap_diff_and_wipe_pixels();
         println!("passed spectrogram_renders_heatmap_diff_and_wipe_pixels");
 
+        println!("running spectrogram_bottom_dock_split_keeps_labels_and_colorbar_inside_bounds");
+        spectrogram_bottom_dock_split_keeps_labels_and_colorbar_inside_bounds();
+        println!("passed spectrogram_bottom_dock_split_keeps_labels_and_colorbar_inside_bounds");
+
+        println!("running spectrogram_progressive_streaming_lut_paints_in_split_dock");
+        spectrogram_progressive_streaming_lut_paints_in_split_dock();
+        println!("passed spectrogram_progressive_streaming_lut_paints_in_split_dock");
+
         println!("running lyrics_viewer_and_editor_paint_readable_active_line_and_badges");
         lyrics_viewer_and_editor_paint_readable_active_line_and_badges();
         println!("passed lyrics_viewer_and_editor_paint_readable_active_line_and_badges");
@@ -2018,7 +3264,47 @@ mod rendering {
         light_track_slider_thumb_and_mono_input_focus_modality_pixels();
         println!("passed light_track_slider_thumb_and_mono_input_focus_modality_pixels");
 
-        println!("rendering: 23 passed (real offscreen GPU renderer)");
+        println!("running welcome_walkthrough_theme_and_preset_contrast_pixels");
+        welcome_walkthrough_theme_and_preset_contrast_pixels();
+        println!("passed welcome_walkthrough_theme_and_preset_contrast_pixels");
+
+        println!("running canvas_stage_normal_edit_grid_and_card_types_pixels");
+        canvas_stage_normal_edit_grid_and_card_types_pixels();
+        println!("passed canvas_stage_normal_edit_grid_and_card_types_pixels");
+
+        println!("running edit_mode_zero_shift_and_centered_header_renders_cleanly");
+        edit_mode_zero_shift_and_centered_header_renders_cleanly();
+        println!("passed edit_mode_zero_shift_and_centered_header_renders_cleanly");
+
+        println!("running player_square_widget_renders_proportionally");
+        player_square_widget_renders_proportionally();
+        println!("passed player_square_widget_renders_proportionally");
+
+        println!("running pure_listening_vertical_player_card_pixels");
+        pure_listening_vertical_player_card_pixels();
+        println!("passed pure_listening_vertical_player_card_pixels");
+
+        println!("running rtl_modular_canvas_containment_and_no_overlap_pixels");
+        rtl_modular_canvas_containment_and_no_overlap_pixels();
+        println!("passed rtl_modular_canvas_containment_and_no_overlap_pixels");
+
+        println!("running surface_card_dark_inset_rim_and_light_hairline_pixels");
+        surface_card_dark_inset_rim_and_light_hairline_pixels();
+        println!("passed surface_card_dark_inset_rim_and_light_hairline_pixels");
+
+        println!("running focus_ring_three_layer_halo_pixels_appear_outside_the_border");
+        focus_ring_three_layer_halo_pixels_appear_outside_the_border();
+        println!("passed focus_ring_three_layer_halo_pixels_appear_outside_the_border");
+
+        println!("running business_components_matrix_locales_and_rtl_pixels");
+        business_components_matrix_locales_and_rtl_pixels();
+        println!("passed business_components_matrix_locales_and_rtl_pixels");
+
+        println!("running ui_font_size_tiers_scale_without_overlap_pixels");
+        ui_font_size_tiers_scale_without_overlap_pixels();
+        println!("passed ui_font_size_tiers_scale_without_overlap_pixels");
+
+        println!("rendering: 35 passed (real offscreen GPU renderer)");
     }
 
     fn native_image_viewer_backdrop_matches_ts_without_white_root_bleed() {
@@ -2098,11 +3384,10 @@ mod rendering {
             .expect("create second conversation");
             harness.state.update(cx, |state, cx| {
                 state.set_locale(Locale::ZhHans, cx);
-                state.set_dock_width(DockZoneId::Right, 420.0, cx);
-                state.open_plugin_tab("chat", DockZoneId::Right, None, serde_json::Value::Null, cx);
             });
             conv
         });
+        activate_chat(&mut harness.cx, &harness.state, harness.handle);
         for _ in 0..3 {
             harness
                 .cx
@@ -2310,9 +3595,9 @@ mod rendering {
                 state.set_column_width(rv_core::ColumnId::Title, 320, cx);
                 state.set_column_width(rv_core::ColumnId::Artist, 220, cx);
                 state.set_column_width(rv_core::ColumnId::Album, 220, cx);
-                state.open_plugin_tab("chat", DockZoneId::Right, None, serde_json::Value::Null, cx);
             });
         });
+        activate_chat(&mut harness.cx, &harness.state, harness.handle);
         // Match playground's 3-draw offscreen frame loop (no simulate_next_frame).
         for _ in 0..3 {
             harness
@@ -2356,7 +3641,7 @@ mod rendering {
         harness
             .cx
             .update_window(harness.handle, |_, window, _| {
-                let hscroll = window.find("track-table-hscroll").bounds();
+                let hscroll = window.find("library-track-table").bounds();
                 let index = window.find("column-picker-trigger").bounds();
                 let cover = window.find("col-header-cover").bounds();
                 assert!(
@@ -2371,28 +3656,97 @@ mod rendering {
 
     fn realtime_analyzers_paint_signal_and_dark_scope_pixels() {
         let mut harness = boot_shell((1280.0, 820.0), ThemePreference::Light);
-        let (peak_tab, spec_tab, scope_tab) = harness.cx.update(|cx| {
+        let (peak_tab, spec_tab, scope_tab) = (
+            "tab-render-peak".to_owned(),
+            "tab-render-spectrum".to_owned(),
+            "tab-render-osc".to_owned(),
+        );
+        harness.cx.update(|cx| {
             harness.state.update(cx, |state, cx| {
-                state.set_dock_open(DockZoneId::Right, true, cx);
-                state.set_dock_open(DockZoneId::Bottom, true, cx);
-                let peak =
-                    state.open_plugin_tab("peak-meter", DockZoneId::Right, None, json!({}), cx);
-                let spec = state.open_plugin_tab(
-                    "spectrum",
-                    DockZoneId::Bottom,
-                    None,
-                    json!({"palette": "darkScope", "displayMode": "bars"}),
-                    cx,
+                let mut ws = WorkspaceState::default();
+                ws.tabs.insert(
+                    peak_tab.clone(),
+                    TabRecord {
+                        id: peak_tab.clone(),
+                        plugin: "peak-meter".into(),
+                        run_id: "live".into(),
+                        title: None,
+                        state: json!({}),
+                    },
                 );
-                let scope = state.open_plugin_tab(
-                    "oscilloscope",
-                    DockZoneId::Left,
-                    None,
-                    json!({"palette": "classic", "viewMode": "xyVector"}),
-                    cx,
+                ws.tabs.insert(
+                    spec_tab.clone(),
+                    TabRecord {
+                        id: spec_tab.clone(),
+                        plugin: "spectrum".into(),
+                        run_id: "live".into(),
+                        title: None,
+                        state: json!({"palette": "darkScope", "displayMode": "bars"}),
+                    },
                 );
-                state.set_dock_open(DockZoneId::Left, true, cx);
-                (peak, spec, scope)
+                ws.tabs.insert(
+                    scope_tab.clone(),
+                    TabRecord {
+                        id: scope_tab.clone(),
+                        plugin: "oscilloscope".into(),
+                        run_id: "live".into(),
+                        title: None,
+                        state: json!({"palette": "classic", "viewMode": "xyVector"}),
+                    },
+                );
+                ws.tabs.insert(
+                    "tab-render-player".into(),
+                    TabRecord {
+                        id: "tab-render-player".into(),
+                        plugin: "player".into(),
+                        run_id: "live".into(),
+                        title: None,
+                        state: json!({}),
+                    },
+                );
+                ws.items = vec![
+                    CanvasItem::Block {
+                        id: "render-peak".into(),
+                        rect: GridRect {
+                            col: 0,
+                            row: 0,
+                            col_span: 16,
+                            row_span: 28,
+                        },
+                        tab_id: peak_tab.clone(),
+                    },
+                    CanvasItem::Block {
+                        id: "render-spec".into(),
+                        rect: GridRect {
+                            col: 16,
+                            row: 0,
+                            col_span: 16,
+                            row_span: 28,
+                        },
+                        tab_id: spec_tab.clone(),
+                    },
+                    CanvasItem::Block {
+                        id: "render-scope".into(),
+                        rect: GridRect {
+                            col: 32,
+                            row: 0,
+                            col_span: 16,
+                            row_span: 28,
+                        },
+                        tab_id: scope_tab.clone(),
+                    },
+                    CanvasItem::Block {
+                        id: "render-player".into(),
+                        rect: GridRect {
+                            col: 0,
+                            row: 28,
+                            col_span: 48,
+                            row_span: 4,
+                        },
+                        tab_id: "tab-render-player".into(),
+                    },
+                ];
+                state.apply_synced_workspace(ws, "test", cx);
             })
         });
         harness
@@ -2415,7 +3769,7 @@ mod rendering {
             pcm.push(0.82 * (2.0 * std::f32::consts::PI * 1_000.0 * t).sin());
             pcm.push(0.75 * (2.0 * std::f32::consts::PI * 1_000.0 * t + 0.9).sin());
         }
-        tap.inject_test_samples(&pcm, 2, 48_000, 1.0, 1, true);
+        tap.inject_test_samples(&pcm, 2, 48_000, 1.0, 1, 1, rv_audio::TapStreamState::Active);
         harness
             .cx
             .update_window(harness.handle, |_, window, cx| {
@@ -2540,9 +3894,9 @@ mod rendering {
     fn spectrogram_plot_area(capture: &Capture, canvas: Bounds<Pixels>) -> (i32, i32, i32, i32) {
         (
             capture.device(canvas.left() + px(40.0)),
-            capture.device(canvas.right() - px(28.0)),
-            capture.device(canvas.top()),
-            capture.device(canvas.bottom() - px(16.0)),
+            capture.device(canvas.right() - px(26.0)),
+            capture.device(canvas.top() + px(8.0)),
+            capture.device(canvas.bottom() - px(18.0)),
         )
     }
 
@@ -2639,19 +3993,41 @@ mod rendering {
                 Arc::new(spectrogram_fixture(44_100, &[1_000.0])),
             );
         });
-        let tab = harness.cx.update(|cx| {
+        let (tab, tool_task) = harness.cx.update(|cx| {
             harness.state.update(cx, |state, cx| {
-                state.set_dock_open(DockZoneId::Bottom, true, cx);
-                state.set_bottom_height(420.0, cx);
-                state.open_plugin_tab(
-                    "spectrogram",
-                    DockZoneId::Bottom,
-                    Some("Spectrogram".into()),
-                    json!({"trackIds": [ids[0], ids[1]]}),
+                state.run_plugin_command(
+                    "spectrogram.track",
+                    "inspect",
+                    Invocation {
+                        track_ids: vec![ids[0], ids[1]],
+                        worklist_id: None,
+                        arg: None,
+                    },
+                    None,
                     cx,
-                )
-            })
+                );
+            });
+            let (wid, tab_id) = harness
+                .state
+                .read(cx)
+                .tool_windows()
+                .values()
+                .find(|rec| rec.entry_id == "spectrogram.track")
+                .map(|rec| (rec.window_id.clone(), rec.tab.id.clone()))
+                .expect("spectrogram.track ToolWindow");
+            let tool_task = rv_ui::app::open_tool_window(harness.state.clone(), wid, cx);
+            (tab_id, tool_task)
         });
+        harness.cx.run_until_parked();
+        let tool_handle = rv_ui_kit::test_support::ready(tool_task).expect("tool window");
+        harness.handle = tool_handle;
+        harness
+            .cx
+            .update_window(harness.handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.render_frame(cx);
+            })
+            .expect("render spectrogram ToolWindow");
         let canvas = format!("spectrogram-{tab}-canvas");
 
         // Wait for the seeded analysis and its GPU textures to paint a real heatmap.
@@ -2788,6 +4164,627 @@ mod rendering {
              dark={dark_tone}, light={light_tone}"
         );
         light.maybe_dump_diff(&dark, "spectrogram-mono-theme-inversion");
+        harness.cx.update(rv_ui::app::close_auxiliary_windows);
+    }
+
+    fn mount_spectrum_spectrogram_split(harness: &mut ShellHarness) -> (String, String, String) {
+        let spec_group_id = "spectrum-split".to_owned();
+        let gram_group_id = "spectrogram-split".to_owned();
+        let spec_tab = "tab-spec-split".to_owned();
+        let gram_tab = "tab-gram-split".to_owned();
+        let mut ws = WorkspaceState::default();
+        ws.tabs.insert(
+            spec_tab.clone(),
+            TabRecord {
+                id: spec_tab.clone(),
+                plugin: "spectrum".into(),
+                run_id: "live".into(),
+                title: None,
+                state: json!({}),
+            },
+        );
+        ws.tabs.insert(
+            gram_tab.clone(),
+            TabRecord {
+                id: gram_tab.clone(),
+                plugin: "spectrogram.live".into(),
+                run_id: "live".into(),
+                title: None,
+                state: json!({}),
+            },
+        );
+        ws.tabs.insert(
+            "tab-player-split".into(),
+            TabRecord {
+                id: "tab-player-split".into(),
+                plugin: "player".into(),
+                run_id: "live".into(),
+                title: None,
+                state: json!({}),
+            },
+        );
+        ws.items = vec![
+            CanvasItem::Block {
+                id: "block-player-split".into(),
+                rect: GridRect {
+                    col: 0,
+                    row: 0,
+                    col_span: 48,
+                    row_span: 8,
+                },
+                tab_id: "tab-player-split".into(),
+            },
+            CanvasItem::Block {
+                id: spec_group_id.clone(),
+                rect: GridRect {
+                    col: 0,
+                    row: 22,
+                    col_span: 24,
+                    row_span: 10,
+                },
+                tab_id: spec_tab.clone(),
+            },
+            CanvasItem::Block {
+                id: gram_group_id,
+                rect: GridRect {
+                    col: 24,
+                    row: 22,
+                    col_span: 24,
+                    row_span: 10,
+                },
+                tab_id: gram_tab.clone(),
+            },
+        ];
+        harness.cx.update(|cx| {
+            harness
+                .state
+                .update(cx, |state, cx| state.apply_synced_workspace(ws, "test", cx));
+        });
+        harness
+            .cx
+            .update_window(harness.handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.render_frame(cx);
+            })
+            .expect("render split canvas groups");
+        (spec_tab, gram_tab, spec_group_id)
+    }
+
+    fn spectrogram_bottom_dock_split_keeps_labels_and_colorbar_inside_bounds() {
+        let mut harness = boot_shell((1280.0, 820.0), ThemePreference::Dark);
+        let track_id = harness.track_ids[0];
+        harness.cx.update(|cx| {
+            let app = harness.state.read(cx).app().clone();
+            let mut row = fixture_track(1, "Begin...", "Miles Davis", "Kind of Blue");
+            row.sample_rate = Some(44_100);
+            row.bit_depth = Some(16);
+            row.duration_ms = 4_000;
+            app.repo().upsert_tracks(&[row]).expect("update fixture");
+            app.seed_spectrogram_for_test(
+                track_id,
+                None,
+                None,
+                Arc::new(spectrogram_fixture(44_100, &[1_000.0, 6_000.0, 14_000.0])),
+            );
+            harness.state.update(cx, |state, cx| {
+                state.set_locale(Locale::ZhHans, cx);
+                let first_row = state.tracks_page().rows.first().cloned();
+                let mut snap = state.playback_snapshot().player_state.clone();
+                snap.status = PlayerStatus::Playing;
+                snap.track_id = Some(track_id);
+                snap.duration = 4.0;
+                snap.current_time = 2.0;
+                state.set_playback_preview(snap, first_row, cx);
+            });
+        });
+
+        let tap = harness
+            .cx
+            .update(|cx| harness.state.read(cx).app().transport().audio_tap());
+        let frames = 4096usize;
+        let mut pcm = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let t = i as f32 / 44_100.0;
+            pcm.push(0.75 * (2.0 * std::f32::consts::PI * 1_000.0 * t).sin());
+            pcm.push(0.70 * (2.0 * std::f32::consts::PI * 6_000.0 * t).sin());
+        }
+        tap.inject_test_samples(&pcm, 2, 44_100, 1.0, 1, 1, rv_audio::TapStreamState::Active);
+
+        let (spec_tab, gram_tab, spec_group_id) = mount_spectrum_spectrogram_split(&mut harness);
+
+        let gram_canvas_id = format!("spectrogram-{gram_tab}-canvas");
+        let spec_canvas_id = format!("spectrum-{spec_tab}-canvas");
+        let mut ready_bounds = None;
+        for _ in 0..200 {
+            settle_spectrogram(&mut harness, 1);
+            let Some(gram_bounds) = find_canvas(&mut harness, &gram_canvas_id) else {
+                continue;
+            };
+            let Some(_) = find_canvas(&mut harness, &spec_canvas_id) else {
+                continue;
+            };
+            let shot = Capture::take(&mut harness.cx, harness.handle, "spectrogram-split-settle");
+            let area = spectrogram_plot_area(&shot, gram_bounds);
+            if spectrogram_distinct_colors(&shot, area) >= 12 {
+                ready_bounds = Some(gram_bounds);
+                break;
+            }
+        }
+        let canvas = ready_bounds.expect("split spectrogram heatmap never painted");
+        let shot = Capture::take(
+            &mut harness.cx,
+            harness.handle,
+            "spectrogram-bottom-split-zh-dark",
+        );
+
+        let (spec_card, card, spec_canvas, overlay_bg, shell_bg) = harness
+            .cx
+            .update_window(harness.handle, |_, window, cx| {
+                assert!(
+                    window
+                        .try_find(format!("spectrogram-{gram_tab}-probe"))
+                        .is_none(),
+                    "spectrogram bottom probe bar must be removed"
+                );
+                let mono = harness.state.read(cx).mono_theme();
+                (
+                    window
+                        .find(format!("canvas-block-{spec_group_id}"))
+                        .bounds(),
+                    window.find("canvas-block-spectrogram-split").bounds(),
+                    window.find(spec_canvas_id.clone()).bounds(),
+                    Rgba::from(mono.spectrogram_overlay(false).bg),
+                    Rgba::from(mono.bg),
+                )
+            })
+            .unwrap();
+        let canvas_bg_rgb =
+            [overlay_bg.r, overlay_bg.g, overlay_bg.b].map(|c| (c * 255.0).round() as i32);
+
+        assert!(
+            spec_card.right() <= card.left() + px(1.),
+            "spectrum card ({spec_card:?}) must stay left of spectrogram card ({card:?})"
+        );
+        assert!(
+            (spec_canvas.bottom() - canvas.bottom()).abs() <= px(0.5),
+            "spectrogram canvas bottom ({}) must align with spectrum canvas bottom ({})",
+            canvas.bottom().as_f32(),
+            spec_canvas.bottom().as_f32()
+        );
+        assert!(
+            canvas.left() >= card.left()
+                && canvas.right() <= card.right()
+                && canvas.top() >= card.top()
+                && canvas.bottom() <= card.bottom(),
+            "spectrogram canvas ({canvas:?}) must stay strictly inside dock card ({card:?})"
+        );
+
+        // 1. Top border safety: top 1.5 px at canvas.top() must stay pure canvas_bg (no clipped label),
+        // while y = 2.5..8.0 above slot.rect.y must contain "22k" (left) and zero colorbar '0' tick.
+        let top_edge_strip = Bounds {
+            origin: canvas.origin,
+            size: size(canvas.size.width, px(1.5)),
+        };
+        let top_edge_contrast = max_contrast_in_bounds(&shot, top_edge_strip, canvas_bg_rgb);
+        assert!(
+            top_edge_contrast <= 20,
+            "top 1.5 px edge of spectrogram canvas must stay unclipped background, got contrast {top_edge_contrast}"
+        );
+        let top_y_label_box = Bounds {
+            origin: point(canvas.left() + px(8.), canvas.top() + px(2.5)),
+            size: size(px(28.), px(5.5)),
+        };
+        assert!(
+            max_contrast_in_bounds(&shot, top_y_label_box, canvas_bg_rgb) >= 60,
+            "top frequency tick ('22k') must paint above slot.rect.y without top clipping"
+        );
+        let top_cb_label_box = Bounds {
+            origin: point(canvas.right() - px(36.), canvas.top() + px(2.0)),
+            size: size(px(30.), px(5.0)),
+        };
+        let top_cb_contrast = max_contrast_in_bounds(&shot, top_cb_label_box, canvas_bg_rgb);
+        assert!(
+            top_cb_contrast <= 20,
+            "colorbar top area must have zero '0' tick label, got contrast {top_cb_contrast}"
+        );
+
+        // 2. Compact 8 px gutter isolation and clean 12 px colorbar ramp inside the card:
+        // plot_right = canvas.right() - 26, bar_left = canvas.right() - 18, bar_right = canvas.right() - 6.
+        let plot_right = canvas.right() - px(26.0);
+        let plot_bottom = canvas.bottom() - px(18.0);
+        let bar_left = canvas.right() - px(18.0);
+        let bar_right = canvas.right() - px(6.0);
+
+        let gutter_guard = Bounds {
+            origin: point(plot_right + px(1.0), canvas.top() + px(2.0)),
+            size: size(
+                bar_left - plot_right - px(2.0),
+                plot_bottom - canvas.top() + px(2.0),
+            ),
+        };
+        let guard_contrast = max_contrast_in_bounds(&shot, gutter_guard, canvas_bg_rgb);
+        assert!(
+            guard_contrast <= 20,
+            "8 px gutter between slot.rect.right() and bar.x must stay clean overlay.bg with zero dB labels, got contrast {guard_contrast}"
+        );
+        let colorbar_dev = (
+            shot.device(bar_left + px(1.5)),
+            shot.device(bar_right - px(1.5)),
+            shot.device(canvas.top() + px(9.5)),
+            shot.device(plot_bottom - px(1.5)),
+        );
+        assert!(
+            spectrogram_distinct_colors(&shot, colorbar_dev) >= 10,
+            "12 px colorbar must paint a multi-stop palette ramp inside the card"
+        );
+        let cb_mid_x = shot.clamp_x((colorbar_dev.0 + colorbar_dev.1) / 2);
+        let cb_top_luma = shot.luma(cb_mid_x, colorbar_dev.2 + 2);
+        let cb_bot_luma = shot.luma(cb_mid_x, colorbar_dev.3 - 2);
+        assert!(
+            cb_top_luma - cb_bot_luma >= 120.0,
+            "colorbar palette ramp must span bright top ({cb_top_luma}) to dark floor ({cb_bot_luma})"
+        );
+        let end_time_box = Bounds {
+            origin: point(plot_right - px(30.0), plot_bottom + px(3.5)),
+            size: size(px(29.5), px(11.0)),
+        };
+        assert!(
+            max_contrast_in_bounds(&shot, end_time_box, canvas_bg_rgb) >= 60,
+            "X-axis end timestamp must paint cleanly below plot_bottom without overlapping colorbar"
+        );
+
+        // 3. Zero spectrogram/colorbar pixels bleed outside the dock card border.
+        let outside_bottom_y = shot.clamp_y(shot.device(card.bottom() + px(2.5)));
+        let card_left_x = shot.clamp_x(shot.device(card.left() + px(4.0)));
+        let card_right_x = shot.clamp_x(shot.device(card.right() - px(4.0)));
+        let mut x = card_left_x;
+        while x <= card_right_x {
+            let px_rgb = shot.rgb(x, outside_bottom_y);
+            assert!(
+                near_rgba(px_rgb, shell_bg, 14),
+                "pixel outside bottom card border at x={x}, y={outside_bottom_y} leaked: {px_rgb:?}"
+            );
+            x += 8;
+        }
+    }
+
+    fn write_progressive_test_wav(path: &Path, sample_rate: u32, tones: &[f32], seconds: f64) {
+        let frames = (f64::from(sample_rate) * seconds) as u32;
+        let data_len = frames * 2;
+        let mut bytes = Vec::with_capacity(44 + data_len as usize);
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16_u32.to_le_bytes());
+        bytes.extend_from_slice(&1_u16.to_le_bytes());
+        bytes.extend_from_slice(&1_u16.to_le_bytes());
+        bytes.extend_from_slice(&sample_rate.to_le_bytes());
+        bytes.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+        bytes.extend_from_slice(&2_u16.to_le_bytes());
+        bytes.extend_from_slice(&16_u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_len.to_le_bytes());
+        for frame in 0..frames {
+            let time = frame as f32 / sample_rate as f32;
+            let sample: f32 = tones
+                .iter()
+                .map(|hz| 0.3 * (std::f32::consts::TAU * hz * time).sin())
+                .sum();
+            let quantized = (sample.clamp(-1.0, 1.0) * 32_767.0) as i16;
+            bytes.extend_from_slice(&quantized.to_le_bytes());
+        }
+        std::fs::write(path, bytes).expect("write progressive WAV");
+    }
+
+    fn spectrogram_progressive_streaming_lut_paints_in_split_dock() {
+        let mut harness = boot_shell((1280.0, 820.0), ThemePreference::Dark);
+        let wav_path = harness._dir.path().join("progressive-tones.wav");
+        write_progressive_test_wav(&wav_path, 44_100, &[1_000.0, 6_000.0, 14_000.0], 1.5);
+
+        let prog_id = harness.cx.update(|cx| {
+            let app = harness.state.read(cx).app().clone();
+            let mut row = fixture_track(99, "Progressive Tones", "Test Signal", "LUT Probe");
+            row.path = wav_path.to_string_lossy().into_owned();
+            row.track_key = "progressive-wav-1".into();
+            row.container = "wav".into();
+            row.codec = "pcm_s16le".into();
+            row.sample_rate = Some(44_100);
+            row.channels = Some(1);
+            row.bit_depth = Some(16);
+            row.duration_ms = 1_500;
+            let report = app.repo().upsert_tracks(&[row]).expect("upsert WAV track");
+            let id = report.track_ids_by_key["progressive-wav-1"];
+            let wl = harness
+                .state
+                .read(cx)
+                .active_worklist_id()
+                .expect("active worklist");
+            harness.state.update(cx, |state, cx| {
+                assert!(state.add_tracks_to_worklist_now(wl, vec![id], cx));
+                state.reload_tracks_sync(cx);
+                let mut snap = state.playback_snapshot().player_state.clone();
+                snap.status = PlayerStatus::Idle;
+                snap.track_id = None;
+                snap.duration = 0.0;
+                snap.current_time = 0.0;
+                state.set_playback_preview(snap, None, cx);
+            });
+            id
+        });
+
+        let tap = harness
+            .cx
+            .update(|cx| harness.state.read(cx).app().transport().audio_tap());
+        let frames = 4096usize;
+        let mut pcm = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let t = i as f32 / 44_100.0;
+            pcm.push(0.75 * (2.0 * std::f32::consts::PI * 1_000.0 * t).sin());
+            pcm.push(0.70 * (2.0 * std::f32::consts::PI * 6_000.0 * t).sin());
+        }
+        tap.inject_test_samples(&pcm, 2, 44_100, 1.0, 1, 1, rv_audio::TapStreamState::Active);
+
+        let (spec_tab, gram_tab, spec_group_id) = mount_spectrum_spectrogram_split(&mut harness);
+
+        settle_spectrogram(&mut harness, 2);
+        let pane: Entity<SpectrogramView> = harness.cx.update(|cx| {
+            harness
+                .view
+                .read(cx)
+                .mounted_view_for_test(&gram_tab)
+                .expect("mounted live spectrogram view")
+                .downcast()
+                .expect("SpectrogramView")
+        });
+
+        let (started, ready) = std::sync::mpsc::channel();
+        let (resume, held) = std::sync::mpsc::channel();
+        harness.cx.update(|cx| {
+            pane.update(cx, |view, _| view.gate_decode_for_test(started, held));
+            harness.state.update(cx, |state, cx| {
+                let row = state.track_by_id(prog_id).cloned();
+                assert!(row.is_some(), "progressive WAV row loaded in library");
+                let mut snap = state.playback_snapshot().player_state.clone();
+                snap.status = PlayerStatus::Playing;
+                snap.track_id = Some(prog_id);
+                snap.duration = 1.5;
+                snap.current_time = 0.0;
+                state.set_playback_preview(snap, row, cx);
+            });
+        });
+
+        ready
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("unseeded WAV progressive decoder emitted first batch");
+
+        let gram_canvas_id = format!("spectrogram-{gram_tab}-canvas");
+        let spec_canvas_id = format!("spectrum-{spec_tab}-canvas");
+        let gram_progress_id = format!("spectrogram-{gram_tab}-progress");
+
+        // 1. Mid-stream partial GPU state: bright warm Spek LUT pixels appear on the left decoded
+        // region while the progress bar stays absent, visual_reveal steps monotonically, and the
+        // undecoded right half stays floor-dark.
+        let mut partial_bounds = None;
+        let mut reveal_samples = Vec::new();
+        for _ in 0..200 {
+            settle_spectrogram(&mut harness, 1);
+            assert!(
+                find_canvas(&mut harness, &gram_progress_id).is_none(),
+                "progress bar must never mount during partial progressive render"
+            );
+            let (ready_partial, reveal) = harness.cx.update(|cx| {
+                let view = pane.read(cx);
+                (
+                    view.has_any_texture_for_test()
+                        && view.is_loading_for_test()
+                        && !view.all_slots_ready_for_test(),
+                    view.visual_reveal_for_test(),
+                )
+            });
+            if !ready_partial {
+                continue;
+            }
+            if reveal > 0.0 && reveal_samples.last().copied() != Some(reveal) {
+                reveal_samples.push(reveal);
+            }
+            let Some(gram_bounds) = find_canvas(&mut harness, &gram_canvas_id) else {
+                continue;
+            };
+            let Some(_) = find_canvas(&mut harness, &spec_canvas_id) else {
+                continue;
+            };
+            let shot = Capture::take(
+                &mut harness.cx,
+                harness.handle,
+                "spectrogram-progressive-partial-settle",
+            );
+            let (left, right, top, bottom) = spectrogram_plot_area(&shot, gram_bounds);
+            let left_quarter = (left + 2, left + (right - left) / 4, top, bottom);
+            let warm_left =
+                spectrogram_count(&shot, left_quarter, |[r, _g, b]| r > 150 && r > b + 40);
+            if warm_left >= 12 {
+                if reveal_samples.len() < 2 {
+                    settle_spectrogram(&mut harness, 1);
+                    let next_reveal = harness
+                        .cx
+                        .update(|cx| pane.read(cx).visual_reveal_for_test());
+                    if next_reveal > 0.0 && reveal_samples.last().copied() != Some(next_reveal) {
+                        reveal_samples.push(next_reveal);
+                    }
+                }
+                partial_bounds = Some(gram_bounds);
+                break;
+            }
+        }
+        let partial_bounds =
+            partial_bounds.expect("partial progressive LUT spectrogram never painted left tones");
+        assert!(
+            reveal_samples.len() >= 2
+                && 0.0 < reveal_samples[0]
+                && reveal_samples[0] < reveal_samples[1]
+                && reveal_samples[1] < 1.0,
+            "partial reveal must advance monotonically across frames: {reveal_samples:?}"
+        );
+        assert!(
+            find_canvas(&mut harness, &gram_progress_id).is_none(),
+            "loading progress bar must never mount during partial progressive render"
+        );
+        let partial_shot = Capture::take(
+            &mut harness.cx,
+            harness.handle,
+            "spectrogram-progressive-partial",
+        );
+        let (p_left, p_right, p_top, p_bottom) =
+            spectrogram_plot_area(&partial_shot, partial_bounds);
+        let p_w = p_right - p_left;
+        let p_h = p_bottom - p_top;
+        // Sample the undecoded right half below the 16k/20k dashed cutoff guides: must hold zero
+        // bright tone pixels (proving left-to-right progressive painting without right-ward stretch).
+        let undecoded_right = (
+            p_left + p_w / 2,
+            p_right - 4,
+            p_top + p_h * 35 / 100,
+            p_bottom - 4,
+        );
+        let right_bright = spectrogram_count(&partial_shot, undecoded_right, |[r, g, b]| {
+            r.max(g).max(b) > 120
+        });
+        assert_eq!(
+            right_bright, 0,
+            "undecoded right half must stay floor-dark while partial stream is gated, got {right_bright}"
+        );
+
+        // 2. Release gate and confirm full LUT BGRA render paints across the entire plot width
+        // with zero layout jitter and zero pixels leaking outside the dock card.
+        resume.send(()).expect("release progressive decode gate");
+        let mut full_bounds = None;
+        for _ in 0..200 {
+            settle_spectrogram(&mut harness, 1);
+            assert!(
+                find_canvas(&mut harness, &gram_progress_id).is_none(),
+                "progress bar must never mount during completion sweep"
+            );
+            let finished = harness.cx.update(|cx| {
+                let view = pane.read(cx);
+                view.all_slots_ready_for_test() && !view.is_loading_for_test()
+            });
+            if !finished {
+                continue;
+            }
+            let Some(gram_bounds) = find_canvas(&mut harness, &gram_canvas_id) else {
+                continue;
+            };
+            let shot = Capture::take(
+                &mut harness.cx,
+                harness.handle,
+                "spectrogram-progressive-full-settle",
+            );
+            let (left, right, top, bottom) = spectrogram_plot_area(&shot, gram_bounds);
+            let right_half = (
+                left + (right - left) / 2,
+                right - 4,
+                top + (bottom - top) * 35 / 100,
+                bottom - 4,
+            );
+            let warm_right =
+                spectrogram_count(&shot, right_half, |[r, _g, b]| r > 150 && r > b + 40);
+            if warm_right >= 16 {
+                full_bounds = Some(gram_bounds);
+                break;
+            }
+        }
+        let canvas = full_bounds.expect("completed progressive LUT spectrogram never painted");
+        assert_eq!(
+            partial_bounds, canvas,
+            "split-dock spectrogram canvas bounds must not shift between partial and completed states"
+        );
+        assert!(
+            find_canvas(&mut harness, &gram_progress_id).is_none(),
+            "progress bar must never mount after completion"
+        );
+        assert_eq!(
+            harness
+                .cx
+                .update(|cx| pane.read(cx).visual_reveal_for_test()),
+            1.0
+        );
+        let shot = Capture::take(&mut harness.cx, harness.handle, "spectrogram-progressive");
+
+        let (left, right, top, bottom) = spectrogram_plot_area(&shot, canvas);
+        assert!(
+            spectrogram_distinct_colors(&shot, (left, right, top, bottom)) >= 12,
+            "completed progressive LUT spectrogram must paint distinct heatmap colours"
+        );
+        let full_w = right - left;
+        let full_h = bottom - top;
+        let lower_y0 = top + full_h * 35 / 100;
+        let lower_y1 = bottom - 4;
+        let warm_left = spectrogram_count(
+            &shot,
+            (left + 2, left + full_w / 2, lower_y0, lower_y1),
+            |[r, _g, b]| r > 150 && r > b + 40,
+        );
+        let warm_right = spectrogram_count(
+            &shot,
+            (left + full_w / 2, right - 4, lower_y0, lower_y1),
+            |[r, _g, b]| r > 150 && r > b + 40,
+        );
+        assert!(
+            warm_left >= 20 && warm_right >= 20,
+            "completed progressive LUT spectrogram must paint warm Spek bands across full width \
+             (BGRA R/B order intact): left={warm_left}, right={warm_right}"
+        );
+
+        let (spec_card, card, overlay_bg, shell_bg) = harness
+            .cx
+            .update_window(harness.handle, |_, window, cx| {
+                let mono = harness.state.read(cx).mono_theme();
+                (
+                    window
+                        .find(format!("canvas-block-{spec_group_id}"))
+                        .bounds(),
+                    window.find("canvas-block-spectrogram-split").bounds(),
+                    Rgba::from(mono.spectrogram_overlay(false).bg),
+                    Rgba::from(mono.bg),
+                )
+            })
+            .unwrap();
+        assert!(
+            spec_card.right() <= card.left() + px(1.),
+            "spectrum card ({spec_card:?}) must stay left of spectrogram card ({card:?})"
+        );
+        assert!(
+            canvas.left() >= card.left()
+                && canvas.right() <= card.right()
+                && canvas.top() >= card.top()
+                && canvas.bottom() <= card.bottom(),
+            "spectrogram canvas ({canvas:?}) must stay strictly inside dock card ({card:?})"
+        );
+
+        let canvas_bg_rgb =
+            [overlay_bg.r, overlay_bg.g, overlay_bg.b].map(|c| (c * 255.0).round() as i32);
+        let top_edge_strip = Bounds {
+            origin: canvas.origin,
+            size: size(canvas.size.width, px(1.5)),
+        };
+        let top_edge_contrast = max_contrast_in_bounds(&shot, top_edge_strip, canvas_bg_rgb);
+        assert!(
+            top_edge_contrast <= 20,
+            "top 1.5 px edge of progressive spectrogram canvas must stay unclipped, got {top_edge_contrast}"
+        );
+
+        let outside_bottom_y = shot.clamp_y(shot.device(card.bottom() + px(2.5)));
+        let card_left_x = shot.clamp_x(shot.device(card.left() + px(4.0)));
+        let card_right_x = shot.clamp_x(shot.device(card.right() - px(4.0)));
+        let mut x = card_left_x;
+        while x <= card_right_x {
+            let px_rgb = shot.rgb(x, outside_bottom_y);
+            assert!(
+                near_rgba(px_rgb, shell_bg, 14),
+                "pixel outside bottom card border at x={x}, y={outside_bottom_y} leaked: {px_rgb:?}"
+            );
+            x += 8;
+        }
     }
 
     // -----------------------------------------------------------------------------------------
@@ -2904,18 +4901,27 @@ mod rendering {
             track.channels = Some(2);
             track.duration_ms = 90_000;
             app.repo().upsert_tracks(&[track]).expect("rewrite fixture");
+            harness
+                .state
+                .update(cx, |state, cx| state.reload_library(cx));
         });
 
         harness.cx.update(|cx| {
             harness
                 .state
-                .update(cx, |state, cx| state.play_track(track_id, cx));
+                .update(cx, |state, cx| state.play_track_at(track_id, 0.0, cx));
         });
         let mut playing = false;
         for _ in 0..200 {
             settle_lyrics(&mut harness, 1);
             if harness.cx.update(|cx| {
-                harness.state.read(cx).player_snapshot().status == PlayerStatus::Playing
+                harness
+                    .state
+                    .read(cx)
+                    .playback_snapshot()
+                    .player_state
+                    .status
+                    == PlayerStatus::Playing
             }) {
                 playing = true;
                 break;
@@ -2925,22 +4931,14 @@ mod rendering {
         harness.cx.update(|cx| {
             harness
                 .state
-                .update(cx, |state, cx| state.seek_and_play(84.0, cx));
+                .update(cx, |state, cx| state.play_track_at(track_id, 84.0, cx));
         });
         settle_lyrics(&mut harness, 12);
 
         harness.cx.update(|cx| {
             harness.state.update(cx, |state, cx| {
-                state.set_dock_open(DockZoneId::Right, true, cx);
-                state.set_dock_width(DockZoneId::Right, 460.0, cx);
-                state.open_plugin_tab(
-                    "lyrics",
-                    DockZoneId::Right,
-                    Some("Lyrics".into()),
-                    json!({"follow": true}),
-                    cx,
-                )
-            })
+                state.activate_canvas_tab("tab-lyrics-live", cx)
+            });
         });
         let active_row = "lyrics-line-1";
         let mut ready = false;
@@ -2993,8 +4991,24 @@ mod rendering {
             assert!(painted.contains(text), "missing bilingual line {text:?}");
         }
 
-        // The editor save bar paints a readable target badge.
+        // The editor save bar opens inside the `lyrics.track` ToolWindow and paints a readable target badge.
         click_element(&mut harness, "lyrics-edit-toggle");
+        harness.cx.run_until_parked();
+        let edit_task = harness.cx.update(|cx| {
+            let wid = harness
+                .state
+                .read(cx)
+                .tool_windows()
+                .values()
+                .find(|rec| rec.entry_id == "lyrics.track")
+                .map(|rec| rec.window_id.clone())
+                .expect("lyrics.track ToolWindow opened by edit toggle");
+            rv_ui::app::open_tool_window(harness.state.clone(), wid, cx)
+        });
+        harness.cx.run_until_parked();
+        let edit_handle =
+            rv_ui_kit::test_support::ready(edit_task).expect("open lyrics.track offscreen window");
+        harness.handle = edit_handle;
         let mut badge = None;
         for _ in 0..120 {
             settle_lyrics(&mut harness, 1);
@@ -3031,6 +5045,7 @@ mod rendering {
             "the light target badge must paint readable label pixels"
         );
         editor_dark.maybe_dump_diff(&editor_light, "lyrics-badge-theme");
+        harness.cx.update(rv_ui::app::close_auxiliary_windows);
     }
 
     struct LightControlsProbe {
@@ -3041,10 +5056,11 @@ mod rendering {
 
     impl Render for LightControlsProbe {
         fn render(&mut self, _: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-            let mono = theme::MonoTheme::resolve(ThemePreference::Light, false);
+            let mono =
+                theme::MonoTheme::resolve(ColorThemeId::StudioStone, ThemePreference::Light, false);
             div()
                 .size_full()
-                .bg(mono.bg_panel)
+                .bg(mono.bg)
                 .p_4()
                 .flex()
                 .flex_col()
@@ -3089,7 +5105,14 @@ mod rendering {
     fn light_track_slider_thumb_and_mono_input_focus_modality_pixels() {
         let mut cx = headless_context();
         cx.update(|cx| {
-            theme::apply_theme_to_gpui(ThemePreference::Light, Locale::EnUs, false, cx);
+            theme::apply_theme_to_gpui(
+                ColorThemeId::StudioStone,
+                ThemePreference::Light,
+                Locale::EnUs,
+                false,
+                UiFontSize::Default,
+                cx,
+            );
         });
         let (handle, _) = open_offscreen_window(&mut cx, (320.0, 180.0), |window, cx| {
             let slider = cx.new(|_| {

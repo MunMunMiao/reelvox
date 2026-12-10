@@ -18,7 +18,6 @@
   "oscilloscope.config.trigger": "Disparo",
   "oscilloscope.config.verticalGain": "Ganancia vertical",
   "oscilloscope.config.viewMode": "Vista",
-  "oscilloscope.idle": "Esperando reproducción…",
   "oscilloscope.name": "Osciloscopio",
   "oscilloscope.palette.classic": "Clásica",
   "oscilloscope.palette.darkScope": "Pantalla oscura",
@@ -36,5 +35,7 @@
   "oscilloscope.view.xy": "X-Y",
   "oscilloscope.width.medium": "Medio",
   "oscilloscope.width.thick": "Grueso",
-  "oscilloscope.width.thin": "Fino"
+  "oscilloscope.width.thin": "Fino",
+  "oscilloscope.config.sectionDisplay": "Forma de onda",
+  "oscilloscope.config.sectionCapture": "Captura y disparo"
 }

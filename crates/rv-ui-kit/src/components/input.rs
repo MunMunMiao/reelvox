@@ -5,11 +5,11 @@ use gpui_kit::base::{StyledExt as _, TestSupportExt as _};
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, ElementId, Entity, Focusable as _, Hsla, IntoElement, Pixels, RenderOnce, SharedString,
-    StyleRefinement, Styled, Window, div, px, relative,
+    App, DefiniteLength, ElementId, Entity, Focusable as _, Hsla, IntoElement, Pixels, Rems,
+    RenderOnce, SharedString, StyleRefinement, Styled, Window, div, relative, rems,
 };
 
-const DEFAULT_TEXTAREA_H: Pixels = px(88.);
+const DEFAULT_TEXTAREA_H: Rems = rems(88. / rv_core::REM_BASE_PX);
 
 /// Matches the 24 / 28 / 32 px button heights.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -21,39 +21,35 @@ pub enum MonoInputSize {
 }
 
 impl MonoInputSize {
-    fn metrics(self, theme: &MonoTheme) -> (Pixels, Pixels, Pixels, Pixels, Pixels) {
+    fn metrics(self) -> (Rems, Rems, Rems, Rems, Pixels) {
         match self {
             Self::Sm => (
                 metrics::CONTROL_H_SM,
                 metrics::FONT_SIZE_SM,
                 metrics::LINE_HEIGHT_SM,
                 metrics::SPACE_8,
-                px(theme.radius_sm),
+                metrics::RADIUS_SM,
             ),
             Self::Md => (
                 metrics::CONTROL_H_MD,
                 metrics::FONT_SIZE_SM,
                 metrics::LINE_HEIGHT_SM,
                 metrics::SPACE_10,
-                px(theme.radius_sm),
+                metrics::RADIUS_SM,
             ),
             Self::Lg => (
                 metrics::CONTROL_H_LG,
                 metrics::FONT_SIZE_MD,
                 metrics::LINE_HEIGHT_MD,
                 metrics::SPACE_10,
-                px(theme.radius_md),
+                metrics::RADIUS_MD,
             ),
         }
     }
 }
 
 fn field_fill(theme: &MonoTheme) -> Hsla {
-    if theme.is_dark {
-        theme.bg
-    } else {
-        theme.bg_elev
-    }
+    theme.surface_field
 }
 
 fn field_border(theme: &MonoTheme, error: bool, focused: bool, keyboard: bool) -> Hsla {
@@ -156,14 +152,12 @@ impl Styled for MonoInput {
 
 impl RenderOnce for MonoInput {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let (height, font, line, pad_x, radius) = self.size.metrics(&self.theme);
+        let (height, font, line, pad_x, radius) = self.size.metrics();
         let focused = !self.disabled && self.state.read(cx).focus_handle(cx).is_focused(window);
-        let border = field_border(
-            &self.theme,
-            self.error,
-            focused,
-            window.last_input_was_keyboard(),
-        );
+        let keyboard = window.last_input_was_keyboard();
+        let border = field_border(&self.theme, self.error, focused, keyboard);
+        let focus_ring =
+            crate::elevation::focus_ring_shadows(&self.theme, self.theme.surface_field);
         let input = self
             .input
             .appearance(false)
@@ -179,6 +173,7 @@ impl RenderOnce for MonoInput {
             .when(self.appearance && self.bordered, |this| {
                 this.border_1().border_color(border)
             })
+            .when(focused && keyboard, |this| this.shadow(focus_ring))
             .when(self.disabled, |this| this.opacity(0.5));
         // Input::h only sizes multiline fields; Styled::h sizes the single-line frame.
         gpui_kit::Styled::h(input, height).refine_style(&self.style)
@@ -193,7 +188,7 @@ pub struct MonoTextarea {
     id: Option<ElementId>,
     label: Option<SharedString>,
     size: MonoInputSize,
-    height: Pixels,
+    height: DefiniteLength,
     disabled: bool,
     error: bool,
     style: StyleRefinement,
@@ -225,7 +220,7 @@ impl MonoTextarea {
             id: None,
             label: None,
             size: MonoInputSize::default(),
-            height: DEFAULT_TEXTAREA_H,
+            height: DEFAULT_TEXTAREA_H.into(),
             disabled: false,
             error: false,
             style: StyleRefinement::default(),
@@ -239,8 +234,8 @@ impl MonoTextarea {
         self.size = size;
         self
     }
-    pub fn height(mut self, height: Pixels) -> Self {
-        self.height = height;
+    pub fn height(mut self, height: impl Into<DefiniteLength>) -> Self {
+        self.height = height.into();
         self
     }
     pub fn error(mut self, error: bool) -> Self {
@@ -265,15 +260,13 @@ impl Styled for MonoTextarea {
 
 impl RenderOnce for MonoTextarea {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let (_, font, line, _, _) = self.size.metrics(&self.theme);
+        let (_, font, line, _, _) = self.size.metrics();
         let focus = self.state.read(cx).focus_handle(cx);
         let focused = !self.disabled && focus.is_focused(window);
-        let border = field_border(
-            &self.theme,
-            self.error,
-            focused,
-            window.last_input_was_keyboard(),
-        );
+        let keyboard = window.last_input_was_keyboard();
+        let border = field_border(&self.theme, self.error, focused, keyboard);
+        let focus_ring =
+            crate::elevation::focus_ring_shadows(&self.theme, self.theme.surface_field);
         div()
             .id(self
                 .id
@@ -289,6 +282,7 @@ impl RenderOnce for MonoTextarea {
             .bg(field_fill(&self.theme))
             .border_1()
             .border_color(border)
+            .when(focused && keyboard, |this| this.shadow(focus_ring))
             .when(self.disabled, |this| this.opacity(0.5))
             .when_some(self.label.clone(), |this, label| this.aria_label(label))
             .refine_style(&self.style)
@@ -311,8 +305,8 @@ mod tests {
     use super::*;
     use crate::theme::apply_theme_to_gpui;
     use gpui_kit::test::TestWindowExt;
-    use gpui_kit::{Context, Render, TestAppContext, size};
-    use rv_core::{Locale, ThemePreference};
+    use gpui_kit::{Context, Render, TestAppContext, px, size};
+    use rv_core::{ColorThemeId, Locale, ThemePreference, UiFontSize};
 
     struct Fields {
         inputs: [Entity<InputState>; 3],
@@ -373,9 +367,16 @@ mod tests {
             for locale in [Locale::EnUs, Locale::Ar] {
                 cx.update(|cx| {
                     gpui_kit::init(cx);
-                    apply_theme_to_gpui(preference, locale, false, cx);
+                    apply_theme_to_gpui(
+                        ColorThemeId::StudioStone,
+                        preference,
+                        locale,
+                        false,
+                        UiFontSize::Default,
+                        cx,
+                    );
                 });
-                let theme = MonoTheme::resolve(preference, false);
+                let theme = MonoTheme::resolve(ColorThemeId::StudioStone, preference, false);
                 let window = cx.open_window(size(px(320.), px(360.)), |window, cx| Fields {
                     inputs: std::array::from_fn(|_| {
                         cx.new(|cx| InputState::new(window, cx).placeholder("Type here"))

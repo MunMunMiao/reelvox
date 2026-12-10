@@ -19,7 +19,7 @@ use rv_ui_kit::theme::metrics;
 
 /// Import dialog width and the height of its multi-line paths field (about four lines).
 const DIALOG_WIDTH: gpui_kit::Pixels = px(520.);
-const PATHS_INPUT_H: gpui_kit::Pixels = px(88.);
+const PATHS_INPUT_H: gpui_kit::Rems = gpui_kit::rems(88. / rv_core::REM_BASE_PX);
 
 /// Modal path importer. The native picker stays off unless production enables it.
 #[derive(Debug)]

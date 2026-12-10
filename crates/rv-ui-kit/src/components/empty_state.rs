@@ -8,9 +8,11 @@ use gpui_kit::component::empty::{
     Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle,
 };
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, IntoElement, ParentElement, RenderOnce, SharedString, Styled, div, px};
+use gpui_kit::{
+    AnyElement, IntoElement, ParentElement, Rems, RenderOnce, SharedString, Styled, div, px, rems,
+};
 
-const EMPTY_ICON_PANEL: gpui_kit::Pixels = px(24.);
+const EMPTY_ICON_PANEL: Rems = rems(24. / rv_core::REM_BASE_PX);
 
 /// How much vertical room the empty state is given.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,7 +87,7 @@ impl RenderOnce for EmptyState {
             .aria_label(self.title.clone())
             .child(
                 Empty::new()
-                    .rounded(px(self.theme.radius_lg))
+                    .rounded(metrics::RADIUS_LG)
                     .size_full()
                     .p(pad)
                     .gap(gap)

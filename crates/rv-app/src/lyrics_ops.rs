@@ -68,7 +68,7 @@ impl AppService {
         &self,
         track_id: i64,
     ) -> Result<TrackLyricsSnapshot, RpcErrorPayload> {
-        rv_media::lyrics::load_track_lyrics(self.db(), track_id)
+        rv_media::lyrics::load_track_lyrics_with_taglib(self.db(), track_id, self.taglib_executor())
             .await
             .map_err(|error| error.to_rpc_payload())
     }
@@ -90,13 +90,14 @@ impl AppService {
         raw_text: String,
         save_target: LyricsSaveTarget,
     ) -> Result<SaveLyricsResult, RpcErrorPayload> {
-        let result = rv_media::lyrics::save_track_lyrics(
+        let result = rv_media::lyrics::save_track_lyrics_with_taglib(
             self.db(),
             self.data_dir(),
             track_id,
             kind,
             &raw_text,
             save_target,
+            self.taglib_executor(),
         )
         .await
         .map_err(|error| error.to_rpc_payload())?;

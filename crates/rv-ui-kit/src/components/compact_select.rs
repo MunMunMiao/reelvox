@@ -1,15 +1,14 @@
-//! [`compact_select`]: a small dropdown picker on a `gpui-component` [`Button`] trigger.
+//! [`compact_select`]: a small dropdown picker on a [`BuiltButton`] trigger.
 //!
 //! The trigger (usually a [`super::MonoButton`]) gains a caret and opens a scrollable
 //! [`PopupMenu`](gpui_kit::component::menu::PopupMenu) of checkable rows whose long labels
 //! truncate. Picking a row calls `on_select` with its value; an empty option list disables
 //! the trigger.
 
+use super::BuiltButton;
 use super::overlay_layer::OverlayLayerRegistry;
 use crate::theme::MonoTheme;
-use crate::theme::metrics;
 use gpui_kit::base::{Disableable as _, LogicalStyledExt as _, TestSupportExt, TestTextExt};
-use gpui_kit::component::button::Button;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::prelude::*;
 use gpui_kit::{Anchor, App, IntoElement, ParentElement, SharedString, Styled, Toggled, div, px};
@@ -21,7 +20,7 @@ const PICKER_ROW_MAX_W: gpui_kit::Pixels = px(208.);
 
 /// Options are `(element id, label, value, checked)`.
 pub fn compact_select<T: Copy + 'static>(
-    trigger: Button,
+    trigger: BuiltButton,
     options: Vec<(String, String, T, bool)>,
     theme: MonoTheme,
     on_select: impl Fn(T, &mut App) + 'static,
@@ -33,7 +32,7 @@ pub fn compact_select<T: Copy + 'static>(
 /// Like [`compact_select`], anchored to the logical end edge (`TopRight` in LTR, `TopLeft` in
 /// RTL) so dropdowns inside right-aligned popovers open inward and stay inside the viewport.
 pub fn compact_select_end<T: Copy + 'static>(
-    trigger: Button,
+    trigger: BuiltButton,
     options: Vec<(String, String, T, bool)>,
     theme: MonoTheme,
     on_select: impl Fn(T, &mut App) + 'static,
@@ -42,7 +41,7 @@ pub fn compact_select_end<T: Copy + 'static>(
 }
 
 fn compact_select_with_anchor<T: Copy + 'static>(
-    mut trigger: Button,
+    mut trigger: BuiltButton,
     anchor: Anchor,
     options: Vec<(String, String, T, bool)>,
     theme: MonoTheme,
@@ -77,14 +76,11 @@ fn compact_select_with_anchor<T: Copy + 'static>(
                                 .cursor_pointer()
                                 .min_w(px(0.))
                                 .max_w(PICKER_ROW_MAX_W)
-                                .min_h(metrics::CONTROL_H_MD)
-                                .py(metrics::SPACE_2)
                                 .flex_row_dir(cx)
                                 .items_center()
                                 .overflow_hidden()
                                 .whitespace_nowrap()
                                 .text_ellipsis()
-                                .text_size(metrics::FONT_SIZE_SM)
                                 .text_color(theme.fg)
                                 .child(label.clone().test_text(label.clone()))
                         })
@@ -103,9 +99,9 @@ fn compact_select_with_anchor<T: Copy + 'static>(
 mod tests {
     use super::*;
     use crate::{components::MonoButton, theme::apply_theme_to_gpui};
-    use gpui_kit::test::TestWindowExt;
+    use gpui_kit::test::{TestQueryExt, TestWindowExt};
     use gpui_kit::{Context, Render, TestAppContext, Window, size};
-    use rv_core::{Locale, ThemePreference};
+    use rv_core::{ColorThemeId, Locale, ThemePreference, UiFontSize};
 
     struct Picker(MonoTheme, bool);
     impl Render for Picker {
@@ -133,9 +129,17 @@ mod tests {
             for end in [false, true] {
                 cx.update(|cx| {
                     gpui_kit::init(cx);
-                    apply_theme_to_gpui(ThemePreference::Light, locale, false, cx);
+                    apply_theme_to_gpui(
+                        ColorThemeId::StudioStone,
+                        ThemePreference::Light,
+                        locale,
+                        false,
+                        UiFontSize::Default,
+                        cx,
+                    );
                 });
-                let theme = MonoTheme::resolve(ThemePreference::Light, false);
+                let theme =
+                    MonoTheme::resolve(ColorThemeId::StudioStone, ThemePreference::Light, false);
                 let window = cx.open_window(size(px(600.), px(300.)), |_, _| Picker(theme, end));
                 cx.update_window(window.into(), |_, window, cx| {
                     window.render_frame(cx);
@@ -143,8 +147,19 @@ mod tests {
                     window.click("picker", cx);
                     window.render_frame(cx);
                     let option = window.find("choice").bounds();
+                    let row = window
+                        .find_all_by_role(gpui_kit::Role::MenuItem)
+                        .into_iter()
+                        .next()
+                        .expect("popup menu row")
+                        .bounds();
                     assert!(option.origin.y >= trigger.bottom());
-                    assert_eq!(option.size.height, metrics::CONTROL_H_MD);
+                    assert!(
+                        (row.size.height - gpui_kit::rems(1.625).to_pixels(window.rem_size()))
+                            .abs()
+                            <= px(1.),
+                        "compact_select row must match PopupMenu's rem-based item height"
+                    );
                     if (locale == Locale::Ar) != end {
                         assert!(option.origin.x < trigger.origin.x);
                         assert!(option.right() <= trigger.right());

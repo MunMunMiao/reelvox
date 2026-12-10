@@ -1,13 +1,12 @@
-//! Spectrogram header, canvas stack, progress and probe-bar layout.
+//! Spectrogram header and canvas layout.
 
 use super::*;
 
 impl Render for SpectrogramView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.sync_progress();
         self.ensure_textures(cx);
-        self.ensure_progress_task(cx);
-        self.ensure_playhead(cx);
+        let keep_animating = self.step_reveal();
+        schedule_realtime_frame(keep_animating, window);
 
         let theme = self.host.services().theme(cx);
         let (canvas_w, _) = self.canvas_size.get();
@@ -20,14 +19,13 @@ impl Render for SpectrogramView {
                 .width
                 .as_f32()
         };
-        let narrow = pane_width < render::NARROW_COLORBAR_HIDE_W;
         let compact = pane_width < render::COMPACT_HEADER_W;
         let readout = self.header_readout(compact, cx);
         let view = cx.entity().downgrade();
         let compare = self.slots.len() >= 2;
         let compare_pair = compare
             && matches!(
-                self.state.config.compare_layout,
+                self.config.compare_layout,
                 CompareLayout::Wipe | CompareLayout::Diff
             );
 
@@ -68,24 +66,6 @@ impl Render for SpectrogramView {
                 .into_any_element(),
             );
         }
-        let export_view = view.clone();
-        let export_label = self.host.t("spectrogram.header.exportPng", cx);
-        let export_id = format!("spectrogram-{}-export-png", self.tab_id);
-        let export_button = if narrow {
-            MonoButton::icon_only(export_id, IconName::Download, export_label)
-        } else {
-            MonoButton::new(export_id, export_label).icon(IconName::Download)
-        };
-        trailing.push(
-            export_button
-                .size(MonoButtonSize::Xs)
-                .variant(MonoButtonVariant::Ghost)
-                .build(&theme, cx)
-                .on_click(move |_, _, cx| {
-                    let _ = export_view.update(cx, |this, cx| this.export_png(cx));
-                })
-                .into_any_element(),
-        );
 
         let trailing = (!trailing.is_empty()).then(|| {
             div()
@@ -95,22 +75,13 @@ impl Render for SpectrogramView {
                 .children(trailing)
                 .into_any_element()
         });
-        let toggle_view = view.clone();
-        let toggle = move |_: &mut Window, cx: &mut App| {
-            let _ = toggle_view.update(cx, |this, cx| {
-                this.config_open = !this.config_open;
-                cx.notify();
-            });
-        };
+        let config_popover = self.config_popover(cx, &theme, &view);
         let header = analyzer_header(
             format!("spectrogram-{}-header", self.tab_id),
-            readout.clone(),
+            readout,
             format!("spectrogram-{}-readout", self.tab_id),
             trailing,
-            format!("spectrogram-{}-config-btn", self.tab_id),
-            self.host.t("spectrogram.config.title", cx),
-            self.config_open,
-            toggle,
+            config_popover,
             &theme,
             cx,
         );
@@ -120,6 +91,7 @@ impl Render for SpectrogramView {
             .flex_col()
             .flex_1()
             .w_full()
+            .min_w(px(0.))
             .min_h(px(0.))
             .overflow_hidden();
         if let Some(error_slot) = self.slots.iter().find(|slot| slot.error.is_some()) {
@@ -145,16 +117,6 @@ impl Render for SpectrogramView {
                 .action(retry),
             );
         }
-        if self.is_loading() {
-            let fraction = self.average_progress();
-            stack = stack.child(
-                MonoProgress::new(format!("spectrogram-{}-progress", self.tab_id), theme)
-                    .size(MonoProgressSize::Xs)
-                    .value(fraction * 100.)
-                    .accessibility_label(readout.clone())
-                    .flex_shrink_0(),
-            );
-        }
 
         if self.slots.is_empty() {
             let empty = EmptyState::new(
@@ -169,17 +131,18 @@ impl Render for SpectrogramView {
             let frame = Rc::new(self.build_frame(cx));
             let canvas_bg = frame.overlay.bg;
             let canvas_size = Rc::clone(&self.canvas_size);
-            let a11y = readout.clone();
+            let a11y = self.summary_readout(compact, cx);
             let hover_view = view.clone();
             let scroll_view = view.clone();
             let down_view = view.clone();
             let move_view = view.clone();
             let up_view = view.clone();
+            let rem_size = window.rem_size();
             let canvas = PlotCanvas::new(
                 format!("spectrogram-{}-canvas", self.tab_id),
                 move |painter| {
                     canvas_size.set(painter.size());
-                    render::paint_spectrogram(painter, &frame.input());
+                    render::paint_spectrogram(painter, &frame.input(), rem_size);
                 },
             )
             .bg(canvas_bg)
@@ -202,33 +165,16 @@ impl Render for SpectrogramView {
             stack = stack.child(
                 div()
                     .flex_1()
-                    .min_h(px(0.))
+                    .w_full()
                     .min_w(px(0.))
+                    .min_h(px(0.))
+                    .overflow_hidden()
                     .relative()
                     .child(canvas),
             );
         }
 
-        let probe = self.probe_text(cx);
-        let probe_bar = div()
-            .id(format!("spectrogram-{}-probe", self.tab_id))
-            .test_support()
-            .h(metrics::CONTROL_H_XS)
-            .flex_shrink_0()
-            .px(metrics::SPACE_8)
-            .flex_row_dir(cx)
-            .items_center()
-            .border_t(px(1.))
-            .border_color(theme.border)
-            .text_size(metrics::FONT_SIZE_2XS)
-            .text_color(theme.fg_3)
-            .overflow_hidden()
-            .whitespace_nowrap()
-            .text_ellipsis()
-            .child(probe);
-        stack = stack.child(probe_bar);
-
-        let mut root = div()
+        div()
             .id(self.id.clone())
             .test_support()
             .track_focus(&self.focus)
@@ -237,21 +183,10 @@ impl Render for SpectrogramView {
             .relative()
             .size_full()
             .overflow_hidden()
-            .bg(theme.bg_panel)
+            .bg(theme.bg)
             .text_color(theme.fg)
             .text_size(metrics::FONT_SIZE_XS)
-            .on_key_down(cx.listener(|view, event: &gpui_kit::KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" && view.config_open {
-                    view.config_open = false;
-                    cx.stop_propagation();
-                    cx.notify();
-                }
-            }))
             .child(header)
-            .child(stack);
-        if self.config_open {
-            root = root.child(self.config_popover(cx, &theme, &view));
-        }
-        root
+            .child(stack)
     }
 }

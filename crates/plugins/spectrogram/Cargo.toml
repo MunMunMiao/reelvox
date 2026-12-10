@@ -2,6 +2,7 @@
 name = "rv-plugin-spectrogram"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 rust-version.workspace = true
 description = "Offline Spek-style acoustic spectrogram analyzer and multi-track comparator plugin for Reelvox."
@@ -20,6 +21,7 @@ rv-plugin-api.workspace = true
 rv-ui-kit.workspace = true
 rfd.workspace = true
 serde.workspace = true
+tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]

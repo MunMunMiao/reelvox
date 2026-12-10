@@ -8,15 +8,17 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use rv_core::{FieldAction, RpcErrorCode, RpcErrorPayload};
 use rv_db::{LibraryDatabase, LibraryRepository};
-use rv_taglib::read_audio_tags_and_properties;
+use rv_taglib::{TaglibCallOptions, TaglibExecutor};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::metadata_edit::{EditError, apply_single_track_lyrics_edit};
 use crate::support::path_to_string;
+use crate::taglib_exec::default_taglib_executor;
 
 /// Sidecar lyrics larger than this are rejected before any decode.
 pub const MAX_LYRICS_FILE_BYTES: usize = 2 * 1024 * 1024;
@@ -1139,6 +1141,7 @@ pub fn plan_lyrics_write(
 fn load_track_lyrics_blocking(
     handle: &LibraryDatabase,
     track_id: i64,
+    taglib: &dyn TaglibExecutor,
 ) -> Result<TrackLyricsSnapshot, LyricsError> {
     let repo = LibraryRepository::new(handle.clone());
     let detail = repo
@@ -1158,7 +1161,7 @@ fn load_track_lyrics_blocking(
     let mut extra_embedded_keys = Vec::new();
     let mut audio_error = None;
     if !is_cue {
-        match read_audio_tags_and_properties(audio_path) {
+        match taglib.read_tags_and_properties(audio_path, TaglibCallOptions::default()) {
             Ok(summary) => {
                 container = summary.container;
                 codec = summary.codec;
@@ -1211,10 +1214,21 @@ pub async fn load_track_lyrics(
     handle: &LibraryDatabase,
     track_id: i64,
 ) -> Result<TrackLyricsSnapshot, LyricsError> {
+    load_track_lyrics_with_taglib(handle, track_id, None).await
+}
+
+pub async fn load_track_lyrics_with_taglib(
+    handle: &LibraryDatabase,
+    track_id: i64,
+    taglib: Option<Arc<dyn TaglibExecutor>>,
+) -> Result<TrackLyricsSnapshot, LyricsError> {
     let handle = handle.clone();
-    tokio::task::spawn_blocking(move || load_track_lyrics_blocking(&handle, track_id))
-        .await
-        .map_err(|error| LyricsError::io(format!("Lyrics load task failed: {error}")))?
+    let taglib = taglib.unwrap_or_else(default_taglib_executor);
+    tokio::task::spawn_blocking(move || {
+        load_track_lyrics_blocking(&handle, track_id, taglib.as_ref())
+    })
+    .await
+    .map_err(|error| LyricsError::io(format!("Lyrics load task failed: {error}")))?
 }
 
 fn block_reason_message(reason: Option<LyricsSaveBlockReason>) -> &'static str {
@@ -1241,7 +1255,30 @@ pub async fn save_track_lyrics(
     raw_text: &str,
     save_target: LyricsSaveTarget,
 ) -> Result<SaveLyricsResult, LyricsError> {
-    let snapshot = load_track_lyrics(handle, track_id).await?;
+    save_track_lyrics_with_taglib(
+        handle,
+        data_dir,
+        track_id,
+        kind,
+        raw_text,
+        save_target,
+        None,
+    )
+    .await
+}
+
+pub async fn save_track_lyrics_with_taglib(
+    handle: &LibraryDatabase,
+    data_dir: &Path,
+    track_id: i64,
+    kind: LyricsKind,
+    raw_text: &str,
+    save_target: LyricsSaveTarget,
+    taglib: Option<Arc<dyn TaglibExecutor>>,
+) -> Result<SaveLyricsResult, LyricsError> {
+    let taglib = taglib.unwrap_or_else(default_taglib_executor);
+    let snapshot =
+        load_track_lyrics_with_taglib(handle, track_id, Some(Arc::clone(&taglib))).await?;
     let plan = plan_lyrics_write(&snapshot, kind, raw_text, save_target);
     if !plan.can_save {
         return Err(LyricsError::invalid_input(block_reason_message(
@@ -1266,6 +1303,7 @@ pub async fn save_track_lyrics(
         &plan.embedded_fields,
         sidecar_path,
         &plan.sidecar_op,
+        taglib,
     )
     .await?;
     Ok(SaveLyricsResult {

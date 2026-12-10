@@ -2,9 +2,9 @@
 
 use crate::theme::{MonoTheme, metrics, mono_font_family};
 use gpui_kit::component::kbd::Kbd;
-use gpui_kit::{App, IntoElement, Keystroke, Pixels, RenderOnce, Styled, Window, px};
+use gpui_kit::{App, IntoElement, Keystroke, Rems, RenderOnce, Styled, Window, px, rems};
 
-const KBD_H: Pixels = px(18.);
+const KBD_H: Rems = rems(18. / rv_core::REM_BASE_PX);
 
 #[derive(IntoElement, Debug)]
 pub struct MonoKbd {
@@ -46,7 +46,7 @@ mod tests {
     use gpui_kit::base::test_support::texts;
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{AppContext, Context, ParentElement, Render, TestAppContext, div, size};
-    use rv_core::{Locale, ThemePreference};
+    use rv_core::{ColorThemeId, Locale, ThemePreference, UiFontSize};
 
     struct KbdHarness;
 
@@ -57,7 +57,7 @@ mod tests {
                 .items_start()
                 .child(div().id("keycap-bounds").test_support().child(MonoKbd::new(
                     Keystroke::parse("cmd-k").unwrap(),
-                    MonoTheme::resolve(ThemePreference::Dark, true),
+                    MonoTheme::resolve(ColorThemeId::StudioStone, ThemePreference::Dark, true),
                 )))
         }
     }
@@ -66,7 +66,14 @@ mod tests {
     fn mono_kbd_renders_compact_18px_keycap(cx: &mut TestAppContext) {
         cx.update(|cx| {
             gpui_kit::init(cx);
-            apply_theme_to_gpui(ThemePreference::Dark, Locale::EnUs, true, cx);
+            apply_theme_to_gpui(
+                ColorThemeId::StudioStone,
+                ThemePreference::Dark,
+                Locale::EnUs,
+                true,
+                UiFontSize::Default,
+                cx,
+            );
         });
         let window = cx.open_window(size(px(160.), px(60.)), |_, _| KbdHarness);
         cx.run_until_parked();
@@ -81,5 +88,64 @@ mod tests {
             );
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn mono_kbd_height_scales_with_ui_font_size(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            apply_theme_to_gpui(
+                ColorThemeId::StudioStone,
+                ThemePreference::Dark,
+                Locale::EnUs,
+                true,
+                UiFontSize::Default,
+                cx,
+            );
+        });
+        let (window, _) =
+            crate::test_support::open_test_window(cx, Some(size(px(160.), px(80.))), |_, cx| {
+                cx.new(|_| KbdHarness)
+            });
+        let mut heights = Vec::new();
+        for step in [
+            UiFontSize::Compact,
+            UiFontSize::Default,
+            UiFontSize::ExtraLarge,
+        ] {
+            cx.update(|cx| {
+                apply_theme_to_gpui(
+                    ColorThemeId::StudioStone,
+                    ThemePreference::Dark,
+                    Locale::EnUs,
+                    true,
+                    step,
+                    cx,
+                );
+            });
+            let height = cx
+                .update_window(window, |_, window, cx| {
+                    window.render_frame(cx);
+                    let rem = px(step.rem_size_px());
+                    assert_eq!(window.rem_size(), rem, "{step:?} root rem");
+                    let height = window.find("keycap-bounds").bounds().size.height;
+                    let expected = KBD_H.to_pixels(rem);
+                    // Layout snaps rem lengths onto the device-pixel grid.
+                    assert!(
+                        (height - expected).abs() < px(1.),
+                        "{step:?} MonoKbd {height:?} != {expected:?}"
+                    );
+                    if step == UiFontSize::Default {
+                        assert_eq!(height, px(18.), "default rem stays the 18px keycap");
+                    }
+                    height
+                })
+                .expect("measure kbd height");
+            heights.push(height);
+        }
+        assert!(
+            heights[0] < heights[1] && heights[1] < heights[2],
+            "keycap must grow Compact < Default < ExtraLarge, got {heights:?}"
+        );
     }
 }

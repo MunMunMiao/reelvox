@@ -1,14 +1,14 @@
-use std::cell::Cell;
 use std::future::Future;
 use std::io::Read as _;
 use std::path::Path;
-use std::rc::Rc;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use gpui_kit::{App, SharedString};
+use rv_app::{MediaOperation, MediaPhase};
 use rv_core::{RpcErrorCode, RpcErrorPayload, TrackRow};
-use rv_plugin_api::{HostEvent, PluginHost};
+use rv_plugin_api::{DEFAULT_KEEP_ALIVE_TTL, PluginHost, tasks::spawn_atomic_write};
 use rv_ui_kit::components::{CoverArt, CoverSize};
+use tokio::sync::{broadcast::error::RecvError, oneshot};
 
 pub(crate) fn read_cover_file(path: &Path) -> Option<(Vec<u8>, &'static str)> {
     let mut bytes = Vec::new();
@@ -66,33 +66,49 @@ pub(crate) fn spawn_write<T: Send + 'static>(
     future: impl Future<Output = Result<T, RpcErrorPayload>> + Send + 'static,
     complete: impl FnOnce(&PluginHost, Result<T, RpcErrorPayload>, bool, &mut App) + 'static,
 ) {
-    let host = host.clone();
-    let retired = Rc::new(Cell::new(false));
-    let events = host.services().events(cx);
-    let retirement = cx.subscribe(&events, {
-        let retired = retired.clone();
-        let id = tab_id.clone();
-        move |_, event, _| {
-            if matches!(event, HostEvent::TabClosed { tab_id } if tab_id == &id) {
-                retired.set(true);
-            }
-        }
-    });
-    host.services().begin_long_task(&tab_id, cx);
-    let worker = host.services().tokio(cx).spawn(future);
-    cx.spawn(async move |cx| {
-        let result = worker.await.unwrap_or_else(|error| {
+    let mut progress = host.services().app(cx).subscribe_media_progress();
+    let (finished, mut completion) = oneshot::channel();
+    let lease = spawn_atomic_write(host, tab_id, cx, future, move |host, result, alive, cx| {
+        let _ = finished.send(());
+        let result = result.unwrap_or_else(|error| {
             Err(RpcErrorPayload::new(
                 RpcErrorCode::Internal,
                 error.to_string(),
                 None,
             ))
         });
-        cx.update(|cx| {
-            complete(&host, result, !retired.get(), cx);
-            host.services().end_long_task(&tab_id, cx);
-        });
-        drop(retirement);
+        complete(host, result, alive, cx);
+    });
+    let host = host.clone();
+    cx.spawn(async move |cx| {
+        loop {
+            let event = tokio::select! {
+                biased;
+                _ = &mut completion => break,
+                event = progress.recv() => event,
+            };
+            match event {
+                Ok(event)
+                    if event.phase == MediaPhase::Processing
+                        && matches!(
+                            event.operation,
+                            MediaOperation::Edit
+                                | MediaOperation::Cover
+                                | MediaOperation::BatchEdit
+                                | MediaOperation::Undo
+                        ) =>
+                {
+                    if !cx.update(|cx| {
+                        host.services()
+                            .renew_keep_alive(lease, DEFAULT_KEEP_ALIVE_TTL, cx)
+                    }) {
+                        break;
+                    }
+                }
+                Err(RecvError::Closed) => break,
+                _ => {}
+            }
+        }
     })
     .detach();
 }

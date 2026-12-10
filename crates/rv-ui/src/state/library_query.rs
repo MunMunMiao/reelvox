@@ -184,28 +184,36 @@ impl WorkbenchState {
         self.set_visible_columns(columns, cx);
     }
 
-    pub fn set_visible_columns(&mut self, columns: Vec<ColumnId>, cx: &mut Context<Self>) {
-        let columns = rv_core::normalize_visible_columns(&columns);
-        let mut library = self.settings.library.clone();
-        library.columns = columns;
-        self.write_patch(
+    fn write_library_patch(&mut self, library: rv_core::LibrarySettings, cx: &mut Context<Self>) {
+        let services = std::rc::Rc::clone(&self.plugin_services);
+        self.patch_settings_and_then(
             SettingsPatch {
                 library: Some(Some(library)),
                 ..SettingsPatch::default()
+            },
+            true,
+            move |result, cx| {
+                if result.is_ok() {
+                    services.emit(
+                        rv_plugin_api::HostEvent::PluginSettingsChanged { plugin: "library" },
+                        cx,
+                    );
+                }
             },
             cx,
         );
     }
 
+    pub fn set_visible_columns(&mut self, columns: Vec<ColumnId>, cx: &mut Context<Self>) {
+        let columns = rv_core::normalize_visible_columns(&columns);
+        let mut library = self.settings.library.clone();
+        library.columns = columns;
+        self.write_library_patch(library, cx);
+    }
+
     pub fn reset_columns(&mut self, cx: &mut Context<Self>) {
         let library = rv_core::AppSettings::default().library;
-        self.write_patch(
-            SettingsPatch {
-                library: Some(Some(library)),
-                ..SettingsPatch::default()
-            },
-            cx,
-        );
+        self.write_library_patch(library, cx);
     }
 
     pub fn column_widths(&self) -> &std::collections::BTreeMap<String, i64> {
@@ -218,13 +226,7 @@ impl WorkbenchState {
         library
             .column_widths
             .insert(column.as_str().to_owned(), width.max(min_width));
-        self.write_patch(
-            SettingsPatch {
-                library: Some(Some(library)),
-                ..SettingsPatch::default()
-            },
-            cx,
-        );
+        self.write_library_patch(library, cx);
     }
 
     pub fn auto_size_columns(&self) -> bool {
@@ -242,13 +244,7 @@ impl WorkbenchState {
                     .insert(column.as_str().to_owned(), i64::from(width));
             }
         }
-        self.write_patch(
-            SettingsPatch {
-                library: Some(Some(library)),
-                ..SettingsPatch::default()
-            },
-            cx,
-        );
+        self.write_library_patch(library, cx);
     }
 
     pub fn column_weights(&self) -> &BTreeMap<String, i64> {
@@ -268,13 +264,7 @@ impl WorkbenchState {
     ) {
         let mut library = self.settings.library.clone();
         library.column_weights = weights;
-        self.write_patch(
-            SettingsPatch {
-                library: Some(Some(library)),
-                ..SettingsPatch::default()
-            },
-            cx,
-        );
+        self.write_library_patch(library, cx);
     }
 
     fn computed_auto_widths(&self) -> HashMap<ColumnId, u32> {

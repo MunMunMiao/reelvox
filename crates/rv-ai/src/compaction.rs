@@ -449,7 +449,7 @@ fn ts_history_hash(messages: &[StoredMessage]) -> Option<String> {
     }
     let mut serialized = String::new();
     stable_js_json(&value, &mut serialized)?;
-    Some(format!("{:x}", Sha256::digest(serialized)))
+    Some(rv_core::hash::to_hex(&Sha256::digest(serialized)))
 }
 
 fn js_array_index(key: &str) -> u32 {
@@ -617,7 +617,7 @@ impl ContextCheckpoint {
 
 fn history_hash(history: &[Arc<Message>]) -> Option<String> {
     let encoded = serde_json::to_vec(&history.iter().map(Arc::as_ref).collect::<Vec<_>>()).ok()?;
-    Some(format!("{:x}", Sha256::digest(encoded)))
+    Some(rv_core::hash::to_hex(&Sha256::digest(encoded)))
 }
 
 pub(crate) struct Summarizer {

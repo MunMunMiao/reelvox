@@ -35,6 +35,8 @@ mod write_receipt;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
+#[cfg(test)]
+mod tests;
 mod view;
 
 use std::collections::{HashMap, HashSet};
@@ -50,14 +52,14 @@ use conversation_view::{
 };
 use futures::StreamExt;
 use gpui_kit::assets::IconName;
-use gpui_kit::base::TestSupportExt;
+use gpui_kit::base::{ElementExt as _, TestSupportExt};
 use gpui_kit::component::input::{Escape, InputEvent, InputState, TextareaState};
 use gpui_kit::component::message_scroller::MessageScrollerState;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyView, App, AppContext, Context, Entity, EntityInputHandler, FocusHandle, Focusable,
-    IntoElement, ParentElement, Render, ScrollHandle, SharedString, Styled, Subscription,
-    WeakEntity, Window, div, px,
+    IntoElement, ParentElement, Pixels, Render, ScrollHandle, SharedString, Styled, Subscription,
+    WeakEntity, Window, div, px, size,
 };
 use input_events::{Composition, skill_key};
 use message_parts::{
@@ -71,18 +73,18 @@ use runs::{LocalRun, StreamNote, friendly_code, reducer_error};
 use rv_core::{
     AgentCompactResult, AgentMessageRow, AgentMessagesPage, AgentStreamStartParams,
     AgentStreamWireEvent, ConversationIdParams, ConversationSummary, ConversationsListParams,
-    CreateConversationInput, DockZoneId, EditBatchDiff, McpConnectionState, McpServerStatus,
-    MessagesListParams, ProviderSummary, RenameConversationParams, SkillSummary,
+    CreateConversationInput, EditBatchDiff, McpConnectionState, McpServerStatus,
+    MessagesListParams, ProviderSummary, RenameConversationParams, SkillSummary, TabRecord,
     TrackWorklistsParams, UndoBatchParams,
 };
 use rv_plugin_api::tasks::{spawn_blocking, spawn_task};
 use rv_plugin_api::{
-    CommandContribution, DEFAULT_MIN_SIZE, HostEvent, Invocation, NewTab, Plugin, PluginCategory,
-    PluginHost, PluginManifest, SettingsPageContribution, SettingsSearchContribution, encode_state,
+    CommandContribution, EntryManifest, HostEvent, Invocation, LaunchPlan, LauncherContribution,
+    PluginCategory, PluginEntry, PluginHost, PluginModule, SelectionScope,
+    SettingsPageContribution, SettingsSearchContribution, SurfaceKind, encode_state,
 };
 use rv_ui_kit::components::ToastTone;
 use rv_ui_kit::theme::{MonoTheme, metrics};
-use serde_json::Value;
 use tab_state::{CHAT_PLUGIN, ChatTabState};
 use transcript_actions::move_trace_disclosure;
 use view::{ChatView, LocateTrack, QueuedPrompt};
@@ -97,6 +99,8 @@ const PAGE_SIZE: i64 = 50;
 const CONTEXT_BUDGET: i64 = 64_000;
 const CONTEXT_METER_NAMESPACE: &str = "reelvox:context-meter";
 const IME_COMMIT_WINDOW: Duration = Duration::from_millis(50);
+const CHAT_MIN_WIDTH: Pixels = px(220.);
+const CHAT_MIN_HEIGHT: Pixels = px(220.);
 
 /// Run error shown above the composer.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -201,6 +205,7 @@ impl ChatView {
         });
         let release = cx.on_release(move |this, cx| {
             forwarder.abort();
+            this.cancel_local_runs(cx);
             if this.composer_focused {
                 this.host.services().note_text_editing(false, cx);
             }
@@ -225,7 +230,6 @@ impl ChatView {
             mcp: Vec::new(),
             conversations: Vec::new(),
             conversation: ConversationView::default(),
-            background_conversations: HashMap::new(),
             conversations_epoch: 0,
             catalog_loaded: false,
             #[cfg(any(test, feature = "test-support"))]
@@ -257,8 +261,6 @@ impl ChatView {
             model_menu_focus: cx.focus_handle().tab_stop(false),
             model_scroll: ScrollHandle::new(),
             plus_focus: cx.focus_handle(),
-            plus_menu_focus: cx.focus_handle().tab_stop(false),
-            plus_scroll: ScrollHandle::new(),
             transcript_focus: cx.focus_handle().tab_stop(true),
             delete_armed: false,
             rename_open: false,
@@ -290,6 +292,7 @@ impl ChatView {
             copied_user: None,
             copied_code: HashMap::new(),
             copy_generation: 0,
+            pane_width: std::rc::Rc::new(std::cell::Cell::new(None)),
             markdown_image_source: None,
             _host_events: host_events,
             _appearance: appearance,
@@ -357,6 +360,7 @@ impl Render for ChatView {
                 )
                 .into_any_element()
         };
+        let pane_width = self.pane_width.clone();
         div()
             .id(SharedString::from(format!("chat-tab-pane-{tab_id}")))
             .test_support()
@@ -367,6 +371,9 @@ impl Render for ChatView {
             .flex_col()
             .bg(theme.bg)
             .text_color(theme.fg)
+            .on_prepaint(move |bounds, _, _| {
+                pane_width.set(Some(bounds.size.width.as_f32()));
+            })
             .on_mouse_down(
                 gpui_kit::MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
@@ -388,27 +395,48 @@ impl Render for ChatView {
     }
 }
 
-struct Chat(PluginManifest);
+struct ChatModule {
+    entries: [Rc<dyn PluginEntry>; 1],
+    settings_pages: [SettingsPageContribution; 3],
+}
 
-pub fn plugin() -> Rc<dyn Plugin> {
-    Rc::new(Chat(PluginManifest {
+struct ChatEntry(EntryManifest);
+
+pub fn session_run_id(conversation_id: i64) -> String {
+    format!("session:{conversation_id}")
+}
+
+pub fn module() -> Rc<dyn PluginModule> {
+    let entry: Rc<dyn PluginEntry> = Rc::new(ChatEntry(EntryManifest {
         id: CHAT_PLUGIN,
+        module_id: CHAT_PLUGIN,
         name_key: "agent.name",
         icon: IconName::MessageSquare,
         category: PluginCategory::Ai,
-        new_tab_command: Some("new-chat"),
-        default_zone: DockZoneId::Right,
-        min_size: DEFAULT_MIN_SIZE,
+        selection: SelectionScope::Any,
+        launcher: Some(LauncherContribution {
+            run_id: "new",
+            command_label_key: "shell.dock.newChat",
+            keywords: &["new AI session", "conversation"],
+        }),
+        surface: SurfaceKind::CanvasBlock {
+            default_span: (16, 28),
+        },
+        min_size: size(CHAT_MIN_WIDTH, CHAT_MIN_HEIGHT),
         menu_items: vec![],
         commands: vec![CommandContribution {
-            id: "new-chat",
+            id: "open-session",
             label_key: "shell.dock.newChat",
-            keywords: &["new AI session", "conversation"],
+            keywords: &[],
             shortcuts: &[],
             native_menu: None,
-            needs_selection: false,
+            selection: SelectionScope::Any,
+            hidden: true,
         }],
-        settings_pages: vec![
+    }));
+    Rc::new(ChatModule {
+        entries: [entry],
+        settings_pages: [
             SettingsPageContribution {
                 id: "providers",
                 label_key: "providers.section",
@@ -425,23 +453,24 @@ pub fn plugin() -> Rc<dyn Plugin> {
                 icon: IconName::Plug,
             },
         ],
-    }))
+    })
 }
 
-impl Plugin for Chat {
-    fn manifest(&self) -> &PluginManifest {
-        &self.0
+impl PluginModule for ChatModule {
+    fn id(&self) -> &'static str {
+        CHAT_PLUGIN
     }
 
-    fn create_view(
-        &self,
-        tab_id: SharedString,
-        host: PluginHost,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> AnyView {
-        debug_assert_eq!(host.tab_id(), Some(&tab_id));
-        cx.new(|cx| ChatView::new(host, window, cx)).into()
+    fn name_key(&self) -> &'static str {
+        "agent.name"
+    }
+
+    fn entries(&self) -> &[Rc<dyn PluginEntry>] {
+        &self.entries
+    }
+
+    fn settings_pages(&self) -> &[SettingsPageContribution] {
+        &self.settings_pages
     }
 
     fn settings_page(
@@ -462,24 +491,53 @@ impl Plugin for Chat {
     ) -> Vec<SettingsSearchContribution> {
         settings::search_entries(host, views, cx)
     }
+}
 
-    fn run_command(
+impl PluginEntry for ChatEntry {
+    fn manifest(&self) -> &EntryManifest {
+        &self.0
+    }
+
+    fn create_view(
+        &self,
+        tab_id: SharedString,
+        host: PluginHost,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyView {
+        debug_assert_eq!(host.tab_id(), Some(&tab_id));
+        cx.new(|cx| ChatView::new(host, window, cx)).into()
+    }
+
+    fn plan_command(
         &self,
         command_id: &str,
-        _invocation: Invocation,
-        host: &PluginHost,
-        cx: &mut App,
-    ) {
-        if command_id == "new-chat" {
-            host.services().open_tab(
-                CHAT_PLUGIN,
-                NewTab {
-                    title: None,
-                    state: Value::Null,
-                    zone: None,
-                },
-                cx,
-            );
+        invocation: Invocation,
+        _host: &PluginHost,
+        _cx: &mut App,
+    ) -> Option<LaunchPlan> {
+        if command_id != "open-session" {
+            return None;
         }
+        let id = invocation
+            .arg
+            .as_deref()
+            .and_then(|raw| raw.trim().parse::<i64>().ok())
+            .filter(|&id| id > 0)?;
+        Some(LaunchPlan {
+            run_id: session_run_id(id),
+            state: encode_state(&ChatTabState {
+                conversation_id: Some(id),
+                ..ChatTabState::default()
+            }),
+            title: None,
+        })
+    }
+
+    fn tab_subject_changed(&self, previous: &TabRecord, current: &TabRecord) -> bool {
+        if previous.run_id == "new" && current.run_id.starts_with("session:") {
+            return false;
+        }
+        previous.run_id != current.run_id
     }
 }

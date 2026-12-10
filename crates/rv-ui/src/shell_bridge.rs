@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use gpui_kit::{App, Entity};
 use rv_app::{DesktopShellHooks, ProductionDesktopShellHooks};
-use rv_core::{OpenImageViewerInput, OpenPopoutInput, WorkspaceState};
+use rv_core::{OpenImageViewerInput, OpenToolWindowInput, WorkspaceState};
 
 use crate::state::WorkbenchState;
 
@@ -17,9 +17,8 @@ pub enum ShellCommand {
     QuitRequested(String),
     QuitAck(String),
     ConfirmQuit(String, bool),
-    OpenPopout(OpenPopoutInput),
-    DockBack(String),
-    ClosePopout(String),
+    OpenToolWindow(OpenToolWindowInput),
+    CloseToolWindow(String),
     SyncWorkspace(Box<WorkspaceState>, String),
     OpenImageViewer(OpenImageViewerInput),
     CloseImageViewer,
@@ -80,24 +79,20 @@ impl DesktopShellHooks for GpuiDesktopShellHooks {
             .unbounded_send(ShellCommand::ConfirmQuit(request_id.to_owned(), allow));
     }
 
-    fn open_popout(&self, params: &OpenPopoutInput) -> Result<(), rv_core::RpcErrorPayload> {
+    fn open_tool_window(
+        &self,
+        params: &OpenToolWindowInput,
+    ) -> Result<(), rv_core::RpcErrorPayload> {
         let _ = self
             .tx
-            .unbounded_send(ShellCommand::OpenPopout(params.clone()));
+            .unbounded_send(ShellCommand::OpenToolWindow(params.clone()));
         Ok(())
     }
 
-    fn dock_back(&self, window_id: &str) -> Result<(), rv_core::RpcErrorPayload> {
+    fn close_tool_window(&self, window_id: &str) -> Result<(), rv_core::RpcErrorPayload> {
         let _ = self
             .tx
-            .unbounded_send(ShellCommand::DockBack(window_id.to_owned()));
-        Ok(())
-    }
-
-    fn close_popout(&self, window_id: &str) -> Result<(), rv_core::RpcErrorPayload> {
-        let _ = self
-            .tx
-            .unbounded_send(ShellCommand::ClosePopout(window_id.to_owned()));
+            .unbounded_send(ShellCommand::CloseToolWindow(window_id.to_owned()));
         Ok(())
     }
 
@@ -145,19 +140,20 @@ pub fn apply_shell_command(command: ShellCommand, state: &Entity<WorkbenchState>
                 state.handle_quit_requested_from_shell(id, cx);
             });
         }
-        ShellCommand::OpenPopout(params) => {
-            let _ = crate::app::open_popout_window(state.clone(), params.window_id, cx);
+        ShellCommand::OpenToolWindow(params) => {
+            if state.read(cx).native_dialogs_enabled()
+                || crate::app::tool_window_tracked(&params.window_id, cx)
+            {
+                drop(crate::app::open_tool_window(
+                    state.clone(),
+                    params.window_id,
+                    cx,
+                ));
+            }
         }
-        ShellCommand::DockBack(window_id) => {
+        ShellCommand::CloseToolWindow(window_id) => {
             state.update(cx, |state, cx| {
-                state.dock_back_popout(window_id, cx);
-            });
-            crate::app::reconcile_shell_windows(state, cx);
-            crate::app::focus_main_window(cx);
-        }
-        ShellCommand::ClosePopout(window_id) => {
-            state.update(cx, |state, cx| {
-                state.close_popout(window_id, cx);
+                state.finish_close_tool_window(&window_id, cx);
             });
             crate::app::reconcile_shell_windows(state, cx);
         }

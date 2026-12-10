@@ -23,10 +23,11 @@ pub(super) static GLOBAL_SEEK_MAX_US: AtomicU64 = AtomicU64::new(0);
 pub(super) static GLOBAL_LAST_SEEK_US: AtomicU64 = AtomicU64::new(0);
 pub(super) static GLOBAL_NATIVE_FRAMES_PROCESSED: AtomicU64 = AtomicU64::new(0);
 pub(super) static GLOBAL_BUFFER_UNDERRUNS: AtomicU64 = AtomicU64::new(0);
+pub(super) static GLOBAL_HARDWARE_OVERRUNS: AtomicU64 = AtomicU64::new(0);
 
 /// Snapshot of playback, decoder, seek latency, buffer underrun, subprocess, and cover-cache metrics.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct AudioTelemetrySnapshot {
     pub native_decodes: u64,
     pub ffmpeg_fallback_decodes: u64,
@@ -39,6 +40,8 @@ pub struct AudioTelemetrySnapshot {
     pub frames_processed: u64,
     /// Device periods that found the voice's ring empty before the end of the track.
     pub buffer_underruns: u64,
+    /// OS audio hardware I/O cycle overloads reported by `cpal::ErrorKind::Xrun`.
+    pub hardware_overruns: u64,
     pub ffmpeg_processes_spawned: u64,
     pub ffmpeg_processes_reaped: u64,
     pub ffmpeg_processes_active: u64,
@@ -65,6 +68,7 @@ pub fn global_audio_telemetry() -> AudioTelemetrySnapshot {
             .load(Ordering::Relaxed)
             .saturating_add(GLOBAL_FFMPEG_FRAMES_DECODED.load(Ordering::Relaxed)),
         buffer_underruns: GLOBAL_BUFFER_UNDERRUNS.load(Ordering::Relaxed),
+        hardware_overruns: GLOBAL_HARDWARE_OVERRUNS.load(Ordering::Relaxed),
         ffmpeg_processes_spawned: GLOBAL_FFMPEG_SPAWNED.load(Ordering::Relaxed),
         ffmpeg_processes_reaped: GLOBAL_FFMPEG_REAPED.load(Ordering::Relaxed),
         ffmpeg_processes_active: GLOBAL_FFMPEG_ACTIVE.load(Ordering::Relaxed),
@@ -87,6 +91,7 @@ pub(super) struct PlayerTelemetry {
     pub(super) last_seek_us: AtomicU64,
     pub(super) frames_processed: Arc<AtomicU64>,
     pub(super) buffer_underruns: Arc<AtomicU64>,
+    pub(super) hardware_overruns: Arc<AtomicU64>,
     pub(super) stream_workers_spawned: Arc<AtomicU64>,
     pub(super) stream_workers_reaped: Arc<AtomicU64>,
     pub(super) stream_workers_active: Arc<AtomicU64>,
@@ -119,6 +124,7 @@ impl PlayerTelemetry {
             max_seek_latency_us: self.seek_max_us.load(Ordering::Relaxed),
             frames_processed: self.frames_processed.load(Ordering::Relaxed),
             buffer_underruns: self.buffer_underruns.load(Ordering::Relaxed),
+            hardware_overruns: self.hardware_overruns.load(Ordering::Relaxed),
             ffmpeg_processes_spawned: self.stream_workers_spawned.load(Ordering::Relaxed),
             ffmpeg_processes_reaped: self.stream_workers_reaped.load(Ordering::Relaxed),
             ffmpeg_processes_active: self.stream_workers_active.load(Ordering::Relaxed),
@@ -140,6 +146,7 @@ impl PlayerTelemetry {
         self.last_seek_us.store(0, Ordering::Relaxed);
         self.frames_processed.store(0, Ordering::Relaxed);
         self.buffer_underruns.store(0, Ordering::Relaxed);
+        self.hardware_overruns.store(0, Ordering::Relaxed);
         self.stream_workers_spawned.store(0, Ordering::Relaxed);
         self.stream_workers_reaped.store(0, Ordering::Relaxed);
         self.stream_workers_active.store(0, Ordering::Relaxed);

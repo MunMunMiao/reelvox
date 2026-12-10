@@ -154,9 +154,10 @@ jobs:
           cp resources/icons/icon.ico "$stage/resources/icons/icon.ico"
           cp -R assets/skills "$stage/assets/skills"
           cp -R licenses/taglib "$stage/licenses/taglib"
-          cp CC0-1.0.txt PUBLIC-DOMAIN.md "$stage/"
-          cp scripts/build-ffmpeg/build.sh \
+          cp LICENSE "$stage/"
+          cp scripts/build-ffmpeg/build-macos.sh \
             scripts/build-ffmpeg/build-windows.sh \
+            scripts/build-ffmpeg/build-linux.sh \
             scripts/build-ffmpeg/versions.env \
             scripts/build-ffmpeg/components.env \
             "$stage/scripts/build-ffmpeg/"
@@ -242,7 +243,7 @@ jobs:
           cp resources/icons/reelvox-app-icon.svg "$stage/share/icons/hicolor/scalable/apps/dev.reelvox.desktop.svg"
           cp -R assets/skills "$stage/assets/skills"
           cp -R licenses/taglib "$stage/licenses/taglib"
-          cp CC0-1.0.txt PUBLIC-DOMAIN.md "$stage/"
+          cp LICENSE "$stage/"
           python3 licenses/check-bundle-resources.py --stage "$stage" --platform linux
           tar -czf "release/reelvox-${TRIPLE}.tar.gz" -C release "reelvox-${TRIPLE}"
 

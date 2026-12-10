@@ -11,6 +11,7 @@
   "spectrum.config.display": "وضع العرض",
   "spectrum.config.fft": "حجم FFT",
   "spectrum.config.grid": "إظهار الشبكة",
+  "spectrum.config.latchReset": "إعادة ضبط القمة",
   "spectrum.config.palette": "الألوان",
   "spectrum.config.peak": "تثبيت القمة",
   "spectrum.config.range": "المدى",
@@ -24,7 +25,8 @@
   "spectrum.display.bars": "أعمدة",
   "spectrum.display.curve": "منحنى",
   "spectrum.display.segmentedLed": "LED مقسم",
-  "spectrum.idle": "بانتظار التشغيل…",
+  "spectrum.latchReset.manual": "يدوياً فقط",
+  "spectrum.latchReset.onTrackChange": "عند تغيير المسار",
   "spectrum.name": "محلل الطيف",
   "spectrum.palette.classic": "كلاسيكي",
   "spectrum.palette.darkScope": "شاشة داكنة",
@@ -43,5 +45,8 @@
   "spectrum.tap.postFader": "بعد الفيدر",
   "spectrum.tap.preFader": "قبل الفيدر",
   "spectrum.window.blackmanHarris": "Blackman-Harris",
-  "spectrum.window.hann": "نافذة هان"
+  "spectrum.window.hann": "نافذة هان",
+  "spectrum.config.sectionDisplay": "العرض",
+  "spectrum.config.sectionAnalysis": "الإشارة والتحليل",
+  "spectrum.config.sectionBallistics": "الاستجابة"
 }

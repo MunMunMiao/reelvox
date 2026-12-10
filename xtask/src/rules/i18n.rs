@@ -17,7 +17,7 @@ const LOCALES: &[&str] = &[
     "fr",
     "ru",
 ];
-const AREAS: &[&str] = &["shell", "player", "library", "settings"];
+const AREAS: &[&str] = &["shell", "settings"];
 const SCHEMA: &str = "https://inlang.com/schema/inlang-message-format";
 
 fn duplicate_keys(raw: &str) -> BTreeSet<&str> {
@@ -344,6 +344,22 @@ mod tests {
             fs::write(self.0.join("messages/parts").join(filename), text).expect("write catalog");
         }
 
+        fn write_plugin(&self, plugin: &str, filename: &str, text: &str) {
+            let dir = self.0.join("crates/plugins").join(plugin).join("messages");
+            fs::create_dir_all(&dir).expect("plugin messages directory");
+            fs::write(dir.join(filename), text).expect("write plugin catalog");
+        }
+
+        fn seed_plugin_area(&self, plugin: &str, area: &str) {
+            let body = serde_json::to_string_pretty(
+                &serde_json::json!({"$schema": SCHEMA, (format!("{area}.greeting")): "Hello {name}"}),
+            )
+            .expect("plugin fixture JSON");
+            for locale in LOCALES {
+                self.write_plugin(plugin, &format!("{area}.{locale}.json"), &body);
+            }
+        }
+
         fn errors(&self) -> Vec<String> {
             let sources = Sources::read(&self.0, &BTreeSet::new());
             let mut report = Report::default();
@@ -392,11 +408,15 @@ mod tests {
     fn unknown_area_and_stray_locale() {
         let fixture = Fixture::new();
         fixture.write("unknown.en-US.json", "{}");
+        fixture.write("library.en-US.json", "{}");
+        fixture.write("player.en-US.json", "{}");
         fixture.write("shell.it.json", "{}");
         fixture.write("stray.txt", "stray");
         let errors = fixture.errors();
         for message in [
             "unknown area `unknown`",
+            "unknown area `library`",
+            "unknown area `player`",
             "shell.it.json:1: unknown locale suffix",
             "stray.txt:1: unknown locale suffix",
         ] {
@@ -407,6 +427,10 @@ mod tests {
     #[test]
     fn plugin_message_areas_are_checked() {
         let fixture = Fixture::new();
+        fixture.seed_plugin_area("library", "library");
+        fixture.seed_plugin_area("player", "player");
+        assert!(fixture.errors().is_empty(), "{:?}", fixture.errors());
+
         let plugin = fixture.0.join("crates/plugins/demo/messages");
         fs::create_dir_all(&plugin).unwrap();
         fs::write(
@@ -436,8 +460,8 @@ mod tests {
         )
         .unwrap();
         fs::write(
-            plugin.join("library.en-US.json"),
-            r#"{"library.greeting": "Hello {name}"}"#,
+            plugin.join("settings.en-US.json"),
+            r#"{"settings.greeting": "Hello {name}"}"#,
         )
         .unwrap();
         let second_plugin = fixture.0.join("crates/plugins/other/messages");
@@ -447,11 +471,17 @@ mod tests {
             second_plugin.join("demo.en-US.json"),
         )
         .unwrap();
+        fixture.write_plugin(
+            "other",
+            "library.en-US.json",
+            r#"{"library.greeting": "Hello {name}"}"#,
+        );
         let errors = fixture.errors();
         for message in [
             "placeholder mismatch",
-            "duplicate area `library`",
+            "duplicate area `settings`",
             "duplicate area `demo`",
+            "duplicate area `library`",
         ] {
             assert!(
                 errors.iter().any(|error| error.contains(message)),
@@ -463,11 +493,14 @@ mod tests {
     #[test]
     fn malformed_json_and_duplicate_key() {
         let fixture = Fixture::new();
-        fixture.write("player.ja.json", "{ malformed");
+        fixture.seed_plugin_area("player", "player");
+        fixture.write_plugin("player", "player.ja.json", "{ malformed");
+        fixture.write("shell.ja.json", "{ malformed");
         fixture.write("settings.ko.json", "{\n  \"settings.greeting\": \"Hello {name}\",\n  \"settings.greeting\": \"Again {name}\"\n}");
         let errors = fixture.errors();
         for message in [
             "player.ja.json:1: invalid JSON",
+            "shell.ja.json:1: invalid JSON",
             "duplicate key `settings.greeting`",
         ] {
             assert!(errors.iter().any(|e| e.contains(message)), "{errors:?}");
@@ -477,15 +510,29 @@ mod tests {
     #[test]
     fn missing_catalogs_and_extra_keys() {
         let fixture = Fixture::new();
-        fs::remove_file(fixture.0.join("messages/parts/library.ru.json")).expect("remove part");
-        fixture.write(
+        fixture.seed_plugin_area("library", "library");
+        fs::remove_file(
+            fixture
+                .0
+                .join("crates/plugins/library/messages/library.ru.json"),
+        )
+        .expect("remove library part");
+        fixture.write_plugin(
+            "library",
             "library.ja.json",
             r#"{"library.greeting": "Hello {name}", "library.extra": "extra"}"#,
+        );
+        fs::remove_file(fixture.0.join("messages/parts/shell.ru.json")).expect("remove shell part");
+        fixture.write(
+            "shell.ja.json",
+            r#"{"shell.greeting": "Hello {name}", "shell.extra": "extra"}"#,
         );
         let errors = fixture.errors();
         for message in [
             "library.ru.json:1: missing required catalog part file",
             "extra key `library.extra`",
+            "shell.ru.json:1: missing required catalog part file",
+            "extra key `shell.extra`",
         ] {
             assert!(errors.iter().any(|e| e.contains(message)), "{errors:?}");
         }

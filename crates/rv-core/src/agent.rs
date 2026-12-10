@@ -1,8 +1,7 @@
 //! Providers, skills, agent conversations, and MCP server contracts.
 
 use crate::ids::{
-    AgentMessageRole, DockZoneId, McpAuthKind, McpConnectionState, PopoutWindowKind, ProviderKind,
-    SkillSourceKind,
+    AgentMessageRole, McpAuthKind, McpConnectionState, ProviderKind, SkillSourceKind,
 };
 use crate::locale::Locale;
 use crate::workspace::{WindowBounds, WorkspaceState};
@@ -576,16 +575,9 @@ pub struct McpToolsParams {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct OpenPopoutInput {
+pub struct OpenToolWindowInput {
     pub window_id: String,
-    pub kind: PopoutWindowKind,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    pub tab_id: Option<String>,
-    pub origin_dock: DockZoneId,
+    pub tab_id: String,
     pub title: String,
     #[serde(
         default,

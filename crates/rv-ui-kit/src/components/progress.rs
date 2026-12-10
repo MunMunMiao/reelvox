@@ -1,15 +1,16 @@
-//! Neutral progress tracks with accessible determinate and reduced-motion loading states.
+//! [`MonoProgress`]: linear progress bar wrapper over `gpui_kit::component::progress::Progress`.
+//!
+//! Delegates determinate transitions, indeterminate loading motion, `reduce_motion`, RTL fill
+//! direction, and accessibility value projection to upstream `gpui-component`, while preserving
+//! the `MonoTheme` default accent fill and NaN/infinity input sanitization.
 
-use crate::theme::{MonoTheme, metrics};
-use gpui_kit::base::{
-    LogicalStyledExt as _, Progress, ProgressIndicator, ProgressTrack, StyledExt as _,
-};
-use gpui_kit::prelude::*;
+use crate::theme::MonoTheme;
+use gpui_kit::base::StyledExt as _;
+use gpui_kit::component::progress::Progress;
+use gpui_kit::component::{Sizable as _, Size};
 use gpui_kit::{
-    Animation, AnimationExt as _, App, ElementId, Hsla, IntoElement, Pixels, RenderOnce,
-    SharedString, StyleRefinement, Styled, Window, px, relative,
+    App, ElementId, Hsla, IntoElement, RenderOnce, SharedString, StyleRefinement, Styled, Window,
 };
-use std::time::Duration;
 
 /// Progress track height.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -20,16 +21,7 @@ pub enum MonoProgressSize {
     Md,
 }
 
-impl MonoProgressSize {
-    fn height(self) -> Pixels {
-        match self {
-            Self::Xs => metrics::SPACE_4,
-            Self::Sm => metrics::SPACE_6,
-            Self::Md => metrics::SPACE_8,
-        }
-    }
-}
-
+/// Themed linear progress bar backed by `gpui_kit::component::progress::Progress`.
 #[derive(Debug, IntoElement)]
 pub struct MonoProgress {
     id: ElementId,
@@ -55,6 +47,7 @@ impl MonoProgress {
             style: StyleRefinement::default(),
         }
     }
+
     pub fn value(mut self, value: f32) -> Self {
         self.value = if value.is_finite() {
             value.clamp(0., 100.)
@@ -63,21 +56,41 @@ impl MonoProgress {
         };
         self
     }
+
     pub fn loading(mut self, loading: bool) -> Self {
         self.loading = loading;
         self
     }
+
     pub fn size(mut self, size: MonoProgressSize) -> Self {
         self.size = size;
         self
     }
+
     pub fn color(mut self, color: Hsla) -> Self {
         self.color = Some(color);
         self
     }
+
     pub fn accessibility_label(mut self, label: impl Into<SharedString>) -> Self {
         self.label = Some(label.into());
         self
+    }
+
+    fn into_upstream(self) -> Progress {
+        let mut progress = Progress::new(self.id)
+            .value(self.value)
+            .loading(self.loading)
+            .color(self.color.unwrap_or(self.theme.accent));
+        progress = match self.size {
+            MonoProgressSize::Xs => progress.xsmall(),
+            MonoProgressSize::Sm => progress.small(),
+            MonoProgressSize::Md => progress.with_size(Size::Medium),
+        };
+        if let Some(label) = self.label {
+            progress = progress.accessibility_label(label);
+        }
+        progress.refine_style(&self.style)
     }
 }
 
@@ -87,60 +100,9 @@ impl Styled for MonoProgress {
     }
 }
 
-impl MonoProgress {
-    fn into_progress(self, cx: &App) -> Progress {
-        let indicator = ProgressIndicator::new()
-            .absolute()
-            .inset_s(px(0.), cx)
-            .h_full()
-            .w(relative(if self.loading {
-                0.35
-            } else {
-                self.value / 100.
-            }))
-            .rounded_full()
-            .bg(self.color.unwrap_or(self.theme.accent));
-        let indicator = if self.loading && crate::motion::should_animate(cx) {
-            let rtl = gpui_kit::base::LayoutDirection::global(cx).is_rtl();
-            indicator
-                .with_animation(
-                    (self.id.clone(), "loading"),
-                    Animation::new(Duration::from_millis(1400)).repeat(),
-                    move |bar, phase| {
-                        let offset = relative(phase * 1.35 - 0.35);
-                        if rtl {
-                            bar.right(offset)
-                        } else {
-                            bar.left(offset)
-                        }
-                    },
-                )
-                .into_any_element()
-        } else {
-            indicator.into_any_element()
-        };
-        Progress::new(self.id)
-            .value(self.value)
-            .indeterminate(self.loading)
-            .w_full()
-            .h(self.size.height())
-            .when_some(self.label, |this, label| this.accessibility_label(label))
-            .child(
-                ProgressTrack::new()
-                    .relative()
-                    .size_full()
-                    .rounded_full()
-                    .when(self.loading, |this| this.overflow_hidden())
-                    .bg(self.theme.border_strong)
-                    .child(indicator),
-            )
-            .refine_style(&self.style)
-    }
-}
-
 impl RenderOnce for MonoProgress {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
-        self.into_progress(cx)
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        self.into_upstream()
     }
 }
 
@@ -148,9 +110,10 @@ impl RenderOnce for MonoProgress {
 mod tests {
     use super::*;
     use crate::theme::apply_theme_to_gpui;
+    use gpui_kit::prelude::*;
     use gpui_kit::test::TestWindowExt;
-    use gpui_kit::{Context, Render, Role, TestAppContext, accesskit, div, size};
-    use rv_core::{Locale, ThemePreference};
+    use gpui_kit::{Context, Render, Role, TestAppContext, div, px, size};
+    use rv_core::{ColorThemeId, Locale, ThemePreference, UiFontSize};
 
     struct ProgressBars(MonoTheme);
     impl Render for ProgressBars {
@@ -182,6 +145,18 @@ mod tests {
                         .accessibility_label("Loading")
                         .w(px(200.)),
                 )
+                .child(
+                    MonoProgress::new("clamped-high", self.0)
+                        .value(130.)
+                        .accessibility_label("High")
+                        .w(px(200.)),
+                )
+                .child(
+                    MonoProgress::new("clamped-nan", self.0)
+                        .value(f32::NAN)
+                        .accessibility_label("NaN")
+                        .w(px(200.)),
+                )
         }
     }
 
@@ -190,10 +165,18 @@ mod tests {
         for locale in [Locale::EnUs, Locale::Ar] {
             cx.update(|cx| {
                 gpui_kit::init(cx);
-                apply_theme_to_gpui(ThemePreference::Light, locale, false, cx);
+                apply_theme_to_gpui(
+                    ColorThemeId::StudioStone,
+                    ThemePreference::Light,
+                    locale,
+                    false,
+                    UiFontSize::Default,
+                    cx,
+                );
                 cx.set_reduce_motion(true);
             });
-            let theme = MonoTheme::resolve(ThemePreference::Light, false);
+            let theme =
+                MonoTheme::resolve(ColorThemeId::StudioStone, ThemePreference::Light, false);
             let window = cx.open_window(size(px(300.), px(160.)), |_, _| ProgressBars(theme));
             cx.update_window(window.into(), |_, window, cx| {
                 window.render_frame(cx);
@@ -218,21 +201,18 @@ mod tests {
                         assert_eq!(fill.bounds.origin.x, bounds.origin.x);
                     }
                 }
-                for (value, loading, expected) in [
-                    (130., false, Some(100.)),
-                    (f32::NAN, false, Some(0.)),
-                    (25., true, None),
-                ] {
-                    let mut node = accesskit::Node::new(Role::ProgressIndicator);
-                    let progress = MonoProgress::new("semantic-progress", theme)
-                        .value(value)
-                        .loading(loading)
-                        .accessibility_label("Progress");
-                    let element = progress.into_progress(cx).render(window, cx).into_element();
-                    element.write_a11y_info(&mut node);
-                    assert_eq!(node.numeric_value(), expected);
-                    assert_eq!(node.label(), Some("Progress"));
-                }
+                assert_eq!(MonoProgress::new("h", theme).value(130.).value, 100.);
+                assert_eq!(MonoProgress::new("n", theme).value(f32::NAN).value, 0.);
+                assert_eq!(
+                    window.find("clamped-high").role(),
+                    Some(Role::ProgressIndicator)
+                );
+                assert_eq!(
+                    window.find("clamped-nan").role(),
+                    Some(Role::ProgressIndicator)
+                );
+                assert_eq!(window.find("loading").role(), Some(Role::ProgressIndicator));
+                assert_eq!(window.find("loading").label(), Some("Loading"));
             })
             .unwrap();
         }
@@ -242,9 +222,16 @@ mod tests {
     fn loading_stops_scheduling_frames_when_motion_is_reduced(cx: &mut TestAppContext) {
         cx.update(|cx| {
             gpui_kit::init(cx);
-            apply_theme_to_gpui(ThemePreference::Dark, Locale::EnUs, true, cx);
+            apply_theme_to_gpui(
+                ColorThemeId::StudioStone,
+                ThemePreference::Dark,
+                Locale::EnUs,
+                true,
+                UiFontSize::Default,
+                cx,
+            );
         });
-        let theme = MonoTheme::resolve(ThemePreference::Dark, true);
+        let theme = MonoTheme::resolve(ColorThemeId::StudioStone, ThemePreference::Dark, true);
         let window = cx.open_window(size(px(300.), px(160.)), |_, _| ProgressBars(theme));
         cx.run_until_parked();
         window

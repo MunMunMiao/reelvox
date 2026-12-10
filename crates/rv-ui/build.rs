@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
-//! Embeds `resources/icons/icon.ico` as Win32 PE resource ID `1` on Windows builds.
+//! Embeds macOS `__TEXT,__info_plist` metadata (`CFBundleName = Reelvox`) on macOS builds
+//! and `resources/icons/icon.ico` as Win32 PE resource ID `1` on Windows builds.
 
 use std::env;
 use std::error::Error;
@@ -77,18 +78,67 @@ fn compile_windows_icon(out_dir: &Path, ico_source: &Path) -> Result<PathBuf, Bo
     }
 }
 
+fn write_macos_info_plist(out_dir: &Path, version: &str) -> Result<PathBuf, io::Error> {
+    let plist_path = out_dir.join("Info.plist");
+    let plist = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key>
+  <string>Reelvox</string>
+  <key>CFBundleDisplayName</key>
+  <string>Reelvox</string>
+  <key>CFBundleIdentifier</key>
+  <string>dev.reelvox.desktop</string>
+  <key>CFBundleExecutable</key>
+  <string>reelvox</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleShortVersionString</key>
+  <string>{version}</string>
+  <key>CFBundleVersion</key>
+  <string>{version}</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>13.0</string>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+  <key>NSSupportsAutomaticGraphicsSwitching</key>
+  <true/>
+</dict>
+</plist>
+"#
+    );
+    fs::write(&plist_path, plist)?;
+    Ok(plist_path)
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=../../resources/icons/icon.ico");
     println!("cargo:rerun-if-env-changed=RC");
     println!("cargo:rerun-if-env-changed=WINDRES");
 
-    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let out_dir = PathBuf::from(env::var("OUT_DIR")?);
+
+    if target_os == "macos" {
+        let version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.1.0".to_owned());
+        let plist_path = write_macos_info_plist(&out_dir, &version)?;
+        println!(
+            "cargo:rustc-link-arg-bin=reelvox=-Wl,-sectcreate,__TEXT,__info_plist,{}",
+            plist_path.display()
+        );
+        return Ok(());
+    }
+
+    if target_os != "windows" {
         return Ok(());
     }
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
-    let out_dir = PathBuf::from(env::var("OUT_DIR")?);
     let ico_source = manifest_dir.join("../../resources/icons/icon.ico");
     if !ico_source.is_file() {
         return Err(format!("missing Windows icon asset: {}", ico_source.display()).into());

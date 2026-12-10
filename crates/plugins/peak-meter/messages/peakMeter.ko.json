@@ -12,6 +12,7 @@
   "peakMeter.config.barStyle": "막대 스타일",
   "peakMeter.config.channelMode": "채널",
   "peakMeter.config.falloff": "감쇠 속도",
+  "peakMeter.config.latchReset": "홀드 초기화",
   "peakMeter.config.orientation": "방향",
   "peakMeter.config.palette": "팔레트",
   "peakMeter.config.peakHold": "피크 홀드",
@@ -28,6 +29,8 @@
   "peakMeter.hold.hold3s": "3초 유지",
   "peakMeter.hold.infinite": "무한",
   "peakMeter.hold.off": "끔",
+  "peakMeter.latchReset.manual": "수동만",
+  "peakMeter.latchReset.onTrackChange": "트랙 전환 / 정지",
   "peakMeter.name": "피크 미터",
   "peakMeter.orientation.auto": "자동",
   "peakMeter.orientation.horizontal": "가로",
@@ -36,7 +39,8 @@
   "peakMeter.palette.darkScope": "다크 스코프",
   "peakMeter.palette.monochrome": "모노크롬",
   "peakMeter.range.value": "{db} dB",
-  "peakMeter.readout.idle": "재생 대기 중…",
   "peakMeter.tap.postFader": "페이더 후",
-  "peakMeter.tap.preFader": "페이더 전"
+  "peakMeter.tap.preFader": "페이더 전",
+  "peakMeter.config.sectionDisplay": "표시",
+  "peakMeter.config.sectionMetering": "미터링"
 }

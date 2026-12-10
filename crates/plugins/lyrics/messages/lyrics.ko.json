@@ -1,6 +1,9 @@
 {
   "$schema": "https://inlang.com/schema/inlang-message-format",
   "lyrics.name": "가사",
+  "lyrics.live.name": "실시간 가사",
+  "lyrics.live.open": "실시간 가사 열기",
+  "lyrics.track.name": "가사 보기 및 편집",
   "lyrics.command.open": "가사 열기",
   "lyrics.menu.view": "가사 보기",
   "lyrics.menu.edit": "가사 편집",
@@ -24,6 +27,7 @@
   "lyrics.empty.noTrackDesc": "재생을 시작하면 가사가 따라 표시됩니다. 라이브러리에서 곡을 마우스 오른쪽 버튼으로 클릭해 보거나 편집할 수도 있습니다.",
   "lyrics.empty.noLyricsTitle": "가사가 없습니다",
   "lyrics.empty.noLyricsDesc": "타임스탬프가 있는 LRC 또는 일반 텍스트 가사를 입력하거나 기존 .lrc 파일을 가져오세요.",
+  "lyrics.live.noLyricsDesc": "현재 트랙에 가사가 없습니다. 트랙 가사 편집기를 열어 가사를 추가하세요.",
   "lyrics.empty.startEdit": "가사 편집",
   "lyrics.empty.importLrc": ".lrc 가져오기",
   "lyrics.editor.kindSynced": "타임스탬프 있음",

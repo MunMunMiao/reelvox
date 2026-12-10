@@ -15,15 +15,15 @@ pub(super) struct PluginPage {
 
 impl SettingsDialogView {
     pub(super) fn create_plugin_pages(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let plugins: Vec<_> = PluginRegistry::global(cx)
-            .settings_plugins()
+        let modules: Vec<_> = PluginRegistry::global(cx)
+            .settings_modules()
             .cloned()
             .collect();
         let host = self.state.read(cx).plugin_host(None);
-        for plugin in plugins {
-            let manifest = plugin.manifest();
-            for page in &manifest.settings_pages {
-                let view = plugin.settings_page(page.id, host.clone(), window, cx);
+        for module in modules {
+            let module_id = module.id();
+            for page in module.settings_pages() {
+                let view = module.settings_page(page.id, host.clone(), window, cx);
                 let controls = view
                     .clone()
                     .and_then(|view| view.downcast::<SettingsPage>().ok());
@@ -36,7 +36,7 @@ impl SettingsDialogView {
                     .map(|controls| cx.observe(controls, |_, _, cx| cx.notify()));
                 self.plugin_pages.push(PluginPage {
                     tab: SettingsTab::Plugin {
-                        plugin: manifest.id,
+                        plugin: module_id,
                         page: page.id,
                     },
                     view,

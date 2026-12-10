@@ -31,6 +31,7 @@ fn batch_fixture() -> (tempfile::TempDir, LibraryDatabase, TranscodeTracksReques
         .add_tracks_to_worklist(worklist_id, &ids)
         .unwrap();
     let request = TranscodeTracksRequest {
+        taglib: None,
         worklist_id,
         track_ids: ids,
         dest_dir: Some(dir.path().join("out")),

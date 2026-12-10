@@ -11,6 +11,7 @@
   "spectrum.config.display": "Режим отображения",
   "spectrum.config.fft": "Размер FFT",
   "spectrum.config.grid": "Показывать сетку",
+  "spectrum.config.latchReset": "Сброс пика",
   "spectrum.config.palette": "Палитра",
   "spectrum.config.peak": "Удержание пика",
   "spectrum.config.range": "Диапазон",
@@ -24,7 +25,8 @@
   "spectrum.display.bars": "Полосы",
   "spectrum.display.curve": "Кривая",
   "spectrum.display.segmentedLed": "Сегментный LED",
-  "spectrum.idle": "Ожидание воспроизведения…",
+  "spectrum.latchReset.manual": "Только вручную",
+  "spectrum.latchReset.onTrackChange": "При смене трека",
   "spectrum.name": "Анализатор спектра",
   "spectrum.palette.classic": "Классическая",
   "spectrum.palette.darkScope": "Тёмный экран",
@@ -43,5 +45,8 @@
   "spectrum.tap.postFader": "После фейдера",
   "spectrum.tap.preFader": "До фейдера",
   "spectrum.window.blackmanHarris": "Blackman-Harris",
-  "spectrum.window.hann": "Окно Ханна"
+  "spectrum.window.hann": "Окно Ханна",
+  "spectrum.config.sectionDisplay": "Отображение",
+  "spectrum.config.sectionAnalysis": "Сигнал и анализ",
+  "spectrum.config.sectionBallistics": "Баллистика"
 }

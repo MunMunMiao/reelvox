@@ -1,6 +1,9 @@
 {
   "$schema": "https://inlang.com/schema/inlang-message-format",
   "lyrics.name": "Paroles",
+  "lyrics.live.name": "Paroles en direct",
+  "lyrics.live.open": "Ouvrir les paroles en direct",
+  "lyrics.track.name": "Visionneuse et éditeur de paroles",
   "lyrics.command.open": "Ouvrir les paroles",
   "lyrics.menu.view": "Voir les paroles",
   "lyrics.menu.edit": "Modifier les paroles",
@@ -24,6 +27,7 @@
   "lyrics.empty.noTrackDesc": "Lancez la lecture pour suivre les paroles, ou faites un clic droit sur une piste pour les voir ou les modifier.",
   "lyrics.empty.noLyricsTitle": "Pas encore de paroles",
   "lyrics.empty.noLyricsDesc": "Ajoutez des paroles LRC synchronisées ou du texte brut, ou importez un fichier .lrc existant.",
+  "lyrics.live.noLyricsDesc": "Cette piste n’a pas encore de paroles. Ouvrez l’éditeur de la piste pour en ajouter.",
   "lyrics.empty.startEdit": "Modifier les paroles",
   "lyrics.empty.importLrc": "Importer .lrc",
   "lyrics.editor.kindSynced": "Synchronisées (LRC)",

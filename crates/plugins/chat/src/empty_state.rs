@@ -4,7 +4,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::{LogicalStyledExt, TestSupportExt, TestTextExt};
 use gpui_kit::component::Icon;
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, FontWeight, IntoElement, Role, SharedString, div, px};
+use gpui_kit::{AnyElement, FontWeight, IntoElement, Rems, Role, SharedString, div, rems};
 use rv_ui_kit::theme::metrics;
 
 use super::ChatView;
@@ -14,9 +14,9 @@ use rv_ui_kit::components::{
 };
 
 /// Sparkles glyph beside the empty-state title.
-const HERO_ICON_SIZE: gpui_kit::Pixels = px(26.);
+const HERO_ICON_SIZE: Rems = rems(26. / rv_core::REM_BASE_PX);
 /// Starter prompt cards keep one height whether their copy wraps or not.
-const STARTER_CARD_MIN_H: gpui_kit::Pixels = px(46.);
+const STARTER_CARD_MIN_H: Rems = rems(46. / rv_core::REM_BASE_PX);
 
 pub(crate) fn render_provider_missing(pane: &ChatView, cx: &mut Context<ChatView>) -> AnyElement {
     let theme = pane.theme(cx);
@@ -169,7 +169,7 @@ pub(crate) fn render_empty_hero(
                                         .min_h(STARTER_CARD_MIN_H)
                                         .px(metrics::SPACE_12)
                                         .py(metrics::SPACE_8)
-                                        .rounded(px(theme.radius_md))
+                                        .rounded(metrics::RADIUS_MD)
                                         .bg(gpui_kit::transparent_black())
                                         .hover(move |style| style.bg(theme.bg_hover))
                                         .flex_row_dir(cx)

@@ -13,7 +13,7 @@ use rv_ui_kit::theme::metrics;
 use rv_ui_kit::theme::{mono_font_family, tabular_font_features};
 
 /// AI pane header bar height.
-const HEADER_H: gpui_kit::Pixels = px(38.);
+const HEADER_H: gpui_kit::Rems = gpui_kit::rems(38. / rv_core::REM_BASE_PX);
 
 pub(crate) fn render_header(
     pane: &ChatView,
@@ -118,7 +118,7 @@ fn context_budget(
         .flex_col()
         .justify_center()
         .gap(metrics::SPACE_2)
-        .rounded(px(theme.radius_sm))
+        .rounded(metrics::RADIUS_SM)
         .bg(theme.bg_subtle.opacity(0.5))
         .text_color(theme.fg_3)
         .text_size(metrics::FONT_SIZE_2XS)

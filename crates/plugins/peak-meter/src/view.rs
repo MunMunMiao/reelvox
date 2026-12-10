@@ -1,39 +1,39 @@
 //! The peak-meter pane: live tap reads, ballistics, header readout, and the `⚙` popover.
 
-use rv_ui_kit::components::MonoSwitch;
 use std::time::Instant;
 
 use gpui_kit::base::TestSupportExt;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, IntoElement, Render, SharedString, Subscription, Window, div, px,
+    AnyElement, Context, IntoElement, Render, SharedString, Subscription, Window, div, px,
 };
 use rv_audio::analysis::{
-    ChannelMode, FalloffSpeed, PeakHoldMode, PeakMeterEngine, channel_labels,
+    ChannelMode, FalloffSpeed, LatchResetMode, PeakHoldMode, PeakMeterEngine, channel_labels,
     extract_channel_frames,
 };
 use rv_audio::{AudioTap, AudioTapLease, AudioTapSnapshot, TapPoint};
 use rv_core::MeterPaletteChoice;
 use rv_plugin_api::realtime::{
-    StartupPump, analyzer_config_popover, analyzer_header, config_row, schedule_realtime_frame,
+    StartupPump, analyzer_header, meter_palette_swatch, schedule_realtime_frame,
 };
-use rv_plugin_api::{HostEvent, PluginHost};
+use rv_plugin_api::{HostEvent, PluginHost, TabVisibility};
 use rv_ui_kit::components::{
-    MonoButton, MonoButtonSize, MonoButtonVariant, PlotCanvas, compact_select_end,
+    BlockSettingsOption, BlockSettingsPopover, BlockSettingsRow, BlockSettingsSection,
+    BlockSettingsSegment, MonoButton, MonoButtonSize, MonoButtonVariant, PlotCanvas,
 };
 use rv_ui_kit::theme::{MonoTheme, metrics};
 
 use crate::render::{MeterFrame, paint_meter};
 use crate::state::{MeterBarStyle, MeterOrientation, PeakMeterState};
 
-/// Frames copied out of the shared tap window per tick.
-const SNAPSHOT_FRAMES: usize = 2048;
+/// Frames copied out of the shared tap window per tick (~11 ms at 44.1/48 kHz so peaks never smear).
+const SNAPSHOT_FRAMES: usize = 512;
 /// Lanes shown before the device reports its channel count.
 const DEFAULT_CHANNELS: usize = 2;
 /// Hard cap on lanes so an exotic device layout cannot crowd the pane.
 const MAX_LANES: usize = 16;
-/// Shortest tick: keeps wall-clock jitter from freezing ballistics.
-const MIN_TICK_SECS: f32 = 1.0 / 120.0;
+/// Shortest tick: preserves accurate 120–240 Hz frame deltas without freezing ballistics.
+const MIN_TICK_SECS: f32 = 1.0 / 240.0;
 /// Longest tick: a stalled UI must not drop the meter instantly.
 const MAX_TICK_SECS: f32 = 0.1;
 
@@ -43,11 +43,14 @@ pub struct PeakMeterView {
     host: PluginHost,
     state: PeakMeterState,
     tap: AudioTap,
-    _lease: AudioTapLease,
+    visible: bool,
+    lease: Option<AudioTapLease>,
     snapshot: AudioTapSnapshot,
+    last_voice_id: u64,
+    last_channels: usize,
+    last_seen_seq: Option<u64>,
     lanes: Vec<Vec<f32>>,
     engine: PeakMeterEngine,
-    last_seen_seq: u64,
     last_tick: Instant,
     config_open: bool,
     startup_pump: StartupPump,
@@ -70,38 +73,65 @@ impl PeakMeterView {
         let state: PeakMeterState = host.state(cx);
         let app = host.services().app(cx);
         let tap = app.transport().audio_tap();
-        let lease = tap.subscribe();
+        let visible = host.services().tab_visibility(&tab_id, cx) == TabVisibility::Visible;
+        let lease = visible.then(|| tap.subscribe());
         let events = host.services().events(cx);
-        let subscription = cx.subscribe(&events, |view: &mut Self, _, event, cx| {
-            // Playback starting must wake the meter even before the first animation frame.
-            if matches!(event, HostEvent::PlayerChanged { .. }) {
+        let subscription = cx.subscribe(&events, |view: &mut Self, _, event, cx| match event {
+            HostEvent::TabVisibilityChanged { tab_id, visibility } if tab_id == &view.tab_id => {
+                view.visible = *visibility == TabVisibility::Visible;
+                view.lease = view.visible.then(|| view.tap.subscribe());
+                view.startup_pump = StartupPump::new();
+                if view.visible {
+                    view.startup_pump =
+                        StartupPump::for_player(view.host.services().player(cx).status);
+                    view.last_tick = Instant::now();
+                    cx.notify();
+                }
+            }
+            HostEvent::TabClosed { tab_id } if tab_id == &view.tab_id => {
+                view.visible = false;
+                view.lease = None;
+                view.startup_pump = StartupPump::new();
+            }
+            HostEvent::PlayerChanged(player) if view.visible => {
                 view.last_tick = Instant::now();
-                view.startup_pump.arm();
+                view.startup_pump = StartupPump::for_player(player.status);
                 cx.notify();
             }
+            _ => {}
         });
+        let startup_pump = if visible {
+            StartupPump::for_player(host.services().player(cx).status)
+        } else {
+            StartupPump::new()
+        };
         Self {
             tab_id,
             host,
             state,
             tap,
-            _lease: lease,
+            visible,
+            lease,
             snapshot: AudioTapSnapshot::default(),
+            last_voice_id: 0,
+            last_channels: 0,
+            last_seen_seq: None,
             lanes: Vec::new(),
             engine: PeakMeterEngine::new(DEFAULT_CHANNELS),
-            last_seen_seq: 0,
             last_tick: Instant::now(),
             config_open: false,
-            startup_pump: StartupPump::new(),
+            startup_pump,
             _events: subscription,
         }
     }
 
     fn device_channels(&self) -> usize {
-        if self.snapshot.channels == 0 {
-            DEFAULT_CHANNELS
-        } else {
+        if self.snapshot.channels > 0 {
             self.snapshot.channels
+        } else if self.last_channels > 0 {
+            self.last_channels
+        } else {
+            DEFAULT_CHANNELS
         }
     }
 
@@ -111,75 +141,123 @@ impl PeakMeterView {
         labels
     }
 
+    fn animation_step(&mut self, dt_secs: f32) -> bool {
+        let moving = self.advance(dt_secs);
+        self.visible && (self.startup_pump.step(self.snapshot.is_signal_active()) || moving)
+    }
+
     /// Read one tap snapshot, re-extract the lanes, and run the ballistics for `dt_secs`.
     /// Returns whether the meter still has motion and should keep requesting frames.
     fn advance(&mut self, dt_secs: f32) -> bool {
+        if !self.visible {
+            return false;
+        }
         self.tap
             .read_snapshot(self.state.tap_point, SNAPSHOT_FRAMES, &mut self.snapshot);
-        let fresh_samples = self.snapshot.seq != self.last_seen_seq;
-        self.last_seen_seq = self.snapshot.seq;
-        let device_channels = self.device_channels();
-        let lane_count = self.lane_labels().len().clamp(1, MAX_LANES);
-        if self.engine.channels().len() != lane_count {
-            self.engine = PeakMeterEngine::new(lane_count);
-        }
         let floor_db = -(self.state.range_db as f32);
-        if fresh_samples {
-            extract_channel_frames(
-                &self.snapshot.samples,
-                device_channels,
-                self.state.channel_mode,
-                &mut self.lanes,
-            );
-            self.lanes.truncate(lane_count);
-            self.engine.update(
-                &self.lanes,
-                self.snapshot.signal_active,
-                dt_secs,
-                floor_db,
-                self.state.peak_hold,
-                self.state.falloff,
-            );
-        } else {
-            self.engine.update(
-                &[],
-                self.snapshot.signal_active,
-                dt_secs,
-                floor_db,
-                self.state.peak_hold,
-                self.state.falloff,
-            );
+
+        let voice_id = self.snapshot.voice_id;
+        if voice_id != 0 && self.last_voice_id != voice_id {
+            if self.last_voice_id != 0 && self.state.latch_reset == LatchResetMode::OnTrackChange {
+                self.engine.release_latches();
+            }
+            self.last_voice_id = voice_id;
         }
-        self.startup_pump.step(
-            !self
+        if self.snapshot.channels > 0 {
+            self.last_channels = self.snapshot.channels;
+        }
+
+        let active = self.snapshot.is_signal_active();
+        let samples = if active {
+            if self.last_seen_seq != Some(self.snapshot.seq) {
+                self.last_seen_seq = Some(self.snapshot.seq);
+                let device_channels = self.device_channels();
+                let lane_count = self.lane_labels().len().clamp(1, MAX_LANES);
+                if self.engine.channels().len() != lane_count {
+                    self.engine.resize(lane_count);
+                }
+                extract_channel_frames(
+                    &self.snapshot.samples,
+                    device_channels,
+                    self.state.channel_mode,
+                    &mut self.lanes,
+                );
+                self.lanes.truncate(lane_count);
+                self.lanes.as_slice()
+            } else {
+                &[]
+            }
+        } else {
+            self.last_seen_seq = Some(self.snapshot.seq);
+            &[]
+        };
+        self.engine.update(
+            samples,
+            active,
+            dt_secs,
+            floor_db,
+            self.state.peak_hold,
+            self.state.falloff,
+        );
+        let settled = self
+            .engine
+            .is_settled(active, floor_db, self.state.peak_hold);
+        if settled && self.snapshot.channels == 0 {
+            let has_latched = self
                 .engine
-                .is_settled(self.snapshot.signal_active, floor_db),
-        )
+                .channels()
+                .iter()
+                .any(|channel| channel.clipped || channel.hold_db > floor_db + 0.05);
+            if !has_latched {
+                self.last_channels = 0;
+                let idle_lanes = self.lane_labels().len().clamp(1, MAX_LANES);
+                if self.engine.channels().len() != idle_lanes {
+                    self.engine.resize(idle_lanes);
+                }
+            }
+        }
+        !settled
     }
 
     fn update_state(&mut self, cx: &mut Context<Self>, apply: impl FnOnce(&mut PeakMeterState)) {
         apply(&mut self.state);
         self.state = self.state.clone().sanitized();
+        let lane_count = self.lane_labels().len().clamp(1, MAX_LANES);
+        if self.engine.channels().len() != lane_count {
+            self.engine.resize(lane_count);
+        }
+        self.last_seen_seq = None;
         self.host.set_state(&self.state, cx);
         cx.notify();
     }
 
     fn reset_hold_and_clip(&mut self, cx: &mut Context<Self>) {
         self.engine.reset_hold_and_clip();
+        if !self.snapshot.is_signal_active() && self.snapshot.channels == 0 {
+            let floor_db = -(self.state.range_db as f32);
+            if self
+                .engine
+                .is_settled(false, floor_db, self.state.peak_hold)
+            {
+                self.last_channels = 0;
+                let idle_lanes = self.lane_labels().len().clamp(1, MAX_LANES);
+                if self.engine.channels().len() != idle_lanes {
+                    self.engine.resize(idle_lanes);
+                }
+            }
+        }
         cx.notify();
     }
 
     fn reset_config(&mut self, cx: &mut Context<Self>) {
         self.state = PeakMeterState::default();
+        self.last_seen_seq = None;
         self.host.set_state(&self.state, cx);
         self.engine.reset_hold_and_clip();
         cx.notify();
     }
 
     fn readout(&self, frame: &MeterFrame) -> String {
-        if !frame.active && frame.settled {
-            return frame.idle_text.clone();
-        }
         let mut text = String::new();
         for (label, channel) in frame.labels.iter().zip(&frame.channels) {
             if !text.is_empty() {
@@ -190,7 +268,7 @@ impl PeakMeterView {
             if channel.clipped {
                 text.push_str("CLIP");
             } else {
-                text.push_str(&format!("{:.1}", channel.peak_db));
+                format_db_into(&mut text, channel.peak_db);
             }
         }
         if !text.is_empty() {
@@ -209,18 +287,12 @@ impl PeakMeterView {
         let popover_id = format!("peak-meter-{tab_id}-config-popover");
         let reset_id = format!("peak-meter-{tab_id}-reset");
 
-        let floor_db = -(self.state.range_db as f32);
-        let settled = self
-            .engine
-            .is_settled(self.snapshot.signal_active, floor_db);
         let frame = MeterFrame {
             state: self.state.clone(),
             channels: self.engine.channels().to_vec(),
             labels: self.lane_labels(),
             palette: theme.meter_palette(self.state.palette),
-            active: self.snapshot.signal_active,
-            settled,
-            idle_text: self.host.t("peakMeter.readout.idle", cx),
+            rem_size: metrics::app_rem_size(cx),
         };
         let any_clipped = frame.channels.iter().any(|channel| channel.clipped);
         let readout = self.readout(&frame);
@@ -232,7 +304,7 @@ impl PeakMeterView {
                 .iter()
                 .map(|channel| channel.peak_db)
                 .fold(-120.0_f32, f32::max);
-            format!("{peak:.1} dB")
+            format_db_badge(peak)
         };
         let config_title = self.host.t("peakMeter.config.title", cx);
 
@@ -249,22 +321,14 @@ impl PeakMeterView {
                 clip_entity.update(cx, |view, cx| view.reset_hold_and_clip(cx));
             });
 
-        let toggle_entity = cx.entity();
-        let on_toggle = move |_: &mut Window, cx: &mut App| {
-            toggle_entity.update(cx, |view, cx| {
-                view.config_open = !view.config_open;
-                cx.notify();
-            });
-        };
+        let config_popover =
+            self.config_popover(theme, popover_id, config_btn_id, config_title, reset_id, cx);
         let header = analyzer_header(
             format!("peak-meter-{tab_id}-header"),
             readout,
             readout_id,
             Some(clip_button.into_any_element()),
-            config_btn_id,
-            config_title,
-            self.config_open,
-            on_toggle,
+            config_popover,
             &theme,
             cx,
         );
@@ -279,446 +343,372 @@ impl PeakMeterView {
                 canvas_entity.update(cx, |view, cx| view.reset_hold_and_clip(cx));
             });
 
-        let popover = if self.config_open {
-            Some(self.config_popover(theme, popover_id, reset_id, cx))
-        } else {
-            None
-        };
-
         div()
             .id(root_id)
             .test_support()
             .size_full()
             .flex()
             .flex_col()
-            .bg(theme.bg_panel)
+            .bg(theme.bg)
             .text_color(theme.fg)
             .text_size(metrics::FONT_SIZE_XS)
             .child(header)
             .child(div().flex_1().min_h(px(0.)).relative().child(canvas))
-            .when_some(popover, |this, popover| this.child(popover))
     }
 
     fn config_popover(
         &mut self,
         theme: MonoTheme,
         popover_id: String,
+        trigger_id: String,
+        title: String,
         reset_id: String,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let rows = self.config_rows(theme, cx);
-        let title = self.host.t("peakMeter.config.title", cx);
         let reset_label = self.host.t("peakMeter.config.reset", cx);
+        let back_label = self.host.t("shell.blockSettings.back", cx);
         let reset_entity = cx.entity();
-        let on_reset = move |_: &mut Window, cx: &mut App| {
-            reset_entity.update(cx, |view, cx| view.reset_config(cx));
-        };
-        let close_entity = cx.entity();
-        let on_close = move |_: &mut Window, cx: &mut App| {
-            close_entity.update(cx, |view, cx| {
-                view.config_open = false;
-                cx.notify();
-            });
-        };
-        analyzer_config_popover(
-            popover_id,
-            title,
-            reset_id,
-            reset_label,
-            on_reset,
-            on_close,
-            rows,
-            &theme,
-            cx,
-        )
+        let toggle_entity = cx.entity();
+
+        let mut popover =
+            BlockSettingsPopover::new(popover_id, trigger_id, title.clone(), title, theme)
+                .open(self.config_open)
+                .back_label(back_label)
+                .reset(reset_id, reset_label, move |_, cx| {
+                    reset_entity.update(cx, |view, cx| view.reset_config(cx));
+                })
+                .on_open_change(move |open, _, cx| {
+                    toggle_entity.update(cx, |view, cx| {
+                        view.config_open = open;
+                        cx.notify();
+                    });
+                });
+
+        if self.config_open {
+            popover = popover.sections(self.config_sections(theme, cx));
+        }
+
+        popover.into_any_element()
     }
 
-    fn config_rows(&mut self, theme: MonoTheme, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn config_sections(
+        &mut self,
+        theme: MonoTheme,
+        cx: &mut Context<Self>,
+    ) -> Vec<BlockSettingsSection> {
         let tab_id = self.tab_id.clone();
         let entity = cx.entity();
-        let mut rows = Vec::new();
 
-        let palette_options = vec![
-            option(
-                &tab_id,
-                "palette",
-                "monochrome",
-                self.host.t("peakMeter.palette.monochrome", cx),
-                MeterPaletteChoice::Monochrome,
-                self.state.palette,
-            ),
-            option(
-                &tab_id,
-                "palette",
-                "classic",
-                self.host.t("peakMeter.palette.classic", cx),
-                MeterPaletteChoice::Classic,
-                self.state.palette,
-            ),
-            option(
-                &tab_id,
-                "palette",
-                "darkscope",
-                self.host.t("peakMeter.palette.darkScope", cx),
-                MeterPaletteChoice::DarkScope,
-                self.state.palette,
-            ),
-        ];
-        let apply = update_with(&entity, |view, value, cx| {
-            view.update_state(cx, |state| state.palette = value);
-        });
-        let control = select_control(
+        // Section 1: Display
+        let palette_row = BlockSettingsRow::drill(
             trigger_id(&tab_id, "palette"),
-            self.host.t(palette_key(self.state.palette), cx),
-            palette_options,
-            theme,
-            cx,
-            apply,
-        );
-        rows.push(config_row(
+            "palette",
             self.host.t("peakMeter.config.palette", cx),
-            control,
-            &theme,
-            cx,
-        ));
-
-        let tap_options = vec![
-            option(
-                &tab_id,
-                "tap",
-                "prefader",
-                self.host.t("peakMeter.tap.preFader", cx),
-                TapPoint::PreFader,
-                self.state.tap_point,
-            ),
-            option(
-                &tab_id,
-                "tap",
-                "postfader",
-                self.host.t("peakMeter.tap.postFader", cx),
-                TapPoint::PostFader,
-                self.state.tap_point,
-            ),
-        ];
-        let apply = update_with(&entity, |view, value, cx| {
-            view.update_state(cx, |state| state.tap_point = value);
-        });
-        let control = select_control(
-            trigger_id(&tab_id, "tap"),
-            self.host.t(tap_key(self.state.tap_point), cx),
-            tap_options,
-            theme,
-            cx,
-            apply,
-        );
-        rows.push(config_row(
-            self.host.t("peakMeter.config.tapPoint", cx),
-            control,
-            &theme,
-            cx,
-        ));
-
-        let bar_options = vec![
-            option(
-                &tab_id,
-                "bar",
-                "smooth",
-                self.host.t("peakMeter.bar.smooth", cx),
-                MeterBarStyle::Smooth,
-                self.state.bar_style,
-            ),
-            option(
-                &tab_id,
-                "bar",
-                "segmentedled",
-                self.host.t("peakMeter.bar.segmentedLed", cx),
-                MeterBarStyle::SegmentedLed,
-                self.state.bar_style,
-            ),
-        ];
-        let apply = update_with(&entity, |view, value, cx| {
-            view.update_state(cx, |state| state.bar_style = value);
-        });
-        let control = select_control(
-            trigger_id(&tab_id, "bar"),
-            self.host.t(bar_key(self.state.bar_style), cx),
-            bar_options,
-            theme,
-            cx,
-            apply,
-        );
-        rows.push(config_row(
-            self.host.t("peakMeter.config.barStyle", cx),
-            control,
-            &theme,
-            cx,
-        ));
-
-        let range_options = [48, 60, 72, 90]
+            self.host.t(palette_key(self.state.palette), cx),
+            Some(meter_palette_swatch(self.state.palette, &theme)),
+            [
+                (MeterPaletteChoice::Monochrome, "monochrome"),
+                (MeterPaletteChoice::Classic, "classic"),
+                (MeterPaletteChoice::DarkScope, "darkscope"),
+            ]
             .into_iter()
-            .map(|range| {
-                let db = range.to_string();
-                (
-                    option_id(&tab_id, "range", &db),
-                    self.host
-                        .t_args("peakMeter.range.value", &[("db", &db)], cx),
-                    range,
-                    self.state.range_db == range,
+            .map(|(choice, slug)| {
+                let entity = entity.clone();
+                BlockSettingsOption::new(
+                    option_id(&tab_id, "palette", slug),
+                    self.host.t(palette_key(choice), cx),
+                    self.state.palette == choice,
+                    move |_, cx| {
+                        entity.update(cx, |view, cx| {
+                            view.update_state(cx, |state| state.palette = choice);
+                        });
+                    },
+                )
+                .swatch(Some(meter_palette_swatch(choice, &theme)))
+            })
+            .collect(),
+        );
+
+        let bar_choices = [
+            (MeterBarStyle::Smooth, "smooth"),
+            (MeterBarStyle::SegmentedLed, "segmentedled"),
+        ];
+        let bar_idx = bar_choices
+            .iter()
+            .position(|(v, _)| *v == self.state.bar_style)
+            .unwrap_or(0);
+        let bar_entity = entity.clone();
+        let bar_row = BlockSettingsRow::segmented(
+            trigger_id(&tab_id, "bar"),
+            self.host.t("peakMeter.config.barStyle", cx),
+            bar_choices
+                .iter()
+                .map(|(value, slug)| {
+                    BlockSettingsSegment::new(
+                        option_id(&tab_id, "bar", slug),
+                        self.host.t(bar_key(*value), cx),
+                    )
+                })
+                .collect(),
+            bar_idx,
+            move |ix, _, cx| {
+                if let Some((value, _)) = bar_choices.get(ix).copied() {
+                    bar_entity.update(cx, |view, cx| {
+                        view.update_state(cx, |state| state.bar_style = value);
+                    });
+                }
+            },
+        );
+
+        let orientation_row = BlockSettingsRow::drill(
+            trigger_id(&tab_id, "orientation"),
+            "orientation",
+            self.host.t("peakMeter.config.orientation", cx),
+            self.host.t(orientation_key(self.state.orientation), cx),
+            None,
+            [
+                (MeterOrientation::Auto, "auto"),
+                (MeterOrientation::Vertical, "vertical"),
+                (MeterOrientation::Horizontal, "horizontal"),
+            ]
+            .into_iter()
+            .map(|(value, slug)| {
+                let entity = entity.clone();
+                BlockSettingsOption::new(
+                    option_id(&tab_id, "orientation", slug),
+                    self.host.t(orientation_key(value), cx),
+                    self.state.orientation == value,
+                    move |_, cx| {
+                        entity.update(cx, |view, cx| {
+                            view.update_state(cx, |state| state.orientation = value);
+                        });
+                    },
                 )
             })
-            .collect();
-        let apply = update_with(&entity, |view, value, cx| {
-            view.update_state(cx, |state| state.range_db = value);
-        });
-        let range_label = self.host.t_args(
-            "peakMeter.range.value",
-            &[("db", &self.state.range_db.to_string())],
-            cx,
+            .collect(),
         );
-        let control = select_control(
-            trigger_id(&tab_id, "range"),
-            range_label,
-            range_options,
-            theme,
-            cx,
-            apply,
-        );
-        rows.push(config_row(
-            self.host.t("peakMeter.config.range", cx),
-            control,
-            &theme,
-            cx,
-        ));
 
-        let channel_options = vec![
-            option(
-                &tab_id,
-                "channel",
-                "all",
-                self.host.t("peakMeter.channel.all", cx),
-                ChannelMode::All,
-                self.state.channel_mode,
-            ),
-            option(
-                &tab_id,
-                "channel",
-                "stereolr",
-                self.host.t("peakMeter.channel.stereoLr", cx),
-                ChannelMode::StereoLr,
-                self.state.channel_mode,
-            ),
-            option(
-                &tab_id,
-                "channel",
-                "monomix",
-                self.host.t("peakMeter.channel.monoMix", cx),
-                ChannelMode::MonoMix,
-                self.state.channel_mode,
-            ),
-            option(
-                &tab_id,
-                "channel",
-                "midside",
-                self.host.t("peakMeter.channel.midSide", cx),
-                ChannelMode::MidSide,
-                self.state.channel_mode,
-            ),
-        ];
-        let apply = update_with(&entity, |view, value, cx| {
-            view.update_state(cx, |state| state.channel_mode = value);
-        });
-        let control = select_control(
-            trigger_id(&tab_id, "channel"),
-            self.host.t(channel_key(self.state.channel_mode), cx),
-            channel_options,
-            theme,
-            cx,
-            apply,
-        );
-        rows.push(config_row(
-            self.host.t("peakMeter.config.channelMode", cx),
-            control,
-            &theme,
-            cx,
-        ));
-
-        let hold_options = vec![
-            option(
-                &tab_id,
-                "hold",
-                "off",
-                self.host.t("peakMeter.hold.off", cx),
-                PeakHoldMode::Off,
-                self.state.peak_hold,
-            ),
-            option(
-                &tab_id,
-                "hold",
-                "hold1_5s",
-                self.host.t("peakMeter.hold.hold1_5s", cx),
-                PeakHoldMode::Hold1_5s,
-                self.state.peak_hold,
-            ),
-            option(
-                &tab_id,
-                "hold",
-                "hold3s",
-                self.host.t("peakMeter.hold.hold3s", cx),
-                PeakHoldMode::Hold3s,
-                self.state.peak_hold,
-            ),
-            option(
-                &tab_id,
-                "hold",
-                "infinite",
-                self.host.t("peakMeter.hold.infinite", cx),
-                PeakHoldMode::Infinite,
-                self.state.peak_hold,
-            ),
-        ];
-        let apply = update_with(&entity, |view, value, cx| {
-            view.update_state(cx, |state| state.peak_hold = value);
-        });
-        let control = select_control(
-            trigger_id(&tab_id, "hold"),
-            self.host.t(hold_key(self.state.peak_hold), cx),
-            hold_options,
-            theme,
-            cx,
-            apply,
-        );
-        rows.push(config_row(
-            self.host.t("peakMeter.config.peakHold", cx),
-            control,
-            &theme,
-            cx,
-        ));
-
-        let falloff_options = vec![
-            option(
-                &tab_id,
-                "falloff",
-                "fast",
-                self.host.t("peakMeter.falloff.fast", cx),
-                FalloffSpeed::Fast,
-                self.state.falloff,
-            ),
-            option(
-                &tab_id,
-                "falloff",
-                "medium",
-                self.host.t("peakMeter.falloff.medium", cx),
-                FalloffSpeed::Medium,
-                self.state.falloff,
-            ),
-            option(
-                &tab_id,
-                "falloff",
-                "slow",
-                self.host.t("peakMeter.falloff.slow", cx),
-                FalloffSpeed::Slow,
-                self.state.falloff,
-            ),
-        ];
-        let apply = update_with(&entity, |view, value, cx| {
-            view.update_state(cx, |state| state.falloff = value);
-        });
-        let control = select_control(
-            trigger_id(&tab_id, "falloff"),
-            self.host.t(falloff_key(self.state.falloff), cx),
-            falloff_options,
-            theme,
-            cx,
-            apply,
-        );
-        rows.push(config_row(
-            self.host.t("peakMeter.config.falloff", cx),
-            control,
-            &theme,
-            cx,
-        ));
-
-        let orientation_options = vec![
-            option(
-                &tab_id,
-                "orientation",
-                "auto",
-                self.host.t("peakMeter.orientation.auto", cx),
-                MeterOrientation::Auto,
-                self.state.orientation,
-            ),
-            option(
-                &tab_id,
-                "orientation",
-                "vertical",
-                self.host.t("peakMeter.orientation.vertical", cx),
-                MeterOrientation::Vertical,
-                self.state.orientation,
-            ),
-            option(
-                &tab_id,
-                "orientation",
-                "horizontal",
-                self.host.t("peakMeter.orientation.horizontal", cx),
-                MeterOrientation::Horizontal,
-                self.state.orientation,
-            ),
-        ];
-        let apply = update_with(&entity, |view, value, cx| {
-            view.update_state(cx, |state| state.orientation = value);
-        });
-        let control = select_control(
-            trigger_id(&tab_id, "orientation"),
-            self.host.t(orientation_key(self.state.orientation), cx),
-            orientation_options,
-            theme,
-            cx,
-            apply,
-        );
-        rows.push(config_row(
-            self.host.t("peakMeter.config.orientation", cx),
-            control,
-            &theme,
-            cx,
-        ));
-
-        let rms_label = self.host.t("peakMeter.config.showRms", cx);
         let rms_entity = entity.clone();
-        let rms = MonoSwitch::new(
-            SharedString::from(format!("{}-opt-showrms", base_id(&tab_id))),
-            theme,
-        )
-        .small()
-        .checked(self.state.show_rms)
-        .accessibility_label(rms_label.clone())
-        .cursor_pointer()
-        .on_change(move |checked, _, cx| {
-            let checked = *checked;
-            rms_entity.update(cx, |view, cx| {
-                view.update_state(cx, |state| state.show_rms = checked);
-            });
-        });
-        rows.push(config_row(rms_label, rms, &theme, cx));
+        let rms_row = BlockSettingsRow::switch(
+            format!("{}-opt-showrms", base_id(&tab_id)),
+            self.host.t("peakMeter.config.showRms", cx),
+            self.state.show_rms,
+            move |checked, _, cx| {
+                rms_entity.update(cx, |view, cx| {
+                    view.update_state(cx, |state| state.show_rms = checked);
+                });
+            },
+        );
 
-        let ticks_label = self.host.t("peakMeter.config.showTicks", cx);
-        let ticks_entity = entity;
-        let ticks = MonoSwitch::new(
-            SharedString::from(format!("{}-opt-showticks", base_id(&tab_id))),
-            theme,
-        )
-        .small()
-        .checked(self.state.show_ticks)
-        .accessibility_label(ticks_label.clone())
-        .cursor_pointer()
-        .on_change(move |checked, _, cx| {
-            let checked = *checked;
-            ticks_entity.update(cx, |view, cx| {
-                view.update_state(cx, |state| state.show_ticks = checked);
-            });
-        });
-        rows.push(config_row(ticks_label, ticks, &theme, cx));
+        let ticks_entity = entity.clone();
+        let ticks_row = BlockSettingsRow::switch(
+            format!("{}-opt-showticks", base_id(&tab_id)),
+            self.host.t("peakMeter.config.showTicks", cx),
+            self.state.show_ticks,
+            move |checked, _, cx| {
+                ticks_entity.update(cx, |view, cx| {
+                    view.update_state(cx, |state| state.show_ticks = checked);
+                });
+            },
+        );
 
-        rows
+        let display_section =
+            BlockSettingsSection::titled(self.host.t("peakMeter.config.sectionDisplay", cx))
+                .row(palette_row)
+                .row(bar_row)
+                .row(orientation_row)
+                .row(rms_row)
+                .row(ticks_row);
+
+        // Section 2: Metering
+        let tap_choices = [
+            (TapPoint::PreFader, "prefader"),
+            (TapPoint::PostFader, "postfader"),
+        ];
+        let tap_idx = tap_choices
+            .iter()
+            .position(|(v, _)| *v == self.state.tap_point)
+            .unwrap_or(0);
+        let tap_entity = entity.clone();
+        let tap_row = BlockSettingsRow::segmented(
+            trigger_id(&tab_id, "tap"),
+            self.host.t("peakMeter.config.tapPoint", cx),
+            tap_choices
+                .iter()
+                .map(|(value, slug)| {
+                    BlockSettingsSegment::new(
+                        option_id(&tab_id, "tap", slug),
+                        self.host.t(tap_key(*value), cx),
+                    )
+                })
+                .collect(),
+            tap_idx,
+            move |ix, _, cx| {
+                if let Some((value, _)) = tap_choices.get(ix).copied() {
+                    tap_entity.update(cx, |view, cx| {
+                        view.update_state(cx, |state| state.tap_point = value);
+                    });
+                }
+            },
+        );
+
+        let channel_row = BlockSettingsRow::drill(
+            trigger_id(&tab_id, "channel"),
+            "channel",
+            self.host.t("peakMeter.config.channelMode", cx),
+            self.host.t(channel_key(self.state.channel_mode), cx),
+            None,
+            [
+                (ChannelMode::All, "all"),
+                (ChannelMode::StereoLr, "stereolr"),
+                (ChannelMode::MonoMix, "monomix"),
+                (ChannelMode::MidSide, "midside"),
+            ]
+            .into_iter()
+            .map(|(value, slug)| {
+                let entity = entity.clone();
+                BlockSettingsOption::new(
+                    option_id(&tab_id, "channel", slug),
+                    self.host.t(channel_key(value), cx),
+                    self.state.channel_mode == value,
+                    move |_, cx| {
+                        entity.update(cx, |view, cx| {
+                            view.update_state(cx, |state| state.channel_mode = value);
+                        });
+                    },
+                )
+            })
+            .collect(),
+        );
+
+        let range_choices = [48, 60, 72, 90];
+        let range_idx = range_choices
+            .iter()
+            .position(|v| *v == self.state.range_db)
+            .unwrap_or(1);
+        let range_entity = entity.clone();
+        let range_row = BlockSettingsRow::segmented_inline(
+            trigger_id(&tab_id, "range"),
+            self.host.t("peakMeter.config.range", cx),
+            range_choices
+                .iter()
+                .map(|range| {
+                    let db = range.to_string();
+                    BlockSettingsSegment::new(
+                        option_id(&tab_id, "range", &db),
+                        self.host
+                            .t_args("peakMeter.range.value", &[("db", &db)], cx),
+                    )
+                })
+                .collect(),
+            range_idx,
+            move |ix, _, cx| {
+                if let Some(&range) = range_choices.get(ix) {
+                    range_entity.update(cx, |view, cx| {
+                        view.update_state(cx, |state| state.range_db = range);
+                    });
+                }
+            },
+        );
+
+        let hold_row = BlockSettingsRow::drill(
+            trigger_id(&tab_id, "hold"),
+            "hold",
+            self.host.t("peakMeter.config.peakHold", cx),
+            self.host.t(hold_key(self.state.peak_hold), cx),
+            None,
+            [
+                (PeakHoldMode::Off, "off"),
+                (PeakHoldMode::Hold1_5s, "hold1_5s"),
+                (PeakHoldMode::Hold3s, "hold3s"),
+                (PeakHoldMode::Infinite, "infinite"),
+            ]
+            .into_iter()
+            .map(|(value, slug)| {
+                let entity = entity.clone();
+                BlockSettingsOption::new(
+                    option_id(&tab_id, "hold", slug),
+                    self.host.t(hold_key(value), cx),
+                    self.state.peak_hold == value,
+                    move |_, cx| {
+                        entity.update(cx, |view, cx| {
+                            view.update_state(cx, |state| state.peak_hold = value);
+                        });
+                    },
+                )
+            })
+            .collect(),
+        );
+
+        let falloff_choices = [
+            (FalloffSpeed::Fast, "fast"),
+            (FalloffSpeed::Medium, "medium"),
+            (FalloffSpeed::Slow, "slow"),
+        ];
+        let falloff_idx = falloff_choices
+            .iter()
+            .position(|(v, _)| *v == self.state.falloff)
+            .unwrap_or(1);
+        let falloff_entity = entity.clone();
+        let falloff_row = BlockSettingsRow::segmented(
+            trigger_id(&tab_id, "falloff"),
+            self.host.t("peakMeter.config.falloff", cx),
+            falloff_choices
+                .iter()
+                .map(|(value, slug)| {
+                    BlockSettingsSegment::new(
+                        option_id(&tab_id, "falloff", slug),
+                        self.host.t(falloff_key(*value), cx),
+                    )
+                })
+                .collect(),
+            falloff_idx,
+            move |ix, _, cx| {
+                if let Some((value, _)) = falloff_choices.get(ix).copied() {
+                    falloff_entity.update(cx, |view, cx| {
+                        view.update_state(cx, |state| state.falloff = value);
+                    });
+                }
+            },
+        );
+
+        let latch_row = BlockSettingsRow::drill(
+            trigger_id(&tab_id, "latchreset"),
+            "latchreset",
+            self.host.t("peakMeter.config.latchReset", cx),
+            self.host.t(latch_reset_key(self.state.latch_reset), cx),
+            None,
+            [
+                (LatchResetMode::OnTrackChange, "ontrackchange"),
+                (LatchResetMode::Manual, "manual"),
+            ]
+            .into_iter()
+            .map(|(value, slug)| {
+                let entity = entity.clone();
+                BlockSettingsOption::new(
+                    option_id(&tab_id, "latchreset", slug),
+                    self.host.t(latch_reset_key(value), cx),
+                    self.state.latch_reset == value,
+                    move |_, cx| {
+                        entity.update(cx, |view, cx| {
+                            view.update_state(cx, |state| state.latch_reset = value);
+                        });
+                    },
+                )
+            })
+            .collect(),
+        );
+
+        let metering_section =
+            BlockSettingsSection::titled(self.host.t("peakMeter.config.sectionMetering", cx))
+                .row(tap_row)
+                .row(channel_row)
+                .row(range_row)
+                .row(hold_row)
+                .row(falloff_row)
+                .row(latch_row);
+
+        vec![display_section, metering_section]
     }
 }
 
@@ -730,7 +720,7 @@ impl Render for PeakMeterView {
             .as_secs_f32()
             .clamp(MIN_TICK_SECS, MAX_TICK_SECS);
         self.last_tick = now;
-        let keep_animating = self.advance(dt);
+        let keep_animating = self.animation_step(dt);
         schedule_realtime_frame(keep_animating, window);
         let theme = self.host.services().theme(cx);
         self.view(theme, cx)
@@ -741,22 +731,43 @@ impl Render for PeakMeterView {
 impl PeakMeterView {
     /// Deterministically run one tap read + ballistics step, ignoring the wall clock.
     pub fn step_for_test(&mut self, dt_secs: f32, cx: &mut Context<Self>) -> bool {
-        let keep = self.advance(dt_secs.clamp(MIN_TICK_SECS, MAX_TICK_SECS));
+        let keep = self.animation_step(dt_secs.clamp(MIN_TICK_SECS, MAX_TICK_SECS));
         self.last_tick = Instant::now();
         cx.notify();
         keep
+    }
+
+    pub fn channels_for_test(&self) -> &[rv_audio::analysis::PeakChannelState] {
+        self.engine.channels()
     }
 
     pub fn is_clipped(&self) -> bool {
         self.engine.channels().iter().any(|channel| channel.clipped)
     }
 
-    pub fn state_snapshot(&self, _cx: &App) -> PeakMeterState {
+    pub fn state_snapshot(&self, _cx: &gpui_kit::App) -> PeakMeterState {
         self.state.clone()
     }
 
     pub fn lane_labels_for_test(&self) -> Vec<&'static str> {
         self.lane_labels()
+    }
+}
+
+fn format_db_into(out: &mut String, db: f32) {
+    use std::fmt::Write as _;
+    if !db.is_finite() || db <= -119.5 {
+        out.push_str("-∞");
+    } else {
+        let _ = write!(out, "{db:.1}");
+    }
+}
+
+fn format_db_badge(db: f32) -> String {
+    if !db.is_finite() || db <= -119.5 {
+        "-∞ dB".to_owned()
+    } else {
+        format!("{db:.1} dB")
     }
 }
 
@@ -770,47 +781,6 @@ fn option_id(tab_id: &str, group: &str, value: &str) -> String {
 
 fn trigger_id(tab_id: &str, group: &str) -> String {
     format!("{}-opt-{group}-trigger", base_id(tab_id))
-}
-
-fn option<T: Copy + PartialEq + 'static>(
-    tab_id: &str,
-    group: &str,
-    value: &str,
-    label: String,
-    candidate: T,
-    current: T,
-) -> (String, String, T, bool) {
-    (
-        option_id(tab_id, group, value),
-        label,
-        candidate,
-        candidate == current,
-    )
-}
-
-fn update_with<T: Copy + 'static>(
-    entity: &gpui_kit::Entity<PeakMeterView>,
-    apply: impl Fn(&mut PeakMeterView, T, &mut Context<PeakMeterView>) + 'static,
-) -> impl Fn(T, &mut App) + 'static {
-    let entity = entity.clone();
-    move |value, cx: &mut App| {
-        entity.update(cx, |view, cx| apply(view, value, cx));
-    }
-}
-
-fn select_control<T: Copy + 'static>(
-    trigger: String,
-    current_label: String,
-    options: Vec<(String, String, T, bool)>,
-    theme: MonoTheme,
-    cx: &App,
-    apply: impl Fn(T, &mut App) + 'static,
-) -> impl IntoElement {
-    let button = MonoButton::new(trigger, current_label)
-        .size(MonoButtonSize::Xs)
-        .variant(MonoButtonVariant::Secondary)
-        .build(&theme, cx);
-    compact_select_end(button, options, theme, apply)
 }
 
 fn palette_key(choice: MeterPaletteChoice) -> &'static str {
@@ -850,6 +820,13 @@ fn hold_key(mode: PeakHoldMode) -> &'static str {
         PeakHoldMode::Hold1_5s => "peakMeter.hold.hold1_5s",
         PeakHoldMode::Hold3s => "peakMeter.hold.hold3s",
         PeakHoldMode::Infinite => "peakMeter.hold.infinite",
+    }
+}
+
+fn latch_reset_key(mode: LatchResetMode) -> &'static str {
+    match mode {
+        LatchResetMode::OnTrackChange => "peakMeter.latchReset.onTrackChange",
+        LatchResetMode::Manual => "peakMeter.latchReset.manual",
     }
 }
 

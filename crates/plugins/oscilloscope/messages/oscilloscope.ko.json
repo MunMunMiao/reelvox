@@ -18,7 +18,6 @@
   "oscilloscope.config.trigger": "트리거",
   "oscilloscope.config.verticalGain": "수직 게인",
   "oscilloscope.config.viewMode": "보기",
-  "oscilloscope.idle": "재생 대기 중…",
   "oscilloscope.name": "오실로스코프",
   "oscilloscope.palette.classic": "클래식",
   "oscilloscope.palette.darkScope": "다크 스코프",
@@ -36,5 +35,7 @@
   "oscilloscope.view.xy": "X-Y",
   "oscilloscope.width.medium": "중간",
   "oscilloscope.width.thick": "두껍게",
-  "oscilloscope.width.thin": "얇게"
+  "oscilloscope.width.thin": "얇게",
+  "oscilloscope.config.sectionDisplay": "파형 표시",
+  "oscilloscope.config.sectionCapture": "캡처 및 트리거"
 }

@@ -2,6 +2,7 @@
 name = "rv-taglib"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 rust-version.workspace = true
 description = "Safe Rust bindings over the static TagLib wrapper."
@@ -15,6 +16,7 @@ cc.workspace = true
 cmake.workspace = true
 
 [dev-dependencies]
+serde_json.workspace = true
 tempfile.workspace = true
 
 [lints]

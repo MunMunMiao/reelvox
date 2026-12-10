@@ -744,3 +744,168 @@ fn cue_boundary_seek_discards_errors_from_the_stopped_worker() {
     assert_eq!(snapshot.error_message, None);
     assert_eq!(*lock_mutex(&engine.stream_error), None);
 }
+
+#[test]
+fn stop_and_fail_close_tap_stream_and_clear_history() {
+    use crate::{AudioTapSnapshot, TapPoint, TapStreamState};
+
+    let dir = tempfile::tempdir().unwrap();
+    let wav = dir.path().join("tap.wav");
+    write_sine(&wav, 2.0);
+    let source = source_for(&wav, 1, 2.0);
+    let missing = source_for(&dir.path().join("missing.wav"), 2, 2.0);
+    let player = headless_player();
+    let tap = player.audio_tap();
+    assert_eq!(tap.stream_state(), TapStreamState::Closed);
+    let _lease = tap.subscribe();
+    let (mut engine, mut device) = manual_engine(&player);
+    let mut snap = AudioTapSnapshot::default();
+
+    for fail in [false, true] {
+        assert!(engine.start_playback(&source, PlaybackStart::LoadAt(0.0), true, false));
+        device.render(&mut [0.0; 128]);
+        tap.read_snapshot(TapPoint::PreFader, 64, &mut snap);
+        assert_eq!(snap.stream_state, TapStreamState::Active);
+        assert!(!snap.samples.is_empty());
+        let before = (snap.voice_id, snap.generation, snap.seq);
+        device.render(&mut [0.0; 128]); // Leave a block unread.
+        if fail {
+            assert!(!engine.start_playback(&missing, PlaybackStart::LoadAt(0.0), true, false));
+            assert_eq!(player.state().status, PlayerStatus::Error);
+        } else {
+            engine.stop();
+            assert_eq!(player.state().status, PlayerStatus::Idle);
+        }
+        tap.read_snapshot(TapPoint::PreFader, 64, &mut snap);
+        assert_eq!(snap.stream_state, TapStreamState::Closed);
+        assert!(snap.samples.is_empty());
+        assert_eq!((snap.channels, snap.sample_rate), (0, 0));
+        assert_ne!(snap.voice_id, before.0);
+        assert_ne!(snap.generation, before.1);
+        assert!(snap.seq > before.2);
+        device.render(&mut [0.0; 128]);
+        assert_eq!(tap.stream_state(), TapStreamState::Closed);
+    }
+}
+
+#[test]
+fn pause_with_zero_grace_immediately_sets_tap_silent() {
+    use crate::TapStreamState;
+
+    let dir = tempfile::tempdir().unwrap();
+    let wav = dir.path().join("tap.wav");
+    write_sine(&wav, 2.0);
+    let player = headless_player();
+    player
+        .shared
+        .pause_suspend_grace_ns
+        .store(0, Ordering::Release);
+    let tap = player.audio_tap();
+    let _lease = tap.subscribe();
+    let (mut engine, mut device) = manual_engine(&player);
+    assert!(engine.start_playback(
+        &source_for(&wav, 1, 2.0),
+        PlaybackStart::LoadAt(0.0),
+        true,
+        false
+    ));
+    device.render(&mut [0.0; 128]);
+    assert_eq!(tap.stream_state(), TapStreamState::Active);
+    engine.pause();
+    assert_eq!(tap.stream_state(), TapStreamState::Silent);
+    assert!(player.shared.stream_suspended.load(Ordering::Acquire));
+}
+
+#[test]
+fn seek_preserves_voice_id_on_native_and_reopen_paths_while_new_track_bumps_voice_id() {
+    use crate::{AudioTapSnapshot, TapPoint, TapStreamState};
+
+    let dir = tempfile::tempdir().unwrap();
+    let wav = dir.path().join("tap.wav");
+    write_sine(&wav, 2.0);
+    let first = source_for(&wav, 1, 2.0);
+    let second = source_for(&wav, 2, 2.0);
+    let player = headless_player();
+    let tap = player.audio_tap();
+    let _lease = tap.subscribe();
+    let (mut engine, mut device) = manual_engine(&player);
+    let read = || {
+        let mut snap = AudioTapSnapshot::default();
+        tap.read_snapshot(TapPoint::PreFader, 64, &mut snap);
+        snap
+    };
+    assert!(engine.start_playback(&first, PlaybackStart::LoadAt(0.0), true, false));
+    device.render(&mut [0.0; 128]);
+    let initial = read();
+    let control = control_of(&engine);
+
+    assert!(engine.seek(0.25));
+    assert!(Arc::ptr_eq(&control, &control_of(&engine)));
+    device.render(&mut [0.0; 128]);
+    let mut previous = read();
+    assert_eq!(previous.voice_id, initial.voice_id);
+    assert_ne!(previous.generation, initial.generation);
+
+    for (source, start, same_voice) in [
+        (&first, PlaybackStart::SeekTo(0.5), true),
+        (&first, PlaybackStart::RestartAt(0.75), true),
+        (&first, PlaybackStart::RestartAt(0.0), false),
+        (&second, PlaybackStart::LoadAt(0.0), false),
+    ] {
+        device.render(&mut [0.0; 128]); // Leave old audio unread.
+        assert!(engine.start_playback(source, start, true, false));
+        let silent = read();
+        assert_eq!(silent.stream_state, TapStreamState::Silent);
+        assert!(silent.samples.is_empty());
+        device.render(&mut [0.0; 128]);
+        let current = read();
+        assert_eq!(current.stream_state, TapStreamState::Active);
+        assert_eq!(current.voice_id == previous.voice_id, same_voice);
+        assert_ne!(current.generation, previous.generation);
+        previous = current;
+    }
+}
+
+#[test]
+fn cue_reopen_preserves_voice_and_seeking_to_end_clears_the_tap() {
+    use crate::{AudioTapSnapshot, TapPoint, TapStreamState};
+
+    crate::test_support::ffmpeg();
+    let dir = tempfile::tempdir().unwrap();
+    let wav = dir.path().join("cue.wav");
+    write_sine(&wav, 1.0);
+    let mut cue = source_for(&wav, 1, 1.0);
+    cue.cue_start_ms = Some(100);
+    cue.cue_end_ms = Some(400);
+    let player = headless_player();
+    let tap = player.audio_tap();
+    let _lease = tap.subscribe();
+    let (mut engine, mut device) = manual_engine(&player);
+    assert!(engine.start_playback(&cue, PlaybackStart::LoadAt(0.0), true, true));
+    lock_mutex(&player.shared.model).fallback = true;
+    device.render(&mut [0.0; 128]);
+    let mut snap = AudioTapSnapshot::default();
+    tap.read_snapshot(TapPoint::PreFader, 64, &mut snap);
+    assert_eq!(snap.stream_state, TapStreamState::Active);
+    let (voice, generation) = (snap.voice_id, snap.generation);
+    let control = control_of(&engine);
+
+    assert!(engine.seek(0.15));
+    assert!(!Arc::ptr_eq(&control, &control_of(&engine)));
+    device.render(&mut [0.0; 128]);
+    tap.read_snapshot(TapPoint::PreFader, 64, &mut snap);
+    assert_eq!(snap.stream_state, TapStreamState::Active);
+    assert_eq!(snap.voice_id, voice);
+    assert_ne!(snap.generation, generation);
+
+    device.render(&mut [0.0; 128]);
+    let (generation, format) = (snap.generation, (snap.channels, snap.sample_rate));
+    assert!(engine.seek(9.0));
+    assert_eq!(player.state().status, PlayerStatus::Paused);
+    tap.read_snapshot(TapPoint::PreFader, 64, &mut snap);
+    assert_eq!(snap.stream_state, TapStreamState::Silent);
+    assert!(snap.samples.is_empty());
+    assert_eq!((snap.channels, snap.sample_rate), format);
+    assert_eq!(snap.voice_id, voice);
+    assert_ne!(snap.generation, generation);
+}

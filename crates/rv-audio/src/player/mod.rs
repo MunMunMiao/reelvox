@@ -248,6 +248,7 @@ pub fn is_native_rodio_format(
 /// How an [`AudioPlayer`] is built.
 #[derive(Debug, Clone, Default)]
 pub struct AudioPlayerConfig {
+    pub taglib: Option<Arc<dyn rv_taglib::TaglibExecutor>>,
     /// Drive a silent real-time clock instead of opening the default output device.
     pub headless: bool,
     /// The `ffmpeg` sidecar for formats `rodio` cannot decode and for CUE slices. `rv-app`
@@ -257,6 +258,7 @@ pub struct AudioPlayerConfig {
 }
 
 struct Shared {
+    taglib: Arc<dyn rv_taglib::TaglibExecutor>,
     model: Mutex<PlayerModel>,
     generation: AtomicU64,
     watch: watch::Sender<PlayerStateSnapshot>,
@@ -387,6 +389,9 @@ impl AudioPlayer {
             replay_gain_cache: Mutex::new(None),
             playback_cache: Mutex::default(),
             ffmpeg_path: config.ffmpeg_path,
+            taglib: config
+                .taglib
+                .unwrap_or_else(crate::taglib_exec::in_process_taglib_executor),
             telemetry: PlayerTelemetry::default(),
             cmd_tx: cmd_tx.clone(),
             pause_suspend_grace_ns: AtomicU64::new(DEFAULT_PAUSE_SUSPEND_GRACE.as_nanos() as u64),

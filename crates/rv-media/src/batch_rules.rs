@@ -15,11 +15,12 @@ use rv_core::{
     BatchRule, CaseMode, CoverEdit, EditBatchDiffItem, EditSource, FieldAction, TrackDetail,
     TrackEditPlan, is_ecmascript_whitespace,
 };
+use rv_taglib::TaglibExecutor;
 
 use crate::js_regex;
 use crate::metadata_edit::{
-    ApplyEditsRequest, EditError, EditErrorCode, apply_track_edits, diff_property_maps,
-    edited_title, normalize_tag_key,
+    ApplyEditsRequest, EditError, EditErrorCode, apply_track_edits_with_progress,
+    diff_property_maps, edited_title, normalize_tag_key,
 };
 use crate::scope::{ScopeError, load_tracks_in_worklist};
 use crate::support::{parse_js_int, split_js_whitespace};
@@ -157,6 +158,17 @@ pub async fn apply_batch_edit(
     data_dir: &Path,
     request: &BatchEditRequest,
 ) -> Result<ApplyEditsResult, EditError> {
+    apply_batch_edit_with_progress(handle, data_dir, request, None, None).await
+}
+
+/// Evaluates batch rules and reports progress as the resulting edits are applied.
+pub async fn apply_batch_edit_with_progress(
+    handle: &LibraryDatabase,
+    data_dir: &Path,
+    request: &BatchEditRequest,
+    on_progress: Option<Arc<dyn Fn(usize, usize) + Send + Sync>>,
+    taglib: Option<Arc<dyn TaglibExecutor>>,
+) -> Result<ApplyEditsResult, EditError> {
     let cover_is_change = request
         .cover
         .as_ref()
@@ -209,14 +221,16 @@ pub async fn apply_batch_edit(
         .clone()
         .filter(|summary| !summary.trim_matches(is_ecmascript_whitespace).is_empty())
         .unwrap_or_default();
-    apply_track_edits(
+    apply_track_edits_with_progress(
         handle,
         &ApplyEditsRequest {
+            taglib,
             source: EditSource::UiBatch,
             summary,
             data_dir: data_dir.to_path_buf(),
             edits,
         },
+        on_progress,
     )
     .await
 }

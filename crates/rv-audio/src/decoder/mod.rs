@@ -45,12 +45,15 @@ pub fn decoder_telemetry() -> DecoderTelemetry {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum AudioDecodeErrorCode {
     Io,
     Decode,
     Cancelled,
     InvalidInput,
+    Crashed,
+    Timeout,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]

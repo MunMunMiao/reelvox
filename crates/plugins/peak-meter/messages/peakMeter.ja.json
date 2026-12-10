@@ -12,6 +12,7 @@
   "peakMeter.config.barStyle": "バースタイル",
   "peakMeter.config.channelMode": "チャンネル",
   "peakMeter.config.falloff": "減衰速度",
+  "peakMeter.config.latchReset": "保持リセット",
   "peakMeter.config.orientation": "方向",
   "peakMeter.config.palette": "パレット",
   "peakMeter.config.peakHold": "ピークホールド",
@@ -28,6 +29,8 @@
   "peakMeter.hold.hold3s": "3 秒ホールド",
   "peakMeter.hold.infinite": "無限",
   "peakMeter.hold.off": "オフ",
+  "peakMeter.latchReset.manual": "手動のみ",
+  "peakMeter.latchReset.onTrackChange": "切替・停止時",
   "peakMeter.name": "ピークメーター",
   "peakMeter.orientation.auto": "自動",
   "peakMeter.orientation.horizontal": "水平",
@@ -36,7 +39,8 @@
   "peakMeter.palette.darkScope": "ダークスコープ",
   "peakMeter.palette.monochrome": "モノクロ",
   "peakMeter.range.value": "{db} dB",
-  "peakMeter.readout.idle": "再生を待機中…",
   "peakMeter.tap.postFader": "フェーダー後",
-  "peakMeter.tap.preFader": "フェーダー前"
+  "peakMeter.tap.preFader": "フェーダー前",
+  "peakMeter.config.sectionDisplay": "表示",
+  "peakMeter.config.sectionMetering": "メータリング"
 }

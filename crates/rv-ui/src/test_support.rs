@@ -1,6 +1,5 @@
 //! Headless workbench fixtures shared by unit tests and plugin integration tests.
 
-use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -10,17 +9,19 @@ use std::time::{Duration, Instant};
 use futures::channel::oneshot;
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{
-    AnyView, AnyWindowHandle, App, AppContext, Background, Bounds, Entity, Global, Pixels, Point,
-    SharedString, Size, TestAppContext, Window, WindowBounds, WindowOptions, px, size,
+    AnyView, AnyWindowHandle, App, AppContext, Background, Bounds, Entity, Global, ParentElement,
+    Pixels, Point, SharedString, Size, Styled, TestAppContext, Window, WindowBounds, WindowOptions,
+    px, size,
 };
 use rv_app::{AppService, AppServiceConfig};
-use rv_core::{AddPathsParams, CreateWorklistParams, DockZoneId};
+use rv_core::{AddPathsParams, CreateWorklistParams, SettingsPatch, WorkspaceState};
 use rv_db::NewTrack;
 use rv_plugin_api::{Invocation, PluginHost};
 use rv_ui_kit::theme;
 
+pub use crate::canvas::TabDiscardPolicy;
 use crate::plugins::PluginRegistry;
-use crate::{AppRootView, WorkbenchState, actions, dock::DockZoneView};
+use crate::{AppRootView, WorkbenchState, actions};
 
 /// Ceiling for UI waits that depend on work outside the virtual scheduler.
 pub const UI_WAIT: Duration = Duration::from_secs(30);
@@ -64,27 +65,48 @@ pub fn boot(cx: &mut TestAppContext) -> Boot {
     boot_with(cx, BootOptions::default())
 }
 
-pub fn boot_with(cx: &mut TestAppContext, options: BootOptions) -> Boot {
-    let state = boot_state(cx, options.start_bridges, |_| {});
+/// Initialize a first-run workbench with no persisted workspace (`has_persisted_workspace == false`)
+/// so the window boots directly into [`crate::state::ShellRoute::Welcome`].
+pub fn boot_first_run(cx: &mut TestAppContext) -> Boot {
+    let state = boot_first_run_state(cx, true, |_| {});
     cx.update(|cx| {
+        crate::app::close_auxiliary_windows(cx);
         actions::install_workbench(&state, cx);
         actions::register_app_actions(cx);
         actions::bind_global_keys(cx);
-        let (window, view) =
-            gpui_kit::open_window(window_options(options.size), cx, |window, cx| {
-                cx.new(|cx| AppRootView::new(state.clone(), window, cx))
-            })
-            .expect("workbench window");
-        Boot {
-            window,
-            view,
-            state,
-        }
-    })
+    });
+    let (window, view) =
+        rv_ui_kit::test_support::open_test_window(cx, Some(DEFAULT_SIZE), |window, cx| {
+            cx.new(|cx| AppRootView::new(state.clone(), window, cx))
+        });
+    Boot {
+        window,
+        view,
+        state,
+    }
 }
 
-/// Initialize a workbench and its in-memory services without opening a window.
-pub fn boot_state(
+pub fn boot_with(cx: &mut TestAppContext, options: BootOptions) -> Boot {
+    let state = boot_state(cx, options.start_bridges, |_| {});
+    cx.update(|cx| {
+        crate::app::close_auxiliary_windows(cx);
+        actions::install_workbench(&state, cx);
+        actions::register_app_actions(cx);
+        actions::bind_global_keys(cx);
+    });
+    let (window, view) =
+        rv_ui_kit::test_support::open_test_window(cx, Some(options.size), |window, cx| {
+            cx.new(|cx| AppRootView::new(state.clone(), window, cx))
+        });
+    Boot {
+        window,
+        view,
+        state,
+    }
+}
+
+/// Initialize an unseeded first-run [`WorkbenchState`] without writing `settings.workspace`.
+pub fn boot_first_run_state(
     cx: &mut TestAppContext,
     start_bridges: bool,
     configure: impl FnOnce(&mut AppServiceConfig),
@@ -95,13 +117,61 @@ pub fn boot_state(
     let app = Arc::new(AppService::open(config).expect("app service"));
     cx.update(|cx| {
         gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
         crate::init_devtools(cx);
         let state = cx.new(|cx| WorkbenchState::new_with_library_loading(app, runtime, true, cx));
         state.update(cx, |state, cx| {
             if start_bridges {
                 state.start_bridges(cx);
             }
-            theme::apply_theme_to_gpui(state.settings().theme, state.locale(), false, cx);
+            theme::apply_theme_to_gpui(
+                state.color_theme(),
+                state.settings().theme,
+                state.locale(),
+                false,
+                state.ui_font_size(),
+                cx,
+            );
+        });
+        state
+    })
+}
+
+/// Initialize a workbench and its in-memory services without opening a window, pre-seeding
+/// a persisted default workspace when none was configured so tests start in Workbench mode.
+pub fn boot_state(
+    cx: &mut TestAppContext,
+    start_bridges: bool,
+    configure: impl FnOnce(&mut AppServiceConfig),
+) -> Entity<WorkbenchState> {
+    let (dir, runtime) = test_runtime(cx);
+    let mut config = AppServiceConfig::in_memory_for_testing(&dir);
+    configure(&mut config);
+    let app = Arc::new(AppService::open(config).expect("app service"));
+    if app.initial_settings().is_ok_and(|(_, has_ws)| !has_ws) {
+        app.set_settings(SettingsPatch {
+            workspace: Some(Some(WorkspaceState::default())),
+            ..SettingsPatch::default()
+        })
+        .expect("seed default test workspace");
+    }
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+        crate::init_devtools(cx);
+        let state = cx.new(|cx| WorkbenchState::new_with_library_loading(app, runtime, true, cx));
+        state.update(cx, |state, cx| {
+            if start_bridges {
+                state.start_bridges(cx);
+            }
+            theme::apply_theme_to_gpui(
+                state.color_theme(),
+                state.settings().theme,
+                state.locale(),
+                false,
+                state.ui_font_size(),
+                cx,
+            );
         });
         state
     })
@@ -125,14 +195,16 @@ pub fn create_plugin_pane(
     cx: &mut App,
 ) -> AnyView {
     let state = state.read(cx);
-    let tab = &state.workspace().tabs[&tab_id];
-    let plugin = PluginRegistry::global(cx)
-        .get(&tab.plugin)
-        .expect("registered plugin")
+    let tab = state
+        .find_tab_record(&tab_id)
+        .expect("tab in workspace or tool window");
+    let entry = PluginRegistry::global(cx)
+        .entry(&tab.plugin)
+        .expect("registered plugin entry")
         .clone();
     let id = SharedString::from(tab_id);
     let host = state.plugin_host(Some(id.clone()));
-    plugin.create_view(id, host, window, cx)
+    entry.create_view(id, host, window, cx)
 }
 
 pub fn emit_host_event(
@@ -146,19 +218,6 @@ pub fn emit_host_event(
 
 pub fn plugin_host(state: &WorkbenchState, tab_id: Option<SharedString>) -> PluginHost {
     state.plugin_host(tab_id)
-}
-
-pub fn dock_control_id(snapshot: &WorkbenchState, zone: DockZoneId, suffix: &str) -> String {
-    if let Some(id) = &snapshot.workspace().docks.zone(zone).active_group_id {
-        format!("dock-group-{id}-{suffix}")
-    } else {
-        let zone = match zone {
-            DockZoneId::Left => "left",
-            DockZoneId::Right => "right",
-            DockZoneId::Bottom => "bottom",
-        };
-        format!("dock-{zone}-{suffix}")
-    }
 }
 
 struct TokioWake(Rc<Receiver<()>>);
@@ -511,59 +570,70 @@ pub fn track_ids(cx: &mut TestAppContext, state: &Entity<WorkbenchState>) -> Vec
     })
 }
 
+struct TestPaneHost {
+    state: Entity<WorkbenchState>,
+    tab_id: String,
+}
+
+impl gpui_kit::Render for TestPaneHost {
+    fn render(
+        &mut self,
+        window: &mut Window,
+        cx: &mut gpui_kit::Context<Self>,
+    ) -> impl gpui_kit::IntoElement {
+        let record = self.state.read(cx).find_tab_record(&self.tab_id);
+        let body =
+            record.and_then(|tab| WorkbenchState::ensure_tab_view(&self.state, &tab, window, cx));
+        gpui_kit::div().size_full().children(body)
+    }
+}
+
 pub fn open_pane<T: 'static + gpui_kit::Render>(
     cx: &mut TestAppContext,
     state: &Entity<WorkbenchState>,
     tab_id: &str,
 ) -> (gpui_kit::AnyWindowHandle, Entity<T>) {
-    let mounted = Rc::new(RefCell::new(Vec::new()));
     let pane_size = size(px(1280.), px(1400.));
-    let (window, _observer) = cx.update(|cx| {
-        let panes = mounted.clone();
-        let observer = cx.observe_new(move |_: &mut T, window, cx| {
-            // Lazily mounted dock bodies publish new entities outside a window update.
-            panes
-                .borrow_mut()
-                .push((window.map(|window| window.window_handle()), cx.entity()));
-        });
-        let workbench = state.read(cx);
-        let zone = workbench.zone_of_tab(tab_id);
-        let popout = workbench
-            .workspace()
-            .popouts
-            .values()
-            .find(|popout| {
-                popout.tab_id.as_deref() == Some(tab_id)
-                    || (zone == Some(DockZoneId::Bottom)
-                        && popout.kind == rv_core::PopoutWindowKind::BottomDock)
-            })
-            .map(|popout| popout.window_id.clone());
-        if let Some(window_id) = popout {
-            if zone == Some(DockZoneId::Bottom) {
-                state.update(cx, |state, cx| state.activate_dock_tab(tab_id, cx));
-            }
-            let window =
-                crate::app::open_popout_window(state.clone(), window_id, cx).expect("popout");
-            return (window, observer);
-        }
-        let zone = zone.expect("tab dock");
-        state.update(cx, |state, cx| state.activate_dock_tab(tab_id, cx));
-        let (window, _) = gpui_kit::open_window(
-            window_options(pane_size),
-            cx,
-            // Give the standalone test host room to exercise controls below the dock header.
-            |_, cx| cx.new(|cx| DockZoneView::new(state.clone(), zone, true, cx)),
-        )
-        .expect("dock panel");
-        (window, observer)
-    });
+    let window = if let Some(window_id) =
+        cx.read(|cx| state.read(cx).tool_window_id_for_tab(tab_id))
+    {
+        crate::app::open_tool_window_sync_for_test(cx, state.clone(), window_id, pane_size)
+            .expect("tool window")
+    } else {
+        cx.update(|cx| state.update(cx, |state, cx| state.activate_canvas_tab(tab_id, cx)));
+        let tab_owned = tab_id.to_owned();
+        let state_for_window = state.clone();
+        let (window, _) =
+            rv_ui_kit::test_support::open_test_window(cx, Some(pane_size), move |window, cx| {
+                let id = window.window_handle().window_id();
+                state_for_window.update(cx, |state, _| {
+                    state.pin_test_tab_window(tab_owned.clone(), id)
+                });
+                let weak = state_for_window.downgrade();
+                cx.on_window_closed(move |cx, closed| {
+                    if closed == id {
+                        let _ = weak.update(cx, |state, _| state.purge_window_views(closed));
+                    }
+                })
+                .detach();
+                cx.new(|_| TestPaneHost {
+                    state: state_for_window,
+                    tab_id: tab_owned,
+                })
+            });
+        window
+    };
     cx.simulate_window_resize(window, pane_size);
     render(cx, window);
-    let pane = mounted
-        .take()
-        .into_iter()
-        .find_map(|(handle, pane)| (handle.is_none_or(|handle| handle == window)).then_some(pane))
-        .expect("dock mounted the active tab");
+    let pane = cx
+        .update_window(window, |_, window, cx| {
+            let record = state.read(cx).find_tab_record(tab_id).expect("tab record");
+            WorkbenchState::ensure_tab_view(state, &record, window, cx)
+                .expect("pane host mounted the active tab")
+                .downcast::<T>()
+                .expect("requested plugin view")
+        })
+        .expect("pane window");
     (window, pane)
 }
 

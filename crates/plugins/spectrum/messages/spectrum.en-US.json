@@ -11,6 +11,7 @@
   "spectrum.config.display": "Display",
   "spectrum.config.fft": "FFT size",
   "spectrum.config.grid": "Show grid",
+  "spectrum.config.latchReset": "Peak reset",
   "spectrum.config.palette": "Palette",
   "spectrum.config.peak": "Peak hold",
   "spectrum.config.range": "Range",
@@ -24,7 +25,8 @@
   "spectrum.display.bars": "Bars",
   "spectrum.display.curve": "Curve",
   "spectrum.display.segmentedLed": "Segment LED",
-  "spectrum.idle": "Waiting for playback…",
+  "spectrum.latchReset.manual": "Manual only",
+  "spectrum.latchReset.onTrackChange": "On track change",
   "spectrum.name": "Spectrum Analyzer",
   "spectrum.palette.classic": "Classic",
   "spectrum.palette.darkScope": "Dark scope",
@@ -43,5 +45,8 @@
   "spectrum.tap.postFader": "Post-fader",
   "spectrum.tap.preFader": "Pre-fader",
   "spectrum.window.blackmanHarris": "Blackman-Harris",
-  "spectrum.window.hann": "Hann"
+  "spectrum.window.hann": "Hann",
+  "spectrum.config.sectionDisplay": "Display",
+  "spectrum.config.sectionAnalysis": "Signal & Analysis",
+  "spectrum.config.sectionBallistics": "Ballistics"
 }

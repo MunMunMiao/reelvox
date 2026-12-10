@@ -11,7 +11,8 @@ use rv_app::AppService;
 use rv_core::{AppInfo, DiagnosticSettings, LogLevel, LogsStatus, SettingsPatch};
 use rv_ui_kit::components::disclosure::Disclosure;
 use rv_ui_kit::components::{
-    BrandMark, FieldRow, MonoButton, MonoButtonSize, MonoButtonVariant, SectionHeader, ToastTone,
+    BrandMark, FieldRow, MonoButton, MonoButtonSize, MonoButtonVariant, SectionHeader, SurfaceCard,
+    ToastTone,
 };
 use rv_ui_kit::theme::{MonoTheme, tabular_font_features};
 
@@ -22,7 +23,7 @@ use rv_ui_kit::format::format_bytes;
 
 /// Tallest an expanded licence text grows before it scrolls.
 const LICENCE_TEXT_MAX_H: gpui_kit::Pixels = px(240.);
-const ABOUT_BRAND_SIZE: gpui_kit::Pixels = px(48.);
+const ABOUT_BRAND_SIZE: gpui_kit::Rems = gpui_kit::rems(48. / rv_core::REM_BASE_PX);
 
 /// Lazy about-page data. Version probes run off the GPUI thread.
 pub(super) struct AboutPane {
@@ -574,17 +575,14 @@ pub(super) fn render_rows(
             .into_any_element(),
     );
     let diagnostics_marked = mark("diagnostics");
-    let mut diagnostics = div()
+    let mut diagnostics = SurfaceCard::recessed(theme)
         .id("diagnostics")
         .px(metrics::SPACE_24)
         .py_2()
-        .rounded(px(theme.radius_md))
         .text_size(metrics::FONT_SIZE_XS)
         .text_color(theme.fg_2)
-        .when(diagnostics_marked, |this| {
-            this.bg(theme.accent_soft)
-                .border_1()
-                .border_color(theme.accent)
+        .when(diagnostics_marked, |card| {
+            card.bg(theme.accent_soft).border_override(theme.accent)
         })
         .child(text("settings.about.diagnostics.privacy"));
     if let Some(status) = export_status {
@@ -604,7 +602,7 @@ pub(super) fn render_rows(
         );
     }
     view.reveal_row(&view.scroll, "diagnostics", rows.len());
-    rows.push(diagnostics.test_support().into_any_element());
+    rows.push(diagnostics.into_any_element());
 
     view.reveal_row(&view.scroll, "licences", rows.len());
     rows.push(
@@ -629,9 +627,9 @@ fn licence_rows(
     let licenses = [
         (
             "app",
-            "Reelvox · CC0 1.0",
+            "Reelvox · MIT",
             Some("settings.about.legal.own"),
-            include_str!("../../../../CC0-1.0.txt"),
+            include_str!("../../../../LICENSE"),
         ),
         (
             "taglib",
@@ -669,6 +667,8 @@ fn licence_rows(
         .into_iter()
         .map(|(id, name, description, license)| {
             let open = view.about.open_licence == Some(id);
+            let description = description.map(&text);
+            let body_theme = *theme;
             div()
                 .flex_shrink_0()
                 .px(metrics::SPACE_24)
@@ -696,41 +696,35 @@ fn licence_rows(
                             });
                         }
                     })
-                    .when(open, |disc| {
-                        disc.content(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .children(description.map(|key| {
-                                    div()
-                                        .text_size(metrics::FONT_SIZE_XS)
-                                        .text_color(theme.fg_2)
-                                        .child(text(key))
-                                }))
-                                .child(
-                                    div()
-                                        .id(format!("about-licence-text-{id}"))
-                                        .mb_3()
-                                        .font_family(rv_ui_kit::theme::mono_font_family(cx))
-                                        .text_color(theme.fg_2)
-                                        .test_support()
-                                        .role(Role::Document)
-                                        .aria_label(name)
-                                        .max_h(LICENCE_TEXT_MAX_H)
-                                        .overflow_y_scroll()
-                                        .p_2()
-                                        .rounded(px(theme.radius_md))
-                                        .bg(theme.surface_code)
-                                        .border_1()
-                                        .border_color(theme.border)
-                                        .text_size(metrics::FONT_SIZE_XS)
-                                        .child(
-                                            SelectableText::new("about-licence-body", license)
-                                                .test_text(license),
-                                        ),
-                                ),
-                        )
+                    .content_fn(move |_, cx| {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .children(description.map(|description| {
+                                div()
+                                    .text_size(metrics::FONT_SIZE_XS)
+                                    .text_color(body_theme.fg_2)
+                                    .child(description)
+                            }))
+                            .child(
+                                SurfaceCard::code(body_theme)
+                                    .id(format!("about-licence-text-{id}"))
+                                    .mb_3()
+                                    .font_family(rv_ui_kit::theme::mono_font_family(cx))
+                                    .text_color(body_theme.fg_2)
+                                    .role(Role::Document)
+                                    .aria_label(name)
+                                    .max_h(LICENCE_TEXT_MAX_H)
+                                    .overflow_y_scroll()
+                                    .p_2()
+                                    .text_size(metrics::FONT_SIZE_XS)
+                                    .child(
+                                        SelectableText::new("about-licence-body", license)
+                                            .test_text(license),
+                                    ),
+                            )
+                            .into_any_element()
                     }),
                 )
                 .into_any_element()

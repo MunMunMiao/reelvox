@@ -54,16 +54,20 @@
   "spectrogram.header.exportPng": "تصدير PNG",
   "spectrogram.header.resetZoom": "1:1",
   "spectrogram.header.swapAb": "تبديل A/B",
+  "spectrogram.live.name": "الطيف المباشر",
   "spectrogram.loading": "جارٍ التحليل… {percent}%",
   "spectrogram.menu.inspect": "تحليل الطيف",
   "spectrogram.name": "مطياف الطيف الصوتي",
   "spectrogram.probe.compare": "{time} · {freq} · A {dbA} | B {dbB} (Δ {delta})",
-  "spectrogram.probe.idle": "مرّر المؤشر فوق المخطط لعرض الوقت والتردد والمستوى.",
   "spectrogram.probe.single": "{time} · {freq} · {db}",
   "spectrogram.tab.count": "{count} مخططات طيف",
   "spectrogram.tab.following": "♪ مطياف الطيف",
   "spectrogram.toast.exportErr": "تعذّر تصدير PNG: {error}",
   "spectrogram.toast.exportOk": "تم حفظ صورة PNG للطيف",
   "spectrogram.toast.maxTracks": "تُقارن أول {max} مقاطع",
-  "spectrogram.untitled": "بلا عنوان"
+  "spectrogram.track.name": "عارض الطيف",
+  "spectrogram.untitled": "بلا عنوان",
+  "spectrogram.config.sectionDisplay": "العرض",
+  "spectrogram.config.sectionAnalysis": "التحليل",
+  "spectrogram.config.sectionCompare": "المقارنة"
 }

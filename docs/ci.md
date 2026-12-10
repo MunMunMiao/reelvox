@@ -2,7 +2,7 @@
 
 本文件说明 `.github/workflows/` 下的四个纯 Rust GPUI 桌面工作区 GitHub Actions 工作流（`ci.yml`、`cache-warm.yml`、`ffmpeg.yml`、`bundle.yml`）、仓库级反漂移门禁 `scripts/guardrails.sh`、可选签名密钥，以及在本地 macOS 上复现 CI 检查的完整命令。
 
-> **架构基线说明**：当前工作区已完全迁移为纯 Rust（edition 2024）+ `gpui-kit` 0.11.0 桌面应用（`reelvox` 二进制位于 `crates/rv-ui`）。仓库中不再存在 `src-tauri`、Node/npm、Vite、Paraglide 或 `rv-api`；多语言目录由 `crates/rv-i18n/build.rs` 在编译期直接合并 `messages/parts/<area>.<locale>.json` 到 `$OUT_DIR`。工程规范详见根目录 [AGENTS.md](../AGENTS.md)。
+> **架构基线说明**：当前工作区已完全迁移为纯 Rust（edition 2024）+ `gpui-kit` 0.13.0 桌面应用（`reelvox` 二进制位于 `crates/rv-ui`）。仓库中不再存在 `src-tauri`、Node/npm、Vite、Paraglide 或 `rv-api`；多语言目录由 `crates/rv-i18n/build.rs` 在编译期直接合并 `messages/parts/<area>.<locale>.json` 到 `$OUT_DIR`。工程规范详见根目录 [AGENTS.md](../AGENTS.md)。
 
 这些工作流均只使用 GitHub Actions，权限最小化为只读仓库（`permissions: contents: read`），不自动创建 GitHub Release，也不自动对外发布安装包。
 
@@ -71,15 +71,16 @@ cargo build --locked -p xtask
 
 ### 3. `ffmpeg.yml`
 
-为两个桌面分发目标构建纯音频 LGPL 2.1+ sidecar（`ffmpeg` 与 `ffprobe`）：Apple Silicon macOS（`aarch64-apple-darwin`）与 Windows x64（`x86_64-pc-windows-msvc`）。
+为三个桌面分发目标构建纯音频 LGPL 2.1+ sidecar（`ffmpeg` 与 `ffprobe`）：Apple Silicon macOS（`macos-arm64`）、Windows x64（`windows-amd64`）与静态 Linux x64（`linux-amd64`）。
 
-| 目标 Triple | Runner | 构建脚本 | 产物校验 |
+| 平台目标 | Runner | 构建脚本 | 产物校验 |
 | :--- | :--- | :--- | :--- |
-| `aarch64-apple-darwin` | `macos-latest` | `scripts/build-ffmpeg/build.sh` | `scripts/build-ffmpeg/verify.sh`、`tests/check-build.sh` 与 `tests/test-verify-negative.sh`（Mach-O arm64 架构、动态库依赖、`components.env` 组件一致、LAME 解码符号剔除与编解码及负向验证） |
-| `x86_64-pc-windows-msvc` | `windows-latest` | `scripts/build-ffmpeg/build-windows.sh`（MSVC + MSYS2 `MINGW64` `path-type: inherit`，裁剪 LAME `mpglib` 并校验 `mp3lame.lib`） | `scripts/build-ffmpeg/tests/verify-windows.sh`（LGPL 策略、`components.env` 组件一致、`dumpbin` PE x64 与系统/CRT DLL 依赖校验、`SHA256SUMS` 与 8 预设编解码回环验证） |
+| `macos-arm64` | `macos-latest` | `scripts/build-ffmpeg/build-macos.sh` | `scripts/build-ffmpeg/verify.sh` 与 `tests/test-verify-negative.sh`（Mach-O arm64 架构、动态库依赖、`components.env` 组件一致、LAME 解码符号剔除与编解码及负向验证） |
+| `windows-amd64` | `windows-latest` | `scripts/build-ffmpeg/build-windows.sh`（MSVC + MSYS2 `MINGW64` `path-type: inherit`，裁剪 LAME `mpglib` 并校验 `mp3lame.lib`） | `scripts/build-ffmpeg/verify.sh`（LGPL 策略、`components.env` 组件一致、`dumpbin` PE x64 与系统/CRT DLL 依赖校验、`SHA256SUMS` 与 8 预设编解码回环验证） |
+| `linux-amd64` | `ubuntu-latest` | `scripts/build-ffmpeg/build-linux.sh`（Alpine/musl 静态 ELF，裁剪 LAME `mpglib`） | `scripts/build-ffmpeg/verify.sh`（静态 ELF / 无 `NEEDED` 依赖、`components.env` 组件一致、`SHA256SUMS` 与编解码回环验证） |
 
-- **触发条件**：`workflow_dispatch`、`scripts/build-ffmpeg/**` 变更的 `pull_request` / 默认分支 `push`，以及 `workflow_call`（供 `bundle.yml` 复用）。
-- **缓存边界**：仅缓存 `scripts/build-ffmpeg/work`（上游归档、LAME/Opus 前缀与中间编译树），缓存键绑定 `versions.env`、`components.env`、`build.sh`、`build-windows.sh` 的哈希；**严禁缓存 `scripts/build-ffmpeg/out/`**，工作流在构建前显式断言 `out/` 不存在，确保上传的 `ffmpeg-<triple>` artifact 必由当次运行生成并校验。
+- **触发条件**：`workflow_dispatch`（可选传入 `release_tag` 发布只包含 sidecar 资产与源码归档的不可变 Release）、`scripts/build-ffmpeg/**` 变更的 `pull_request` / 默认分支 `push`，以及 `workflow_call`（供 `bundle.yml` 复用）。
+- **缓存边界**：仅缓存 `scripts/build-ffmpeg/work`（上游归档、LAME/Opus 前缀与中间编译树），缓存键绑定 `versions.env`、`components.env` 及对应平台 `build-*.sh` 的哈希；**严禁缓存 `scripts/build-ffmpeg/out/`**，工作流在构建前显式断言 `out/` 不存在，确保上传的 `ffmpeg-<platform>` artifact 必由当次运行生成并校验。
 
 ---
 
@@ -89,9 +90,9 @@ cargo build --locked -p xtask
 
 | Job | Runner | 打包内容与输出 Artifact |
 | :--- | :--- | :--- |
-| `macos` (`aarch64-apple-darwin`) | `macos-latest` | `cargo build --release --locked` 生成 `target/release/reelvox`；调用 `scripts/bundle-macos.sh --release --no-build --require-sidecars` 组装 `Reelvox.app`（从 `Cargo.toml` 读取版本，含 `Contents/Resources/binaries` 与软链、`icon.icns`、`assets/skills`、`licenses/taglib`、`CC0-1.0.txt`、`PUBLIC-DOMAIN.md` 及 `scripts/build-ffmpeg` 源码要约材料，并执行 `check-bundle-resources.py --stage`）；可选 Developer ID 签名后生成 `bundle-aarch64-apple-darwin`（`.dmg`） |
-| `windows` (`x86_64-pc-windows-msvc`) | `windows-latest` | 构建 `target/release/reelvox.exe`；组装含 `resources/binaries`、`resources/icons/icon.ico`、`assets/skills`、`licenses/taglib`、`CC0-1.0.txt`、`PUBLIC-DOMAIN.md` 与 `scripts/build-ffmpeg`（含 `components.env`）材料的目录，运行 `check-bundle-resources.py --stage --platform windows --require-sidecars` 后压缩为 `bundle-x86_64-pc-windows-msvc`（`.zip`） |
-| `linux` (`x86_64-unknown-linux-gnu`) | `ubuntu-latest` | 构建 `target/release/reelvox`；组装应用目录（含 `assets/skills`、`licenses/taglib`、`CC0-1.0.txt`、`PUBLIC-DOMAIN.md`；Linux 运行时使用系统 `PATH` 或 `RV_FFMPEG_PATH` 下的 `ffmpeg`/`ffprobe`，**不随包分发** FFmpeg sidecar 或 `scripts/build-ffmpeg/`），运行 `check-bundle-resources.py --stage --platform linux` 后打包为 `bundle-x86_64-unknown-linux-gnu`（`.tar.gz`） |
+| `macos` (`aarch64-apple-darwin`) | `macos-latest` | `cargo build --release --locked` 生成 `target/release/reelvox`；调用 `scripts/bundle-macos.sh --release --no-build --require-sidecars` 组装 `Reelvox.app`（从 `Cargo.toml` 读取版本，含 `Contents/Resources/binaries` 与软链、`icon.icns`、`assets/skills`、`licenses/taglib`、`LICENSE` 及 `scripts/build-ffmpeg` 源码要约材料，并执行 `check-bundle-resources.py --stage`）；可选 Developer ID 签名后生成 `bundle-aarch64-apple-darwin`（`.dmg`） |
+| `windows` (`x86_64-pc-windows-msvc`) | `windows-latest` | 构建 `target/release/reelvox.exe`；组装含 `resources/binaries`、`resources/icons/icon.ico`、`assets/skills`、`licenses/taglib`、`LICENSE` 与 `scripts/build-ffmpeg`（含 `components.env`）材料的目录，运行 `check-bundle-resources.py --stage --platform windows --require-sidecars` 后压缩为 `bundle-x86_64-pc-windows-msvc`（`.zip`） |
+| `linux` (`x86_64-unknown-linux-gnu`) | `ubuntu-latest` | 构建 `target/release/reelvox`；组装应用目录（含 `assets/skills`、`licenses/taglib`、`LICENSE`；Linux 运行时使用系统 `PATH` 或 `RV_FFMPEG_PATH` 下的 `ffmpeg`/`ffprobe`，**不随包分发** FFmpeg sidecar 或 `scripts/build-ffmpeg/`），运行 `check-bundle-resources.py --stage --platform linux` 后打包为 `bundle-x86_64-unknown-linux-gnu`（`.tar.gz`） |
 
 ---
 

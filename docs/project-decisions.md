@@ -165,26 +165,27 @@ where the source records them.
 - **Evidence:** [`xtask/src/rules/contract.rs`](../xtask/src/rules/contract.rs) and its
   mutation self-tests in `cargo test -p xtask`.
 
-## 11. The workspace carries no license, and that is deliberate
+## 11. The workspace is licensed under MIT with `publish = false` retained
 
-- **Date recorded:** 2026-11-30.
-- **Decision:** the workspace is marked `publish = false` and declares no `license`
-  field; no `LICENSE` file is added. `deny.toml` sets
-  `[licenses] private = { ignore = true }` so the licence gate still checks every
-  third-party crate but does not demand a licence from ours.
-- **Why:** the project is not distributed as crates.io packages. A `license` field
-  or `LICENSE` file is a grant of rights, not a build requirement, and adding one is
-  a legal decision rather than an engineering one.
-- **Consequence:** the source is "all rights reserved" by default. Nothing may be
-  redistributed — including a packaged binary or an app-store build — until a licence
-  is chosen. This entry is the record that the omission is intentional, so a future
-  contributor does not add one by accident.
-- **Revisit only if:** the project is published, open-sourced, or shipped to a channel
-  that requires a licence grant. At that point add `license` to
-  `[workspace.package]`, a `LICENSE` file, and remove `private.ignore` from
-  `deny.toml`.
-- **Evidence:** [Cargo.toml](../Cargo.toml) (`publish = false`) and
-  [deny.toml](../deny.toml) (`[licenses] private`).
+- **Date recorded:** 2026-11-30; revised 2026-12-09.
+- **Decision:** Reelvox's original code, documentation, built-in skills, and original
+  assets are licensed under the MIT License ([`LICENSE`](../LICENSE),
+  `Copyright (c) 2026 MunMunMiao`). `[workspace.package]` declares `license = "MIT"`
+  while retaining `publish = false`, all workspace members inherit
+  `license.workspace = true`, `crates/rig-sqlite-compat` declares `license = "MIT"`,
+  and `deny.toml` drops `[licenses] private = { ignore = true }` so `cargo deny check`
+  verifies every internal and third-party crate alike. Legacy `CC0-1.0.txt` and
+  `PUBLIC-DOMAIN.md` files are removed and forbidden from staged release bundles.
+- **Why:** the project adopted MIT to establish a single clear open-source license grant
+  across the repository, settings UI, built-in skills, and release bundles while
+  continuing to keep internal workspace crates off crates.io (`publish = false`).
+- **Consequence:** all original Reelvox files and desktop packages ship under MIT
+  alongside unmodified third-party notices (TagLib MPL-1.1, utfcpp BSL-1.0, and
+  audio-only FFmpeg/LAME/libopus LGPL-2.1+/LGPL-2.0+/BSD-3-Clause sidecar notices).
+- **Revisit only if:** crates are ever published to crates.io (remove `publish = false`)
+  or the project changes license terms.
+- **Evidence:** [`LICENSE`](../LICENSE), [Cargo.toml](../Cargo.toml),
+  [deny.toml](../deny.toml), and [check-bundle-resources.py](../licenses/check-bundle-resources.py).
 
 ## 12. One accessibility assertion is knowingly lost until gpui-fast exposes actions
 
@@ -233,40 +234,44 @@ where the source records them.
   ticking, a RepeatOne end that does not restart, and a wall-clock deadline each fail the
   suite).
 
-## 14. The RTL wrap-bounds pixel assertion is macOS-only
+## 14. The RTL wrap-bounds pixel assertion logs upstream overflow instead of failing
 
-- **Date recorded:** 2026-12-02 (root cause traced 2026-12-06).
+- **Date recorded:** 2026-12-02 (root cause traced 2026-12-06; updated 2026-12-09 for `gpui-base 0.13.0`).
 - **Decision:** `wrapped_cjk_inline_code_and_rtl_stay_within_wrap_bounds` verifies
-  both CJK wrap bounds and visible RTL glyph rendering (`inside_rtl > 20`) on
-  every platform, while keeping the zero-overflow assertion (`outside_rtl == 0`)
-  macOS-only and logging `outside_rtl` on Linux.
+  both CJK wrap bounds (`outside_cjk == 0`) and visible RTL glyph rendering
+  (`inside_rtl > 20`) strictly on every platform, while logging any `outside_rtl`
+  column delta instead of failing on upstream `gpui-base` RTL overflow.
 - **Why (traced upstream root cause):** `TextView::markdown` lays out inline-code
-  paragraphs via `gpui-base 0.11.0`'s `InlineFlow` (`inline_flow.rs:1589-1624`).
-  `gpui-fast`'s `LineWrapper::wrap_line` estimates breaks by summing isolated
-  single-character widths, which under Linux `cosmic-text` (Noto Sans -> Arabic
-  fallback) underestimates joined Arabic shaped runs. `InlineFlow`'s overflow
-  tightening loop then calls `ShapedSpan::width_in` (`inline_flow.rs:1901-1947`),
-  which checks `glyphs.is_sorted_by_key(|(index, _)| *index)` — always `false` for
-  visually-reordered RTL runs whose UTF-8 byte indices descend — and falls back to
-  `gpui-fast` `LineLayout::x_for_index`, which scans for the first glyph with
-  `glyph.index >= index`. Because RTL glyph 0 has the largest byte index, both
-  `x_for_index(start)` and `x_for_index(end)` return `0.0 px`, so `width_in`
-  returns `0.0`, disabling overflow tightening. `layout_measured_flow` then paints
-  the line with `WhiteSpace::Nowrap`, overflowing the 280 px box by **44 device
-  columns** on Linux (CoreText's wider isolated-char estimate masks the same
-  upstream bug on macOS). Adding `.overflow_hidden()` is rejected because it would
-  silently clip Arabic text, and forking `gpui-base` inside `reelvox` is not
-  justified.
-- **Consequence:** Linux CI verifies that Arabic fallback glyphs render and logs
-  any `outside_rtl` column delta, but does not fail on RTL inline-code overflow
-  until upstream `gpui-base` fixes `ShapedSpan::width_in` for bidi/RTL runs.
+  paragraphs via `gpui-base`'s `InlineFlow`, where two sites call `gpui-fast`
+  `LineLayout::x_for_index` on visually-reordered RTL runs whose UTF-8 byte
+  indices descend:
+  1. `ShapedSpan::width_in` checks `glyphs.is_sorted_by_key(|(index, _)| *index)` —
+     always `false` for RTL runs — and falls back to `x_for_index`, which scans
+     for the first glyph with `glyph.index >= index`. Because RTL glyph 0 has the
+     largest byte index, both `x_for_index(start)` and `x_for_index(end)` return
+     `0.0 px`, disabling overflow tightening on Linux `cosmic-text`.
+  2. Starting in `gpui-base 0.13.0`, `TextView` auto-applies `text_start`
+     (`TextAlign::Right`) in RTL (`text_view.rs`), and `layout_measured_flow`
+     (`inline_flow.rs`) trims trailing wrap spaces with
+     `shaped_line.x_for_index(subtext.len() - trailing)`. For a visually-reordered
+     RTL fragment ending in `' '`, glyph 0 is the trailing space at `x = 0.0`, so
+     `x_for_index` returns `0.0 px`, dropping the entire final RTL fragment from
+     `line_width` and shifting the right-aligned line past the wrap box on macOS
+     too (54 device columns at 280 px).
+  Adding `.overflow_hidden()` is rejected because it would silently clip Arabic
+  text, and forking `gpui-base` inside `reelvox` is not justified.
+- **Consequence:** CI verifies on every platform that Arabic fallback glyphs
+  render and logs any `outside_rtl` column delta, but does not fail on upstream
+  `gpui-base` RTL inline-code overflow until upstream `gpui-base` fixes
+  `ShapedSpan::width_in` and `layout_measured_flow` trailing-space trimming for
+  bidi/RTL runs.
 - **Revisit only if:** `gpui-kit` / `gpui-base` ships an upstream fix for
-  `ShapedSpan::width_in` on RTL glyph runs (re-shaping `subtext[start..end]` or
-  summing advances for glyphs in range) and `ubuntu-latest` CI confirms
-  `outside_rtl == 0`; then remove the `#[cfg(target_os = "macos")]` guard.
+  bidi/RTL width measurement in `inline_flow.rs` and both macOS and Linux CI
+  confirm `outside_rtl == 0`; then restore `assert_eq!(outside_rtl, 0)` on all
+  platforms.
 - **Evidence:** CI run `46704742802`, job `test (ubuntu-latest)`,
-  `gpui-base-0.11.0/src/text/inline_flow.rs:1589-1624,1901-1947`,
-  `gpui-fast-0.1.19/src/text_system/line_layout.rs:110-119`, and
+  `gpui-base-0.13.0/src/text/inline_flow.rs:1247-1254,2082-2128`,
+  `gpui-base-0.13.0/src/text/text_view.rs:999-1001`, and
   `crates/rv-ui/tests/rendering.rs`.
 
 ## 15. Complexity is guarded by deterministic work counts, not wall-clock time

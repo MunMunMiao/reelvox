@@ -131,6 +131,8 @@ fn audio_decode_payload(error: &AudioDecodeError) -> RpcErrorPayload {
         AudioDecodeErrorCode::Io => RpcErrorCode::MediaUnavailable,
         AudioDecodeErrorCode::Decode => RpcErrorCode::UnplayableFormat,
         AudioDecodeErrorCode::Cancelled => RpcErrorCode::Cancelled,
+        AudioDecodeErrorCode::Crashed => RpcErrorCode::Internal,
+        AudioDecodeErrorCode::Timeout => RpcErrorCode::Timeout,
     };
     RpcErrorPayload::new(code, error.to_string(), None)
 }
@@ -150,7 +152,10 @@ fn taglib_payload(error: &TaglibError) -> RpcErrorPayload {
             RpcErrorCode::InvalidArgument
         }
         TaglibErrorKind::Io => RpcErrorCode::IoError,
-        TaglibErrorKind::Corrupt | TaglibErrorKind::Save => RpcErrorCode::WriteFailed,
+        TaglibErrorKind::Corrupt | TaglibErrorKind::Save | TaglibErrorKind::Crashed => {
+            RpcErrorCode::WriteFailed
+        }
+        TaglibErrorKind::Timeout => RpcErrorCode::Timeout,
         TaglibErrorKind::Internal => RpcErrorCode::Internal,
     };
     RpcErrorPayload::new(code, error.message().to_owned(), None)

@@ -9,8 +9,8 @@ use rv_core::{
     DuplicateWorklistParams, EditBatchDiff, EditSource, FrontendLogEntry, IdParams,
     InstallSkillParams, LibraryPage, LibraryQuery, ListValuesParams, LocateTrackParams,
     McpServerStatus, McpServerSummary, McpToolInfo, McpToolsParams, MessagesListParams,
-    MoveTracksParams, NameParams, OkResult, OpenImageViewerInput, OpenPopoutInput, OpenedResult,
-    Overview, PathParams, ProviderSummary, ProviderTestResult, RemovedCount,
+    MoveTracksParams, NameParams, OkResult, OpenImageViewerInput, OpenToolWindowInput,
+    OpenedResult, Overview, PathParams, ProviderSummary, ProviderTestResult, RemovedCount,
     RenameConversationParams, RenameWorklistParams, ReorderTracksParams, ReorderWorklistsParams,
     RpcErrorPayload, ScanReport, SetApiKeyParams, SetCoverInput, SetMcpSecretParams,
     SetSkillEnabledParams, SettingsPatch, SettingsResetParams, SettingsSnapshot, SkillDetail,
@@ -22,8 +22,9 @@ use rv_core::{
 };
 use rv_db::TrackQueryOptions;
 use rv_media::{
-    ApplyEditsRequest, PartialEditCommit, apply_batch_edit, apply_track_edits, get_edit_batch_diff,
-    list_transcode_presets, preview_batch_edit, undo_edit_batch,
+    ApplyEditsRequest, PartialEditCommit, apply_batch_edit_with_progress,
+    apply_track_edits_with_progress, get_edit_batch_diff, list_transcode_presets,
+    preview_batch_edit, undo_edit_batch_with_progress,
 };
 use rv_secrets::{DiagnosticsExportOptions, export_diagnostics_zip};
 use serde::Serialize;
@@ -297,6 +298,7 @@ impl AppService {
     ) -> Result<ApplyEditsResult, RpcErrorPayload> {
         let total = as_count(input.edits.len());
         let request = ApplyEditsRequest {
+            taglib: self.taglib_executor(),
             source: input.source.unwrap_or(EditSource::UiSingle),
             summary: input.summary,
             data_dir: self.data_dir().to_path_buf(),
@@ -307,7 +309,7 @@ impl AppService {
             .observe_mutation(
                 operation,
                 total,
-                apply_track_edits(self.db(), &request),
+                |progress| apply_track_edits_with_progress(self.db(), &request, Some(progress)),
                 |result| edit_outcomes(total, result),
             )
             .await
@@ -366,7 +368,15 @@ impl AppService {
             .observe_mutation(
                 MediaOperation::Undo,
                 0,
-                undo_edit_batch(self.db(), params.batch_id),
+                |progress| {
+                    undo_edit_batch_with_progress(
+                        self.db(),
+                        params.batch_id,
+                        self.data_dir(),
+                        Some(progress),
+                        self.taglib_executor(),
+                    )
+                },
                 undo_outcomes,
             )
             .await
@@ -417,7 +427,15 @@ impl AppService {
             .observe_mutation(
                 MediaOperation::BatchEdit,
                 total,
-                apply_batch_edit(self.db(), self.data_dir(), request),
+                |progress| {
+                    apply_batch_edit_with_progress(
+                        self.db(),
+                        self.data_dir(),
+                        request,
+                        Some(progress),
+                        self.taglib_executor(),
+                    )
+                },
                 |result| edit_outcomes(total, result),
             )
             .await
@@ -464,7 +482,11 @@ impl AppService {
         progress: impl FnMut(usize, Option<String>),
     ) -> Result<(TranscodeTracksResult, bool), RpcErrorPayload> {
         let metric = self.telemetry().begin_op(rv_core::MetricOp::MediaTranscode);
-        let result = rv_media::transcode_tracks_with_progress(self.db(), request, progress).await;
+        let request = rv_media::TranscodeTracksRequest {
+            taglib: self.taglib_executor(),
+            ..request.clone()
+        };
+        let result = rv_media::transcode_tracks_with_progress(self.db(), &request, progress).await;
         metric.finish_result(&result);
         result.map_err(map_domain_error_to_rpc)
     }
@@ -473,15 +495,26 @@ impl AppService {
         self.settings_snapshot().map(|snapshot| snapshot.settings)
     }
 
-    /// The stored settings and the revision of the last write they include.
-    pub fn settings_snapshot(&self) -> Result<SettingsSnapshot, RpcErrorPayload> {
+    /// Startup snapshot paired with `has_ws`: `true` iff SQLite holds a `"workspace"` row that
+    /// parses cleanly as [`WorkspaceState`] and passes [`WorkspaceState::validate`].
+    pub fn initial_settings(&self) -> Result<(SettingsSnapshot, bool), RpcErrorPayload> {
         let revision = self.lock_settings();
         let (mut settings, raw_workspace) = rpc(self.settings_service().get_with_raw_workspace())?;
-        settings.workspace = Self::parse_workspace_setting(raw_workspace.as_deref());
-        Ok(SettingsSnapshot {
-            settings,
-            revision: *revision,
-        })
+        let parsed = Self::try_parse_workspace_setting(raw_workspace.as_deref());
+        let has_ws = parsed.is_some();
+        settings.workspace = parsed.unwrap_or_default();
+        Ok((
+            SettingsSnapshot {
+                settings,
+                revision: *revision,
+            },
+            has_ws,
+        ))
+    }
+
+    /// The stored settings and the revision of the last write they include.
+    pub fn settings_snapshot(&self) -> Result<SettingsSnapshot, RpcErrorPayload> {
+        self.initial_settings().map(|(snapshot, _)| snapshot)
     }
 
     /// Writes `patch` and returns the settings it committed with that write's revision; the
@@ -508,10 +541,13 @@ impl AppService {
         })
     }
 
-    pub(crate) fn parse_workspace_setting(raw: Option<&str>) -> WorkspaceState {
+    pub(crate) fn try_parse_workspace_setting(raw: Option<&str>) -> Option<WorkspaceState> {
         raw.and_then(|raw| serde_json::from_str::<Value>(raw).ok())
             .and_then(|raw| validate::parse_workspace(&raw).ok())
-            .unwrap_or_default()
+    }
+
+    pub(crate) fn parse_workspace_setting(raw: Option<&str>) -> WorkspaceState {
+        Self::try_parse_workspace_setting(raw).unwrap_or_default()
     }
 
     pub fn reset_settings(
@@ -579,18 +615,16 @@ impl AppService {
         .map_err(map_domain_error_to_rpc)
     }
 
-    pub fn open_popout(&self, params: &OpenPopoutInput) -> Result<OkResult, RpcErrorPayload> {
-        self.shell_hooks().open_popout(params)?;
+    pub fn open_tool_window(
+        &self,
+        params: &OpenToolWindowInput,
+    ) -> Result<OkResult, RpcErrorPayload> {
+        self.shell_hooks().open_tool_window(params)?;
         Ok(OkResult::OK)
     }
 
-    pub fn dock_back(&self, params: &WindowIdParams) -> Result<OkResult, RpcErrorPayload> {
-        self.shell_hooks().dock_back(&params.window_id)?;
-        Ok(OkResult::OK)
-    }
-
-    pub fn close_popout(&self, params: &WindowIdParams) -> Result<OkResult, RpcErrorPayload> {
-        self.shell_hooks().close_popout(&params.window_id)?;
+    pub fn close_tool_window(&self, params: &WindowIdParams) -> Result<OkResult, RpcErrorPayload> {
+        self.shell_hooks().close_tool_window(&params.window_id)?;
         Ok(OkResult::OK)
     }
 
@@ -1170,9 +1204,12 @@ impl AppService {
                 self.confirm_quit(&parsed.request_id, parsed.allow);
                 json_of(&OkResult::OK)
             }
-            "windows.openPopout" => json_of(&self.open_popout(&validate::open_popout(&params)?)?),
-            "windows.dockBack" => json_of(&self.dock_back(&validate::window_id(&params)?)?),
-            "windows.closePopout" => json_of(&self.close_popout(&validate::window_id(&params)?)?),
+            "windows.openToolWindow" => {
+                json_of(&self.open_tool_window(&validate::open_tool_window(&params)?)?)
+            }
+            "windows.closeToolWindow" => {
+                json_of(&self.close_tool_window(&validate::window_id(&params)?)?)
+            }
             "windows.syncWorkspace" => {
                 json_of(&self.sync_workspace(&validate::sync_workspace(&params)?)?)
             }

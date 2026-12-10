@@ -48,7 +48,7 @@ async fn removed_dedupe_organize_methods_are_rejected_by_dispatch() {
 
 #[tokio::test]
 async fn dispatches_every_rpc_method() {
-    assert_eq!(RPC_METHODS.len(), 89);
+    assert_eq!(RPC_METHODS.len(), 88);
     // The full dispatch sequence is split so each async state machine stays small.
     let test = open_app();
     let music = test.dir.path().join("music");
@@ -395,12 +395,17 @@ async fn cover_shell_and_ai(
     call(
         app,
         seen,
-        "windows.openPopout",
-        json!({"windowId": "pop", "kind": "tab", "originDock": "right", "title": "Chat"}),
+        "windows.openToolWindow",
+        json!({"windowId": "pop", "tabId": "t", "title": "Chat"}),
     )
     .await;
-    call(app, seen, "windows.dockBack", json!({"windowId": "pop"})).await;
-    call(app, seen, "windows.closePopout", json!({"windowId": "pop"})).await;
+    call(
+        app,
+        seen,
+        "windows.closeToolWindow",
+        json!({"windowId": "pop"}),
+    )
+    .await;
     call(
         app,
         seen,

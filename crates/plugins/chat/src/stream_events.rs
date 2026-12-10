@@ -1,6 +1,7 @@
 //! Folding live stream notes and wire events into the active conversation.
 
 use super::*;
+use crate::runs::CHAT_STREAM_KEEP_ALIVE_TTL;
 
 impl ChatView {
     pub(super) fn on_stream_note(
@@ -17,6 +18,13 @@ impl ChatView {
         else {
             return;
         };
+        if matches!(&note, StreamNote::Started(_) | StreamNote::Event(_))
+            && let Some(lease) = run.keep_alive
+        {
+            self.host
+                .services()
+                .renew_keep_alive(lease, CHAT_STREAM_KEEP_ALIVE_TTL, cx);
+        }
         let current = self.chat.conversation_id == *conversation_id;
         match note {
             StreamNote::ConversationCreated(created) => {
@@ -28,12 +36,9 @@ impl ChatView {
                 if current {
                     self.retry_creation = None;
                     self.chat.conversation_id = *conversation_id;
+                    let _ = self.host.rebind_run_id(session_run_id(created.id), cx);
                     self.conversation.worklist = Some(created.worklist_id);
-                    self.tab_title = created
-                        .title
-                        .clone()
-                        .filter(|title| !title.trim().is_empty())
-                        .unwrap_or_else(|| rv_ai::derive_auto_chat_title(&run.prompt));
+                    self.tab_title = self.resolve_session_title(created.title.as_deref(), cx);
                     if run.submitted_draft.as_ref() == Some(&self.chat.draft) {
                         self.clear_submitted_draft(cx);
                     } else {
@@ -52,15 +57,15 @@ impl ChatView {
                 if stop_requested {
                     self.app().cancel_agent_stream(&id);
                 }
-                self.conversation_view(*conversation_id).active_stream_id = Some(id);
                 if current {
+                    self.conversation.active_stream_id = Some(id);
                     self.busy_action = false;
                 }
                 cx.notify();
             }
             StreamNote::Event(event) => {
                 if matches!(event, AgentStreamWireEvent::End { .. }) {
-                    self.local_runs.remove(conversation_id);
+                    self.release_local_run(*conversation_id, cx);
                 }
                 self.on_wire_for(event, *conversation_id, cx);
             }
@@ -70,18 +75,17 @@ impl ChatView {
                     self.direct_streams.remove(id);
                     self.ended_streams.insert(id.clone());
                 }
-                self.local_runs.remove(conversation_id);
+                self.release_local_run(*conversation_id, cx);
                 if current {
                     self.busy_action = false;
                     if cancelled {
                         self.retry_creation = None;
                     }
-                }
-                if conversation_id.is_none() {
-                    let view = self.conversation_view(None);
-                    view.optimistic_user = None;
-                    view.note_live_dirty();
-                    self.sync_transcript_scroller_for(None, false, cx);
+                    if conversation_id.is_none() {
+                        self.conversation.optimistic_user = None;
+                        self.conversation.note_live_dirty();
+                        self.sync_active_transcript_scroller(false, cx);
+                    }
                 }
                 let code = if cancelled {
                     rv_core::RpcErrorCode::Cancelled
@@ -124,13 +128,13 @@ impl ChatView {
                 else {
                     return;
                 };
-                if self.local_runs.contains_key(&Some(id)) {
+                if self.chat.conversation_id != Some(id)
+                    || self.local_runs.contains_key(&Some(id))
+                    || self.conversation.active_stream_id.is_some()
+                {
                     return;
                 }
-                let view = self.conversation_view(Some(id));
-                if view.active_stream_id.is_some() {
-                    return;
-                }
+                let view = &mut self.conversation;
                 view.active_stream_id = Some(stream_id.clone());
                 view.folded_live = None;
                 view.folded_snapshot.clear();
@@ -142,7 +146,7 @@ impl ChatView {
                 view.note_live_dirty();
                 view.refresh_persisted_messages();
                 self.observed_streams.insert(stream_id.clone(), id);
-                self.sync_transcript_scroller_for(Some(id), false, cx);
+                self.sync_active_transcript_scroller(false, cx);
                 id
             }
         };
@@ -157,8 +161,11 @@ impl ChatView {
     ) {
         match event {
             AgentStreamWireEvent::Chunk { stream_id, chunk } => {
+                if self.chat.conversation_id != conversation_id {
+                    return;
+                }
                 let locale = self.locale(cx);
-                let view = self.conversation_view(conversation_id);
+                let view = &mut self.conversation;
                 if view.active_stream_id.as_deref() != Some(&stream_id) {
                     return;
                 }
@@ -202,18 +209,15 @@ impl ChatView {
                 if view.reducer.outcome == Some(RunOutcome::Failed) {
                     view.visible_error = Some(reducer_error(&view.reducer, locale));
                 }
-                self.sync_transcript_scroller_for(conversation_id, false, cx);
+                self.sync_active_transcript_scroller(false, cx);
                 cx.notify();
             }
             AgentStreamWireEvent::End { stream_id, error } => {
                 self.observed_streams.remove(&stream_id);
                 self.direct_streams.remove(&stream_id);
                 if !self.ended_streams.insert(stream_id.clone())
-                    || self
-                        .conversation_view(conversation_id)
-                        .active_stream_id
-                        .as_deref()
-                        != Some(&stream_id)
+                    || self.chat.conversation_id != conversation_id
+                    || self.conversation.active_stream_id.as_deref() != Some(&stream_id)
                 {
                     return;
                 }

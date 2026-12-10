@@ -1,6 +1,6 @@
 use super::*;
 use rv_ui_kit::components::MonoSwitch;
-use rv_ui_kit::components::{InlineConfirm, MonoButton, Panel};
+use rv_ui_kit::components::{InlineConfirm, MonoButton, Panel, SurfaceCard};
 use rv_ui_kit::theme::metrics;
 
 pub(super) fn preview(
@@ -76,7 +76,7 @@ pub(super) fn preview(
         .selectable(true)
         .style(TextViewStyle {
             is_dark: theme.is_dark,
-            heading_base_font_size: metrics::FONT_SIZE_LG,
+            heading_base_font_size: metrics::FONT_SIZE_LG.to_pixels(metrics::app_rem_size(cx)),
             ..TextViewStyle::default()
         })
         .into_any_element()
@@ -295,19 +295,15 @@ pub(super) fn preview(
             )
         })
         .child(
-            div()
+            SurfaceCard::code(*theme)
                 .id("skill-body")
                 .flex_shrink_0()
                 .p_2()
                 .rounded(metrics::RADIUS_MD)
-                .bg(theme.surface_code)
-                .border_1()
-                .border_color(theme.border)
                 .text_size(metrics::FONT_SIZE_SM)
                 .text_color(theme.fg)
                 .when(show_raw, |this| this.aria_label(body))
-                .child(body_view)
-                .test_support(),
+                .child(body_view),
         )
         .test_support()
         .into_any_element()

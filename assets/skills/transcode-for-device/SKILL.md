@@ -1,7 +1,6 @@
 ---
 name: transcode-for-device
 description: "Convert tracks into a target preset format (mp3-cbr-320, mp3-vbr-0, aac-256, alac, flac, opus-160, wav) inside a user-chosen destination directory without modifying source files. Trigger phrases: transcode for my phone, convert to mp3, copy to my car, make files smaller, flac archive, alac for iPhone, 转码给手机, 转换成 mp3, 拷到车机, 文件太大, 做无损存档."
-license: CC0-1.0
 metadata:
   owner: reelvox
   version: "2"

@@ -163,6 +163,15 @@ impl WorkbenchState {
     }
 
     pub fn open_import_dialog(&mut self, mode: ImportDialogMode, cx: &mut Context<Self>) {
+        self.open_import_dialog_for_worklist(mode, None, cx);
+    }
+
+    pub fn open_import_dialog_for_worklist(
+        &mut self,
+        mode: ImportDialogMode,
+        worklist_id: Option<i64>,
+        cx: &mut Context<Self>,
+    ) {
         if self.import_dialog.scanning || !self.allows_modal(Modal::Import) {
             return;
         }
@@ -170,7 +179,7 @@ impl WorkbenchState {
         self.import_dialog = ImportDialogModel {
             open: true,
             mode,
-            target_worklist_id: self.active_worklist_id(),
+            target_worklist_id: worklist_id.or_else(|| self.active_worklist_id()),
             ..ImportDialogModel::default()
         };
         cx.notify();

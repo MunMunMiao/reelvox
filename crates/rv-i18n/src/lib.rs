@@ -127,7 +127,7 @@ mod tests {
     #[test]
     fn every_english_key_exists_in_every_locale() {
         let english = catalogs().get(&Locale::EnUs).expect("en-US");
-        assert_eq!(english.len(), 1205, "message count");
+        assert_eq!(english.len(), 1370, "message count");
         for locale in SUPPORTED_LOCALES {
             for key in english.keys() {
                 let value =
@@ -220,7 +220,7 @@ mod tests {
 
     #[test]
     fn embedded_catalogs_emit_schema_then_areas_in_order() {
-        const AREAS: &[&str] = &["shell", "player", "library", "settings"];
+        const AREAS: &[&str] = &["shell", "settings"];
         for locale in SUPPORTED_LOCALES {
             let json = locale_json(locale);
             let mut lines = json.lines();
@@ -230,19 +230,180 @@ mod tests {
                 schema.starts_with("\"$schema\""),
                 "{locale} schema line: {schema}"
             );
-            let mut seen = Vec::new();
+            let mut seen_host = Vec::new();
+            let mut seen_all = Vec::new();
             for line in json.lines() {
                 let trimmed = line.trim_start();
-                for area in AREAS {
-                    if trimmed.starts_with(&format!("\"{area}.")) {
-                        if seen.last().copied() != Some(*area) {
-                            seen.push(*area);
-                        }
-                        break;
-                    }
+                let Some(rest) = trimmed.strip_prefix('"') else {
+                    continue;
+                };
+                let Some((key, _)) = rest.split_once('"') else {
+                    continue;
+                };
+                let Some((area, _)) = key.split_once('.') else {
+                    continue;
+                };
+                if seen_all.last().map(String::as_str) != Some(area) {
+                    seen_all.push(area.to_owned());
+                }
+                if AREAS.contains(&area) && seen_host.last().copied() != Some(area) {
+                    seen_host.push(area);
                 }
             }
-            assert_eq!(seen, AREAS, "{locale}");
+            assert_eq!(seen_host, AREAS, "{locale}");
+            assert!(seen_all.len() > AREAS.len(), "{locale} plugin areas");
+            assert_eq!(
+                &seen_all[..AREAS.len()],
+                ["shell", "settings"],
+                "{locale} host prefix"
+            );
+            let plugins = &seen_all[AREAS.len()..];
+            assert!(plugins.contains(&"library".to_owned()), "{locale} library");
+            assert!(plugins.contains(&"player".to_owned()), "{locale} player");
+            let mut sorted_plugins = plugins.to_vec();
+            sorted_plugins.sort();
+            assert_eq!(
+                plugins,
+                sorted_plugins.as_slice(),
+                "{locale} sorted plugins"
+            );
+        }
+    }
+
+    #[test]
+    fn welcome_layout_and_transcode_keys_exist_across_all_locales() {
+        const NEW_KEYS: &[&str] = &[
+            "shell.welcome.title",
+            "shell.welcome.subtitle",
+            "shell.welcome.stepIndicator",
+            "shell.welcome.step1.label",
+            "shell.welcome.step1.title",
+            "shell.welcome.step1.desc",
+            "shell.welcome.step1.modeLabel",
+            "shell.welcome.step1.themeLabel",
+            "shell.welcome.step1.localeLabel",
+            "shell.welcome.step2.label",
+            "shell.welcome.step2.title",
+            "shell.welcome.step2.desc",
+            "shell.welcome.preset.classic.name",
+            "shell.welcome.preset.classic.desc",
+            "shell.welcome.preset.pure.name",
+            "shell.welcome.preset.pure.desc",
+            "shell.welcome.preset.mastering.name",
+            "shell.welcome.preset.mastering.desc",
+            "shell.welcome.preset.blank.name",
+            "shell.welcome.preset.blank.desc",
+            "shell.welcome.preset.recommended",
+            "shell.welcome.back",
+            "shell.welcome.next",
+            "shell.welcome.start",
+            "shell.welcome.startBlank",
+            "shell.welcome.skip",
+            "shell.layout.editLayout",
+            "shell.layout.finishEditing",
+            "shell.layout.finishEditingLabel",
+            "shell.layout.addBlock",
+            "shell.layout.addBlockEmpty",
+            "shell.layout.presets",
+            "shell.layout.presetsHint",
+            "shell.layout.save",
+            "shell.layout.saved",
+            "shell.layout.reset",
+            "shell.layout.welcomeWalkthrough",
+            "shell.layout.transcodePill",
+            "shell.layout.transcodePillLabel",
+            "shell.layout.resizeMode.label",
+            "shell.layout.resizeMode.follow",
+            "shell.layout.resizeMode.followDesc",
+            "shell.layout.resizeMode.fixedScroll",
+            "shell.layout.resizeMode.fixedScrollDesc",
+            "shell.layout.emptyTitle",
+            "shell.layout.emptyBody",
+            "shell.layout.blockDrag",
+            "shell.layout.blockRemove",
+            "shell.layout.blockResize",
+            "shell.layout.blockSpan",
+            "shell.layout.mergeHint",
+            "shell.layout.group.tabList",
+            "shell.layout.group.extract",
+            "shell.layout.group.ungroup",
+            "shell.layout.group.closeTab",
+            "shell.layout.group.closeGroup",
+            "shell.layout.saturated",
+            "shell.layout.blockedResize",
+            "shell.layout.blockedMerge",
+            "shell.layout.blockedWelcome",
+            "shell.layout.alreadyMounted",
+            "shell.layout.locateUnavailable",
+            "shell.layout.commandGroup",
+            "shell.layout.commandOpenBlock",
+            "shell.layout.toolWindow.close",
+            "shell.layout.toolWindow.unsavedTitle",
+            "shell.layout.toolWindow.unsavedBody",
+            "shell.layout.toolWindow.unsavedDiscard",
+            "shell.layout.toolWindow.unsavedCancel",
+            "transcode.queue.name",
+            "transcode.queue.open",
+            "transcode.queue.emptyTitle",
+            "transcode.queue.emptyBody",
+            "transcode.queue.clearFinished",
+            "transcode.queue.cancelJob",
+            "transcode.queue.status.queued",
+            "transcode.queue.status.running",
+            "transcode.queue.status.completed",
+            "transcode.queue.status.cancelled",
+            "transcode.queue.status.failed",
+            "transcode.queue.progress",
+            "transcode.queue.eta",
+            "transcode.queue.etaCalculating",
+            "transcode.queue.currentFile",
+            "transcode.queue.jobTitle",
+            "transcode.queue.jobTitleOne",
+            "transcode.queue.errorDetail",
+            "transcode.queue.activeCount",
+            "transcode.queue.worklistConflict",
+            "transcode.dispatch.name",
+            "transcode.dispatch.title",
+            "transcode.dispatch.subtitle",
+            "transcode.dispatch.trackSummary",
+            "transcode.dispatch.trackSummaryOne",
+            "transcode.dispatch.noTracks",
+            "transcode.dispatch.presetLabel",
+            "transcode.dispatch.destinationLabel",
+            "transcode.dispatch.destinationPlaceholder",
+            "transcode.dispatch.chooseFolder",
+            "transcode.dispatch.useDefaultFolder",
+            "transcode.dispatch.cueNotice",
+            "transcode.dispatch.start",
+            "transcode.dispatch.cancel",
+            "transcode.dispatch.enqueuedToast",
+            "transcode.dispatch.enqueuedToastOne",
+        ];
+        const RETIRED_KEYS: &[&str] = &[
+            "shell.titlebar.toggleLeftDock",
+            "shell.titlebar.toggleRightDock",
+            "shell.titlebar.toggleBottomDock",
+        ];
+        for locale in SUPPORTED_LOCALES {
+            for key in NEW_KEYS {
+                let value =
+                    lookup_raw(locale, key).unwrap_or_else(|| panic!("{locale} missing {key}"));
+                assert!(!value.trim().is_empty(), "{locale} {key} is empty");
+                if locale != Locale::EnUs && *key != "shell.layout.blockSpan" {
+                    let english = lookup_raw(Locale::EnUs, key).expect("en-US");
+                    assert_ne!(
+                        value, english,
+                        "{locale} {key} must be localized, not English filler"
+                    );
+                }
+            }
+            for retired in RETIRED_KEYS {
+                assert_eq!(
+                    lookup_raw(locale, retired),
+                    None,
+                    "{locale} still defines retired {retired}"
+                );
+            }
         }
     }
 }

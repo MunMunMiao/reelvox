@@ -11,9 +11,10 @@ Default mode (no --stage):
 Staged-bundle mode (--stage <dir> --platform macos|windows|linux [--require-sidecars]):
   1. Runs the repository integrity checks above.
   2. Verifies every required resource is present inside <dir> and byte-identical
-     to the repository source, forbids shipping licenses/check-bundle-resources.py,
-     verifies sidecars on macOS/Windows when --require-sidecars is passed, and
-     enforces that Linux bundles omit scripts/build-ffmpeg/ and FFmpeg binaries.
+     to the repository source, forbids shipping licenses/check-bundle-resources.py
+     or removed legacy dedication/notice files, verifies sidecars on macOS/Windows
+     when --require-sidecars is passed, and enforces that Linux bundles omit
+     scripts/build-ffmpeg/ and FFmpeg binaries.
 """
 
 import argparse
@@ -28,8 +29,7 @@ BASE_FILES = (
     "licenses/taglib/MPL-1.1.txt",
     "licenses/taglib/UTFCPP-LICENSE.txt",
     "licenses/taglib/NOTICE.txt",
-    "CC0-1.0.txt",
-    "PUBLIC-DOMAIN.md",
+    "LICENSE",
 )
 
 FFMPEG_FILES = (
@@ -39,8 +39,9 @@ FFMPEG_FILES = (
     "scripts/build-ffmpeg/LICENSES/LAME-NOTICE.md",
     "scripts/build-ffmpeg/LICENSES/libopus-NOTICE.md",
     "scripts/build-ffmpeg/LICENSES/SOURCE_OFFER.md",
-    "scripts/build-ffmpeg/build.sh",
+    "scripts/build-ffmpeg/build-macos.sh",
     "scripts/build-ffmpeg/build-windows.sh",
+    "scripts/build-ffmpeg/build-linux.sh",
     "scripts/build-ffmpeg/versions.env",
     "scripts/build-ffmpeg/components.env",
 )
@@ -70,7 +71,11 @@ SIDECARS_BY_PLATFORM = {
     ),
 }
 
-FORBIDDEN_STAGED_FILES = ("licenses/check-bundle-resources.py",)
+FORBIDDEN_STAGED_FILES = (
+    "licenses/check-bundle-resources.py",
+    "CC0-1.0.txt",
+    "PUBLIC-DOMAIN.md",
+)
 
 
 class Checker:
@@ -217,6 +222,14 @@ def has_full_licenses_copy(text: str) -> bool:
     )
 
 
+def has_license_reference(text: str) -> bool:
+    """Detect standalone `LICENSE` token (so `LICENSES` never satisfies `LICENSE`)."""
+    non_comments = "\n".join(
+        line for line in text.splitlines() if not line.lstrip().startswith("#")
+    )
+    return bool(re.search(r"(?<![A-Za-z0-9_])LICENSE(?![A-Za-z0-9_])", non_comments))
+
+
 def check_packaging_definitions(checker: Checker) -> None:
     bundle_macos = ROOT / "scripts/bundle-macos.sh"
     bundle_yml = ROOT / ".github/workflows/bundle.yml"
@@ -226,12 +239,14 @@ def check_packaging_definitions(checker: Checker) -> None:
     else:
         macos_script = bundle_macos.read_text(encoding="utf-8")
         macos_ok = True
+        if not has_license_reference(macos_script):
+            checker.fail("scripts/bundle-macos.sh missing required reference: LICENSE")
+            macos_ok = False
         for needle in (
             "licenses/taglib",
-            "CC0-1.0.txt",
-            "PUBLIC-DOMAIN.md",
-            "scripts/build-ffmpeg/build.sh",
+            "scripts/build-ffmpeg/build-macos.sh",
             "scripts/build-ffmpeg/build-windows.sh",
+            "scripts/build-ffmpeg/build-linux.sh",
             "scripts/build-ffmpeg/versions.env",
             "scripts/build-ffmpeg/components.env",
             "scripts/build-ffmpeg/LICENSES",
@@ -248,7 +263,7 @@ def check_packaging_definitions(checker: Checker) -> None:
             checker.fail("scripts/bundle-macos.sh hardcodes 0.1.0 in Info.plist")
             macos_ok = False
         if macos_ok:
-            checker.ok("scripts/bundle-macos.sh stages TagLib/CC0/FFmpeg notices and runs --stage validation")
+            checker.ok("scripts/bundle-macos.sh stages MIT/TagLib/FFmpeg notices and runs --stage validation")
 
     if not bundle_yml.is_file():
         checker.fail("missing .github/workflows/bundle.yml")
@@ -280,12 +295,14 @@ def check_packaging_definitions(checker: Checker) -> None:
     windows_job = jobs.get("windows", "")
     if windows_job:
         ok = True
+        if not has_license_reference(windows_job):
+            checker.fail("bundle.yml windows job missing required reference: LICENSE")
+            ok = False
         for needle in (
             "licenses/taglib",
-            "CC0-1.0.txt",
-            "PUBLIC-DOMAIN.md",
-            "scripts/build-ffmpeg/build.sh",
+            "scripts/build-ffmpeg/build-macos.sh",
             "scripts/build-ffmpeg/build-windows.sh",
+            "scripts/build-ffmpeg/build-linux.sh",
             "scripts/build-ffmpeg/versions.env",
             "scripts/build-ffmpeg/components.env",
             "scripts/build-ffmpeg/LICENSES",
@@ -300,15 +317,16 @@ def check_packaging_definitions(checker: Checker) -> None:
             checker.fail("bundle.yml windows job copies entire licenses/ instead of licenses/taglib/")
             ok = False
         if ok:
-            checker.ok("bundle.yml windows job stages TagLib/CC0/FFmpeg notices and validates --stage")
+            checker.ok("bundle.yml windows job stages MIT/TagLib/FFmpeg notices and validates --stage")
 
     linux_job = jobs.get("linux", "")
     if linux_job:
         ok = True
+        if not has_license_reference(linux_job):
+            checker.fail("bundle.yml linux job missing required reference: LICENSE")
+            ok = False
         for needle in (
             "licenses/taglib",
-            "CC0-1.0.txt",
-            "PUBLIC-DOMAIN.md",
             "check-bundle-resources.py",
             "--platform linux",
         ):
@@ -326,7 +344,7 @@ def check_packaging_definitions(checker: Checker) -> None:
             checker.fail("bundle.yml linux job must not stage scripts/build-ffmpeg/ (Linux uses system FFmpeg)")
             ok = False
         if ok:
-            checker.ok("bundle.yml linux job stages TagLib/CC0 notices only and validates --stage")
+            checker.ok("bundle.yml linux job stages MIT/TagLib notices only and validates --stage")
 
 
 def check_staged_directory(

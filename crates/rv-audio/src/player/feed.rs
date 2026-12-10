@@ -24,9 +24,10 @@ use super::telemetry::GLOBAL_NATIVE_FRAMES_PROCESSED;
 use crate::decoder::DecodeCancelToken;
 use crate::dsp::{EqBand, EqPlan};
 
-/// Audio each voice buffers ahead of the callback. It must cover the longest stall of the
-/// feeder: a disk or network read, an FFmpeg pipe hiccup, a scheduling delay.
-pub(super) const RING_SECONDS: f64 = 0.25;
+/// Audio each voice buffers ahead of the callback. Covers disk wakeups, FFmpeg pipe hiccups,
+/// and OS scheduling jitter without adding pause/seek/track-switch latency (those gate or swap
+/// rings immediately without draining).
+pub(super) const RING_SECONDS: f64 = 0.50;
 
 /// The feeder tops the ring up this often while it plays (an eighth of the ring).
 const FEED_PERIOD: Duration = Duration::from_millis(31);

@@ -254,9 +254,11 @@ fn batched_event_scope_coalesces_bulk_mutations_without_ui_flood() {
             })
             .unwrap();
         }
-        for width in [300, 320, 340, 360, 380] {
-            let mut ws = WorkspaceState::default();
-            ws.docks.right.size = width;
+        for worklist_id in [1, 2, 3, 4, 5] {
+            let ws = WorkspaceState {
+                active_worklist_id: Some(worklist_id),
+                ..WorkspaceState::default()
+            };
             app.sync_workspace(&SyncWorkspaceParams {
                 workspace: ws,
                 sender_window_id: "main".to_owned(),
@@ -285,7 +287,7 @@ fn batched_event_scope_coalesces_bulk_mutations_without_ui_flood() {
     }
     match &received[2] {
         BackendEvent::WorkspaceChanged(payload) => {
-            assert_eq!(payload.workspace.docks.right.size, 380);
+            assert_eq!(payload.workspace.active_worklist_id, Some(5));
             assert_eq!(payload.sender_window_id, "main");
         }
         other => panic!("unexpected event 2: {other:?}"),
@@ -344,8 +346,8 @@ fn app_open_settings_cache_and_cover_benchmarks() {
         let t = Instant::now();
         let loaded = app.get_settings().unwrap();
         assert_eq!(
-            loaded.workspace.docks.right.size,
-            WorkspaceState::default().docks.right.size
+            loaded.workspace.active_worklist_id,
+            WorkspaceState::default().active_worklist_id
         );
         get_settings_samples.push(t.elapsed().as_micros());
     }

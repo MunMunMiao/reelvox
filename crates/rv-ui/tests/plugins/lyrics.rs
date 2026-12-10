@@ -9,22 +9,27 @@ use gpui_kit::test::TestWindowExt;
 use gpui_kit::{AnyWindowHandle, AppContext, TestAppContext, px, size};
 use rv_app::{LyricsKind, LyricsPluginSettings, LyricsReadSource, LyricsSaveTarget};
 use rv_audio::{PlayerStateSnapshot, PlayerStatus};
-use rv_core::{DockZoneId, Locale, UndoBatchParams};
+use rv_core::{Locale, UndoBatchParams};
 use rv_media::lyrics::LoadedLyrics;
 use rv_plugin_api::Invocation;
-use rv_plugin_lyrics::LyricsView;
-use rv_plugin_lyrics::test_support::{LyricsMode, LyricsTabState};
+use rv_plugin_lyrics::test_support::{
+    LYRICS_LIVE_ENTRY, LYRICS_PLUGIN, LYRICS_TRACK_ENTRY, LiveLyricsTabState, LiveLyricsView,
+    LyricsMode, TrackLyricsTabState, TrackLyricsView,
+};
+use rv_ui::actions::{CloseWindow, OpenPlugin};
 use rv_ui::state::SettingsTab;
 use rv_ui::test_support::{
     Boot, BootOptions, boot, boot_with, open_pane, painted_under, render, sample_track,
-    seed_one_track, until, write_wav,
+    seed_one_track, until, wait_for_element, write_wav,
 };
 use rv_ui::ui_tree_audit::{
     assert_no_unexpected_text_overlap, assert_visible_not_clipped, assert_within_viewport,
 };
 use rv_ui_kit::components::ToastTone;
 
-const PLUGIN: &str = "lyrics";
+const MODULE: &str = LYRICS_PLUGIN;
+const LIVE_ENTRY: &str = LYRICS_LIVE_ENTRY;
+const TRACK_ENTRY: &str = LYRICS_TRACK_ENTRY;
 
 // ---------------------------------------------------------------------------------------------
 // Fixtures
@@ -154,11 +159,37 @@ fn scoped_text(window: AnyWindowHandle, scope: &str, cx: &mut TestAppContext) ->
     .expect("workbench")
 }
 
+fn is_lyrics_entry(plugin: &str) -> bool {
+    plugin == LIVE_ENTRY || plugin == TRACK_ENTRY
+}
+
+fn launch_live(boot: &Boot, cx: &mut TestAppContext) -> String {
+    cx.update(|cx| {
+        boot.state.update(cx, |state, cx| {
+            state.launch_default_entry(LIVE_ENTRY, None, cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let tab = boot
+            .state
+            .read(cx)
+            .workspace()
+            .tabs
+            .values()
+            .find(|tab| tab.plugin == LIVE_ENTRY)
+            .expect("active live lyrics tab");
+        assert_eq!(tab.run_id, "live");
+        tab.id.clone()
+    })
+}
+
 fn run_command(boot: &Boot, cx: &mut TestAppContext, command: &str, track_ids: Vec<i64>) -> String {
+    let run_id = format!("track:{}", track_ids[0]);
     cx.update(|cx| {
         boot.state.update(cx, |state, cx| {
             state.run_plugin_command(
-                PLUGIN,
+                TRACK_ENTRY,
                 command,
                 Invocation {
                     track_ids,
@@ -174,26 +205,27 @@ fn run_command(boot: &Boot, cx: &mut TestAppContext, command: &str, track_ids: V
     cx.read(|cx| {
         boot.state
             .read(cx)
-            .active_tab(DockZoneId::Right)
-            .filter(|tab| tab.plugin == PLUGIN)
-            .expect("active lyrics tab")
+            .tool_windows()
+            .values()
+            .find(|tw| tw.entry_id == TRACK_ENTRY && tw.tab.run_id == run_id)
+            .expect("active track lyrics tool window")
+            .tab
             .id
             .clone()
     })
 }
 
-fn lyrics_tabs(boot: &Boot, cx: &mut TestAppContext) -> Vec<(String, LyricsTabState)> {
+fn lyrics_track_tabs(boot: &Boot, cx: &mut TestAppContext) -> Vec<(String, TrackLyricsTabState)> {
     cx.read(|cx| {
         boot.state
             .read(cx)
-            .workspace()
-            .tabs
+            .tool_windows()
             .values()
-            .filter(|tab| tab.plugin == PLUGIN)
-            .map(|tab| {
+            .filter(|tw| tw.entry_id == TRACK_ENTRY)
+            .map(|tw| {
                 (
-                    tab.id.clone(),
-                    rv_plugin_api::decode_state::<LyricsTabState>(&tab.state),
+                    tw.tab.id.clone(),
+                    rv_plugin_api::decode_state::<TrackLyricsTabState>(&tw.tab.state),
                 )
             })
             .collect()
@@ -201,10 +233,24 @@ fn lyrics_tabs(boot: &Boot, cx: &mut TestAppContext) -> Vec<(String, LyricsTabSt
 }
 
 fn tab_count(boot: &Boot, cx: &mut TestAppContext) -> usize {
-    lyrics_tabs(boot, cx).len()
+    cx.read(|cx| {
+        let state = boot.state.read(cx);
+        let canvas = state
+            .workspace()
+            .tabs
+            .values()
+            .filter(|tab| is_lyrics_entry(&tab.plugin))
+            .count();
+        let tools = state
+            .tool_windows()
+            .values()
+            .filter(|tw| is_lyrics_entry(&tw.entry_id))
+            .count();
+        canvas + tools
+    })
 }
 
-fn tab_state(boot: &Boot, tab: &str, cx: &mut TestAppContext) -> LyricsTabState {
+fn live_tab_state(boot: &Boot, tab: &str, cx: &mut TestAppContext) -> LiveLyricsTabState {
     cx.read(|cx| {
         let record = boot
             .state
@@ -212,8 +258,23 @@ fn tab_state(boot: &Boot, tab: &str, cx: &mut TestAppContext) -> LyricsTabState 
             .workspace()
             .tabs
             .get(tab)
-            .expect("lyrics tab record");
-        rv_plugin_api::decode_state::<LyricsTabState>(&record.state)
+            .expect("live lyrics tab record");
+        assert_eq!(record.plugin, LIVE_ENTRY);
+        rv_plugin_api::decode_state::<LiveLyricsTabState>(&record.state)
+    })
+}
+
+fn tab_state(boot: &Boot, tab: &str, cx: &mut TestAppContext) -> TrackLyricsTabState {
+    cx.read(|cx| {
+        let tw = boot
+            .state
+            .read(cx)
+            .tool_windows()
+            .values()
+            .find(|tw| tw.tab.id == tab)
+            .expect("track lyrics tool window record");
+        assert_eq!(tw.entry_id, TRACK_ENTRY);
+        rv_plugin_api::decode_state::<TrackLyricsTabState>(&tw.tab.state)
     })
 }
 
@@ -279,20 +340,30 @@ fn plugin_settings(boot: &Boot, cx: &mut TestAppContext) -> LyricsPluginSettings
     app.get_lyrics_settings().expect("lyrics settings")
 }
 
+fn open_live_tab(
+    boot: &Boot,
+    cx: &mut TestAppContext,
+) -> (String, AnyWindowHandle, gpui_kit::Entity<LiveLyricsView>) {
+    let tab = launch_live(boot, cx);
+    let (window, pane) = open_pane::<LiveLyricsView>(cx, &boot.state, &tab);
+    render(cx, window);
+    (tab, window, pane)
+}
+
 fn open_lyrics_tab(
     boot: &Boot,
     cx: &mut TestAppContext,
     command: &str,
     track_ids: Vec<i64>,
-) -> (String, AnyWindowHandle, gpui_kit::Entity<LyricsView>) {
+) -> (String, AnyWindowHandle, gpui_kit::Entity<TrackLyricsView>) {
     let tab = run_command(boot, cx, command, track_ids);
-    let (window, pane) = open_pane::<LyricsView>(cx, &boot.state, &tab);
+    let (window, pane) = open_pane::<TrackLyricsView>(cx, &boot.state, &tab);
     render(cx, window);
     (tab, window, pane)
 }
 
 // ---------------------------------------------------------------------------------------------
-// 1. Follow mode lifecycle
+// 1. Live lyrics lifecycle
 // ---------------------------------------------------------------------------------------------
 
 #[gpui_kit::test]
@@ -301,19 +372,32 @@ fn lyrics_follow_mode_opens_updates_on_track_change_dedups_and_shows_empty_state
 ) {
     let boot = boot(cx);
     let dir = tempfile::tempdir().expect("tempdir");
-    let tab = run_command(&boot, cx, "open", Vec::new());
-    let (window, _pane) = open_pane::<LyricsView>(cx, &boot.state, &tab);
-    render(cx, window);
+    let (tab, window, _pane) = open_live_tab(&boot, cx);
 
     until(cx, |cx| visible(window, "lyrics-empty-no-track", cx));
 
-    // A second `open` focuses the existing follow tab rather than stacking another.
-    assert_eq!(run_command(&boot, cx, "open", Vec::new()), tab);
+    // Once running, `"lyrics.live"` is hidden from the `+ Add Block` palette.
+    cx.update_window(boot.window, |_, window, cx| {
+        window.render_frame(cx);
+        boot.state
+            .update(cx, |state, cx| state.set_editing_layout(true, cx));
+        window.render_frame(cx);
+        window.click("titlebar-add-block", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("palette-add-lyrics.live").is_none());
+        window.press("escape", cx);
+        boot.state
+            .update(cx, |state, cx| state.set_editing_layout(false, cx));
+    })
+    .expect("workbench");
+
+    // Launching `"lyrics.live"` again focuses the existing live tab rather than stacking another.
+    assert_eq!(launch_live(&boot, cx), tab);
     assert_eq!(tab_count(&boot, cx), 1);
-    let state = tab_state(&boot, &tab, cx);
-    assert!(state.follow);
-    assert_eq!(state.track_id, None);
-    assert_eq!(state.mode, LyricsMode::View);
+    assert_eq!(
+        live_tab_state(&boot, &tab, cx),
+        LiveLyricsTabState::default()
+    );
 
     let path = copy_fixture(dir.path(), "silence-44-s.flac");
     write_sidecar(&path, "[00:01.00]First line\n[00:02.00]Second line\n");
@@ -325,12 +409,17 @@ fn lyrics_follow_mode_opens_updates_on_track_change_dedups_and_shows_empty_state
     assert!(painted.contains("First line"), "painted: {painted}");
     assert!(painted.contains("Second line"), "painted: {painted}");
 
-    // A track with no embedded or sidecar lyrics switches to the empty-state CTAs.
+    // A track with no lyrics shows `lyrics-empty-edit` while omitting `lyrics-empty-import`.
     let bare = seed_wav_track(&boot, cx, dir.path(), 2, "Bravo");
     play_track(&boot, cx, bare, "Bravo", 0.0);
-    until(cx, |cx| {
-        visible(window, "lyrics-empty-edit", cx) && visible(window, "lyrics-empty-import", cx)
-    });
+    until(cx, |cx| visible(window, "lyrics-empty-edit", cx));
+    assert!(
+        cx.update_window(window, |_, window, _| {
+            window.try_find("lyrics-empty-import").is_none()
+        })
+        .expect("workbench"),
+        "LiveLyricsView must omit lyrics-empty-import"
+    );
     assert!(
         !visible(window, "lyrics-line-0", cx),
         "the previous track's lines must disappear"
@@ -338,7 +427,7 @@ fn lyrics_follow_mode_opens_updates_on_track_change_dedups_and_shows_empty_state
 }
 
 // ---------------------------------------------------------------------------------------------
-// 2. Row context menu
+// 2. Row context menu & track tab mode switching
 // ---------------------------------------------------------------------------------------------
 
 #[gpui_kit::test]
@@ -356,47 +445,74 @@ fn lyrics_row_context_menu_view_and_edit_enabled_only_for_single_selection(
             seed_one_track(state, cx, sample_track(2, "Bravo"))
         })
     });
-    render(cx, boot.window);
+    wait_for_element(cx, boot.window, format!("track-row-{alpha}"));
+    wait_for_element(cx, boot.window, format!("track-row-{bravo}"));
 
     cx.update_window(boot.window, |_, window, cx| {
         window.right_click(format!("track-row-{alpha}"), cx);
-        assert_ne!(window.find("ctx-lyrics-view").disabled(), Some(true));
-        assert_ne!(window.find("ctx-lyrics-edit").disabled(), Some(true));
-        window.click("ctx-lyrics-view", cx);
+        window.render_frame(cx);
+        assert!(window.find("ctx-plugin-lyrics.track-view").visible());
+        assert_ne!(
+            window.find("ctx-plugin-lyrics.track-view").disabled(),
+            Some(true)
+        );
+        assert!(window.find("ctx-plugin-lyrics.track-edit").visible());
+        assert_ne!(
+            window.find("ctx-plugin-lyrics.track-edit").disabled(),
+            Some(true)
+        );
+        window.click("ctx-plugin-lyrics.track-view", cx);
     })
     .expect("workbench");
     cx.run_until_parked();
 
-    let view_tab = lyrics_tabs(&boot, cx)
+    let (view_tab, view_state) = lyrics_track_tabs(&boot, cx)
         .into_iter()
-        .find(|(_, state)| state.track_id == Some(alpha) && state.mode == LyricsMode::View)
-        .expect("pinned view tab")
-        .0;
-    assert!(!tab_state(&boot, &view_tab, cx).follow);
-
-    cx.update_window(boot.window, |_, window, cx| {
-        window.right_click(format!("track-row-{alpha}"), cx);
-        window.click("ctx-lyrics-edit", cx);
-    })
-    .expect("workbench");
-    cx.run_until_parked();
-    let edit_tab = lyrics_tabs(&boot, cx)
-        .into_iter()
-        .find(|(_, state)| state.track_id == Some(alpha) && state.mode == LyricsMode::Edit)
-        .expect("pinned edit tab")
-        .0;
-    assert_ne!(edit_tab, view_tab);
-    assert_eq!(tab_count(&boot, cx), 2);
-
-    // Repeating the command deduplicates by `(track_id, mode)`.
+        .find(|(_, state)| state.track_id == alpha)
+        .expect("track view tab");
+    assert_eq!(view_state.mode, LyricsMode::View);
     assert_eq!(
-        run_command(&boot, cx, "view", vec![alpha]),
-        view_tab,
-        "reopening the same pinned view focuses it"
+        cx.read(|cx| {
+            boot.state
+                .read(cx)
+                .tool_windows()
+                .values()
+                .find(|tw| tw.tab.id == view_tab)
+                .expect("view tool window")
+                .tab
+                .run_id
+                .clone()
+        }),
+        format!("track:{alpha}")
     );
-    assert_eq!(tab_count(&boot, cx), 2);
 
-    // Multi-selection greys both items out and cannot open anything new.
+    // Invoking `"edit"` on the clean tab reuses `"track:{alpha}"` and flips mode to Edit.
+    cx.update_window(boot.window, |_, window, cx| {
+        window.right_click(format!("track-row-{alpha}"), cx);
+        window.render_frame(cx);
+        window.click("ctx-plugin-lyrics.track-edit", cx);
+    })
+    .expect("workbench");
+    cx.run_until_parked();
+    assert_eq!(lyrics_track_tabs(&boot, cx).len(), 1);
+    assert_eq!(tab_state(&boot, &view_tab, cx).mode, LyricsMode::Edit);
+
+    // Clean `"view"` flips back in place.
+    assert_eq!(run_command(&boot, cx, "view", vec![alpha]), view_tab);
+    assert_eq!(lyrics_track_tabs(&boot, cx).len(), 1);
+    assert_eq!(tab_state(&boot, &view_tab, cx).mode, LyricsMode::View);
+
+    // Dirty unsaved edits stay in Edit mode when `"view"` reopens the same track (Review Focus #4).
+    assert_eq!(run_command(&boot, cx, "edit", vec![alpha]), view_tab);
+    let (tool_win, _) = open_pane::<TrackLyricsView>(cx, &boot.state, &view_tab);
+    until(cx, |cx| visible(tool_win, "lyrics-kind-tabs", cx));
+    click(tool_win, "lyrics-kind-unsynced", cx);
+    assert!(cx.read(|cx| boot.state.read(cx).tab_dirty_for_test(&view_tab, cx)));
+    assert_eq!(run_command(&boot, cx, "view", vec![alpha]), view_tab);
+    assert_eq!(tab_state(&boot, &view_tab, cx).mode, LyricsMode::Edit);
+    assert!(cx.read(|cx| boot.state.read(cx).tab_dirty_for_test(&view_tab, cx)));
+
+    // Multi-selection omits SingleOnly `lyrics.track` menu items completely (Review Focus #5).
     cx.update(|cx| {
         boot.state
             .update(cx, |state, cx| state.select_tracks(vec![alpha, bravo], cx));
@@ -404,14 +520,15 @@ fn lyrics_row_context_menu_view_and_edit_enabled_only_for_single_selection(
     cx.update_window(boot.window, |_, window, cx| {
         window.render_frame(cx);
         window.right_click(format!("track-row-{alpha}"), cx);
-        assert_eq!(window.find("ctx-lyrics-view").disabled(), Some(true));
-        assert_eq!(window.find("ctx-lyrics-edit").disabled(), Some(true));
-        window.click("ctx-lyrics-view", cx);
-        window.click("ctx-lyrics-edit", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("ctx-plugin-lyrics.track-view").is_none());
+        assert!(window.try_find("ctx-plugin-lyrics.track-edit").is_none());
+        assert!(window.find("ctx-plugin-cover-viewer.track-view").visible());
+        window.press("escape", cx);
     })
     .expect("workbench");
     cx.run_until_parked();
-    assert_eq!(tab_count(&boot, cx), 2);
+    assert_eq!(lyrics_track_tabs(&boot, cx).len(), 1);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -430,7 +547,7 @@ fn lyrics_viewer_renders_bilingual_lines_and_click_seeks_track(cx: &mut TestAppC
     );
     let track = seed_track(&boot, cx, 1, "夜曲 · Nocturne", &path);
     let (tab, window, _pane) = open_lyrics_tab(&boot, cx, "view", vec![track]);
-    assert_eq!(tab_state(&boot, &tab, cx).track_id, Some(track));
+    assert_eq!(tab_state(&boot, &tab, cx).track_id, track);
 
     until(cx, |cx| visible(window, "lyrics-line-1", cx));
     let painted = all_text(window, cx);
@@ -441,18 +558,19 @@ fn lyrics_viewer_renders_bilingual_lines_and_click_seeks_track(cx: &mut TestAppC
     start_real_playback(&boot, cx, track);
     click(window, "lyrics-line-1", cx);
     until(cx, |cx| {
-        let snapshot = cx.read(|cx| boot.state.read(cx).player_snapshot().clone());
-        snapshot.track_id == Some(track) && (snapshot.current_time - 2.0).abs() < 0.5
+        let snapshot = cx.read(|cx| boot.state.read(cx).playback_snapshot().clone());
+        snapshot.player_state.track_id == Some(track) && (snapshot.position_sec - 2.0).abs() < 0.5
     });
 }
 
 fn start_real_playback(boot: &Boot, cx: &mut TestAppContext, track_id: i64) {
     cx.update(|cx| {
-        boot.state
-            .update(cx, |state, cx| state.play_track(track_id, cx))
+        boot.state.update(cx, |state, cx| {
+            state.play_or_toggle_track(track_id, Some(state.query().clone()), cx)
+        })
     });
     until(cx, |cx| {
-        let snapshot = cx.read(|cx| boot.state.read(cx).player_snapshot().clone());
+        let snapshot = cx.read(|cx| boot.state.read(cx).playback_snapshot().player_state.clone());
         snapshot.track_id == Some(track_id) && snapshot.status == PlayerStatus::Playing
     });
 }
@@ -566,37 +684,54 @@ fn lyrics_editor_dirty_guard_follow_lock_save_mutual_exclusion_and_undo(cx: &mut
     );
     save_embedded(&boot, cx, bravo, LyricsKind::Synced, "[00:10.00]Bravo one");
 
-    let tab = run_command(&boot, cx, "open", Vec::new());
-    let (window, _pane) = open_pane::<LyricsView>(cx, &boot.state, &tab);
+    let live_tab = launch_live(&boot, cx);
+    render(cx, boot.window);
     play_track(&boot, cx, alpha, "Alpha", 1.5);
-    until(cx, |cx| visible(window, "lyrics-line-0", cx));
-    assert!(all_text(window, cx).contains("Alpha one"));
+    until(cx, |cx| visible(boot.window, "lyrics-line-0", cx));
+    assert!(all_text(boot.window, cx).contains("Alpha one"));
 
-    // Entering edit from the follow tab locks the edit subject to Alpha.
-    click(window, "lyrics-edit-toggle", cx);
-    until(cx, |cx| visible(window, "lyrics-kind-tabs", cx));
-    assert_eq!(tab_state(&boot, &tab, cx).mode, LyricsMode::Edit);
+    // Clicking Edit in `LiveLyricsView` opens `"lyrics.track"` (`"track:{alpha}"`) ToolWindow without
+    // mutating `"lyrics.live"`.
+    click(boot.window, "lyrics-edit-toggle", cx);
+    cx.run_until_parked();
+    let edit_tab = cx.read(|cx| {
+        let state = boot.state.read(cx);
+        let tw = state
+            .tool_windows()
+            .values()
+            .find(|tw| tw.entry_id == TRACK_ENTRY && tw.tab.run_id == format!("track:{alpha}"))
+            .expect("active track edit tool window");
+        let live = &state.workspace().tabs[&live_tab];
+        assert_eq!(live.plugin, LIVE_ENTRY);
+        assert_eq!(live.run_id, "live");
+        assert!(!state.tab_dirty_for_test(&live_tab, cx));
+        tw.tab.id.clone()
+    });
+    let (edit_win, _) = open_pane::<TrackLyricsView>(cx, &boot.state, &edit_tab);
+    until(cx, |cx| visible(edit_win, "lyrics-kind-tabs", cx));
+    assert_eq!(tab_count(&boot, cx), 2);
+    assert_eq!(tab_state(&boot, &edit_tab, cx).mode, LyricsMode::Edit);
 
-    click(window, "lyrics-kind-unsynced", cx);
+    click(edit_win, "lyrics-kind-unsynced", cx);
     assert!(
-        cx.read(|cx| boot.state.read(cx).tab_dirty(&tab, cx)),
+        cx.read(|cx| boot.state.read(cx).tab_dirty_for_test(&edit_tab, cx)),
         "a mode switch is an unsaved change"
     );
 
     // Playback moving to Bravo must not replace Alpha's draft or title.
     play_track(&boot, cx, bravo, "Bravo", 0.0);
-    click(window, "lyrics-kind-synced", cx);
-    let painted = all_text(window, cx);
+    click(edit_win, "lyrics-kind-synced", cx);
+    let painted = all_text(edit_win, cx);
     assert!(painted.contains("Alpha one"), "draft: {painted}");
     assert!(!painted.contains("Bravo one"), "draft: {painted}");
-    click(window, "lyrics-kind-unsynced", cx);
+    click(edit_win, "lyrics-kind-unsynced", cx);
 
     // Save unsynced: the synced tag is deleted and the unsynced tag is written.
-    click(window, "lyrics-save-btn", cx);
+    click(edit_win, "lyrics-save-btn", cx);
     until(cx, |cx| {
-        !cx.read(|cx| boot.state.read(cx).tab_dirty(&tab, cx))
+        !cx.read(|cx| boot.state.read(cx).tab_dirty_for_test(&edit_tab, cx))
     });
-    assert_eq!(tab_state(&boot, &tab, cx).mode, LyricsMode::View);
+    assert_eq!(tab_state(&boot, &edit_tab, cx).mode, LyricsMode::View);
     let batch = cx
         .read(|cx| boot.state.read(cx).last_edit_batch_id())
         .expect("save records an edit batch");
@@ -610,6 +745,11 @@ fn lyrics_editor_dirty_guard_follow_lock_save_mutual_exclusion_and_undo(cx: &mut
         LyricsKind::Synced,
         "a background track switch must not redirect the save"
     );
+
+    // The `"lyrics.live"` canvas tab kept following playback to Bravo independently.
+    until(cx, |cx| {
+        visible(boot.window, "lyrics-line-0", cx) && all_text(boot.window, cx).contains("Bravo one")
+    });
 
     // Undo restores the original synced tag.
     let app = cx.read(|cx| boot.state.read(cx).app().clone());
@@ -639,7 +779,7 @@ fn lyrics_settings_page_and_gear_popover_sync_read_source_and_save_target_across
         boot.state.update(cx, |state, cx| {
             state.open_settings(
                 SettingsTab::Plugin {
-                    plugin: PLUGIN,
+                    plugin: MODULE,
                     page: "general",
                 },
                 cx,
@@ -697,7 +837,7 @@ fn lyrics_settings_page_and_gear_popover_sync_read_source_and_save_target_across
     cx.update(|cx| {
         rv_ui::test_support::plugin_host(boot.state.read(cx), None)
             .services()
-            .notify_plugin_settings_changed(PLUGIN, cx);
+            .notify_plugin_settings_changed(MODULE, cx);
     });
     until(cx, |cx| {
         window_label(window, "lyrics-source-badge", cx) == ".lrc"
@@ -715,7 +855,7 @@ fn lyrics_settings_page_and_gear_popover_sync_read_source_and_save_target_across
     let tuned = tab_state(&boot, &tab, cx);
     assert!(!tuned.config.show_bilingual);
     assert_eq!(tuned.config.offset_ms, 100);
-    let subject = (tuned.follow, tuned.track_id, tuned.mode);
+    let subject = (tuned.track_id, tuned.mode);
 
     click(window, "lyrics-config-reset", cx);
     let reset = tab_state(&boot, &tab, cx);
@@ -724,7 +864,7 @@ fn lyrics_settings_page_and_gear_popover_sync_read_source_and_save_target_across
         rv_plugin_lyrics::test_support::LyricsConfig::default()
     );
     assert_eq!(
-        (reset.follow, reset.track_id, reset.mode),
+        (reset.track_id, reset.mode),
         subject,
         "reset keeps the tab subject"
     );
@@ -802,15 +942,8 @@ fn lyrics_responsive_layout_audit_ltr_cjk_rtl_wide_and_narrow(cx: &mut TestAppCo
         "[00:01.00]Blue in Green\n[00:01.00]蓝绿之间\n[00:02.00]A long second line that wraps\n[00:02.00]很长很长的第二行歌词需要折行\n",
     );
     let track = seed_track(&boot, cx, 1, "Blue in Green", &path);
-    let tab = run_command(&boot, cx, "view", vec![track]);
-    cx.update(|cx| {
-        boot.state.update(cx, |state, cx| {
-            state.set_dock_open(DockZoneId::Right, true, cx);
-            state.set_dock_width(DockZoneId::Right, 560.0, cx);
-        });
-    });
-    render(cx, boot.window);
-    until(cx, |cx| visible(boot.window, "lyrics-line-1", cx));
+    let (tab, tool_win, _) = open_lyrics_tab(&boot, cx, "view", vec![track]);
+    until(cx, |cx| visible(tool_win, "lyrics-line-1", cx));
 
     let root = format!("lyrics-view-{tab}");
     let line0 = "lyrics-line-0".to_owned();
@@ -821,13 +954,9 @@ fn lyrics_responsive_layout_audit_ltr_cjk_rtl_wide_and_narrow(cx: &mut TestAppCo
                 .update(cx, |state, cx| state.set_locale(locale, cx));
         });
         for width in [560.0, 220.0] {
-            cx.update(|cx| {
-                boot.state.update(cx, |state, cx| {
-                    state.set_dock_width(DockZoneId::Right, width, cx)
-                });
-            });
-            render(cx, boot.window);
-            cx.update_window(boot.window, |_, window, cx| {
+            cx.simulate_window_resize(tool_win, size(px(width), px(640.)));
+            render(cx, tool_win);
+            cx.update_window(tool_win, |_, window, cx| {
                 window.render_frame(cx);
                 assert_within_viewport(
                     window,
@@ -844,7 +973,7 @@ fn lyrics_responsive_layout_audit_ltr_cjk_rtl_wide_and_narrow(cx: &mut TestAppCo
                     &[root.as_str(), "lyrics-viewer-list", line0.as_str()],
                 );
             })
-            .expect("workbench");
+            .expect("tool window");
         }
     }
 
@@ -853,17 +982,13 @@ fn lyrics_responsive_layout_audit_ltr_cjk_rtl_wide_and_narrow(cx: &mut TestAppCo
         boot.state
             .update(cx, |state, cx| state.set_locale(Locale::Ar, cx));
     });
-    render(cx, boot.window);
-    click(boot.window, "lyrics-edit-toggle", cx);
-    until(cx, |cx| visible(boot.window, "lyrics-kind-tabs", cx));
+    render(cx, tool_win);
+    click(tool_win, "lyrics-edit-toggle", cx);
+    until(cx, |cx| visible(tool_win, "lyrics-kind-tabs", cx));
     for width in [560.0, 220.0] {
-        cx.update(|cx| {
-            boot.state.update(cx, |state, cx| {
-                state.set_dock_width(DockZoneId::Right, width, cx)
-            });
-        });
-        render(cx, boot.window);
-        cx.update_window(boot.window, |_, window, cx| {
+        cx.simulate_window_resize(tool_win, size(px(width), px(640.)));
+        render(cx, tool_win);
+        cx.update_window(tool_win, |_, window, cx| {
             window.render_frame(cx);
             assert_within_viewport(
                 window,
@@ -912,14 +1037,14 @@ fn lyrics_header_done_toasts_block_reason_when_dirty_cannot_save(cx: &mut TestAp
         "header Done must stay in Edit mode when dirty and blocked"
     );
     assert!(
-        cx.read(|cx| boot.state.read(cx).tab_dirty(&tab, cx)),
+        cx.read(|cx| boot.state.read(cx).tab_dirty_for_test(&tab, cx)),
         "blocked draft remains dirty"
     );
     let toast = cx.read(|cx| {
         boot.state
             .read(cx)
             .toasts()
-            .iter()
+            .into_iter()
             .find(|toast| toast.tone == ToastTone::Warn && toast.message == expected_warning)
             .cloned()
     });
@@ -952,7 +1077,7 @@ fn lyrics_uncached_track_title_backfills_asynchronously(cx: &mut TestAppContext)
     cx.update(|cx| {
         boot.state.update(cx, |state, cx| {
             state.run_plugin_command(
-                PLUGIN,
+                TRACK_ENTRY,
                 "view",
                 Invocation {
                     track_ids: vec![track_id],
@@ -967,24 +1092,369 @@ fn lyrics_uncached_track_title_backfills_asynchronously(cx: &mut TestAppContext)
     let tab = cx.read(|cx| {
         boot.state
             .read(cx)
-            .active_tab(DockZoneId::Right)
-            .filter(|tab| tab.plugin == PLUGIN)
-            .expect("active lyrics tab")
+            .tool_windows()
+            .values()
+            .find(|tw| tw.entry_id == TRACK_ENTRY && tw.tab.run_id == format!("track:{track_id}"))
+            .expect("active lyrics tool window")
+            .tab
             .id
             .clone()
     });
     assert_eq!(
-        cx.read(|cx| boot.state.read(cx).workspace().tabs[&tab].title.clone()),
+        cx.read(|cx| {
+            boot.state
+                .read(cx)
+                .tool_windows()
+                .values()
+                .find(|tw| tw.tab.id == tab)
+                .expect("tool window")
+                .tab
+                .title
+                .clone()
+        }),
         None,
         "uncached track opens with title=None instead of querying SQLite on the UI thread"
     );
 
-    let (window, _pane) = open_pane::<LyricsView>(cx, &boot.state, &tab);
+    let (window, _pane) = open_pane::<TrackLyricsView>(cx, &boot.state, &tab);
     render(cx, window);
     until(cx, |cx| {
         cx.read(|cx| {
-            boot.state.read(cx).workspace().tabs[&tab].title.as_deref()
+            boot.state
+                .read(cx)
+                .tool_windows()
+                .values()
+                .find(|tw| tw.tab.id == tab)
+                .and_then(|tw| tw.tab.title.as_deref())
                 == Some("Off-Page Lyrics Title")
         })
     });
+}
+
+#[gpui_kit::test]
+fn real_playback_lyrics_resume_paused_seek_next_and_pinned_stop(cx: &mut TestAppContext) {
+    use super::playback::{seed_wav, transport};
+    use gpui_kit::{ScrollDelta, point};
+    use rv_ui::WorkbenchState;
+    use std::time::Duration;
+
+    let boot = boot(cx);
+    let dir = tempfile::tempdir().unwrap();
+    let alpha = seed_wav(&boot, cx, dir.path(), 1, "Alpha", false);
+    let bravo = seed_wav(&boot, cx, dir.path(), 2, "Bravo", false);
+    write_sidecar(
+        &dir.path().join("Alpha.wav"),
+        "[00:00.00]Start\n[00:04.00]Seek target\n[00:04.30]After resume\n",
+    );
+    write_sidecar(&dir.path().join("Bravo.wav"), "[00:15.00]Later\n");
+    let (_, window, following) = open_live_tab(&boot, cx);
+    transport(
+        &boot,
+        cx,
+        |state, cx| state.play_or_toggle_track(alpha, Some(state.query().clone()), cx),
+        PlayerStatus::Playing,
+        Some(alpha),
+    );
+    until(cx, |cx| {
+        cx.read(|cx| following.read(cx).playhead_for_test().0 == Some(0))
+    });
+    transport(
+        &boot,
+        cx,
+        WorkbenchState::toggle_play_pause,
+        PlayerStatus::Paused,
+        Some(alpha),
+    );
+    transport(
+        &boot,
+        cx,
+        |state, cx| state.seek_for_test(4.0, cx),
+        PlayerStatus::Paused,
+        Some(alpha),
+    );
+    assert_eq!(
+        cx.read(|cx| following.read(cx).playhead_for_test()),
+        (Some(1), false, false)
+    );
+
+    transport(
+        &boot,
+        cx,
+        WorkbenchState::toggle_play_pause,
+        PlayerStatus::Playing,
+        Some(alpha),
+    );
+    assert!(
+        cx.read(|cx| following.read(cx).playhead_for_test().1),
+        "resume restarts the timer"
+    );
+    until(cx, |cx| {
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.read(|cx| following.read(cx).playhead_for_test().0 == Some(2))
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.scroll("lyrics-viewer-list", ScrollDelta::Lines(point(0., -2.)), cx);
+    })
+    .unwrap();
+    assert!(cx.read(|cx| following.read(cx).playhead_for_test().2));
+    transport(
+        &boot,
+        cx,
+        WorkbenchState::play_next,
+        PlayerStatus::Playing,
+        Some(bravo),
+    );
+    assert_eq!(
+        cx.read(|cx| following.read(cx).playhead_for_test()),
+        (None, true, false)
+    );
+
+    let (_, _, pinned) = open_lyrics_tab(&boot, cx, "view", vec![alpha]);
+    transport(
+        &boot,
+        cx,
+        |state, cx| state.play_or_toggle_track(alpha, Some(state.query().clone()), cx),
+        PlayerStatus::Playing,
+        Some(alpha),
+    );
+    until(cx, |cx| {
+        cx.read(|cx| pinned.read(cx).playhead_for_test().0.is_some())
+    });
+    transport(
+        &boot,
+        cx,
+        WorkbenchState::stop_playback,
+        PlayerStatus::Idle,
+        None,
+    );
+    assert_eq!(
+        cx.read(|cx| pinned.read(cx).playhead_for_test()),
+        (None, false, false)
+    );
+}
+
+#[gpui_kit::test]
+fn lyrics_tap_controls_follow_real_host_transport(cx: &mut TestAppContext) {
+    use super::playback::{seed_wav, transport};
+    use rv_ui::WorkbenchState;
+
+    let boot = boot(cx);
+    let dir = tempfile::tempdir().unwrap();
+    let track = seed_wav(&boot, cx, dir.path(), 1, "Alpha", false);
+    write_sidecar(&dir.path().join("Alpha.wav"), "[00:01.00]First line\n");
+    let (_, window, _) = open_lyrics_tab(&boot, cx, "edit", vec![track]);
+    until(cx, |cx| visible(window, "lyrics-tap-play-toggle", cx));
+    let label = |cx: &mut TestAppContext, key| {
+        render(cx, window);
+        assert_eq!(
+            window_label(window, "lyrics-tap-play-toggle", cx),
+            cx.read(|cx| boot.state.read(cx).t(key))
+        );
+    };
+    transport(
+        &boot,
+        cx,
+        |state, cx| state.play_or_toggle_track(track, Some(state.query().clone()), cx),
+        PlayerStatus::Playing,
+        Some(track),
+    );
+    label(cx, "lyrics.editor.pause");
+    transport(
+        &boot,
+        cx,
+        WorkbenchState::toggle_play_pause,
+        PlayerStatus::Paused,
+        Some(track),
+    );
+    label(cx, "lyrics.editor.play");
+    transport(
+        &boot,
+        cx,
+        WorkbenchState::toggle_play_pause,
+        PlayerStatus::Playing,
+        Some(track),
+    );
+    label(cx, "lyrics.editor.pause");
+    transport(
+        &boot,
+        cx,
+        WorkbenchState::stop_playback,
+        PlayerStatus::Idle,
+        None,
+    );
+    label(cx, "lyrics.editor.play");
+}
+
+#[gpui_kit::test]
+fn lyrics_atomic_write_commits_and_releases_quit_guard_after_tab_close(cx: &mut TestAppContext) {
+    use super::playback::seed_wav;
+    use rv_media::GLOBAL_WRITE_GATE;
+
+    let boot = boot(cx);
+    let dir = tempfile::tempdir().unwrap();
+    let track = seed_wav(&boot, cx, dir.path(), 1, "Alpha", false);
+    let audio = dir.path().join("Alpha.wav");
+    let original = "[00:01.00]First line\n";
+    let sidecar = write_sidecar(&audio, original);
+    set_plugin_settings(
+        &boot,
+        cx,
+        LyricsReadSource::SidecarFirst,
+        LyricsSaveTarget::EmbeddedAndSidecar,
+    );
+
+    let (tab, tool_win, _) = open_lyrics_tab(&boot, cx, "edit", vec![track]);
+    until(cx, |cx| visible(tool_win, "lyrics-tap-row-0", cx));
+    click(tool_win, "lyrics-tap-nudge-plus", cx);
+    assert!(cx.read(|cx| boot.state.read(cx).tab_dirty_for_test(&tab, cx)));
+    let (app, runtime) = cx.read(|cx| {
+        let state = boot.state.read(cx);
+        (state.app().clone(), state.tokio_handle().clone())
+    });
+    let lock = runtime.block_on(GLOBAL_WRITE_GATE.acquire_paths([audio, sidecar.clone()]));
+    click(tool_win, "lyrics-save-btn", cx);
+    cx.dispatch_action(tool_win, CloseWindow);
+    render(cx, tool_win);
+    click(tool_win, "tool-window-discard-confirm", cx);
+    cx.read(|cx| {
+        let state = boot.state.read(cx);
+        assert!(state.tool_window_id_for_tab(&tab).is_none());
+        assert_eq!(state.quit_guard_state(cx).active_long_tasks, 1);
+        assert!(state.last_edit_batch_id().is_none());
+    });
+    assert!(app.quit_guard().is_active());
+    assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), original);
+    drop(lock);
+    until(cx, |cx| {
+        cx.read(|cx| boot.state.read(cx).quit_guard_state(cx).active_long_tasks == 0)
+    });
+    assert!(!app.quit_guard().is_active());
+    let embedded = embedded_lyrics(&boot, cx, track).unwrap();
+    let sidecar_text = std::fs::read_to_string(&sidecar).unwrap();
+    for text in [&embedded.text, &sidecar_text] {
+        let doc = rv_media::lyrics::parse_lyrics(text);
+        assert_eq!(doc.lines.len(), 1);
+        assert_eq!(doc.lines[0].text, "First line");
+        assert_eq!(doc.lines[0].time_ms, Some(1_100));
+    }
+    let batch_id = cx.read(|cx| boot.state.read(cx).last_edit_batch_id().unwrap());
+    let diff = app.batch_diff(&UndoBatchParams { batch_id }).unwrap();
+    assert_eq!(
+        diff.items
+            .iter()
+            .map(|item| item.track_id)
+            .collect::<Vec<_>>(),
+        [track]
+    );
+    runtime
+        .block_on(app.undo_batch(&UndoBatchParams { batch_id }))
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), original);
+    assert!(embedded_lyrics(&boot, cx, track).is_none());
+}
+
+#[gpui_kit::test]
+fn lyrics_live_palette_hides_when_open_and_empty_edit_opens_track_tool_window(
+    cx: &mut TestAppContext,
+) {
+    let boot = boot(cx);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bare = seed_wav_track(&boot, cx, dir.path(), 1, "BareTrack");
+
+    // ClassicWorkbench boots with `tab-lyrics-live` already placed; close it first to verify
+    // `+ Add Block` visibility transitions.
+    cx.update_window(boot.window, |_, window, cx| {
+        boot.state.update(cx, |state, cx| {
+            state.close_canvas_tabs_by_id(&["tab-lyrics-live".to_owned()], cx);
+            state.set_editing_layout(true, cx);
+        });
+        window.render_frame(cx);
+        window.click("titlebar-add-block", cx);
+        window.render_frame(cx);
+        assert!(window.find("palette-add-lyrics.live").visible());
+        window.click("palette-add-lyrics.live", cx);
+        window.render_frame(cx);
+    })
+    .expect("workbench");
+    cx.run_until_parked();
+
+    let live_tab = cx.read(|cx| {
+        boot.state
+            .read(cx)
+            .workspace()
+            .find_tab_by_run_id(LIVE_ENTRY, "live")
+            .expect("live lyrics tab")
+            .id
+            .clone()
+    });
+
+    cx.update_window(boot.window, |_, window, cx| {
+        window.click("titlebar-add-block", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("palette-add-lyrics.live").is_none());
+        window.press("escape", cx);
+    })
+    .expect("workbench");
+    cx.run_until_parked();
+
+    cx.update_window(boot.window, |_, window, cx| {
+        window.dispatch_action(
+            Box::new(OpenPlugin {
+                plugin: LIVE_ENTRY.to_owned(),
+            }),
+            cx,
+        );
+        window.render_frame(cx);
+    })
+    .expect("workbench");
+    cx.run_until_parked();
+    assert_eq!(tab_count(&boot, cx), 1);
+
+    cx.update_window(boot.window, |_, window, cx| {
+        boot.state.update(cx, |state, cx| {
+            state.close_canvas_tabs_by_id(std::slice::from_ref(&live_tab), cx);
+        });
+        window.render_frame(cx);
+        window.click("titlebar-add-block", cx);
+        window.render_frame(cx);
+        assert!(window.find("palette-add-lyrics.live").visible());
+        window.press("escape", cx);
+        boot.state
+            .update(cx, |state, cx| state.set_editing_layout(false, cx));
+    })
+    .expect("workbench");
+    assert_eq!(tab_count(&boot, cx), 0);
+
+    // Reopen `lyrics.live`, play bare track, confirm `lyrics-empty-import` is absent, and click
+    // `lyrics-empty-edit` -> opens `lyrics.track` ToolWindow in Edit mode without mutating `lyrics.live`.
+    let live_tab = launch_live(&boot, cx);
+    cx.update(|cx| {
+        boot.state
+            .update(cx, |state, cx| state.set_editing_layout(false, cx));
+    });
+    play_track(&boot, cx, bare, "BareTrack", 0.0);
+    until(cx, |cx| visible(boot.window, "lyrics-empty-edit", cx));
+    assert!(
+        cx.update_window(boot.window, |_, window, _| {
+            window.try_find("lyrics-empty-import").is_none()
+        })
+        .expect("workbench")
+    );
+    click(boot.window, "lyrics-empty-edit", cx);
+    cx.run_until_parked();
+
+    let track_tab = cx.read(|cx| {
+        let state = boot.state.read(cx);
+        let tw = state
+            .tool_windows()
+            .values()
+            .find(|tw| tw.entry_id == TRACK_ENTRY && tw.tab.run_id == format!("track:{bare}"))
+            .expect("opened track lyrics tool window");
+        assert_eq!(state.workspace().tabs[&live_tab].plugin, LIVE_ENTRY);
+        assert_eq!(state.workspace().tabs[&live_tab].run_id, "live");
+        tw.tab.id.clone()
+    });
+    assert_eq!(tab_count(&boot, cx), 2);
+    assert_eq!(tab_state(&boot, &track_tab, cx).mode, LyricsMode::Edit);
 }

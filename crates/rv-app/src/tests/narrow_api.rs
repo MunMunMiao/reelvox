@@ -16,18 +16,33 @@ use crate::{AppService, AppServiceConfig, DesktopShellHooks, PlayerTransport};
 #[cfg(feature = "test-support")]
 #[test]
 fn transport_exposes_audio_tap_without_engine_handle() {
+    use rv_audio::TapStreamState;
+
     let test = open_app();
     let tap = test.app.transport().audio_tap();
     let lease = tap.subscribe();
-    tap.inject_test_samples(&[0.5, -0.5, 0.25, -0.25], 2, 48_000, 1.0, 9, true);
+    assert_eq!(tap.active_consumer_count_for_test(), 1);
+    tap.inject_test_samples(
+        &[0.5, -0.5, 0.25, -0.25],
+        2,
+        48_000,
+        1.0,
+        7,
+        9,
+        TapStreamState::Active,
+    );
 
     let mut snapshot = rv_audio::AudioTapSnapshot::default();
     tap.read_snapshot(rv_audio::TapPoint::PreFader, 2, &mut snapshot);
     assert_eq!(snapshot.samples, vec![0.5, -0.5, 0.25, -0.25]);
     assert_eq!((snapshot.channels, snapshot.sample_rate), (2, 48_000));
-    assert!(snapshot.signal_active);
-    assert!(tap.is_signal_active());
+    assert_eq!((snapshot.voice_id, snapshot.generation), (7, 9));
+    assert_eq!(snapshot.stream_state, TapStreamState::Active);
+    assert_eq!(tap.stream_state(), TapStreamState::Active);
+    tap.close_stream_for_test();
+    assert_eq!(tap.stream_state(), TapStreamState::Closed);
     drop(lease);
+    assert_eq!(tap.active_consumer_count_for_test(), 0);
 }
 
 /// Point playback and the seeded spectrogram are reachable without an engine handle.

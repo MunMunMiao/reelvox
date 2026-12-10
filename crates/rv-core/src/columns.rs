@@ -4,17 +4,16 @@ use crate::ids::{ColumnId, SortField};
 use crate::{is_ecmascript_whitespace, js_round};
 use std::collections::{HashMap, HashSet};
 
-pub const CORE_COLUMN_IDS: [ColumnId; 7] = [
+pub const CORE_COLUMN_IDS: [ColumnId; 6] = [
     ColumnId::Cover,
     ColumnId::Title,
     ColumnId::Artist,
     ColumnId::Album,
     ColumnId::Format,
-    ColumnId::Health,
     ColumnId::Duration,
 ];
 
-pub const ALL_COLUMN_IDS: [ColumnId; 17] = ColumnId::ALL;
+pub const ALL_COLUMN_IDS: [ColumnId; 16] = ColumnId::ALL;
 
 pub const OPTIONAL_COLUMN_IDS: [ColumnId; 10] = [
     ColumnId::Genre,
@@ -83,7 +82,6 @@ const ARTIST: ColumnMeta = meta(
 );
 const ALBUM: ColumnMeta = meta(80, 170, 20, ColumnAlign::Left, true, Some(SortField::Album));
 const FORMAT: ColumnMeta = meta(64, 82, 10, ColumnAlign::Left, true, Some(SortField::Format));
-const HEALTH: ColumnMeta = meta(72, 96, 11, ColumnAlign::Left, false, None);
 const DURATION: ColumnMeta = meta(
     56,
     68,
@@ -131,7 +129,6 @@ pub fn column_meta(column: ColumnId) -> &'static ColumnMeta {
         ColumnId::Artist => &ARTIST,
         ColumnId::Album => &ALBUM,
         ColumnId::Format => &FORMAT,
-        ColumnId::Health => &HEALTH,
         ColumnId::Duration => &DURATION,
         ColumnId::Genre => &GENRE,
         ColumnId::Year => &YEAR,

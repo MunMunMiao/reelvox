@@ -127,7 +127,7 @@ pub(crate) fn render_model_effort(
         .h(metrics::CONTROL_H_MD)
         .min_w_0()
         .max_w_full()
-        .rounded(px(theme.radius_md))
+        .rounded(metrics::RADIUS_MD)
         .bg(if is_open {
             theme.surface_button_hover
         } else {

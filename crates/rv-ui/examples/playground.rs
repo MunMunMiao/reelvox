@@ -8,9 +8,9 @@
 //!
 //! Usage:
 //!   cargo run -p rv-ui --example playground --features devtools,test-support -- \
-//!     [--scene shell|settings|player-footer|track-properties|transcode|ai-chat] \
-//!     [--theme dark|light] [--locale en-US|zh-Hans|ar|...] [--size WxH] \
-//!     [--settings-tab general|playback|about|providers|skills|mcp] \
+//!     [--scene welcome|shell|edit-layout|player-card|track-properties|transcode-queue|ai-chat|settings|realtime-analyzers|spectrogram|lyrics] \
+//!     [--theme dark|light] [--color-theme studio-stone|...] [--font-size compact|default|large|extra-large] [--locale en-US|zh-Hans|ar|...] [--size WxH] \
+//!     [--tab general|appearance|playback|about|providers|skills|mcp] \
 //!     [--snap <out.png>] [--tree [<out.json>]]
 
 use std::path::{Path, PathBuf};
@@ -30,34 +30,38 @@ use image::{Frame, RgbaImage};
 use rv_app::{AppService, AppServiceConfig};
 use rv_audio::PlayerStatus;
 use rv_core::{
-    AgentStreamWireEvent, CreateConversationInput, CreateProviderInput, DockZoneId, Locale,
-    PlaybackMode, ProviderKind, ReasoningEffort, SettingsPatch, ThemePreference, TranscodePresetId,
+    AgentStreamWireEvent, CanvasItem, ColorThemeId, CreateConversationInput, CreateProviderInput,
+    LayoutPresetId, Locale, PlaybackMode, ProviderKind, ReasoningEffort, SettingsPatch,
+    ThemePreference, UiFontSize, WorkspaceState,
 };
 use rv_db::NewTrack;
+use rv_plugin_api::LaunchPlan;
 use rv_plugin_chat::test_support::ChatView;
-use rv_plugin_lyrics::LyricsView;
+use rv_plugin_lyrics::LiveLyricsView;
 use rv_plugin_oscilloscope::test_support::OscilloscopeView;
 use rv_plugin_peak_meter::test_support::PeakMeterView;
 use rv_plugin_properties::SingleView;
 use rv_plugin_spectrogram::test_support::SpectrogramView;
 use rv_plugin_spectrum::test_support::SpectrumView;
-use rv_plugin_transcode::TranscodeView;
-use rv_ui::layout::UnifiedFooter;
+use rv_plugin_transcode::test_support::TranscodeQueueView;
 use rv_ui::settings::SettingsDialogView;
 use rv_ui::state::{SettingsTab, WorkbenchState};
 use rv_ui::test_support::{create_plugin_pane, plugin_host, write_wav};
 use rv_ui::{AppRootView, actions};
 use rv_ui_kit::assets::ReelvoxAssets;
+use rv_ui_kit::components::SurfaceCard;
 use rv_ui_kit::theme;
 use serde_json::json;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Scene {
+    Welcome,
     Shell,
+    EditLayout,
     Settings,
-    PlayerFooter,
+    PlayerCard,
     TrackProperties,
-    Transcode,
+    TranscodeQueue,
     AiChat,
     RealtimeAnalyzers,
     Spectrogram,
@@ -67,28 +71,32 @@ enum Scene {
 impl Scene {
     fn parse(name: &str) -> Result<Self, String> {
         match name.trim().to_ascii_lowercase().as_str() {
+            "welcome" => Ok(Self::Welcome),
             "shell" => Ok(Self::Shell),
+            "edit-layout" | "edit" => Ok(Self::EditLayout),
             "settings" => Ok(Self::Settings),
-            "player-footer" | "footer" => Ok(Self::PlayerFooter),
+            "player-card" | "player" | "player-footer" | "footer" => Ok(Self::PlayerCard),
             "properties" | "track-properties" => Ok(Self::TrackProperties),
-            "transcode" => Ok(Self::Transcode),
+            "transcode-queue" | "transcode" => Ok(Self::TranscodeQueue),
             "chat" | "ai-chat" => Ok(Self::AiChat),
             "analyzers" | "realtime-analyzers" => Ok(Self::RealtimeAnalyzers),
             "spectrogram" => Ok(Self::Spectrogram),
             "lyrics" => Ok(Self::Lyrics),
             other => Err(format!(
-                "unknown scene {other:?}; expected one of: shell, settings, player-footer, track-properties, transcode, ai-chat, realtime-analyzers, spectrogram, lyrics"
+                "unknown scene {other:?}; expected one of: welcome, shell, edit-layout, player-card, track-properties, transcode-queue, ai-chat, settings, realtime-analyzers, spectrogram, lyrics"
             )),
         }
     }
 
     fn as_str(self) -> &'static str {
         match self {
+            Self::Welcome => "welcome",
             Self::Shell => "shell",
+            Self::EditLayout => "edit-layout",
             Self::Settings => "settings",
-            Self::PlayerFooter => "player-footer",
+            Self::PlayerCard => "player-card",
             Self::TrackProperties => "track-properties",
-            Self::Transcode => "transcode",
+            Self::TranscodeQueue => "transcode-queue",
             Self::AiChat => "ai-chat",
             Self::RealtimeAnalyzers => "realtime-analyzers",
             Self::Spectrogram => "spectrogram",
@@ -98,11 +106,13 @@ impl Scene {
 
     fn default_size(self) -> (f32, f32) {
         match self {
+            Self::Welcome => (1280.0, 820.0),
             Self::Shell => (1440.0, 900.0),
+            Self::EditLayout => (1440.0, 900.0),
             Self::Settings => (1160.0, 780.0),
-            Self::PlayerFooter => (1120.0, 220.0),
+            Self::PlayerCard => (440.0, 620.0),
             Self::TrackProperties => (860.0, 760.0),
-            Self::Transcode => (900.0, 720.0),
+            Self::TranscodeQueue => (900.0, 720.0),
             Self::AiChat => (680.0, 820.0),
             Self::RealtimeAnalyzers => (1120.0, 520.0),
             Self::Spectrogram => (1180.0, 660.0),
@@ -115,6 +125,8 @@ struct CliArgs {
     scene: Scene,
     settings_tab: SettingsTab,
     theme: ThemePreference,
+    color_theme: ColorThemeId,
+    font_size: UiFontSize,
     locale: Locale,
     size: (f32, f32),
     snap: Option<PathBuf>,
@@ -137,6 +149,8 @@ impl CliArgs {
             page: "providers",
         };
         let mut theme_pref = ThemePreference::Dark;
+        let mut color_theme = ColorThemeId::StudioStone;
+        let mut font_size = UiFontSize::Default;
         let mut locale = Locale::EnUs;
         let mut explicit_size: Option<(f32, f32)> = None;
         let mut snap: Option<PathBuf> = None;
@@ -151,12 +165,14 @@ impl CliArgs {
                 }
                 "--list-scenes" => {
                     for s in [
+                        Scene::Welcome,
                         Scene::Shell,
-                        Scene::Settings,
-                        Scene::PlayerFooter,
+                        Scene::EditLayout,
+                        Scene::PlayerCard,
                         Scene::TrackProperties,
-                        Scene::Transcode,
+                        Scene::TranscodeQueue,
                         Scene::AiChat,
+                        Scene::Settings,
                         Scene::RealtimeAnalyzers,
                         Scene::Spectrogram,
                         Scene::Lyrics,
@@ -171,11 +187,17 @@ impl CliArgs {
                         .unwrap_or_else(|| fatal("--scene requires a name"));
                     scene = Scene::parse(&val).unwrap_or_else(|e| fatal(&e));
                 }
-                "--settings-tab" => {
+                "--settings-tab" | "--tab" => {
                     let val = args
                         .next()
-                        .unwrap_or_else(|| fatal("--settings-tab requires a tab name"));
+                        .unwrap_or_else(|| fatal("--tab requires a tab name"));
                     settings_tab = parse_settings_tab(&val).unwrap_or_else(|e| fatal(&e));
+                }
+                "--color-theme" => {
+                    let val = args
+                        .next()
+                        .unwrap_or_else(|| fatal("--color-theme requires a theme id"));
+                    color_theme = parse_color_theme(&val).unwrap_or_else(|e| fatal(&e));
                 }
                 "--theme" => {
                     let val = args
@@ -188,6 +210,12 @@ impl CliArgs {
                             "unknown --theme {other:?}; expected dark or light"
                         )),
                     };
+                }
+                "--font-size" => {
+                    let val = args
+                        .next()
+                        .unwrap_or_else(|| fatal("--font-size requires a size"));
+                    font_size = parse_font_size(&val).unwrap_or_else(|e| fatal(&e));
                 }
                 "--locale" => {
                     let val = args
@@ -221,6 +249,8 @@ impl CliArgs {
             scene,
             settings_tab,
             theme: theme_pref,
+            color_theme,
+            font_size,
             locale,
             size: explicit_size.unwrap_or_else(|| scene.default_size()),
             snap,
@@ -240,9 +270,12 @@ fn print_help() {
          USAGE:\n  \
            cargo run -p rv-ui --example playground --features devtools,test-support -- [OPTIONS]\n\n\
          OPTIONS:\n  \
-           --scene <name>      Scene: shell | settings | player-footer | track-properties | transcode | ai-chat | realtime-analyzers | spectrogram | lyrics\n  \
-           --settings-tab <tab> Settings: general | playback | about | providers | skills | mcp (default: providers)\n  \
+           --scene <name>      Scene: welcome | shell | edit-layout | player-card | track-properties | transcode-queue | ai-chat | settings | realtime-analyzers | spectrogram | lyrics\n  \
+           --settings-tab <tab> Settings: general | appearance | playback | about | providers | skills | mcp (default: providers)\n  \
+           --tab <tab>         Alias for --settings-tab\n  \
            --theme <mode>      Theme: dark | light (default: dark)\n  \
+           --color-theme <id>  Color theme: studio-stone | mineral-slate | graphite-cobalt | vinyl-gold | phosphor-jade | nordic-fjord | tokyo-violet | sakura-rose | kyoto-matcha | obsidian-mono\n  \
+           --font-size <size>  UI font size: compact | default | large | extra-large (default: default)\n  \
            --locale <code>     Locale: en-US | zh-Hans | zh-Hant-HK | zh-Hant-TW | ja | ko | ar | es | fr | ru\n  \
            --size <WxH>        Window size in logical pixels, e.g. 1440x900\n  \
            --snap <out.png>    Render offscreen via GPU and save PNG without opening an OS window\n  \
@@ -255,6 +288,7 @@ fn print_help() {
 fn parse_settings_tab(name: &str) -> Result<SettingsTab, String> {
     match name.trim().to_ascii_lowercase().as_str() {
         "general" => Ok(SettingsTab::General),
+        "appearance" => Ok(SettingsTab::Appearance),
         "playback" => Ok(SettingsTab::Playback),
         "about" => Ok(SettingsTab::About),
         "providers" => Ok(SettingsTab::Plugin {
@@ -270,9 +304,31 @@ fn parse_settings_tab(name: &str) -> Result<SettingsTab, String> {
             page: "mcp",
         }),
         other => Err(format!(
-            "unknown --settings-tab {other:?}; expected general, playback, about, providers, skills, or mcp"
+            "unknown --settings-tab {other:?}; expected general, appearance, playback, about, providers, skills, or mcp"
         )),
     }
+}
+
+fn parse_color_theme(name: &str) -> Result<ColorThemeId, String> {
+    let normalized = name.trim().to_ascii_lowercase();
+    ColorThemeId::ALL
+        .into_iter()
+        .find(|id| id.as_str() == normalized)
+        .ok_or_else(|| {
+            let valid = ColorThemeId::ALL.map(ColorThemeId::as_str).join(", ");
+            format!("unknown --color-theme {name:?}; expected one of: {valid}")
+        })
+}
+
+fn parse_font_size(name: &str) -> Result<UiFontSize, String> {
+    let normalized = name.trim().to_ascii_lowercase();
+    UiFontSize::ALL
+        .into_iter()
+        .find(|size| size.as_str() == normalized)
+        .ok_or_else(|| {
+            let valid = UiFontSize::ALL.map(UiFontSize::as_str).join(", ");
+            format!("unknown --font-size {name:?}; expected one of: {valid}")
+        })
 }
 
 fn parse_locale(code: &str) -> Result<Locale, String> {
@@ -697,7 +753,7 @@ fn populate_chat_fixture(pane: &Entity<ChatView>, track_ids: &[i64], cx: &mut Ap
     });
 }
 
-/// Framed showcase wrapper for isolated sub-views (`player-footer`, `track-properties`, `transcode`, `ai-chat`, `settings`).
+/// Framed showcase wrapper for isolated sub-views (`player-card`, `track-properties`, `transcode-queue`, `ai-chat`, `settings`).
 struct SceneFrame {
     state: Entity<WorkbenchState>,
     title: String,
@@ -751,15 +807,11 @@ impl Render for SceneFrame {
                             .flex()
                             .flex_col()
                             .justify_center()
-                            .bg(mono.bg_panel)
+                            .bg(mono.bg)
                             .child(
-                                div()
+                                SurfaceCard::stage(mono)
                                     .w_full()
-                                    .rounded(px(mono.radius_lg))
-                                    .border_1()
-                                    .border_color(mono.border_strong)
                                     .overflow_hidden()
-                                    .bg(mono.bg)
                                     .child(self.body.clone()),
                             )
                     })
@@ -790,6 +842,7 @@ fn build_workbench_state(
     playback_settings.mode = PlaybackMode::RepeatAll;
     app.set_settings(SettingsPatch {
         playback: Some(Some(playback_settings)),
+        ui_font_size: Some(Some(cli.font_size)),
         ..Default::default()
     })
     .expect("set playground playback settings");
@@ -838,7 +891,7 @@ fn build_workbench_state(
         }
 
         let playing_row = state.tracks_page().rows.first().cloned();
-        let mut snap = state.player_snapshot().clone();
+        let mut snap = state.playback_snapshot().player_state.clone();
         snap.status = PlayerStatus::Playing;
         snap.track_id = Some(track_ids[0]);
         snap.duration = 562.0;
@@ -848,15 +901,28 @@ fn build_workbench_state(
 
         let is_dark = matches!(cli.theme, ThemePreference::Dark);
         state.set_system_dark(is_dark, cx);
+        state.set_color_theme(cli.color_theme, cx);
         state.set_theme(cli.theme, cx);
         state.set_locale(cli.locale, cx);
         state.note_viewport(f64::from(cli.size.0), f64::from(cli.size.1));
 
+        if cli.scene == Scene::Welcome {
+            state.open_welcome_walkthrough(cx);
+        } else {
+            state.apply_layout_preset(LayoutPresetId::ClassicWorkbench, cx);
+        }
+
         match cli.scene {
-            Scene::Shell => {
-                state.set_dock_width(DockZoneId::Right, 410.0, cx);
-                state.set_bottom_height(250.0, cx);
-                let _conv = app
+            Scene::Welcome
+            | Scene::PlayerCard
+            | Scene::TrackProperties
+            | Scene::TranscodeQueue
+            | Scene::AiChat
+            | Scene::RealtimeAnalyzers
+            | Scene::Spectrogram
+            | Scene::Lyrics => {}
+            Scene::Shell | Scene::EditLayout => {
+                let conv = app
                     .agent_conversation_create(CreateConversationInput {
                         provider_id,
                         model: Some("claude-sonnet-4-5".into()),
@@ -864,56 +930,33 @@ fn build_workbench_state(
                         worklist_id: Some(Some(default_wl)),
                     })
                     .expect("create conversation");
-                if let Some(id) = state
-                    .active_tab(DockZoneId::Right)
-                    .map(|tab| tab.id.clone())
-                {
-                    state.close_dock_tab(&id, cx);
-                }
-                state.open_plugin_tab(
-                    "chat",
-                    DockZoneId::Right,
-                    Some("Hi-Res Tag & ReplayGain Audit".into()),
-                    serde_json::json!({
+                let mut ws = WorkspaceState::from_preset(LayoutPresetId::ClassicWorkbench);
+                ws.active_worklist_id = Some(default_wl);
+                if let Some(chat_tab) = ws.tabs.get_mut("tab-chat-new") {
+                    chat_tab.run_id = format!("session:{}", conv.id);
+                    chat_tab.title = Some("Hi-Res Tag & ReplayGain Audit".into());
+                    chat_tab.state = serde_json::json!({
+                        "conversationId": conv.id,
                         "providerId": provider_id,
                         "model": "claude-sonnet-4-5",
                         "reasoningEffort": ReasoningEffort::Medium,
-                    }),
-                    cx,
-                );
-                let transcode = state.open_plugin_tab(
-                    "transcode",
-                    DockZoneId::Bottom,
-                    Some(state.t("shell.dock.transcodeQueue")),
-                    serde_json::json!({
-                        "presetId": TranscodePresetId::Alac,
-                        "destDir": "/Volumes/Export/ALAC-24bit",
-                        "targetTrackIds": [track_ids[0], track_ids[1], track_ids[2]],
-                    }),
-                    cx,
-                );
-                state.open_plugin_tab(
-                    "properties",
-                    DockZoneId::Bottom,
-                    None,
-                    serde_json::json!({"trackIds": [track_ids[0]]}),
-                    cx,
-                );
-                state.activate_dock_tab(&transcode, cx);
+                    });
+                }
+                for item in &mut ws.items {
+                    if let CanvasItem::Group {
+                        id, active_tab_id, ..
+                    } = item
+                        && id == "preset-classic-right"
+                    {
+                        *active_tab_id = "tab-chat-new".to_owned();
+                    }
+                }
+                state.apply_synced_workspace(ws, "playground", cx);
+                state.set_editing_layout(cli.scene == Scene::EditLayout, cx);
             }
             Scene::Settings => {
                 state.open_settings(cli.settings_tab, cx);
             }
-            Scene::Lyrics => {
-                state.set_dock_open(DockZoneId::Right, true, cx);
-                state.set_dock_width(DockZoneId::Right, 520.0, cx);
-            }
-            Scene::PlayerFooter
-            | Scene::TrackProperties
-            | Scene::Transcode
-            | Scene::AiChat
-            | Scene::RealtimeAnalyzers
-            | Scene::Spectrogram => {}
         }
     });
 
@@ -941,15 +984,13 @@ fn mount_scene_root(
     );
 
     match cli.scene {
-        Scene::Shell => {
-            let chat_tab_id = state
-                .read(cx)
-                .active_tab(DockZoneId::Right)
-                .expect("shell fixture chat tab")
-                .id
-                .clone();
+        Scene::Welcome | Scene::EditLayout => {
             let root = cx.new(|cx| AppRootView::new(state, window, cx));
-            (root.clone().into(), Some((root, chat_tab_id)))
+            (root.into(), None)
+        }
+        Scene::Shell => {
+            let root = cx.new(|cx| AppRootView::new(state, window, cx));
+            (root.clone().into(), Some((root, "tab-chat-new".to_owned())))
         }
         Scene::Settings => {
             let dialog = cx.new(|cx| SettingsDialogView::new(state.clone(), window, cx));
@@ -965,15 +1006,15 @@ fn mount_scene_root(
                 None,
             )
         }
-        Scene::PlayerFooter => {
-            let footer = cx.new(|cx| UnifiedFooter::new(state.clone(), window, cx));
+        Scene::PlayerCard => {
+            let pane = create_plugin_pane(&state, "tab-player-live".to_owned(), window, cx);
             (
                 cx.new(|_| SceneFrame {
                     state,
-                    title: "Reelvox · Unified 72px Player Footer Scene".into(),
+                    title: "Reelvox · Vertical Player Card Scene".into(),
                     subtitle,
-                    body: footer.into(),
-                    padded: true,
+                    body: pane,
+                    padded: false,
                 })
                 .into(),
                 None,
@@ -981,11 +1022,17 @@ fn mount_scene_root(
         }
         Scene::TrackProperties => {
             let tab_id = state.update(cx, |state, cx| {
-                state.open_plugin_tab(
+                state.open_tool_window_for_tab(
                     "properties",
-                    DockZoneId::Bottom,
+                    LaunchPlan {
+                        run_id: rv_core::canonical_tracks_run_id(&[track_ids[0]])
+                            .expect("positive track id"),
+                        title: None,
+                        state: serde_json::json!({"trackIds": [track_ids[0]]}),
+                    },
                     None,
-                    serde_json::json!({"trackIds": [track_ids[0]]}),
+                    None,
+                    size(px(560.), px(640.)),
                     cx,
                 )
             });
@@ -1005,28 +1052,19 @@ fn mount_scene_root(
                 None,
             )
         }
-        Scene::Transcode => {
+        Scene::TranscodeQueue => {
             let tab_id = state.update(cx, |state, cx| {
-                state.open_plugin_tab(
-                    "transcode",
-                    DockZoneId::Bottom,
-                    Some(state.t("shell.dock.transcodeQueue")),
-                    serde_json::json!({
-                        "presetId": TranscodePresetId::Flac,
-                        "destDir": "/Volumes/Export/FLAC-Archive",
-                        "targetTrackIds": [track_ids[0], track_ids[1], track_ids[3]],
-                    }),
-                    cx,
-                )
+                state
+                    .add_canvas_block("transcode.queue", cx)
+                    .expect("mount transcode.queue block")
             });
             let pane = create_plugin_pane(&state, tab_id, window, cx)
-                .downcast::<TranscodeView>()
-                .expect("registered transcode pane");
-            pane.update(cx, TranscodeView::load_tracks_sync);
+                .downcast::<TranscodeQueueView>()
+                .expect("registered transcode queue pane");
             (
                 cx.new(|_| SceneFrame {
                     state,
-                    title: "Reelvox · Batch Transcode Queue Scene".into(),
+                    title: "Reelvox · Transcode Queue Monitor Scene".into(),
                     subtitle,
                     body: pane.into(),
                     padded: false,
@@ -1037,7 +1075,7 @@ fn mount_scene_root(
         }
         Scene::AiChat => {
             let tab_id = state.update(cx, |state, cx| {
-                let _conv = state
+                let conv = state
                     .app()
                     .agent_conversation_create(CreateConversationInput {
                         provider_id,
@@ -1046,17 +1084,19 @@ fn mount_scene_root(
                         worklist_id: Some(state.active_worklist_id()),
                     })
                     .expect("create conversation");
-                state.open_plugin_tab(
-                    "chat",
-                    DockZoneId::Right,
-                    Some("Hi-Res Tag & ReplayGain Audit".into()),
-                    serde_json::json!({
+                let mut ws = state.workspace().clone();
+                if let Some(chat_tab) = ws.tabs.get_mut("tab-chat-new") {
+                    chat_tab.run_id = format!("session:{}", conv.id);
+                    chat_tab.title = Some("Hi-Res Tag & ReplayGain Audit".into());
+                    chat_tab.state = serde_json::json!({
+                        "conversationId": conv.id,
                         "providerId": provider_id,
                         "model": "claude-sonnet-4-5",
                         "reasoningEffort": ReasoningEffort::High,
-                    }),
-                    cx,
-                )
+                    });
+                }
+                state.apply_synced_workspace(ws, "playground", cx);
+                "tab-chat-new".to_owned()
             });
             let host = plugin_host(state.read(cx), Some(tab_id.into()));
             let pane = cx.new(|cx| ChatView::new(host, window, cx));
@@ -1074,29 +1114,17 @@ fn mount_scene_root(
             )
         }
         Scene::RealtimeAnalyzers => {
-            let (peak_tab, spec_tab, scope_tab) = state.update(cx, |state, cx| {
-                let peak = state.open_plugin_tab(
-                    "peak-meter",
-                    DockZoneId::Right,
-                    None,
-                    serde_json::json!({}),
-                    cx,
-                );
-                let spec = state.open_plugin_tab(
-                    "spectrum",
-                    DockZoneId::Bottom,
-                    None,
-                    serde_json::json!({"palette": "classic"}),
-                    cx,
-                );
-                let scope = state.open_plugin_tab(
-                    "oscilloscope",
-                    DockZoneId::Bottom,
-                    None,
-                    serde_json::json!({"palette": "darkScope", "viewMode": "xyVector"}),
-                    cx,
-                );
-                (peak, spec, scope)
+            state.update(cx, |state, cx| {
+                let mut ws = WorkspaceState::from_preset(LayoutPresetId::AcousticMastering);
+                ws.active_worklist_id = state.active_worklist_id();
+                if let Some(spec) = ws.tabs.get_mut("tab-spectrum-live") {
+                    spec.state = serde_json::json!({"palette": "classic"});
+                }
+                if let Some(scope) = ws.tabs.get_mut("tab-oscilloscope-live") {
+                    scope.state =
+                        serde_json::json!({"palette": "darkScope", "viewMode": "xyVector"});
+                }
+                state.apply_synced_workspace(ws, "playground", cx);
             });
             let tap = state.read(cx).app().transport().audio_tap();
             let frames = 4096usize;
@@ -1110,14 +1138,14 @@ fn mount_scene_root(
                 pcm.push(left);
                 pcm.push(right);
             }
-            tap.inject_test_samples(&pcm, 2, 48_000, 1.0, 1, true);
-            let peak = create_plugin_pane(&state, peak_tab, window, cx)
+            tap.inject_test_samples(&pcm, 2, 48_000, 1.0, 1, 1, rv_audio::TapStreamState::Active);
+            let peak = create_plugin_pane(&state, "tab-peak-meter-live".to_owned(), window, cx)
                 .downcast::<PeakMeterView>()
                 .expect("peak-meter pane");
-            let spec = create_plugin_pane(&state, spec_tab, window, cx)
+            let spec = create_plugin_pane(&state, "tab-spectrum-live".to_owned(), window, cx)
                 .downcast::<SpectrumView>()
                 .expect("spectrum pane");
-            let scope = create_plugin_pane(&state, scope_tab, window, cx)
+            let scope = create_plugin_pane(&state, "tab-oscilloscope-live".to_owned(), window, cx)
                 .downcast::<OscilloscopeView>()
                 .expect("oscilloscope pane");
             peak.update(cx, |v, cx| {
@@ -1160,11 +1188,17 @@ fn mount_scene_root(
                 Arc::new(spectrogram_fixture(48_000, &[1_000.0, 18_000.0])),
             );
             let tab_id = state.update(cx, |state, cx| {
-                state.open_plugin_tab(
-                    "spectrogram",
-                    DockZoneId::Bottom,
-                    Some("Spectrum Comparison".into()),
-                    serde_json::json!({"trackIds": [first, second]}),
+                state.open_tool_window_for_tab(
+                    "spectrogram.track",
+                    LaunchPlan {
+                        run_id: rv_core::canonical_tracks_run_id(&[first, second])
+                            .expect("positive track ids"),
+                        title: Some("Spectrum Comparison".into()),
+                        state: serde_json::json!({"trackIds": [first, second]}),
+                    },
+                    None,
+                    None,
+                    size(px(960.), px(620.)),
                     cx,
                 )
             });
@@ -1234,10 +1268,10 @@ fn mount_scene_root(
             })
             .expect("add lyrics fixture to the worklist");
 
-            let tab = state.update(cx, |state, cx| {
+            state.update(cx, |state, cx| {
                 state.reload_tracks_sync(cx);
                 let row = state.track_by_id(id).cloned();
-                let mut snap = state.player_snapshot().clone();
+                let mut snap = state.playback_snapshot().player_state.clone();
                 snap.status = PlayerStatus::Playing;
                 snap.track_id = Some(id);
                 snap.title = "Nocturne · 夜曲".into();
@@ -1245,16 +1279,9 @@ fn mount_scene_root(
                 snap.duration = 10.0;
                 snap.current_time = 4.0;
                 state.set_playback_preview(snap, row, cx);
-                state.open_plugin_tab(
-                    "lyrics",
-                    DockZoneId::Right,
-                    Some("Lyrics · Nocturne".into()),
-                    json!({"follow": true}),
-                    cx,
-                )
             });
-            let pane = create_plugin_pane(&state, tab, window, cx)
-                .downcast::<LyricsView>()
+            let pane = create_plugin_pane(&state, "tab-lyrics-live".to_owned(), window, cx)
+                .downcast::<LiveLyricsView>()
                 .expect("registered lyrics pane");
             (
                 cx.new(|_| SceneFrame {
@@ -1329,36 +1356,35 @@ fn run_headless_snap(
         Arc::new(ReelvoxAssets),
         gpui_kit::platform::current_headless_renderer,
     );
-    let handle = cx.update(|cx| {
+    let state = cx.update(|cx| {
         gpui_kit::init(cx);
         rv_ui::init_devtools(cx);
         let state = build_workbench_state(app, rt_handle, cli, &track_ids, provider_id, false, cx);
         let is_dark = matches!(cli.theme, ThemePreference::Dark);
-        theme::apply_theme_to_gpui(cli.theme, cli.locale, is_dark, cx);
-        let (handle, _) = gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds {
-                    origin: Point::default(),
-                    size: size(px(cli.size.0), px(cli.size.1)),
-                })),
-                focus: false,
-                show: false,
-                ..WindowOptions::default()
-            },
+        let font_size = state.read(cx).ui_font_size();
+        theme::apply_theme_to_gpui(
+            cli.color_theme,
+            cli.theme,
+            cli.locale,
+            is_dark,
+            font_size,
             cx,
-            |window, cx| {
-                let (scene_view, shell_chat) =
-                    mount_scene_root(cli, state, &track_ids, provider_id, window, cx);
-                cx.new(|_| RootViewHost {
-                    view: scene_view,
-                    shell_chat,
-                    track_ids: track_ids.clone(),
-                })
-            },
-        )
-        .expect("open offscreen playground window");
-        handle
+        );
+        state
     });
+    let handle: gpui_kit::AnyWindowHandle = cx
+        .open_window(size(px(cli.size.0), px(cli.size.1)), |window, cx| {
+            let (scene_view, shell_chat) =
+                mount_scene_root(cli, state, &track_ids, provider_id, window, cx);
+            let host = cx.new(|_| RootViewHost {
+                view: scene_view,
+                shell_chat,
+                track_ids: track_ids.clone(),
+            });
+            cx.new(|cx| gpui_kit::base::Root::new(host, window, cx))
+        })
+        .expect("open offscreen playground window")
+        .into();
 
     // Settings hydration and the spectrogram's background texture build both depend on external
     // Tokio workers, so those scenes need wall time while GPUI polls on its virtual clock.
@@ -1497,11 +1523,19 @@ fn main() {
             cx,
         );
         let is_dark = matches!(cli.theme, ThemePreference::Dark);
-        theme::apply_theme_to_gpui(cli.theme, cli.locale, is_dark, cx);
+        let font_size = state.read(cx).ui_font_size();
+        theme::apply_theme_to_gpui(
+            cli.color_theme,
+            cli.theme,
+            cli.locale,
+            is_dark,
+            font_size,
+            cx,
+        );
         state.update(cx, |workbench, cx| {
             rv_ui::menu::sync_app_menus(workbench, cx);
         });
-        let _window = gpui_kit::open_window(
+        gpui_kit::open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds {
                     origin: Point::default(),
@@ -1510,7 +1544,7 @@ fn main() {
                 ..WindowOptions::default()
             },
             cx,
-            |window, cx| {
+            move |window, cx| {
                 let (scene_view, shell_chat) =
                     mount_scene_root(&cli, state.clone(), &track_ids, provider_id, window, cx);
                 cx.new(|_| RootViewHost {
@@ -1520,7 +1554,7 @@ fn main() {
                 })
             },
         )
-        .expect("open playground window");
+        .detach_and_log_err(cx);
 
         let temp_cleanup = temp.clone();
         let app_cleanup = Arc::clone(&app);
@@ -1542,6 +1576,7 @@ mod tests {
     fn settings_tab_flag_accepts_all_tabs_and_rejects_unknown_names() {
         for (name, expected) in [
             ("general", SettingsTab::General),
+            ("appearance", SettingsTab::Appearance),
             ("playback", SettingsTab::Playback),
             ("about", SettingsTab::About),
             (
@@ -1569,5 +1604,21 @@ mod tests {
             assert_eq!(parse_settings_tab(name).unwrap(), expected);
         }
         assert!(parse_settings_tab("unknown").is_err());
+    }
+
+    #[test]
+    fn color_theme_flag_accepts_all_ten_themes_and_rejects_unknown_names() {
+        for id in ColorThemeId::ALL {
+            assert_eq!(parse_color_theme(id.as_str()).unwrap(), id);
+        }
+        assert!(parse_color_theme("unknown-theme").is_err());
+    }
+
+    #[test]
+    fn font_size_flag_accepts_all_four_sizes_and_rejects_unknown_names() {
+        for size in UiFontSize::ALL {
+            assert_eq!(parse_font_size(size.as_str()).unwrap(), size);
+        }
+        assert!(parse_font_size("huge").is_err());
     }
 }

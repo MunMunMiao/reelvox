@@ -146,7 +146,7 @@ fn active_audio_tap_performs_zero_allocations_in_rt_render() {
         !snapshot.samples.is_empty(),
         "the lease receives tap blocks"
     );
-    assert!(tap.is_signal_active());
+    assert_eq!(tap.stream_state(), crate::TapStreamState::Active);
 
     player.set_volume(0.4);
     engine.apply_gain();
@@ -161,10 +161,7 @@ fn active_audio_tap_performs_zero_allocations_in_rt_render() {
     engine.pause();
     render(&mut device, "a pause");
     tap.read_snapshot(crate::TapPoint::PreFader, 8, &mut snapshot);
-    assert!(
-        !snapshot.signal_active,
-        "a paused voice is not a live signal"
-    );
+    assert_eq!(snapshot.stream_state, crate::TapStreamState::Silent);
 
     engine.resume();
     render(&mut device, "a resume");
@@ -473,6 +470,7 @@ fn voice_render_smooths_live_gain_snaps_when_muted_or_paused_and_sanitizes_bits(
         dsp,
         Arc::clone(&gain_bits),
         Arc::new(AtomicU64::new(0)),
+        1,
     );
     let mut out_12ch = vec![1.0f32; 256 * 12];
     voice.render(&mut out_12ch, None);
@@ -508,6 +506,7 @@ fn voice_render_gain_smoothing_allocates_zero_for_stereo_and_12_channels() {
         dsp,
         Arc::clone(&gain_bits),
         Arc::new(AtomicU64::new(0)),
+        1,
     );
     let mut out = vec![0.0f32; 256 * 12];
     reset_violation_count();
@@ -519,4 +518,37 @@ fn voice_render_gain_smoothing_allocates_zero_for_stereo_and_12_channels() {
         voice.render(&mut out, None);
     });
     assert_eq!(violation_count(), 0, "12-channel smoothed render allocated");
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn timed_tap_render_allocates_zero_with_active_lease() {
+    let dir = tempfile::tempdir().unwrap();
+    let wav = two_level_wav(dir.path());
+    let player = headless_player();
+    let tap = player.audio_tap();
+    let _lease = tap.subscribe();
+    let (mut engine, mut device) = manual_engine(&player);
+    engine.backend.as_mut().unwrap().device_format = Some(stereo_48k());
+    assert!(engine.start_playback(
+        &source_for(&wav, 1, 2.0),
+        PlaybackStart::LoadAt(0.0),
+        true,
+        false
+    ));
+    device.feeds.pump();
+    let mut period = vec![0.0f32; PERIOD_FRAMES * 2];
+    reset_violation_count();
+    assert_no_alloc(|| {
+        for _ in 0..4 {
+            device
+                .rt
+                .render_with_delay(&mut period, Duration::from_millis(35));
+        }
+    });
+    assert_eq!(
+        violation_count(),
+        0,
+        "timed tap render with active lease allocated"
+    );
 }

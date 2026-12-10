@@ -560,14 +560,11 @@ impl AgentService {
     where
         F: FnMut(AgentStreamWireEvent),
     {
-        let replay_scope = format!(
-            "{:x}",
-            Sha256::digest(format!(
-                "{}\n{}",
-                provider.id,
-                provider.base_url.trim().trim_end_matches('/'),
-            ))
-        );
+        let replay_scope = rv_core::hash::to_hex(&Sha256::digest(format!(
+            "{}\n{}",
+            provider.id,
+            provider.base_url.trim().trim_end_matches('/'),
+        )));
         let anthropic_model = (provider.kind == ProviderKind::Anthropic
             && provider.id == conversation.provider_id
             && model == conversation.model)

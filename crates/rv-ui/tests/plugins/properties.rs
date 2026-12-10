@@ -14,13 +14,13 @@ use gpui_kit::{
 use rv_app::AppService;
 use rv_audio::{PlayerStateSnapshot, PlayerStatus};
 use rv_core::{
-    BackendEvent, DockZoneId, DropEdge, EditSource, FieldAction, Locale, Placement,
-    SyncWorkspaceParams, TabRecord, TrackIdsParams, UpdateTagsInput,
+    BackendEvent, CanvasItem, CanvasResizeMode, EditSource, FieldAction, GridRect, Locale,
+    SyncWorkspaceParams, TabRecord, TrackIdsParams, UpdateTagsInput, canonical_tracks_run_id,
 };
 use rv_media::{
     GLOBAL_WRITE_GATE, probe_audio_file, resolve_ffmpeg_binary, resolve_ffprobe_binary,
 };
-use rv_plugin_api::encode_state;
+use rv_plugin_api::{LaunchPlan, encode_state};
 use rv_plugin_properties::{
     BatchView, FieldMode, PREVIEW_DEBOUNCE, PROPERTIES_PLUGIN, PropertiesTabState, RuleDraft,
     SingleSubTab, SingleView, compute_fields_delta, rule_error,
@@ -28,17 +28,11 @@ use rv_plugin_properties::{
 use rv_ui::WorkbenchState;
 use rv_ui::test_support::{
     Boot, BootOptions, UI_WAIT, assert_mirrored_order, boot, boot_with, create_worklist, edit_text,
-    has_fill, import, open_pane, painted_under, render, require_media_tool, run_tool_command,
-    sample_track, seed_one_track, seed_tracks, test_runtime, track_ids, until, wait_for_element,
-    write_wav,
+    has_fill, import, open_pane, painted_under, plugin_host, render, require_media_tool,
+    run_tool_command, sample_track, seed_one_track, seed_tracks, test_runtime, track_ids, until,
+    wait_for_element, write_wav,
 };
 use rv_ui::ui_tree_audit::{assert_no_unexpected_text_overlap, assert_within_viewport};
-
-fn active_group_placement() -> Placement {
-    Placement::ActiveGroup {
-        new_group_id: uuid::Uuid::new_v4().to_string(),
-    }
-}
 
 fn boot_properties_plugin(cx: &mut TestAppContext) -> Boot {
     boot_with(
@@ -69,24 +63,186 @@ fn write_png(path: &std::path::Path) {
 
 fn tab_id_of(cx: &mut TestAppContext, state: &Entity<WorkbenchState>, kind: &str) -> String {
     cx.update(|cx| {
-        state
-            .read(cx)
-            .workspace()
-            .tabs
-            .iter()
-            .find_map(|(id, tab)| {
+        let workbench = state.read(cx);
+        workbench
+            .tool_windows()
+            .values()
+            .map(|rec| &rec.tab)
+            .chain(workbench.workspace().tabs.values())
+            .find_map(|tab| {
                 let matches = match kind {
                     "track" => PropertiesTabState::from_record(tab)
                         .is_some_and(|tab| tab.track_ids.len() == 1),
                     "multi" => PropertiesTabState::from_record(tab)
                         .is_some_and(|tab| tab.track_ids.len() > 1),
-                    "transcode" => tab.plugin == "transcode",
+                    "transcode" => {
+                        tab.plugin == "transcode.dispatch" || tab.plugin == "transcode.queue"
+                    }
                     _ => false,
                 };
-                matches.then(|| id.clone())
+                matches.then(|| tab.id.clone())
             })
             .expect("tab")
     })
+}
+
+fn properties_tab_for_ids(boot: &Boot, cx: &mut TestAppContext, ids: &[i64]) -> TabRecord {
+    let run_id = canonical_tracks_run_id(ids).expect("properties run_id");
+    cx.read(|cx| {
+        let workbench = boot.state.read(cx);
+        workbench
+            .tool_windows()
+            .values()
+            .filter(|rec| rec.entry_id == PROPERTIES_PLUGIN)
+            .map(|rec| &rec.tab)
+            .chain(
+                workbench
+                    .workspace()
+                    .tabs
+                    .values()
+                    .filter(|tab| tab.plugin == PROPERTIES_PLUGIN),
+            )
+            .find(|tab| tab.run_id == run_id)
+            .cloned()
+            .expect("properties tab for track ids")
+    })
+}
+
+fn open_single_tool_window(
+    state: &mut WorkbenchState,
+    track_ids: Vec<i64>,
+    sub_tab: SingleSubTab,
+    cx: &mut gpui_kit::Context<WorkbenchState>,
+) -> String {
+    let run_id = canonical_tracks_run_id(&track_ids)
+        .unwrap_or_else(|| format!("tracks:{}", uuid::Uuid::new_v4()));
+    state.open_tool_window_for_tab(
+        PROPERTIES_PLUGIN,
+        LaunchPlan {
+            run_id,
+            title: Some("Track".into()),
+            state: encode_state(&PropertiesTabState {
+                track_ids,
+                single_sub_tab: sub_tab,
+                ..PropertiesTabState::default()
+            }),
+        },
+        None,
+        None,
+        size(px(680.), px(560.)),
+        cx,
+    )
+}
+
+fn open_batch_tool_window(
+    state: &mut WorkbenchState,
+    track_ids: Vec<i64>,
+    cx: &mut gpui_kit::Context<WorkbenchState>,
+) -> String {
+    let run_id = canonical_tracks_run_id(&track_ids).expect("batch run_id");
+    state.open_tool_window_for_tab(
+        PROPERTIES_PLUGIN,
+        LaunchPlan {
+            run_id,
+            title: Some("Batch".into()),
+            state: encode_state(&PropertiesTabState {
+                track_ids,
+                worklist_id: state.active_worklist_id(),
+                ..PropertiesTabState::default()
+            }),
+        },
+        None,
+        None,
+        size(px(680.), px(560.)),
+        cx,
+    )
+}
+
+fn seed_workspace_properties_tab(
+    boot: &Boot,
+    cx: &mut TestAppContext,
+    track_ids: Vec<i64>,
+    tab_id: &str,
+    other_tab_id: Option<&str>,
+) -> String {
+    let tab_id = tab_id.to_owned();
+    let other = other_tab_id.map(str::to_owned);
+    let run_id = canonical_tracks_run_id(&track_ids)
+        .unwrap_or_else(|| format!("tracks:{}", uuid::Uuid::new_v4()));
+    cx.update(|cx| {
+        boot.state.update(cx, |state, cx| {
+            let mut workspace = state.workspace().clone();
+            workspace.tabs.insert(
+                tab_id.clone(),
+                TabRecord {
+                    id: tab_id.clone(),
+                    plugin: PROPERTIES_PLUGIN.into(),
+                    run_id,
+                    title: None,
+                    state: encode_state(&PropertiesTabState {
+                        track_ids,
+                        worklist_id: state.active_worklist_id(),
+                        ..PropertiesTabState::default()
+                    }),
+                },
+            );
+            let mut tab_ids = vec![tab_id.clone()];
+            if let Some(other_id) = other.as_ref() {
+                workspace.tabs.insert(
+                    other_id.clone(),
+                    TabRecord {
+                        id: other_id.clone(),
+                        plugin: "transcode.queue".into(),
+                        run_id: "queue".into(),
+                        title: None,
+                        state: serde_json::Value::Null,
+                    },
+                );
+                tab_ids.push(other_id.clone());
+            }
+            workspace.items = vec![CanvasItem::Group {
+                id: format!("prop-group-{tab_id}"),
+                active_tab_id: tab_id.clone(),
+                tab_ids,
+                rect: GridRect::new(0, 0, 48, 32),
+            }];
+            state.apply_synced_workspace(workspace, "test-seed", cx);
+        });
+    });
+    render(cx, boot.window);
+    tab_id
+}
+
+fn edit_title_in(
+    window: gpui_kit::AnyWindowHandle,
+    cx: &mut TestAppContext,
+    state: &Entity<WorkbenchState>,
+    tab: &str,
+    title: &str,
+) {
+    let field = format!("track-field-{tab}-TITLE");
+    wait_for_element(cx, window, field.clone());
+    cx.update_window(window, |_, window, cx| {
+        window.click(field, cx);
+        window.press(
+            if cfg!(target_os = "macos") {
+                "cmd-a"
+            } else {
+                "ctrl-a"
+            },
+            cx,
+        );
+    })
+    .expect("focus and select the title field");
+    edit_text(cx, window, title);
+    until(cx, |cx| {
+        cx.read(|cx| {
+            state
+                .read(cx)
+                .find_tab_record_for_test(tab)
+                .is_some_and(|rec| rec.state["draft"]["fields"]["TITLE"] == title)
+        })
+    });
 }
 
 #[gpui_kit::test]
@@ -117,7 +273,7 @@ fn track_blank_all_tags_keeps_common_dirty_and_save_enabled(cx: &mut TestAppCont
             window.find(format!("track-save-{tab}")).disabled(),
             Some(true)
         );
-        assert!(!state.read(cx).tab_dirty(&tab, cx));
+        assert!(!state.read(cx).tab_dirty_for_test(&tab, cx));
         pane.update(cx, |pane, cx| {
             pane.set_field("GENRE", "\u{feff}Rock\u{feff}".into(), cx)
         });
@@ -129,7 +285,7 @@ fn track_blank_all_tags_keeps_common_dirty_and_save_enabled(cx: &mut TestAppCont
             window.find(format!("track-save-{tab}")).disabled(),
             Some(true)
         );
-        assert!(state.read(cx).tab_dirty(&tab, cx));
+        assert!(state.read(cx).tab_dirty_for_test(&tab, cx));
         pane.update(cx, |pane, cx| pane.save(cx));
     })
     .unwrap();
@@ -379,17 +535,7 @@ fn track_all_tags_preserves_typed_separators_and_saves_all_values(cx: &mut TestA
     );
     let tab = cx.update(|cx| {
         state.update(cx, |state, cx| {
-            state.open_plugin_tab(
-                PROPERTIES_PLUGIN,
-                DockZoneId::Bottom,
-                Some("Track".into()),
-                encode_state(&PropertiesTabState {
-                    track_ids: vec![ids[0]],
-                    single_sub_tab: SingleSubTab::AllTags,
-                    ..PropertiesTabState::default()
-                }),
-                cx,
-            )
+            open_single_tool_window(state, vec![ids[0]], SingleSubTab::AllTags, cx)
         })
     });
     let (window, _) = open_pane::<SingleView>(cx, &state, &tab);
@@ -573,7 +719,7 @@ fn track_all_tags_saves_whitespace_cleanup_and_blank_deletion(cx: &mut TestAppCo
                     Some(value)
                 );
             }
-            assert!(state.read(cx).tab_dirty(&tab, cx));
+            assert!(state.read(cx).tab_dirty_for_test(&tab, cx));
             assert_ne!(
                 window.find(save.clone()).disabled(),
                 Some(true),
@@ -914,7 +1060,7 @@ fn track_all_tags_saves_raw_numeric_strings_without_editing_common(cx: &mut Test
 
 #[gpui_kit::test]
 fn track_common_grid_follows_the_width_of_its_dock(cx: &mut TestAppContext) {
-    let Boot { window, state, .. } = boot_properties_plugin(cx);
+    let Boot { state, .. } = boot_properties_plugin(cx);
     let dir = tempfile::tempdir().expect("dir");
     let wav = dir.path().join("width.wav");
     write_wav(&wav);
@@ -926,23 +1072,12 @@ fn track_common_grid_follows_the_width_of_its_dock(cx: &mut TestAppContext) {
         })
     });
     let tab = tab_id_of(cx, &state, "track");
-    cx.update(|cx| {
-        state.update(cx, |state, cx| {
-            state.set_dock_open(DockZoneId::Left, false, cx);
-            state.move_tab(tab.clone(), DockZoneId::Right, active_group_placement(), cx);
-        })
-    });
-    wait_for_element(cx, window, format!("track-field-{tab}-TITLE"));
+    let (tool_win, _) = open_pane::<SingleView>(cx, &state, &tab);
+    wait_for_element(cx, tool_win, format!("track-field-{tab}-TITLE"));
 
     for (width, cols) in [(350., 1), (380., 2), (620., 3)] {
-        if width >= 620. {
-            // The right dock is capped at 42% and the reported pane width excludes its chrome.
-            cx.simulate_window_resize(window, size(px(1600.), px(900.)));
-        }
-        cx.update_window(window, |_, window, cx| {
-            state.update(cx, |state, cx| {
-                state.set_dock_width(DockZoneId::Right, width, cx)
-            });
+        cx.simulate_window_resize(tool_win, size(px(width), px(900.)));
+        cx.update_window(tool_win, |_, window, cx| {
             window.render_frame(cx);
             let field = |key| {
                 window
@@ -1004,7 +1139,7 @@ fn track_common_grid_follows_the_width_of_its_dock(cx: &mut TestAppContext) {
         })
         .unwrap();
     }
-    cx.update_window(window, |_, window, cx| {
+    cx.update_window(tool_win, |_, window, cx| {
         state.update(cx, |state, cx| state.set_locale(Locale::Ar, cx));
         window.render_frame(cx);
         let cover = window.find(format!("track-cover-drop-{tab}")).bounds();
@@ -1066,16 +1201,7 @@ fn track_cover_drop_and_actions_respect_cue_and_read_only(cx: &mut TestAppContex
                     .find(|track| track.path == path.to_string_lossy())
                     .expect("track")
                     .id;
-                state.open_plugin_tab(
-                    PROPERTIES_PLUGIN,
-                    DockZoneId::Bottom,
-                    Some("Track".into()),
-                    encode_state(&PropertiesTabState {
-                        track_ids: vec![track_id],
-                        ..PropertiesTabState::default()
-                    }),
-                    cx,
-                )
+                open_single_tool_window(state, vec![track_id], SingleSubTab::Common, cx)
             })
         });
         let (window, pane) = open_pane::<SingleView>(cx, &state, &tab);
@@ -1576,19 +1702,7 @@ fn multi_preview_reports_filtered_and_failed_states_and_blocks_apply(cx: &mut Te
                 Ok(())
             })
             .expect("cue fixture");
-        state.update(cx, |state, cx| {
-            state.open_plugin_tab(
-                PROPERTIES_PLUGIN,
-                DockZoneId::Bottom,
-                Some("Batch".into()),
-                encode_state(&PropertiesTabState {
-                    track_ids: ids,
-                    worklist_id: state.active_worklist_id(),
-                    ..PropertiesTabState::default()
-                }),
-                cx,
-            )
-        })
+        state.update(cx, |state, cx| open_batch_tool_window(state, ids, cx))
     });
     let (window, pane) = open_pane::<BatchView>(cx, &state, &tab);
     cx.update(|cx| {
@@ -1614,11 +1728,15 @@ fn multi_preview_reports_filtered_and_failed_states_and_blocks_apply(cx: &mut Te
 
     let select_worklist = |cx: &mut TestAppContext, id| {
         cx.update(|cx| {
-            state.update(cx, |state, cx| {
-                let mut value = state.workspace().tabs[&tab].state.clone();
-                value["worklistId"] = serde_json::json!(id);
-                state.update_tab_state(&tab, value, cx);
-            })
+            let (mut value, host) = {
+                let s = state.read(cx);
+                (
+                    s.find_tab_record_for_test(&tab).expect("tab record").state,
+                    plugin_host(s, Some(tab.clone().into())),
+                )
+            };
+            value["worklistId"] = serde_json::json!(id);
+            host.set_state(&value, cx);
         })
     };
     select_worklist(cx, Some(other));
@@ -1760,7 +1878,7 @@ fn multi_properties_keeps_pending_edit_across_library_changed(cx: &mut TestAppCo
         "Pending Draft"
     );
     assert!(cx.update(|cx| state.read(cx).quit_guard_state(cx).properties_dirty));
-    assert!(cx.update(|cx| { state.read(cx).tab_dirty(&tab, cx) }));
+    assert!(cx.update(|cx| { state.read(cx).tab_dirty_for_test(&tab, cx) }));
     let revision = cx.update(|cx| state.read(cx).backend_event_revision());
     handle
         .block_on(
@@ -1814,7 +1932,7 @@ fn multi_properties_keeps_pending_edit_across_library_changed(cx: &mut TestAppCo
         .unwrap();
     assert_eq!(artist, "Pending Draft");
     assert!(cx.update(|cx| state.read(cx).quit_guard_state(cx).properties_dirty));
-    assert!(cx.update(|cx| { state.read(cx).tab_dirty(&tab, cx) }));
+    assert!(cx.update(|cx| { state.read(cx).tab_dirty_for_test(&tab, cx) }));
 }
 
 #[gpui_kit::test]
@@ -1895,13 +2013,11 @@ fn track_properties_save_records_the_edited_title(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn track_properties_save_shortcut_works_from_the_table_and_another_dock_input(
-    cx: &mut TestAppContext,
-) {
+fn track_properties_save_shortcut_respects_window_modal_and_text_inputs(cx: &mut TestAppContext) {
     let Boot {
         window,
         state,
-        view,
+        view: _,
     } = boot_properties_plugin(cx);
     let dir = tempfile::tempdir().unwrap();
     let wav = dir.path().join("shortcut.wav");
@@ -1914,71 +2030,58 @@ fn track_properties_save_shortcut_works_from_the_table_and_another_dock_input(
         })
     });
     let tab = tab_id_of(cx, &state, "track");
+    let (tool_win, pane) = open_pane::<SingleView>(cx, &state, &tab);
     let title = format!("track-field-{tab}-TITLE");
-    wait_for_element(cx, window, title.clone());
-    cx.update_window(window, |_, window, _| window.activate_window())
-        .unwrap();
-    cx.run_until_parked();
-    cx.update_window(window, |_, window, cx| {
+    wait_for_element(cx, tool_win, title.clone());
+    cx.update_window(tool_win, |_, window, cx| {
+        window.activate_window();
         window.click(title.clone(), cx);
         window.press("secondary-a", cx);
     })
     .unwrap();
-    edit_text(cx, window, "Saved from table");
-    let zone = cx.update(|cx| {
-        let snapshot = state.read(cx);
-        assert!(snapshot.tab_dirty(&tab, cx));
-        snapshot.zone_of_tab(&tab).unwrap()
+    edit_text(cx, tool_win, "Saved from tool window");
+    cx.update(|cx| {
+        assert!(state.read(cx).tab_dirty_for_test(&tab, cx));
     });
-    let focus_table = |window: &mut Window, cx: &mut gpui_kit::App| {
+    let focus_main_table = |window: &mut Window, cx: &mut gpui_kit::App| {
         window.click(format!("cell-title-{id}"), cx);
-        assert_eq!(window.find("track-table-view").focused(), Some(true));
+        assert_eq!(window.find("library-track-table").focused(), Some(true));
     };
     let assert_shortcut_did_not_save = |cx: &mut TestAppContext| {
-        until(cx, |cx| {
-            cx.read(|cx| {
-                !view
-                    .read(cx)
-                    .mounted_view_for_test(&tab)
-                    .and_then(|pane| pane.downcast::<SingleView>().ok())
-                    .is_some_and(|pane| pane.read(cx).save_pending(cx))
-            })
-        });
+        until(cx, |cx| cx.read(|cx| !pane.read(cx).save_pending(cx)));
         cx.update(|cx| {
             let state = state.read(cx);
             assert_eq!(state.last_edit_batch_id(), None);
             let track = state.app().repo().get_tracks(&[id]).unwrap().remove(0);
-            assert_ne!(track.row.title.as_deref(), Some("Saved from table"));
+            assert_ne!(track.row.title.as_deref(), Some("Saved from tool window"));
         });
     };
-    cx.update(|cx| state.update(cx, |state, cx| state.set_dock_open(zone, false, cx)));
-    render(cx, window);
+    // Cmd+S on main library window must not save the separate properties ToolWindow.
     cx.update_window(window, |_, window, cx| {
-        focus_table(window, cx);
+        focus_main_table(window, cx);
         window.press("cmd-s", cx);
     })
     .unwrap();
     assert_shortcut_did_not_save(cx);
-    cx.update(|cx| state.update(cx, |state, cx| state.set_dock_open(zone, true, cx)));
-    wait_for_element(cx, window, format!("track-save-{tab}"));
+
+    // Cmd+S while CommandCenter modal is open must not save.
     cx.update(|cx| {
         state.update(cx, |state, cx| {
             state.open_command_center(rv_ui::state::CommandCenterMode::Command, cx);
         });
     });
-    render(cx, window);
-    cx.update_window(window, |_, window, cx| {
+    render(cx, tool_win);
+    cx.update_window(tool_win, |_, window, cx| {
         assert!(state.read(cx).modal_open());
-        assert!(state.read(cx).workspace().docks.zone(zone).open);
         window.press("cmd-s", cx);
     })
     .unwrap();
     assert_shortcut_did_not_save(cx);
     cx.update(|cx| state.update(cx, WorkbenchState::close_command_center));
-    wait_for_element(cx, window, format!("track-save-{tab}"));
-    cx.update_window(window, |_, window, cx| {
+    wait_for_element(cx, tool_win, format!("track-save-{tab}"));
+    cx.update_window(tool_win, |_, window, cx| {
         assert!(!state.read(cx).modal_open());
-        focus_table(window, cx);
+        window.click(format!("track-sub-all-tags-{tab}"), cx);
         assert_ne!(
             window.find(format!("track-save-{tab}")).disabled(),
             Some(true)
@@ -1992,28 +2095,23 @@ fn track_properties_save_shortcut_works_from_the_table_and_another_dock_input(
     cx.update(|cx| {
         let state = state.read(cx);
         let track = state.app().repo().get_tracks(&[id]).unwrap().remove(0);
-        assert_eq!(track.row.title.as_deref(), Some("Saved from table"));
-        assert!(!state.tab_dirty(&tab, cx));
+        assert_eq!(track.row.title.as_deref(), Some("Saved from tool window"));
+        assert!(!state.tab_dirty_for_test(&tab, cx));
     });
 
-    wait_for_element(cx, window, title.clone());
-    cx.update_window(window, |_, window, cx| {
-        window.click(title, cx);
+    cx.update_window(tool_win, |_, window, cx| {
+        window.click(format!("track-sub-common-{tab}"), cx);
+        window.render_frame(cx);
+        window.click(title.clone(), cx);
         window.press("secondary-a", cx);
     })
     .unwrap();
-    edit_text(cx, window, "Saved from transcode input");
-    cx.update(|cx| {
-        state.update(cx, |state, cx| {
-            run_tool_command(state, "transcode", "add", Vec::new(), cx)
-        })
-    });
-    let transcode = tab_id_of(cx, &state, "transcode");
-    let input = format!("transcode-output-dir-{transcode}");
-    wait_for_element(cx, window, input.clone());
-    cx.update_window(window, |_, window, cx| window.click(input.clone(), cx))
-        .unwrap();
-    cx.update_window(window, |_, window, cx| {
+    edit_text(cx, tool_win, "Saved from focused input");
+    cx.update_window(tool_win, |_, window, cx| {
+        window.click(format!("track-sub-all-tags-{tab}"), cx);
+        window.render_frame(cx);
+        let input = format!("track-new-key-{tab}");
+        window.click(input.clone(), cx);
         assert_eq!(window.find(input).focused(), Some(true));
         assert!(state.read(cx).text_editing());
         window.press("cmd-s", cx);
@@ -2022,61 +2120,42 @@ fn track_properties_save_shortcut_works_from_the_table_and_another_dock_input(
     until(cx, |cx| {
         cx.update(|cx| {
             let details = state.read(cx).app().repo().get_tracks(&[id]).unwrap();
-            details[0].row.title.as_deref() == Some("Saved from transcode input")
+            details[0].row.title.as_deref() == Some("Saved from focused input")
         })
     });
 }
 
 #[gpui_kit::test]
-fn save_shortcut_writes_only_the_focused_split_editor(cx: &mut TestAppContext) {
+fn save_shortcut_writes_only_the_focused_tool_window(cx: &mut TestAppContext) {
     let boot = boot_properties_plugin(cx);
     let dir = tempfile::tempdir().unwrap();
     let (paths, ids) = import_editor_tracks(&boot, dir.path(), cx);
     let original = std::fs::read(&paths[1]).unwrap();
     open_properties_command(&boot, cx, &ids[..1], "edit");
-    let first = active_properties_tab(&boot, cx).id;
+    let first = properties_tab_for_ids(&boot, cx, &ids[..1]).id;
+    let (first_win, first_pane) = open_pane::<SingleView>(cx, &boot.state, &first);
     open_properties_command(&boot, cx, &ids[1..], "edit");
-    let second = active_properties_tab(&boot, cx).id;
-    cx.update(|cx| {
-        boot.state.update(cx, |state, cx| {
-            let group_id = state.workspace().docks.locate(&first).unwrap().group_id;
-            state.move_tab(
-                second.clone(),
-                DockZoneId::Bottom,
-                Placement::Split {
-                    group_id,
-                    edge: DropEdge::Right,
-                    new_group_id: "second-editor".into(),
-                    new_split_id: "editors".into(),
-                },
-                cx,
-            );
-        });
-    });
-    edit_title(&boot, cx, &second, "Second draft");
-    edit_title(&boot, cx, &first, "First draft");
-    let save_pending = |tab: &str, cx: &gpui_kit::App| {
-        let pane = boot.view.read(cx).mounted_view_for_test(tab).unwrap();
-        pane.downcast::<SingleView>()
-            .unwrap()
-            .read(cx)
-            .save_pending(cx)
-    };
+    let second = properties_tab_for_ids(&boot, cx, &ids[1..]).id;
+    let (second_win, second_pane) = open_pane::<SingleView>(cx, &boot.state, &second);
+    edit_title_in(first_win, cx, &boot.state, &first, "First draft");
+    edit_title_in(second_win, cx, &boot.state, &second, "Second draft");
+    let save_pending =
+        |pane: &Entity<SingleView>, cx: &gpui_kit::App| pane.read(cx).save_pending(cx);
     cx.update_window(boot.window, |_, window, cx| {
         window.click(format!("cell-title-{}", ids[0]), cx);
-        assert_eq!(window.find("track-table-view").focused(), Some(true));
+        assert_eq!(window.find("library-track-table").focused(), Some(true));
         window.press("cmd-s", cx);
-        assert!(!save_pending(&first, cx));
-        assert!(!save_pending(&second, cx));
-        window.click(format!("track-field-{first}-TITLE"), cx);
+        assert!(!save_pending(&first_pane, cx));
+        assert!(!save_pending(&second_pane, cx));
     })
     .unwrap();
-    cx.update_window(boot.window, |_, window, cx| {
+    cx.update_window(first_win, |_, window, cx| {
+        window.activate_window();
+        window.click(format!("track-field-{first}-TITLE"), cx);
         assert_eq!(
             window.find(format!("track-field-{first}-TITLE")).focused(),
             Some(true)
         );
-        assert!(window.find(format!("track-field-{second}-TITLE")).visible());
         window.press("cmd-s", cx);
     })
     .unwrap();
@@ -2084,8 +2163,8 @@ fn save_shortcut_writes_only_the_focused_split_editor(cx: &mut TestAppContext) {
         cx.read(|cx| {
             let state = boot.state.read(cx);
             state.last_edit_batch_id().is_some()
-                && !save_pending(&first, cx)
-                && !save_pending(&second, cx)
+                && !save_pending(&first_pane, cx)
+                && !save_pending(&second_pane, cx)
         })
     });
     assert!(file_contains_text(
@@ -2094,9 +2173,9 @@ fn save_shortcut_writes_only_the_focused_split_editor(cx: &mut TestAppContext) {
     ));
     assert!(
         std::fs::read(&paths[1]).unwrap() == original,
-        "the unfocused editor must not write its draft"
+        "the unfocused tool window must not write its draft"
     );
-    assert!(cx.read(|cx| boot.state.read(cx).tab_dirty(&second, cx)));
+    assert!(cx.read(|cx| boot.state.read(cx).tab_dirty_for_test(&second, cx)));
 }
 
 fn import_editor_tracks(
@@ -2136,9 +2215,14 @@ fn synced_workspace_same_tab_id_remounts_editor_for_the_new_track(cx: &mut TestA
     let dir = tempfile::tempdir().unwrap();
     let (paths, ids) = import_editor_tracks(&boot, dir.path(), cx);
     let original = std::fs::read(&paths[1]).unwrap();
-    open_properties_command(&boot, cx, &ids[..1], "edit");
-    let tab = active_properties_tab(&boot, cx).id;
-    edit_title(&boot, cx, &tab, "Draft from the old track");
+    let tab = seed_workspace_properties_tab(&boot, cx, ids[..1].to_vec(), "prop-synced-1", None);
+    edit_title_in(
+        boot.window,
+        cx,
+        &boot.state,
+        &tab,
+        "Draft from the old track",
+    );
     let old = cx.read(|cx| {
         boot.view
             .read(cx)
@@ -2160,7 +2244,9 @@ fn synced_workspace_same_tab_id_remounts_editor_for_the_new_track(cx: &mut TestA
     cx.update(|cx| {
         boot.state.update(cx, |state, cx| {
             let mut workspace = state.workspace().clone();
-            workspace.tabs.get_mut(&tab).unwrap().state["trackIds"] = serde_json::json!([ids[1]]);
+            let record = workspace.tabs.get_mut(&tab).unwrap();
+            record.run_id = format!("tracks:{}", ids[1]);
+            record.state["trackIds"] = serde_json::json!([ids[1]]);
             state.apply_synced_workspace(workspace, "peer-window", cx);
         });
     });
@@ -2172,10 +2258,17 @@ fn synced_workspace_same_tab_id_remounts_editor_for_the_new_track(cx: &mut TestA
         "the replacement editor restored a draft from the old track"
     );
     assert!(
-        !cx.read(|cx| boot.state.read(cx).tab_dirty(&tab, cx)),
+        !cx.read(|cx| boot.state.read(cx).tab_dirty_for_test(&tab, cx)),
         "the replacement tab inherited the old draft's dirty status"
     );
-    assert!(active_properties_tab(&boot, cx).state["draft"].is_null());
+    assert!(cx.read(|cx| {
+        boot.state
+            .read(cx)
+            .find_tab_record_for_test(&tab)
+            .unwrap()
+            .state["draft"]
+            .is_null()
+    }));
     cx.update_window(boot.window, |_, window, cx| {
         let save = format!("track-save-{tab}");
         assert_eq!(window.find(save.clone()).disabled(), Some(true));
@@ -2197,7 +2290,8 @@ fn synced_workspace_same_tab_id_remounts_editor_for_the_new_track(cx: &mut TestA
         boot.state.update(cx, |state, cx| {
             let mut workspace = state.workspace().clone();
             let record = workspace.tabs.get_mut(&tab).unwrap();
-            record.plugin = "cover-viewer".into();
+            record.plugin = "cover-viewer.live".into();
+            record.run_id = "live".into();
             record.state = serde_json::Value::Null;
             state.apply_synced_workspace(workspace, "peer-window", cx);
         });
@@ -2217,8 +2311,13 @@ fn synced_workspace_same_tab_id_remounts_editor_for_the_new_track(cx: &mut TestA
 fn synced_workspace_reordered_batch_keeps_mounted_editor_and_draft(cx: &mut TestAppContext) {
     let boot = boot_properties_plugin(cx);
     let ids = seed_tracks(&boot.state, cx);
-    open_properties_command(&boot, cx, &ids[..2], "edit");
-    let tab = active_properties_tab(&boot, cx).id;
+    let tab = seed_workspace_properties_tab(
+        &boot,
+        cx,
+        ids[..2].to_vec(),
+        "prop-synced-batch",
+        Some("prop-other"),
+    );
     let field = format!("batch-field-{tab}-TITLE");
     wait_for_element(cx, boot.window, field.clone());
     let mounted = cx.update(|cx| {
@@ -2227,7 +2326,7 @@ fn synced_workspace_reordered_batch_keeps_mounted_editor_and_draft(cx: &mut Test
         pane.update(cx, |pane, cx| {
             pane.set_field_text("TITLE", "Batch draft".into(), cx);
         });
-        assert!(boot.state.read(cx).tab_dirty(&tab, cx));
+        assert!(boot.state.read(cx).tab_dirty_for_test(&tab, cx));
         pane.entity_id()
     });
     cx.update(|cx| {
@@ -2247,14 +2346,19 @@ fn synced_workspace_reordered_batch_keeps_mounted_editor_and_draft(cx: &mut Test
             "reordering the same batch tracks remounted the editor"
         );
         assert_eq!(window.find(field.clone()).value(), Some("Batch draft"));
-        assert!(boot.state.read(cx).tab_dirty(&tab, cx));
+        assert!(boot.state.read(cx).tab_dirty_for_test(&tab, cx));
     })
     .unwrap();
 
-    open_properties_command(&boot, cx, &ids[2..3], "edit");
+    cx.update(|cx| {
+        boot.state
+            .update(cx, |state, cx| state.activate_canvas_tab("prop-other", cx));
+    });
     render(cx, boot.window);
-    open_properties_command(&boot, cx, &ids[..2], "edit");
-    assert_eq!(active_properties_tab(&boot, cx).id, tab);
+    cx.update(|cx| {
+        boot.state
+            .update(cx, |state, cx| state.activate_canvas_tab(&tab, cx));
+    });
     wait_for_element(cx, boot.window, field.clone());
     cx.update_window(boot.window, |_, window, _| {
         assert_eq!(window.find(field).value(), Some("Batch draft"));
@@ -2267,8 +2371,7 @@ fn reordered_batch_previews_and_writes_auto_numbers_in_synced_order(cx: &mut Tes
     let boot = boot_properties_plugin(cx);
     let dir = tempfile::tempdir().unwrap();
     let (_, ids) = import_editor_tracks(&boot, dir.path(), cx);
-    open_properties_command(&boot, cx, &ids, "edit");
-    let tab = active_properties_tab(&boot, cx).id;
+    let tab = seed_workspace_properties_tab(&boot, cx, ids.to_vec(), "prop-auto-order", None);
     let title = format!("batch-field-{tab}-TITLE");
     let apply = format!("multi-apply-{tab}");
     wait_for_element(cx, boot.window, title.clone());
@@ -2330,7 +2433,7 @@ fn reordered_batch_previews_and_writes_auto_numbers_in_synced_order(cx: &mut Tes
     cx.update_window(boot.window, |_, window, cx| {
         let pane = boot.view.read(cx).mounted_view_for_test(&tab).unwrap();
         assert_eq!(pane.downcast::<BatchView>().unwrap().entity_id(), mounted);
-        assert!(boot.state.read(cx).tab_dirty(&tab, cx));
+        assert!(boot.state.read(cx).tab_dirty_for_test(&tab, cx));
         assert_eq!(window.find(title).value(), Some("Batch draft"));
         assert_eq!(
             preview_numbers(window),
@@ -2368,9 +2471,14 @@ fn retired_editor_write_keeps_the_replacement_tab_title(cx: &mut TestAppContext)
     let boot = boot_properties_plugin(cx);
     let dir = tempfile::tempdir().unwrap();
     let (paths, ids) = import_editor_tracks(&boot, dir.path(), cx);
-    open_properties_command(&boot, cx, &ids[..1], "edit");
-    let tab = active_properties_tab(&boot, cx).id;
-    edit_title(&boot, cx, &tab, "Saving the original track");
+    let tab = seed_workspace_properties_tab(&boot, cx, ids[..1].to_vec(), "prop-retired", None);
+    edit_title_in(
+        boot.window,
+        cx,
+        &boot.state,
+        &tab,
+        "Saving the original track",
+    );
     cx.update_window(boot.window, |_, window, cx| {
         window.press("cmd-s", cx);
         let pane = boot.view.read(cx).mounted_view_for_test(&tab).unwrap();
@@ -2383,6 +2491,7 @@ fn retired_editor_write_keeps_the_replacement_tab_title(cx: &mut TestAppContext)
         boot.state.update(cx, |state, cx| {
             let mut workspace = state.workspace().clone();
             let record = workspace.tabs.get_mut(&tab).unwrap();
+            record.run_id = format!("tracks:{}", ids[1]);
             record.title = Some("Replacement track".into());
             record.state = encode_state(&PropertiesTabState {
                 track_ids: vec![ids[1]],
@@ -2401,7 +2510,12 @@ fn retired_editor_write_keeps_the_replacement_tab_title(cx: &mut TestAppContext)
     ));
     cx.read(|cx| {
         assert_eq!(
-            boot.state.read(cx).workspace().tabs[&tab].title.as_deref(),
+            boot.state
+                .read(cx)
+                .find_tab_record_for_test(&tab)
+                .expect("tab record")
+                .title
+                .as_deref(),
             Some("Replacement track")
         );
     });
@@ -2645,12 +2759,14 @@ fn common_field_revert_preserves_raw_tags_and_save_receipt_survives_unmount(
                 .iter()
                 .any(|toast| toast.message == snapshot.t("inspector.toast.saved"))
         );
-        assert!(!snapshot.tab_dirty(&tab, cx));
+        assert!(!snapshot.tab_dirty_for_test(&tab, cx));
         assert!(
-            PropertiesTabState::from_record(&snapshot.workspace().tabs[&tab])
-                .unwrap()
-                .draft
-                .is_none()
+            PropertiesTabState::from_record(
+                &snapshot.find_tab_record_for_test(&tab).expect("tab record")
+            )
+            .unwrap()
+            .draft
+            .is_none()
         );
     });
 }
@@ -2804,12 +2920,8 @@ fn batch_apply_preserves_new_fields_and_undo_owns_its_batch(cx: &mut TestAppCont
 }
 
 #[gpui_kit::test]
-fn properties_drafts_survive_dock_moves_and_popouts(cx: &mut TestAppContext) {
-    let Boot {
-        window: workbench,
-        state,
-        ..
-    } = boot_properties_plugin(cx);
+fn properties_drafts_survive_window_recreate_and_discard_on_close(cx: &mut TestAppContext) {
+    let Boot { state, .. } = boot_properties_plugin(cx);
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("draft.wav");
     let second = dir.path().join("other.wav");
@@ -2835,7 +2947,7 @@ fn properties_drafts_survive_dock_moves_and_popouts(cx: &mut TestAppContext) {
                 .unwrap()
                 .id;
             run_tool_command(state, PROPERTIES_PLUGIN, "edit", vec![id], cx);
-            state.select_tracks(ids, cx);
+            state.select_tracks(ids.clone(), cx);
             run_tool_command(
                 state,
                 PROPERTIES_PLUGIN,
@@ -2848,17 +2960,6 @@ fn properties_drafts_survive_dock_moves_and_popouts(cx: &mut TestAppContext) {
     });
     let track = tab_id_of(cx, &state, "track");
     let multi = tab_id_of(cx, &state, "multi");
-    cx.update(|cx| {
-        state.update(cx, |state, cx| {
-            state.move_tab(
-                track.clone(),
-                DockZoneId::Right,
-                active_group_placement(),
-                cx,
-            );
-        });
-    });
-    let pristine_multi = cx.update(|cx| state.read(cx).workspace().tabs[&multi].clone());
     let mount_track = |cx: &mut TestAppContext| open_pane::<SingleView>(cx, &state, &track);
     let mount_multi = |cx: &mut TestAppContext| open_pane::<BatchView>(cx, &state, &multi);
     let unmount = |cx: &mut TestAppContext, window| {
@@ -2957,117 +3058,96 @@ fn properties_drafts_survive_dock_moves_and_popouts(cx: &mut TestAppContext) {
         .unwrap();
     std::fs::remove_file(&png).unwrap();
 
-    for popout in [false, true] {
-        unmount(cx, track_window);
-        unmount(cx, multi_window);
-        drop((track_pane, multi_pane));
-        cx.update(|cx| {
-            state.update(cx, |state, cx| {
-                for (tab, zone) in [(&track, DockZoneId::Bottom), (&multi, DockZoneId::Left)] {
-                    assert!(state.workspace().tabs.contains_key(tab));
-                    if popout {
-                        state.open_popout_tab(tab.clone(), cx);
-                        assert!(
-                            state
-                                .workspace()
-                                .popouts
-                                .values()
-                                .any(|popout| popout.tab_id.as_ref() == Some(tab))
-                        );
-                    } else {
-                        state.move_tab(tab.clone(), zone, active_group_placement(), cx);
-                        assert_eq!(state.zone_of_tab(tab), Some(zone));
-                    }
-                }
-            })
-        });
-        if !popout {
-            render(cx, workbench);
-            cx.update_window(workbench, |_, window, _| {
-                let rules = window.find(format!("multi-sub-rules-{multi}"));
-                assert!(rules.visible());
-                assert_eq!(rules.selected(), Some(true));
-            })
-            .unwrap();
-        }
-        (track_window, track_pane) = mount_track(cx);
-        (multi_window, multi_pane) = mount_multi(cx);
-        wait_for_element(cx, track_window, raw.clone());
-        cx.update_window(track_window, |_, window, cx| {
-            assert_eq!(
-                window
-                    .find(format!("track-sub-all-tags-{track}"))
-                    .selected(),
-                Some(true)
-            );
-            assert_eq!(window.find(raw.clone()).value(), Some("Bright; Focused"));
-            assert_eq!(window.find(key.clone()).value(), Some("CUSTOM"));
-            assert_eq!(window.find(value.clone()).value(), Some("Unadded value"));
-            let snapshot = state.read(cx);
-            assert_eq!(
-                PropertiesTabState::from_record(&snapshot.workspace().tabs[&track])
-                    .unwrap()
-                    .track_ids,
-                [id]
-            );
-            assert!(snapshot.tab_dirty(&track, cx));
-            window.click(format!("track-sub-common-{track}"), cx);
-            assert_eq!(
-                window.find(track_title.clone()).value(),
-                Some("Held single title")
-            );
-            assert_eq!(
-                window.find(pending.clone()).description(),
-                Some("image/png")
-            );
-            window.click(format!("track-sub-all-tags-{track}"), cx);
+    // Closing the OS window view directly without dismissing the ToolWindow record
+    // preserves the draft when the ToolWindow is remounted via reopen/command.
+    unmount(cx, track_window);
+    unmount(cx, multi_window);
+    drop((track_pane, multi_pane));
+    cx.update(|cx| {
+        state.update(cx, |state, cx| {
+            run_tool_command(state, PROPERTIES_PLUGIN, "edit", vec![id], cx);
+            assert!(state.find_tab_record_for_test(&track).is_some());
+            run_tool_command(state, PROPERTIES_PLUGIN, "edit", ids.clone(), cx);
+            assert!(state.find_tab_record_for_test(&multi).is_some());
         })
-        .unwrap();
-        render(cx, multi_window);
-        cx.update_window(multi_window, |_, window, cx| {
-            assert_eq!(multi_pane.read(cx).request(cx), Some(multi_request.clone()));
-            assert_eq!(
-                window.find(format!("multi-sub-rules-{multi}")).selected(),
-                Some(true)
-            );
-            assert_eq!(
-                window.find(format!("multi-only-changed-{multi}")).checked(),
-                Some(false)
-            );
-            assert_eq!(
-                window.find(format!("multi-auto-total-{multi}-1")).checked(),
-                Some(true)
-            );
-            assert_eq!(
-                window.find(format!("multi-auto-disc-{multi}-1")).checked(),
-                Some(true)
-            );
-            assert_eq!(
-                window.find(format!("multi-find-regex-{multi}-2")).checked(),
-                Some(true)
-            );
-            assert_eq!(
-                window.find(format!("multi-find-case-{multi}-2")).checked(),
-                Some(true)
-            );
-            assert_eq!(
-                window.find("multi-rule-input-2:replacement").value(),
-                Some("Edited")
-            );
-            window.click(format!("multi-sub-cover-{multi}"), cx);
-            let wrapper = window.find(preview.clone());
-            let image = window
-                .within(preview.clone())
-                .find("multi-cover-preview-image");
-            assert!(image.visible());
-            assert_eq!(image.bounds().size, wrapper.bounds().size);
-            let decoded = multi_pane.read(cx).decoded_cover_preview(cx).unwrap();
-            assert_eq!(decoded.frame_count(), 1);
-            assert_eq!((decoded.size(0).width.0, decoded.size(0).height.0), (1, 1));
-            window.click(format!("multi-sub-rules-{multi}"), cx);
-        })
-        .unwrap();
-    }
+    });
+    (track_window, track_pane) = mount_track(cx);
+    (multi_window, multi_pane) = mount_multi(cx);
+    wait_for_element(cx, track_window, raw.clone());
+    cx.update_window(track_window, |_, window, cx| {
+        assert_eq!(
+            window
+                .find(format!("track-sub-all-tags-{track}"))
+                .selected(),
+            Some(true)
+        );
+        assert_eq!(window.find(raw.clone()).value(), Some("Bright; Focused"));
+        assert_eq!(window.find(key.clone()).value(), Some("CUSTOM"));
+        assert_eq!(window.find(value.clone()).value(), Some("Unadded value"));
+        let snapshot = state.read(cx);
+        assert_eq!(
+            PropertiesTabState::from_record(&snapshot.find_tab_record_for_test(&track).unwrap())
+                .unwrap()
+                .track_ids,
+            [id]
+        );
+        assert!(snapshot.tab_dirty_for_test(&track, cx));
+        window.click(format!("track-sub-common-{track}"), cx);
+        assert_eq!(
+            window.find(track_title.clone()).value(),
+            Some("Held single title")
+        );
+        assert_eq!(
+            window.find(pending.clone()).description(),
+            Some("image/png")
+        );
+        window.click(format!("track-sub-all-tags-{track}"), cx);
+    })
+    .unwrap();
+    render(cx, multi_window);
+    cx.update_window(multi_window, |_, window, cx| {
+        assert_eq!(multi_pane.read(cx).request(cx), Some(multi_request.clone()));
+        assert_eq!(
+            window.find(format!("multi-sub-rules-{multi}")).selected(),
+            Some(true)
+        );
+        assert_eq!(
+            window.find(format!("multi-only-changed-{multi}")).checked(),
+            Some(false)
+        );
+        assert_eq!(
+            window.find(format!("multi-auto-total-{multi}-1")).checked(),
+            Some(true)
+        );
+        assert_eq!(
+            window.find(format!("multi-auto-disc-{multi}-1")).checked(),
+            Some(true)
+        );
+        assert_eq!(
+            window.find(format!("multi-find-regex-{multi}-2")).checked(),
+            Some(true)
+        );
+        assert_eq!(
+            window.find(format!("multi-find-case-{multi}-2")).checked(),
+            Some(true)
+        );
+        assert_eq!(
+            window.find("multi-rule-input-2:replacement").value(),
+            Some("Edited")
+        );
+        window.click(format!("multi-sub-cover-{multi}"), cx);
+        let wrapper = window.find(preview.clone());
+        let image = window
+            .within(preview.clone())
+            .find("multi-cover-preview-image");
+        assert!(image.visible());
+        assert_eq!(image.bounds().size, wrapper.bounds().size);
+        let decoded = multi_pane.read(cx).decoded_cover_preview(cx).unwrap();
+        assert_eq!(decoded.frame_count(), 1);
+        assert_eq!((decoded.size(0).width.0, decoded.size(0).height.0), (1, 1));
+        window.click(format!("multi-sub-rules-{multi}"), cx);
+    })
+    .unwrap();
 
     let detail = |cx: &mut TestAppContext| {
         cx.update(|cx| {
@@ -3100,24 +3180,8 @@ fn properties_drafts_survive_dock_moves_and_popouts(cx: &mut TestAppContext) {
     wait_for_element(cx, track_window, remove.clone());
     cx.update_window(track_window, |_, window, cx| window.click(remove, cx))
         .unwrap();
-    unmount(cx, track_window);
-    drop(track_pane);
-    cx.update(|cx| {
-        state.update(cx, |state, cx| {
-            let window = state
-                .workspace()
-                .popouts
-                .values()
-                .find(|popout| popout.tab_id.as_ref() == Some(&track))
-                .unwrap()
-                .window_id
-                .clone();
-            state.dock_back_popout(window, cx);
-        })
-    });
-    let (docked, track_pane) = mount_track(cx);
-    wait_for_element(cx, docked, pending.clone());
-    cx.update_window(docked, |_, window, cx| {
+    wait_for_element(cx, track_window, pending.clone());
+    cx.update_window(track_window, |_, window, cx| {
         assert_eq!(
             window.find(pending).label(),
             Some(state.read(cx).t("inspector.cover.pendingRemove").as_str())
@@ -3154,24 +3218,24 @@ fn properties_drafts_survive_dock_moves_and_popouts(cx: &mut TestAppContext) {
 
     unmount(cx, multi_window);
     drop(multi_pane);
-    cx.update(|cx| state.update(cx, |state, cx| state.close_dock_tab(&multi, cx)));
     cx.update(|cx| {
         state.update(cx, |state, cx| {
-            let mut workspace = state.workspace().clone();
-            workspace
-                .docks
-                .place(multi.clone(), DockZoneId::Left, active_group_placement())
-                .unwrap();
-            workspace.tabs.insert(multi.clone(), pristine_multi);
-            state.apply_synced_workspace(workspace, "fixture", cx);
+            let wid = state.tool_window_id_for_tab(&multi).unwrap();
+            assert!(!state.request_close_tool_window(&wid, false, cx));
+            state.finish_close_tool_window(&wid, cx);
+            assert!(state.find_tab_record_for_test(&multi).is_none());
+            run_tool_command(state, PROPERTIES_PLUGIN, "edit", ids, cx);
         })
     });
-    let (reopened, multi_pane) = mount_multi(cx);
+    let reopened_id = tab_id_of(cx, &state, "multi");
+    let (reopened, multi_pane) = open_pane::<BatchView>(cx, &state, &reopened_id);
     render(cx, reopened);
     cx.update_window(reopened, |_, window, cx| {
         assert!(multi_pane.read(cx).request(cx).is_none());
         assert_eq!(
-            window.find(format!("multi-sub-common-{multi}")).selected(),
+            window
+                .find(format!("multi-sub-common-{reopened_id}"))
+                .selected(),
             Some(true)
         );
     })
@@ -3180,69 +3244,78 @@ fn properties_drafts_survive_dock_moves_and_popouts(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn inactive_batch_edit_stays_dirty_across_workspace_publish(cx: &mut TestAppContext) {
-    let Boot {
-        window,
-        view: root,
-        state,
-    } = boot_properties_plugin(cx);
+    let Boot { state, .. } = boot_properties_plugin(cx);
     let ids = seed_tracks(&state, cx);
     cx.update(|cx| {
         state.update(cx, |state, cx| {
             run_tool_command(state, PROPERTIES_PLUGIN, "edit", ids[..2].to_vec(), cx);
         });
     });
-    render(cx, window);
-    let (tab_id, mounted) = cx.update(|cx| {
-        let tab = state.read(cx).active_tab(DockZoneId::Bottom).unwrap();
-        let tab_id = tab.id.clone();
-        let tab_state = tab.state.clone();
-        let pane = root
+    let tab_id = tab_id_of(cx, &state, "multi");
+    let (batch_win, pane) = open_pane::<BatchView>(cx, &state, &tab_id);
+    let mounted = cx.update(|cx| {
+        let tab_state = state
             .read(cx)
-            .mounted_view_for_test(&tab_id)
+            .find_tab_record_for_test(&tab_id)
             .unwrap()
-            .downcast::<BatchView>()
-            .unwrap();
+            .state;
         pane.update(cx, |pane, cx| {
             pane.set_field_text("TITLE", "Session draft".into(), cx)
         });
         let mounted = pane.downgrade();
-        assert!(state.read(cx).tab_dirty(&tab_id, cx));
-        assert_eq!(state.read(cx).workspace().tabs[&tab_id].state, tab_state);
-        (tab_id, mounted)
+        assert!(state.read(cx).tab_dirty_for_test(&tab_id, cx));
+        assert_eq!(
+            state
+                .read(cx)
+                .find_tab_record_for_test(&tab_id)
+                .unwrap()
+                .state,
+            tab_state
+        );
+        mounted
     });
+    drop(pane);
     cx.update(|cx| {
         state.update(cx, |state, cx| {
             run_tool_command(state, PROPERTIES_PLUGIN, "edit", vec![ids[2]], cx);
         });
     });
-    render(cx, window);
+    let single_id = tab_id_of(cx, &state, "track");
+    let (_single_win, _) = open_pane::<SingleView>(cx, &state, &single_id);
     cx.run_until_parked();
     assert!(
-        mounted.upgrade().is_none(),
-        "inactive batch pane should unmount"
+        mounted.upgrade().is_some(),
+        "batch tool window retains its session"
     );
     cx.update(|cx| {
         state.update(cx, |state, cx| {
-            assert_eq!(
-                state
-                    .workspace()
-                    .tabs
-                    .values()
-                    .filter(|tab| tab.plugin == PROPERTIES_PLUGIN)
-                    .count(),
-                2
+            state.sweep_tab_runtime_for_test(
+                std::time::Instant::now() + std::time::Duration::from_secs(301),
+                cx,
             );
-            state.set_bottom_height(360., cx);
         });
+        assert!(
+            mounted.upgrade().is_some(),
+            "dirty tool window is exempt from discard"
+        );
+        assert_eq!(
+            state
+                .read(cx)
+                .tool_windows()
+                .values()
+                .filter(|rec| rec.entry_id == PROPERTIES_PLUGIN)
+                .count(),
+            2
+        );
+        assert!(state.read(cx).tab_dirty_for_test(&tab_id, cx));
     });
-    cx.update_window(window, |_, window, cx| {
-        assert!(state.read(cx).tab_dirty(&tab_id, cx));
-        window.hover(format!("dock-tab-{tab_id}"), cx);
-        window.click(format!("dock-tab-close-{tab_id}"), cx);
-        assert!(window.find("dirty-tab-close-dialog").visible());
-        window.click("dirty-tab-close-confirm", cx);
-        assert!(!state.read(cx).workspace().tabs.contains_key(&tab_id));
-        assert!(!state.read(cx).tab_dirty(&tab_id, cx));
+    cx.dispatch_action(batch_win, rv_ui::actions::CloseWindow);
+    render(cx, batch_win);
+    cx.update_window(batch_win, |_, window, cx| {
+        assert!(window.find("tool-window-discard-dialog").visible());
+        window.click("tool-window-discard-confirm", cx);
+        assert!(state.read(cx).find_tab_record_for_test(&tab_id).is_none());
+        assert!(!state.read(cx).tab_dirty_for_test(&tab_id, cx));
     })
     .unwrap();
 }
@@ -3603,7 +3676,6 @@ fn batch_find_replace_expands_captures_and_lays_out_rules_and_preview(cx: &mut T
         })
     });
     let tab = tab_id_of(cx, &state, "multi");
-    cx.update(|cx| state.update(cx, |state, cx| state.open_popout_tab(tab.clone(), cx)));
     let (window, pane) = open_pane::<BatchView>(cx, &state, &tab);
     let editor = format!("multi-layout-editor-{tab}");
     let preview = format!("multi-layout-preview-{tab}");
@@ -3836,7 +3908,6 @@ fn arabic_properties_plugin_mirrors_actions_forms_checkboxes_and_previews(cx: &m
         })
     });
     let tab = tab_id_of(cx, &state, "track");
-    cx.update(|cx| state.update(cx, |state, cx| state.open_popout_tab(tab.clone(), cx)));
     let (window, pane) = open_pane::<SingleView>(cx, &state, &tab);
     cx.simulate_window_resize(window, size(px(1280.), px(2200.)));
     wait_for_element(cx, window, format!("track-field-{tab}-TITLE"));
@@ -3963,7 +4034,6 @@ fn arabic_properties_plugin_mirrors_actions_forms_checkboxes_and_previews(cx: &m
         })
     });
     let tab = tab_id_of(cx, &state, "multi");
-    cx.update(|cx| state.update(cx, |state, cx| state.open_popout_tab(tab.clone(), cx)));
     let (window, pane) = open_pane::<BatchView>(cx, &state, &tab);
     cx.simulate_window_resize(window, size(px(1280.), px(2200.)));
     wait_for_element(cx, window, format!("batch-field-{tab}-TITLE"));
@@ -4174,7 +4244,6 @@ fn cover_path_input_stays_hidden_until_requested_and_has_placeholder(cx: &mut Te
         })
     });
     let tab = tab_id_of(cx, &state, "track");
-    cx.update(|cx| state.update(cx, |state, cx| state.open_popout_tab(tab.clone(), cx)));
     let (window, _) = open_pane::<SingleView>(cx, &state, &tab);
     wait_for_element(cx, window, format!("track-cover-replace-{tab}"));
 
@@ -4224,21 +4293,7 @@ fn batch_preview_waits_for_a_pause_and_the_newest_request_aborts_the_older(
     });
     import(cx, &state, paths.to_vec());
     let ids = track_ids(cx, &state);
-    let tab = cx.update(|cx| {
-        state.update(cx, |state, cx| {
-            state.open_plugin_tab(
-                PROPERTIES_PLUGIN,
-                DockZoneId::Bottom,
-                Some("Batch".into()),
-                encode_state(&PropertiesTabState {
-                    track_ids: ids,
-                    worklist_id: state.active_worklist_id(),
-                    ..PropertiesTabState::default()
-                }),
-                cx,
-            )
-        })
-    });
+    let tab = cx.update(|cx| state.update(cx, |state, cx| open_batch_tool_window(state, ids, cx)));
     let (window, pane) = open_pane::<BatchView>(cx, &state, &tab);
     let requests =
         |cx: &mut TestAppContext| pane.update(cx, |pane, _| pane.preview_requests_for_test());
@@ -4330,24 +4385,31 @@ fn properties_tabs(boot: &Boot, cx: &mut TestAppContext) -> Vec<TabRecord> {
     cx.read(|cx| {
         boot.state
             .read(cx)
-            .workspace()
-            .tabs
+            .tool_windows()
             .values()
-            .filter(|tab| tab.plugin == PROPERTIES_PLUGIN)
-            .cloned()
+            .filter(|rec| rec.entry_id == PROPERTIES_PLUGIN)
+            .map(|rec| rec.tab.clone())
             .collect()
     })
 }
 
 fn active_properties_tab(boot: &Boot, cx: &mut TestAppContext) -> TabRecord {
-    cx.read(|cx| {
-        let tab = boot
-            .state
-            .read(cx)
-            .active_tab(DockZoneId::Bottom)
-            .expect("properties tab");
-        assert_eq!(tab.plugin, PROPERTIES_PLUGIN);
-        tab.clone()
+    cx.update(|cx| {
+        let active_wid = rv_ui::app::active_tool_window_id(cx);
+        let workbench = boot.state.read(cx);
+        if let Some(wid) = active_wid
+            && let Some(rec) = workbench.tool_window(&wid)
+            && rec.entry_id == PROPERTIES_PLUGIN
+        {
+            return rec.tab.clone();
+        }
+        workbench
+            .tool_windows()
+            .values()
+            .filter(|rec| rec.entry_id == PROPERTIES_PLUGIN)
+            .map(|rec| rec.tab.clone())
+            .next()
+            .expect("properties tab")
     })
 }
 
@@ -4365,11 +4427,13 @@ fn open_properties_command(
 }
 
 fn open_from_row_menu(boot: &Boot, cx: &mut TestAppContext, ids: &[i64], menu_id: &'static str) {
+    wait_for_element(cx, boot.window, format!("track-row-{}", ids[0]));
     cx.update_window(boot.window, |_, window, cx| {
         boot.state
             .update(cx, |state, cx| state.select_tracks(ids.to_vec(), cx));
         window.render_frame(cx);
         window.right_click(format!("track-row-{}", ids[0]), cx);
+        window.render_frame(cx);
         window.click(menu_id, cx);
     })
     .expect("track context menu");
@@ -4379,10 +4443,11 @@ fn open_from_row_menu(boot: &Boot, cx: &mut TestAppContext, ids: &[i64], menu_id
 fn single_editor_has_no_track_switcher(cx: &mut TestAppContext) {
     let boot = boot(cx);
     let ids = seed_tracks(&boot.state, cx);
-    open_from_row_menu(&boot, cx, &ids[..1], "ctx-properties-edit");
+    open_from_row_menu(&boot, cx, &ids[..1], "ctx-plugin-properties-edit");
     let tab = active_properties_tab(&boot, cx).id;
-    wait_for_element(cx, boot.window, format!("track-field-{tab}-TITLE"));
-    cx.update_window(boot.window, |_, window, _| {
+    let (tool_win, _) = open_pane::<SingleView>(cx, &boot.state, &tab);
+    wait_for_element(cx, tool_win, format!("track-field-{tab}-TITLE"));
+    cx.update_window(tool_win, |_, window, _| {
         assert!(window.try_find(format!("track-switcher-{tab}")).is_none());
         assert!(window.try_find(format!("track-prev-{tab}")).is_none());
         assert!(window.try_find(format!("track-next-{tab}")).is_none());
@@ -4394,25 +4459,28 @@ fn single_editor_has_no_track_switcher(cx: &mut TestAppContext) {
 fn row_menu_has_properties_and_edit_properties(cx: &mut TestAppContext) {
     let boot = boot(cx);
     let ids = seed_tracks(&boot.state, cx);
+    wait_for_element(cx, boot.window, format!("track-row-{}", ids[0]));
     cx.update_window(boot.window, |_, window, cx| {
         for selection in [&ids[..1], &ids[..2]] {
             boot.state
                 .update(cx, |state, cx| state.select_tracks(selection.to_vec(), cx));
             window.render_frame(cx);
             window.right_click(format!("track-row-{}", ids[0]), cx);
-            let menu = window.within("track-context-menu");
-            let view = menu.find("ctx-properties-view");
-            let edit = menu.find("ctx-properties-edit");
+            window.render_frame(cx);
+            let menu = window.within("library-row-context-menu");
+            let cover_view = menu.find("ctx-plugin-cover-viewer.track-view");
+            let view = menu.find("ctx-plugin-properties-view");
+            let edit = menu.find("ctx-plugin-properties-edit");
+            let transcode = menu.find("ctx-plugin-transcode.dispatch-add");
             assert_ne!(view.disabled(), Some(true));
             assert_ne!(edit.disabled(), Some(true));
             assert_eq!(view.label(), Some("Properties"));
             assert_eq!(edit.label(), Some("Edit Properties…"));
-            let view_group = menu.find("ctx-group-view").bounds().top();
-            let edit_group = menu.find("ctx-group-edit").bounds().top();
-            let process_group = menu.find("ctx-group-process").bounds().top();
-            assert!(view_group < view.bounds().top() && view.bounds().top() < edit_group);
-            assert!(edit_group < edit.bounds().top() && edit.bounds().top() < process_group);
+            assert!(cover_view.bounds().top() < view.bounds().top());
+            assert!(view.bounds().top() < edit.bounds().top());
+            assert!(edit.bounds().top() < transcode.bounds().top());
             window.press("escape", cx);
+            window.render_frame(cx);
         }
     })
     .unwrap();
@@ -4424,10 +4492,11 @@ fn properties_opens_read_only_view(cx: &mut TestAppContext) {
     let ids = seed_tracks(&boot.state, cx);
     open_properties_command(&boot, cx, &ids[..1], "view");
     let tab = active_properties_tab(&boot, cx).id;
+    let (tool_win, _) = open_pane::<SingleView>(cx, &boot.state, &tab);
     let pane = format!("track-properties-pane-{tab}");
-    wait_for_element(cx, boot.window, pane.clone());
+    wait_for_element(cx, tool_win, pane.clone());
     until(cx, |cx| {
-        cx.update_window(boot.window, |_, window, _| {
+        cx.update_window(tool_win, |_, window, _| {
             painted_under(window, &pane).contains("Alpha")
                 || window
                     .try_find(format!("track-field-{tab}-TITLE"))
@@ -4435,7 +4504,7 @@ fn properties_opens_read_only_view(cx: &mut TestAppContext) {
         })
         .unwrap()
     });
-    cx.update_window(boot.window, |_, window, _| {
+    cx.update_window(tool_win, |_, window, _| {
         let scope = window.within(pane.clone());
         assert!(scope.find_all_by_role(Role::TextInput).is_empty());
         assert!(scope.try_find(format!("track-save-{tab}")).is_none());
@@ -4467,12 +4536,13 @@ fn single_properties_view_opens_cover_lightbox(cx: &mut TestAppContext) {
             })
         })
         .unwrap();
-    open_from_row_menu(&boot, cx, &[track_id], "ctx-properties-view");
+    open_from_row_menu(&boot, cx, &[track_id], "ctx-plugin-properties-view");
     let tab = active_properties_tab(&boot, cx);
     assert_eq!(tab.state["mode"], "view");
+    let (tool_win, _) = open_pane::<SingleView>(cx, &boot.state, &tab.id);
     let cover = format!("cover-{track_id}-96");
-    wait_for_element(cx, boot.window, cover.clone());
-    cx.update_window(boot.window, |_, window, cx| {
+    wait_for_element(cx, tool_win, cover.clone());
+    cx.update_window(tool_win, |_, window, cx| {
         assert!(
             window
                 .within(format!("track-properties-pane-{}", tab.id))
@@ -4501,16 +4571,17 @@ fn single_properties_view_all_tags_renders_plain_text(cx: &mut TestAppContext) {
             seed_one_track(state, cx, track)
         })
     });
-    open_from_row_menu(&boot, cx, &[track_id], "ctx-properties-view");
+    open_from_row_menu(&boot, cx, &[track_id], "ctx-plugin-properties-view");
     let tab = active_properties_tab(&boot, cx);
     assert_eq!(tab.state["mode"], "view");
+    let (tool_win, _) = open_pane::<SingleView>(cx, &boot.state, &tab.id);
     let all_tags = format!("track-sub-all-tags-{}", tab.id);
-    wait_for_element(cx, boot.window, all_tags.clone());
-    cx.update_window(boot.window, |_, window, cx| window.click(all_tags, cx))
+    wait_for_element(cx, tool_win, all_tags.clone());
+    cx.update_window(tool_win, |_, window, cx| window.click(all_tags, cx))
         .unwrap();
     let value = format!("track-raw-value-{}-MOOD", tab.id);
-    wait_for_element(cx, boot.window, value.clone());
-    cx.update_window(boot.window, |_, window, _| {
+    wait_for_element(cx, tool_win, value.clone());
+    cx.update_window(tool_win, |_, window, _| {
         let pane = window.within(format!("track-properties-pane-{}", tab.id));
         assert!(pane.find_all_by_role(Role::TextInput).is_empty());
         assert_eq!(painted_under(window, &value), "Bright; Warm");
@@ -4522,18 +4593,20 @@ fn single_properties_view_all_tags_renders_plain_text(cx: &mut TestAppContext) {
 fn edit_properties_on_open_view_tab_switches_mode(cx: &mut TestAppContext) {
     let boot = boot(cx);
     let ids = seed_tracks(&boot.state, cx);
-    open_from_row_menu(&boot, cx, &ids[..1], "ctx-properties-view");
+    open_from_row_menu(&boot, cx, &ids[..1], "ctx-plugin-properties-view");
     let before = active_properties_tab(&boot, cx);
     assert_eq!(before.state["mode"], "view");
-    open_from_row_menu(&boot, cx, &ids[..1], "ctx-properties-edit");
-    let after = active_properties_tab(&boot, cx);
+    let (tool_win, _) = open_pane::<SingleView>(cx, &boot.state, &before.id);
+    open_from_row_menu(&boot, cx, &ids[..1], "ctx-plugin-properties-edit");
+    let after = properties_tab_for_ids(&boot, cx, &ids[..1]);
     assert_eq!(properties_tabs(&boot, cx).len(), 1);
     assert_eq!(after.id, before.id);
     assert_eq!(after.state["mode"], "edit");
-    wait_for_element(cx, boot.window, format!("track-field-{}-TITLE", after.id));
+    render(cx, tool_win);
+    wait_for_element(cx, tool_win, format!("track-field-{}-TITLE", after.id));
 
-    open_from_row_menu(&boot, cx, &ids[..1], "ctx-properties-view");
-    let view = active_properties_tab(&boot, cx);
+    open_from_row_menu(&boot, cx, &ids[..1], "ctx-plugin-properties-view");
+    let view = properties_tab_for_ids(&boot, cx, &ids[..1]);
     assert_eq!(view.id, after.id);
     assert_eq!(view.state["mode"], "view");
 }
@@ -4542,25 +4615,28 @@ fn edit_properties_on_open_view_tab_switches_mode(cx: &mut TestAppContext) {
 fn view_request_keeps_dirty_edit_mode(cx: &mut TestAppContext) {
     let boot = boot(cx);
     let ids = seed_tracks(&boot.state, cx);
-    open_from_row_menu(&boot, cx, &ids[..1], "ctx-properties-edit");
+    open_from_row_menu(&boot, cx, &ids[..1], "ctx-plugin-properties-edit");
     let tab = active_properties_tab(&boot, cx).id;
-    edit_title(&boot, cx, &tab, "Draft");
-    open_from_row_menu(&boot, cx, &ids[..1], "ctx-properties-view");
-    let after = active_properties_tab(&boot, cx);
+    let (tool_win, _) = open_pane::<SingleView>(cx, &boot.state, &tab);
+    edit_title_in(tool_win, cx, &boot.state, &tab, "Draft");
+    open_from_row_menu(&boot, cx, &ids[..1], "ctx-plugin-properties-view");
+    let after = properties_tab_for_ids(&boot, cx, &ids[..1]);
     assert_eq!(after.id, tab);
     assert_eq!(after.state["mode"], "edit");
     assert_eq!(after.state["draft"]["fields"]["TITLE"], "Draft");
-    assert_eq!(title_in_editor(&boot, cx, &tab), "Draft");
+    render(cx, tool_win);
+    assert_eq!(title_in_editor_in(tool_win, cx, &tab), "Draft");
 }
 
 #[gpui_kit::test]
 fn properties_ignore_track_change_and_selection_change(cx: &mut TestAppContext) {
     let boot = boot(cx);
     let ids = seed_tracks(&boot.state, cx);
-    open_from_row_menu(&boot, cx, &ids[..1], "ctx-properties-edit");
+    open_from_row_menu(&boot, cx, &ids[..1], "ctx-plugin-properties-edit");
     let tab = active_properties_tab(&boot, cx).id;
-    wait_for_element(cx, boot.window, format!("track-field-{tab}-TITLE"));
-    cx.update_window(boot.window, |_, window, cx| {
+    let (tool_win, _) = open_pane::<SingleView>(cx, &boot.state, &tab);
+    wait_for_element(cx, tool_win, format!("track-field-{tab}-TITLE"));
+    cx.update_window(tool_win, |_, window, cx| {
         boot.state.update(cx, |state, cx| {
             let row = state.track_by_id(ids[1]).expect("Bravo").clone();
             state.set_playback_preview(
@@ -4583,7 +4659,7 @@ fn properties_ignore_track_change_and_selection_change(cx: &mut TestAppContext) 
         active_properties_tab(&boot, cx).state["trackIds"],
         serde_json::json!([ids[0]])
     );
-    assert_eq!(title_in_editor(&boot, cx, &tab), "Alpha");
+    assert_eq!(title_in_editor_in(tool_win, cx, &tab), "Alpha");
 }
 
 #[gpui_kit::test]
@@ -4595,6 +4671,7 @@ fn cmd_i_opens_view_and_cmd_e_opens_edit(cx: &mut TestAppContext) {
     } else {
         "ctrl"
     };
+    wait_for_element(cx, boot.window, format!("track-row-{}", ids[0]));
     cx.update_window(boot.window, |_, window, cx| {
         window.render_frame(cx);
         window.click(format!("track-row-{}", ids[0]), cx);
@@ -4625,32 +4702,30 @@ fn batch_save_over_dirty_single_editor_keeps_draft(cx: &mut TestAppContext) {
     import(cx, &boot.state, paths.into());
     let ids = track_ids(cx, &boot.state);
     assert_eq!(ids.len(), 2);
-    cx.update(|cx| {
-        boot.state
-            .update(cx, |state, cx| state.set_bottom_height(450., cx))
-    });
-    open_from_row_menu(&boot, cx, &ids[..1], "ctx-properties-edit");
-    let single = active_properties_tab(&boot, cx).id;
-    edit_title(&boot, cx, &single, "Draft");
+    open_from_row_menu(&boot, cx, &ids[..1], "ctx-plugin-properties-edit");
+    let single = properties_tab_for_ids(&boot, cx, &ids[..1]).id;
+    let (single_win, _) = open_pane::<SingleView>(cx, &boot.state, &single);
+    edit_title_in(single_win, cx, &boot.state, &single, "Draft");
 
-    open_from_row_menu(&boot, cx, &ids, "ctx-properties-edit");
-    let batch = active_properties_tab(&boot, cx).id;
-    wait_for_element(cx, boot.window, format!("batch-field-{batch}-ARTIST"));
-    cx.update_window(boot.window, |_, window, cx| {
+    open_from_row_menu(&boot, cx, &ids, "ctx-plugin-properties-edit");
+    let batch = properties_tab_for_ids(&boot, cx, &ids).id;
+    let (batch_win, _) = open_pane::<BatchView>(cx, &boot.state, &batch);
+    wait_for_element(cx, batch_win, format!("batch-field-{batch}-ARTIST"));
+    cx.update_window(batch_win, |_, window, cx| {
         window.click(format!("batch-mode-{batch}-ARTIST"), cx);
         window.click(format!("batch-mode-{batch}-ARTIST-set"), cx);
         window.click(format!("batch-field-{batch}-ARTIST"), cx);
     })
     .unwrap();
-    edit_text(cx, boot.window, "Batch Artist");
+    edit_text(cx, batch_win, "Batch Artist");
     let apply = format!("multi-apply-{batch}");
     until(cx, |cx| {
-        cx.update_window(boot.window, |_, window, _| {
+        cx.update_window(batch_win, |_, window, _| {
             window.find(apply.clone()).disabled() != Some(true)
         })
         .unwrap()
     });
-    cx.update_window(boot.window, |_, window, cx| window.click(apply, cx))
+    cx.update_window(batch_win, |_, window, cx| window.click(apply, cx))
         .unwrap();
     until(cx, |cx| {
         cx.read(|cx| boot.state.read(cx).last_edit_batch_id().is_some())
@@ -4668,28 +4743,30 @@ fn batch_save_over_dirty_single_editor_keeps_draft(cx: &mut TestAppContext) {
                 .all(|track| track.row.artist.as_deref() == Some("Batch Artist"))
         );
     });
-    open_from_row_menu(&boot, cx, &ids[..1], "ctx-properties-edit");
-    let after = active_properties_tab(&boot, cx);
+    open_from_row_menu(&boot, cx, &ids[..1], "ctx-plugin-properties-edit");
+    let after = properties_tab_for_ids(&boot, cx, &ids[..1]);
     assert_eq!(after.id, single);
     assert_eq!(after.state["draft"]["fields"]["TITLE"], "Draft");
     let artist = format!("track-field-{single}-ARTIST");
     until(cx, |cx| {
-        cx.update_window(boot.window, |_, window, _| {
+        cx.update_window(single_win, |_, window, cx| {
+            window.render_frame(cx);
             window
                 .try_find(artist.clone())
                 .is_some_and(|field| field.value() == Some("Batch Artist"))
         })
         .unwrap()
     });
-    assert_eq!(title_in_editor(&boot, cx, &single), "Draft");
+    assert_eq!(title_in_editor_in(single_win, cx, &single), "Draft");
 }
 
 #[gpui_kit::test]
 fn batch_form_layout_holds_in_rtl_and_narrow_pane(cx: &mut TestAppContext) {
     let boot = boot(cx);
     let ids = seed_tracks(&boot.state, cx);
-    open_from_row_menu(&boot, cx, &ids[..2], "ctx-properties-edit");
+    open_from_row_menu(&boot, cx, &ids[..2], "ctx-plugin-properties-edit");
     let tab = active_properties_tab(&boot, cx).id;
+    let (tool_win, _) = open_pane::<BatchView>(cx, &boot.state, &tab);
     let editor = format!("multi-layout-editor-{tab}");
     let preview = format!("multi-layout-preview-{tab}");
     let field = format!("batch-field-{tab}-TITLE");
@@ -4697,27 +4774,17 @@ fn batch_form_layout_holds_in_rtl_and_narrow_pane(cx: &mut TestAppContext) {
         boot.state
             .update(cx, |state, cx| state.set_locale(Locale::Ar, cx))
     });
-    wait_for_element(cx, boot.window, field.clone());
-    cx.update_window(boot.window, |_, window, cx| {
+    wait_for_element(cx, tool_win, field.clone());
+    cx.update_window(tool_win, |_, window, _| {
         assert!(
             window.find(preview.clone()).bounds().right()
                 <= window.find(editor.clone()).bounds().left()
         );
-        boot.state.update(cx, |state, cx| {
-            state.move_tab(
-                tab.clone(),
-                DockZoneId::Right,
-                Placement::ActiveGroup {
-                    new_group_id: "properties-narrow-test".into(),
-                },
-                cx,
-            );
-            state.set_dock_width(DockZoneId::Right, 340., cx);
-        });
     })
     .unwrap();
-    wait_for_element(cx, boot.window, field.clone());
-    cx.update_window(boot.window, |_, window, _| {
+    cx.simulate_window_resize(tool_win, size(px(340.), px(900.)));
+    wait_for_element(cx, tool_win, field.clone());
+    cx.update_window(tool_win, |_, window, _| {
         assert_no_unexpected_text_overlap(window, Some(&editor));
         assert_within_viewport(window, &[&field]);
         let editor = window.find(editor).bounds();
@@ -4734,30 +4801,15 @@ fn batch_form_layout_holds_in_rtl_and_narrow_pane(cx: &mut TestAppContext) {
 }
 
 fn edit_title(boot: &Boot, cx: &mut TestAppContext, tab: &str, title: &str) {
-    let field = format!("track-field-{tab}-TITLE");
-    wait_for_element(cx, boot.window, field.clone());
-    cx.update_window(boot.window, |_, window, cx| {
-        window.click(field, cx);
-        window.press(
-            if cfg!(target_os = "macos") {
-                "cmd-a"
-            } else {
-                "ctrl-a"
-            },
-            cx,
-        );
-    })
-    .expect("focus and select the title field");
-    edit_text(cx, boot.window, title);
-    until(cx, |cx| {
-        cx.read(|cx| {
-            boot.state.read(cx).workspace().tabs[tab].state["draft"]["fields"]["TITLE"] == title
-        })
-    });
+    edit_title_in(boot.window, cx, &boot.state, tab, title);
 }
 
-fn title_in_editor(boot: &Boot, cx: &mut TestAppContext, tab: &str) -> String {
-    cx.update_window(boot.window, |_, window, _| {
+fn title_in_editor_in(
+    window: gpui_kit::AnyWindowHandle,
+    cx: &mut TestAppContext,
+    tab: &str,
+) -> String {
+    cx.update_window(window, |_, window, _| {
         window
             .find(format!("track-field-{tab}-TITLE"))
             .value()
@@ -4765,6 +4817,10 @@ fn title_in_editor(boot: &Boot, cx: &mut TestAppContext, tab: &str) -> String {
             .to_owned()
     })
     .expect("properties window")
+}
+
+fn title_in_editor(boot: &Boot, cx: &mut TestAppContext, tab: &str) -> String {
+    title_in_editor_in(boot.window, cx, tab)
 }
 
 #[gpui_kit::test]
@@ -4792,18 +4848,19 @@ fn batch_properties_view_shows_text_and_cover_and_keeps_a_pending_edit(cx: &mut 
             })
         })
         .unwrap();
-    open_from_row_menu(&boot, cx, &ids, "ctx-properties-view");
+    open_from_row_menu(&boot, cx, &ids, "ctx-plugin-properties-view");
     let tab = active_properties_tab(&boot, cx);
     assert_eq!(tab.state["mode"], "view");
+    let (tool_win, pane_entity) = open_pane::<BatchView>(cx, &boot.state, &tab.id);
     let pane = format!("multi-properties-pane-{}", tab.id);
     let artist = format!("batch-value-{}-ARTIST", tab.id);
     until(cx, |cx| {
-        cx.update_window(boot.window, |_, window, _| {
+        cx.update_window(tool_win, |_, window, _| {
             painted_under(window, &artist) == "Artist"
         })
         .unwrap()
     });
-    cx.update_window(boot.window, |_, window, cx| {
+    cx.update_window(tool_win, |_, window, cx| {
         let scope = window.within(pane);
         assert!(scope.find_all_by_role(Role::TextInput).is_empty());
         assert!(
@@ -4827,29 +4884,22 @@ fn batch_properties_view_shows_text_and_cover_and_keeps_a_pending_edit(cx: &mut 
     });
 
     open_properties_command(&boot, cx, &[ids[1], ids[0]], "edit");
-    let edit = active_properties_tab(&boot, cx);
+    let edit = properties_tab_for_ids(&boot, cx, &ids);
     assert_eq!(edit.id, tab.id);
     assert_eq!(edit.state["mode"], "edit");
-    render(cx, boot.window);
+    render(cx, tool_win);
     cx.update(|cx| {
-        let pane = boot
-            .view
-            .read(cx)
-            .mounted_view_for_test(&tab.id)
-            .unwrap()
-            .downcast::<BatchView>()
-            .unwrap();
-        pane.update(cx, |pane, cx| {
+        pane_entity.update(cx, |pane, cx| {
             pane.set_field_text("ARTIST", "Pending".into(), cx)
         });
     });
     open_properties_command(&boot, cx, &ids, "view");
-    let after = active_properties_tab(&boot, cx);
+    let after = properties_tab_for_ids(&boot, cx, &ids);
     assert_eq!(properties_tabs(&boot, cx).len(), 1);
     assert_eq!(after.id, tab.id);
     assert_eq!(after.state["mode"], "edit");
     assert!(after.state["draft"].is_null());
-    assert!(cx.read(|cx| boot.state.read(cx).tab_dirty(&tab.id, cx)));
+    assert!(cx.read(|cx| boot.state.read(cx).tab_dirty_for_test(&tab.id, cx)));
 }
 
 /// A peer window's snapshot whose draft for `tab` is `fields` bound to `track_id`; `None`
@@ -4882,7 +4932,11 @@ fn assert_quit_guard(
 ) {
     cx.read(|cx| {
         let state = state.read(cx);
-        assert_eq!(state.tab_dirty(tab, cx), guarded, "tab dirty: {step}");
+        assert_eq!(
+            state.tab_dirty_for_test(tab, cx),
+            guarded,
+            "tab dirty: {step}"
+        );
         assert_eq!(state.quit_guard_state(cx).active, guarded, "guard: {step}");
         assert_eq!(
             state.app().quit_guard().is_active(),
@@ -4911,45 +4965,41 @@ fn rejected_restored_draft_needs_no_quit_confirmation(cx: &mut TestAppContext) {
     let boot = boot_properties_plugin(cx);
     let ids = seed_tracks(&boot.state, cx);
     // The draft arrives before the tab first mounts, with another tab on top.
-    let (tab, other) = cx.update(|cx| {
-        boot.state.update(cx, |state, cx| {
-            let tab = state.open_plugin_tab(
-                PROPERTIES_PLUGIN,
-                DockZoneId::Bottom,
-                None,
-                encode_state(&PropertiesTabState {
-                    track_ids: vec![ids[1]],
-                    worklist_id: state.active_worklist_id(),
-                    ..Default::default()
-                }),
-                cx,
-            );
-            let other = state.open_plugin_tab(
-                "transcode",
-                DockZoneId::Bottom,
-                None,
-                serde_json::Value::Null,
-                cx,
-            );
-            (tab, other)
-        })
-    });
+    let other = "prop-rejected-other".to_owned();
+    let tab =
+        seed_workspace_properties_tab(&boot, cx, vec![ids[1]], "prop-rejected-tab", Some(&other));
     let activate = |cx: &mut TestAppContext, id: &str| {
         cx.update(|cx| {
             boot.state
-                .update(cx, |state, cx| state.activate_dock_tab(id, cx));
+                .update(cx, |state, cx| state.activate_canvas_tab(id, cx));
         });
         render(cx, boot.window);
     };
+    activate(cx, &other);
     sync_draft(&boot.state, cx, &tab, Some((ids[1], "Synced draft")));
     activate(cx, &tab);
     wait_for_title(&boot, cx, &tab, "Synced draft");
     assert_quit_guard(&boot.state, cx, &tab, true, "restored into the pane");
     activate(cx, &other);
-    assert!(cx.read(|cx| boot.view.read(cx).mounted_view_for_test(&tab).is_none()));
+    cx.read(|cx| {
+        assert!(boot.view.read(cx).mounted_view_for_test(&tab).is_some());
+        assert_eq!(
+            boot.state.read(cx).tab_visibility_for_test(&tab),
+            rv_plugin_api::TabVisibility::Hidden
+        );
+    });
 
     sync_draft(&boot.state, cx, &tab, Some((ids[0], "Synced draft")));
-    assert_quit_guard(&boot.state, cx, &tab, false, "rejected while unmounted");
+    assert_quit_guard(&boot.state, cx, &tab, false, "rejected while hidden");
+    cx.update(|cx| {
+        boot.state.update(cx, |state, cx| {
+            state.sweep_tab_runtime_for_test(
+                std::time::Instant::now() + std::time::Duration::from_secs(301),
+                cx,
+            );
+        });
+        assert!(boot.view.read(cx).mounted_view_for_test(&tab).is_none());
+    });
     // Remounting must not bring the rejected draft back from the editor's cache.
     activate(cx, &tab);
     wait_for_title(&boot, cx, &tab, "Bravo");
@@ -4972,18 +5022,33 @@ fn rejected_restored_draft_needs_no_quit_confirmation(cx: &mut TestAppContext) {
 fn genuine_edit_keeps_the_quit_guard_through_replacements_and_restart(cx: &mut TestAppContext) {
     let boot = boot_properties_plugin(cx);
     let ids = seed_tracks(&boot.state, cx);
-    open_properties_command(&boot, cx, &ids[1..2], "edit");
-    let tab = active_properties_tab(&boot, cx).id;
+    let other = "prop-genuine-other".to_owned();
+    let tab = seed_workspace_properties_tab(
+        &boot,
+        cx,
+        ids[1..2].to_vec(),
+        "prop-genuine-tab",
+        Some(&other),
+    );
     wait_for_title(&boot, cx, &tab, "Bravo");
     sync_draft(&boot.state, cx, &tab, Some((ids[1], "Peer draft")));
     wait_for_title(&boot, cx, &tab, "Peer draft");
     edit_title(&boot, cx, &tab, "Local edit");
     assert_quit_guard(&boot.state, cx, &tab, true, "mounted");
 
-    open_properties_command(&boot, cx, &ids[2..3], "edit");
+    cx.update(|cx| {
+        boot.state
+            .update(cx, |state, cx| state.activate_canvas_tab(&other, cx));
+    });
     render(cx, boot.window);
-    assert!(cx.read(|cx| boot.view.read(cx).mounted_view_for_test(&tab).is_none()));
-    assert_quit_guard(&boot.state, cx, &tab, true, "unmounted by switching tabs");
+    cx.read(|cx| {
+        assert!(boot.view.read(cx).mounted_view_for_test(&tab).is_some());
+        assert_eq!(
+            boot.state.read(cx).tab_visibility_for_test(&tab),
+            rv_plugin_api::TabVisibility::Hidden
+        );
+    });
+    assert_quit_guard(&boot.state, cx, &tab, true, "hidden by switching tabs");
 
     sync_draft(&boot.state, cx, &tab, None);
     assert_quit_guard(&boot.state, cx, &tab, true, "replaced without the draft");
@@ -5006,15 +5071,18 @@ fn genuine_edit_keeps_the_quit_guard_through_replacements_and_restart(cx: &mut T
     });
     let mut stored = app.get_settings().unwrap().workspace;
     stored.tabs.get_mut(&tab).unwrap().state["draft"] = serde_json::Value::Null;
-    stored.docks.left.open = !stored.docks.left.open;
-    let left_open = stored.docks.left.open;
+    let next_mode = match stored.resize_mode {
+        CanvasResizeMode::FollowNoOverflow => CanvasResizeMode::FixedScroll,
+        CanvasResizeMode::FixedScroll => CanvasResizeMode::FollowNoOverflow,
+    };
+    stored.resize_mode = next_mode;
     app.set_settings(rv_core::SettingsPatch {
         workspace: Some(Some(stored)),
         ..Default::default()
     })
     .unwrap();
     until(cx, |cx| {
-        cx.read(|cx| boot.state.read(cx).workspace().docks.left.open == left_open)
+        cx.read(|cx| boot.state.read(cx).workspace().resize_mode == next_mode)
     });
     assert_quit_guard(&boot.state, cx, &tab, true, "adopted a stored workspace");
     cx.update(|cx| {
@@ -5027,23 +5095,28 @@ fn genuine_edit_keeps_the_quit_guard_through_replacements_and_restart(cx: &mut T
         "the persisted workspace lost the draft"
     );
 
-    open_properties_command(&boot, cx, &ids[1..2], "edit");
+    cx.update(|cx| {
+        boot.state
+            .update(cx, |state, cx| state.activate_canvas_tab(&tab, cx));
+    });
     wait_for_title(&boot, cx, &tab, "Local edit");
     assert_quit_guard(&boot.state, cx, &tab, true, "remounted");
 
     // Restart from what was persisted.
     let tokio = cx.read(|cx| boot.state.read(cx).tokio_handle().clone());
-    let (window, restarted) = cx.update(|cx| {
+    let (window_task, restarted) = cx.update(|cx| {
         let restarted = cx.new(|cx| WorkbenchState::new(app, tokio, cx));
-        let window = rv_ui::GpuiShellRuntime::open_main(restarted.clone(), true, cx);
-        (window, restarted)
+        let window_task = rv_ui::GpuiShellRuntime::open_main(restarted.clone(), true, cx);
+        (window_task, restarted)
     });
+    let window =
+        rv_ui_kit::test_support::resolve_test_task(cx, window_task).expect("restarted main window");
     assert_quit_guard(&restarted, cx, &tab, true, "restarted");
     sync_draft(&restarted, cx, &tab, None);
     assert_quit_guard(&restarted, cx, &tab, true, "replaced after restart");
     // The stored workspace may have another tab on top.
     cx.update(|cx| {
-        restarted.update(cx, |state, cx| state.activate_dock_tab(&tab, cx));
+        restarted.update(cx, |state, cx| state.activate_canvas_tab(&tab, cx));
     });
     let field = format!("track-field-{tab}-TITLE");
     until(cx, |cx| {
@@ -5063,6 +5136,7 @@ fn restore_workbench(cx: &mut TestAppContext, app: Arc<AppService>) -> Entity<Wo
     let (_, tokio) = test_runtime(cx);
     cx.update(|cx| {
         gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
         cx.new(|cx| WorkbenchState::new_with_library_loading(app, tokio, true, cx))
     })
 }
@@ -5084,8 +5158,7 @@ fn competing_properties_drafts_stop_advancing_settings_revisions(
         },
     );
     let ids = seed_tracks(&boot.state, cx);
-    open_properties_command(&boot, cx, &ids[1..2], "edit");
-    let tab = active_properties_tab(&boot, cx).id;
+    let tab = seed_workspace_properties_tab(&boot, cx, ids[1..2].to_vec(), "prop-competing", None);
     wait_for_title(&boot, cx, &tab, "Bravo");
     flush_workspace(cx, &boot.state);
 
@@ -5176,8 +5249,8 @@ fn cold_properties_restore_accepts_peer_discard(
 ) {
     let boot = boot_properties_plugin(cx);
     let ids = seed_tracks(&boot.state, cx);
-    open_properties_command(&boot, cx, &ids[1..2], "edit");
-    let tab = active_properties_tab(&boot, cx).id;
+    let tab =
+        seed_workspace_properties_tab(&boot, cx, ids[1..2].to_vec(), "prop-cold-restore", None);
     edit_title(&boot, cx, &tab, "Previous writer's draft");
     flush_workspace(cx, &boot.state);
 
@@ -5245,8 +5318,7 @@ fn replace_draft_during_save(cx: &mut TestAppContext, replacement: Option<&str>)
     import(cx, &boot.state, vec![source.display().to_string()]);
     let ids = track_ids(cx, &boot.state);
     let track_id = ids[0];
-    open_properties_command(&boot, cx, &ids, "edit");
-    let tab = active_properties_tab(&boot, cx).id;
+    let tab = seed_workspace_properties_tab(&boot, cx, ids, "prop-replace-save", None);
     wait_for_element(cx, boot.window, format!("track-field-{tab}-TITLE"));
     let baseline = title_in_editor(&boot, cx, &tab);
     sync_draft(&boot.state, cx, &tab, Some((track_id, "Submitted draft")));
@@ -5454,17 +5526,203 @@ fn single_properties_uncached_track_title_backfills_asynchronously(cx: &mut Test
 
     open_properties_command(&boot, cx, &[track_id], "edit");
     let tab = active_properties_tab(&boot, cx).id;
+    let (tool_win, _) = open_pane::<SingleView>(cx, &boot.state, &tab);
     assert_eq!(
-        cx.read(|cx| boot.state.read(cx).workspace().tabs[&tab].title.clone()),
+        cx.read(|cx| boot
+            .state
+            .read(cx)
+            .find_tab_record_for_test(&tab)
+            .unwrap()
+            .title
+            .clone()),
         None,
         "uncached track opens with title=None instead of blocking the UI thread"
     );
 
     until(cx, |cx| {
-        render(cx, boot.window);
+        render(cx, tool_win);
         cx.read(|cx| {
-            boot.state.read(cx).workspace().tabs[&tab].title.as_deref()
+            boot.state
+                .read(cx)
+                .find_tab_record_for_test(&tab)
+                .unwrap()
+                .title
+                .as_deref()
                 == Some("Off-Page Properties Title")
         })
     });
+}
+
+#[gpui_kit::test]
+fn properties_atomic_write_commits_disk_sqlite_and_undo_after_tab_close(cx: &mut TestAppContext) {
+    let boot = boot_properties_plugin(cx);
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("held-save.wav");
+    write_wav(&source);
+    import(cx, &boot.state, vec![source.display().to_string()]);
+    let [track] = track_ids(cx, &boot.state).try_into().unwrap();
+    open_properties_command(&boot, cx, &[track], "edit");
+    let tab = active_properties_tab(&boot, cx).id;
+    let (tool_win, _) = open_pane::<SingleView>(cx, &boot.state, &tab);
+    wait_for_element(cx, tool_win, format!("track-field-{tab}-TITLE"));
+    let (app, runtime) = cx.read(|cx| {
+        let state = boot.state.read(cx);
+        (state.app().clone(), state.tokio_handle().clone())
+    });
+    let detail = || {
+        app.get_tracks(&TrackIdsParams { ids: vec![track] })
+            .unwrap()
+            .remove(0)
+    };
+    let original = detail();
+    let bytes = std::fs::read(&source).unwrap();
+    let lock =
+        runtime.block_on(GLOBAL_WRITE_GATE.acquire_paths([PathBuf::from(&original.row.path)]));
+    edit_title_in(tool_win, cx, &boot.state, &tab, "Saved after close");
+    cx.update_window(tool_win, |_, window, cx| {
+        window.click(format!("track-save-{tab}"), cx);
+    })
+    .unwrap();
+    cx.dispatch_action(tool_win, rv_ui::actions::CloseWindow);
+    render(cx, tool_win);
+    cx.update_window(tool_win, |_, window, cx| {
+        window.click("tool-window-discard-confirm", cx);
+        let state = boot.state.read(cx);
+        assert!(state.find_tab_record_for_test(&tab).is_none());
+        assert_eq!(state.quit_guard_state(cx).active_long_tasks, 1);
+        assert!(state.last_edit_batch_id().is_none());
+    })
+    .unwrap();
+    assert!(app.quit_guard().is_active());
+    assert_eq!(detail().row.title, original.row.title);
+    assert_eq!(std::fs::read(&source).unwrap(), bytes);
+    drop(lock);
+
+    until(cx, |cx| {
+        cx.read(|cx| boot.state.read(cx).quit_guard_state(cx).active_long_tasks == 0)
+    });
+    assert!(!app.quit_guard().is_active());
+    assert_eq!(detail().row.title.as_deref(), Some("Saved after close"));
+    let disk = std::fs::read(&source).unwrap();
+    assert!(
+        disk.windows(b"Saved after close".len())
+            .any(|part| part == b"Saved after close")
+    );
+    let batch_id = cx.read(|cx| boot.state.read(cx).last_edit_batch_id().unwrap());
+    let params = rv_core::UndoBatchParams { batch_id };
+    let diff = app.batch_diff(&params).unwrap();
+    assert_eq!(diff.items.len(), 1);
+    assert_eq!(diff.items[0].track_id, track);
+    runtime.block_on(app.undo_batch(&params)).unwrap();
+    assert_eq!(detail().row.title, original.row.title);
+    let disk = std::fs::read(&source).unwrap();
+    assert!(
+        !disk
+            .windows(b"Saved after close".len())
+            .any(|part| part == b"Saved after close")
+    );
+}
+
+#[gpui_kit::test]
+fn properties_single_or_multi_dedups_permuted_tracks_and_keeps_dirty_batch_draft(
+    cx: &mut TestAppContext,
+) {
+    let module = rv_plugin_properties::module();
+    assert_eq!(module.entries().len(), 1);
+    let manifest = module.entries()[0].manifest();
+    assert_eq!(
+        manifest.selection,
+        rv_plugin_api::SelectionScope::SingleOrMulti
+    );
+    assert!(manifest.launcher.is_none());
+
+    let boot = boot_properties_plugin(cx);
+    let ids = seed_tracks(&boot.state, cx);
+    let (a, b, c) = (ids[0].min(ids[1]), ids[0].max(ids[1]), ids[2]);
+
+    cx.update_window(boot.window, |_, window, cx| {
+        boot.state
+            .update(cx, |state, cx| state.set_editing_layout(true, cx));
+        window.render_frame(cx);
+        window.click("titlebar-add-block", cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("palette-add-properties").is_none(),
+            "properties is a ToolWindow without launcher and must stay absent from Add Block"
+        );
+        window.press("escape", cx);
+        window.click("titlebar-finish-editing", cx);
+    })
+    .expect("workbench");
+
+    // SingleOrMulti keeps "properties" visible in both single-select and multi-select menus.
+    wait_for_element(cx, boot.window, format!("track-row-{c}"));
+    wait_for_element(cx, boot.window, format!("track-row-{a}"));
+    cx.update_window(boot.window, |_, window, cx| {
+        for selection in [vec![c], vec![a, b]] {
+            let row_id = selection[0];
+            boot.state
+                .update(cx, |state, cx| state.select_tracks(selection, cx));
+            window.render_frame(cx);
+            window.right_click(format!("track-row-{row_id}"), cx);
+            window.render_frame(cx);
+            assert!(window.find("ctx-plugin-properties-view").visible());
+            assert!(window.find("ctx-plugin-properties-edit").visible());
+            window.press("escape", cx);
+            window.render_frame(cx);
+        }
+    })
+    .expect("workbench");
+
+    // 1 track opens SingleView ToolWindow with canonical run_id "tracks:<id>".
+    open_properties_command(&boot, cx, &[c], "view");
+    let single_tab = properties_tab_for_ids(&boot, cx, &[c]);
+    assert_eq!(single_tab.run_id, format!("tracks:{c}"));
+    let (single_win, _single_pane) = open_pane::<SingleView>(cx, &boot.state, &single_tab.id);
+    wait_for_element(
+        cx,
+        single_win,
+        format!("track-properties-pane-{}", single_tab.id),
+    );
+
+    // >=2 tracks with permutations and duplicates opens BatchView ToolWindow with canonical "tracks:a,b".
+    open_properties_command(&boot, cx, &[b, -1, a, b], "view");
+    let batch_tab = properties_tab_for_ids(&boot, cx, &[a, b]);
+    assert_eq!(batch_tab.run_id, format!("tracks:{a},{b}"));
+    assert_eq!(properties_tabs(&boot, cx).len(), 2);
+    let (batch_win, batch_pane) = open_pane::<BatchView>(cx, &boot.state, &batch_tab.id);
+    let batch_field = format!("batch-field-{}-TITLE", batch_tab.id);
+    wait_for_element(
+        cx,
+        batch_win,
+        format!("multi-properties-pane-{}", batch_tab.id),
+    );
+
+    // Reopening with [a, b] in Edit mode focuses and reuses the exact same "tracks:a,b" ToolWindow.
+    open_properties_command(&boot, cx, &[a, b], "edit");
+    let reopened = properties_tab_for_ids(&boot, cx, &[a, b]);
+    assert_eq!(reopened.id, batch_tab.id);
+    assert_eq!(reopened.run_id, format!("tracks:{a},{b}"));
+    assert_eq!(reopened.state["mode"], "edit");
+    assert_eq!(properties_tabs(&boot, cx).len(), 2);
+    render(cx, batch_win);
+    wait_for_element(cx, batch_win, batch_field.clone());
+
+    // Dirty batch Edit draft is preserved when reopened with "view" (Review Focus #4).
+    cx.update(|cx| {
+        batch_pane.update(cx, |pane, cx| {
+            pane.set_field_text("TITLE", "Dirty batch draft".into(), cx);
+        });
+        assert!(boot.state.read(cx).tab_dirty_for_test(&batch_tab.id, cx));
+    });
+    open_properties_command(&boot, cx, &[b, a, b], "view");
+    let preserved = properties_tab_for_ids(&boot, cx, &[a, b]);
+    assert_eq!(preserved.id, batch_tab.id);
+    assert_eq!(preserved.state["mode"], "edit");
+    assert_eq!(properties_tabs(&boot, cx).len(), 2);
+    cx.update_window(batch_win, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find(batch_field).value(), Some("Dirty batch draft"));
+    })
+    .expect("workbench");
 }

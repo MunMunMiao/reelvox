@@ -69,7 +69,7 @@ impl RenderOnce for SectionHeader {
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(theme.fg)
             .when(self.highlighted, |this| {
-                this.bg(theme.accent_soft).rounded(px(theme.radius_md))
+                this.bg(theme.accent_soft).rounded(metrics::RADIUS_MD)
             })
             .child(self.title.clone().test_text(self.title.clone()))
             .aria_label(self.title)
@@ -157,7 +157,7 @@ impl RenderOnce for FieldRow {
             .border_color(if self.highlighted {
                 theme.accent
             } else {
-                theme.border
+                theme.divider_subtle
             })
             .role(Role::Group)
             .aria_label(title.clone())
@@ -303,11 +303,7 @@ impl RenderOnce for Panel {
             .gap_2()
             .p_3()
             .rounded(metrics::RADIUS_MD)
-            .bg(if theme.is_dark {
-                theme.bg_subtle
-            } else {
-                theme.bg_elev
-            })
+            .bg(theme.surface_inset)
             .border_1()
             .border_color(theme.border_strong)
             .refine_style(&self.style)
@@ -330,7 +326,7 @@ mod tests {
     use gpui_kit::base::test_support::texts;
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{AnyWindowHandle, Context, Render, TestAppContext, size};
-    use rv_core::{Locale, ThemePreference};
+    use rv_core::{ColorThemeId, Locale, ThemePreference, UiFontSize};
 
     struct FormHarness(MonoTheme);
 
@@ -365,23 +361,22 @@ mod tests {
     }
 
     fn open(cx: &mut TestAppContext, locale: Locale) -> AnyWindowHandle {
-        let theme = MonoTheme::resolve(ThemePreference::Dark, true);
-        let (window, _) = cx.update(|cx| {
+        let theme = MonoTheme::resolve(ColorThemeId::StudioStone, ThemePreference::Dark, true);
+        cx.update(|cx| {
             gpui_kit::init(cx);
-            apply_theme_to_gpui(ThemePreference::Dark, locale, true, cx);
-            gpui_kit::open_window(
-                gpui_kit::WindowOptions {
-                    window_bounds: Some(gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds::new(
-                        gpui_kit::Point::default(),
-                        size(px(560.), px(320.)),
-                    ))),
-                    ..Default::default()
-                },
+            apply_theme_to_gpui(
+                ColorThemeId::StudioStone,
+                ThemePreference::Dark,
+                locale,
+                true,
+                UiFontSize::Default,
                 cx,
-                |_, cx| cx.new(|_| FormHarness(theme)),
-            )
-            .expect("open form window")
+            );
         });
+        let (window, _) =
+            crate::test_support::open_test_window(cx, Some(size(px(560.), px(320.))), |_, cx| {
+                cx.new(|_| FormHarness(theme))
+            });
         window
     }
 
@@ -418,7 +413,11 @@ mod tests {
             let control = window.find("form-control").bounds();
             assert!(control.left() > title.right(), "LTR: control at the end");
             assert!(
-                (title.left() - row.bounds().left() - metrics::SPACE_24).abs() < px(1.),
+                (title.left()
+                    - row.bounds().left()
+                    - metrics::SPACE_24.to_pixels(window.rem_size()))
+                .abs()
+                    < px(1.),
                 "LTR: label starts after the row inset"
             );
             let panel = window.find("form-panel").bounds();
@@ -440,7 +439,9 @@ mod tests {
                 "RTL: control at the (left) end"
             );
             assert!(
-                (row.right() - title.right() - metrics::SPACE_24).abs() < px(1.),
+                (row.right() - title.right() - metrics::SPACE_24.to_pixels(window.rem_size()))
+                    .abs()
+                    < px(1.),
                 "RTL: label hugs the right inset ({row:?} vs {title:?})"
             );
         })

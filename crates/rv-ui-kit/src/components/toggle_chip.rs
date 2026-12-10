@@ -108,7 +108,7 @@ mod tests {
     use crate::theme::apply_theme_to_gpui;
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{Context, IntoElement, Render, Role, TestAppContext, div, px, size};
-    use rv_core::{Locale, ThemePreference};
+    use rv_core::{ColorThemeId, Locale, ThemePreference, UiFontSize};
 
     struct Chips {
         selected: bool,
@@ -139,9 +139,16 @@ mod tests {
         for preference in [ThemePreference::Light, ThemePreference::Dark] {
             cx.update(|cx| {
                 gpui_kit::init(cx);
-                apply_theme_to_gpui(preference, Locale::EnUs, false, cx);
+                apply_theme_to_gpui(
+                    ColorThemeId::StudioStone,
+                    preference,
+                    Locale::EnUs,
+                    false,
+                    UiFontSize::Default,
+                    cx,
+                );
             });
-            let theme = MonoTheme::resolve(preference, false);
+            let theme = MonoTheme::resolve(ColorThemeId::StudioStone, preference, false);
             let window = cx.open_window(size(px(240.), px(100.)), |_, _| Chips {
                 selected: false,
                 disabled: false,

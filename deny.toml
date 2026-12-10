@@ -8,9 +8,8 @@ ignore = [
 ]
 
 [licenses]
-# The workspace is `publish = false`; our own crates are not distributed as crates.io
-# packages, so they carry no license expression. Third-party crates are still checked.
-private = { ignore = true }
+# All workspace crates declare MIT (`license.workspace = true`) and are checked by cargo-deny
+# alongside third-party crates.
 allow = [
     "MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause", "BSD-3-Clause",
     "ISC", "Zlib", "Unicode-3.0", "MPL-2.0", "CC0-1.0", "0BSD",
@@ -60,12 +59,11 @@ allow-build-scripts = [
     "gpui-component",
     "gpui-fast",
     "gpui-fast-apple",
-    "gpui-fast-windows",
+    "gpui-fast-d3d11",
     "gpui-kit-assets",
     "gpui-pre",
     "gpui-pre-apple",
-    "gpui-pre-windows",
-    "gpui-pre-ztracing",
+    "gpui-pre-d3d11",
     "heapless",
     "html5ever",
     "httparse",
@@ -94,6 +92,7 @@ allow-build-scripts = [
     "rv-ui", # Embeds the Windows application icon resource into reelvox.exe.
     "naga",
     "nix",
+    "notify",
     "num-bigint-dig",
     "num-traits",
     "objc-sys",

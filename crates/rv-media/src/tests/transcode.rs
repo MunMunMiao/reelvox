@@ -366,6 +366,7 @@ async fn transcodes_presets_collision_cancel_and_batch() {
     let batch = transcode_tracks(
         &handle,
         &TranscodeTracksRequest {
+            taglib: None,
             worklist_id: handle.default_worklist_id(),
             track_ids: vec![id_normal, id_cue, id_missing, id_corrupt],
             dest_dir: Some(scratch.path("batch-out")),
@@ -385,4 +386,57 @@ async fn transcodes_presets_collision_cancel_and_batch() {
             .any(|item| item.track_id == id_normal
                 && item.status == TranscodeOutcomeStatus::Completed)
     );
+}
+
+#[tokio::test]
+async fn worker_tag_write_errors_only_publish_best_effort_failures() {
+    use rv_taglib::TaglibErrorKind;
+
+    use crate::taglib_exec::tests::FailingTaglib;
+
+    let scratch = Scratch::new();
+    let source = scratch.path("track.wav");
+    write_sine_wav(&source, 44_100, 80);
+    let db = super::common::open_db();
+    let repo = LibraryRepository::new(db.clone());
+    let track = super::common::dummy_track(source.to_str().unwrap());
+    let id = repo
+        .upsert_tracks(std::slice::from_ref(&track))
+        .unwrap()
+        .track_ids_by_key[&track.track_key];
+    let rows = repo.get_tracks(&[id]).unwrap();
+    for kind in [
+        TaglibErrorKind::Crashed,
+        TaglibErrorKind::Timeout,
+        TaglibErrorKind::Unsupported,
+    ] {
+        let dest = scratch.path(kind.as_str());
+        let taglib = Arc::new(FailingTaglib::new(kind));
+        let (report, cancelled) = crate::transcode_loaded_tracks_with_progress(
+            rows.clone(),
+            &TranscodeTracksRequest {
+                worklist_id: db.default_worklist_id(),
+                track_ids: vec![id],
+                dest_dir: Some(dest.clone()),
+                preset_id: TranscodePresetId::Wav,
+                cancel: None,
+                taglib: Some(taglib.clone()),
+            },
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert!(!cancelled);
+        let staged = taglib.staged_writes.lock().unwrap();
+        assert_eq!(staged.len(), 1);
+        assert!(!staged[0].exists());
+        if kind == TaglibErrorKind::Unsupported {
+            assert_eq!(report.completed, 1);
+            assert_eq!(fs::read_dir(&dest).unwrap().count(), 1);
+        } else {
+            assert_eq!(report.failed, 1);
+            assert_eq!(report.outcomes[0].status, TranscodeOutcomeStatus::Failed);
+            assert_eq!(fs::read_dir(&dest).unwrap().count(), 0);
+        }
+    }
 }

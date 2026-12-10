@@ -4,7 +4,7 @@
 //! palettes, tap points, ranges and channel layouts at the same time.
 
 use rv_audio::TapPoint;
-use rv_audio::analysis::{ChannelMode, FalloffSpeed, PeakHoldMode};
+use rv_audio::analysis::{ChannelMode, FalloffSpeed, LatchResetMode, PeakHoldMode};
 use rv_core::MeterPaletteChoice;
 use serde::{Deserialize, Serialize};
 
@@ -44,6 +44,7 @@ pub struct PeakMeterState {
     pub range_db: i32,
     pub channel_mode: ChannelMode,
     pub peak_hold: PeakHoldMode,
+    pub latch_reset: LatchResetMode,
     pub falloff: FalloffSpeed,
     pub orientation: MeterOrientation,
     pub show_rms: bool,
@@ -85,6 +86,7 @@ struct PeakMeterStateWire {
     range_db: i32,
     channel_mode: ChannelMode,
     peak_hold: PeakHoldMode,
+    latch_reset: LatchResetMode,
     falloff: FalloffSpeed,
     orientation: MeterOrientation,
     show_rms: bool,
@@ -101,6 +103,7 @@ impl Default for PeakMeterStateWire {
             channel_mode: ChannelMode::default(),
             // `PeakHoldMode` itself defaults to `Off`; the meter prefers a 1.5 s hold.
             peak_hold: PeakHoldMode::Hold1_5s,
+            latch_reset: LatchResetMode::default(),
             falloff: FalloffSpeed::default(),
             orientation: MeterOrientation::default(),
             show_rms: true,
@@ -118,6 +121,7 @@ impl PeakMeterStateWire {
             range_db: self.range_db,
             channel_mode: self.channel_mode,
             peak_hold: self.peak_hold,
+            latch_reset: self.latch_reset,
             falloff: self.falloff,
             orientation: self.orientation,
             show_rms: self.show_rms,
@@ -202,5 +206,6 @@ mod tests {
         assert_eq!(value["orientation"], json!("auto"));
         assert_eq!(value["rangeDb"], json!(60));
         assert_eq!(value["peakHold"], json!("hold1_5s"));
+        assert_eq!(value["latchReset"], json!("onTrackChange"));
     }
 }

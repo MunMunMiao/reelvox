@@ -1,9 +1,13 @@
 //! Connects track artwork to the workbench's cover cache and image viewer.
 
+#[cfg(test)]
 use crate::state::WorkbenchState;
+#[cfg(test)]
 use gpui_kit::{App, Entity, SharedString};
+#[cfg(test)]
 use rv_ui_kit::components::{CoverArt, CoverSize};
 
+#[cfg(test)]
 #[derive(Debug)]
 pub(crate) struct TrackCover {
     pub track_id: i64,
@@ -28,6 +32,7 @@ pub(crate) fn cover_source(track_id: i64, cover_hash: Option<&str>) -> String {
     src
 }
 
+#[cfg(test)]
 pub(crate) fn track_cover(
     state: &Entity<WorkbenchState>,
     cover: TrackCover,

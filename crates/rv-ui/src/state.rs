@@ -1,13 +1,11 @@
-//! Workbench entity: library, playback, docks, and the async bridges into GPUI.
+//! Workbench entity: library metadata, canvas/welcome routes, tool windows, and async bridges.
 //!
 //! `WorkbenchState` is defined here; its behaviour is split by concern into the
 //! submodules below, each adding its own `impl WorkbenchState` block.
 
-mod clipboard;
+mod canvas_workspace;
 mod close_confirm;
 mod cover_images;
-mod dock_layout;
-mod docks;
 mod events;
 mod image_viewer;
 mod import;
@@ -16,18 +14,17 @@ mod library_query;
 mod menu_commands;
 mod modal_stack;
 mod models;
-mod playback_queue;
-mod player;
-mod popouts;
 mod preferences;
 mod selection_slice;
 mod settings_writes;
+mod tab_lifecycle;
 mod toasts;
+mod tool_windows;
 mod track_queries;
 mod track_reload;
 mod worklists;
 
-pub(crate) use clipboard::OrderCommit;
+pub(crate) use canvas_workspace::sanitize_workspace;
 pub(crate) use close_confirm::dirty_tab_close_dialog;
 pub use cover_images::CoverTick;
 pub(crate) use cover_images::viewer_source_allowed;
@@ -35,25 +32,14 @@ use cover_images::{
     CachedCover, CachedThumb, CoverCacheStore, CoverKey, decode_cover_full_and_thumb,
     decode_inline_image, inline_image_payload, media_cover_request, read_verified_cover_bytes,
 };
-pub(crate) use dock_layout::SplitDrag;
-pub(crate) use dock_layout::resolve_workbench_dock_widths;
-pub use dock_layout::{DockLayoutSlice, ResizeDrag};
-use dock_layout::{SharedViewport, preferred_dock_size};
-pub use docks::localized_tab_title;
-use docks::sanitize_workspace;
-pub(crate) use docks::{active_group_placement, split_placement};
 pub(crate) use modal_stack::Modal;
 #[cfg(test)]
 pub(crate) use modal_stack::SEARCH_DEBOUNCE;
 use models::ImportRetry;
 pub use models::{
-    CommandCenterMode, ImageViewerModel, ImportDialogMode, ImportDialogModel,
-    PlaylistHistoryBucket, QuitGuardUi, SettingsTab, Toast, TrackClipboard, TrackClipboardMode,
-    TrackSelectMode, WorklistDraftRequest,
+    CommandCenterMode, ImageViewerModel, ImportDialogMode, ImportDialogModel, QuitGuardUi,
+    SettingsTab, ShellRoute, Toast, ToolWindowRecord, TrackSelectMode, WorklistDraftRequest,
 };
-pub use player::PlaybackTick;
-use player::{PlaybackClock, PlaybackPosition};
-use popouts::PoppedTabPosition;
 pub(crate) use rv_core::{I64Map, I64Set, i64_map_with_capacity, i64_set_with_capacity};
 pub use selection_slice::TrackSelectionSlice;
 #[cfg(test)]
@@ -65,21 +51,25 @@ use track_queries::{
 };
 use track_reload::{LocateTrack, PreparedPage, ReloadPlan, TrackReload};
 
+use crate::canvas::CanvasLayoutSlice;
+use crate::canvas::layout_slice::SharedViewport;
+use crate::canvas::tab_runtime::TabRuntime;
 use crate::menu;
-use crate::plugins::{PluginRegistry, WorkbenchHost, builtin_plugins};
+use crate::plugins::{HostSnapshotSlice, PluginRegistry, WorkbenchHost, builtin_modules};
 use futures::StreamExt;
+use gpui_kit::base::ToastManager;
 use gpui_kit::{
-    AnyWindowHandle, AppContext, Context, Entity, Pixels, Point, RenderImage, Task, WeakEntity,
+    AnyWindowHandle, AppContext, Context, Entity, Pixels, Point, RenderImage, SharedString, Task,
+    WeakEntity,
 };
-use rv_app::{AppService, apply_dock_back_to_workspace};
-use rv_audio::{AudioTrackSource, PlayerQueueItem, PlayerStateSnapshot, PlayerStatus};
+use rv_app::{AppService, PlaybackUiSnapshot, TranscodeJobRecord};
 use rv_core::{
-    AddPathsParams, AppSettings, AttentionReason, BackendEvent, ColumnId, DockZoneId,
-    LibraryFilters, LibraryPage, LibraryQuery, LibraryRootRow, LibraryView, OpenImageViewerInput,
-    OpenPopoutInput, Overview, PlaybackMode, PopoutWindowKind, PopoutWindowState, ScanReport,
-    SelectionSummary, SettingsPatch, SettingsResetParams, SortDir, SortField, SortSpec,
-    SyncWorkspaceParams, ThemePreference, TrackIdsParams, TrackRow, ViewCounts, WorklistIdParams,
-    WorklistSummary, WorklistTracksParams, WorkspaceState, current_platform,
+    AddPathsParams, AppSettings, AttentionReason, BackendEvent, ColorThemeId, ColumnId,
+    LayoutPresetId, LibraryFilters, LibraryPage, LibraryQuery, LibraryRootRow, LibraryView,
+    OpenImageViewerInput, Overview, PlaybackMode, ScanReport, SelectionSummary, SettingsPatch,
+    SettingsResetParams, SortDir, SortField, SortSpec, SyncWorkspaceParams, ThemePreference,
+    TrackIdsParams, TrackRow, ViewCounts, WorklistIdParams, WorklistSummary, WorklistTracksParams,
+    WorkspaceState, current_platform,
 };
 use rv_db::{FTS_MIN_CHARS, MAX_QUERY_LIMIT, MAX_TABLE_QUERY_LIMIT, TrackQueryOptions};
 use rv_i18n::{self, ApplicationMenuState};
@@ -92,10 +82,9 @@ use std::path::Path;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::broadcast;
 use uuid::Uuid;
 
-type PlayerCommand = Box<dyn FnOnce(&AppService) + Send>;
 #[cfg(test)]
 type ImportGate = (
     std::sync::mpsc::Sender<()>,
@@ -111,10 +100,15 @@ pub struct WorkbenchState {
     mono: MonoTheme,
     workspace: WorkspaceState,
     window_displays: HashMap<String, crate::app::WindowDisplayRecord>,
-    popout_positions: HashMap<String, PoppedTabPosition>,
-    popout_rollback_focus: HashMap<String, String>,
-    /// The popout-positions sidecar as read at startup, consumed by `prepare_popout_restore`.
-    stored_popout_positions: HashMap<String, PoppedTabPosition>,
+    tool_windows: BTreeMap<String, ToolWindowRecord>,
+    shell_route: ShellRoute,
+    has_persisted_workspace: bool,
+    workspace_published: bool,
+    welcome_step: u8,
+    welcome_preset: LayoutPresetId,
+    block_palette_open: bool,
+    presets_popover_open: bool,
+    canvas_item_seq: u64,
     worklists: Vec<WorklistSummary>,
     query: LibraryQuery,
     tracks_page: LibraryPage,
@@ -149,7 +143,6 @@ pub struct WorkbenchState {
     counts_key: Option<(Option<i64>, u64)>,
     search_debounce: Option<Task<()>>,
     library_writes_in_flight: usize,
-    order_commits_in_flight: HashSet<i64>,
     /// A worklist-wide change arrived without track ids: compare the playback queue's
     /// worklist summary when the next reload brings the worklist list.
     queue_worklist_check: bool,
@@ -164,25 +157,13 @@ pub struct WorkbenchState {
     selection_slice: Entity<TrackSelectionSlice>,
     pending_locate_track_id: Option<i64>,
     pending_locate_revision: u64,
-    player_snapshot: PlayerStateSnapshot,
-    playback_queue_query: Option<LibraryQuery>,
+    playback_snapshot: PlaybackUiSnapshot,
+    last_emitted_player: Option<rv_plugin_api::PlayerSnapshot>,
     playing_track: Option<TrackRow>,
-    player_commands: mpsc::UnboundedSender<PlayerCommand>,
-    pending_player_commands: usize,
-    pending_gain_commands: usize,
-    playback_revision: u64,
-    playback_tick: Entity<PlaybackTick>,
-    published_playback_position: Option<(Option<i64>, f64)>,
-    playback_clock: Arc<Mutex<PlaybackClock>>,
-    #[cfg(test)]
-    pub(crate) before_seek_for_test: Option<Box<dyn FnOnce() + Send>>,
-    observed_loop_revision: u64,
-    position_timer_running: bool,
-    #[cfg(test)]
-    position_timer_frozen: bool,
+    transcode_jobs: Vec<TranscodeJobRecord>,
+    search_query: Option<SharedString>,
     pending_tab_close: Option<close_confirm::PendingTabClose>,
     active_ai_runs: i64,
-    active_long_tasks: HashMap<String, usize>,
     quit_guard_request_id: Option<String>,
     quit_confirmed: bool,
     auto_quit_on_confirm: bool,
@@ -202,9 +183,11 @@ pub struct WorkbenchState {
     command_center_mode: CommandCenterMode,
     command_center_query: String,
     command_center_suspended_search: Option<String>,
-    toasts: Vec<Toast>,
+    toasts: ToastManager<u64, Toast>,
     retry_toast_timers: HashMap<u64, RetryToastTimer>,
     next_toast_id: u64,
+    /// Whether the lifecycle pump task is running.
+    toast_pump_active: bool,
     backend_event_revision: u64,
     #[cfg(any(test, feature = "test-support"))]
     last_backend_event: Option<BackendEvent>,
@@ -212,24 +195,17 @@ pub struct WorkbenchState {
     library_content_revision: u64,
     covers: CoverCacheStore,
     cover_tick: Entity<CoverTick>,
-    dock_layout: Entity<DockLayoutSlice>,
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) mounted_dock_views: crate::dock::MountedDockViews,
-    shared_viewport: Arc<SharedViewport>,
+    canvas_layout: Entity<CanvasLayoutSlice>,
+    pub(crate) tab_runtime: TabRuntime,
+    shared_viewport: SharedViewport,
     worklist_actions_for: Option<i64>,
     worklist_actions_at: Option<Point<Pixels>>,
     worklist_actions_empty: bool,
     close_latch: bool,
     plugin_services: Rc<WorkbenchHost>,
-    plugin_command_origin: Option<(DockZoneId, Option<String>)>,
-    context_tab_id: Option<String>,
-    focused_group_id: Option<String>,
-    context_zone: Option<DockZoneId>,
     worklist_draft: Option<WorklistDraftRequest>,
     draft_revision: u64,
     last_edit_batch_id: Option<i64>,
-    track_clipboard: Option<TrackClipboard>,
-    playlist_history: HashMap<i64, PlaylistHistoryBucket>,
     viewport: (f64, f64),
     native_dialogs: bool,
     text_editing: u32,
@@ -237,9 +213,14 @@ pub struct WorkbenchState {
     /// `(deleted, fallback)` while the active worklist is being deleted: the worklist to show
     /// once it is gone, even if its change is drained before the delete completes.
     delete_fallback: Option<(i64, i64)>,
-    worklist_error: Option<String>,
-    /// Theme/locale/system-dark inputs last pushed into the gpui-component `Theme`.
-    applied_appearance: Option<(ThemePreference, rv_core::Locale, bool)>,
+    /// Color theme, mode, locale, system-dark, and UI font size last pushed into GPUI.
+    applied_appearance: Option<(
+        ColorThemeId,
+        ThemePreference,
+        rv_core::Locale,
+        bool,
+        rv_core::UiFontSize,
+    )>,
     /// Inputs of the native menu bar last built.
     applied_menu: Option<preferences::MenuInputs>,
     /// The settings writer: queued writes, the applied revision, and the workspace persist.
@@ -277,27 +258,44 @@ impl WorkbenchState {
         cx: &mut Context<Self>,
     ) -> Self {
         if !cx.has_global::<PluginRegistry>() {
-            PluginRegistry::install(cx, builtin_plugins());
+            PluginRegistry::install(cx, builtin_modules());
         }
-        let snapshot = app
-            .settings_snapshot()
-            .unwrap_or_else(|_| rv_core::SettingsSnapshot {
-                settings: AppSettings::default(),
-                revision: 0,
-            });
+        let (snapshot, has_persisted_workspace) = app.initial_settings().unwrap_or_else(|_| {
+            (
+                rv_core::SettingsSnapshot {
+                    settings: AppSettings::default(),
+                    revision: 0,
+                },
+                false,
+            )
+        });
         let settings_sync = settings_writes::SettingsSync::new(&snapshot);
         let settings = snapshot.settings;
+        let workspace_published = has_persisted_workspace && settings.startup.restore_workspace;
         let system_dark = false;
-        let mono = MonoTheme::resolve(settings.theme, system_dark);
+        let mono = MonoTheme::resolve(settings.color_theme, settings.theme, system_dark);
         let registry = PluginRegistry::global(cx);
-        let workspace = sanitize_workspace(
-            if settings.startup.restore_workspace {
-                settings.workspace.clone()
-            } else {
-                WorkspaceState::default()
-            },
-            registry,
-        );
+        let (shell_route, workspace) = if !has_persisted_workspace {
+            (
+                ShellRoute::Welcome,
+                sanitize_workspace(WorkspaceState::from_preset(LayoutPresetId::Blank), registry),
+            )
+        } else {
+            let ws = sanitize_workspace(
+                if settings.startup.restore_workspace {
+                    settings.workspace.clone()
+                } else {
+                    WorkspaceState::default()
+                },
+                registry,
+            );
+            (
+                ShellRoute::Workbench {
+                    editing_layout: false,
+                },
+                ws,
+            )
+        };
         let sync_events = app.subscribe_events();
         let window_displays = std::fs::read(app.data_dir().join("window-displays.json"))
             .ok()
@@ -312,39 +310,55 @@ impl WorkbenchState {
                     .map(|record| (key, record))
             })
             .collect();
-        let stored_popout_positions = std::fs::read(app.data_dir().join("popout-positions.json"))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
-        let player_snapshot = app.transport().state();
-        let playback_clock = Arc::new(Mutex::new(PlaybackClock {
-            position: PlaybackPosition::from(&player_snapshot),
-            loop_revision: 0,
-            repositioning: false,
-            manual_revision: 0,
-            manual_generation: app.transport().playback_generation(),
-        }));
-        let (player_commands, mut commands) = mpsc::unbounded_channel::<PlayerCommand>();
-        let player_app = app.clone();
-        tokio.spawn(async move {
-            while let Some(command) = commands.recv().await {
-                let app = player_app.clone();
-                let _ = tokio::task::spawn_blocking(move || command(&app)).await;
-            }
-        });
-        let shared_viewport = Arc::new(SharedViewport::new(1280.0, 820.0));
+        let playback_snapshot = app.playback().snapshot();
+        let transcode_jobs = app.transcode_jobs_snapshot();
+        let shared_viewport: SharedViewport = Arc::new(std::sync::Mutex::new(
+            crate::canvas::layout_slice::FALLBACK_VIEWPORT_SIZE,
+        ));
         let initial_rtl = rv_i18n::is_rtl_locale(settings.locale);
-        let dock_layout = cx.new(|_| {
-            DockLayoutSlice::from_state(Arc::clone(&shared_viewport), initial_rtl, &workspace)
+        let initial_editing = matches!(
+            shell_route,
+            ShellRoute::Workbench {
+                editing_layout: true
+            }
+        );
+        let entries_map = registry.entry_map();
+        let canvas_layout = cx.new(|cx| {
+            CanvasLayoutSlice::from_workspace(
+                Arc::clone(&shared_viewport),
+                initial_rtl,
+                initial_editing,
+                &workspace,
+                Some(&entries_map),
+                cx,
+            )
         });
         let selection_slice = cx.new(|_| TrackSelectionSlice::new(empty_summary()));
+        let host_snapshot = cx.new(|_| HostSnapshotSlice {
+            tabs: workspace.tabs.clone(),
+            running_tabs: workspace
+                .tabs
+                .values()
+                .map(|tab| (tab.plugin.clone(), tab.run_id.clone()))
+                .collect(),
+            player: tool_windows::player_snapshot_from_ui(&playback_snapshot),
+            native_dialogs: false,
+            last_edit_batch_id: None,
+        });
         let plugin_services = Rc::new(WorkbenchHost {
             state: cx.weak_entity(),
+            app: Arc::clone(&app),
+            tokio: tokio.clone(),
             events: cx.new(|_| HostEventBus),
             appearance: cx.new(|_| (settings.locale, mono)),
             selection: selection_slice.clone(),
-            dock_layout: dock_layout.clone(),
+            canvas_layout: canvas_layout.clone(),
             worklists: cx.new(|_| (workspace.active_worklist_id, Vec::new())),
+            snapshot: host_snapshot,
+            track_titles: cx.new(|_| HashMap::new()),
+            search_query: cx.new(|_| None),
+            modal_open: cx.new(|_| false),
+            pending_ops: Default::default(),
         });
         let mut state = Self {
             app,
@@ -354,9 +368,15 @@ impl WorkbenchState {
             mono,
             workspace,
             window_displays,
-            popout_positions: HashMap::new(),
-            popout_rollback_focus: HashMap::new(),
-            stored_popout_positions,
+            tool_windows: BTreeMap::new(),
+            shell_route,
+            has_persisted_workspace,
+            workspace_published,
+            welcome_step: 1,
+            welcome_preset: LayoutPresetId::ClassicWorkbench,
+            block_palette_open: false,
+            presets_popover_open: false,
+            canvas_item_seq: 0,
             worklists: Vec::new(),
             query: LibraryQuery {
                 sort: Some(SortSpec {
@@ -404,7 +424,6 @@ impl WorkbenchState {
             counts_key: None,
             search_debounce: None,
             library_writes_in_flight: 0,
-            order_commits_in_flight: HashSet::new(),
             queue_worklist_check: false,
             #[cfg(test)]
             track_reloads_started: 0,
@@ -415,25 +434,13 @@ impl WorkbenchState {
             selection_slice,
             pending_locate_track_id: None,
             pending_locate_revision: 0,
-            player_snapshot,
-            playback_queue_query: None,
+            playback_snapshot,
+            last_emitted_player: None,
             playing_track: None,
-            player_commands,
-            pending_player_commands: 0,
-            pending_gain_commands: 0,
-            playback_revision: 0,
-            playback_tick: cx.new(|_| PlaybackTick(0)),
-            published_playback_position: None,
-            playback_clock,
-            #[cfg(test)]
-            before_seek_for_test: None,
-            observed_loop_revision: 0,
-            position_timer_running: false,
-            #[cfg(test)]
-            position_timer_frozen: false,
+            transcode_jobs,
+            search_query: None,
             pending_tab_close: None,
             active_ai_runs: 0,
-            active_long_tasks: HashMap::new(),
             quit_guard_request_id: None,
             quit_confirmed: false,
             auto_quit_on_confirm: false,
@@ -453,9 +460,10 @@ impl WorkbenchState {
             command_center_mode: CommandCenterMode::Search,
             command_center_query: String::new(),
             command_center_suspended_search: None,
-            toasts: Vec::new(),
+            toasts: ToastManager::new(rv_ui_kit::components::toast_motion()),
             retry_toast_timers: HashMap::new(),
             next_toast_id: 1,
+            toast_pump_active: false,
             backend_event_revision: 0,
             #[cfg(any(test, feature = "test-support"))]
             last_backend_event: None,
@@ -463,30 +471,22 @@ impl WorkbenchState {
             library_content_revision: 0,
             covers: CoverCacheStore::default(),
             cover_tick: cx.new(|_| CoverTick(0)),
-            dock_layout,
-            #[cfg(any(test, feature = "test-support"))]
-            mounted_dock_views: Default::default(),
+            canvas_layout,
+            tab_runtime: TabRuntime::default(),
             shared_viewport,
             worklist_actions_for: None,
             worklist_actions_at: None,
             worklist_actions_empty: false,
             close_latch: false,
             plugin_services,
-            plugin_command_origin: None,
-            context_tab_id: None,
-            focused_group_id: None,
-            context_zone: None,
             worklist_draft: None,
             draft_revision: 0,
             last_edit_batch_id: None,
-            track_clipboard: None,
-            playlist_history: HashMap::new(),
             viewport: (1280.0, 820.0),
             native_dialogs: false,
             text_editing: 0,
             clear_confirm_worklist_id: None,
             delete_fallback: None,
-            worklist_error: None,
             applied_appearance: None,
             applied_menu: None,
             settings_sync,
@@ -495,7 +495,18 @@ impl WorkbenchState {
             bridges_started: false,
         };
         state.library_revision = 1;
+        state.reconcile_tab_visibility(Instant::now(), cx);
         cx.observe_self(Self::sync_retry_toast_timers).detach();
+        cx.observe_self(|state, cx| {
+            let open = state.modal_open();
+            if *state.plugin_services.modal_open.read(cx) != open {
+                state
+                    .plugin_services
+                    .modal_open
+                    .update(cx, |slot, _| *slot = open);
+            }
+        })
+        .detach();
         state.sync_quit_guard(cx);
         if cx.has_global::<gpui_kit::component::Theme>() {
             state.reapply_appearance(cx);

@@ -5,14 +5,14 @@ use rv_ui_kit::theme::metrics;
 use std::{cell::Cell, rc::Rc};
 
 use gpui_kit::assets::IconName;
-use gpui_kit::base::{FocusTrapElement as _, LogicalStyledExt, TestSupportExt, TestTextExt};
+use gpui_kit::base::{LogicalStyledExt, TestSupportExt, TestTextExt};
 use gpui_kit::component::Icon;
 use gpui_kit::component::input::{
     Enter, IndentInline, InputEvent, MoveDown, MoveUp, OutdentInline,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    A11ySubtreeBuilder, AnyElement, App, AvailableSpace, Bounds, Element, ElementId,
+    A11ySubtreeBuilder, AnyElement, App, AvailableSpace, Bounds, ClickEvent, Element, ElementId,
     EntityInputHandler, Focusable, GlobalElementId, InspectorElementId, IntoElement, LayoutId,
     Pixels, Role, SharedString, TextAlign, Window, accesskit, canvas, div, px, size,
 };
@@ -20,8 +20,9 @@ use gpui_kit::{
 use super::ChatView;
 use super::model_effort::render_model_effort;
 use rv_ui_kit::components::{
-    AnchoredPopover, BadgeVariant, MonoButton, MonoButtonSize, MonoButtonVariant, MonoMenuRow,
-    MonoTagChip, StatusBadge, disclosure_chevron, mono_menu_separator, move_menu_focus,
+    AnchoredPopover, BadgeVariant, MonoButton, MonoButtonSize, MonoButtonVariant, MonoMenu,
+    MonoMenuRow, MonoPopupMenuItem, MonoTagChip, StatusBadge, SurfaceCard, disclosure_chevron,
+    mono_menu_separator,
 };
 
 /// Tallest the "+" attachment menu may grow before it scrolls.
@@ -108,21 +109,9 @@ pub(crate) fn render_composer(
                     )
                 })
                 .child(
-                    div()
-                        .id("chat-composer-pill")
-                        .test_support()
+                    SurfaceCard::composer("chat-composer-pill", theme)
+                        .focused(focused)
                         .w_full()
-                        .rounded(metrics::RADIUS_XL)
-                        .border_1()
-                        .border_color(if focused && window.last_input_was_keyboard() {
-                            theme.focus
-                        } else if focused {
-                            theme.fg_3
-                        } else {
-                            theme.input_border
-                        })
-                        .shadow(rv_ui_kit::theme::mono_composer_shadow(&theme))
-                        .bg(theme.bg_elev)
                         .pt(metrics::SPACE_12)
                         .pb(metrics::SPACE_10)
                         .flex()
@@ -368,17 +357,13 @@ fn queued_list(pane: &ChatView, cx: &mut Context<ChatView>) -> AnyElement {
         return div().into_any_element();
     }
     let theme = pane.theme(cx);
-    let mut list = div()
+    let mut list = SurfaceCard::subtle(theme)
         .id("agent-queued-list")
-        .test_support()
         .role(Role::List)
+        .rounded(metrics::RADIUS_LG)
         .flex()
         .flex_col()
         .gap_1()
-        .rounded(px(theme.radius_lg))
-        .border_1()
-        .border_color(theme.border)
-        .bg(theme.bg)
         .p(metrics::SPACE_6)
         .aria_label(SharedString::from(pane.t(cx, "agent.composer.queueLabel")));
     for item in pane.conversation.queued.clone() {
@@ -396,8 +381,8 @@ fn queued_list(pane: &ChatView, cx: &mut Context<ChatView>) -> AnyElement {
                 .gap_2()
                 .px_2()
                 .h(metrics::CONTROL_H_MD)
-                .rounded(px(theme.radius_sm))
-                .bg(theme.bg_subtle)
+                .rounded(metrics::RADIUS_SM)
+                .bg(theme.bg)
                 .child(
                     div()
                         .flex_shrink_0()
@@ -518,18 +503,33 @@ fn attachment_row(pane: &ChatView, cx: &mut Context<ChatView>) -> AnyElement {
     }
 }
 
+#[derive(Default)]
+struct PlusMenuToggleState {
+    suppress_next_open: bool,
+    was_open: bool,
+    session: u64,
+}
+
 fn plus_menu(
     pane: &ChatView,
     window: &mut gpui_kit::Window,
     cx: &mut Context<ChatView>,
 ) -> AnyElement {
     let theme = pane.theme(cx);
-    let popover_focus = window
-        .use_keyed_state("chat-plus-popover-focus", cx, |_, cx| {
-            cx.focus_handle().tab_stop(false)
-        })
-        .read(cx)
-        .clone();
+    let is_open = pane.plus_open;
+    let toggle_state = window.use_keyed_state("chat-plus-menu-toggle", cx, |_, _| {
+        PlusMenuToggleState::default()
+    });
+    let session = toggle_state.update(cx, |s, _| {
+        if is_open && !s.was_open {
+            s.session = s.session.wrapping_add(1);
+        }
+        s.was_open = is_open;
+        s.session
+    });
+    let mouse_state = toggle_state.clone();
+    let click_state = toggle_state;
+
     let trigger = MonoButton::icon_only(
         "chat-plus-trigger",
         IconName::Plus,
@@ -539,37 +539,41 @@ fn plus_menu(
     .build_base(&theme)
     .track_focus(&pane.plus_focus)
     .disabled(pane.busy_action)
-    .aria_expanded(pane.plus_open)
-    .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
+    .aria_expanded(is_open)
+    .on_mouse_down(gpui_kit::MouseButton::Left, move |_, _, cx| {
+        mouse_state.update(cx, |s, _| {
+            s.suppress_next_open = is_open;
+        });
         cx.stop_propagation()
     })
-    .on_click(cx.listener(|pane, _, window, cx| pane.toggle_plus(window, cx)));
+    .on_click(cx.listener(move |pane, event: &ClickEvent, window, cx| {
+        let suppressed = click_state.update(cx, |s, _| std::mem::take(&mut s.suppress_next_open));
+        if !matches!(event, ClickEvent::Keyboard(_)) && suppressed {
+            if pane.plus_open {
+                pane.dismiss_popovers(window, cx);
+            }
+            return;
+        }
+        pane.toggle_plus(window, cx);
+    }));
 
-    let width = if pane.plus_open {
+    let width = if is_open {
         pane.clamped_popover_width(230.0, 24.0, window, cx)
     } else {
         230.0
     };
     let view = cx.entity();
-    let mut popover = AnchoredPopover::new("chat-plus-menu", theme)
-        .p(metrics::SPACE_6)
-        .open(pane.plus_open)
-        .trigger(trigger)
+    let mut popover = AnchoredPopover::popup_menu("chat-plus-menu", trigger, theme)
+        .open(is_open)
         .prefer_above(true)
         .max_height(PLUS_MENU_MAX_HEIGHT)
         .w(px(width))
-        .role(Role::Menu)
-        .accessibility_label(pane.t(cx, "agent.composer.plusAria"))
-        .scroll_handle(pane.plus_scroll.clone())
-        .focus_handle(popover_focus)
-        .initial_focus(pane.plus_menu_focus.clone())
-        .trap_tab(false)
         .on_close(move |_, cx| {
             view.update(cx, |pane, cx| pane.close_popovers_without_focus(cx));
         });
 
-    if pane.plus_open {
-        popover = popover.child(plus_menu_body(pane, &theme, cx));
+    if is_open {
+        popover = popover.child(plus_menu_body(pane, session, width, &theme, cx));
     }
 
     popover.into_any_element()
@@ -577,6 +581,8 @@ fn plus_menu(
 
 fn plus_menu_body(
     pane: &ChatView,
+    session: u64,
+    width: f32,
     theme: &rv_ui_kit::theme::MonoTheme,
     cx: &mut Context<ChatView>,
 ) -> AnyElement {
@@ -584,52 +590,45 @@ fn plus_menu_body(
     let mcp = pane.connected_mcp_count();
     let manage = format!("{}…", pane.t(cx, "skills.section"));
     let skill_count = pane.enabled_skills_count();
-    let badge = StatusBadge::new(
-        "chat-plus-skill-count",
-        skill_count.to_string(),
-        BadgeVariant::Neutral,
-        *theme,
-    );
-    let dot = div()
-        .size(metrics::ICON_SIZE_3XS)
-        .rounded_full()
-        .bg(if mcp > 0 { theme.ok } else { theme.fg_3 });
-    let mut menu = div()
-        .id("chat-plus-menu-body")
-        .test_support()
-        .tab_group()
-        .w_full()
-        .flex()
-        .flex_col()
-        .gap(metrics::SPACE_2)
-        .capture_key_down(cx.listener(|pane, event, window, cx| {
-            move_menu_focus(&pane.plus_menu_focus, event, window, cx);
-        }))
-        .child(
-            MonoMenuRow::new(
+    let skill_badge_theme = *theme;
+    let mcp_dot_theme = *theme;
+    let view_dismiss = cx.entity();
+
+    let mut menu = MonoMenu::new("chat-plus-menu-body", *theme)
+        .session(session)
+        .w(px(width))
+        .max_h(PLUS_MENU_MAX_HEIGHT)
+        .accessibility_label(pane.t(cx, "agent.composer.plusAria"))
+        .on_dismiss(move |_, cx| {
+            view_dismiss.update(cx, |pane, cx| pane.close_popovers_without_focus(cx));
+        })
+        .item(
+            MonoPopupMenuItem::new(
                 "chat-plus-tracks",
                 format!("{} ({count})", pane.t(cx, "library.transcode.addSelected")),
                 *theme,
             )
-            .h(metrics::CONTROL_H_MD)
             .icon(IconName::Plus)
-            .role(Role::MenuItemCheckBox)
             .checked(pane.attach_selected_tracks)
             .disabled(count == 0)
-            .scroll_into_view(&pane.plus_scroll)
             .on_click(cx.listener(|pane, _, window, cx| pane.toggle_attach_tracks(window, cx))),
         )
-        .child(mono_menu_separator(theme))
-        .child(
-            MonoMenuRow::new(
+        .separator()
+        .item(
+            MonoPopupMenuItem::new(
                 "chat-plus-skill",
                 pane.t(cx, "agent.composer.attachSkill"),
                 *theme,
             )
-            .h(metrics::CONTROL_H_MD)
             .icon(IconName::Sparkles)
             .disabled(skill_count == 0)
-            .trailing(
+            .trailing(move |_, cx| {
+                let badge = StatusBadge::new(
+                    "chat-plus-skill-count",
+                    skill_count.to_string(),
+                    BadgeVariant::Neutral,
+                    skill_badge_theme,
+                );
                 div()
                     .flex_row_dir(cx)
                     .items_center()
@@ -638,24 +637,22 @@ fn plus_menu_body(
                     .child(
                         Icon::new(disclosure_chevron(false, cx))
                             .size(metrics::ICON_SIZE_SM)
-                            .text_color(theme.fg_3),
-                    ),
-            )
-            .scroll_into_view(&pane.plus_scroll)
+                            .text_color(skill_badge_theme.fg_3),
+                    )
+                    .into_any_element()
+            })
             .on_click(cx.listener(|pane, _, window, cx| pane.open_skill_picker(window, cx))),
         )
-        .child(
-            MonoMenuRow::new("chat-plus-manage-skills", manage, *theme)
-                .h(metrics::CONTROL_H_MD)
+        .item(
+            MonoPopupMenuItem::new("chat-plus-manage-skills", manage, *theme)
                 .icon(IconName::SlidersHorizontal)
-                .scroll_into_view(&pane.plus_scroll)
                 .on_click(cx.listener(|pane, _, window, cx| {
                     pane.dismiss_popovers(window, cx);
                     pane.open_settings_tab("skills", cx);
                 })),
         )
-        .child(
-            MonoMenuRow::new(
+        .item(
+            MonoPopupMenuItem::new(
                 "chat-plus-mcp",
                 pane.t_args(
                     cx,
@@ -664,9 +661,16 @@ fn plus_menu_body(
                 ),
                 *theme,
             )
-            .h(metrics::CONTROL_H_MD)
             .icon(IconName::Plug)
-            .trailing(
+            .trailing(move |_, cx| {
+                let dot = div()
+                    .size(metrics::ICON_SIZE_3XS)
+                    .rounded_full()
+                    .bg(if mcp > 0 {
+                        mcp_dot_theme.ok
+                    } else {
+                        mcp_dot_theme.fg_3
+                    });
                 div()
                     .flex_row_dir(cx)
                     .items_center()
@@ -675,33 +679,31 @@ fn plus_menu_body(
                     .child(
                         Icon::new(disclosure_chevron(false, cx))
                             .size(metrics::ICON_SIZE_SM)
-                            .text_color(theme.fg_3),
-                    ),
-            )
-            .scroll_into_view(&pane.plus_scroll)
+                            .text_color(mcp_dot_theme.fg_3),
+                    )
+                    .into_any_element()
+            })
             .on_click(cx.listener(|pane, _, window, cx| {
                 pane.dismiss_popovers(window, cx);
                 pane.open_settings_tab("mcp", cx);
             })),
         );
     if pane.chat.conversation_id.is_some() {
-        menu = menu.child(mono_menu_separator(theme)).child(
-            MonoMenuRow::new(
+        menu = menu.separator().item(
+            MonoPopupMenuItem::new(
                 "chat-plus-compact",
                 pane.t(cx, "agent.compaction.action"),
                 *theme,
             )
             .icon(IconName::Minimize2)
             .disabled(pane.is_streaming() || pane.busy_action)
-            .scroll_into_view(&pane.plus_scroll)
             .on_click(cx.listener(|pane, _, window, cx| {
                 pane.dismiss_popovers(window, cx);
                 pane.compact_active(cx);
             })),
         );
     }
-    menu.focus_trap("chat-plus-menu-trap", &pane.plus_menu_focus)
-        .into_any_element()
+    menu.into_any_element()
 }
 
 fn skill_popover(
@@ -873,7 +875,7 @@ fn round_send(pane: &ChatView, enabled: bool, cx: &mut Context<ChatView>) -> Any
         pane.t(cx, "agent.composer.send"),
     )
     .variant(MonoButtonVariant::Accent)
-    .icon_size(metrics::ICON_SIZE_MD)
+    .icon_size(metrics::ICON_SIZE_MD.to_pixels(metrics::app_rem_size(cx)))
     .build_base(&theme)
     .disabled(!enabled)
     .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
@@ -888,7 +890,7 @@ fn round_stop(pane: &ChatView, cx: &mut Context<ChatView>) -> AnyElement {
     let label = pane.t(cx, "agent.composer.stop");
     MonoButton::icon_only("chat-stop-btn", IconName::Square, label)
         .variant(MonoButtonVariant::Primary)
-        .icon_size(metrics::ICON_SIZE_SM)
+        .icon_size(metrics::ICON_SIZE_SM.to_pixels(metrics::app_rem_size(cx)))
         .build_base(&theme)
         .disabled(!pane.can_stop())
         .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {

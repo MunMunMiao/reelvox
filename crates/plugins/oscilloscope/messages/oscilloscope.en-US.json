@@ -18,7 +18,6 @@
   "oscilloscope.config.trigger": "Trigger",
   "oscilloscope.config.verticalGain": "Vertical gain",
   "oscilloscope.config.viewMode": "View",
-  "oscilloscope.idle": "Waiting for playback…",
   "oscilloscope.name": "Oscilloscope",
   "oscilloscope.palette.classic": "Classic",
   "oscilloscope.palette.darkScope": "Dark scope",
@@ -36,5 +35,7 @@
   "oscilloscope.view.xy": "X-Y",
   "oscilloscope.width.medium": "Medium",
   "oscilloscope.width.thick": "Thick",
-  "oscilloscope.width.thin": "Thin"
+  "oscilloscope.width.thin": "Thin",
+  "oscilloscope.config.sectionDisplay": "Waveform",
+  "oscilloscope.config.sectionCapture": "Capture & Trigger"
 }

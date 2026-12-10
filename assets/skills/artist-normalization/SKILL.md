@@ -1,7 +1,6 @@
 ---
 name: artist-normalization
 description: "Unify variant spellings/casing of an artist across the library after user confirmation, preserving multi-artist tag arrays and undo batches. Trigger phrases: unify artist names, normalize artists, same artist twice, fix 周杰倫 周杰伦, merge artist spellings, 统一歌手名, 合并重复的艺术家."
-license: CC0-1.0
 metadata:
   owner: reelvox
   version: "2"

@@ -23,7 +23,7 @@ const HISTORY_MENU_MAX_HEIGHT: gpui_kit::Pixels = px(320.);
 const PROJECT_BADGE_MAX_W: gpui_kit::Pixels = px(84.);
 /// History rows are 2 px taller than `CONTROL_H_MD` so the project badge never touches
 /// the row edges.
-const HISTORY_ROW_H: gpui_kit::Pixels = px(30.);
+const HISTORY_ROW_H: gpui_kit::Rems = gpui_kit::rems(30. / rv_core::REM_BASE_PX);
 
 pub(super) fn history_trigger(
     pane: &ChatView,
@@ -51,7 +51,7 @@ pub(super) fn history_trigger(
         .max_w_full()
         .min_w_0()
         .px(metrics::SPACE_8)
-        .rounded(px(theme.radius_md))
+        .rounded(metrics::RADIUS_MD)
         .flex_row_dir(cx)
         .items_center()
         .justify_start()
@@ -215,7 +215,7 @@ fn history_items<E: ParentElement>(
             let mut item = MonoMenuRow::new(row, label, *theme)
                 .h(HISTORY_ROW_H)
                 .px(metrics::SPACE_10)
-                .rounded(px(theme.radius_sm))
+                .rounded(metrics::RADIUS_SM)
                 .role(Role::MenuItemRadio)
                 .icon(if project.is_some() {
                     IconName::Folder

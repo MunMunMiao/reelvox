@@ -32,6 +32,21 @@ impl WorkbenchState {
     /// replaces (up to 100k rows) is dropped on the background executor.
     pub(super) fn install_tracks_page(&mut self, prepared: PreparedPage, cx: &mut Context<Self>) {
         let PreparedPage { page, ids, index } = prepared;
+        let titles: HashMap<i64, String> = page
+            .rows
+            .iter()
+            .filter_map(|row| {
+                row.title
+                    .as_deref()
+                    .filter(|title| !title.trim().is_empty())
+                    .map(|title| (row.id, title.to_owned()))
+            })
+            .collect();
+        if *self.plugin_services.track_titles.read(cx) != titles {
+            self.plugin_services.track_titles.update(cx, |existing, _| {
+                *existing = titles;
+            });
+        }
         let previous = std::mem::replace(&mut self.tracks_page, page);
         self.track_row_ids = ids;
         self.track_row_index = index;
@@ -42,6 +57,11 @@ impl WorkbenchState {
     }
 
     pub(super) fn clear_tracks_page_state(&mut self, cx: &mut Context<Self>) {
+        if !self.plugin_services.track_titles.read(cx).is_empty() {
+            self.plugin_services
+                .track_titles
+                .update(cx, |titles, _| titles.clear());
+        }
         self.install_tracks_page(
             PreparedPage::new(LibraryPage {
                 rows: Vec::new(),

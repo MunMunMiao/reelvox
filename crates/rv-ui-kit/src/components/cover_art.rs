@@ -8,8 +8,8 @@ use gpui_kit::base::{TestSupportExt, TestTextExt};
 use gpui_kit::component::Icon;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, IntoElement, MouseButton, ObjectFit, ParentElement, RenderImage, RenderOnce, SharedString,
-    Styled, Window, div, img, px,
+    App, IntoElement, MouseButton, ObjectFit, ParentElement, Pixels, RenderImage, RenderOnce,
+    SharedString, Styled, Window, div, img, px,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -50,16 +50,57 @@ pub enum CoverSize {
     Md,
     Lg,
     Xl,
+    /// Fluid side chosen by responsive layout code. Quantized to an even pixel count so
+    /// `COVER_IDS` stays bounded.
+    Custom(u16),
 }
 
 impl CoverSize {
-    fn metrics(self, theme: &MonoTheme) -> (f32, f32) {
+    /// Quantizes a fluid side to the nearest even pixel count, clamped to `16..=u16::MAX`.
+    /// Non-finite input falls back to the minimum.
+    pub fn custom_px(side: f32) -> Self {
+        let side = if side.is_finite() { side } else { 16.0 };
+        Self::Custom(
+            ((side.clamp(16.0, f32::from(u16::MAX)) / 2.0).round() as u16)
+                .saturating_mul(2)
+                .max(16),
+        )
+    }
+
+    /// The rendered square side, after quantization for [`Self::Custom`].
+    pub fn side_px(self) -> Pixels {
+        px(self.side_f32())
+    }
+
+    fn side_f32(self) -> f32 {
         match self {
-            Self::Xs => (20.0, 2.0),
-            Self::Sm => (40.0, theme.radius_md),
-            Self::Md => (44.0, theme.radius_md),
-            Self::Lg => (96.0, theme.radius_md),
-            Self::Xl => (128.0, theme.radius_md),
+            Self::Xs => 20.0,
+            Self::Sm => 40.0,
+            Self::Md => 44.0,
+            Self::Lg => 96.0,
+            Self::Xl => 128.0,
+            Self::Custom(side) => f32::from(side),
+        }
+    }
+
+    fn metrics(self) -> (f32, f32) {
+        match self {
+            Self::Xs => (20.0, rv_core::RADIUS_2XS),
+            Self::Sm => (40.0, rv_core::RADIUS_MD),
+            Self::Md => (44.0, rv_core::RADIUS_MD),
+            Self::Lg => (96.0, rv_core::RADIUS_MD),
+            Self::Xl => (128.0, rv_core::RADIUS_MD),
+            Self::Custom(side) => {
+                let side = f32::from(side);
+                let radius = if side >= 120.0 {
+                    rv_core::RADIUS_LG
+                } else if side >= 32.0 {
+                    rv_core::RADIUS_MD
+                } else {
+                    rv_core::RADIUS_2XS
+                };
+                (side, radius)
+            }
         }
     }
 }
@@ -130,7 +171,7 @@ impl CoverArt {
 
 impl RenderOnce for CoverArt {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let (side, radius) = self.size.metrics(&self.theme);
+        let (side, radius) = self.size.metrics();
         let image = self.image.filter(|_| !self.cleared);
         let (id, focus_id) = cover_ids(self.track_id, side);
         let body = cover_body(image, self.cleared, side, self.theme);
@@ -218,7 +259,7 @@ fn cover_body(
             .object_fit(ObjectFit::Cover)
             .into_any_element()
     } else {
-        let icon_size = (side * 0.45).round().clamp(10.0, 36.0);
+        let icon_size = (side * 0.36).round().clamp(10.0, 56.0);
         div()
             .flex()
             .items_center()
@@ -252,7 +293,7 @@ pub fn cover_placeholder(
         .items_center()
         .justify_center()
         .gap_1()
-        .rounded(px(theme.radius_md))
+        .rounded(metrics::RADIUS_MD)
         .bg(theme.bg_subtle)
         .border_1()
         .border_color(theme.border)
@@ -279,9 +320,59 @@ mod tests {
     use crate::theme::apply_theme_to_gpui;
     use gpui_kit::base::test_support::sized_image_source;
     use gpui_kit::test::TestWindowExt;
-    use gpui_kit::{Context, ImageSource, Render, Role, TestAppContext, Window};
-    use rv_core::{Locale, ThemePreference};
+    use gpui_kit::{Context, ImageSource, Render, Role, TestAppContext, Window, size};
+    use rv_core::{ColorThemeId, Locale, ThemePreference, UiFontSize};
     use std::cell::Cell;
+
+    struct FluidCoverHarness(MonoTheme);
+
+    impl Render for FluidCoverHarness {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().flex().children([
+                CoverArt::new(10, None, CoverSize::custom_px(280.0), self.0),
+                CoverArt::new(11, None, CoverSize::custom_px(48.0), self.0),
+            ])
+        }
+    }
+
+    #[gpui_kit::test]
+    fn cover_size_custom_quantizes_clamps_and_renders_exact_square_bounds(cx: &mut TestAppContext) {
+        assert_eq!(CoverSize::custom_px(10.0), CoverSize::Custom(16));
+        assert_eq!(CoverSize::custom_px(277.3), CoverSize::Custom(278));
+        assert_eq!(CoverSize::custom_px(396.0).side_px(), px(396.));
+
+        let theme = MonoTheme::resolve(ColorThemeId::StudioStone, ThemePreference::Dark, true);
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            apply_theme_to_gpui(
+                ColorThemeId::StudioStone,
+                ThemePreference::Dark,
+                Locale::EnUs,
+                true,
+                UiFontSize::Default,
+                cx,
+            );
+        });
+        let (window, _) =
+            crate::test_support::open_test_window(cx, Some(size(px(400.), px(400.))), |_, cx| {
+                cx.new(|_| FluidCoverHarness(theme))
+            });
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("cover-10-280").bounds().size,
+                size(px(280.), px(280.)),
+                "a 280px custom cover renders an exact square"
+            );
+            assert_eq!(
+                window.find("cover-11-48").bounds().size,
+                size(px(48.), px(48.)),
+                "a 48px custom cover renders an exact square"
+            );
+        })
+        .unwrap();
+    }
 
     #[gpui_kit::test]
     fn cover_art_preview_enablement_is_independent_of_image(cx: &mut TestAppContext) {
@@ -294,7 +385,8 @@ mod tests {
                     unreachable!("the test source loads synchronously");
                 };
                 let image = load(window, cx).unwrap().unwrap();
-                let theme = MonoTheme::resolve(ThemePreference::Dark, true);
+                let theme =
+                    MonoTheme::resolve(ColorThemeId::StudioStone, ThemePreference::Dark, true);
                 div()
                     .flex()
                     .children([(1, None, true), (2, Some(image), false)].map(
@@ -312,13 +404,19 @@ mod tests {
         }
 
         let clicks = Rc::new(Cell::new(0));
-        let (window, _) = cx.update(|cx| {
+        cx.update(|cx| {
             gpui_kit::init(cx);
-            apply_theme_to_gpui(ThemePreference::Dark, Locale::EnUs, true, cx);
-            gpui_kit::open_window(Default::default(), cx, |_, cx| {
-                cx.new(|_| CoverHarness(Rc::clone(&clicks)))
-            })
-            .expect("open cover window")
+            apply_theme_to_gpui(
+                ColorThemeId::StudioStone,
+                ThemePreference::Dark,
+                Locale::EnUs,
+                true,
+                UiFontSize::Default,
+                cx,
+            );
+        });
+        let (window, _) = crate::test_support::open_test_window(cx, None, |_, cx| {
+            cx.new(|_| CoverHarness(Rc::clone(&clicks)))
         });
 
         cx.update_window(window, |_, window, cx| {

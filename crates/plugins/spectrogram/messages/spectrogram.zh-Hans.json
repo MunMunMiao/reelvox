@@ -54,16 +54,20 @@
   "spectrogram.header.exportPng": "导出 PNG",
   "spectrogram.header.resetZoom": "1:1",
   "spectrogram.header.swapAb": "互换 A/B",
+  "spectrogram.live.name": "实时声谱图",
   "spectrogram.loading": "正在分析… {percent}%",
   "spectrogram.menu.inspect": "打开频谱分析",
   "spectrogram.name": "声学频谱分析仪",
   "spectrogram.probe.compare": "{time} · {freq} · A {dbA} | B {dbB}（Δ {delta}）",
-  "spectrogram.probe.idle": "悬停画布可查看时间、频率与电平。",
   "spectrogram.probe.single": "{time} · {freq} · {db}",
   "spectrogram.tab.count": "{count} 首频谱对比",
   "spectrogram.tab.following": "♪ 频谱",
   "spectrogram.toast.exportErr": "导出 PNG 失败：{error}",
   "spectrogram.toast.exportOk": "已保存频谱 PNG",
   "spectrogram.toast.maxTracks": "最多同屏对比 {max} 首，已截取前 {max} 首",
-  "spectrogram.untitled": "未命名"
+  "spectrogram.track.name": "声谱查看",
+  "spectrogram.untitled": "未命名",
+  "spectrogram.config.sectionDisplay": "视图与配色",
+  "spectrogram.config.sectionAnalysis": "分析参数",
+  "spectrogram.config.sectionCompare": "对比"
 }

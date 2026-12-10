@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
@@ -13,10 +13,6 @@ const BANS: &[(&str, &str)] = &[
         "use `rv_ui_kit::components::{ModalDialog, AnchoredPopover, ContextPopup}` or `gpui_kit::component::popover::Popover` instead of raw `deferred(...)`",
     ),
     (
-        "anchored(",
-        "use `rv_ui_kit::components::{AnchoredPopover, ContextPopup}` instead of raw `anchored(...)`",
-    ),
-    (
         "MODAL_SCRIM",
         "use `rv_ui_kit::components::{ModalDialog, ConfirmDialog}` instead of raw `MODAL_SCRIM` overlays",
     ),
@@ -26,7 +22,7 @@ const BANS: &[(&str, &str)] = &[
     ),
     (
         "checkbox_button",
-        "use `gpui_kit::component::checkbox::Checkbox` instead of legacy `checkbox_button`",
+        "use `rv_ui_kit::components::MonoCheckbox` instead of legacy `checkbox_button`",
     ),
     (
         "status_tag",
@@ -43,6 +39,10 @@ const BANS: &[(&str, &str)] = &[
     (
         "modal_scrim(",
         "use `rv_ui_kit::components::{ModalDialog, ConfirmDialog}` instead of painting a scrim colour",
+    ),
+    (
+        "analyzer_config_popover",
+        "use `rv_ui_kit::components::BlockSettingsPopover` instead of retired `analyzer_config_popover`",
     ),
 ];
 
@@ -66,6 +66,44 @@ const LEGACY_BUTTONS: &[&str] = &[
 const SCRIM_TOKENS: &[&str] = &["scrim", "scrim_overlay"];
 const SCRIM_OWNERS: &[&str] = &[THEME_FILE];
 
+/// The only module allowed to construct `BoxShadow::new(..)`.
+const ELEVATION_FILE: &str = "crates/rv-ui-kit/src/elevation.rs";
+
+/// Retired elevation helpers; every shadow comes from `rv_ui_kit::elevation`.
+const RETIRED_SHADOWS: &[&str] = &[
+    "mono_composer_shadow",
+    "mono_popover_shadow",
+    "mono_modal_shadow",
+];
+
+/// Verified zero-growth caps for raw `.border_1()` outside the component layer.
+///
+/// Every listed site sits below a `[DOMAIN_EXCEPTION]` comment in its source. Anything
+/// else belongs in `SurfaceCard`, `SelectableCard`, `MonoSelect`, `CodeCard`, or
+/// `MonoButtonVariant::Field`.
+const RAW_BORDER_EXCEPTION_CAPS: &[(&str, usize, &str)] = &[
+    (
+        "crates/rv-ui/src/dialogs/image_viewer_window.rs",
+        3,
+        "[DOMAIN_EXCEPTION] Full-bleed image viewer dark-chrome hairlines (toolbar pill, tool button, stage frame) that deliberately ignore the app surface palette.",
+    ),
+    (
+        "crates/rv-ui/src/settings/appearance.rs",
+        3,
+        "[DOMAIN_EXCEPTION] Miniature theme-preview swatch paints the previewed theme's own `card_border`, not the live theme's surface border.",
+    ),
+    (
+        "crates/rv-ui/src/welcome/presets.rs",
+        2,
+        "[DOMAIN_EXCEPTION] Miniature layout-preset preview draws wireframe room borders at thumbnail scale.",
+    ),
+    (
+        "crates/plugins/library/src/table/mod.rs",
+        1,
+        "[DOMAIN_EXCEPTION] `ExternalPaths` drag-over accent border is applied through `drag_over`'s style callback, which `SurfaceCard` cannot express.",
+    ),
+];
+
 // Verified zero-growth caps; never raise counts or omit the domain rationale.
 const CANVAS_EXCEPTION_CAPS: &[(&str, usize, &str)] = &[
     (
@@ -74,7 +112,7 @@ const CANVAS_EXCEPTION_CAPS: &[(&str, usize, &str)] = &[
         "[DOMAIN_EXCEPTION] Measures live slash-command composer bounds (`picker_anchor`) for `AnchoredPopover::resolve_anchor`; `gpui-kit 0.11.0` `div()` exposes no layout-bounds callback.",
     ),
     (
-        "crates/rv-ui/src/library/mod.rs",
+        "crates/plugins/library/src/table/mod.rs",
         1,
         "[DOMAIN_EXCEPTION] Virtualized `TrackTableView` RTL initial horizontal scroll snap; `gpui-kit 0.11.0` `ScrollHandle` has no layout-ready callback.",
     ),
@@ -121,10 +159,383 @@ struct Sites {
     glyphs: Vec<(usize, char)>,
     canvas: Vec<usize>,
     roles: Vec<(usize, String)>,
+    anchored: Vec<usize>,
+    box_shadows: Vec<usize>,
+    radios: Vec<usize>,
+    raw_upstream_controls: Vec<(usize, &'static str, &'static str)>,
+    retired_shadows: Vec<(usize, &'static str)>,
+    borders: Vec<usize>,
+    popup_menu_element_px: Vec<(usize, &'static str)>,
+    upstream_neg_px_margin: Vec<(usize, &'static str, &'static str)>,
+    uses_popover_host: bool,
+    compact_select_calls: Vec<usize>,
 }
 
 fn call_args(token: Option<&TokenTree>) -> bool {
     matches!(token, Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis)
+}
+
+/// `Type::method(..)` at `i` (the path may be qualified).
+fn associated_call(tokens: &[TokenTree], i: usize, type_name: &str) -> bool {
+    ident(&tokens[i], type_name)
+        && path_separator(&tokens[i + 1..])
+        && matches!(tokens.get(i + 3), Some(TokenTree::Ident(_)))
+        && call_args(tokens.get(i + 4))
+}
+
+fn preceded_by_segment(tokens: &[TokenTree], i: usize, segment: &str) -> bool {
+    i >= 3 && ident(&tokens[i - 3], segment) && path_separator(&tokens[i - 2..])
+}
+
+/// Upstream `gpui-component` interactive controls that MUST go through an `rv-ui-kit`
+/// wrapper outside `crates/rv-ui-kit/src/components/` so cursor, focus-halo and a11y
+/// primitives stay guaranteed app-wide.
+const RAW_UPSTREAM_NEW_CONTROLS: &[(&str, &str)] = &[
+    (
+        "Command",
+        "use `rv_ui_kit::components::MonoCommand` instead of raw `Command::new(..)`",
+    ),
+    (
+        "CommandGroup",
+        "use `rv_ui_kit::components::MonoCommandGroup` instead of raw `CommandGroup::new(..)`",
+    ),
+    (
+        "CommandItem",
+        "use `rv_ui_kit::components::MonoCommandItem` instead of raw `CommandItem::new(..)`",
+    ),
+    (
+        "Checkbox",
+        "use `rv_ui_kit::components::MonoCheckbox` instead of raw `Checkbox::new(..)`",
+    ),
+    (
+        "Switch",
+        "use `rv_ui_kit::components::MonoSwitch` instead of raw `Switch::new(..)`",
+    ),
+    (
+        "Progress",
+        "use `rv_ui_kit::components::MonoProgress` instead of raw `Progress::new(..)`",
+    ),
+    (
+        "Select",
+        "use `rv_ui_kit::components::MonoSelect` instead of raw `Select::new(..)`",
+    ),
+];
+/// `Type::method(..)` with a specific `method` name at `i` (the path may be qualified).
+fn associated_call_named(tokens: &[TokenTree], i: usize, type_name: &str, method: &str) -> bool {
+    ident(&tokens[i], type_name)
+        && path_separator(&tokens[i + 1..])
+        && tokens.get(i + 3).is_some_and(|token| ident(token, method))
+        && call_args(tokens.get(i + 4))
+}
+
+/// `Type::new(..)` at `i` (the path may be qualified: `gpui_kit::base::Radio::new`).
+fn associated_new(tokens: &[TokenTree], i: usize, type_name: &str) -> bool {
+    associated_call_named(tokens, i, type_name, "new")
+}
+
+/// Methods inside `PopupMenuItem::element(..)` that override upstream `PopupMenu`'s
+/// rem-based row height (`rems(1.625)`) or `.text_sm()` typography with fixed sizing.
+const POPUP_MENU_FIXED_SIZING_METHODS: &[&str] = &["h", "min_h", "text_size"];
+/// Vertical padding methods inside `PopupMenuItem::element(..)` that must take `Rems`
+/// (or use zero-arg rem Tailwind helpers like `.py_0p5()`).
+const POPUP_MENU_VERTICAL_PAD_METHODS: &[&str] = &["py", "pt", "pb"];
+/// Margin methods whose negative arguments inside upstream rem-padded row hosts must
+/// use `Rems` rather than `Pixels` / `metrics::SPACE_*`.
+const NEG_MARGIN_METHODS: &[&str] = &["m", "mx", "my", "mt", "mb", "ml", "mr"];
+
+/// Collects every `const`/`static` name declared with a `Rems` type in the file.
+fn collect_rem_consts(stream: TokenStream, out: &mut BTreeSet<String>) {
+    let tokens: Vec<_> = stream.into_iter().collect();
+    for (i, token) in tokens.iter().enumerate() {
+        if let TokenTree::Group(group) = token {
+            if group.delimiter() == Delimiter::Brace {
+                collect_rem_consts(group.stream(), out);
+            }
+            continue;
+        }
+        if !(ident(token, "const") || ident(token, "static")) {
+            continue;
+        }
+        let Some(TokenTree::Ident(name)) = tokens.get(i + 1) else {
+            continue;
+        };
+        if !tokens.get(i + 2).is_some_and(|tok| punct(tok, ':')) {
+            continue;
+        }
+        let mut last_type_token = None;
+        for tok in &tokens[i + 3..] {
+            if punct(tok, '=') || punct(tok, ';') {
+                break;
+            }
+            last_type_token = Some(tok);
+        }
+        if last_type_token.is_some_and(|tok| ident(tok, "Rems")) {
+            out.insert(name.to_string());
+        }
+    }
+}
+
+fn is_rems_expr(tokens: &[TokenTree], rem_consts: &BTreeSet<String>) -> bool {
+    if let [TokenTree::Group(group)] = tokens
+        && group.delimiter() == Delimiter::Parenthesis
+    {
+        let inner: Vec<_> = group.stream().into_iter().collect();
+        return is_rems_expr(&inner, rem_consts);
+    }
+    let mut i = usize::from(path_separator(tokens)) * 2;
+    while i + 2 < tokens.len()
+        && matches!(tokens[i], TokenTree::Ident(_))
+        && path_separator(&tokens[i + 1..])
+    {
+        i += 3;
+    }
+    match &tokens[i..] {
+        [TokenTree::Ident(name)] => rem_consts.contains(&name.to_string()),
+        [TokenTree::Ident(name), arg] => (name == "rems" || name == "Rems") && call_args(Some(arg)),
+        _ => false,
+    }
+}
+
+fn is_negative_non_rems_arg(args: &[TokenTree], rem_consts: &BTreeSet<String>) -> bool {
+    if let [TokenTree::Group(group)] = args
+        && group.delimiter() == Delimiter::Parenthesis
+    {
+        let inner: Vec<_> = group.stream().into_iter().collect();
+        return is_negative_non_rems_arg(&inner, rem_consts);
+    }
+    if args.first().is_some_and(|tok| punct(tok, '-')) {
+        return !is_rems_expr(&args[1..], rem_consts);
+    }
+    let mut i = usize::from(path_separator(args)) * 2;
+    while i + 2 < args.len()
+        && matches!(args[i], TokenTree::Ident(_))
+        && path_separator(&args[i + 1..])
+    {
+        i += 3;
+    }
+    if let [TokenTree::Ident(name), TokenTree::Group(group)] = &args[i..]
+        && name == "px"
+        && group.delimiter() == Delimiter::Parenthesis
+    {
+        return group
+            .stream()
+            .into_iter()
+            .next()
+            .is_some_and(|tok| punct(&tok, '-'));
+    }
+    false
+}
+
+fn scan_popup_menu_element(stream: TokenStream, rem_consts: &BTreeSet<String>, sites: &mut Sites) {
+    let tokens: Vec<_> = stream.into_iter().collect();
+    for (i, token) in tokens.iter().enumerate() {
+        match token {
+            TokenTree::Group(group) => scan_popup_menu_element(group.stream(), rem_consts, sites),
+            TokenTree::Ident(name)
+                if i > 0
+                    && punct(&tokens[i - 1], '.')
+                    && let Some(TokenTree::Group(group)) = tokens.get(i + 1)
+                    && group.delimiter() == Delimiter::Parenthesis =>
+            {
+                let args: Vec<_> = group.stream().into_iter().collect();
+                if args.is_empty() {
+                    continue;
+                }
+                let line = name.span().start().line;
+                if let Some(&method) = POPUP_MENU_FIXED_SIZING_METHODS
+                    .iter()
+                    .find(|method| name == *method)
+                {
+                    sites.popup_menu_element_px.push((line, method));
+                } else if let Some(&method) = POPUP_MENU_VERTICAL_PAD_METHODS
+                    .iter()
+                    .find(|method| name == *method)
+                    && !is_rems_expr(&args, rem_consts)
+                {
+                    sites.popup_menu_element_px.push((line, method));
+                } else if let Some(&method) =
+                    NEG_MARGIN_METHODS.iter().find(|method| name == *method)
+                    && is_negative_non_rems_arg(&args, rem_consts)
+                {
+                    sites
+                        .upstream_neg_px_margin
+                        .push((line, method, "PopupMenuItem::element(..)"));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn scan_upstream_neg_margins(
+    stream: TokenStream,
+    context: &'static str,
+    rem_consts: &BTreeSet<String>,
+    sites: &mut Sites,
+) {
+    let tokens: Vec<_> = stream.into_iter().collect();
+    for (i, token) in tokens.iter().enumerate() {
+        match token {
+            TokenTree::Group(group) => {
+                scan_upstream_neg_margins(group.stream(), context, rem_consts, sites);
+            }
+            TokenTree::Ident(name)
+                if i > 0
+                    && punct(&tokens[i - 1], '.')
+                    && let Some(TokenTree::Group(group)) = tokens.get(i + 1)
+                    && group.delimiter() == Delimiter::Parenthesis =>
+            {
+                let args: Vec<_> = group.stream().into_iter().collect();
+                if let Some(&method) = NEG_MARGIN_METHODS.iter().find(|method| name == *method)
+                    && is_negative_non_rems_arg(&args, rem_consts)
+                {
+                    sites
+                        .upstream_neg_px_margin
+                        .push((name.span().start().line, method, context));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn scan_chained_method_args(
+    tokens: &[TokenTree],
+    mut j: usize,
+    context: &'static str,
+    rem_consts: &BTreeSet<String>,
+    sites: &mut Sites,
+) {
+    while j + 1 < tokens.len() && punct(&tokens[j], '.') {
+        if !matches!(tokens[j + 1], TokenTree::Ident(_)) {
+            break;
+        }
+        j += 2;
+        if path_separator(&tokens[j..]) && tokens.get(j + 2).is_some_and(|tok| punct(tok, '<')) {
+            j += 3;
+            let mut depth = 1usize;
+            while j < tokens.len() && depth > 0 {
+                if punct(&tokens[j], '<') {
+                    depth += 1;
+                } else if punct(&tokens[j], '>') {
+                    depth -= 1;
+                }
+                j += 1;
+            }
+        }
+        let Some(TokenTree::Group(args)) = tokens.get(j) else {
+            break;
+        };
+        if args.delimiter() != Delimiter::Parenthesis {
+            break;
+        }
+        scan_upstream_neg_margins(args.stream(), context, rem_consts, sites);
+        j += 1;
+    }
+}
+
+fn assigned_local_before(stmt: &[TokenTree]) -> Option<String> {
+    if !stmt.first().is_some_and(|tok| ident(tok, "let")) {
+        return None;
+    }
+    let (name, rest) = binding_name(&stmt[1..])?;
+    if rest.last().is_some_and(|tok| punct(tok, '=')) {
+        Some(name.to_string())
+    } else {
+        None
+    }
+}
+
+fn scan_upstream_rem_hosts(stream: TokenStream, rem_consts: &BTreeSet<String>, sites: &mut Sites) {
+    let tokens: Vec<_> = stream.into_iter().collect();
+    let mut cmd_vars: BTreeMap<String, &'static str> = BTreeMap::new();
+    let mut stmt_start = 0;
+    for (i, token) in tokens.iter().enumerate() {
+        match token {
+            TokenTree::Group(group) => {
+                scan_upstream_rem_hosts(group.stream(), rem_consts, sites);
+                if group.delimiter() == Delimiter::Brace {
+                    stmt_start = i + 1;
+                }
+            }
+            TokenTree::Punct(_) if punct(token, ';') => {
+                let stmt = &tokens[stmt_start..i];
+                if stmt.first().is_some_and(|tok| ident(tok, "let"))
+                    && let Some((name, _)) = binding_name(&stmt[1..])
+                    && !stmt.iter().enumerate().any(|(k, _)| {
+                        associated_new(stmt, k, "CommandItem")
+                            || associated_new(stmt, k, "MonoCommandItem")
+                    })
+                {
+                    cmd_vars.remove(&name.to_string());
+                }
+                stmt_start = i + 1;
+            }
+            TokenTree::Ident(name) => {
+                if associated_call_named(&tokens, i, "PopupMenuItem", "element")
+                    && let Some(TokenTree::Group(args)) = tokens.get(i + 4)
+                {
+                    scan_popup_menu_element(args.stream(), rem_consts, sites);
+                }
+                if associated_new(&tokens, i, "CommandItem")
+                    || associated_new(&tokens, i, "MonoCommandItem")
+                {
+                    let context = if name == "CommandItem" {
+                        "CommandItem::new(..)"
+                    } else {
+                        "MonoCommandItem::new(..)"
+                    };
+                    scan_chained_method_args(&tokens, i + 5, context, rem_consts, sites);
+                    if let Some(var) = assigned_local_before(&tokens[stmt_start..i]) {
+                        cmd_vars.insert(var, context);
+                    }
+                } else if !(i > 0
+                    && (punct(&tokens[i - 1], '.') || (i >= 2 && path_separator(&tokens[i - 2..]))))
+                    && let Some(&context) = cmd_vars.get(&name.to_string())
+                    && tokens.get(i + 1).is_some_and(|tok| punct(tok, '.'))
+                {
+                    scan_chained_method_args(&tokens, i + 1, context, rem_consts, sites);
+                }
+                if name == "impl" {
+                    let mut angle_depth = 0usize;
+                    let mut in_where = false;
+                    let mut is_select_item_impl = false;
+                    for (j, tok) in tokens.iter().enumerate().skip(i + 1) {
+                        match tok {
+                            TokenTree::Group(group) if group.delimiter() == Delimiter::Brace => {
+                                if is_select_item_impl {
+                                    scan_upstream_neg_margins(
+                                        group.stream(),
+                                        "impl SelectItem",
+                                        rem_consts,
+                                        sites,
+                                    );
+                                }
+                                break;
+                            }
+                            TokenTree::Punct(_) if punct(tok, ';') => break,
+                            TokenTree::Punct(_) if punct(tok, '<') => angle_depth += 1,
+                            TokenTree::Punct(_) if punct(tok, '>') => {
+                                angle_depth = angle_depth.saturating_sub(1);
+                            }
+                            TokenTree::Ident(id) if angle_depth == 0 => {
+                                if id == "where" {
+                                    in_where = true;
+                                } else if !in_where
+                                    && id == "SelectItem"
+                                    && tokens.get(j + 1).is_some_and(|next| ident(next, "for"))
+                                {
+                                    is_select_item_impl = true;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn scan_primitives(stream: TokenStream, sites: &mut Sites) {
@@ -149,8 +560,49 @@ fn scan_primitives(stream: TokenStream, sites: &mut Sites) {
                 if name == "canvas" && direct_call {
                     sites.canvas.push(line);
                 }
+                if name == "anchored" && direct_call {
+                    sites.anchored.push(line);
+                }
+                if name == "border_1"
+                    && call_args(tokens.get(i + 1))
+                    && i > 0
+                    && punct(&tokens[i - 1], '.')
+                {
+                    sites.borders.push(line);
+                }
+                if associated_new(&tokens, i, "BoxShadow") {
+                    sites.box_shadows.push(line);
+                }
+                if associated_new(&tokens, i, "Radio") {
+                    sites.radios.push(line);
+                }
+                for &(ty, guidance) in RAW_UPSTREAM_NEW_CONTROLS {
+                    if associated_new(&tokens, i, ty)
+                        && !(ty == "Command" && preceded_by_segment(&tokens, i, "process"))
+                    {
+                        sites.raw_upstream_controls.push((line, ty, guidance));
+                    }
+                }
+                if associated_call(&tokens, i, "PopupMenuItem") {
+                    sites.raw_upstream_controls.push((
+                        line,
+                        "PopupMenuItem",
+                        "use `rv_ui_kit::components::MonoPopupMenuItem` instead of raw `PopupMenuItem::*`",
+                    ));
+                }
+                if name == "AnchoredPopover" || name == "BlockSettingsPopover" {
+                    sites.uses_popover_host = true;
+                }
+                if (name == "compact_select" || name == "compact_select_end")
+                    && call_args(tokens.get(i + 1))
+                {
+                    sites.compact_select_calls.push(line);
+                }
                 if let Some(legacy) = LEGACY_BUTTONS.iter().find(|legacy| name == *legacy) {
                     sites.legacy_buttons.push((line, legacy));
+                }
+                if let Some(retired) = RETIRED_SHADOWS.iter().find(|helper| name == *helper) {
+                    sites.retired_shadows.push((line, retired));
                 }
                 // A token read (`theme.scrim`), not a local of the same name or a method.
                 let field = i > 0 && punct(&tokens[i - 1], '.') && !call_args(tokens.get(i + 1));
@@ -448,7 +900,10 @@ fn scan_roles(
 fn scan(source: &Source) -> Sites {
     let tokens = source.production_tokens();
     let mut sites = Sites::default();
+    let mut rem_consts = BTreeSet::new();
+    collect_rem_consts(tokens.clone(), &mut rem_consts);
     scan_primitives(tokens.clone(), &mut sites);
+    scan_upstream_rem_hosts(tokens.clone(), &rem_consts, &mut sites);
     scan_roles(
         &tokens.into_iter().collect::<Vec<_>>(),
         &BTreeMap::new(),
@@ -457,6 +912,10 @@ fn scan(source: &Source) -> Sites {
         &mut sites.roles,
     );
     sites.banned.sort_by_key(|&(line, ban)| (ban, line));
+    sites.popup_menu_element_px.sort_unstable();
+    sites.popup_menu_element_px.dedup();
+    sites.upstream_neg_px_margin.sort_unstable();
+    sites.upstream_neg_px_margin.dedup();
     sites
 }
 
@@ -514,6 +973,32 @@ fn check_caps(root: &Path, path: &Path, sites: &Sites, report: &mut Report) {
     }
 }
 
+fn check_border_caps(root: &Path, path: &Path, sites: &Sites, report: &mut Report) {
+    let Some(&first) = sites.borders.first() else {
+        return;
+    };
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    let count = sites.borders.len();
+    match RAW_BORDER_EXCEPTION_CAPS
+        .iter()
+        .find(|(name, _, _)| rel == Path::new(name))
+    {
+        Some(&(_, cap, rationale)) if count > cap => report.error(
+            root,
+            path,
+            sites.borders[count - 1],
+            format!("raw `.border_1()` count {count} exceeds strict cap {cap} ({rationale})"),
+        ),
+        Some(_) => {}
+        None => report.error(
+            root,
+            path,
+            first,
+            format!("unallowlisted raw `.border_1()` (count={count}); use `SurfaceCard`, `SelectableCard`, `MonoSelect`, `CodeCard`, `MonoButtonVariant::Field`, or an `rv_ui_kit::elevation` rim, or document a `[DOMAIN_EXCEPTION]` cap"),
+        ),
+    }
+}
+
 pub(crate) fn check(sources: &Sources, report: &mut Report) {
     let root = &sources.root;
     let ui_roots = ui_source_roots(sources);
@@ -523,42 +1008,120 @@ pub(crate) fn check(sources: &Sources, report: &mut Report) {
     let mut counts = BTreeMap::new();
     for (path, source) in files {
         let rel = path.strip_prefix(root).unwrap_or(path);
-        if rel.starts_with(KIT_COMPONENTS_DIR) {
-            continue;
-        }
+        let in_components = rel.starts_with(KIT_COMPONENTS_DIR);
         let sites = scan(source);
-        for &(line, ban) in &sites.banned {
-            let (pattern, guidance) = BANS[ban];
-            report.error(
-                root,
-                path,
-                line,
-                format!("forbidden legacy/raw UI primitive `{pattern}`; {guidance}"),
-            );
-        }
-        for &(line, legacy) in &sites.legacy_buttons {
-            report.error(
-                root,
-                path,
-                line,
-                format!("retired button helper `{legacy}`; build every button with `rv_ui_kit::components::MonoButton`"),
-            );
-        }
-        if !SCRIM_OWNERS.iter().any(|owner| rel == Path::new(owner)) {
-            for &(line, scrim) in &sites.scrims {
+        if !in_components {
+            for &(line, ban) in &sites.banned {
+                let (pattern, guidance) = BANS[ban];
                 report.error(
                     root,
                     path,
                     line,
-                    format!("scrim colour `{scrim}` outside the theme and Layer-2 overlays; use `rv_ui_kit::components::{{ModalDialog, ConfirmDialog}}`"),
+                    format!("forbidden legacy/raw UI primitive `{pattern}`; {guidance}"),
+                );
+            }
+            for &(line, legacy) in &sites.legacy_buttons {
+                report.error(
+                    root,
+                    path,
+                    line,
+                    format!("retired button helper `{legacy}`; build every button with `rv_ui_kit::components::MonoButton`"),
+                );
+            }
+            if !SCRIM_OWNERS.iter().any(|owner| rel == Path::new(owner)) {
+                for &(line, scrim) in &sites.scrims {
+                    report.error(
+                        root,
+                        path,
+                        line,
+                        format!("scrim colour `{scrim}` outside the theme and Layer-2 overlays; use `rv_ui_kit::components::{{ModalDialog, ConfirmDialog}}`"),
+                    );
+                }
+            }
+            for &(line, glyph) in &sites.glyphs {
+                report.error(root, path, line, format!("forbidden unicode checkbox glyph `'{glyph}'`; use `rv_ui_kit::components::MonoCheckbox`"));
+            }
+            check_caps(root, path, &sites, report);
+            check_border_caps(root, path, &sites, report);
+        }
+        for &line in &sites.anchored {
+            report.error(
+                root,
+                path,
+                line,
+                "forbidden legacy/raw UI primitive `anchored(`; use `Positioner::corner` through `rv_ui_kit::components::{AnchoredPopover, ContextPopup, TrackSlider}`",
+            );
+        }
+        if rel != Path::new(ELEVATION_FILE) {
+            for &line in &sites.box_shadows {
+                report.error(
+                    root,
+                    path,
+                    line,
+                    "raw `BoxShadow::new(`; use `rv_ui_kit::elevation::{elevation_shadows, focus_ring_shadows, composer_shadows_lerp}` (only `crates/rv-ui-kit/src/elevation.rs` constructs shadows)",
                 );
             }
         }
-        for &(line, glyph) in &sites.glyphs {
-            report.error(root, path, line, format!("forbidden unicode checkbox glyph `'{glyph}'`; use `gpui_kit::component::checkbox::Checkbox`"));
+        if !in_components {
+            for &line in &sites.radios {
+                report.error(
+                    root,
+                    path,
+                    line,
+                    "raw `Radio::new(`; use `gpui_kit::base::RadioGroup` with `rv_ui_kit::components::SelectableCard`",
+                );
+            }
+            for &(line, ty, guidance) in &sites.raw_upstream_controls {
+                report.error(
+                    root,
+                    path,
+                    line,
+                    format!("raw upstream `{ty}` outside `rv-ui-kit`; {guidance}"),
+                );
+            }
+            if sites.uses_popover_host {
+                for &line in &sites.compact_select_calls {
+                    report.error(
+                        root,
+                        path,
+                        line,
+                        "nested `compact_select` / `compact_select_end` alongside `AnchoredPopover` / `BlockSettingsPopover`; use `BlockSettingsRow::Segmented` or `BlockSettingsRow::Drill` instead of popup-in-popup dropdowns",
+                    );
+                }
+            }
         }
-        check_caps(root, path, &sites, report);
-        counts.insert(rel, (sites.canvas.len(), sites.roles.len()));
+        for &(line, helper) in &sites.retired_shadows {
+            report.error(
+                root,
+                path,
+                line,
+                format!("retired shadow helper `{helper}`; use `rv_ui_kit::elevation::elevation_shadows`/`composer_shadows_lerp`"),
+            );
+        }
+        for &(line, method) in &sites.popup_menu_element_px {
+            report.error(
+                root,
+                path,
+                line,
+                format!(
+                    "fixed sizing/typography `.{method}(..)` inside `PopupMenuItem::element(..)`; inherit `PopupMenu`'s rem-based row height (`rems(1.625)`) and `.text_sm()`/`.text_xs()` (or rem padding) so `ElementItem` rows stay aligned with `Item` and `Submenu` rows at any `rem_size`"
+                ),
+            );
+        }
+        for &(line, method, context) in &sites.upstream_neg_px_margin {
+            report.error(
+                root,
+                path,
+                line,
+                format!(
+                    "negative non-rem margin `.{method}(..)` inside `{context}` (upstream `gpui-component` row host pads in `rems`); compensate with named `Rems` constants (`const ...: Rems = rems(..)`) instead of `Pixels` / `metrics::SPACE_*`"
+                ),
+            );
+        }
+        counts.insert(
+            rel,
+            (sites.canvas.len(), sites.roles.len(), sites.borders.len()),
+        );
     }
     let mut tracked = [0, 0];
     for (i, caps) in [CANVAS_EXCEPTION_CAPS, RAW_ROLE_EXCEPTION_CAPS]
@@ -566,7 +1129,7 @@ pub(crate) fn check(sources: &Sources, report: &mut Report) {
         .enumerate()
     {
         for &(name, cap, _) in *caps {
-            let Some(&(canvas, roles)) = counts.get(Path::new(name)) else {
+            let Some(&(canvas, roles, _)) = counts.get(Path::new(name)) else {
                 continue;
             };
             let actual = if i == 0 { canvas } else { roles };
@@ -584,6 +1147,20 @@ pub(crate) fn check(sources: &Sources, report: &mut Report) {
     }
     if tracked != [0, 0] {
         report.warnings.push(format!("{} raw `canvas(` and {} raw generic `Role::*` [DOMAIN_EXCEPTION] site(s) tracked under zero-growth caps (all within cap)", tracked[0], tracked[1]));
+    }
+    let mut tracked_borders = 0;
+    for &(name, cap, _) in RAW_BORDER_EXCEPTION_CAPS {
+        let Some(&(_, _, actual)) = counts.get(Path::new(name)) else {
+            continue;
+        };
+        if actual < cap {
+            report.warnings.push(format!("{name}: raw `.border_1()` count dropped to {actual} (cap={cap}); lower or remove from RAW_BORDER_EXCEPTION_CAPS"));
+        } else if actual == cap {
+            tracked_borders += 1;
+        }
+    }
+    if tracked_borders > 0 {
+        report.warnings.push(format!("{tracked_borders} raw `.border_1()` [DOMAIN_EXCEPTION] site(s) tracked under zero-growth caps (all within cap)"));
     }
 }
 
@@ -604,10 +1181,10 @@ mod tests {
     }
 
     const WRAPPER: &str = r###"pub const MODAL_SCRIM: u8 = 1;
-pub fn build() { deferred(anchored().child(canvas(|_,_,_|{},|_,_,_,_|{}))).role(Role::Dialog); let _ = "☑"; }
+pub fn build() { deferred().child(canvas(|_,_,_|{},|_,_,_,_|{})).role(Role::Dialog); let _ = "☑"; }
 "###;
 
-    const TEST_FILE: &str = r###"fn verify() { deferred(anchored()); let _ = "☑ ☐"; canvas(|_,_,_|{},|_,_,_,_|{}); div().role(Role::Dialog); }
+    const TEST_FILE: &str = r###"fn verify() { deferred(); let _ = "☑ ☐"; canvas(|_,_,_|{},|_,_,_,_|{}); div().role(Role::Dialog); }
 "###;
 
     const CLEAN: &str = r###"// Replaced old deferred(anchored()) + MODAL_SCRIM + bounded_popover
@@ -801,7 +1378,10 @@ mod tests {
     fn caps_pass_at_baseline_and_warn_when_reduced() {
         let baseline = report_for(&[
             ("crates/plugins/chat/src/composer.rs", "canvas();"),
-            ("crates/rv-ui/src/library/mod.rs", "gpui_kit::canvas();"),
+            (
+                "crates/plugins/library/src/table/mod.rs",
+                "gpui_kit::canvas();",
+            ),
             (
                 "crates/rv-ui/src/dialogs/image_viewer_window.rs",
                 "div().role(gpui_kit::Role::Dialog);",
@@ -811,7 +1391,9 @@ mod tests {
         assert_eq!(
             baseline.warnings,
             [
-                "2 raw `canvas(` and 1 raw generic `Role::*` [DOMAIN_EXCEPTION] site(s) tracked under zero-growth caps (all within cap)"
+                "2 raw `canvas(` and 1 raw generic `Role::*` [DOMAIN_EXCEPTION] site(s) tracked under zero-growth caps (all within cap)",
+                "crates/rv-ui/src/dialogs/image_viewer_window.rs: raw `.border_1()` count dropped to 0 (cap=3); lower or remove from RAW_BORDER_EXCEPTION_CAPS",
+                "crates/plugins/library/src/table/mod.rs: raw `.border_1()` count dropped to 0 (cap=1); lower or remove from RAW_BORDER_EXCEPTION_CAPS",
             ]
         );
         for (caps, table, source) in [
@@ -828,9 +1410,15 @@ mod tests {
                 assert_eq!(report_for(&[(path, source)]).errors.len(), 1);
                 let reduced = report_for(&[(path, "")]);
                 assert!(reduced.errors.is_empty());
-                assert_eq!(reduced.warnings.len(), 1);
-                assert!(reduced.warnings[0].contains("count dropped to 0 (cap=1)"));
-                assert!(reduced.warnings[0].contains(table));
+                assert!(
+                    reduced
+                        .warnings
+                        .iter()
+                        .any(|warning| warning.contains("count dropped to 0 (cap=1)")
+                            && warning.contains(table)),
+                    "{path}: {:?}",
+                    reduced.warnings
+                );
             }
         }
     }
@@ -1035,6 +1623,326 @@ struct Fields { #[cfg(test)] field: checkbox_button, live: u8 }
             .errors
             .is_empty()
         );
+    }
+
+    const WORKSPACE_PRIMITIVES: &str = r###"fn bad(theme: MonoTheme) {
+    let _shadow = gpui_kit::BoxShadow::new(px(0.), px(8.), theme.shadow_contact);
+    let _radio = gpui_kit::base::Radio::new("a");
+    let _c = mono_composer_shadow();
+    let _p = mono_popover_shadow();
+    let _m = mono_modal_shadow();
+    div().border_1();
+}
+"###;
+
+    #[test]
+    fn shadows_radios_retired_helpers_and_borders_are_rejected_by_home() {
+        let report = report_for(&[("crates/plugins/demo/src/view.rs", WORKSPACE_PRIMITIVES)]);
+        assert_eq!(report.errors.len(), 6, "{:?}", report.errors);
+        for (line, needle) in [
+            (2, "raw `BoxShadow::new(`"),
+            (3, "raw `Radio::new(`"),
+            (4, "retired shadow helper `mono_composer_shadow`"),
+            (5, "retired shadow helper `mono_popover_shadow`"),
+            (6, "retired shadow helper `mono_modal_shadow`"),
+            (7, "unallowlisted raw `.border_1()`"),
+        ] {
+            assert!(
+                report
+                    .errors
+                    .iter()
+                    .any(|error| error.contains(&format!("view.rs:{line}:"))
+                        && error.contains(needle)),
+                "{needle}: {:?}",
+                report.errors
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_bans_keep_only_elevation_and_component_homes() {
+        // `elevation.rs` is the sole shadow constructor.
+        assert!(
+            report_for(&[(
+                "crates/rv-ui-kit/src/elevation.rs",
+                "fn f(theme: MonoTheme) { BoxShadow::new(px(0.), px(8.), theme.shadow_contact); }"
+            )])
+            .errors
+            .is_empty()
+        );
+        // `SelectableCard` owns the only `Radio::new`, and components own their borders.
+        assert!(
+            report_for(&[(
+                "crates/rv-ui-kit/src/components/selectable_card.rs",
+                "fn f(id: &'static str) { let _ = Radio::new(id); div().border_1(); }"
+            )])
+            .errors
+            .is_empty()
+        );
+        // `anchored(` is now workspace-wide, the component layer included.
+        let report = report_for(&[(
+            "crates/rv-ui-kit/src/components/custom.rs",
+            "fn f() { anchored(); let _ = mono_modal_shadow(); }",
+        )]);
+        assert_eq!(report.errors.len(), 2, "{:?}", report.errors);
+        for needle in ["`anchored(`", "retired shadow helper `mono_modal_shadow`"] {
+            assert!(
+                report.errors.iter().any(|error| error.contains(needle)),
+                "{needle}: {:?}",
+                report.errors
+            );
+        }
+    }
+
+    #[test]
+    fn raw_borders_hold_at_their_caps_and_reject_new_sites() {
+        let at_cap = "fn f() { div().border_1(); div().border_1(); div().border_1(); }";
+        assert!(
+            report_for(&[("crates/rv-ui/src/dialogs/image_viewer_window.rs", at_cap)])
+                .errors
+                .is_empty()
+        );
+        let over = format!("{at_cap} div().border_1();");
+        let report = report_for(&[("crates/rv-ui/src/dialogs/image_viewer_window.rs", &over)]);
+        assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+        assert!(report.errors[0].contains("raw `.border_1()` count 4 exceeds strict cap 3"));
+        assert!(report.errors[0].contains("[DOMAIN_EXCEPTION]"));
+        let report = report_for(&[(
+            "crates/rv-ui/src/library/rows.rs",
+            "fn f() { div().border_1(); }",
+        )]);
+        assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+        assert!(report.errors[0].contains("unallowlisted raw `.border_1()`"));
+        assert!(report.errors[0].contains("SurfaceCard"));
+        // `#[cfg(test)]` code never counts against the cap.
+        assert!(
+            report_for(&[(
+                "crates/rv-ui/src/library/rows.rs",
+                "#[cfg(test)] fn f() { div().border_1(); }"
+            )])
+            .errors
+            .is_empty()
+        );
+        // Raw upstream interactive controls are rejected outside `rv-ui-kit/src/components/`,
+        // while `std::process::Command::new` remains allowed.
+        let report = report_for(&[(
+            "crates/rv-ui/src/layout/sample.rs",
+            "fn f() { let _ = Command::new(&s); let _ = CommandItem::new(); let _ = Checkbox::new(\"a\"); let _ = Switch::new(\"b\"); let _ = Progress::new(\"c\"); let _ = Select::new(&s); let _ = PopupMenuItem::new(\"x\"); let _ = std::process::Command::new(\"ls\"); }",
+        )]);
+        assert_eq!(report.errors.len(), 7, "{:?}", report.errors);
+        for needle in [
+            "MonoCommand",
+            "MonoCommandItem",
+            "MonoCheckbox",
+            "MonoSwitch",
+            "MonoProgress",
+            "MonoSelect",
+            "MonoPopupMenuItem",
+        ] {
+            assert!(
+                report.errors.iter().any(|error| error.contains(needle)),
+                "{needle}: {:?}",
+                report.errors
+            );
+        }
+    }
+
+    #[test]
+    fn popup_menu_element_rejects_fixed_height_padding_and_text_size_even_in_components() {
+        let bad = r#"
+const PAD_PX: Pixels = px(2.);
+fn build() {
+    let _ = PopupMenuItem::element(move |_, _| {
+        div()
+            .min_h(metrics::CONTROL_H_MD)
+            .h(metrics::CONTROL_H_XS)
+            .py(metrics::SPACE_2)
+            .pt(px(2.))
+            .pb(PAD_PX)
+            .text_size(metrics::FONT_SIZE_SM)
+            .mx(-metrics::SPACE_4)
+    });
+}
+"#;
+        let report = report_for(&[("crates/rv-ui-kit/src/components/menu_row.rs", bad)]);
+        assert_eq!(report.errors.len(), 7, "{:?}", report.errors);
+        for (line, needle) in [
+            (6, "`.min_h(..)`"),
+            (7, "`.h(..)`"),
+            (8, "`.py(..)`"),
+            (9, "`.pt(..)`"),
+            (10, "`.pb(..)`"),
+            (11, "`.text_size(..)`"),
+            (
+                12,
+                "negative non-rem margin `.mx(..)` inside `PopupMenuItem::element(..)`",
+            ),
+        ] {
+            assert!(
+                report.errors.iter().any(|error| {
+                    error.contains(&format!("menu_row.rs:{line}:")) && error.contains(needle)
+                }),
+                "{needle}: {:?}",
+                report.errors
+            );
+        }
+
+        let clean = r#"
+const ROW_PAD_Y: gpui_kit::Rems = gpui_kit::rems(0.125);
+fn build() {
+    let _ = gpui_kit::component::menu::PopupMenuItem::element(move |_, _| {
+        div()
+            .py_0p5()
+            .py(ROW_PAD_Y)
+            .mx(-ROW_PAD_Y)
+            .text_xs()
+            .child(div().text_sm())
+    });
+}
+#[cfg(test)]
+fn test_only() {
+    let _ = PopupMenuItem::element(|_, _| div().min_h(metrics::CONTROL_H_MD));
+}
+"#;
+        let clean_report = report_for(&[("crates/rv-ui-kit/src/components/menu_row.rs", clean)]);
+        assert!(clean_report.errors.is_empty(), "{:?}", clean_report.errors);
+    }
+
+    #[test]
+    fn upstream_rem_row_hosts_reject_negative_pixel_margins_and_allow_rems() {
+        let bad_cmd = r#"
+const PAD_PX: Pixels = metrics::SPACE_8;
+fn build() {
+    let _ = CommandItem::new().child(|_, _| {
+        div()
+            .mx(-metrics::SPACE_8)
+            .my(-px(6.))
+            .mt(px(-4.))
+    });
+    let item = CommandItem::new();
+    let _ = item.child(|_, _| div().ml(-PAD_PX));
+}
+"#;
+        let report = report_for(&[("crates/rv-ui-kit/src/components/command.rs", bad_cmd)]);
+        assert_eq!(report.errors.len(), 4, "{:?}", report.errors);
+        for (line, needle) in [
+            (6, "`.mx(..)` inside `CommandItem::new(..)`"),
+            (7, "`.my(..)` inside `CommandItem::new(..)`"),
+            (8, "`.mt(..)` inside `CommandItem::new(..)`"),
+            (11, "`.ml(..)` inside `CommandItem::new(..)`"),
+        ] {
+            assert!(
+                report.errors.iter().any(|error| {
+                    error.contains(&format!("command.rs:{line}:")) && error.contains(needle)
+                }),
+                "{needle}: {:?}",
+                report.errors
+            );
+        }
+
+        let bad_select = r#"
+impl<V: Clone> gpui_kit::component::select::SelectItem for MonoSelectItem<V> {
+    fn render(&self) {
+        div()
+            .my(-metrics::SPACE_4)
+            .mb(gpui_kit::px(-2.));
+    }
+}
+"#;
+        let report = report_for(&[("crates/rv-ui-kit/src/components/select.rs", bad_select)]);
+        assert_eq!(report.errors.len(), 2, "{:?}", report.errors);
+        assert!(
+            report.errors[0].contains("select.rs:5:")
+                && report.errors[0].contains("`.my(..)` inside `impl SelectItem`"),
+            "{:?}",
+            report.errors
+        );
+        assert!(
+            report.errors[1].contains("select.rs:6:")
+                && report.errors[1].contains("`.mb(..)` inside `impl SelectItem`"),
+            "{:?}",
+            report.errors
+        );
+
+        let bad_mono_cmd = r#"
+fn build() {
+    let _ = MonoCommandItem::new("a", "A").child(|_, _| div().mx(-metrics::SPACE_8));
+}
+"#;
+        let report = report_for(&[("crates/rv-ui/src/layout/command_center.rs", bad_mono_cmd)]);
+        assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+        assert!(report.errors[0].contains("`.mx(..)` inside `MonoCommandItem::new(..)`"));
+
+        let clean = r#"
+const ITEM_ROW_PAD_X: Rems = rems(0.5);
+const ITEM_ROW_PAD_Y: Rems = rems(0.375);
+const SELECT_ITEM_PAD_Y: Rems = rems(0.25);
+fn build() {
+    let _ = CommandItem::new().child(|_, _| {
+        div()
+            .mx(-ITEM_ROW_PAD_X)
+            .my(-ITEM_ROW_PAD_Y)
+            .px(ITEM_ROW_PAD_X)
+            .py(ITEM_ROW_PAD_Y)
+    });
+    let _ = MonoCommandItem::new("a", "A").child(|_, _| {
+        div().text_size(metrics::FONT_SIZE_MD).px(metrics::SPACE_4)
+    });
+    // Unrelated local pixel offset outside upstream rem-padded row hosts stays allowed.
+    let _ = div().mt(-metrics::SPACE_6);
+}
+impl<V: Clone> SelectItem for MonoSelectItem<V> {
+    fn render(&self) {
+        div().my(-SELECT_ITEM_PAD_Y).py(SELECT_ITEM_PAD_Y);
+    }
+}
+impl<D: SelectDelegate> MonoSelect<D>
+where
+    <D::Item as SelectItem>::Value: Clone,
+{
+    fn render(&self) {
+        div().mt(-metrics::SPACE_4);
+    }
+}
+"#;
+        let clean_report = report_for(&[("crates/rv-ui-kit/src/components/select.rs", clean)]);
+        assert!(clean_report.errors.is_empty(), "{:?}", clean_report.errors);
+    }
+
+    #[test]
+    fn rejects_retired_analyzer_config_popover_and_nested_compact_select_in_popovers() {
+        let bad = r#"
+fn render() {
+    let _ = analyzer_config_popover("id");
+    let _ = BlockSettingsPopover::new("p", "t", "l", "T", theme);
+    let _ = compact_select_end(trigger, options, theme, |_, _| {});
+}
+"#;
+        let report = report_for(&[("crates/plugins/demo/src/view.rs", bad)]);
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.contains("analyzer_config_popover")),
+            "{:?}",
+            report.errors
+        );
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.contains("nested `compact_select`")),
+            "{:?}",
+            report.errors
+        );
+
+        let form_only = r#"
+fn render() {
+    let _ = compact_select_end(trigger, options, theme, |_, _| {});
+}
+"#;
+        let clean = report_for(&[("crates/plugins/demo/src/settings_page.rs", form_only)]);
+        assert!(clean.errors.is_empty(), "{:?}", clean.errors);
     }
 
     #[test]

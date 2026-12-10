@@ -18,7 +18,6 @@
   "oscilloscope.config.trigger": "التشغيل",
   "oscilloscope.config.verticalGain": "الكسب الرأسي",
   "oscilloscope.config.viewMode": "العرض",
-  "oscilloscope.idle": "بانتظار التشغيل…",
   "oscilloscope.name": "راسم الإشارة",
   "oscilloscope.palette.classic": "كلاسيكي",
   "oscilloscope.palette.darkScope": "شاشة داكنة",
@@ -36,5 +35,7 @@
   "oscilloscope.view.xy": "X-Y",
   "oscilloscope.width.medium": "متوسط",
   "oscilloscope.width.thick": "سميك",
-  "oscilloscope.width.thin": "رفيع"
+  "oscilloscope.width.thin": "رفيع",
+  "oscilloscope.config.sectionDisplay": "الموجة",
+  "oscilloscope.config.sectionCapture": "الالتقاط والزناد"
 }

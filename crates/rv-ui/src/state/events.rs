@@ -21,6 +21,7 @@ impl WorkbenchState {
         self.bridges_started = true;
         self.spawn_event_bridge(cx);
         self.spawn_player_bridge(cx);
+        Self::start_tab_maintenance(cx);
         self.drain_events(cx);
         self.sync_quit_guard(cx);
     }
@@ -45,7 +46,7 @@ impl WorkbenchState {
     }
 
     fn spawn_player_bridge(&self, cx: &mut Context<Self>) {
-        let mut watch = self.app.transport().subscribe();
+        let mut watch = self.app.playback().subscribe();
         let (tx, mut rx) = futures::channel::mpsc::unbounded();
         self.tokio.spawn(async move {
             loop {
@@ -60,9 +61,7 @@ impl WorkbenchState {
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             while rx.next().await.is_some() {
                 let _ = this.update(cx, |state, cx| {
-                    // A playback command may finish while this notification is queued.
-                    state.refresh_player(cx);
-                    state.ensure_position_timer(cx);
+                    state.refresh_playback_snapshot(cx);
                 });
             }
         })
@@ -117,9 +116,7 @@ impl WorkbenchState {
     }
 
     fn finish_library_events(&mut self, batch: LibraryEventBatch, cx: &mut Context<Self>) -> bool {
-        if batch.refresh_queue {
-            self.refresh_playback_queue(cx);
-        } else if batch.check_queue_worklist {
+        if batch.check_queue_worklist {
             self.queue_worklist_check = true;
         }
         if batch.changed {
@@ -221,8 +218,14 @@ impl WorkbenchState {
                 ) {
                     self.library_content_revision = self.library_content_revision.wrapping_add(1);
                 }
-                self.note_playback_queue_event(payload, batch);
+                let _ = batch;
                 batch.changed = true;
+            }
+            BackendEvent::TranscodeQueueChanged(_) => {
+                self.transcode_jobs = self.app.transcode_jobs_snapshot();
+                self.sync_quit_guard(cx);
+                self.plugin_services
+                    .emit(HostEvent::TranscodeQueueChanged, cx);
             }
             BackendEvent::SettingsChanged(payload) => {
                 self.on_settings_changed(payload, cx);
@@ -295,6 +298,7 @@ impl WorkbenchState {
         if sender == MAIN_SENDER {
             return;
         }
+        let workspace = sanitize_workspace(workspace, PluginRegistry::global(cx));
         if let Err(error) = workspace.validate() {
             tracing::warn!(%error, "ignoring invalid synced workspace");
             return;
@@ -305,6 +309,7 @@ impl WorkbenchState {
 
     /// Replace the workspace with a peer's or the stored snapshot, keeping local drafts.
     pub(super) fn adopt_workspace(&mut self, workspace: WorkspaceState, cx: &mut Context<Self>) {
+        self.workspace_published = self.has_persisted_workspace;
         let (workspace, kept) = self.keep_local_drafts(workspace, cx);
         self.replace_workspace(workspace, cx);
         if kept {
@@ -313,19 +318,39 @@ impl WorkbenchState {
     }
 
     pub(super) fn replace_workspace(&mut self, workspace: WorkspaceState, cx: &mut Context<Self>) {
-        let workspace = sanitize_workspace(workspace, PluginRegistry::global(cx));
-        self.set_workspace(workspace, cx);
-        self.sync_plugin_worklists(cx);
-        let count = self.popout_positions.len();
-        self.popout_positions
-            .retain(|id, _| self.workspace.popouts.contains_key(id));
-        self.popout_rollback_focus
-            .retain(|id, _| self.workspace.popouts.contains_key(id));
-        if self.popout_positions.len() != count {
-            // Persisted with the next workspace persist (or the quit flush).
-            self.settings_sync.popout_positions_dirty = true;
+        let registry = PluginRegistry::global(cx);
+        let workspace = sanitize_workspace(workspace, registry);
+        let mut subject_changed_tabs = Vec::new();
+        let mut state_changed_tabs = Vec::new();
+        for (tab_id, old_tab) in &self.workspace.tabs {
+            if let Some(new_tab) = workspace.tabs.get(tab_id) {
+                let subject_changed = old_tab.plugin != new_tab.plugin
+                    || registry
+                        .entry(&new_tab.plugin)
+                        .is_none_or(|entry| entry.tab_subject_changed(old_tab, new_tab));
+                if subject_changed {
+                    subject_changed_tabs.push(tab_id.clone());
+                } else if old_tab != new_tab {
+                    state_changed_tabs.push(tab_id.clone());
+                }
+            }
         }
-        self.settings.workspace = self.workspace.clone();
+        self.retire_removed_canvas_tabs(&workspace.tabs, cx);
+        for tab_id in subject_changed_tabs {
+            self.retire_tab_runtime(&tab_id, cx);
+            self.plugin_services.emit(
+                HostEvent::TabClosed {
+                    tab_id: tab_id.into(),
+                },
+                cx,
+            );
+        }
+        self.workspace = workspace;
+        self.sync_host_tabs(cx);
+        self.sync_plugin_worklists(cx);
+        if self.workspace_published {
+            self.settings.workspace = self.workspace.clone();
+        }
         self.sync_quit_guard(cx);
         if self.query.worklist_id != self.active_worklist_id() {
             self.reset_track_selection();
@@ -333,13 +358,26 @@ impl WorkbenchState {
             self.query.offset = Some(0);
             self.reload_tracks(cx);
         }
-        self.sync_dock_layout_slice(cx);
+        self.reconcile_tab_visibility(Instant::now(), cx);
+        self.sync_canvas_layout_slice(cx);
+        for tab_id in state_changed_tabs {
+            self.plugin_services.emit(
+                HostEvent::TabStateChanged {
+                    tab_id: tab_id.into(),
+                },
+                cx,
+            );
+        }
     }
 
     /// Pushes theme and menu inputs into GPUI, each only when it changed: `Theme::change`
     /// invalidates every themed view and `sync_app_menus` rebuilds the native menu bar.
     pub(super) fn reapply_appearance(&mut self, cx: &mut Context<Self>) {
-        self.mono = MonoTheme::resolve(self.settings.theme, self.system_dark);
+        self.mono = MonoTheme::resolve(
+            self.settings.color_theme,
+            self.settings.theme,
+            self.system_dark,
+        );
         let plugin_appearance = (self.settings.locale, self.mono);
         if *self.plugin_services.appearance.read(cx) != plugin_appearance {
             self.plugin_services
@@ -350,9 +388,22 @@ impl WorkbenchState {
                 });
         }
         if cx.has_global::<gpui_kit::component::Theme>() {
-            let appearance = (self.settings.theme, self.settings.locale, self.system_dark);
+            let appearance = (
+                self.settings.color_theme,
+                self.settings.theme,
+                self.settings.locale,
+                self.system_dark,
+                self.settings.ui_font_size,
+            );
             if self.applied_appearance != Some(appearance) {
-                theme::apply_theme_to_gpui(appearance.0, appearance.1, appearance.2, cx);
+                theme::apply_theme_to_gpui(
+                    appearance.0,
+                    appearance.1,
+                    appearance.2,
+                    appearance.3,
+                    appearance.4,
+                    cx,
+                );
                 self.applied_appearance = Some(appearance);
                 #[cfg(test)]
                 {
@@ -362,8 +413,11 @@ impl WorkbenchState {
             let menu_inputs = (
                 self.settings.locale,
                 self.settings.theme,
-                self.player_snapshot.mode,
+                self.playback_snapshot.player_state.mode,
                 self.settings.library.columns.clone(),
+                self.is_editing_layout(),
+                self.is_entry_mounted("library"),
+                self.is_welcome_active(),
             );
             if self.applied_menu.as_ref() != Some(&menu_inputs) {
                 menu::sync_app_menus(self, cx);
@@ -374,14 +428,15 @@ impl WorkbenchState {
                 }
             }
         }
-        self.sync_dock_layout_slice(cx);
+        self.sync_canvas_layout_slice(cx);
         cx.notify();
     }
 
     pub(crate) fn sync_quit_guard(&self, cx: &App) {
         let active = self.has_dirty_tabs(cx)
             || self.active_ai_runs > 0
-            || !self.active_long_tasks.is_empty();
+            || self.tab_runtime.quit_guard_job_count(Instant::now()) > 0
+            || self.active_transcode_summary().is_some();
         let _ = self.app.set_quit_guard(active);
     }
 

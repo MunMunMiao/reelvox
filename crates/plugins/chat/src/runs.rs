@@ -1,6 +1,13 @@
 //! Prompt submission, run launch and teardown, stop, and the follow-up queue.
 
+use std::sync::Mutex;
+
+use rv_plugin_api::{KeepAliveId, KeepAliveKind};
+use tokio::task::AbortHandle;
+
 use super::*;
+
+pub(super) const CHAT_STREAM_KEEP_ALIVE_TTL: Duration = Duration::from_secs(60);
 
 pub(super) enum StreamNote {
     ConversationCreated(ConversationSummary),
@@ -17,6 +24,14 @@ pub struct LocalRun {
     pub(super) token: u64,
     pub stream_id: Option<String>,
     pub(super) stop_requested: Arc<AtomicBool>,
+    stream_id_slot: Arc<Mutex<Option<String>>>,
+    worker: AbortHandle,
+    pub(super) keep_alive: Option<KeepAliveId>,
+    task_id: Option<u64>,
+    #[cfg_attr(
+        not(feature = "test-support"),
+        expect(dead_code, reason = "Inspected by chat integration tests")
+    )]
     pub prompt: String,
     pub(super) submitted_draft: Option<String>,
 }
@@ -24,6 +39,29 @@ pub struct LocalRun {
 impl std::fmt::Debug for LocalRun {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.debug_struct("LocalRun").finish_non_exhaustive()
+    }
+}
+
+fn request_stop(app: &AppService, stop: &AtomicBool, stream_id: &Mutex<Option<String>>) {
+    stop.store(true, Ordering::Relaxed);
+    let id = stream_id
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    if let Some(id) = id {
+        app.cancel_agent_stream(&id);
+    }
+}
+
+impl LocalRun {
+    fn release(&self, host: &PluginHost, cx: &mut App) {
+        let services = host.services();
+        if let Some(task) = self.task_id {
+            services.unregister_tab_task(task, cx);
+        }
+        if let Some(lease) = self.keep_alive {
+            services.release_keep_alive(lease, cx);
+        }
     }
 }
 
@@ -152,23 +190,27 @@ impl ChatView {
         self.run_generation += 1;
         let token = self.run_generation;
         let stop_requested = Arc::new(AtomicBool::new(false));
-        let previous = self.local_runs.insert(
-            conversation_id,
-            LocalRun {
-                token,
-                stream_id: None,
-                stop_requested: stop_requested.clone(),
-                prompt,
-                submitted_draft,
-            },
-        );
-        debug_assert!(previous.is_none());
+        let stream_id_slot = Arc::new(Mutex::new(None));
         let app = self.app();
+        let services = self.host.services();
+        let keep_alive = self.host.tab_id().map(|tab| {
+            services.acquire_keep_alive(
+                tab,
+                KeepAliveKind::BackgroundWork,
+                CHAT_STREAM_KEEP_ALIVE_TTL,
+                cx,
+            )
+        });
+        let worker_stop = stop_requested.clone();
+        let worker_stream_id = stream_id_slot.clone();
+        let worker_app = app.clone();
         let (tx, rx) = futures::channel::mpsc::unbounded();
         let title = (!self.tab_title.trim().is_empty()).then(|| self.tab_title.clone());
         #[cfg(any(test, feature = "test-support"))]
         let start_gate = self.start_gate.take();
-        self.host.services().tokio(cx).spawn(async move {
+        let worker = services.tokio(cx).spawn(async move {
+            let app = worker_app;
+            let stop_requested = worker_stop;
             if create {
                 let input = CreateConversationInput {
                     provider_id: params.provider_id.expect("composer provider"),
@@ -195,6 +237,8 @@ impl ChatView {
             }
             match app.start_agent_stream_with_channel(params) {
                 Ok((id, mut events)) => {
+                    *worker_stream_id.lock().unwrap_or_else(|error| error.into_inner()) =
+                        Some(id.clone());
                     if stop_requested.load(Ordering::Relaxed) {
                         app.cancel_agent_stream(&id);
                     }
@@ -215,6 +259,33 @@ impl ChatView {
                 }
             }
         });
+        let abort = worker.abort_handle();
+        let task_id = self.host.tab_id().map(|tab| {
+            let stop = stop_requested.clone();
+            let stream_id = stream_id_slot.clone();
+            services.register_tab_task(
+                tab,
+                abort.clone(),
+                Some(Box::new(move || request_stop(&app, &stop, &stream_id))),
+                keep_alive,
+                cx,
+            )
+        });
+        let previous = self.local_runs.insert(
+            conversation_id,
+            LocalRun {
+                token,
+                stream_id: None,
+                stop_requested,
+                stream_id_slot,
+                worker: abort,
+                keep_alive,
+                task_id,
+                prompt,
+                submitted_draft,
+            },
+        );
+        debug_assert!(previous.is_none());
         self.watch_stream(conversation_id, token, rx, cx);
         cx.notify();
     }
@@ -246,14 +317,31 @@ impl ChatView {
         .detach();
     }
 
+    pub(super) fn release_local_run(&mut self, conversation_id: Option<i64>, cx: &mut App) {
+        if let Some(run) = self.local_runs.remove(&conversation_id) {
+            run.release(&self.host, cx);
+        }
+    }
+
+    pub(super) fn cancel_local_runs(&mut self, cx: &mut App) {
+        for (_, run) in self.local_runs.drain() {
+            request_stop(&self.app, &run.stop_requested, &run.stream_id_slot);
+            run.worker.abort();
+            run.release(&self.host, cx);
+        }
+    }
+
     pub(super) fn finish_stream(
         &mut self,
         conversation_id: Option<i64>,
         error: Option<rv_core::RpcErrorPayload>,
         cx: &mut Context<Self>,
     ) {
+        if self.chat.conversation_id != conversation_id {
+            return;
+        }
         let locale = self.locale(cx);
-        let view = self.conversation_view(conversation_id);
+        let view = &mut self.conversation;
         view.reducer.apply_end(error.as_ref());
         let outcome = view.reducer.outcome.unwrap_or(RunOutcome::Failed);
         view.outcome = Some(outcome);
@@ -299,7 +387,7 @@ impl ChatView {
         view.queue_ready = outcome == RunOutcome::Success;
         view.checkpoint_pending = conversation_id.is_some();
         self.running = self.app().agent_status().running_conversation_ids;
-        self.sync_transcript_scroller_for(conversation_id, false, cx);
+        self.sync_active_transcript_scroller(false, cx);
         if let Some(id) = conversation_id {
             self.reload_messages_for(id, false, cx);
         }
@@ -337,10 +425,7 @@ impl ChatView {
         }
         let app = self.app();
         if let Some(run) = self.local_runs.get(&self.chat.conversation_id) {
-            run.stop_requested.store(true, Ordering::Relaxed);
-            if let Some(id) = &run.stream_id {
-                app.cancel_agent_stream(id);
-            }
+            request_stop(&app, &run.stop_requested, &run.stream_id_slot);
         } else if let Some(conversation_id) = self.chat.conversation_id {
             app.agent_cancel(&ConversationIdParams { conversation_id });
         }

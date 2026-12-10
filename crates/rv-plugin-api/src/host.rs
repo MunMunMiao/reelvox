@@ -1,19 +1,43 @@
 use std::fmt;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui_kit::{App, Entity, EventEmitter, Pixels, RenderImage, SharedString, Size, Window};
-use rv_app::AppService;
-use rv_core::{DockZoneId, Locale, TabRecord, WorklistSummary};
+use rv_app::{AppService, PlayerStatus};
+use rv_core::{Locale, TabRecord, WorklistSummary};
 use rv_ui_kit::{components::ToastTone, theme::MonoTheme};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use tokio::runtime::Handle;
+use tokio::task::AbortHandle;
 
 use crate::state::try_encode_state;
-use crate::{Invocation, decode_state};
+use crate::{Invocation, MenuContext, ResolvedTrackMenuItem, decode_state};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TabVisibility {
+    Visible,
+    Hidden,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct KeepAliveId(pub u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeepAliveKind {
+    /// Prevents auto-discard while background work is active. Tab close cancels the work.
+    BackgroundWork,
+    /// Guards app quit and requires confirmation before tab close cancels the job.
+    CriticalJob,
+    /// Guards app quit while a disk write commits, even after the tab closes.
+    AtomicWrite,
+}
+
+pub const DEFAULT_KEEP_ALIVE_TTL: Duration = Duration::from_secs(30);
+pub const DEFAULT_KEEP_ALIVE_HEARTBEAT: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct NowPlaying {
     pub track_id: i64,
     /// May be empty while loading or for untitled tracks. Plugins choose their own fallback.
@@ -23,16 +47,46 @@ pub struct NowPlaying {
     pub cover_hash: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlayerSnapshot {
+    pub status: PlayerStatus,
+    pub track: Option<NowPlaying>,
+    pub current_time: f64,
+    pub duration: f64,
+    /// False while a transport command is still pending on the audio thread.
+    pub committed: bool,
+}
+
+impl PlayerSnapshot {
+    pub fn track_id(&self) -> Option<i64> {
+        self.track.as_ref().map(|track| track.track_id)
+    }
+}
+
+impl Default for PlayerSnapshot {
+    fn default() -> Self {
+        Self {
+            status: PlayerStatus::Idle,
+            track: None,
+            current_time: 0.0,
+            duration: 0.0,
+            committed: true,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum HostEvent {
-    PlayerChanged {
-        now_playing: Option<NowPlaying>,
-    },
+    PlayerChanged(PlayerSnapshot),
     SelectionChanged,
     AiCatalogChanged,
     McpStatusChanged,
     AgentStatus {
         running_conversation_ids: Vec<i64>,
+    },
+    LocateRequested {
+        track_id: i64,
+        worklist_id: Option<i64>,
     },
     LocateFinished {
         track_id: i64,
@@ -45,7 +99,22 @@ pub enum HostEvent {
         revision: u64,
     },
     CoversChanged,
+    TranscodeQueueChanged,
+    SearchQueryChanged,
+    MenuAction(rv_core::MenuAction),
     TabStateChanged {
+        tab_id: SharedString,
+    },
+    TabVisibilityChanged {
+        tab_id: SharedString,
+        visibility: TabVisibility,
+    },
+    TabKeepAliveExpired {
+        tab_id: SharedString,
+        id: KeepAliveId,
+    },
+    /// The host unloaded a hidden view while retaining its tab record.
+    TabDiscarded {
         tab_id: SharedString,
     },
     TabClosed {
@@ -62,14 +131,6 @@ pub enum HostEvent {
 pub struct HostEventBus;
 
 impl EventEmitter<HostEvent> for HostEventBus {}
-
-#[derive(Debug)]
-pub struct NewTab {
-    pub title: Option<String>,
-    pub state: Value,
-    /// With no override, use the command's originating group or the active group in the default zone.
-    pub zone: Option<DockZoneId>,
-}
 
 #[derive(Debug)]
 pub enum CoverLoad {
@@ -116,16 +177,33 @@ pub trait HostServices {
         title: Option<String>,
         cx: &mut App,
     );
-    fn tab_is_popped_out(&self, tab_id: &str, cx: &App) -> bool;
     fn set_tab_title(&self, tab_id: &str, title: Option<String>, cx: &mut App);
     /// Unsaved data held outside tab records changed: recheck the quit guard and repaint.
     fn drafts_changed(&self, cx: &mut App);
-    fn tabs_of(&self, plugin: &str, cx: &App) -> Vec<TabRecord>;
-    fn open_tab(&self, plugin: &'static str, tab: NewTab, cx: &mut App) -> SharedString;
-    fn focus_tab(&self, tab_id: &str, cx: &mut App);
+    fn has_running_tab(&self, entry_id: &str, run_id: &str, cx: &App) -> bool;
+    fn rebind_tab_run_id(&self, tab_id: &str, new_run_id: String, cx: &mut App) -> bool;
+    fn launch_default(&self, entry_id: &'static str, cx: &mut App);
     fn close_tab(&self, tab_id: &str, cx: &mut App);
-    fn begin_long_task(&self, tab_id: &str, cx: &mut App);
-    fn end_long_task(&self, tab_id: &str, cx: &mut App);
+    fn tab_visibility(&self, tab_id: &str, cx: &App) -> TabVisibility;
+    fn acquire_keep_alive(
+        &self,
+        tab_id: &str,
+        kind: KeepAliveKind,
+        ttl: Duration,
+        cx: &mut App,
+    ) -> KeepAliveId;
+    /// Returns false when the lease has expired or already been released.
+    fn renew_keep_alive(&self, id: KeepAliveId, ttl: Duration, cx: &mut App) -> bool;
+    fn release_keep_alive(&self, id: KeepAliveId, cx: &mut App);
+    fn register_tab_task(
+        &self,
+        tab_id: &str,
+        abort: AbortHandle,
+        cancel: Option<Box<dyn FnOnce() + Send>>,
+        keep_alive: Option<KeepAliveId>,
+        cx: &mut App,
+    ) -> u64;
+    fn unregister_tab_task(&self, task_id: u64, cx: &mut App);
     fn worklists(&self, cx: &App) -> Vec<WorklistSummary>;
     fn active_worklist_id(&self, cx: &App) -> Option<i64>;
     fn selected_track_ids(&self, cx: &App) -> Arc<[i64]>;
@@ -142,7 +220,7 @@ pub trait HostServices {
     fn open_settings_page(&self, plugin: &'static str, page: &'static str, cx: &mut App);
     fn bump_ai_catalog(&self, cx: &mut App);
     fn native_dialogs_enabled(&self, cx: &App) -> bool;
-    fn now_playing(&self, cx: &App) -> Option<NowPlaying>;
+    fn player(&self, cx: &App) -> PlayerSnapshot;
     /// Auditions `track_id` at `seconds`: seeks the loaded current track and guarantees
     /// playback, or loads the track directly at the offset.
     fn seek_or_play_track(&self, track_id: i64, seconds: f64, cx: &mut App);
@@ -154,6 +232,19 @@ pub trait HostServices {
         cx: &mut App,
     );
     fn push_toast(&self, message: String, tone: ToastTone, cx: &mut App);
+    fn track_menu_items(&self, ctx: &MenuContext, cx: &App) -> Vec<ResolvedTrackMenuItem>;
+    fn set_selection(
+        &self,
+        worklist_id: Option<i64>,
+        selected_ids: Arc<[i64]>,
+        active_id: Option<i64>,
+        cx: &mut App,
+    );
+    fn search_query(&self, cx: &App) -> Option<SharedString>;
+    fn set_search_query(&self, _query: Option<SharedString>, _cx: &mut App) {}
+    fn report_locate_result(&self, _track_id: i64, _found: bool, _cx: &mut App) {}
+    fn open_import_files_dialog(&self, _worklist_id: Option<i64>, _cx: &mut App) {}
+    fn open_import_folder_dialog(&self, _worklist_id: Option<i64>, _cx: &mut App) {}
 }
 
 /// A plugin's access to the host, optionally scoped to an existing tab.
@@ -203,18 +294,28 @@ impl PluginHost {
         }
     }
 
-    /// Return the ID of the first tab whose decoded state satisfies `matches`.
-    pub fn find_tab<T: DeserializeOwned + Default>(
-        &self,
-        plugin: &str,
-        cx: &App,
-        matches: impl Fn(&T) -> bool,
-    ) -> Option<SharedString> {
+    /// Read the current tab's plugin-assigned runtime ID, if scoped to an existing tab.
+    pub fn run_id(&self, cx: &App) -> Option<String> {
+        self.tab_id
+            .as_deref()
+            .and_then(|tab_id| self.services.tab(tab_id, cx))
+            .map(|tab| tab.run_id)
+    }
+
+    /// Update the current tab's dynamic title (falling back to the localized entry name when `None`).
+    pub fn set_title(&self, title: Option<String>, cx: &mut App) {
+        if let Some(tab_id) = self.tab_id.as_deref() {
+            self.services.set_tab_title(tab_id, title, cx);
+        }
+    }
+
+    /// Promote or rebind the current tab's `run_id` in place without remounting its view.
+    pub fn rebind_run_id(&self, new_run_id: impl Into<String>, cx: &mut App) -> bool {
+        let Some(tab_id) = self.tab_id.as_deref() else {
+            return false;
+        };
         self.services
-            .tabs_of(plugin, cx)
-            .into_iter()
-            .find(|tab| matches(&decode_state::<T>(&tab.state)))
-            .map(|tab| tab.id.into())
+            .rebind_tab_run_id(tab_id, new_run_id.into(), cx)
     }
 
     pub fn t(&self, key: &str, cx: &App) -> String {

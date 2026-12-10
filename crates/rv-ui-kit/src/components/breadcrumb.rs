@@ -68,6 +68,10 @@ impl Crumb {
 }
 
 /// Breadcrumb trail. See the [module docs](self).
+///
+/// `gpui_kit 0.11.0`'s `Breadcrumb` rewrites item ids to their index and renders every
+/// ancestor as a clickable `div` with no focus handle, so the trail could not keep stable
+/// ids or reach ancestors with Tab; `MonoBreadcrumb` keeps both.
 #[derive(Debug, IntoElement)]
 pub struct MonoBreadcrumb {
     id: SharedString,
@@ -132,21 +136,27 @@ impl RenderOnce for MonoBreadcrumb {
                 .aria_label(crumb.label.clone())
                 .child(crumb.label.clone().test_text(crumb.label.clone()));
             children.push(match crumb.on_click {
-                Some(on_click) => MonoButton::bare(crumb.id)
-                    .focus_ring()
-                    .build_base(&theme)
-                    .accessibility_label(crumb.label)
-                    .px_1p5()
-                    .h(metrics::CONTROL_H_SM)
-                    .flex()
-                    .items_center()
-                    .rounded(px(theme.radius_sm))
-                    .text_size(metrics::FONT_SIZE_MD)
-                    .text_color(theme.fg_2)
-                    .hover(move |style| style.bg(theme.bg_hover).text_color(theme.fg))
-                    .on_click(move |_, window, cx| on_click(window, cx))
-                    .child(item)
-                    .into_any_element(),
+                Some(on_click) => {
+                    let focus_ring = crate::elevation::focus_ring_shadows(&theme, theme.bg);
+                    MonoButton::bare(crumb.id)
+                        .focus_ring()
+                        .build_base(&theme)
+                        .accessibility_label(crumb.label)
+                        .px_1p5()
+                        .h(metrics::CONTROL_H_SM)
+                        .flex()
+                        .items_center()
+                        .rounded(metrics::RADIUS_SM)
+                        .text_size(metrics::FONT_SIZE_MD)
+                        .text_color(theme.fg_2)
+                        .hover(move |style| style.bg(theme.bg_hover).text_color(theme.fg))
+                        .focus_visible(move |style| {
+                            style.border_color(theme.focus).shadow(focus_ring)
+                        })
+                        .on_click(move |_, window, cx| on_click(window, cx))
+                        .child(item)
+                        .into_any_element()
+                }
                 None => div()
                     .id(crumb.id)
                     .test_support()
@@ -181,7 +191,7 @@ mod tests {
     use gpui_kit::base::test_support::texts;
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{AnyWindowHandle, Context, Render, Role, TestAppContext, size};
-    use rv_core::{Locale, ThemePreference};
+    use rv_core::{ColorThemeId, Locale, ThemePreference, UiFontSize};
     use std::cell::Cell;
 
     struct CrumbHarness {
@@ -204,28 +214,25 @@ mod tests {
 
     fn open(cx: &mut TestAppContext, locale: Locale) -> (AnyWindowHandle, Rc<Cell<usize>>) {
         let clicks = Rc::new(Cell::new(0));
-        let theme = MonoTheme::resolve(ThemePreference::Light, false);
-        let (window, _) = cx.update(|cx| {
+        let theme = MonoTheme::resolve(ColorThemeId::StudioStone, ThemePreference::Light, false);
+        cx.update(|cx| {
             gpui_kit::init(cx);
-            apply_theme_to_gpui(ThemePreference::Light, locale, false, cx);
-            gpui_kit::open_window(
-                gpui_kit::WindowOptions {
-                    window_bounds: Some(gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds::new(
-                        gpui_kit::Point::default(),
-                        size(px(360.), px(120.)),
-                    ))),
-                    ..Default::default()
-                },
+            apply_theme_to_gpui(
+                ColorThemeId::StudioStone,
+                ThemePreference::Light,
+                locale,
+                false,
+                UiFontSize::Default,
                 cx,
-                |_, cx| {
-                    cx.new(|_| CrumbHarness {
-                        clicks: Rc::clone(&clicks),
-                        theme,
-                    })
-                },
-            )
-            .expect("open breadcrumb window")
+            );
         });
+        let (window, _) =
+            crate::test_support::open_test_window(cx, Some(size(px(360.), px(120.))), |_, cx| {
+                cx.new(|_| CrumbHarness {
+                    clicks: Rc::clone(&clicks),
+                    theme,
+                })
+            });
         (window, clicks)
     }
 

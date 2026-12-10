@@ -10,7 +10,7 @@ use gpui_kit::{
 };
 use rv_media::lyrics::LrcLine;
 use rv_plugin_api::PluginHost;
-use rv_ui_kit::components::{MonoButton, MonoButtonSize, MonoButtonVariant};
+use rv_ui_kit::components::{MonoButton, MonoButtonSize, MonoButtonVariant, SurfaceCard};
 use rv_ui_kit::theme::{MonoTheme, metrics};
 
 /// Callbacks the workbench invokes; all mutate the owning view.
@@ -156,9 +156,8 @@ pub(crate) fn render_tap_editor(
     };
 
     let key_handlers = handlers.clone_for_keys();
-    let list = div()
+    let list = SurfaceCard::recessed(*theme)
         .id("lyrics-tap-list")
-        .test_support()
         .track_focus(tap_focus)
         .key_context("lyrics-tap")
         .flex_1()
@@ -167,9 +166,8 @@ pub(crate) fn render_tap_editor(
         .flex()
         .flex_col()
         .gap(metrics::SPACE_1)
-        .rounded(gpui_kit::px(theme.radius_sm))
-        .border_1()
-        .border_color(if focused { theme.focus } else { theme.border })
+        .rounded(metrics::RADIUS_SM)
+        .when(focused, |card| card.border_override(theme.focus))
         .p(metrics::SPACE_2)
         .on_key_down(move |event: &KeyDownEvent, window, cx| {
             let key = event.keystroke.key.as_str();
@@ -208,7 +206,8 @@ pub(crate) fn render_tap_editor(
                 .gap(metrics::SPACE_8)
                 .px(metrics::SPACE_6)
                 .py(metrics::SPACE_2)
-                .rounded(gpui_kit::px(theme.radius_sm))
+                .rounded(metrics::RADIUS_SM)
+                .cursor_pointer()
                 .when(selected, |row| row.bg(theme.bg_sel))
                 .on_click(move |_, window, cx| select(index, window, cx))
                 .child(

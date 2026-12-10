@@ -5,16 +5,32 @@ use super::message_list::AssistantBits;
 use super::message_parts::format_tokens_per_second;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{LogicalStyledExt, SelectableText, TestSupportExt, TestTextExt};
+use gpui_kit::component::Disableable as _;
 use gpui_kit::component::bubble::{Bubble, BubbleContent, BubbleVariant};
 use gpui_kit::component::message::MessageAlignment;
-use gpui_kit::component::{Disableable as _, Sizable as _, clipboard::Clipboard};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, Entity, IntoElement, SharedString, div, px};
 use rv_ui_kit::components::{
-    AlertBanner, AlertTone, MonoButton, MonoButtonSize, MonoButtonVariant,
+    AlertBanner, AlertTone, MonoButton, MonoButtonSize, MonoButtonVariant, MonoClipboard,
+    RevealActions,
 };
 use rv_ui_kit::theme::metrics;
 use rv_ui_kit::theme::{mono_font_family, tabular_font_features};
+
+/// Feeds one message's pointer-hover flag into the keyed state its action bar reads.
+pub(super) fn track_actions_hover(
+    hover: Entity<bool>,
+) -> impl Fn(&bool, &mut gpui_kit::Window, &mut gpui_kit::App) + 'static {
+    move |hovered, _, cx| {
+        let next = *hovered;
+        hover.update(cx, |value, cx| {
+            if *value != next {
+                *value = next;
+                cx.notify();
+            }
+        });
+    }
+}
 
 pub(super) fn user_bubble(
     pane_entity: &Entity<ChatView>,
@@ -35,7 +51,12 @@ pub(super) fn user_bubble(
         };
         (theme, copied, copy_label)
     };
-    let user_group = SharedString::from(format!("chat-user-group-{index}"));
+    let actions_hover = window.use_keyed_state(
+        SharedString::from(format!("chat-user-actions-hover-{index}")),
+        cx,
+        |_, _| false,
+    );
+    let actions_hovered = *actions_hover.read(cx);
     let actions_focus = window
         .use_keyed_state(
             SharedString::from(format!("chat-user-actions-focus-{index}")),
@@ -53,7 +74,7 @@ pub(super) fn user_bubble(
         .child(
             div()
                 .id(SharedString::from(format!("agent-message-user-{index}")))
-                .group(user_group.clone())
+                .on_hover(track_actions_hover(actions_hover))
                 .test_support()
                 .w_full()
                 .aria_label(content_owned.clone())
@@ -67,7 +88,7 @@ pub(super) fn user_bubble(
                         .max_w(gpui_kit::relative(0.84))
                         .content(
                             BubbleContent::new()
-                                .rounded(px(theme.radius_lg))
+                                .rounded(metrics::RADIUS_LG)
                                 .border_0()
                                 .px(metrics::SPACE_16)
                                 .py(metrics::SPACE_12)
@@ -94,29 +115,28 @@ pub(super) fn user_bubble(
                         ),
                 )
                 .child(
-                    div()
-                        .id(SharedString::from(format!("chat-user-actions-{index}")))
-                        .test_support()
-                        .track_focus(&actions_focus)
-                        .flex_row_dir(cx)
-                        .justify_flex_end()
-                        .opacity(if copied || actions_focused { 1.0 } else { 0.0 })
-                        .group_hover(user_group, |style| style.opacity(1.0))
-                        .child(
-                            Clipboard::new(SharedString::from(format!("chat-copy-user-{index}")))
-                                .small()
-                                .value(content_owned)
-                                .accessibility_label(copy_label.clone())
-                                .tooltip(copy_label)
-                                .on_copied({
-                                    let entity = pane_entity.clone();
-                                    move |_, _, cx| {
-                                        entity.update(cx, |pane, cx| {
-                                            pane.note_user_copied(&copy_id, cx)
-                                        })
-                                    }
-                                }),
-                        ),
+                    RevealActions::new(
+                        SharedString::from(format!("chat-user-actions-{index}")),
+                        actions_hovered,
+                    )
+                    .immediate(copied || actions_focused)
+                    .track_focus(&actions_focus)
+                    .justify_flex_end()
+                    .child(
+                        MonoClipboard::new(
+                            SharedString::from(format!("chat-copy-user-{index}")),
+                            theme,
+                        )
+                        .value(content_owned)
+                        .accessibility_label(copy_label.clone())
+                        .tooltip(copy_label)
+                        .on_copied({
+                            let entity = pane_entity.clone();
+                            move |_, _, cx| {
+                                entity.update(cx, |pane, cx| pane.note_user_copied(&copy_id, cx))
+                            }
+                        }),
+                    ),
                 ),
         )
         .into_any_element()
@@ -125,7 +145,6 @@ pub(super) fn user_bubble(
 pub(super) fn assistant_footer(
     pane_entity: &Entity<ChatView>,
     message: AssistantBits<'_>,
-    assistant_group: SharedString,
     window: &mut gpui_kit::Window,
     cx: &mut App,
 ) -> AnyElement {
@@ -139,6 +158,12 @@ pub(super) fn assistant_footer(
         ..
     } = message;
     let message_id = id.to_owned();
+    let actions_hover = window.use_keyed_state(
+        SharedString::from(format!("chat-reply-actions-hover-{id}")),
+        cx,
+        |_, _| false,
+    );
+    let actions_hovered = *actions_hover.read(cx);
     let actions_focus = window
         .use_keyed_state(
             SharedString::from(format!("chat-reply-actions-focus-{id}")),
@@ -165,20 +190,18 @@ pub(super) fn assistant_footer(
         .justify_between()
         .gap_2();
     if !plain_text.is_empty() || is_last {
-        let mut actions = div()
-            .id(SharedString::from(format!("chat-reply-actions-{id}")))
-            .test_support()
-            .track_focus(&actions_focus)
-            .flex_row_dir(cx)
-            .items_center()
-            .gap_2()
-            .opacity(if copied || actions_focused { 1.0 } else { 0.0 })
-            .group_hover(assistant_group, |style| style.opacity(1.0));
+        let mut actions = RevealActions::new(
+            SharedString::from(format!("chat-reply-actions-{id}")),
+            actions_hovered,
+        )
+        .immediate(copied || actions_focused)
+        .track_focus(&actions_focus)
+        .items_center()
+        .gap_2();
         if !plain_text.is_empty() {
             let entity = pane_entity.clone();
             actions = actions.child(
-                Clipboard::new(SharedString::from(format!("chat-copy-reply-{id}")))
-                    .small()
+                MonoClipboard::new(SharedString::from(format!("chat-copy-reply-{id}")), theme)
                     .value(plain_text)
                     .accessibility_label(copy_label.clone())
                     .tooltip(copy_label)
@@ -198,9 +221,6 @@ pub(super) fn assistant_footer(
                 .variant(MonoButtonVariant::Ghost)
                 .size(MonoButtonSize::Xs)
                 .build(&theme, cx)
-                // Match Clipboard::small() height (1.5rem = 19.5px at 13px rem).
-                .h_6()
-                .w_6()
                 .disabled(pane.is_streaming())
                 .on_click(move |_, _, cx| retry_view.update(cx, |pane, cx| pane.retry_last(cx))),
             );
@@ -303,8 +323,7 @@ pub(super) fn error_banner(
                 }),
             )
             .child(
-                Clipboard::new("chat-error-copy")
-                    .small()
+                MonoClipboard::new("chat-error-copy", theme)
                     .value(error.details.clone())
                     .label(if pane.error_copied {
                         pane.t(cx, "agent.errorRow.copied")

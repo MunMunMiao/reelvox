@@ -2,10 +2,12 @@
   "$schema": "https://inlang.com/schema/inlang-message-format",
   "coverViewer.command.open": "표지 뷰어 열기",
   "coverViewer.empty": "표지 이미지 없음",
+  "coverViewer.live.name": "실시간 표지",
   "coverViewer.loading": "표지 불러오는 중…",
   "coverViewer.menu.view": "표지 보기",
   "coverViewer.name": "표지 뷰어",
   "coverViewer.tab.count": "트랙 {count}개",
   "coverViewer.tab.following": "♪ 표지",
+  "coverViewer.track.name": "표지 뷰어",
   "coverViewer.untitled": "제목 없음"
 }

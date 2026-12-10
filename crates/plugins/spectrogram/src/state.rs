@@ -15,7 +15,7 @@ use rv_ui_kit::components::PlotRect;
 use serde::{Deserialize, Serialize};
 
 /// Largest number of tracks one comparison tab holds.
-pub(crate) const MAX_COMPARE_TRACKS: usize = 6;
+pub const MAX_COMPARE_TRACKS: usize = 6;
 /// Maximum time-axis magnification.
 pub(crate) const MAX_TIME_ZOOM: f32 = 16.0;
 /// Maximum frequency-axis magnification.
@@ -105,22 +105,20 @@ impl SpectrogramConfig {
     }
 }
 
-/// Persisted state of one spectrogram tab.
+/// Persisted state of the live playback-following spectrogram tab (`"spectrogram.live"`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
-pub struct SpectrogramTabState {
-    /// Follow the player's current track.
-    pub follow: bool,
-    /// Fixed track set for a pinned analysis tab.
-    pub track_ids: Vec<i64>,
+pub struct LiveSpectrogramState {
     pub config: SpectrogramConfig,
 }
 
-impl SpectrogramTabState {
-    /// Restores every display/analysis knob, keeping the tab's subject (`follow` / `track_ids`).
-    pub(crate) fn reset_config(&mut self) {
-        self.config = SpectrogramConfig::default();
-    }
+/// Persisted state of a track-bound spectrogram inspection or comparison tab (`"spectrogram.track"`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct TrackSpectrogramState {
+    /// Fixed track set for a pinned analysis tab.
+    pub track_ids: Vec<i64>,
+    pub config: SpectrogramConfig,
 }
 
 /// Runtime zoom/pan window over the full-track texture.
@@ -360,41 +358,32 @@ mod tests {
         assert!(config.show_grid && config.show_cutoff_guides && config.show_diagnostics);
         assert!(!config.cap_24khz);
 
-        let state = SpectrogramTabState {
-            follow: true,
+        let live = LiveSpectrogramState { config };
+        let live_json = serde_json::to_string(&live).expect("serialize live state");
+        assert!(!live_json.contains("\"follow\""));
+        assert!(live_json.contains("\"compareLayout\":\"stack\""));
+        assert!(live_json.contains("\"floorDb\":-120"));
+        assert!(live_json.contains("\"cap24khz\":false"));
+        let parsed_live: LiveSpectrogramState =
+            serde_json::from_str(&live_json).expect("deserialize live state");
+        assert_eq!(parsed_live, live);
+
+        let track = TrackSpectrogramState {
             track_ids: vec![7, 9],
             config,
         };
-        let json = serde_json::to_string(&state).expect("serialize tab state");
-        assert!(json.contains("\"compareLayout\":\"stack\""));
-        assert!(json.contains("\"floorDb\":-120"));
-        assert!(json.contains("\"cap24khz\":false"));
-        let parsed: SpectrogramTabState =
-            serde_json::from_str(&json).expect("deserialize tab state");
-        assert_eq!(parsed, state);
+        let track_json = serde_json::to_string(&track).expect("serialize track state");
+        assert!(!track_json.contains("\"follow\""));
+        assert!(track_json.contains("\"trackIds\":[7,9]"));
+        let parsed_track: TrackSpectrogramState =
+            serde_json::from_str(&track_json).expect("deserialize track state");
+        assert_eq!(parsed_track, track);
 
         // Missing fields fall back to defaults (`#[serde(default)]`).
-        let parsed: SpectrogramTabState =
-            serde_json::from_str("{\"follow\":true}").expect("deserialize partial state");
-        assert!(parsed.follow);
+        let parsed: TrackSpectrogramState =
+            serde_json::from_str("{\"trackIds\":[4]}").expect("deserialize partial state");
+        assert_eq!(parsed.track_ids, vec![4]);
         assert_eq!(parsed.config, SpectrogramConfig::default());
-    }
-
-    #[test]
-    fn reset_config_preserves_subject() {
-        let mut state = SpectrogramTabState {
-            follow: true,
-            track_ids: vec![3, 4, 5],
-            config: SpectrogramConfig {
-                palette: SpectrogramPaletteChoice::Magma,
-                fft_size: 8192,
-                ..SpectrogramConfig::default()
-            },
-        };
-        state.reset_config();
-        assert!(state.follow);
-        assert_eq!(state.track_ids, vec![3, 4, 5]);
-        assert_eq!(state.config, SpectrogramConfig::default());
     }
 
     #[test]

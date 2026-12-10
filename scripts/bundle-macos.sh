@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Assemble a macOS Reelvox.app bundle (used both locally and by .github/workflows/bundle.yml)
 # with icon, Cargo.toml version metadata, bundled skills, optional or required FFmpeg sidecars,
-# and TagLib/CC0/FFmpeg license and source-offer resources.
+# and Reelvox MIT, TagLib, and FFmpeg license and source-offer resources.
 
 set -euo pipefail
 
@@ -162,13 +162,14 @@ if [ -d "$REPO_ROOT/assets/skills" ]; then
   cp -R "$REPO_ROOT/assets/skills" "$APP_DIR/Contents/Resources/skills"
 fi
 
-# Stage only licenses/taglib/ (never licenses/check-bundle-resources.py), CC0 notices,
+# Stage only licenses/taglib/ (never licenses/check-bundle-resources.py), Reelvox's MIT LICENSE,
 # and FFmpeg sidecar build/source-offer materials.
 cp -R "$REPO_ROOT/licenses/taglib" "$APP_DIR/Contents/Resources/licenses/taglib"
-cp "$REPO_ROOT/CC0-1.0.txt" "$REPO_ROOT/PUBLIC-DOMAIN.md" "$APP_DIR/Contents/Resources/"
+cp "$REPO_ROOT/LICENSE" "$APP_DIR/Contents/Resources/"
 cp \
-  "$REPO_ROOT/scripts/build-ffmpeg/build.sh" \
+  "$REPO_ROOT/scripts/build-ffmpeg/build-macos.sh" \
   "$REPO_ROOT/scripts/build-ffmpeg/build-windows.sh" \
+  "$REPO_ROOT/scripts/build-ffmpeg/build-linux.sh" \
   "$REPO_ROOT/scripts/build-ffmpeg/versions.env" \
   "$REPO_ROOT/scripts/build-ffmpeg/components.env" \
   "$APP_DIR/Contents/Resources/scripts/build-ffmpeg/"

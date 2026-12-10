@@ -34,8 +34,8 @@ default-members = [
 
 [workspace.package]
 edition = "2024"
-# Private workspace: never published to crates.io. Required for cargo-deny to treat
-# these crates as private rather than unlicensed.
+license = "MIT"
+# Internal desktop workspace: keep `publish = false` so crates are never published to crates.io accidentally.
 publish = false
 version = "0.1.0"
 # Declare the version supported today; lowering it requires measurement with `cargo msrv`.
@@ -55,18 +55,20 @@ rv-ui-kit = { path = "crates/rv-ui-kit", version = "=0.1.0" }
 rv-plugin-api = { path = "crates/rv-plugin-api", version = "=0.1.0" }
 rv-plugin-chat = { path = "crates/plugins/chat", version = "=0.1.0" }
 rv-plugin-cover-viewer = { path = "crates/plugins/cover-viewer", version = "=0.1.0" }
+rv-plugin-library = { path = "crates/plugins/library", version = "=0.1.0" }
 rv-plugin-lyrics = { path = "crates/plugins/lyrics", version = "=0.1.0" }
 rv-plugin-oscilloscope = { path = "crates/plugins/oscilloscope", version = "=0.1.0" }
 rv-plugin-peak-meter = { path = "crates/plugins/peak-meter", version = "=0.1.0" }
+rv-plugin-player = { path = "crates/plugins/player", version = "=0.1.0" }
 rv-plugin-properties = { path = "crates/plugins/properties", version = "=0.1.0" }
 rv-plugin-spectrogram = { path = "crates/plugins/spectrogram", version = "=0.1.0" }
 rv-plugin-spectrum = { path = "crates/plugins/spectrum", version = "=0.1.0" }
 rv-plugin-transcode = { path = "crates/plugins/transcode", version = "=0.1.0" }
 
-gpui-kit = "0.11.0"
-gpui-devtools = "0.6.0"
-rig = { version = "0.47.1", default-features = false, features = ["reqwest", "agent", "derive", "rustls", "rmcp", "memory"] }
-rig-rmcp = "0.47.1"
+gpui-kit = "0.13.0"
+gpui-devtools = "0.7.0"
+rig = { version = "0.47.2", default-features = false, features = ["reqwest", "agent", "derive", "rustls", "rmcp", "memory"] }
+rig-rmcp = "0.47.2"
 rusqlite = { version = "0.43.0", features = ["bundled-full"] }
 rodio = "0.23.0"
 cpal = "0.18.2"
@@ -80,13 +82,13 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "stream"] }
-aes-gcm = "0.10"
-base64 = "0.22"
-rand = "0.9"
-sha2 = "0.10"
-blake3 = "1.8.8"
+aes-gcm = "0.11.1"
+base64 = "0.23.1"
+rand = "0.10.5"
+sha2 = "0.11.3"
+blake3 = "1.8.9"
 # Lock-free SPSC ring for the real-time audio path; already in the graph through rodio.
-rtrb = "0.3.6"
+rtrb = "0.4.1"
 chrono = "0.4"
 uuid = { version = "1", features = ["v4", "serde"] }
 regex = "1"
@@ -112,6 +114,17 @@ assert_no_alloc = { version = "1.1.2", default-features = false, features = ["wa
 debug = 0
 
 [profile.dev.package."*"]
+opt-level = 2
+
+# Keep the real-time audio callback (DSP, EQ, gain smoothing, PCM tap) fast in dev builds too.
+[profile.dev.package.rv-audio]
+opt-level = 2
+
+# Keep spectrogram palette math and 640x320 LUT heatmap rasterization fast in dev builds too.
+[profile.dev.package.rv-core]
+opt-level = 2
+
+[profile.dev.package.rv-plugin-spectrogram]
 opt-level = 2
 
 [profile.test]
@@ -167,7 +180,7 @@ panic = "deny"
 # `unsafe` lives only in rv-taglib (decision #8); every block says why it is sound.
 undocumented_unsafe_blocks = "deny"
 
-# rig 0.47.1's optional rig-sqlite crate pins rusqlite 0.32. Cargo still
+# rig 0.47.2's optional rig-sqlite crate pins rusqlite 0.32. Cargo still
 # resolves that optional edge, and its libsqlite3-sys cannot coexist with
 # rusqlite 0.43. This stand-in keeps the same package name on rusqlite 0.43.
 [patch.crates-io]

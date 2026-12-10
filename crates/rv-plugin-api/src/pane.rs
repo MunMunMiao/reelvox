@@ -10,7 +10,7 @@ use gpui_kit::{
     AnyElement, App, Context, ElementId, Entity, IntoElement, ParentElement, Pixels, SharedString,
     Styled, Subscription, UniformListScrollHandle, Window, div, px, uniform_list,
 };
-use rv_ui_kit::components::{MonoButtonSize, MonoSegmentedTab, MonoSegmentedTabs};
+use rv_ui_kit::components::{MonoButtonSize, MonoSegmentedTab, MonoSegmentedTabs, SurfaceCard};
 use rv_ui_kit::theme::{MonoTheme, metrics};
 
 use crate::PluginHost;
@@ -18,7 +18,7 @@ use crate::PluginHost;
 /// Tallest a dock-tool preview viewport grows before it scrolls.
 const PREVIEW_VIEWPORT_MAX_H: gpui_kit::Pixels = px(240.);
 /// Minimum height of a dock-tool toolbar row (a 28 px control plus 3 px above and below).
-const TOOLBAR_MIN_H: gpui_kit::Pixels = px(34.);
+const TOOLBAR_MIN_H: gpui_kit::Rems = gpui_kit::rems(34. / rv_core::REM_BASE_PX);
 
 pub fn form_grid_cols(width: f32) -> u16 {
     match width {
@@ -72,12 +72,10 @@ pub fn preview_table<const COLS: usize>(
         .aria_label(caption)
         .min_w(px(0.))
         .child(
-            div()
+            SurfaceCard::recessed(theme)
                 .flex()
                 .flex_col()
-                .border_1()
-                .rounded(px(theme.radius_sm))
-                .border_color(theme.border)
+                .rounded(metrics::RADIUS_SM)
                 .overflow_hidden()
                 .child(
                     div()
@@ -139,7 +137,7 @@ pub fn pane_shell(
         .flex()
         .flex_col()
         .min_h(px(0.))
-        .bg(theme.bg_panel)
+        .bg(theme.bg)
         .text_color(theme.fg)
         .text_size(metrics::FONT_SIZE_SM)
         .text_start(cx)
@@ -156,9 +154,9 @@ pub fn pane_shell(
                 .gap_2()
                 .px(metrics::SPACE_10)
                 .py_1()
-                .bg(theme.bg_panel)
+                .bg(theme.bg)
                 .border_b(px(1.))
-                .border_color(theme.border.opacity(0.55))
+                .border_color(theme.divider_subtle)
                 .child(
                     div()
                         .flex_row_dir(cx)
@@ -194,7 +192,7 @@ pub fn pane_shell(
                 .overflow_y_scrollbar()
                 .id(scroll_id)
                 .p_3()
-                .bg(theme.bg_panel)
+                .bg(theme.bg)
                 .child(body),
         )
 }

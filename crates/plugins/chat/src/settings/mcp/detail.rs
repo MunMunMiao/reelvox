@@ -1,7 +1,7 @@
 //! MCP server detail card, edit form, tool toggles, and JSON import modal.
 use rv_ui_kit::components::MonoSwitch;
 use rv_ui_kit::components::MonoTextarea;
-use rv_ui_kit::components::{FieldLabel, InlineConfirm, MonoButton, Panel};
+use rv_ui_kit::components::{FieldLabel, InlineConfirm, MonoButton, Panel, SurfaceCard};
 
 use super::*;
 use rv_ui_kit::theme::metrics;
@@ -9,7 +9,7 @@ use rv_ui_kit::theme::metrics;
 /// MCP JSON import dialog geometry.
 const IMPORT_DIALOG_W: gpui_kit::Pixels = px(520.);
 const IMPORT_DIALOG_MAX_H: gpui_kit::Pixels = px(460.);
-const IMPORT_JSON_INPUT_H: gpui_kit::Pixels = px(160.);
+const IMPORT_JSON_INPUT_H: gpui_kit::Rems = gpui_kit::rems(160. / rv_core::REM_BASE_PX);
 
 pub(super) fn server_detail(
     view: &mut McpPage,
@@ -298,7 +298,7 @@ fn action_button(
     theme: &MonoTheme,
     cx: &App,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
-) -> gpui_kit::component::button::Button {
+) -> rv_ui_kit::components::BuiltButton {
     MonoButton::new(id, label)
         .build(theme, cx)
         .disabled(disabled)
@@ -611,29 +611,29 @@ fn tools_block(
                             });
                         }
                     })
-                    .when(open, |disc| {
-                        let schema =
-                            serde_json::to_string_pretty(&tool.input_schema).unwrap_or_default();
-                        disc.content(
-                            div()
+                    .content_fn({
+                        let schema_value = tool.input_schema.clone();
+                        let schema_tool_id = tool_id.clone();
+                        let card_theme = *theme;
+                        move |_, app_cx| {
+                            let schema =
+                                serde_json::to_string_pretty(&schema_value).unwrap_or_default();
+                            SurfaceCard::code(card_theme)
                                 .id(SharedString::from(format!(
-                                    "mcp-tool-schema-{id}-{tool_id}"
+                                    "mcp-tool-schema-{id}-{schema_tool_id}"
                                 )))
-                                .test_support()
                                 .mt_1()
                                 .p_2()
-                                .rounded(px(theme.radius_md))
-                                .bg(theme.surface_code)
-                                .font_family(rv_ui_kit::theme::mono_font_family(cx))
-                                .text_color(theme.fg_2)
-                                .border_1()
-                                .border_color(theme.border)
+                                .rounded(metrics::RADIUS_MD)
+                                .font_family(rv_ui_kit::theme::mono_font_family(app_cx))
+                                .text_color(card_theme.fg_2)
                                 .text_size(metrics::FONT_SIZE_XS)
                                 .child(
                                     SelectableText::new("mcp-tool-schema-text", schema.clone())
                                         .test_text(schema),
-                                ),
-                        )
+                                )
+                                .into_any_element()
+                        }
                     });
                     div()
                         .id(SharedString::from(format!("mcp-tool-row-{id}-{tool_id}")))
@@ -729,7 +729,6 @@ pub(in crate::settings) fn import_modal(
         .width(IMPORT_DIALOG_W)
         .max_width(gpui_kit::relative(1.0))
         .max_height(IMPORT_DIALOG_MAX_H)
-        .radius(theme.radius_lg)
         .focus_handle(view.mcp.import_focus.clone())
         .initial_focus(editor_focus)
         .restore_focus_on_close(false)

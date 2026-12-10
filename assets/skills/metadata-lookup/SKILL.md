@@ -1,7 +1,6 @@
 ---
 name: metadata-lookup
 description: "Query a connected MCP music database (MusicBrainz, Discogs, etc.) to verify or fill missing album/track metadata after user confirmation, citing the source. Trigger phrases: look up this album online, check MusicBrainz, fill missing metadata, what year was this released, verify tags against the database, 在线查专辑信息, 补全缺失的元数据, 查发行年份, 用 MusicBrainz 核对."
-license: CC0-1.0
 metadata:
   owner: reelvox
   version: "2"

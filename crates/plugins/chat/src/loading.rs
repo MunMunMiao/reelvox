@@ -88,7 +88,10 @@ impl ChatView {
         let Some(tab_id) = self.tab_id.as_deref() else {
             return;
         };
-        let title = (!self.tab_title.trim().is_empty()).then(|| self.tab_title.clone());
+        let title = self
+            .chat
+            .conversation_id
+            .and_then(|_| (!self.tab_title.trim().is_empty()).then(|| self.tab_title.clone()));
         self.host
             .services()
             .set_tab_state_and_title(tab_id, encode_state(&self.chat), title, cx);
@@ -160,14 +163,13 @@ impl ChatView {
                     if let Some(id) = pane.chat.conversation_id
                         && let Some(conversation) =
                             pane.conversations.iter().find(|item| item.id == id)
-                        && let Some(title) = conversation
-                            .title
-                            .clone()
-                            .filter(|title| !title.trim().is_empty())
-                        && pane.tab_title.trim().is_empty()
                     {
-                        pane.tab_title = title;
-                        pane.write_chat(cx);
+                        let resolved =
+                            pane.resolve_session_title(conversation.title.as_deref(), cx);
+                        if pane.tab_title != resolved {
+                            pane.tab_title = resolved.clone();
+                            pane.host.set_title(Some(resolved), cx);
+                        }
                     }
                 }
                 cx.notify();
@@ -191,9 +193,11 @@ impl ChatView {
         reset_window: bool,
         cx: &mut Context<Self>,
     ) {
-        let selection = (self.chat.conversation_id == Some(conversation_id))
-            .then(|| (self.chat.provider_id, self.chat.model.clone()));
-        let view = self.conversation_view(Some(conversation_id));
+        if self.chat.conversation_id != Some(conversation_id) {
+            return;
+        }
+        let selection = Some((self.chat.provider_id, self.chat.model.clone()));
+        let view = &mut self.conversation;
         view.messages_epoch = view.messages_epoch.wrapping_add(1);
         let epoch = view.messages_epoch;
         if reset_window {
@@ -274,7 +278,10 @@ impl ChatView {
                 ))
             },
             move |pane, result, cx| {
-                let view = pane.conversation_view(Some(conversation_id));
+                if pane.chat.conversation_id != Some(conversation_id) {
+                    return;
+                }
+                let view = &mut pane.conversation;
                 if view.messages_epoch != epoch {
                     return;
                 }
@@ -324,10 +331,8 @@ impl ChatView {
                     if reset_window {
                         meter_write = Some(None);
                     }
-                    if pane.chat.conversation_id == Some(conversation_id) {
-                        pane.flush_queue(cx);
-                    }
-                    pane.sync_transcript_scroller_for(Some(conversation_id), reset_window, cx);
+                    pane.flush_queue(cx);
+                    pane.sync_active_transcript_scroller(reset_window, cx);
                 }
                 if let Some(checkpoint) = meter_write {
                     pane.write_context_meter(&persistence, conversation_id, checkpoint, cx);
@@ -407,7 +412,10 @@ impl ChatView {
         result: Result<AgentMessagesPage, rv_core::RpcErrorPayload>,
         cx: &mut Context<Self>,
     ) {
-        let view = self.conversation_view(Some(conversation_id));
+        if self.chat.conversation_id != Some(conversation_id) {
+            return;
+        }
+        let view = &mut self.conversation;
         if view.earlier_epoch != epoch || !view.loading_older {
             return;
         }
@@ -424,7 +432,7 @@ impl ChatView {
                 view.refresh_persisted_messages();
             }
         }
-        self.sync_transcript_scroller_for(Some(conversation_id), false, cx);
+        self.sync_active_transcript_scroller(false, cx);
         cx.notify();
     }
 }

@@ -1,5 +1,5 @@
 //! Not linked unless the `rig` `sqlite` feature is enabled.
-//! The real `rig-sqlite` 0.47.1 crate pulls `rusqlite` 0.32, whose
+//! The real `rig-sqlite` 0.47.2 crate pulls `rusqlite` 0.32, whose
 //! `libsqlite3-sys` cannot share a process with `rusqlite` 0.43.
 //!
 //! Provides a zero-unsafe, `prepare_cached`, indexed SQLite session message

@@ -3,7 +3,7 @@ use gpui_kit::component::Disableable;
 use rv_ui_kit::theme::metrics;
 
 /// Settings window header bar height.
-const HEADER_H: gpui_kit::Pixels = px(44.);
+const HEADER_H: gpui_kit::Rems = gpui_kit::rems(44. / rv_core::REM_BASE_PX);
 
 impl SettingsDialogView {
     pub(super) fn header(
@@ -55,11 +55,7 @@ impl SettingsDialogView {
             .flex_row_dir(cx)
             .items_center()
             .gap_2()
-            .bg(if theme.is_dark {
-                theme.bg_chrome
-            } else {
-                theme.bg
-            })
+            .bg(theme.bg)
             .border_b(px(1.))
             .border_color(theme.border)
             .child(

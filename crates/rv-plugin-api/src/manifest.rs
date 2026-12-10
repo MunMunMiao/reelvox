@@ -2,29 +2,95 @@ use std::fmt;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::{App, Pixels, SharedString, Size, px};
-use rv_core::{BOTTOM_DOCK_HEIGHT_MIN, DockZoneId, NARROW_DOCK_WIDTH_MIN};
+use serde_json::Value;
 
 use crate::PluginHost;
 
-/// Default minimum size for a plugin pane in a dock.
+/// Default minimum size for a canvas block or tool window.
 pub const DEFAULT_MIN_SIZE: Size<Pixels> = Size {
-    width: px(NARROW_DOCK_WIDTH_MIN as f32),
-    height: px(BOTTOM_DOCK_HEIGHT_MIN as f32),
+    width: px(200.),
+    height: px(140.),
 };
 
-/// Static declarations used by the host to build plugin entry points.
+/// Where a plugin entry mounts in the desktop shell.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SurfaceKind {
+    /// Assemblable block on the main 24x16 grid canvas (may be standalone Block or in a Group).
+    CanvasBlock { default_span: (u16, u16) },
+    /// Standalone OS window opened by context menus, shortcuts, or commands. Closing (`×`) destroys it.
+    ToolWindow { default_size: Size<Pixels> },
+}
+
+/// Declarative track-selection cardinality for a `PluginEntry` or `CommandContribution`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectionScope {
+    /// Does not require a track selection (no-arg panels, or commands runnable with 0+ selected tracks).
+    Any,
+    /// Accepts exactly 1 selected track (`len == 1`). Omitted from multi-select right-click menus.
+    SingleOnly,
+    /// Accepts 1 or more selected tracks (`len >= 1`). Shown in both single-select and multi-select
+    /// right-click menus; the plugin renders its single-file UI for 1 track and multi-file UI for >=2 tracks.
+    SingleOrMulti,
+    /// Accepts 2 or more selected tracks (`len >= 2`). Omitted from single-select right-click menus.
+    MultiOnly,
+}
+
+impl SelectionScope {
+    pub const fn matches(self, selection_len: usize) -> bool {
+        match self {
+            Self::Any => true,
+            Self::SingleOnly => selection_len == 1,
+            Self::SingleOrMulti => selection_len >= 1,
+            Self::MultiOnly => selection_len >= 2,
+        }
+    }
+}
+
+/// Static metadata for one launchable plugin form ("启动形态").
 #[derive(Debug)]
-pub struct PluginManifest {
+pub struct EntryManifest {
     pub id: &'static str,
+    pub module_id: &'static str,
     pub name_key: &'static str,
     pub icon: IconName,
     pub category: PluginCategory,
-    pub new_tab_command: Option<&'static str>,
-    pub default_zone: DockZoneId,
+    /// Governs whether this entry's `menu_items` appear in single-select vs multi-select track context menus.
+    pub selection: SelectionScope,
+    /// Present only for no-arg forms that can be opened directly from `+ Add Block`,
+    /// `View -> Plugins`, and Command Center without a track selection.
+    pub launcher: Option<LauncherContribution>,
+    pub surface: SurfaceKind,
     pub min_size: Size<Pixels>,
     pub menu_items: Vec<MenuContribution>,
     pub commands: Vec<CommandContribution>,
-    pub settings_pages: Vec<SettingsPageContribution>,
+}
+
+/// No-arg launch metadata for a `PluginEntry` (`+ Add Block`, `View -> Plugins`,
+/// and Command Center block opener).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LauncherContribution {
+    /// Deterministic runtime ID checked by the host to hide already-running entries from `+` menus
+    /// (e.g. `"live"`, `"queue"`, `"new"`).
+    pub run_id: &'static str,
+    pub command_label_key: &'static str,
+    pub keywords: &'static [&'static str],
+}
+
+/// Returned by a `PluginEntry` when asked to launch. The host resolves `(entry_id, run_id)`
+/// against active workspace tabs or tool windows to either open a new instance or focus/update the existing one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchPlan {
+    pub run_id: String,
+    pub state: Value,
+    pub title: Option<String>,
+}
+
+/// Whether the host should focus an existing tab after `PluginEntry::on_reopen` runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReopenAction {
+    Focus,
+    /// Do not switch focus (used when `on_reopen` rejects an incompatible command with a warning toast).
+    Stay,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -78,7 +144,7 @@ impl fmt::Debug for MenuItemAction {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubmenuItem {
     pub id: SharedString,
     pub label: SharedString,
@@ -86,7 +152,26 @@ pub struct SubmenuItem {
     pub arg: Option<SharedString>,
 }
 
-#[derive(Debug)]
+/// Action carried by a host-resolved track context-menu item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedTrackMenuAction {
+    Command(&'static str),
+    Submenu(Vec<SubmenuItem>),
+}
+
+/// Host-aggregated track context-menu item exposed to decoupled track-list plugins.
+#[derive(Debug, Clone)]
+pub struct ResolvedTrackMenuItem {
+    pub plugin_id: &'static str,
+    pub item_id: &'static str,
+    pub group: MenuGroup,
+    pub icon: IconName,
+    pub label: SharedString,
+    pub enabled: bool,
+    pub action: ResolvedTrackMenuAction,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MenuContext {
     pub track_ids: Vec<i64>,
     pub worklist_id: Option<i64>,
@@ -100,7 +185,8 @@ pub struct CommandContribution {
     pub keywords: &'static [&'static str],
     pub shortcuts: &'static [Shortcut],
     pub native_menu: Option<NativeMenuSlot>,
-    pub needs_selection: bool,
+    pub selection: SelectionScope,
+    pub hidden: bool,
 }
 
 #[derive(Debug)]

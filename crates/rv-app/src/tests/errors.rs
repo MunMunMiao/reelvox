@@ -3,7 +3,7 @@ use std::io;
 use rv_audio::{AudioCacheError, AudioDecodeError, AudioDecodeErrorCode};
 use rv_core::{BatchEditRequest, LibraryFilters, LibraryQuery, RpcErrorCode, RpcErrorPayload};
 use rv_db::{DatabaseError, DatabaseErrorCode};
-use rv_media::{EditError, MediaProbeError, ScanError, TranscodeError};
+use rv_media::{EditError, EditErrorCode, MediaProbeError, ScanError, TranscodeError};
 use rv_secrets::{DiagnosticsError, KeyringError};
 use rv_taglib::{TaglibError, TaglibErrorKind};
 use serde_json::json;
@@ -14,6 +14,34 @@ use super::support::open_app;
 
 fn code_of(error: impl Into<AppError>) -> RpcErrorCode {
     map_domain_error_to_rpc(error).code
+}
+
+#[test]
+fn worker_failures_match_the_frozen_rpc_contract() {
+    for (kind, expected) in [
+        (TaglibErrorKind::Crashed, RpcErrorCode::WriteFailed),
+        (TaglibErrorKind::Timeout, RpcErrorCode::Timeout),
+    ] {
+        assert_eq!(
+            code_of(TaglibError {
+                kind,
+                message: "worker".into()
+            }),
+            expected
+        );
+    }
+    for (code, expected) in [
+        (EditErrorCode::Corrupt, RpcErrorCode::WriteFailed),
+        (EditErrorCode::Timeout, RpcErrorCode::Timeout),
+    ] {
+        assert_eq!(code_of(EditError::new(code, "worker")), expected);
+    }
+    for (code, expected) in [
+        (AudioDecodeErrorCode::Crashed, RpcErrorCode::Internal),
+        (AudioDecodeErrorCode::Timeout, RpcErrorCode::Timeout),
+    ] {
+        assert_eq!(code_of(AudioDecodeError::new(code, "worker")), expected);
+    }
 }
 
 #[test]
@@ -52,10 +80,6 @@ fn maps_every_domain_error_and_redacts_payloads() {
         RpcErrorCode::PermissionDenied
     );
     assert_eq!(code_of(EditError::io("disk")), RpcErrorCode::IoError);
-    assert_eq!(
-        code_of(EditError::new(rv_media::EditErrorCode::Corrupt, "bad")),
-        RpcErrorCode::WriteFailed
-    );
     assert_eq!(
         code_of(EditError::unsupported("nope")),
         RpcErrorCode::InvalidArgument
@@ -374,12 +398,12 @@ async fn rpc_rejects_nested_positional_structs_and_unsafe_integers() {
             json!({"playback":{"volume":0.5,"transcodeFallback":true,"cacheLimitBytes":unsafe_integer}}),
         ),
         (
-            "windows.openPopout",
-            json!({"windowId":"x","kind":"bottom-dock","originDock":"bottom","title":"View","bounds":[0,0,320,260]}),
+            "windows.openToolWindow",
+            json!({"windowId":"x","tabId":"t","title":"View","bounds":[0,0,320,260]}),
         ),
         (
-            "windows.openPopout",
-            json!({"windowId":"x","kind":"bottom-dock","originDock":"bottom","title":"View","bounds":{"x":-unsafe_integer,"y":0,"width":320,"height":260}}),
+            "windows.openToolWindow",
+            json!({"windowId":"x","tabId":"t","title":"View","bounds":{"x":-unsafe_integer,"y":0,"width":320,"height":260}}),
         ),
         (
             "transcode.start",

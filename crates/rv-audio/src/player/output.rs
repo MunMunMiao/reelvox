@@ -11,6 +11,7 @@ use rtrb::PushError;
 
 use super::feed::VoiceFeeder;
 use super::render::{PlaybackControl, RtOutput, Voice, VoiceRingEnds, rt_output};
+use super::telemetry::GLOBAL_HARDWARE_OVERRUNS;
 use super::{Shared, lock_mutex};
 use crate::tap::AudioTapHub;
 
@@ -115,15 +116,6 @@ pub(super) struct Backend {
     pub(super) feeder: Option<VoiceFeeder>,
 }
 
-fn nearest_power_of_two(n: u32) -> u32 {
-    if n <= 1 {
-        return 1;
-    }
-    let next = n.next_power_of_two();
-    let prev = next >> 1;
-    if n - prev <= next - n { prev } else { next }
-}
-
 fn build_cpal_stream_for_config(
     device: &cpal::Device,
     channels: rodio::ChannelCount,
@@ -131,27 +123,39 @@ fn build_cpal_stream_for_config(
     buffer_size: cpal::BufferSize,
     sample_format: cpal::SampleFormat,
     callbacks: &Arc<AtomicU64>,
+    hardware_overruns: &Arc<AtomicU64>,
     tap_hub: Option<&Arc<AudioTapHub>>,
 ) -> Result<(OutputPort, cpal::Stream), String> {
     let (rings, mut rt) = rt_output(tap_hub);
-    let step = (RENDER_SCRATCH_SAMPLES / usize::from(channels.get())) * usize::from(channels.get());
+    let ch = usize::from(channels.get());
+    let sr = u64::from(sample_rate.get()).max(1);
+    let step = (RENDER_SCRATCH_SAMPLES / ch) * ch;
     let stream_config = cpal::StreamConfig {
         channels: channels.get(),
         sample_rate: sample_rate.get(),
         buffer_size,
     };
     let cb = Arc::clone(callbacks);
-    let err_cb = |err: cpal::Error| {
-        tracing::error!(error = %err, "audio stream error");
+    let hw_overruns = Arc::clone(hardware_overruns);
+    let err_cb = move |err: cpal::Error| {
+        if err.kind() == cpal::ErrorKind::Xrun {
+            hw_overruns.fetch_add(1, Ordering::Relaxed);
+            GLOBAL_HARDWARE_OVERRUNS.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(error = %err, "audio hardware I/O overload (xrun)");
+        } else {
+            tracing::error!(error = %err, kind = ?err.kind(), "audio stream error");
+        }
     };
     macro_rules! build_streams {
         ($($variant:ident, $ty:ty);+ $(;)?) => {
             match sample_format {
                 cpal::SampleFormat::F32 => device.build_output_stream::<f32, _, _>(
                     stream_config,
-                    move |data, _| {
+                    move |data, info| {
                         cb.fetch_add(1, Ordering::Relaxed);
-                        rt.render(data);
+                        let ts = info.timestamp();
+                        let delay = ts.playback.saturating_duration_since(ts.callback);
+                        rt.render_with_delay(data, delay);
                     },
                     err_cb,
                     None,
@@ -162,14 +166,25 @@ fn build_cpal_stream_for_config(
                         let mut scratch = vec![0.0f32; step];
                         device.build_output_stream::<$ty, _, _>(
                             stream_config,
-                            move |data: &mut [$ty], _| {
+                            move |data: &mut [$ty], info| {
                                 cb.fetch_add(1, Ordering::Relaxed);
+                                let ts = info.timestamp();
+                                let base_delay = ts.playback.saturating_duration_since(ts.callback);
+                                let mut rendered_frames = 0u64;
                                 for chunk in data.chunks_mut(step) {
                                     let rendered = &mut scratch[..chunk.len()];
-                                    rt.render(rendered);
+                                    let chunk_offset = Duration::from_nanos(
+                                        rendered_frames.saturating_mul(1_000_000_000) / sr,
+                                    );
+                                    rt.render_with_delay(
+                                        rendered,
+                                        base_delay.saturating_add(chunk_offset),
+                                    );
                                     for (dst, sample) in chunk.iter_mut().zip(rendered.iter()) {
                                         *dst = cpal::Sample::from_sample(*sample);
                                     }
+                                    rendered_frames =
+                                        rendered_frames.saturating_add((chunk.len() / ch) as u64);
                                 }
                             },
                             err_cb,
@@ -201,6 +216,7 @@ fn build_cpal_stream_for_config(
 fn try_open_device_cpal(
     device: &cpal::Device,
     callbacks: &Arc<AtomicU64>,
+    hardware_overruns: &Arc<AtomicU64>,
     try_fallbacks: bool,
     tap_hub: Option<&Arc<AudioTapHub>>,
 ) -> Result<
@@ -218,30 +234,22 @@ fn try_open_device_cpal(
         .ok_or_else(|| "Device reported zero channels".to_owned())?;
     let sample_rate = rodio::SampleRate::new(default_cfg.sample_rate())
         .ok_or_else(|| "Device reported zero sample rate".to_owned())?;
-    let safe_buf = nearest_power_of_two((sample_rate.get() / 20).max(1));
+    // Respect the OS/device native I/O buffer period instead of forcing a global device-wide
+    // frame size (which hurts Bluetooth/A2DP and co-resident audio apps). Visual analyzers stay
+    // locked to 60/120 Hz via `OutputCallbackInfo` playback timestamps in `AudioTap`.
     let initial = build_cpal_stream_for_config(
         device,
         channels,
         sample_rate,
-        cpal::BufferSize::Fixed(safe_buf),
+        cpal::BufferSize::Default,
         default_cfg.sample_format(),
         callbacks,
+        hardware_overruns,
         tap_hub,
     );
     match initial {
         Ok((port, stream)) => Ok((port, (channels, sample_rate), stream)),
         Err(first_err) => {
-            if let Ok((port, stream)) = build_cpal_stream_for_config(
-                device,
-                channels,
-                sample_rate,
-                cpal::BufferSize::Default,
-                default_cfg.sample_format(),
-                callbacks,
-                tap_hub,
-            ) {
-                return Ok((port, (channels, sample_rate), stream));
-            }
             if !try_fallbacks {
                 return Err(first_err);
             }
@@ -273,6 +281,7 @@ fn try_open_device_cpal(
                         cpal::BufferSize::Default,
                         cfg.sample_format(),
                         callbacks,
+                        hardware_overruns,
                         tap_hub,
                     ) {
                         return Ok((port, (ch, sr), stream));
@@ -286,6 +295,7 @@ fn try_open_device_cpal(
 
 pub(super) fn open_default_cpal_stream(
     callbacks: &Arc<AtomicU64>,
+    hardware_overruns: &Arc<AtomicU64>,
     tap_hub: Option<&Arc<AudioTapHub>>,
 ) -> Result<
     (
@@ -297,10 +307,12 @@ pub(super) fn open_default_cpal_stream(
 > {
     let host = cpal::default_host();
     let initial_err = match host.default_output_device() {
-        Some(device) => match try_open_device_cpal(&device, callbacks, false, tap_hub) {
-            Ok(opened) => return Ok(opened),
-            Err(err) => err,
-        },
+        Some(device) => {
+            match try_open_device_cpal(&device, callbacks, hardware_overruns, false, tap_hub) {
+                Ok(opened) => return Ok(opened),
+                Err(err) => err,
+            }
+        }
         None => "No output audio device".to_owned(),
     };
     if let Ok(devices) = host.output_devices() {
@@ -312,7 +324,9 @@ pub(super) fn open_default_cpal_stream(
             if !non_null {
                 continue;
             }
-            if let Ok(opened) = try_open_device_cpal(&device, callbacks, true, tap_hub) {
+            if let Ok(opened) =
+                try_open_device_cpal(&device, callbacks, hardware_overruns, true, tap_hub)
+            {
                 return Ok(opened);
             }
         }

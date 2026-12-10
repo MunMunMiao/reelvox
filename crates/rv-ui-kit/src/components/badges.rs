@@ -84,7 +84,7 @@ impl RenderOnce for StatusBadge {
         div()
             .id(self.id)
             .h(metrics::CONTROL_H_XS)
-            .rounded(px(self.theme.radius_sm))
+            .rounded(metrics::RADIUS_SM)
             .flex_row_dir(cx)
             .test_support()
             .aria_label(self.label.clone())
@@ -94,7 +94,7 @@ impl RenderOnce for StatusBadge {
             .overflow_hidden()
             .child(
                 Tag::custom(bg, fg, border)
-                    .rounded(px(self.theme.radius_sm))
+                    .rounded(metrics::RADIUS_SM)
                     .xsmall()
                     .h(metrics::CONTROL_H_XS)
                     .px(metrics::SPACE_6)
@@ -211,7 +211,7 @@ impl RenderOnce for MonoTagChip {
         let radius = if self.rounded_full {
             metrics::RADIUS_FULL
         } else {
-            px(self.theme.radius_sm)
+            metrics::RADIUS_SM
         };
         let tag = Tag::custom(bg, fg, border)
             .small()
@@ -309,9 +309,15 @@ enum AlertDensity {
 type DismissHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
 /// An inline strip fits a 20 px dismiss button inside its 1 px border.
-const INLINE_MIN_H: gpui_kit::Pixels = metrics::CONTROL_H_SM;
+const INLINE_MIN_H: gpui_kit::Rems = metrics::CONTROL_H_SM;
 
 /// Inline alert with an optional trailing action and optional footer row.
+///
+/// `gpui-kit 0.13.0`'s `gpui_kit::component::alert::Alert` still omits `.test_support()`,
+/// paints its dismiss trigger as a non-focusable `div().id("close")` without `Role::Button`
+/// or an accessible label, and has no action/footer slots, `Cue` tone, or single-line
+/// `Role::Status` strip. This wrapper composes the semantic tones from `MonoTheme` so a
+/// notice reads identically as a card, a dense dialog banner, or a toolbar strip.
 #[derive(IntoElement)]
 pub struct AlertBanner {
     id: SharedString,
@@ -457,7 +463,7 @@ impl AlertBanner {
                 cx,
             )
             .min_h(INLINE_MIN_H)
-            .rounded(px(self.theme.radius_sm))
+            .rounded(metrics::RADIUS_SM)
             .bg(bg)
             .when(!self.borderless, |this| this.border_1())
             .border_color(border)
@@ -590,7 +596,7 @@ mod tests {
     use gpui_kit::base::test_support::texts;
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{Context, Render, Role, TestAppContext, size};
-    use rv_core::{Locale, ThemePreference};
+    use rv_core::{ColorThemeId, Locale, ThemePreference, UiFontSize};
     use std::cell::Cell;
 
     struct BadgesHarness {
@@ -688,29 +694,26 @@ mod tests {
 
     #[gpui_kit::test]
     fn inline_alert_is_a_single_line_status_strip_with_a_dismiss_button(cx: &mut TestAppContext) {
-        let theme = MonoTheme::resolve(ThemePreference::Dark, true);
+        let theme = MonoTheme::resolve(ColorThemeId::StudioStone, ThemePreference::Dark, true);
         let dismissed = Rc::new(Cell::new(0));
-        let (window, _) = cx.update(|cx| {
+        cx.update(|cx| {
             gpui_kit::init(cx);
-            apply_theme_to_gpui(ThemePreference::Dark, Locale::EnUs, true, cx);
-            gpui_kit::open_window(
-                gpui_kit::WindowOptions {
-                    window_bounds: Some(gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds::new(
-                        gpui_kit::Point::default(),
-                        size(px(420.), px(200.)),
-                    ))),
-                    ..Default::default()
-                },
+            apply_theme_to_gpui(
+                ColorThemeId::StudioStone,
+                ThemePreference::Dark,
+                Locale::EnUs,
+                true,
+                UiFontSize::Default,
                 cx,
-                |_, cx| {
-                    cx.new(|_| InlineHarness {
-                        dismissed: Rc::clone(&dismissed),
-                        theme,
-                    })
-                },
-            )
-            .expect("open inline alert window")
+            );
         });
+        let (window, _) =
+            crate::test_support::open_test_window(cx, Some(size(px(420.), px(200.))), |_, cx| {
+                cx.new(|_| InlineHarness {
+                    dismissed: Rc::clone(&dismissed),
+                    theme,
+                })
+            });
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             let strip = window.find("strip-error");
@@ -720,7 +723,10 @@ mod tests {
                 "inline strips never interrupt"
             );
             assert_eq!(strip.label(), Some("Playback failed: the file is missing"));
-            assert_eq!(strip.bounds().size.height, INLINE_MIN_H);
+            assert_eq!(
+                strip.bounds().size.height,
+                INLINE_MIN_H.to_pixels(window.rem_size())
+            );
             assert!(strip.bounds().size.width <= px(200.));
             let close = window.find("strip-dismiss");
             assert_eq!(close.role(), Some(Role::Button));
@@ -742,31 +748,28 @@ mod tests {
 
     #[gpui_kit::test]
     fn tag_chip_and_alert_banner_footer_render_and_dispatch(cx: &mut TestAppContext) {
-        let theme = MonoTheme::resolve(ThemePreference::Dark, true);
+        let theme = MonoTheme::resolve(ColorThemeId::StudioStone, ThemePreference::Dark, true);
         let closed = Rc::new(Cell::new(0));
         let retried = Rc::new(Cell::new(0));
-        let (window, _) = cx.update(|cx| {
+        cx.update(|cx| {
             gpui_kit::init(cx);
-            apply_theme_to_gpui(ThemePreference::Dark, Locale::EnUs, true, cx);
-            gpui_kit::open_window(
-                gpui_kit::WindowOptions {
-                    window_bounds: Some(gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds::new(
-                        gpui_kit::Point::default(),
-                        size(px(420.), px(340.)),
-                    ))),
-                    ..Default::default()
-                },
+            apply_theme_to_gpui(
+                ColorThemeId::StudioStone,
+                ThemePreference::Dark,
+                Locale::EnUs,
+                true,
+                UiFontSize::Default,
                 cx,
-                |_, cx| {
-                    cx.new(|_| BadgesHarness {
-                        closed: Rc::clone(&closed),
-                        retried: Rc::clone(&retried),
-                        theme,
-                    })
-                },
-            )
-            .expect("open badges window")
+            );
         });
+        let (window, _) =
+            crate::test_support::open_test_window(cx, Some(size(px(420.), px(340.))), |_, cx| {
+                cx.new(|_| BadgesHarness {
+                    closed: Rc::clone(&closed),
+                    retried: Rc::clone(&retried),
+                    theme,
+                })
+            });
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
@@ -796,7 +799,7 @@ mod tests {
     #[test]
     fn alert_tone_ok_uses_semantic_ok_palette() {
         for pref in [ThemePreference::Light, ThemePreference::Dark] {
-            let theme = MonoTheme::resolve(pref, false);
+            let theme = MonoTheme::resolve(ColorThemeId::StudioStone, pref, false);
             assert_eq!(
                 AlertTone::Ok.palette(&theme),
                 (theme.ok, theme.ok_bg, theme.ok.opacity(0.24))

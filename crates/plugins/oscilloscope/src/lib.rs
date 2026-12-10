@@ -5,10 +5,9 @@ use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::{AnyView, App, AppContext, Pixels, SharedString, Window, px, size};
-use rv_core::{DockZoneId, SPACE_32};
 use rv_plugin_api::{
-    CommandContribution, Invocation, NewTab, Plugin, PluginCategory, PluginHost, PluginManifest,
-    encode_state,
+    EntryManifest, LaunchPlan, LauncherContribution, PluginCategory, PluginEntry, PluginHost,
+    PluginModule, SelectionScope, SimplePluginModule, SurfaceKind, encode_state,
 };
 
 mod render;
@@ -19,43 +18,49 @@ pub use state::OscilloscopeState;
 pub use view::OscilloscopeView;
 
 const ID: &str = "oscilloscope";
-const MIN_WIDTH: Pixels = px(SPACE_32 * 6.);
-const MIN_HEIGHT: Pixels = px(SPACE_32 * 4.);
+const LIVE_RUN_ID: &str = "live";
+const MIN_WIDTH: Pixels = px(160.);
+const MIN_HEIGHT: Pixels = px(96.);
 
-struct Oscilloscope(PluginManifest);
+#[derive(Debug)]
+struct OscilloscopeEntry(EntryManifest);
 
-/// Create the built-in oscilloscope plugin.
-pub fn plugin() -> Rc<dyn Plugin> {
-    Rc::new(Oscilloscope(PluginManifest {
-        id: ID,
-        name_key: "oscilloscope.name",
-        icon: IconName::Activity,
-        category: PluginCategory::Analyze,
-        new_tab_command: Some("open"),
-        default_zone: DockZoneId::Bottom,
-        min_size: size(MIN_WIDTH, MIN_HEIGHT),
-        menu_items: vec![],
-        commands: vec![CommandContribution {
-            id: "open",
-            label_key: "oscilloscope.command.open",
-            keywords: &[
-                "oscilloscope",
-                "scope",
-                "waveform",
-                "phase",
-                "vectorscope",
-                "xy",
-            ],
-            shortcuts: &[],
-            native_menu: None,
-            needs_selection: false,
-        }],
-        settings_pages: vec![],
-    }))
+/// Create the built-in oscilloscope plugin module.
+pub fn module() -> Rc<dyn PluginModule> {
+    SimplePluginModule::new(
+        ID,
+        "oscilloscope.name",
+        vec![Rc::new(OscilloscopeEntry(EntryManifest {
+            id: ID,
+            module_id: ID,
+            name_key: "oscilloscope.name",
+            icon: IconName::Activity,
+            category: PluginCategory::Analyze,
+            selection: SelectionScope::Any,
+            launcher: Some(LauncherContribution {
+                run_id: LIVE_RUN_ID,
+                command_label_key: "oscilloscope.command.open",
+                keywords: &[
+                    "oscilloscope",
+                    "scope",
+                    "waveform",
+                    "phase",
+                    "vectorscope",
+                    "xy",
+                ],
+            }),
+            surface: SurfaceKind::CanvasBlock {
+                default_span: (16, 8),
+            },
+            min_size: size(MIN_WIDTH, MIN_HEIGHT),
+            menu_items: vec![],
+            commands: vec![],
+        }))],
+    )
 }
 
-impl Plugin for Oscilloscope {
-    fn manifest(&self) -> &PluginManifest {
+impl PluginEntry for OscilloscopeEntry {
+    fn manifest(&self) -> &EntryManifest {
         &self.0
     }
 
@@ -70,20 +75,12 @@ impl Plugin for Oscilloscope {
             .into()
     }
 
-    fn run_command(&self, command: &str, _: Invocation, host: &PluginHost, cx: &mut App) {
-        if command != "open" {
-            return;
-        }
-        // Every invocation opens a fresh, independent tab so configs can sit side by side.
-        host.services().open_tab(
-            ID,
-            NewTab {
-                title: None,
-                state: encode_state(&OscilloscopeState::default()),
-                zone: None,
-            },
-            cx,
-        );
+    fn plan_default(&self, _host: &PluginHost, _cx: &mut App) -> Option<LaunchPlan> {
+        Some(LaunchPlan {
+            run_id: LIVE_RUN_ID.to_owned(),
+            state: encode_state(&OscilloscopeState::default()),
+            title: None,
+        })
     }
 }
 
@@ -91,4 +88,45 @@ impl Plugin for Oscilloscope {
 pub mod test_support {
     pub use crate::state::{OscilloscopeState, ScopeLineWidth, ScopeViewMode};
     pub use crate::view::OscilloscopeView;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rv_plugin_api::{decode_state, encode_state};
+
+    #[test]
+    fn manifest_matches_the_realtime_analyzer_contract() {
+        let module = module();
+        assert_eq!(module.id(), "oscilloscope");
+        assert_eq!(module.name_key(), "oscilloscope.name");
+        assert!(module.settings_pages().is_empty());
+        assert_eq!(module.entries().len(), 1);
+
+        let manifest = module.entries()[0].manifest();
+        assert_eq!(manifest.id, "oscilloscope");
+        assert_eq!(manifest.module_id, "oscilloscope");
+        assert_eq!(manifest.name_key, "oscilloscope.name");
+        assert_eq!(manifest.icon, IconName::Activity);
+        assert_eq!(manifest.category, PluginCategory::Analyze);
+        assert_eq!(manifest.selection, SelectionScope::Any);
+        let launcher = manifest.launcher.expect("live launcher");
+        assert_eq!(launcher.run_id, "live");
+        assert_eq!(launcher.command_label_key, "oscilloscope.command.open");
+        assert_eq!(
+            manifest.surface,
+            SurfaceKind::CanvasBlock {
+                default_span: (16, 8),
+            }
+        );
+        assert!(manifest.menu_items.is_empty());
+        assert!(manifest.commands.is_empty());
+        assert_eq!(manifest.min_size, size(px(160.), px(96.)));
+    }
+
+    #[test]
+    fn open_state_carries_factory_defaults() {
+        let state: OscilloscopeState = decode_state(&encode_state(&OscilloscopeState::default()));
+        assert_eq!(state, OscilloscopeState::default());
+    }
 }

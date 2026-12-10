@@ -7,10 +7,10 @@
 # `lib`/`dumpbin` checks await a green `.github/workflows/ffmpeg.yml` `windows`
 # run on `windows-latest` before Windows sidecars are treated as verified.
 #
-# Usage: ./build-windows.sh [x86_64-pc-windows-msvc]
+# Usage: ./build-windows.sh [windows-amd64]
 #
-# Output: out/x86_64-pc-windows-msvc/ffmpeg-x86_64-pc-windows-msvc.exe and
-# ffprobe-x86_64-pc-windows-msvc.exe (Reelvox sidecar naming), plus SHA256SUMS
+# Output: out/windows-amd64/ffmpeg-windows-amd64.exe and
+# ffprobe-windows-amd64.exe (Reelvox sidecar naming), plus SHA256SUMS
 # and BUILD_INFO.txt.
 #
 # Prerequisites (GitHub Actions windows-latest):
@@ -18,7 +18,7 @@
 #   - MSVC Build Tools (NMake) (cl.exe, nmake.exe, lib.exe, dumpbin.exe on PATH,
 #     INCLUDE/LIB/LIBPATH set by the MSVC developer environment)
 #   - gpg is optional: when present the FFmpeg signature is verified against
-#     the pinned release key, as build.sh does on macOS.
+#     the pinned release key, as build-macos.sh does on macOS.
 #
 # Sources are downloaded into work/, checked with sha256sum before extraction
 # and, for FFmpeg, against the detached release signature.
@@ -30,9 +30,13 @@ SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=components.env
 . "$SCRIPT_DIR/components.env"
 
-TRIPLE=${1:-x86_64-pc-windows-msvc}
-if [ "$TRIPLE" != "x86_64-pc-windows-msvc" ]; then
-  printf 'error: unsupported target triple %s (only x86_64-pc-windows-msvc)\n' "$TRIPLE" >&2
+if [ "$#" -gt 1 ]; then
+  printf 'usage: %s [windows-amd64]\n' "$0" >&2
+  exit 2
+fi
+PLATFORM=${1:-windows-amd64}
+if [ "$PLATFORM" != "windows-amd64" ]; then
+  printf 'error: unsupported platform %s (supported: windows-amd64)\n' "$PLATFORM" >&2
   exit 2
 fi
 
@@ -55,8 +59,8 @@ done
 [ -n "${INCLUDE:-}" ] || die "INCLUDE is not set; run inside an MSVC developer prompt"
 
 WORK_DIR="$SCRIPT_DIR/work"
-OUT_DIR="$SCRIPT_DIR/out/$TRIPLE"
-PREFIX="$WORK_DIR/prefix-$TRIPLE"
+OUT_DIR="$SCRIPT_DIR/out/$PLATFORM"
+PREFIX="$WORK_DIR/prefix-$PLATFORM"
 mkdir -p "$WORK_DIR" "$OUT_DIR" "$PREFIX"
 JOBS=${JOBS:-$(nproc)}
 
@@ -67,15 +71,15 @@ WIN_PREFIX=$(cygpath -m "$PREFIX")
 # FFmpeg configure line
 # ---------------------------------------------------------------------------
 #
-# Same component allowlist as build.sh (components.env). MSVC translates
-# -lmp3lame to mp3lame.lib and -lopus to opus.lib, so LAME and Opus must be
-# installed under exactly those names.
+# Same component allowlist as build-macos.sh and build-linux.sh (components.env).
+# MSVC translates -lmp3lame to mp3lame.lib and -lopus to opus.lib, so LAME
+# and Opus must be installed under exactly those names.
 #
 # The configure line and LAME build identity are part of the shipped binaries:
 # the "already built" fast path only applies while both stamps and hashes match
 # and mp3lame.lib passes the mpglib/symbol check.
 
-FFMPEG_BUILD_DIR="$WORK_DIR/build-ffmpeg-$TRIPLE"
+FFMPEG_BUILD_DIR="$WORK_DIR/build-ffmpeg-$PLATFORM"
 mkdir -p "$FFMPEG_BUILD_DIR"
 
 CONFIGURE_ARGS=(
@@ -192,7 +196,7 @@ check_lame_lib() {
 }
 
 out_sums_ok() {
-  (cd "$OUT_DIR" && sha256sum "ffmpeg-$TRIPLE.exe" "ffprobe-$TRIPLE.exe" | cmp -s - SHA256SUMS)
+  (cd "$OUT_DIR" && sha256sum "ffmpeg-$PLATFORM.exe" "ffprobe-$PLATFORM.exe" | cmp -s - SHA256SUMS)
 }
 
 NEED_CONFIGURE=0
@@ -200,7 +204,7 @@ if [ ! -f "$CONFIG_STAMP" ] || [ "$(cat "$CONFIG_STAMP")" != "$CONFIG_SIGNATURE"
   NEED_CONFIGURE=1
 fi
 
-if [ -f "$OUT_DIR/ffmpeg-$TRIPLE.exe" ] && [ -f "$OUT_DIR/ffprobe-$TRIPLE.exe" ] &&
+if [ -f "$OUT_DIR/ffmpeg-$PLATFORM.exe" ] && [ -f "$OUT_DIR/ffprobe-$PLATFORM.exe" ] &&
    grep -qx "FFmpeg version: $FFMPEG_VERSION" "$OUT_DIR/BUILD_INFO.txt" 2>/dev/null &&
    [ -f "$CONFIG_STAMP" ] && [ "$(cat "$CONFIG_STAMP")" = "$CONFIG_SIGNATURE" ] &&
    lame_dep_ok && out_sums_ok && check_lame_lib "$LAME_LIB"; then
@@ -360,7 +364,7 @@ patch_lame_no_mpglib() {
 
 build_lame() {
   if lame_dep_ok && [ -f "$LAME_LIB" ] && check_lame_lib "$LAME_LIB"; then
-    log "LAME $LAME_VERSION already built for $TRIPLE (mpglib stripped)"
+    log "LAME $LAME_VERSION already built for $PLATFORM (mpglib stripped)"
     return 0
   fi
   rm -f "$LAME_STAMP" "$LAME_LIB"
@@ -389,14 +393,14 @@ build_opus() {
   local stamp="$PREFIX/.opus-$OPUS_VERSION-mt.stamp"
   local win_opus_src win_opus_build
   if [ -f "$stamp" ] && [ -f "$PREFIX/lib/opus.lib" ] && [ -f "$PREFIX/lib/pkgconfig/opus.pc" ]; then
-    log "Opus $OPUS_VERSION already built for $TRIPLE"
+    log "Opus $OPUS_VERSION already built for $PLATFORM"
     return 0
   fi
   rm -f "$stamp"
   log "Building Opus $OPUS_VERSION (static libopus)"
-  rm -rf "$WORK_DIR/build-opus-$TRIPLE"
+  rm -rf "$WORK_DIR/build-opus-$PLATFORM"
   win_opus_src=$(cygpath -m "$OPUS_SRC")
-  win_opus_build=$(cygpath -m "$WORK_DIR/build-opus-$TRIPLE")
+  win_opus_build=$(cygpath -m "$WORK_DIR/build-opus-$PLATFORM")
   cmake -S "$win_opus_src" -B "$win_opus_build" \
     -G "NMake Makefiles" \
     -DCMAKE_BUILD_TYPE=Release \
@@ -419,7 +423,7 @@ build_opus
 # ---------------------------------------------------------------------------
 
 if [ "$NEED_CONFIGURE" = 1 ]; then
-  log "Configuring FFmpeg $FFMPEG_VERSION for $TRIPLE"
+  log "Configuring FFmpeg $FFMPEG_VERSION for $PLATFORM"
   (
     cd "$FFMPEG_BUILD_DIR"
     if ! PKG_CONFIG_LIBDIR="$PREFIX/lib/pkgconfig" \
@@ -446,22 +450,22 @@ make -C "$FFMPEG_BUILD_DIR" -j "$JOBS" ffmpeg.exe ffprobe.exe
 # before any published file is replaced.
 STAGE=$(mktemp -d "$OUT_DIR/rv-ffmpeg-stage.XXXXXX")
 trap 'rm -rf "$STAGE"' EXIT
-cp "$FFMPEG_BUILD_DIR/ffmpeg.exe" "$STAGE/ffmpeg-$TRIPLE.exe"
-cp "$FFMPEG_BUILD_DIR/ffprobe.exe" "$STAGE/ffprobe-$TRIPLE.exe"
+cp "$FFMPEG_BUILD_DIR/ffmpeg.exe" "$STAGE/ffmpeg-$PLATFORM.exe"
+cp "$FFMPEG_BUILD_DIR/ffprobe.exe" "$STAGE/ffprobe-$PLATFORM.exe"
 check_lame_lib "$LAME_LIB" || die "mp3lame.lib failed verification; $OUT_DIR was left unchanged"
 
-if VERSION_OUTPUT=$("$STAGE/ffmpeg-$TRIPLE.exe" -version 2>/dev/null); then
+if VERSION_OUTPUT=$("$STAGE/ffmpeg-$PLATFORM.exe" -version 2>/dev/null); then
   # FFmpeg 9 dropped the "License:" line from -version; -L prints the banner.
-  LICENSE_LINE=$("$STAGE/ffmpeg-$TRIPLE.exe" -L 2>/dev/null | tr '\n' ' ' |
+  LICENSE_LINE=$("$STAGE/ffmpeg-$PLATFORM.exe" -L 2>/dev/null | tr '\n' ' ' |
     sed 's/.*\(version 2.1 of the License[^.]*\).*/\1/')
 else
-  die "ffmpeg-$TRIPLE.exe -version failed; $OUT_DIR was left unchanged"
+  die "ffmpeg-$PLATFORM.exe -version failed; $OUT_DIR was left unchanged"
 fi
 
 {
   printf 'Reelvox ffmpeg sidecar build information\n\n'
   printf 'Built (UTC): %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  printf 'Target triple: %s\n' "$TRIPLE"
+  printf 'Target platform: %s\n' "$PLATFORM"
   printf 'Toolchain: MSVC (x64) via MSYS2\n'
   printf 'FFmpeg version: %s\n' "$FFMPEG_VERSION"
   printf 'LAME version: %s\n' "$LAME_VERSION"
@@ -475,17 +479,17 @@ fi
   printf '%s\n' "$VERSION_OUTPUT" | sed 's/^/  /'
   printf '\nLicense line: %s\n' "${LICENSE_LINE:-unavailable}"
   printf '\nBinary sizes (bytes):\n'
-  printf '  ffmpeg-%s.exe: %s\n' "$TRIPLE" "$(stat -c%s "$STAGE/ffmpeg-$TRIPLE.exe")"
-  printf '  ffprobe-%s.exe: %s\n' "$TRIPLE" "$(stat -c%s "$STAGE/ffprobe-$TRIPLE.exe")"
+  printf '  ffmpeg-%s.exe: %s\n' "$PLATFORM" "$(stat -c%s "$STAGE/ffmpeg-$PLATFORM.exe")"
+  printf '  ffprobe-%s.exe: %s\n' "$PLATFORM" "$(stat -c%s "$STAGE/ffprobe-$PLATFORM.exe")"
 } >"$STAGE/BUILD_INFO.txt"
 
 (
   cd "$STAGE"
-  sha256sum "ffmpeg-$TRIPLE.exe" "ffprobe-$TRIPLE.exe" >SHA256SUMS
+  sha256sum "ffmpeg-$PLATFORM.exe" "ffprobe-$PLATFORM.exe" >SHA256SUMS
 )
 
-mv "$STAGE/ffmpeg-$TRIPLE.exe" "$OUT_DIR/ffmpeg-$TRIPLE.exe"
-mv "$STAGE/ffprobe-$TRIPLE.exe" "$OUT_DIR/ffprobe-$TRIPLE.exe"
+mv "$STAGE/ffmpeg-$PLATFORM.exe" "$OUT_DIR/ffmpeg-$PLATFORM.exe"
+mv "$STAGE/ffprobe-$PLATFORM.exe" "$OUT_DIR/ffprobe-$PLATFORM.exe"
 mv "$STAGE/BUILD_INFO.txt" "$OUT_DIR/BUILD_INFO.txt"
 mv "$STAGE/SHA256SUMS" "$OUT_DIR/SHA256SUMS"
 
@@ -496,4 +500,4 @@ mv "$STAGE/SHA256SUMS" "$OUT_DIR/SHA256SUMS"
 # stale output.
 printf '%s\n' "$CONFIG_SIGNATURE" >"$CONFIG_STAMP"
 
-log "Wrote $OUT_DIR/ffmpeg-$TRIPLE.exe and $OUT_DIR/ffprobe-$TRIPLE.exe"
+log "Wrote $OUT_DIR/ffmpeg-$PLATFORM.exe and $OUT_DIR/ffprobe-$PLATFORM.exe"

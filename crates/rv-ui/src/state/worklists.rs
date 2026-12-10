@@ -6,6 +6,8 @@
 //! the `_now` variants, which run the same write and completion on the calling thread.
 
 use super::*;
+use rv_core::MenuAction;
+use rv_plugin_api::HostEvent;
 
 /// A worklist write's result with the worklist list read back after it (`None` if that read
 /// failed; the completion re-reads it then).
@@ -60,12 +62,14 @@ impl WorkbenchState {
     }
 
     pub(crate) fn request_worklist_rename(&mut self, worklist_id: i64, cx: &mut Context<Self>) {
-        self.worklist_error = None;
+        self.select_worklist(worklist_id, cx);
         self.draft_revision = self.draft_revision.wrapping_add(1);
         self.worklist_draft = Some(WorklistDraftRequest {
             worklist_id,
             revision: self.draft_revision,
         });
+        self.plugin_services
+            .emit(HostEvent::MenuAction(MenuAction::WorklistRename), cx);
         cx.notify();
     }
 
@@ -86,6 +90,9 @@ impl WorkbenchState {
             return;
         }
         self.last_edit_batch_id = batch_id;
+        self.plugin_services.snapshot.update(cx, |snapshot, _| {
+            snapshot.last_edit_batch_id = batch_id;
+        });
         cx.notify();
     }
 
@@ -123,7 +130,6 @@ impl WorkbenchState {
         insert_at: Option<i64>,
         cx: &mut Context<Self>,
     ) {
-        self.worklist_error = None;
         let op = self.create_worklist_op(name, insert_at);
         self.spawn_library_write(op, Self::finish_create_worklist, cx);
     }
@@ -136,7 +142,6 @@ impl WorkbenchState {
         insert_at: Option<i64>,
         cx: &mut Context<Self>,
     ) -> Option<WorklistSummary> {
-        self.worklist_error = None;
         let op = self.create_worklist_op(name, insert_at);
         self.run_library_write_now(op, Self::finish_create_worklist, cx)
             .ok()
@@ -237,7 +242,6 @@ impl WorkbenchState {
         if name.is_empty() {
             return None;
         }
-        self.worklist_error = None;
         let params = rv_core::RenameWorklistParams { worklist_id, name };
         Some(move |app: &AppService| with_worklists(app, app.rename_worklist(&params).map(drop)))
     }
@@ -260,31 +264,12 @@ impl WorkbenchState {
 
     /// Duplicates a worklist off the GPUI thread and switches to the copy.
     pub fn duplicate_worklist(&mut self, worklist_id: i64, name: String, cx: &mut Context<Self>) {
-        self.worklist_error = None;
         let params = rv_core::DuplicateWorklistParams { worklist_id, name };
         self.spawn_library_write(
             move |app| with_worklists(app, app.duplicate_worklist(&params)),
             Self::finish_create_worklist,
             cx,
         );
-    }
-
-    #[cfg(test)]
-    pub(crate) fn duplicate_worklist_now(
-        &mut self,
-        worklist_id: i64,
-        name: String,
-        cx: &mut Context<Self>,
-    ) -> Option<WorklistSummary> {
-        self.worklist_error = None;
-        let params = rv_core::DuplicateWorklistParams { worklist_id, name };
-        self.run_library_write_now(
-            move |app| with_worklists(app, app.duplicate_worklist(&params)),
-            Self::finish_create_worklist,
-            cx,
-        )
-        .ok()
-        .map(|(created, _)| created)
     }
 
     /// Deletes a worklist off the GPUI thread; the last one cannot be deleted. Deleting the
@@ -348,16 +333,6 @@ impl WorkbenchState {
                 .map(|(_, fallback)| fallback);
             match result {
                 Ok(((), worklists)) => {
-                    if state
-                        .playback_queue_query
-                        .as_ref()
-                        .and_then(|query| query.worklist_id)
-                        == Some(worklist_id)
-                    {
-                        state.playback_queue_query = None;
-                        state.install_playback_queue(Vec::new(), cx);
-                        state.stop_playback(cx);
-                    }
                     let query = state.query.worklist_id;
                     // Still on the deleted list, or already handed over by a drained change.
                     let hand_over = fallback.filter(|fallback| {
@@ -384,7 +359,6 @@ impl WorkbenchState {
     /// the table empties at once; the write's own change reloads it.
     pub fn clear_worklist(&mut self, worklist_id: i64, cx: &mut Context<Self>) {
         self.clear_confirm_worklist_id = None;
-        self.worklist_error = None;
         let params = rv_core::WorklistIdOnlyParams { worklist_id };
         self.spawn_library_write(
             move |app| app.clear_worklist(&params),
@@ -392,18 +366,6 @@ impl WorkbenchState {
             cx,
         );
         cx.notify();
-    }
-
-    #[cfg(test)]
-    pub(crate) fn clear_worklist_now(&mut self, worklist_id: i64, cx: &mut Context<Self>) {
-        self.clear_confirm_worklist_id = None;
-        self.worklist_error = None;
-        let params = rv_core::WorklistIdOnlyParams { worklist_id };
-        let _ = self.run_library_write_now(
-            move |app| app.clear_worklist(&params),
-            Self::finish_clear_worklist(worklist_id),
-            cx,
-        );
     }
 
     fn finish_clear_worklist<T>(
@@ -423,17 +385,6 @@ impl WorkbenchState {
                 }
                 state.clear_tracks_page_state(cx);
                 state.tracks_worklist_id = Some(worklist_id);
-                if state
-                    .playback_queue_query
-                    .as_ref()
-                    .and_then(|query| query.worklist_id)
-                    == Some(worklist_id)
-                {
-                    state.playing_track = None;
-                    state.player().set_queue(Vec::new());
-                    state.install_playback_queue(Vec::new(), cx);
-                    state.stop_playback(cx);
-                }
                 state.switch_worklist(worklist_id, cx);
                 true
             }
@@ -453,30 +404,19 @@ impl WorkbenchState {
             rv_core::RpcErrorCode::NotFound => "shell.worklists.error.notFound",
             _ => "shell.worklists.error.generic",
         };
-        self.worklist_error = Some(self.t(key));
-        cx.notify();
+        self.push_toast(self.t(key), ToastTone::Err, cx);
     }
 
     pub fn request_clear_worklist(&mut self, worklist_id: i64, cx: &mut Context<Self>) {
         if !self.allows_modal(Modal::ClearWorklist) {
             return;
         }
-        self.worklist_error = None;
         self.clear_confirm_worklist_id = Some(worklist_id);
         cx.notify();
     }
 
     pub fn clear_confirm_worklist_id(&self) -> Option<i64> {
         self.clear_confirm_worklist_id
-    }
-
-    pub(crate) fn worklist_error(&self) -> Option<&str> {
-        self.worklist_error.as_deref()
-    }
-
-    pub(crate) fn dismiss_worklist_error(&mut self, cx: &mut Context<Self>) {
-        self.worklist_error = None;
-        cx.notify();
     }
 
     pub fn cancel_clear_worklist(&mut self, cx: &mut Context<Self>) {

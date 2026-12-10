@@ -10,7 +10,7 @@ use rv_core::{FileFailure, FileFailureCode, ScanReport};
 use rv_db::{
     DatabaseError, LibraryDatabase, LibraryRepository, NewTrack, TrackScanState, is_below,
 };
-use rv_taglib::{TaglibErrorKind, read_audio_metadata_streaming_cover};
+use rv_taglib::{TaglibErrorKind, TaglibExecutor, TaglibPriority};
 use tokio::sync::mpsc;
 use tokio::task::{JoinError, JoinSet};
 
@@ -23,7 +23,7 @@ pub(crate) use crate::scan_writer::ScanProbe;
 use crate::scan_writer::{FLUSH_INTERVAL, RowWriter, WriterState};
 use crate::support::{
     absolute_path, canonicalize, first_tag, joined_tag, now_iso, ordinary_path, parse_int_pair,
-    parse_year_prop, path_to_string, positive_i32, streamed_cover_hash,
+    parse_year_prop, path_to_string, positive_i32,
 };
 use crate::walk::{WalkResult, walk_import_paths, walk_root_directory};
 
@@ -50,6 +50,7 @@ pub struct ScanProgress {
 /// remainder is dropped, and the error is returned.
 #[derive(Default)]
 pub struct ScanOptions {
+    pub taglib: Option<Arc<dyn TaglibExecutor>>,
     pub concurrency: Option<usize>,
     pub batch_size: Option<usize>,
     pub full: bool,
@@ -515,6 +516,10 @@ async fn produce_rows(
         .unwrap_or_else(default_scan_concurrency)
         .clamp(1, 64);
 
+    let taglib = options
+        .taglib
+        .clone()
+        .unwrap_or_else(crate::taglib_exec::default_taglib_executor);
     let mut cues = CuePhase {
         options,
         cue_by_sheet: &snapshot.cue_by_sheet,
@@ -532,7 +537,7 @@ async fn produce_rows(
                 return Ok(cues.cancelled(snapshot.all_paths));
             }
             let cached = (!options.full).then_some(snapshot.backing_audio.as_ref());
-            let parsed = parse_cue_sheet_with_cache(&cue.path, cached).await;
+            let parsed = parse_cue_sheet_with_cache(&cue.path, cached, Arc::clone(&taglib)).await;
             cues.accept(cue_outcome(&cue.path, parsed), rows_tx, state)
                 .await?;
         }
@@ -560,9 +565,10 @@ async fn produce_rows(
             }
             let cue_path = cue.path.clone();
             let backing = Arc::clone(&snapshot.backing_audio);
+            let taglib = Arc::clone(&taglib);
             cue_tasks.spawn(async move {
                 let cached = (!full).then_some(backing.as_ref());
-                let parsed = parse_cue_sheet_with_cache(&cue_path, cached).await;
+                let parsed = parse_cue_sheet_with_cache(&cue_path, cached, taglib).await;
                 (idx, cue_outcome(&cue_path, parsed))
             });
         }
@@ -671,13 +677,14 @@ async fn produce_rows(
         let rows_tx = rows_tx.clone();
         let progress_tx = progress_consumer.as_ref().map(|(tx, _)| tx.clone());
         let progress_aborted_worker = Arc::clone(&progress_aborted);
+        let taglib = Arc::clone(&taglib);
         tasks.spawn(async move {
             let current_dir = if progress_tx.is_some() {
                 candidate.path.parent().map(path_to_string)
             } else {
                 None
             };
-            let outcome = read_single_audio_candidate(candidate).await?;
+            let outcome = read_single_audio_candidate(candidate, taglib).await?;
             send_rows(&rows_tx, &state, vec![outcome.row]).await?;
             let mut guard = tally.lock().expect("scan tally");
             if let Some(failure) = outcome.failure {
@@ -776,10 +783,14 @@ enum BlockingReadResult {
     },
 }
 
-async fn read_single_audio_candidate(candidate: ScanCandidate) -> Result<ReadOutcome, ScanError> {
-    let step = tokio::task::spawn_blocking(move || read_candidate_with_taglib(candidate))
-        .await
-        .map_err(scan_worker_error)?;
+async fn read_single_audio_candidate(
+    candidate: ScanCandidate,
+    taglib: Arc<dyn TaglibExecutor>,
+) -> Result<ReadOutcome, ScanError> {
+    let step =
+        tokio::task::spawn_blocking(move || read_candidate_with_taglib(candidate, taglib.as_ref()))
+            .await
+            .map_err(scan_worker_error)?;
 
     let (candidate, taglib_message) = match step {
         BlockingReadResult::Ready(outcome) => return Ok(*outcome),
@@ -857,10 +868,11 @@ async fn read_single_audio_candidate(candidate: ScanCandidate) -> Result<ReadOut
     })
 }
 
-fn read_candidate_with_taglib(candidate: ScanCandidate) -> BlockingReadResult {
-    match read_audio_metadata_streaming_cover(&candidate.path, |bytes, _mime| {
-        streamed_cover_hash(&candidate.path, bytes)
-    }) {
+fn read_candidate_with_taglib(
+    candidate: ScanCandidate,
+    taglib: &dyn TaglibExecutor,
+) -> BlockingReadResult {
+    match taglib.read_summary_with_cover_hash(&candidate.path, TaglibPriority::Background) {
         Ok((meta, streamed_hash)) => {
             let (track_no, track_total) = parse_int_pair(
                 &meta.properties,
@@ -915,12 +927,14 @@ fn read_candidate_with_taglib(candidate: ScanCandidate) -> BlockingReadResult {
         }
         Err(error) => {
             let taglib_message = error.to_string();
-            // Empty 0-byte files and OS-level IO/path errors cannot be decoded by ffprobe;
-            // fail directly without paying subprocess fork/exec overhead.
+            // A worker crash or timeout makes this file unfit for another probe.
             if candidate.size == 0
                 || matches!(
                     error.kind(),
-                    TaglibErrorKind::Io | TaglibErrorKind::InvalidInput
+                    TaglibErrorKind::Io
+                        | TaglibErrorKind::InvalidInput
+                        | TaglibErrorKind::Crashed
+                        | TaglibErrorKind::Timeout
                 )
             {
                 let code = if error.kind() == TaglibErrorKind::Io {
@@ -1190,5 +1204,31 @@ fn report_from_walk(walk: &WalkResult, summary: &IngestSummary, marked_missing: 
         marked_missing,
         cancelled: summary.cancelled,
         failures: summary.failures.clone(),
+    }
+}
+
+#[cfg(test)]
+mod worker_tests {
+    use super::*;
+    use crate::taglib_exec::tests::FailingTaglib;
+
+    #[test]
+    fn worker_failures_never_enter_the_ffprobe_path() {
+        for kind in [TaglibErrorKind::Crashed, TaglibErrorKind::Timeout] {
+            let result = read_candidate_with_taglib(
+                ScanCandidate {
+                    path: "usable.wav".into(),
+                    path_str: "usable.wav".into(),
+                    size: 1234,
+                    mtime: 1,
+                },
+                &FailingTaglib::new(kind),
+            );
+            let BlockingReadResult::Ready(outcome) = result else {
+                panic!("a worker error must bypass ffprobe");
+            };
+            assert_eq!(outcome.failure.unwrap().code, FileFailureCode::Corrupt);
+            assert!(outcome.row.scan_error.unwrap().contains(kind.as_str()));
+        }
     }
 }

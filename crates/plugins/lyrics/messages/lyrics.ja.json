@@ -1,6 +1,9 @@
 {
   "$schema": "https://inlang.com/schema/inlang-message-format",
   "lyrics.name": "歌詞",
+  "lyrics.live.name": "ライブ歌詞",
+  "lyrics.live.open": "ライブ歌詞を開く",
+  "lyrics.track.name": "歌詞表示・編集",
   "lyrics.command.open": "歌詞を開く",
   "lyrics.menu.view": "歌詞を表示",
   "lyrics.menu.edit": "歌詞を編集",
@@ -24,6 +27,7 @@
   "lyrics.empty.noTrackDesc": "再生を開始すると歌詞が追従表示されます。ライブラリで曲を右クリックして表示・編集することもできます。",
   "lyrics.empty.noLyricsTitle": "歌詞がありません",
   "lyrics.empty.noLyricsDesc": "タイムスタンプ付き LRC またはプレーンテキストの歌詞を入力するか、既存の .lrc ファイルをインポートしてください。",
+  "lyrics.live.noLyricsDesc": "再生中のトラックに歌詞がありません。トラック歌詞エディターを開いて歌詞を追加できます。",
   "lyrics.empty.startEdit": "歌詞を編集",
   "lyrics.empty.importLrc": ".lrc をインポート",
   "lyrics.editor.kindSynced": "タイムスタンプあり",

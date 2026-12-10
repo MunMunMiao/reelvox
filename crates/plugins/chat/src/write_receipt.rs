@@ -17,7 +17,7 @@ use super::message_parts::{
 use super::tool_card::json_details;
 use super::{ChatView, DiffFetch};
 use rv_ui_kit::components::{
-    BadgeVariant, MonoButton, MonoButtonSize, StatusBadge, disclosure_chevron,
+    BadgeVariant, MonoButton, MonoButtonSize, StatusBadge, SurfaceCard, disclosure_chevron,
 };
 use rv_ui_kit::theme::mono_font_family;
 
@@ -109,18 +109,16 @@ pub(crate) fn render_write_card(
         .then(|| extract_tool_error_text(call))
         .flatten();
     let card_id = format!("tool-card-{}-{}", call.name, call.id);
-    let mut card = div()
+    let border = if !undone && call.status == ToolStatus::Error {
+        theme.err.opacity(0.45)
+    } else {
+        theme.border
+    };
+    let mut card = SurfaceCard::subtle(theme)
         .id(SharedString::from(card_id))
-        .test_support()
+        .border_override(border)
         .w_full()
-        .rounded(px(theme.radius_lg))
-        .border_1()
-        .border_color(if !undone && call.status == ToolStatus::Error {
-            theme.err.opacity(0.45)
-        } else {
-            theme.border
-        })
-        .bg(theme.bg_panel)
+        .rounded(metrics::RADIUS_LG)
         .p(metrics::SPACE_12)
         .flex()
         .flex_col()
@@ -479,18 +477,14 @@ fn render_diff_items(
             .to_owned();
         let track_id = item.track_id;
         let call_id = call.id.clone();
-        let mut card = div()
+        let mut card = SurfaceCard::recessed(theme)
             .id(SharedString::from(format!(
                 "write-track-{call_id}-{track_id}"
             )))
-            .test_support()
             .role(Role::Group)
             .aria_label(name.clone())
+            .rounded(metrics::RADIUS_SM)
             .p_2()
-            .rounded(px(theme.radius_sm))
-            .bg(theme.bg)
-            .border_1()
-            .border_color(theme.border)
             .flex()
             .flex_col()
             .gap_1()

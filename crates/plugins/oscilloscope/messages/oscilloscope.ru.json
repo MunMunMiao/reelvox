@@ -18,7 +18,6 @@
   "oscilloscope.config.trigger": "Запуск",
   "oscilloscope.config.verticalGain": "Вертикальное усиление",
   "oscilloscope.config.viewMode": "Вид",
-  "oscilloscope.idle": "Ожидание воспроизведения…",
   "oscilloscope.name": "Осциллограф",
   "oscilloscope.palette.classic": "Классическая",
   "oscilloscope.palette.darkScope": "Тёмный экран",
@@ -36,5 +35,7 @@
   "oscilloscope.view.xy": "X-Y",
   "oscilloscope.width.medium": "Средняя",
   "oscilloscope.width.thick": "Толстая",
-  "oscilloscope.width.thin": "Тонкая"
+  "oscilloscope.width.thin": "Тонкая",
+  "oscilloscope.config.sectionDisplay": "Форма волны",
+  "oscilloscope.config.sectionCapture": "Захват и триггер"
 }

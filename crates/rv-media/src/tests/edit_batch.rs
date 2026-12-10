@@ -127,6 +127,7 @@ async fn cover_keep_and_replacement_undo_with_and_without_a_backup() {
         .unwrap()
         .track_ids_by_key[&track.track_key];
     let mut request = ApplyEditsRequest {
+        taglib: None,
         source: EditSource::UiSingle,
         data_dir: scratch.path("data"),
         summary: "\u{feff}".into(),
@@ -240,6 +241,7 @@ async fn concurrent_undo_restores_cover_replacement_once() {
     let edit = apply_track_edits(
         &db,
         &ApplyEditsRequest {
+            taglib: None,
             source: EditSource::UiSingle,
             summary: "Replace cover".into(),
             data_dir: scratch.path("data"),
@@ -316,6 +318,7 @@ async fn cue_undo_verifies_backup_before_replacing_sheet_and_keeps_permissions()
     let edit = apply_track_edits(
         &db,
         &ApplyEditsRequest {
+            taglib: None,
             source: EditSource::UiSingle,
             summary: "rename".into(),
             data_dir: scratch.path("data"),
@@ -403,6 +406,7 @@ async fn tag_aliases_follow_json_order_at_the_edit_entrypoint() {
         apply_track_edits(
             &db,
             &ApplyEditsRequest {
+                taglib: None,
                 source: EditSource::UiSingle,
                 summary: "change date".into(),
                 data_dir: scratch.path("data"),
@@ -435,6 +439,7 @@ async fn ui_edits_store_no_prose_and_the_diff_names_the_edited_title() {
         .unwrap()
         .track_ids_by_key[&track.track_key];
     let request = |source, summary: &str, title: &str| ApplyEditsRequest {
+        taglib: None,
         source,
         summary: summary.into(),
         data_dir: scratch.path("data"),
@@ -494,6 +499,7 @@ async fn file_undo_indexes_completed_restores_before_rejecting_unsaved_snapshot_
     let edit = apply_track_edits(
         &db,
         &ApplyEditsRequest {
+            taglib: None,
             source: EditSource::UiSingle,
             summary: "change title".into(),
             data_dir: scratch.path("data"),
@@ -583,6 +589,7 @@ fn cue_parsing_and_indexed_edits_reject_a_fifo_without_blocking() {
         runtime.block_on(async {
             let guards = crate::GLOBAL_WRITE_GATE.acquire_paths([cue.clone()]).await;
             let request = ApplyEditsRequest {
+                taglib: None,
                 source: EditSource::UiSingle,
                 summary: "Edit indexed CUE".into(),
                 data_dir,
@@ -890,6 +897,7 @@ async fn edits_formats_covers_cue_and_undo() {
     let edited = apply_track_edits(
         &handle,
         &ApplyEditsRequest {
+            taglib: None,
             source: EditSource::UiSingle,
             summary: "Multi-format metadata update".into(),
             data_dir: data.clone(),
@@ -963,6 +971,7 @@ async fn edits_formats_covers_cue_and_undo() {
     let cue_edit = apply_track_edits(
         &handle,
         &ApplyEditsRequest {
+            taglib: None,
             source: EditSource::UiSingle,
             summary: "Edit CUE track full fields".into(),
             data_dir: data.clone(),
@@ -1000,6 +1009,7 @@ async fn edits_formats_covers_cue_and_undo() {
     let replaced = apply_track_edits(
         &handle,
         &ApplyEditsRequest {
+            taglib: None,
             source: EditSource::UiSingle,
             summary: "Replace cover".into(),
             data_dir: data.clone(),
@@ -1032,6 +1042,7 @@ async fn edits_formats_covers_cue_and_undo() {
         let rejected = apply_track_edits(
             &handle,
             &ApplyEditsRequest {
+                taglib: None,
                 source: EditSource::Agent,
                 summary: "invalid value".into(),
                 data_dir: data.clone(),
@@ -1055,6 +1066,7 @@ async fn edits_formats_covers_cue_and_undo() {
         apply_track_edits(
             &handle,
             &ApplyEditsRequest {
+                taglib: None,
                 source: EditSource::Agent,
                 summary: "empty".into(),
                 data_dir: data.clone(),
@@ -1070,6 +1082,7 @@ async fn edits_formats_covers_cue_and_undo() {
         apply_track_edits(
             &handle,
             &ApplyEditsRequest {
+                taglib: None,
                 source: EditSource::Agent,
                 summary: "bad-cover".into(),
                 data_dir: data.clone(),
@@ -1091,6 +1104,7 @@ async fn edits_formats_covers_cue_and_undo() {
         apply_track_edits(
             &handle,
             &ApplyEditsRequest {
+                taglib: None,
                 source: EditSource::Agent,
                 summary: "bad-cover".into(),
                 data_dir: data,
@@ -1113,6 +1127,7 @@ async fn edits_formats_covers_cue_and_undo() {
         apply_track_edits(
             &handle,
             &ApplyEditsRequest {
+                taglib: None,
                 source: EditSource::Agent,
                 summary: " ".into(),
                 data_dir: scratch.path("data"),
@@ -1128,6 +1143,7 @@ async fn edits_formats_covers_cue_and_undo() {
         apply_track_edits(
             &handle,
             &ApplyEditsRequest {
+                taglib: None,
                 source: EditSource::Agent,
                 summary: "missing".into(),
                 data_dir: scratch.path("data"),
@@ -1171,6 +1187,7 @@ async fn edits_formats_covers_cue_and_undo() {
         apply_track_edits(
             &handle,
             &ApplyEditsRequest {
+                taglib: None,
                 source: EditSource::Agent,
                 summary: "shn".into(),
                 data_dir: scratch.path("data"),
@@ -1190,6 +1207,7 @@ async fn edits_formats_covers_cue_and_undo() {
         apply_track_edits(
             &handle,
             &ApplyEditsRequest {
+                taglib: None,
                 source: EditSource::Agent,
                 summary: "cue-cover".into(),
                 data_dir: scratch.path("data"),
@@ -1205,6 +1223,7 @@ async fn edits_formats_covers_cue_and_undo() {
         apply_track_edits(
             &handle,
             &ApplyEditsRequest {
+                taglib: None,
                 source: EditSource::Agent,
                 summary: "bad-cover-file".into(),
                 data_dir: scratch.path("data"),
@@ -1226,6 +1245,7 @@ async fn edits_formats_covers_cue_and_undo() {
         apply_track_edits(
             &handle,
             &ApplyEditsRequest {
+                taglib: None,
                 source: EditSource::Agent,
                 summary: "missing-copy-src".into(),
                 data_dir: scratch.path("data"),
@@ -1247,6 +1267,7 @@ async fn edits_formats_covers_cue_and_undo() {
         apply_track_edits(
             &handle,
             &ApplyEditsRequest {
+                taglib: None,
                 source: EditSource::Agent,
                 summary: "coverless-copy".into(),
                 data_dir: scratch.path("data"),
@@ -1270,6 +1291,7 @@ async fn edits_formats_covers_cue_and_undo() {
         apply_track_edits(
             &handle,
             &ApplyEditsRequest {
+                taglib: None,
                 source: EditSource::UiSingle,
                 summary: "missing-file".into(),
                 data_dir: scratch.path("data"),
@@ -1290,6 +1312,7 @@ async fn edits_formats_covers_cue_and_undo() {
         apply_track_edits(
             &handle,
             &ApplyEditsRequest {
+                taglib: None,
                 source: EditSource::UiSingle,
                 summary: "missing-cue".into(),
                 data_dir: scratch.path("data"),
@@ -1321,6 +1344,7 @@ async fn edits_formats_covers_cue_and_undo() {
                 apply_track_edits(
                     &handle,
                     &ApplyEditsRequest {
+                        taglib: None,
                         source: EditSource::UiSingle,
                         summary: "locked".into(),
                         data_dir: scratch.path("data"),
@@ -1348,6 +1372,7 @@ async fn edits_formats_covers_cue_and_undo() {
                 apply_track_edits(
                     &handle,
                     &ApplyEditsRequest {
+                        taglib: None,
                         source: EditSource::UiSingle,
                         summary: "locked-cue".into(),
                         data_dir: scratch.path("data"),
@@ -1832,6 +1857,7 @@ async fn cue_invalid_patch_maps_to_invalid_input() {
     let error = apply_track_edits(
         &handle,
         &ApplyEditsRequest {
+            taglib: None,
             source: EditSource::UiSingle,
             summary: "reject quoted cue title".into(),
             data_dir: scratch.path("data"),
@@ -1879,6 +1905,7 @@ async fn apply_track_edits_commits_completed_writes_and_undo_batch_on_mid_batch_
     let err = apply_track_edits(
         &handle,
         &ApplyEditsRequest {
+            taglib: None,
             source: EditSource::UiBatch,
             summary: "partial batch".into(),
             data_dir: scratch.path("data"),
@@ -1978,6 +2005,7 @@ async fn apply_track_edits_caches_set_file_and_invalidates_copy_from_track_on_so
     let result = apply_track_edits(
         &handle,
         &ApplyEditsRequest {
+            taglib: None,
             source: EditSource::UiBatch,
             summary: "copy invalidate copy".into(),
             data_dir: scratch.path("data"),
@@ -2055,6 +2083,7 @@ async fn apply_track_edits_and_undo_handle_over_500_tracks_in_batched_transactio
     let applied = apply_track_edits(
         &handle,
         &ApplyEditsRequest {
+            taglib: None,
             source: EditSource::UiBatch,
             summary: "550 track batch".into(),
             data_dir: scratch.path("data"),
@@ -2129,6 +2158,7 @@ async fn a_shared_cover_is_backed_up_once_per_image_and_every_track_undoes() {
     let edit = apply_track_edits(
         &db,
         &ApplyEditsRequest {
+            taglib: None,
             source: EditSource::Agent,
             data_dir: data_dir.clone(),
             summary: "Replace the album cover".into(),
@@ -2273,6 +2303,7 @@ async fn multi_picture_distinct_covers_backup_restore_strict_missing_and_legacy_
     let cleared = apply_track_edits(
         &db,
         &ApplyEditsRequest {
+            taglib: None,
             source: EditSource::UiSingle,
             summary: "Clear multi cover".into(),
             data_dir: data_dir.clone(),
@@ -2294,6 +2325,7 @@ async fn multi_picture_distinct_covers_backup_restore_strict_missing_and_legacy_
     let cleared_again = apply_track_edits(
         &db,
         &ApplyEditsRequest {
+            taglib: None,
             source: EditSource::UiSingle,
             summary: "Clear multi cover again".into(),
             data_dir: data_dir.clone(),
@@ -2368,6 +2400,7 @@ async fn undo_edit_batch_reports_partial_commit_when_later_item_fails() {
     let applied = apply_track_edits(
         &db,
         &ApplyEditsRequest {
+            taglib: None,
             source: EditSource::UiBatch,
             summary: "edit two tracks".into(),
             data_dir: scratch.path("data"),
@@ -2407,4 +2440,68 @@ async fn undo_edit_batch_reports_partial_commit_when_later_item_fails() {
             .undone_at
             .is_none()
     );
+}
+
+#[tokio::test]
+async fn worker_edit_errors_preserve_the_code_and_clean_staged_undo() {
+    use rv_taglib::TaglibErrorKind;
+
+    use crate::metadata_edit::undo_edit_batch_with_progress;
+    use crate::taglib_exec::tests::FailingTaglib;
+
+    for (kind, code) in [
+        (TaglibErrorKind::Crashed, EditErrorCode::Corrupt),
+        (TaglibErrorKind::Timeout, EditErrorCode::Timeout),
+    ] {
+        let scratch = Scratch::new();
+        let path = scratch.path("track.wav");
+        write_sine_wav(&path, 44_100, 80);
+        let db = open_db();
+        let repo = LibraryRepository::new(db.clone());
+        let track = dummy_track(path.to_str().unwrap());
+        let ids = repo.upsert_tracks(std::slice::from_ref(&track)).unwrap();
+        let id = ids.track_ids_by_key[&track.track_key];
+        let taglib = Arc::new(FailingTaglib::new(kind));
+        let mut request = ApplyEditsRequest {
+            source: EditSource::UiSingle,
+            summary: String::new(),
+            data_dir: scratch.path("data"),
+            edits: vec![plan(
+                id,
+                BTreeMap::from([("TITLE".into(), field_set(&["Changed"]))]),
+                None,
+            )],
+            taglib: Some(taglib.clone()),
+        };
+        let error = apply_track_edits(&db, &request).await.unwrap_err();
+        assert_eq!(error.code, code);
+        assert!(error.partial.is_none());
+
+        request.taglib = None;
+        let result = apply_track_edits(&db, &request).await.unwrap();
+        let edited_bytes = fs::read(&path).unwrap();
+        let error = undo_edit_batch_with_progress(
+            &db,
+            result.batch_id,
+            &request.data_dir,
+            None,
+            Some(taglib.clone()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, code);
+        assert!(error.partial.is_none());
+        assert_eq!(fs::read(&path).unwrap(), edited_bytes);
+        let staged = taglib.staged_writes.lock().unwrap().clone();
+        assert_eq!(staged.len(), 1);
+        assert!(!staged[0].exists());
+
+        assert_eq!(
+            undo_edit_batch(&db, result.batch_id)
+                .await
+                .unwrap()
+                .restored_track_ids,
+            [id]
+        );
+    }
 }

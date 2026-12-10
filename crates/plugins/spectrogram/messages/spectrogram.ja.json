@@ -54,16 +54,20 @@
   "spectrogram.header.exportPng": "PNG を書き出す",
   "spectrogram.header.resetZoom": "1:1",
   "spectrogram.header.swapAb": "A/B を入れ替え",
+  "spectrogram.live.name": "ライブスペクトログラム",
   "spectrogram.loading": "解析中… {percent}%",
   "spectrogram.menu.inspect": "スペクトログラムを解析",
   "spectrogram.name": "スペクトログラム",
   "spectrogram.probe.compare": "{time} · {freq} · A {dbA} | B {dbB}（Δ {delta}）",
-  "spectrogram.probe.idle": "グラフにカーソルを合わせると、時間・周波数・レベルを表示します。",
   "spectrogram.probe.single": "{time} · {freq} · {db}",
   "spectrogram.tab.count": "{count} トラックのスペクトログラム",
   "spectrogram.tab.following": "♪ スペクトログラム",
   "spectrogram.toast.exportErr": "PNG の書き出しに失敗しました: {error}",
   "spectrogram.toast.exportOk": "スペクトログラムの PNG を保存しました",
   "spectrogram.toast.maxTracks": "先頭 {max} トラックを比較します",
-  "spectrogram.untitled": "無題"
+  "spectrogram.track.name": "スペクトログラムビューアー",
+  "spectrogram.untitled": "無題",
+  "spectrogram.config.sectionDisplay": "表示と配色",
+  "spectrogram.config.sectionAnalysis": "解析パラメータ",
+  "spectrogram.config.sectionCompare": "比較"
 }

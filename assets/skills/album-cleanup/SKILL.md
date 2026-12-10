@@ -1,7 +1,6 @@
 ---
 name: album-cleanup
 description: "Tidy one album: verify per-disc track counts/numbering, unify ALBUM, ALBUMARTIST, and DATE, and copy or attach cover art after user confirmation. Trigger phrases: clean up this album, fix track numbers, album has no cover, missing disc number, album artist inconsistent, 整理这张专辑, 补齐音轨号, 专辑没有封面, 碟号不对."
-license: CC0-1.0
 metadata:
   owner: reelvox
   version: "2"

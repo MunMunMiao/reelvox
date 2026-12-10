@@ -1,6 +1,9 @@
 {
   "$schema": "https://inlang.com/schema/inlang-message-format",
   "lyrics.name": "كلمات الأغنية",
+  "lyrics.live.name": "كلمات مباشرة",
+  "lyrics.live.open": "فتح الكلمات المباشرة",
+  "lyrics.track.name": "عارض ومحرر الكلمات",
   "lyrics.command.open": "فتح الكلمات",
   "lyrics.menu.view": "عرض الكلمات",
   "lyrics.menu.edit": "تعديل الكلمات",
@@ -24,6 +27,7 @@
   "lyrics.empty.noTrackDesc": "ابدأ التشغيل لتتابع الكلمات، أو انقر بزر الفأرة الأيمن على أي مقطع في المكتبة لعرض الكلمات أو تعديلها.",
   "lyrics.empty.noLyricsTitle": "لا توجد كلمات بعد",
   "lyrics.empty.noLyricsDesc": "أضف كلمات LRC موقّتة أو نصًا عاديًا، أو استورد ملف .lrc موجودًا.",
+  "lyrics.live.noLyricsDesc": "لا توجد كلمات لهذا المقطع بعد. افتح محرر كلمات المقطع لإضافة كلمات.",
   "lyrics.empty.startEdit": "تعديل الكلمات",
   "lyrics.empty.importLrc": "استيراد .lrc",
   "lyrics.editor.kindSynced": "موقّتة (LRC)",

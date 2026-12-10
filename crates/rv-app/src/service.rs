@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, UNIX_EPOCH};
 
 use rv_ai::{
@@ -25,20 +25,27 @@ use rv_db::{
 };
 use rv_media::ToolVersions;
 use rv_secrets::{AesGcmCipher, AppLogger, OsKeyringCipher, SecretCipher, SecretStore};
+use rv_taglib::TaglibExecutor;
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::error::{internal_error, map_domain_error_to_rpc, not_found, rpc};
+use crate::library_session::LibrarySession;
 use crate::logging::{init_tracing, write_frontend_log};
 use crate::media_ops::{AppMediaOps, MediaOperations, MediaProgress};
+use crate::playback_controller::PlaybackController;
 use crate::shell::{
     DesktopShellHooks, HeadlessDesktopShellHooks, ProductionDesktopShellHooks, QuitGuard,
     is_safe_external_url,
 };
 use crate::spectrogram_ops::SpectrogramCache;
+use crate::transcode_queue::{EnqueueTranscodeInput, TranscodeJobRecord, TranscodeQueueService};
 use crate::transport::PlayerTransport;
 use crate::validate::stream_params;
+use crate::worker::{
+    WorkerCounts, WorkerExecutable, WorkerMode, WorkerPoolConfig, WorkerSupervisor,
+};
 
 const QUIT_ACK_TIMEOUT: Duration = Duration::from_millis(2_000);
 
@@ -57,6 +64,9 @@ pub struct AppServiceConfig {
     pub secret_cipher: Option<Arc<dyn SecretCipher>>,
     pub shell_hooks: Option<Arc<dyn DesktopShellHooks>>,
     pub headless_audio: bool,
+    pub worker_mode: WorkerMode,
+    pub worker_executable: Option<WorkerExecutable>,
+    pub worker_pool_config: WorkerPoolConfig,
 }
 
 impl std::fmt::Debug for AppServiceConfig {
@@ -69,6 +79,8 @@ impl std::fmt::Debug for AppServiceConfig {
             .field("diagnostics_dir", &self.diagnostics_dir)
             .field("app_version", &self.app_version)
             .field("headless_audio", &self.headless_audio)
+            .field("worker_mode", &self.worker_mode)
+            .field("worker_pool_config", &self.worker_pool_config)
             .finish_non_exhaustive()
     }
 }
@@ -85,6 +97,9 @@ impl AppServiceConfig {
             secret_cipher: None,
             shell_hooks: None,
             headless_audio: false,
+            worker_mode: WorkerMode::Subprocess,
+            worker_executable: None,
+            worker_pool_config: WorkerPoolConfig::default(),
         }
     }
 
@@ -93,6 +108,9 @@ impl AppServiceConfig {
         config.secret_cipher = Some(Arc::new(AesGcmCipher::generate()));
         config.shell_hooks = Some(Arc::new(HeadlessDesktopShellHooks::default()));
         config.headless_audio = true;
+        if std::env::var_os("RV_WORKER_PATH").is_none() {
+            config.worker_mode = WorkerMode::InProcess;
+        }
         config
     }
 
@@ -319,7 +337,7 @@ impl Drop for EventBatchGuard<'_> {
     }
 }
 
-struct AppInner {
+pub(crate) struct AppInner {
     db: LibraryDatabase,
     repo: LibraryRepository,
     settings: SettingsService,
@@ -337,8 +355,12 @@ struct AppInner {
     logger: AppLogger,
     cover_cache: CoverCache,
     playback_cache: PlaybackCache,
+    workers: WorkerSupervisor,
     media_operations: Arc<MediaOperations>,
     transport: PlayerTransport,
+    playback: PlaybackController,
+    library_session: LibrarySession,
+    transcode_queue: TranscodeQueueService,
     /// Bounded LRU of analyzed spectrograms keyed by track, file stamp and FFT settings.
     spectrogram_cache: Mutex<SpectrogramCache>,
     providers: ProvidersRepository,
@@ -433,6 +455,10 @@ engine_handles! {
 }
 
 impl AppService {
+    pub(crate) fn from_inner(inner: Arc<AppInner>) -> Self {
+        Self { inner }
+    }
+
     /// The audio engine behind [`Self::transport`].
     #[cfg(any(test, feature = "test-support"))]
     pub fn audio_player(&self) -> &AudioPlayer {
@@ -448,6 +474,11 @@ impl AppService {
 impl AppService {
     pub fn open(config: AppServiceConfig) -> Result<Self, RpcErrorPayload> {
         init_tracing();
+        let workers = rpc(WorkerSupervisor::open(
+            config.worker_mode,
+            config.worker_executable,
+            config.worker_pool_config,
+        ))?;
         let data_dir = absolutize(&config.data_dir);
         let logs_dir = config
             .logs_dir
@@ -485,11 +516,16 @@ impl AppService {
         let repo = LibraryRepository::new(db.clone());
         let settings = SettingsService::new(db.clone());
         let logger = AppLogger::new(&logs_dir);
-        let cover_cache = CoverCache::new(data_dir.join("cache/covers"));
+        let cover_dir = data_dir.join("cache/covers");
+        let cover_cache = match workers.taglib_executor() {
+            Some(taglib) => CoverCache::with_taglib(cover_dir, taglib),
+            None => CoverCache::new(cover_dir),
+        };
         let playback_cache = PlaybackCache::new(data_dir.join("cache/playback"));
         // The FFmpeg sidecar is looked up once, in rv-media's documented order, and the player
         // keeps that path for every transcoded track.
         let audio = AudioPlayer::with_config(AudioPlayerConfig {
+            taglib: workers.taglib_executor(),
             headless: config.headless_audio,
             ffmpeg_path: rv_media::resolve_ffmpeg_binary().ok(),
         });
@@ -532,7 +568,10 @@ impl AppService {
             Arc::clone(&emit),
             open_external,
         ));
-        let media_operations = Arc::new(MediaOperations::new(Arc::clone(&telemetry)));
+        let media_operations = Arc::new(MediaOperations::new(
+            Arc::clone(&telemetry),
+            workers.taglib_executor(),
+        ));
         let media = Arc::new(AppMediaOps {
             db: db.clone(),
             data_dir: data_dir.clone(),
@@ -545,6 +584,14 @@ impl AppService {
         let providers = ProvidersRepository::new(db.clone(), secrets.clone());
         let skills = SkillsService::new(db.clone(), &data_dir);
         let persistence = ChatPersistence::new(db.clone());
+        let quit_guard = QuitGuard::new();
+        let transcode_queue = TranscodeQueueService::new(
+            db.clone(),
+            Arc::clone(&telemetry),
+            workers.taglib_executor(),
+            Arc::clone(&emit),
+            quit_guard.clone(),
+        );
         let agent = Arc::new(AgentService::new(
             db.clone(),
             providers.clone(),
@@ -565,16 +612,20 @@ impl AppService {
         // Reset startup bootstrap queries so user/test snapshots begin clean from open().
         telemetry.reset();
         Ok(Self {
-            inner: Arc::new(AppInner {
+            inner: Arc::new_cyclic(|weak| AppInner {
                 db,
-                repo,
-                settings,
+                repo: repo.clone(),
+                settings: settings.clone(),
                 settings_lock: Mutex::new(0),
                 secrets,
                 logger,
                 cover_cache,
                 playback_cache,
+                workers,
                 media_operations,
+                playback: PlaybackController::new(Weak::clone(weak), audio.clone(), repo, settings),
+                library_session: LibrarySession::new(Weak::clone(weak)),
+                transcode_queue,
                 transport: PlayerTransport::new(audio),
                 spectrogram_cache: Mutex::new(SpectrogramCache::default()),
                 providers,
@@ -582,7 +633,7 @@ impl AppService {
                 persistence,
                 mcp,
                 agent,
-                quit_guard: QuitGuard::new(),
+                quit_guard,
                 shell,
                 data_dir,
                 logs_dir,
@@ -601,6 +652,36 @@ impl AppService {
     /// The transport controls the UI drives (queue, load, play/pause, seek, volume).
     pub fn transport(&self) -> &PlayerTransport {
         &self.inner.transport
+    }
+
+    /// Headless playback coordinator synchronized with [`Self::transport`] and settings.
+    pub fn playback(&self) -> &PlaybackController {
+        &self.inner.playback
+    }
+
+    /// Revision-ordered library query session and atomic worklist write coordinator.
+    pub fn library_session(&self) -> &LibrarySession {
+        &self.inner.library_session
+    }
+
+    /// Enqueues a background batch transcode job independent of any open UI pane.
+    pub fn transcode_enqueue(&self, input: EnqueueTranscodeInput) -> Result<u64, RpcErrorPayload> {
+        self.inner.transcode_queue.enqueue(input)
+    }
+
+    /// Returns a point-in-time snapshot of all queued, running, and retained finished transcode jobs.
+    pub fn transcode_jobs_snapshot(&self) -> Vec<TranscodeJobRecord> {
+        self.inner.transcode_queue.jobs_snapshot()
+    }
+
+    /// Cooperatively cancels a queued or running transcode job. Returns `true` if a live job was cancelled.
+    pub fn transcode_cancel(&self, job_id: u64) -> bool {
+        self.inner.transcode_queue.cancel(job_id)
+    }
+
+    /// Removes finished (`Completed`, `Cancelled`, `Failed`) records from the transcode queue.
+    pub fn transcode_clear_finished(&self) {
+        self.inner.transcode_queue.clear_finished();
     }
     pub fn shell_hooks(&self) -> Arc<dyn DesktopShellHooks> {
         Arc::clone(&self.inner.shell)
@@ -671,6 +752,19 @@ impl AppService {
 
     pub(crate) fn media_operations(&self) -> &MediaOperations {
         &self.inner.media_operations
+    }
+
+    pub(crate) fn taglib_executor(&self) -> Option<Arc<dyn TaglibExecutor>> {
+        self.media_operations().taglib_executor()
+    }
+
+    pub(crate) fn workers(&self) -> &WorkerSupervisor {
+        &self.inner.workers
+    }
+
+    /// Snapshot of the worker children managed by this service.
+    pub fn worker_counts(&self) -> WorkerCounts {
+        self.workers().worker_counts()
     }
 
     /// The spectrogram LRU, locked. Poisoning is ignored: the cache holds no invariant across
@@ -879,11 +973,21 @@ impl AppService {
 
     pub async fn dispose(&self) {
         self.inner.media_operations.cancel_all();
+        self.inner.transcode_queue.dispose().await;
         let mut tasks = std::mem::take(&mut *lock_map(&self.inner.stream_tasks));
         for task in tasks.values() {
             task.cancel.store(true, Ordering::SeqCst);
         }
         self.inner.agent.dispose();
+        if let Err(error) = self
+            .run_blocking(|app| {
+                app.workers().shutdown();
+                Ok(())
+            })
+            .await
+        {
+            tracing::warn!(message = %error.message, "Failed to shut down workers");
+        }
         let joined = futures::future::join_all(tasks.values_mut().map(|task| &mut task.join));
         if tokio::time::timeout(Duration::from_secs(2), joined)
             .await
@@ -894,6 +998,7 @@ impl AppService {
             }
         }
         self.inner.mcp.dispose().await;
+        self.inner.playback.dispose();
         self.audio_player().stop();
         self.inner.quit_guard.dispose();
     }
@@ -907,6 +1012,14 @@ impl AppService {
     }
 
     pub(crate) fn library_changed(&self, reason: LibraryChangeReason, track_ids: Vec<i64>) {
+        let _ = self.library_changed_with_revision(reason, track_ids);
+    }
+
+    pub(crate) fn library_changed_with_revision(
+        &self,
+        reason: LibraryChangeReason,
+        track_ids: Vec<i64>,
+    ) -> u64 {
         let track_ids = rv_core::dedup_ids(&track_ids);
         if matches!(
             reason,
@@ -915,10 +1028,13 @@ impl AppService {
             self.inner.playback_cache.invalidate_tracks(&track_ids);
             let _ = self.inner.cover_cache.invalidate_tracks(&track_ids);
         }
+        self.inner.playback.on_library_changed(reason, &track_ids);
+        let revision = self.inner.library_session.bump_write_revision();
         self.emit(BackendEvent::LibraryChanged(LibraryChangedPayload {
             reason,
             track_ids,
         }));
+        revision
     }
 
     /// The settings lock. The guarded value is the settings revision.
@@ -1290,16 +1406,22 @@ mod event_batcher_tests {
 
         // 3) win1(W1) -> win2(W2) -> win1(W3) must flush [win2(W2), win1(W3)] in causal order.
         app.with_batched_events(|| {
-            let mut w1 = WorkspaceState::default();
-            w1.docks.right.size = 310;
+            let w1 = WorkspaceState {
+                active_worklist_id: Some(1),
+                ..WorkspaceState::default()
+            };
             app.emit_workspace(w1, "win1");
 
-            let mut w2 = WorkspaceState::default();
-            w2.docks.right.size = 320;
+            let w2 = WorkspaceState {
+                active_worklist_id: Some(2),
+                ..WorkspaceState::default()
+            };
             app.emit_workspace(w2, "win2");
 
-            let mut w3 = WorkspaceState::default();
-            w3.docks.right.size = 330;
+            let w3 = WorkspaceState {
+                active_worklist_id: Some(3),
+                ..WorkspaceState::default()
+            };
             app.emit_workspace(w3, "win1");
         });
         let first = rx.try_recv().unwrap();
@@ -1308,9 +1430,9 @@ mod event_batcher_tests {
         match (first, second) {
             (BackendEvent::WorkspaceChanged(p1), BackendEvent::WorkspaceChanged(p2)) => {
                 assert_eq!(p1.sender_window_id, "win2");
-                assert_eq!(p1.workspace.docks.right.size, 320);
+                assert_eq!(p1.workspace.active_worklist_id, Some(2));
                 assert_eq!(p2.sender_window_id, "win1");
-                assert_eq!(p2.workspace.docks.right.size, 330);
+                assert_eq!(p2.workspace.active_worklist_id, Some(3));
             }
             other => panic!("unexpected workspace sequence: {other:?}"),
         }

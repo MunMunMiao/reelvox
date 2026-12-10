@@ -11,6 +11,7 @@
   "spectrum.config.display": "显示模式",
   "spectrum.config.fft": "FFT 大小",
   "spectrum.config.grid": "显示网格",
+  "spectrum.config.latchReset": "峰值复位",
   "spectrum.config.palette": "配色",
   "spectrum.config.peak": "峰值保持",
   "spectrum.config.range": "量程",
@@ -24,7 +25,8 @@
   "spectrum.display.bars": "频段柱",
   "spectrum.display.curve": "曲线",
   "spectrum.display.segmentedLed": "LED 分段",
-  "spectrum.idle": "等待播放…",
+  "spectrum.latchReset.manual": "仅手动",
+  "spectrum.latchReset.onTrackChange": "切歌 / 停止时",
   "spectrum.name": "频谱分析仪",
   "spectrum.palette.classic": "经典",
   "spectrum.palette.darkScope": "深黑示波器",
@@ -43,5 +45,8 @@
   "spectrum.tap.postFader": "音量后",
   "spectrum.tap.preFader": "音量前",
   "spectrum.window.blackmanHarris": "Blackman-Harris 窗",
-  "spectrum.window.hann": "汉宁窗"
+  "spectrum.window.hann": "汉宁窗",
+  "spectrum.config.sectionDisplay": "外观",
+  "spectrum.config.sectionAnalysis": "信号与分析",
+  "spectrum.config.sectionBallistics": "峰值与平滑"
 }

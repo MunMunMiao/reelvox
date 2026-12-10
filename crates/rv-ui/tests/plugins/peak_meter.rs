@@ -1,29 +1,32 @@
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{AppContext, TestAppContext, px, size};
 use rv_audio::{PlayerStateSnapshot, PlayerStatus};
-use rv_core::DockZoneId;
+use rv_core::{CanvasItem, GridRect, LayoutPresetId};
 use rv_i18n::Locale;
 use rv_plugin_api::realtime::STARTUP_PUMP_FRAMES;
 use rv_plugin_peak_meter::test_support::{PeakMeterState, PeakMeterView};
+use rv_ui::actions::OpenPlugin;
 use rv_ui::test_support::{
-    Boot, BootOptions, boot, boot_with, dock_control_id, open_pane, seed_tracks,
+    Boot, BootOptions, boot, boot_with, open_pane, painted_under, seed_tracks, wait_for_element,
 };
 use rv_ui::ui_tree_audit::{assert_no_unexpected_text_overlap, assert_within_viewport};
 use serde_json::json;
 
 const PLUGIN: &str = "peak-meter";
+const LIVE_RUN_ID: &str = "live";
 
 fn open_peak_meter(boot: &Boot, cx: &mut TestAppContext) {
     cx.update_window(boot.window, |_, window, cx| {
-        boot.state.update(cx, |state, cx| {
-            state.set_dock_open(DockZoneId::Right, true, cx)
-        });
+        if !boot.state.read(cx).is_editing_layout() {
+            boot.state
+                .update(cx, |state, cx| state.set_editing_layout(true, cx));
+            window.render_frame(cx);
+        }
+        window.click("titlebar-add-block", cx);
         window.render_frame(cx);
-        window.click(
-            dock_control_id(boot.state.read(cx), DockZoneId::Right, "add"),
-            cx,
-        );
-        window.click("dock-menu-peak-meter", cx);
+        window.click("palette-add-peak-meter", cx);
+        boot.state
+            .update(cx, |state, cx| state.set_editing_layout(false, cx));
         window.render_frame(cx);
     })
     .expect("workbench");
@@ -72,32 +75,157 @@ fn six_channel_signal(frames: usize, clipping: bool) -> Vec<f32> {
 }
 
 #[gpui_kit::test]
-fn opens_multiple_independent_peak_meter_tabs_and_absent_from_row_menu(cx: &mut TestAppContext) {
+fn peak_meter_is_a_singleton_hides_from_add_menu_and_absent_from_row_menu(cx: &mut TestAppContext) {
     let boot = boot(cx);
-    open_peak_meter(&boot, cx);
-    open_peak_meter(&boot, cx);
+    cx.update_window(boot.window, |_, window, cx| {
+        window.render_frame(cx);
+        boot.state
+            .update(cx, |state, cx| state.set_editing_layout(true, cx));
+        window.render_frame(cx);
+        window.click("titlebar-add-block", cx);
+        window.render_frame(cx);
+        assert!(window.find("palette-add-peak-meter").visible());
+        window.click("palette-add-peak-meter", cx);
+        window.render_frame(cx);
+    })
+    .expect("workbench");
 
     let tabs = peak_tabs(&boot, cx);
-    assert_eq!(tabs.len(), 2, "every open command mounts a fresh tab");
-    assert_ne!(tabs[0], tabs[1]);
-    for tab in &tabs {
-        let state = tab_state(&boot, cx, tab);
-        assert_eq!(state["palette"], json!("monochrome"));
-        assert_eq!(state["rangeDb"], json!(60));
-    }
+    assert_eq!(tabs.len(), 1, "peak-meter is a global singleton");
+    let tab = tabs[0].clone();
+    cx.read(|cx| {
+        let record = &boot.state.read(cx).workspace().tabs[&tab];
+        assert_eq!(record.run_id, LIVE_RUN_ID);
+    });
+    let state = tab_state(&boot, cx, &tab);
+    assert_eq!(state["palette"], json!("monochrome"));
+    assert_eq!(state["rangeDb"], json!(60));
 
-    // The plugin contributes no row-menu entries and no settings page.
-    let plugin = rv_plugin_peak_meter::plugin();
-    assert!(plugin.manifest().menu_items.is_empty());
-    assert!(plugin.manifest().settings_pages.is_empty());
+    let chat_tab = cx.read(|cx| {
+        boot.state
+            .read(cx)
+            .workspace()
+            .find_tab_by_run_id("chat", "new")
+            .expect("default chat tab")
+            .id
+            .clone()
+    });
+    cx.update_window(boot.window, |_, window, cx| {
+        window.click("titlebar-add-block", cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("palette-add-peak-meter").is_none(),
+            "running singleton must hide from + Add Block palette"
+        );
+        window.press("escape", cx);
+
+        boot.state.update(cx, |state, cx| {
+            let mut ws = state.workspace().clone();
+            ws.items.retain(|item| !item.contains_tab(&tab));
+            for item in &mut ws.items {
+                if let CanvasItem::Group {
+                    tab_ids,
+                    active_tab_id,
+                    ..
+                } = item
+                    && tab_ids.contains(&chat_tab)
+                {
+                    tab_ids.push(tab.clone());
+                    *active_tab_id = chat_tab.clone();
+                }
+            }
+            state.apply_synced_workspace(ws, "test", cx);
+            state.set_editing_layout(false, cx);
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            boot.state
+                .read(cx)
+                .workspace()
+                .items
+                .iter()
+                .find(|item| item.contains_tab(&chat_tab))
+                .map(|item| item.active_tab_id()),
+            Some(chat_tab.as_str())
+        );
+
+        window.dispatch_action(
+            Box::new(OpenPlugin {
+                plugin: PLUGIN.into(),
+            }),
+            cx,
+        );
+    })
+    .expect("workbench");
+    cx.run_until_parked();
+    assert_eq!(peak_tabs(&boot, cx), vec![tab.clone()]);
+    cx.read(|cx| {
+        assert_eq!(
+            boot.state
+                .read(cx)
+                .workspace()
+                .items
+                .iter()
+                .find(|item| item.contains_tab(&tab))
+                .map(|item| item.active_tab_id()),
+            Some(tab.as_str())
+        );
+    });
+
+    cx.update(|cx| {
+        boot.state
+            .update(cx, |state, cx| state.activate_canvas_tab(&chat_tab, cx));
+        boot.state
+            .update(cx, |state, cx| state.launch_default_entry(PLUGIN, None, cx));
+    });
+    cx.run_until_parked();
+    assert_eq!(peak_tabs(&boot, cx), vec![tab.clone()]);
+    cx.read(|cx| {
+        assert_eq!(
+            boot.state
+                .read(cx)
+                .workspace()
+                .items
+                .iter()
+                .find(|item| item.contains_tab(&tab))
+                .map(|item| item.active_tab_id()),
+            Some(tab.as_str())
+        );
+    });
+
+    cx.update_window(boot.window, |_, window, cx| {
+        boot.state.update(cx, |state, cx| {
+            state.close_canvas_tabs_by_id(std::slice::from_ref(&tab), cx);
+            state.set_editing_layout(true, cx);
+        });
+        window.render_frame(cx);
+        window.click("titlebar-add-block", cx);
+        window.render_frame(cx);
+        assert!(
+            window.find("palette-add-peak-meter").visible(),
+            "closed singleton must reappear in + Add Block palette"
+        );
+        window.press("escape", cx);
+        boot.state
+            .update(cx, |state, cx| state.set_editing_layout(false, cx));
+    })
+    .expect("workbench");
+
+    // The module contributes no row-menu entries and no settings page.
+    let module = rv_plugin_peak_meter::module();
+    assert!(module.settings_pages().is_empty());
+    assert_eq!(module.entries().len(), 1);
+    assert!(module.entries()[0].manifest().menu_items.is_empty());
 
     let ids = seed_tracks(&boot.state, cx);
+    wait_for_element(cx, boot.window, format!("track-row-{}", ids[0]));
     cx.update_window(boot.window, |_, window, cx| {
         window.render_frame(cx);
         window.right_click(format!("track-row-{}", ids[0]), cx);
         window.render_frame(cx);
-        assert!(window.try_find("ctx-peak-meter-view").is_none());
-        assert!(window.try_find("ctx-peak-meter-open").is_none());
+        window.render_frame(cx);
+        assert!(window.try_find("ctx-plugin-peak-meter-view").is_none());
+        assert!(window.try_find("ctx-plugin-peak-meter-open").is_none());
         window.press("escape", cx);
     })
     .expect("workbench");
@@ -109,14 +237,23 @@ fn config_popover_updates_tab_state_and_reset_restores_defaults(cx: &mut TestApp
     open_peak_meter(&boot, cx);
     let tab = peak_tabs(&boot, cx).pop().expect("peak-meter tab");
     let config_btn = format!("peak-meter-{tab}-config-btn");
+    let popover = format!("peak-meter-{tab}-config-popover");
     let palette_trigger = format!("peak-meter-{tab}-opt-palette-trigger");
     let palette_dark = format!("peak-meter-{tab}-opt-palette-darkscope");
-    let range_trigger = format!("peak-meter-{tab}-opt-range-trigger");
     let range_48 = format!("peak-meter-{tab}-opt-range-48");
+    let latch_trigger = format!("peak-meter-{tab}-opt-latchreset-trigger");
+    let latch_manual = format!("peak-meter-{tab}-opt-latchreset-manual");
     let reset = format!("peak-meter-{tab}-reset");
 
     cx.update_window(boot.window, |_, window, cx| {
         window.render_frame(cx);
+        window.click(config_btn.clone(), cx);
+        window.render_frame(cx);
+        assert!(window.try_find(popover.clone()).is_some());
+        // Clicking the gear button a second time closes cleanly with zero reopen flicker.
+        window.click(config_btn.clone(), cx);
+        window.render_frame(cx);
+        assert!(window.try_find(popover.clone()).is_none());
         window.click(config_btn, cx);
         window.render_frame(cx);
     })
@@ -133,9 +270,17 @@ fn config_popover_updates_tab_state_and_reset_restores_defaults(cx: &mut TestApp
 
     cx.update_window(boot.window, |_, window, cx| {
         window.render_frame(cx);
-        window.click(range_trigger, cx);
-        window.render_frame(cx);
+        // Range is a direct 1-click segmented control on the root view.
         window.click(range_48, cx);
+        window.render_frame(cx);
+    })
+    .expect("workbench");
+
+    cx.update_window(boot.window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(latch_trigger, cx);
+        window.render_frame(cx);
+        window.click(latch_manual, cx);
         window.render_frame(cx);
     })
     .expect("workbench");
@@ -143,6 +288,7 @@ fn config_popover_updates_tab_state_and_reset_restores_defaults(cx: &mut TestApp
     let state = tab_state(&boot, cx, &tab);
     assert_eq!(state["palette"], json!("darkScope"));
     assert_eq!(state["rangeDb"], json!(48));
+    assert_eq!(state["latchReset"], json!("manual"));
 
     cx.update_window(boot.window, |_, window, cx| {
         window.render_frame(cx);
@@ -155,6 +301,7 @@ fn config_popover_updates_tab_state_and_reset_restores_defaults(cx: &mut TestApp
     assert_eq!(state["palette"], json!("monochrome"));
     assert_eq!(state["rangeDb"], json!(60));
     assert_eq!(state["peakHold"], json!("hold1_5s"));
+    assert_eq!(state["latchReset"], json!("onTrackChange"));
 }
 
 #[gpui_kit::test]
@@ -162,13 +309,25 @@ fn injected_clip_signal_latches_and_click_resets_and_settles_to_idle(cx: &mut Te
     let boot = boot(cx);
     let tab = cx.update(|cx| {
         boot.state.update(cx, |state, cx| {
-            state.open_plugin_tab(PLUGIN, DockZoneId::Right, None, json!({}), cx)
+            let tab = state
+                .add_canvas_block(PLUGIN, cx)
+                .expect("mount peak-meter canvas block");
+            state.set_editing_layout(false, cx);
+            tab
         })
     });
     let (window, pane) = open_pane::<PeakMeterView>(cx, &boot.state, &tab);
     let tap = cx.read(|cx| boot.state.read(cx).app().transport().audio_tap());
 
-    tap.inject_test_samples(&six_channel_signal(1024, true), 6, 48_000, 1.0, 1, true);
+    tap.inject_test_samples(
+        &six_channel_signal(1024, true),
+        6,
+        48_000,
+        1.0,
+        1,
+        1,
+        rv_audio::TapStreamState::Active,
+    );
     let keep = cx.update(|cx| pane.update(cx, |view, cx| view.step_for_test(0.016, cx)));
     assert!(keep, "an active clipping signal must keep animating");
     assert!(cx.read(|cx| pane.read(cx).is_clipped()));
@@ -186,7 +345,15 @@ fn injected_clip_signal_latches_and_click_resets_and_settles_to_idle(cx: &mut Te
     assert!(!cx.read(|cx| pane.read(cx).is_clipped()));
 
     // The canvas resets it too.
-    tap.inject_test_samples(&six_channel_signal(1024, true), 6, 48_000, 1.0, 2, true);
+    tap.inject_test_samples(
+        &six_channel_signal(1024, true),
+        6,
+        48_000,
+        1.0,
+        1,
+        2,
+        rv_audio::TapStreamState::Active,
+    );
     cx.update(|cx| pane.update(cx, |view, cx| view.step_for_test(0.016, cx)));
     assert!(cx.read(|cx| pane.read(cx).is_clipped()));
     cx.update_window(window, |_, window, cx| {
@@ -197,7 +364,7 @@ fn injected_clip_signal_latches_and_click_resets_and_settles_to_idle(cx: &mut Te
     assert!(!cx.read(|cx| pane.read(cx).is_clipped()));
 
     // Playback stops: ballistics decay to the floor and the frame scheduler goes quiet.
-    tap.inject_test_samples(&[], 6, 48_000, 1.0, 2, false);
+    tap.inject_test_samples(&[], 6, 48_000, 1.0, 1, 2, rv_audio::TapStreamState::Silent);
     let mut keep = true;
     for _ in 0..200 {
         keep = cx.update(|cx| pane.update(cx, |view, cx| view.step_for_test(0.1, cx)));
@@ -217,19 +384,38 @@ fn six_channel_meter_fits_narrow_pane_without_overlap(cx: &mut TestAppContext) {
             ..Default::default()
         },
     );
-    cx.update(|cx| {
-        boot.state.update(cx, |state, cx| {
-            state.set_dock_width(DockZoneId::Right, 240., cx);
-            state.set_dock_open(DockZoneId::Right, true, cx);
-        });
-    });
     let tab = cx.update(|cx| {
         boot.state.update(cx, |state, cx| {
-            state.open_plugin_tab(PLUGIN, DockZoneId::Right, None, json!({}), cx)
+            state.apply_layout_preset(LayoutPresetId::PureListening, cx);
+            let tab = state
+                .workspace()
+                .find_tab_by_run_id(PLUGIN, LIVE_RUN_ID)
+                .expect("pure listening peak-meter tab")
+                .id
+                .clone();
+            let mut ws = state.workspace().clone();
+            ws.items.retain(|item| !item.contains_tab(&tab));
+            ws.items.retain(|item| !item.id().contains("pure-lyrics"));
+            ws.items.push(CanvasItem::Block {
+                id: "narrow-peak".into(),
+                tab_id: tab.clone(),
+                rect: GridRect::new(36, 0, 12, 24),
+            });
+            state.apply_synced_workspace(ws, "test", cx);
+            state.set_editing_layout(false, cx);
+            tab
         })
     });
     let tap = cx.read(|cx| boot.state.read(cx).app().transport().audio_tap());
-    tap.inject_test_samples(&six_channel_signal(2048, false), 6, 48_000, 1.0, 1, true);
+    tap.inject_test_samples(
+        &six_channel_signal(2048, false),
+        6,
+        48_000,
+        1.0,
+        1,
+        1,
+        rv_audio::TapStreamState::Active,
+    );
 
     for locale in [Locale::EnUs, Locale::Ar] {
         cx.update(|cx| {
@@ -256,7 +442,11 @@ fn pre_sample_channel_labels_mid_side_mode_and_startup_pump(cx: &mut TestAppCont
     let boot = boot(cx);
     let tab = cx.update(|cx| {
         boot.state.update(cx, |state, cx| {
-            state.open_plugin_tab(PLUGIN, DockZoneId::Right, None, json!({}), cx)
+            let tab = state
+                .add_canvas_block(PLUGIN, cx)
+                .expect("mount peak-meter canvas block");
+            state.set_editing_layout(false, cx);
+            tab
         })
     });
     let (window, pane) = open_pane::<PeakMeterView>(cx, &boot.state, &tab);
@@ -303,7 +493,13 @@ fn pre_sample_channel_labels_mid_side_mode_and_startup_pump(cx: &mut TestAppCont
         window.render_frame(cx);
         window.click(format!("peak-meter-{tab}-opt-channel-midside"), cx);
         window.render_frame(cx);
-        assert_eq!(window.find(ch_trigger).label(), Some("Mid / Side"));
+        assert!(
+            window
+                .find(ch_trigger)
+                .label()
+                .is_some_and(|label| label.contains("Mid / Side")),
+            "drill row accessible label must reflect the selected channel mode"
+        );
     })
     .expect("dock pane");
     assert_eq!(tab_state(&boot, cx, &tab)["channelMode"], json!("midSide"));
@@ -352,5 +548,307 @@ fn pre_sample_channel_labels_mid_side_mode_and_startup_pump(cx: &mut TestAppCont
                 "meter stays settled once startup frames elapse with no audio"
             );
         });
+    });
+}
+
+#[gpui_kit::test]
+fn real_playback_meter_holds_clip_and_peaks_on_pause_and_seek_but_resets_on_next_and_stop(
+    cx: &mut TestAppContext,
+) {
+    use super::playback::{seed_wav, transport, wait_for_signal};
+    use rv_audio::analysis::PeakHoldMode;
+    use rv_ui::WorkbenchState;
+
+    let boot = boot(cx);
+    let dir = tempfile::tempdir().unwrap();
+    let loud = seed_wav(&boot, cx, dir.path(), 1, "Alpha", true);
+    let quiet = seed_wav(&boot, cx, dir.path(), 2, "Bravo", false);
+    let config = PeakMeterState {
+        peak_hold: PeakHoldMode::Infinite,
+        ..Default::default()
+    };
+    let tab = cx.update(|cx| {
+        boot.state.update(cx, |state, cx| {
+            let tab = state
+                .add_canvas_block(PLUGIN, cx)
+                .expect("mount peak-meter canvas block");
+            let mut ws = state.workspace().clone();
+            ws.tabs.get_mut(&tab).expect("peak-meter tab").state =
+                rv_plugin_api::encode_state(&config);
+            state.apply_synced_workspace(ws, "test", cx);
+            state.set_editing_layout(false, cx);
+            tab
+        })
+    });
+    let (window, pane) = open_pane::<PeakMeterView>(cx, &boot.state, &tab);
+    let tap = cx.read(|cx| boot.state.read(cx).app().transport().audio_tap());
+    let excite = |cx: &mut TestAppContext| {
+        let snapshot = wait_for_signal(cx, &tap, true);
+        cx.update(|cx| {
+            pane.update(cx, |view, cx| {
+                assert!(view.step_for_test(0.016, cx));
+                assert!(view.is_clipped());
+                assert!(
+                    view.channels_for_test()
+                        .iter()
+                        .all(|channel| channel.hold_db > -1.0)
+                );
+            })
+        });
+        snapshot
+    };
+
+    transport(
+        &boot,
+        cx,
+        |state, cx| state.play_or_toggle_track(loud, Some(state.query().clone()), cx),
+        PlayerStatus::Playing,
+        Some(loud),
+    );
+    excite(cx);
+    transport(
+        &boot,
+        cx,
+        WorkbenchState::toggle_play_pause,
+        PlayerStatus::Paused,
+        Some(loud),
+    );
+    cx.update(|cx| {
+        pane.update(cx, |view, cx| {
+            assert!((0..400).any(|_| !view.step_for_test(0.1, cx)));
+            assert!(!view.step_for_test(0.1, cx));
+            assert!(view.is_clipped());
+            assert!(
+                view.channels_for_test()
+                    .iter()
+                    .all(|channel| channel.peak_db <= -59.9
+                        && channel.rms_db <= -59.9
+                        && channel.hold_db > -1.0)
+            );
+        })
+    });
+
+    transport(
+        &boot,
+        cx,
+        WorkbenchState::toggle_play_pause,
+        PlayerStatus::Playing,
+        Some(loud),
+    );
+    let original = excite(cx);
+    transport(
+        &boot,
+        cx,
+        |state, cx| state.seek_for_test(12.0, cx),
+        PlayerStatus::Playing,
+        Some(loud),
+    );
+    let seek = wait_for_signal(cx, &tap, false);
+    assert_eq!(seek.voice_id, original.voice_id);
+    assert_ne!(seek.generation, original.generation);
+    cx.update(|cx| {
+        pane.update(cx, |view, cx| {
+            view.step_for_test(0.016, cx);
+            assert!(view.is_clipped());
+            assert!(
+                view.channels_for_test()
+                    .iter()
+                    .all(|channel| channel.hold_db > -1.0)
+            );
+        })
+    });
+
+    transport(
+        &boot,
+        cx,
+        WorkbenchState::play_next,
+        PlayerStatus::Playing,
+        Some(quiet),
+    );
+    assert_ne!(wait_for_signal(cx, &tap, false).voice_id, original.voice_id);
+    let assert_reset = |view: &PeakMeterView| {
+        assert!(!view.is_clipped());
+        assert!(
+            view.channels_for_test()
+                .iter()
+                .all(|channel| channel.peak_db <= -59.9
+                    && channel.rms_db <= -59.9
+                    && channel.hold_db <= -59.9)
+        );
+    };
+    cx.update(|cx| {
+        pane.update(cx, |view, cx| {
+            // Option A (default): Next clears CLIP immediately, while live bars and released
+            // Infinite hold caps glide down smoothly instead of snapping to zero on frame 1.
+            view.step_for_test(0.016, cx);
+            assert!(!view.is_clipped());
+            assert!(
+                view.channels_for_test()
+                    .iter()
+                    .any(|channel| channel.peak_db > -59.9 && channel.hold_db > -59.9),
+                "bars and released hold caps must glide down smoothly on Next"
+            );
+            for _ in 0..200 {
+                view.step_for_test(0.05, cx);
+            }
+            assert_reset(view);
+        })
+    });
+    transport(
+        &boot,
+        cx,
+        WorkbenchState::play_previous,
+        PlayerStatus::Playing,
+        Some(loud),
+    );
+    excite(cx);
+    transport(
+        &boot,
+        cx,
+        WorkbenchState::stop_playback,
+        PlayerStatus::Idle,
+        None,
+    );
+    cx.update(|cx| {
+        pane.update(cx, |view, cx| {
+            // Stop smoothly decays bars & hold caps rather than vanishing on the first frame.
+            assert!(view.step_for_test(0.016, cx));
+            assert!(!view.is_clipped());
+            assert!(
+                view.channels_for_test()
+                    .iter()
+                    .any(|channel| channel.peak_db > -59.9),
+                "bars must fall smoothly instead of popping away on Stop"
+            );
+            let settled = (0..400).any(|_| !view.step_for_test(0.05, cx));
+            assert!(settled && !view.step_for_test(0.05, cx));
+            assert_reset(view);
+        })
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            painted_under(window, &format!("peak-meter-{tab}-readout")),
+            "L -∞  R -∞ dBFS"
+        );
+        assert_eq!(
+            window.find(format!("peak-meter-{tab}-clip")).label(),
+            Some("-∞ dB")
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn manual_latch_reset_keeps_infinite_hold_and_clip_across_next_and_stop_until_clicked(
+    cx: &mut TestAppContext,
+) {
+    use super::playback::{seed_wav, transport, wait_for_signal};
+    use rv_audio::analysis::{LatchResetMode, PeakHoldMode};
+    use rv_ui::WorkbenchState;
+
+    let boot = boot(cx);
+    let dir = tempfile::tempdir().unwrap();
+    let loud = seed_wav(&boot, cx, dir.path(), 1, "Alpha", true);
+    let quiet = seed_wav(&boot, cx, dir.path(), 2, "Bravo", false);
+    let config = PeakMeterState {
+        peak_hold: PeakHoldMode::Infinite,
+        latch_reset: LatchResetMode::Manual,
+        ..Default::default()
+    };
+    let tab = cx.update(|cx| {
+        boot.state.update(cx, |state, cx| {
+            let tab = state
+                .add_canvas_block(PLUGIN, cx)
+                .expect("mount peak-meter canvas block");
+            let mut ws = state.workspace().clone();
+            ws.tabs.get_mut(&tab).expect("peak-meter tab").state =
+                rv_plugin_api::encode_state(&config);
+            state.apply_synced_workspace(ws, "test", cx);
+            state.set_editing_layout(false, cx);
+            tab
+        })
+    });
+    let (window, pane) = open_pane::<PeakMeterView>(cx, &boot.state, &tab);
+    let tap = cx.read(|cx| boot.state.read(cx).app().transport().audio_tap());
+
+    transport(
+        &boot,
+        cx,
+        |state, cx| state.play_or_toggle_track(loud, Some(state.query().clone()), cx),
+        PlayerStatus::Playing,
+        Some(loud),
+    );
+    wait_for_signal(cx, &tap, true);
+    cx.update(|cx| {
+        pane.update(cx, |view, cx| {
+            assert!(view.step_for_test(0.016, cx));
+            assert!(view.is_clipped());
+            assert!(
+                view.channels_for_test()
+                    .iter()
+                    .all(|channel| channel.hold_db > -1.0)
+            );
+        })
+    });
+
+    // Switch to quiet track: live bars glide to -∞, while Infinite hold & CLIP stay locked.
+    transport(
+        &boot,
+        cx,
+        WorkbenchState::play_next,
+        PlayerStatus::Playing,
+        Some(quiet),
+    );
+    wait_for_signal(cx, &tap, false);
+    cx.update(|cx| {
+        pane.update(cx, |view, cx| {
+            for _ in 0..200 {
+                view.step_for_test(0.05, cx);
+            }
+            assert!(view.is_clipped());
+            assert!(
+                view.channels_for_test()
+                    .iter()
+                    .all(|channel| channel.peak_db <= -59.9 && channel.hold_db > -1.0)
+            );
+        })
+    });
+
+    // Stop: bars stay settled, Infinite hold & CLIP remain locked until manual click.
+    transport(
+        &boot,
+        cx,
+        WorkbenchState::stop_playback,
+        PlayerStatus::Idle,
+        None,
+    );
+    cx.update(|cx| {
+        pane.update(cx, |view, cx| {
+            let settled = (0..200).any(|_| !view.step_for_test(0.05, cx));
+            assert!(settled && !view.step_for_test(0.05, cx));
+            assert!(view.is_clipped());
+            assert!(
+                view.channels_for_test()
+                    .iter()
+                    .all(|channel| channel.hold_db > -1.0)
+            );
+        })
+    });
+
+    // Manual click clears both CLIP and Infinite hold.
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(format!("peak-meter-{tab}-canvas"), cx);
+    })
+    .unwrap();
+    cx.read(|cx| {
+        let view = pane.read(cx);
+        assert!(!view.is_clipped());
+        assert!(
+            view.channels_for_test()
+                .iter()
+                .all(|channel| channel.hold_db <= -59.9)
+        );
     });
 }

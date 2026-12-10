@@ -7,7 +7,10 @@
 
 use std::sync::Arc;
 
-use rv_audio::{AudioPlayer, AudioTap, AudioTrackSource, PlayerQueueItem, PlayerStateSnapshot};
+use rv_audio::{
+    AudioPlayer, AudioTap, AudioTrackSource, PlayerQueueItem, PlayerStateSnapshot,
+    ReplayGainSettings,
+};
 use tokio::sync::watch;
 
 /// Transport controls over the process's audio player. Cheap to pass by reference; every
@@ -105,6 +108,10 @@ impl PlayerTransport {
 
     pub fn set_muted(&self, muted: bool) {
         self.player.set_muted(muted);
+    }
+
+    pub fn set_replay_gain(&self, settings: ReplayGainSettings) {
+        self.player.set_replay_gain(settings);
     }
 
     pub fn dismiss_error(&self) {

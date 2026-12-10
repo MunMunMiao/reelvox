@@ -1,7 +1,8 @@
 .DS_Store
 
 # Local agent/session state and generated audit dumps
-/.claude/
+/.claude/*
+!/.claude/skills/
 /.superpowers/
 /main
 /docs/superpowers/audits/

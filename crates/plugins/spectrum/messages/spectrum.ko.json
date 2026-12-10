@@ -11,6 +11,7 @@
   "spectrum.config.display": "표시 모드",
   "spectrum.config.fft": "FFT 크기",
   "spectrum.config.grid": "그리드 표시",
+  "spectrum.config.latchReset": "피크 초기화",
   "spectrum.config.palette": "색상",
   "spectrum.config.peak": "피크 유지",
   "spectrum.config.range": "범위",
@@ -24,7 +25,8 @@
   "spectrum.display.bars": "막대",
   "spectrum.display.curve": "곡선",
   "spectrum.display.segmentedLed": "세그먼트 LED",
-  "spectrum.idle": "재생을 기다리는 중…",
+  "spectrum.latchReset.manual": "수동만",
+  "spectrum.latchReset.onTrackChange": "트랙 전환 / 정지",
   "spectrum.name": "스펙트럼 분석기",
   "spectrum.palette.classic": "클래식",
   "spectrum.palette.darkScope": "다크 스코프",
@@ -43,5 +45,8 @@
   "spectrum.tap.postFader": "페이더 후",
   "spectrum.tap.preFader": "페이더 전",
   "spectrum.window.blackmanHarris": "Blackman-Harris",
-  "spectrum.window.hann": "한 윈도우"
+  "spectrum.window.hann": "한 윈도우",
+  "spectrum.config.sectionDisplay": "표시",
+  "spectrum.config.sectionAnalysis": "신호 및 분석",
+  "spectrum.config.sectionBallistics": "피크 및 스무딩"
 }

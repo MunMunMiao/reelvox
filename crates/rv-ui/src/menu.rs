@@ -42,7 +42,9 @@ pub(crate) fn build_gpui_menus(state: ApplicationMenuState<'_>, cx: &App) -> Vec
                 let commands = registry.commands();
                 let commands = commands
                     .into_iter()
-                    .filter(|(_, command)| command.native_menu == Some(NativeMenuSlot::Edit))
+                    .filter(|(_, command)| {
+                        !command.hidden && command.native_menu == Some(NativeMenuSlot::Edit)
+                    })
                     .map(|(plugin, command)| {
                         MenuItem::action(
                             t(state.locale, command.label_key),
@@ -51,21 +53,20 @@ pub(crate) fn build_gpui_menus(state: ApplicationMenuState<'_>, cx: &App) -> Vec
                                 command: command.id.to_owned(),
                             },
                         )
+                        .disabled(state.welcome_active)
                     });
                 menu.items.splice(index..index, commands);
             } else if label == copy.view {
-                let plugins = registry
-                    .new_tab_entries()
-                    .into_iter()
-                    .filter_map(|(plugin, _)| {
-                        let manifest = registry.get(plugin)?.manifest();
-                        Some(MenuItem::action(
-                            t(state.locale, manifest.name_key),
-                            OpenPlugin {
-                                plugin: plugin.to_owned(),
-                            },
-                        ))
-                    });
+                let plugins = registry.all_launchers().into_iter().map(|entry| {
+                    let manifest = entry.manifest();
+                    MenuItem::action(
+                        t(state.locale, manifest.name_key),
+                        OpenPlugin {
+                            plugin: manifest.id.to_owned(),
+                        },
+                    )
+                    .disabled(state.welcome_active)
+                });
                 let submenu = Menu::new(copy.plugins).items(plugins);
                 if !submenu.items.is_empty() {
                     menu.items.insert(index, MenuItem::submenu(submenu));
@@ -132,19 +133,24 @@ fn menu_item(entry: MenuTemplateEntry) -> MenuItem {
         MenuTemplateEntry::Submenu { label, items } => {
             MenuItem::submenu(Menu::new(label).items(items.into_iter().map(menu_item)))
         }
-        MenuTemplateEntry::Action { action, label, .. } => {
-            actions::menu_item_for(action, label, false, true)
-        }
+        MenuTemplateEntry::Action {
+            action,
+            label,
+            enabled,
+            ..
+        } => actions::menu_item_for(action, label, false, enabled),
         MenuTemplateEntry::Radio {
             action,
             label,
             checked,
+            ..
         } => actions::menu_item_for(action, label, checked, true),
         MenuTemplateEntry::Checkbox {
             action,
             label,
             checked,
             enabled,
+            ..
         } => actions::menu_item_for(action, label, checked, enabled),
         MenuTemplateEntry::Role { role, label } => role_item(role, label),
     }

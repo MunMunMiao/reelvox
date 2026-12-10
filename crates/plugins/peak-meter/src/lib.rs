@@ -8,10 +8,9 @@ use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::{AnyView, App, AppContext as _, Pixels, SharedString, Window, px, size};
-use rv_core::{DockZoneId, SPACE_32};
 use rv_plugin_api::{
-    CommandContribution, Invocation, NewTab, Plugin, PluginCategory, PluginHost, PluginManifest,
-    encode_state,
+    EntryManifest, LaunchPlan, LauncherContribution, PluginCategory, PluginEntry, PluginHost,
+    PluginModule, SelectionScope, SimplePluginModule, SurfaceKind, encode_state,
 };
 
 mod render;
@@ -22,36 +21,42 @@ pub use state::{MeterBarStyle, MeterOrientation, PeakMeterState};
 pub use view::PeakMeterView;
 
 const ID: &str = "peak-meter";
-const MIN_WIDTH: Pixels = px(SPACE_32 * 4.);
-const MIN_HEIGHT: Pixels = px(SPACE_32 * 5.);
+const LIVE_RUN_ID: &str = "live";
+const MIN_WIDTH: Pixels = px(120.);
+const MIN_HEIGHT: Pixels = px(96.);
 
-struct PeakMeterPlugin(PluginManifest);
+#[derive(Debug)]
+struct PeakMeterEntry(EntryManifest);
 
-/// Create the built-in peak-meter plugin.
-pub fn plugin() -> Rc<dyn Plugin> {
-    Rc::new(PeakMeterPlugin(PluginManifest {
-        id: ID,
-        name_key: "peakMeter.name",
-        icon: IconName::ChartNoAxesColumn,
-        category: PluginCategory::Analyze,
-        new_tab_command: Some("open"),
-        default_zone: DockZoneId::Right,
-        min_size: size(MIN_WIDTH, MIN_HEIGHT),
-        menu_items: vec![],
-        commands: vec![CommandContribution {
-            id: "open",
-            label_key: "peakMeter.command.open",
-            keywords: &["peak", "meter", "vu", "db", "level", "clip"],
-            shortcuts: &[],
-            native_menu: None,
-            needs_selection: false,
-        }],
-        settings_pages: vec![],
-    }))
+/// Create the built-in peak-meter plugin module.
+pub fn module() -> Rc<dyn PluginModule> {
+    SimplePluginModule::new(
+        ID,
+        "peakMeter.name",
+        vec![Rc::new(PeakMeterEntry(EntryManifest {
+            id: ID,
+            module_id: ID,
+            name_key: "peakMeter.name",
+            icon: IconName::ChartNoAxesColumn,
+            category: PluginCategory::Analyze,
+            selection: SelectionScope::Any,
+            launcher: Some(LauncherContribution {
+                run_id: LIVE_RUN_ID,
+                command_label_key: "peakMeter.command.open",
+                keywords: &["peak", "meter", "vu", "db", "level", "clip"],
+            }),
+            surface: SurfaceKind::CanvasBlock {
+                default_span: (12, 8),
+            },
+            min_size: size(MIN_WIDTH, MIN_HEIGHT),
+            menu_items: vec![],
+            commands: vec![],
+        }))],
+    )
 }
 
-impl Plugin for PeakMeterPlugin {
-    fn manifest(&self) -> &PluginManifest {
+impl PluginEntry for PeakMeterEntry {
+    fn manifest(&self) -> &EntryManifest {
         &self.0
     }
 
@@ -65,20 +70,12 @@ impl Plugin for PeakMeterPlugin {
         cx.new(|cx| PeakMeterView::new(tab_id, host, cx)).into()
     }
 
-    fn run_command(&self, command: &str, _: Invocation, host: &PluginHost, cx: &mut App) {
-        if command != "open" {
-            return;
-        }
-        // Multi-instance by design: every invocation opens a fresh tab with factory defaults.
-        host.services().open_tab(
-            ID,
-            NewTab {
-                title: None,
-                state: encode_state(&PeakMeterState::default()),
-                zone: None,
-            },
-            cx,
-        );
+    fn plan_default(&self, _host: &PluginHost, _cx: &mut App) -> Option<LaunchPlan> {
+        Some(LaunchPlan {
+            run_id: LIVE_RUN_ID.to_owned(),
+            state: encode_state(&PeakMeterState::default()),
+            title: None,
+        })
     }
 }
 
@@ -96,17 +93,29 @@ mod tests {
 
     #[test]
     fn manifest_is_an_autonomous_analyzer_without_row_menu_or_settings() {
-        let plugin = plugin();
-        let manifest = plugin.manifest();
+        let module = module();
+        assert_eq!(module.id(), "peak-meter");
+        assert_eq!(module.name_key(), "peakMeter.name");
+        assert!(module.settings_pages().is_empty());
+        assert_eq!(module.entries().len(), 1);
+
+        let manifest = module.entries()[0].manifest();
         assert_eq!(manifest.id, "peak-meter");
+        assert_eq!(manifest.module_id, "peak-meter");
         assert_eq!(manifest.category, PluginCategory::Analyze);
-        assert_eq!(manifest.new_tab_command, Some("open"));
-        assert_eq!(manifest.default_zone, DockZoneId::Right);
+        assert_eq!(manifest.selection, SelectionScope::Any);
+        let launcher = manifest.launcher.expect("live launcher");
+        assert_eq!(launcher.run_id, "live");
+        assert_eq!(launcher.command_label_key, "peakMeter.command.open");
+        assert_eq!(
+            manifest.surface,
+            SurfaceKind::CanvasBlock {
+                default_span: (12, 8),
+            }
+        );
         assert!(manifest.menu_items.is_empty());
-        assert!(manifest.settings_pages.is_empty());
-        assert_eq!(manifest.commands.len(), 1);
-        assert_eq!(manifest.commands[0].id, "open");
-        assert_eq!(manifest.min_size, size(MIN_WIDTH, MIN_HEIGHT));
+        assert!(manifest.commands.is_empty());
+        assert_eq!(manifest.min_size, size(px(120.), px(96.)));
     }
 
     #[test]

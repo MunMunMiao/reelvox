@@ -4,7 +4,7 @@
 //! instead of clipping: even eight channels inside a 128 px pane keep at least 6 px bars and
 //! 2 px gaps while the total width stays inside the available space.
 
-use gpui_kit::Hsla;
+use gpui_kit::{Hsla, Pixels};
 use rv_audio::analysis::{PeakChannelState, PeakHoldMode};
 use rv_ui_kit::components::{PlotPainter, PlotPoint, PlotRect, PlotTextAlign};
 use rv_ui_kit::theme::{MeterPalette, metrics};
@@ -13,18 +13,30 @@ use crate::state::{MeterBarStyle, MeterOrientation, PeakMeterState};
 
 /// Smallest lane thickness (px).
 pub(crate) const MIN_BAR_THICKNESS: f32 = 6.0;
+/// Largest lane thickness (px) so stereo bars scale smoothly without overwhelming ultra-wide panes.
+pub(crate) const MAX_BAR_THICKNESS: f32 = 84.0;
 /// Smallest gap between lanes (px).
 pub(crate) const MIN_BAR_GAP: f32 = 2.0;
+/// Largest gap between lanes (px) so stereo pairs stay visually grouped.
+pub(crate) const MAX_BAR_GAP: f32 = 14.0;
+/// Target outer margin fraction per side on roomy panes.
+const OUTER_BAR_RATIO: f32 = 0.10;
+/// Minimum preferred margin between outermost bars and plot edges when room allows.
+pub(crate) const MIN_OUTER_INSET: f32 = 8.0;
+/// Maximum target outer margin per side before capping bar thickness takes over.
+const MAX_OUTER_INSET: f32 = 32.0;
 /// Outer canvas inset (px).
-const EDGE_PAD: f32 = 4.0;
+const EDGE_PAD: f32 = 8.0;
 /// Clip lamp thickness (px).
 const CLIP_LAMP: f32 = 4.0;
+/// Gap between the clip lamp and the meter plot (px).
+const CLIP_GAP: f32 = 4.0;
 /// Space reserved for channel labels (px).
-const LABEL_ROOM: f32 = 14.0;
+const LABEL_ROOM: f32 = 16.0;
 /// Space reserved for dB scale labels in a vertical meter (px).
 const TICK_ROOM: f32 = 30.0;
 /// Space reserved for dB scale labels in a horizontal meter (px).
-const HORIZONTAL_TICK_ROOM: f32 = 16.0;
+const HORIZONTAL_TICK_ROOM: f32 = 18.0;
 /// Below this height the vertical tick labels are dropped to avoid overlap.
 const MIN_TICK_HEIGHT: f32 = 150.0;
 /// Below this width the horizontal tick labels are dropped to avoid overlap.
@@ -54,16 +66,19 @@ pub(crate) struct MeterFrame {
     pub(crate) channels: Vec<PeakChannelState>,
     pub(crate) labels: Vec<&'static str>,
     pub(crate) palette: MeterPalette,
-    pub(crate) active: bool,
-    pub(crate) settled: bool,
-    pub(crate) idle_text: String,
+    /// Active `1rem`, so canvas labels track [`UiFontSize`](rv_core::UiFontSize).
+    pub(crate) rem_size: Pixels,
+}
+
+fn label_font(rem_size: Pixels) -> Pixels {
+    metrics::FONT_SIZE_2XS.to_pixels(rem_size)
 }
 
 /// Distribute `count` lanes across `avail` logical pixels.
 ///
-/// Returns `(start, bar_thickness, gap)`. When the space allows the minimums, bars and gaps
-/// grow proportionally and `start + count * bar + (count - 1) * gap == avail`. When the pane is
-/// smaller than the minimums the lanes shrink evenly rather than overflowing.
+/// Returns `(start, bar_thickness, gap)`. When space allows, lanes scale adaptively with the
+/// pane while keeping proportional outer breathing room, bounded inter-bar gaps, and an upper
+/// bar-thickness cap. Narrow panes shrink smoothly without overflowing.
 pub(crate) fn compute_bar_layout(avail: f32, count: usize) -> (f32, f32, f32) {
     let count = count.max(1);
     let avail = if avail.is_finite() {
@@ -76,8 +91,19 @@ pub(crate) fn compute_bar_layout(avail: f32, count: usize) -> (f32, f32, f32) {
 
     let (bar, gap) = if avail >= min_total {
         let extra = avail - min_total;
-        let bar = MIN_BAR_THICKNESS + extra * 0.75 / count as f32;
-        let gap = MIN_BAR_GAP + if gaps > 0.0 { extra * 0.25 / gaps } else { 0.0 };
+        let target_outer = (avail * OUTER_BAR_RATIO).clamp(MIN_OUTER_INSET, MAX_OUTER_INSET);
+        let outer = (extra * 0.28).min(target_outer);
+        let inner = (avail - outer * 2.0).max(min_total);
+        let mut gap = if gaps > 0.0 {
+            let gap_budget_ratio = 0.075 * gaps.min(2.4);
+            (inner * gap_budget_ratio / gaps).clamp(MIN_BAR_GAP, MAX_BAR_GAP)
+        } else {
+            0.0
+        };
+        if count as f32 * MIN_BAR_THICKNESS + gaps * gap > inner && gaps > 0.0 {
+            gap = ((inner - count as f32 * MIN_BAR_THICKNESS) / gaps).max(MIN_BAR_GAP);
+        }
+        let bar = ((inner - gaps * gap) / count as f32).clamp(MIN_BAR_THICKNESS, MAX_BAR_THICKNESS);
         (bar, gap)
     } else if gaps > 0.0 && avail >= count as f32 * MIN_BAR_THICKNESS {
         // Keep full-height bars and squeeze only the gaps.
@@ -115,7 +141,7 @@ fn paint_vertical(painter: &mut PlotPainter<'_>, frame: &MeterFrame, width: f32,
     let show_ticks = frame.state.show_ticks && height >= MIN_TICK_HEIGHT;
     let tick_room = if show_ticks { TICK_ROOM } else { 0.0 };
     let label_room = if show_ticks { LABEL_ROOM } else { 0.0 };
-    let clip_room = CLIP_LAMP + 2.0;
+    let clip_room = CLIP_LAMP + CLIP_GAP;
     let plot = PlotRect {
         x: EDGE_PAD + tick_room,
         y: EDGE_PAD + clip_room,
@@ -138,7 +164,6 @@ fn paint_vertical(painter: &mut PlotPainter<'_>, frame: &MeterFrame, width: f32,
             w: bar,
             h: plot.h,
         };
-        painter.fill_rect(lane, frame.palette.track);
         draw_level(
             painter,
             lane,
@@ -148,18 +173,16 @@ fn paint_vertical(painter: &mut PlotPainter<'_>, frame: &MeterFrame, width: f32,
             false,
         );
         draw_markers(painter, frame, channel, lane, floor_db, range, false);
-        painter.fill_rect(
+        draw_clip_lamp(
+            painter,
             PlotRect {
                 x,
                 y: EDGE_PAD,
                 w: bar,
                 h: CLIP_LAMP,
             },
-            if channel.clipped {
-                frame.palette.level_clip
-            } else {
-                frame.palette.track
-            },
+            channel.clipped,
+            frame.palette,
         );
         if show_ticks
             && bar >= MIN_CHANNEL_LABEL_BAR
@@ -168,17 +191,15 @@ fn paint_vertical(painter: &mut PlotPainter<'_>, frame: &MeterFrame, width: f32,
             painter.draw_text(
                 PlotPoint {
                     x: x + bar * 0.5,
-                    y: plot.bottom() + 1.0,
+                    y: plot.bottom() + 4.0,
                 },
                 label,
-                metrics::FONT_SIZE_2XS,
+                label_font(frame.rem_size),
                 frame.palette.label,
                 PlotTextAlign::Center,
             );
         }
     }
-
-    paint_idle_hint(painter, frame, plot);
 }
 
 fn paint_horizontal(painter: &mut PlotPainter<'_>, frame: &MeterFrame, width: f32, height: f32) {
@@ -189,7 +210,7 @@ fn paint_horizontal(painter: &mut PlotPainter<'_>, frame: &MeterFrame, width: f3
     } else {
         0.0
     };
-    let clip_room = CLIP_LAMP + 2.0;
+    let clip_room = CLIP_LAMP + CLIP_GAP;
     let plot = PlotRect {
         x: EDGE_PAD + label_room,
         y: EDGE_PAD,
@@ -212,7 +233,6 @@ fn paint_horizontal(painter: &mut PlotPainter<'_>, frame: &MeterFrame, width: f3
             w: plot.w,
             h: bar,
         };
-        painter.fill_rect(lane, frame.palette.track);
         draw_level(
             painter,
             lane,
@@ -222,37 +242,45 @@ fn paint_horizontal(painter: &mut PlotPainter<'_>, frame: &MeterFrame, width: f3
             true,
         );
         draw_markers(painter, frame, channel, lane, floor_db, range, true);
-        painter.fill_rect(
+        draw_clip_lamp(
+            painter,
             PlotRect {
-                x: plot.right() + 2.0,
+                x: plot.right() + CLIP_GAP,
                 y,
                 w: CLIP_LAMP,
                 h: bar,
             },
-            if channel.clipped {
-                frame.palette.level_clip
-            } else {
-                frame.palette.track
-            },
+            channel.clipped,
+            frame.palette,
         );
         if show_ticks
             && bar >= MIN_CHANNEL_LABEL_BAR
             && let Some(label) = frame.labels.get(index)
         {
+            let font = label_font(frame.rem_size);
             painter.draw_text(
                 PlotPoint {
-                    x: plot.x - 2.0,
-                    y: y + bar * 0.5 - metrics::FONT_SIZE_2XS.as_f32() * 0.5,
+                    x: plot.x - 4.0,
+                    y: y + bar * 0.5 - font.as_f32() * 0.5,
                 },
                 label,
-                metrics::FONT_SIZE_2XS,
+                font,
                 frame.palette.label,
                 PlotTextAlign::Right,
             );
         }
     }
+}
 
-    paint_idle_hint(painter, frame, plot);
+fn draw_clip_lamp(
+    painter: &mut PlotPainter<'_>,
+    rect: PlotRect,
+    clipped: bool,
+    palette: MeterPalette,
+) {
+    if clipped {
+        painter.fill_rect(rect, palette.level_clip);
+    }
 }
 
 fn draw_vertical_ticks(
@@ -271,13 +299,14 @@ fn draw_vertical_ticks(
             1.0,
             frame.palette.grid,
         );
+        let font = label_font(frame.rem_size);
         painter.draw_text(
             PlotPoint {
                 x: plot.x - 3.0,
-                y: y - metrics::FONT_SIZE_2XS.as_f32() * 0.5,
+                y: y - font.as_f32() * 0.5,
             },
             &format!("{db:.0}"),
-            metrics::FONT_SIZE_2XS,
+            font,
             frame.palette.label,
             PlotTextAlign::Right,
         );
@@ -315,15 +344,22 @@ fn draw_horizontal_ticks(
             1.0,
             frame.palette.grid,
         );
+        let align = if norm <= 0.02 {
+            PlotTextAlign::Left
+        } else if norm >= 0.98 {
+            PlotTextAlign::Right
+        } else {
+            PlotTextAlign::Center
+        };
         painter.draw_text(
             PlotPoint {
                 x,
-                y: plot.bottom() + 1.0,
+                y: plot.bottom() + 4.0,
             },
             &format!("{db:.0}"),
-            metrics::FONT_SIZE_2XS,
+            label_font(frame.rem_size),
             frame.palette.label,
-            PlotTextAlign::Center,
+            align,
         );
     }
     painter.stroke_line(
@@ -351,25 +387,29 @@ fn draw_markers(
 ) {
     if frame.state.show_rms {
         let norm = level_norm(channel.rms_db, floor_db, range);
-        stroke_at_norm(
-            painter,
-            lane,
-            norm,
-            RMS_THICKNESS,
-            frame.palette.rms_marker,
-            horizontal,
-        );
+        if norm > 0.0 {
+            stroke_at_norm(
+                painter,
+                lane,
+                norm,
+                RMS_THICKNESS,
+                frame.palette.rms_marker,
+                horizontal,
+            );
+        }
     }
     if frame.state.peak_hold != PeakHoldMode::Off {
         let norm = level_norm(channel.hold_db, floor_db, range);
-        stroke_at_norm(
-            painter,
-            lane,
-            norm,
-            HOLD_CAP_THICKNESS,
-            frame.palette.peak_cap,
-            horizontal,
-        );
+        if norm > 0.0 {
+            stroke_at_norm(
+                painter,
+                lane,
+                norm,
+                HOLD_CAP_THICKNESS,
+                frame.palette.peak_cap,
+                horizontal,
+            );
+        }
     }
 }
 
@@ -402,22 +442,6 @@ fn stroke_at_norm(
             color,
         );
     }
-}
-
-fn paint_idle_hint(painter: &mut PlotPainter<'_>, frame: &MeterFrame, plot: PlotRect) {
-    if frame.active || !frame.settled || frame.idle_text.is_empty() {
-        return;
-    }
-    painter.draw_text(
-        PlotPoint {
-            x: plot.x + plot.w * 0.5,
-            y: plot.y + plot.h * 0.5 - metrics::FONT_SIZE_XS.as_f32() * 0.5,
-        },
-        &frame.idle_text,
-        metrics::FONT_SIZE_XS,
-        frame.palette.label,
-        PlotTextAlign::Center,
-    );
 }
 
 fn draw_level(
@@ -453,13 +477,13 @@ fn draw_level(
             for segment in 0..SEGMENT_COUNT {
                 let low = segment as f32 * span;
                 let high = low + span;
-                let active = norm >= high - span * 0.5;
-                let color = if active {
-                    zone_color(palette, high)
-                } else {
-                    palette.track
-                };
-                painter.fill_rect(segment_rect(lane, low, high, horizontal), color);
+                if norm < high - span * 0.5 {
+                    continue;
+                }
+                painter.fill_rect(
+                    segment_rect(lane, low, high, horizontal),
+                    zone_color(palette, high),
+                );
             }
         }
     }
@@ -565,6 +589,28 @@ mod tests {
         let (start, bar, gap) = compute_bar_layout(128.0, 6);
         assert!(bar >= MIN_BAR_THICKNESS);
         assert!(gap >= MIN_BAR_GAP);
-        assert!(start + 6.0 * bar + 5.0 * gap <= 128.5);
+        assert!(start >= MIN_OUTER_INSET - 0.1);
+        assert!(start + 6.0 * bar + 5.0 * gap <= 128.0 - MIN_OUTER_INSET + 0.5);
+    }
+
+    #[test]
+    fn roomy_panes_scale_adaptively_and_preserve_outer_margins() {
+        let (_, narrow_bar, _) = compute_bar_layout(100.0, 2);
+        let (_, standard_bar, _) = compute_bar_layout(240.0, 2);
+        assert!(
+            standard_bar > narrow_bar,
+            "bars should scale up adaptively: narrow={narrow_bar} standard={standard_bar}"
+        );
+        for avail in [100.0_f32, 240.0, 480.0] {
+            let (start, bar, gap) = compute_bar_layout(avail, 2);
+            assert!(bar <= MAX_BAR_THICKNESS + 0.01, "avail={avail} bar={bar}");
+            assert!(gap <= MAX_BAR_GAP + 0.01, "avail={avail} gap={gap}");
+            assert!(
+                start >= MIN_OUTER_INSET,
+                "avail={avail} start={start} must keep outer breathing room"
+            );
+            let right_margin = avail - (start + 2.0 * bar + gap);
+            assert!((right_margin - start).abs() < 0.01);
+        }
     }
 }

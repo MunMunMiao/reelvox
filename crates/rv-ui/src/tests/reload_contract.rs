@@ -4,8 +4,6 @@
 //! `drain_pending_events` afterwards stands in for the bridge wake that follows each write.
 
 use super::*;
-use crate::state::{OrderCommit, SEARCH_DEBOUNCE, TrackSelectMode};
-use rv_core::WorklistReorder;
 
 fn reloads(cx: &mut TestAppContext, state: &Entity<WorkbenchState>) -> usize {
     cx.update(|cx| state.read(cx).track_reloads_started_for_test())
@@ -78,24 +76,7 @@ fn worklist_writes_reload_once_and_consume_their_own_echo(cx: &mut TestAppContex
         state.reorder_worklist_tracks(home, reversed.clone(), cx);
     });
     assert_eq!(app.worklist_track_ids_blocking(home).unwrap(), reversed);
-    assert_one_reload(cx, &state, "tab paste", |state, cx| {
-        state.copy_tracks_to_clipboard(home, vec![ids[2]], cx);
-        state.paste_tracks_from_clipboard(other, None, cx);
-    });
     let visible = app.worklist_track_ids_blocking(home).unwrap();
-    let next_visible = visible.iter().rev().copied().collect::<Vec<_>>();
-    assert_one_reload(cx, &state, "visible reorder", |state, cx| {
-        let reorder = WorklistReorder::Visible {
-            visible: visible.clone(),
-            next_visible: next_visible.clone(),
-        };
-        assert!(state.commit_worklist_order(home, reorder, OrderCommit::Edit { toast: None }, cx));
-    });
-    assert_one_reload(cx, &state, "undo", |state, cx| {
-        assert!(state.undo_worklist_order(home, cx));
-    });
-    assert_eq!(app.worklist_track_ids_blocking(home).unwrap(), visible);
-
     // A reorder that changes nothing emits no event and so reloads nothing.
     let before = reloads(cx, &state);
     cx.update(|cx| {
@@ -209,191 +190,6 @@ fn worklist_crud_runs_off_the_gpui_thread_and_reloads_once(cx: &mut TestAppConte
 }
 
 #[gpui_kit::test]
-fn reorders_of_one_worklist_never_overlap(cx: &mut TestAppContext) {
-    let Boot { state, .. } = boot_with(cx, BootOptions::NO_BRIDGES);
-    let ids = seed_tracks(&state, cx);
-    let home = cx.update(|cx| state.read(cx).active_worklist_id().unwrap());
-    cx.update(|cx| {
-        state.update(cx, |state, cx| {
-            let reorder = |next: Vec<i64>| WorklistReorder::Visible {
-                visible: ids.clone(),
-                next_visible: next,
-            };
-            assert!(state.commit_worklist_order(
-                home,
-                reorder(vec![ids[2], ids[1], ids[0]]),
-                OrderCommit::Edit { toast: None },
-                cx
-            ));
-            assert!(state.worklist_order_commit_in_flight(home));
-            // Built from an order the first write is replacing: dropped, not raced.
-            assert!(!state.commit_worklist_order(
-                home,
-                reorder(vec![ids[1], ids[0], ids[2]]),
-                OrderCommit::Edit { toast: None },
-                cx
-            ));
-            assert!(!state.undo_worklist_order(home, cx));
-        })
-    });
-    cx.run_until_parked();
-    cx.update(|cx| {
-        let state = state.read(cx);
-        assert!(!state.worklist_order_commit_in_flight(home));
-        assert_eq!(
-            state.app().worklist_track_ids_blocking(home).unwrap(),
-            [ids[2], ids[1], ids[0]]
-        );
-        assert!(state.can_undo_playlist_order(home));
-    });
-}
-
-#[gpui_kit::test]
-fn search_keystrokes_coalesce_into_one_debounced_reload(cx: &mut TestAppContext) {
-    let Boot { state, .. } = boot_with(cx, BootOptions::NO_BRIDGES);
-    let ids = seed_tracks(&state, cx);
-    cx.update(|cx| {
-        state.update(cx, |state, cx| {
-            state.select_tracks(vec![ids[0]], cx);
-            state.open_command_center(crate::state::CommandCenterMode::Search, cx);
-        })
-    });
-    cx.run_until_parked();
-    let before = reloads(cx, &state);
-    for text in ["A", "Al", "Alp", "Alph", "Alpha"] {
-        cx.update(|cx| {
-            state.update(cx, |state, cx| {
-                state.set_command_center_query(text.into(), cx)
-            })
-        });
-        cx.executor()
-            .advance_clock(SEARCH_DEBOUNCE - Duration::from_millis(50));
-        cx.run_until_parked();
-    }
-    cx.update(|cx| {
-        let state = state.read(cx);
-        assert_eq!(state.search_text(), Some("Alpha"));
-        assert!(state.search_reload_pending());
-    });
-    assert_eq!(
-        reloads(cx, &state),
-        before,
-        "typing within the debounce never reloads"
-    );
-    cx.executor().advance_clock(Duration::from_millis(50));
-    cx.run_until_parked();
-    assert_eq!(
-        reloads(cx, &state),
-        before + 1,
-        "one reload once typing pauses"
-    );
-    cx.update(|cx| {
-        let state = state.read(cx);
-        assert!(!state.search_reload_pending());
-        assert_eq!(state.tracks_page().total, 1);
-        // Neither the worklist, the library, nor the selection changed: the search re-queried
-        // only the page.
-        assert_eq!(state.last_reload_plan_for_test(), (false, false));
-        assert_eq!(state.selection_summary().count, 1);
-    });
-}
-
-#[gpui_kit::test]
-fn superseded_search_reload_results_are_discarded(cx: &mut TestAppContext) {
-    let Boot { state, .. } = boot_with(cx, BootOptions::NO_BRIDGES);
-    seed_tracks(&state, cx);
-    let (gate, mut first) = CompletionGate::new();
-    cx.update(|cx| {
-        state.update(cx, |state, cx| {
-            state.enable_async_track_reloads_for_test();
-            state.open_command_center(crate::state::CommandCenterMode::Search, cx);
-            state.gate_track_reload_for_test(gate);
-            state.set_command_center_query("Alpha".into(), cx);
-        })
-    });
-    cx.executor().advance_clock(SEARCH_DEBOUNCE);
-    first.assert_ready(cx);
-    cx.update(|cx| {
-        state.update(cx, |state, cx| {
-            state.set_command_center_query("Bravo".into(), cx)
-        })
-    });
-    cx.executor().advance_clock(SEARCH_DEBOUNCE);
-    cx.run_until_parked();
-    let titles = |cx: &mut TestAppContext| {
-        cx.update(|cx| {
-            state
-                .read(cx)
-                .tracks_page()
-                .rows
-                .iter()
-                .map(|row| row.title.clone().unwrap_or_default())
-                .collect::<Vec<_>>()
-        })
-    };
-    assert_eq!(titles(cx), ["Bravo"]);
-    first.release(cx);
-    assert_eq!(
-        titles(cx),
-        ["Bravo"],
-        "the Alpha result arrived late and was dropped"
-    );
-    cx.update(|cx| assert!(!state.read(cx).tracks_loading()));
-}
-
-#[gpui_kit::test]
-fn selection_summary_is_computed_off_thread_for_the_latest_selection(cx: &mut TestAppContext) {
-    let Boot { state, .. } = boot_with(cx, BootOptions::NO_BRIDGES);
-    let ids = seed_tracks(&state, cx);
-    cx.update(|cx| {
-        state.update(cx, |state, cx| {
-            state.select_tracks(vec![ids[0]], cx);
-            state.select_tracks(ids.clone(), cx);
-            // Membership is immediate; the SQL aggregate is not computed on this thread.
-            assert_eq!(state.selected_track_ids(), ids.as_slice());
-            assert_eq!(state.selection_summary().count, 0);
-        })
-    });
-    cx.run_until_parked();
-    cx.update(|cx| {
-        let state = state.read(cx);
-        assert_eq!(state.selection_summary().count, 3);
-        assert_eq!(
-            state.selection_slice().read(cx).selection_summary().count,
-            3
-        );
-    });
-    let set = |cx: &mut TestAppContext| {
-        cx.update(|cx| {
-            let mut ids = state
-                .read(cx)
-                .selected_track_id_set()
-                .iter()
-                .copied()
-                .collect::<Vec<_>>();
-            ids.sort_unstable();
-            ids
-        })
-    };
-    cx.update(|cx| {
-        state.update(cx, |state, cx| {
-            state.select_track_mode(ids[1], TrackSelectMode::Toggle, cx);
-            assert_eq!(state.selected_track_ids(), [ids[0], ids[2]]);
-        })
-    });
-    assert_eq!(set(cx), [ids[0], ids[2]]);
-    cx.update(|cx| {
-        state.update(cx, |state, cx| {
-            state.select_track_mode(ids[1], TrackSelectMode::Toggle, cx);
-            assert_eq!(state.selected_track_ids(), [ids[0], ids[2], ids[1]]);
-        })
-    });
-    assert_eq!(set(cx), ids);
-    cx.run_until_parked();
-    cx.update(|cx| assert_eq!(state.read(cx).selection_summary().count, 3));
-}
-
-#[gpui_kit::test]
 fn settings_writes_apply_once_and_workspace_persists_after_a_pause(cx: &mut TestAppContext) {
     let Boot { state, .. } = boot_with(cx, BootOptions::NO_BRIDGES);
     cx.update(|cx| {
@@ -429,30 +225,30 @@ fn settings_writes_apply_once_and_workspace_persists_after_a_pause(cx: &mut Test
         "a column width changes neither the theme nor the menu"
     );
 
-    let (app, stored_open) = cx.update(|cx| {
+    let (app, stored_mode) = cx.update(|cx| {
         let state = state.read(cx);
-        (state.app().clone(), state.workspace().docks.bottom.open)
+        (state.app().clone(), state.workspace().resize_mode)
     });
     for _ in 0..3 {
-        cx.update(|cx| state.update(cx, |state, cx| state.toggle_dock(DockZoneId::Bottom, cx)));
+        cx.update(|cx| state.update(cx, |state, cx| state.toggle_canvas_resize_mode(cx)));
     }
     cx.update(|cx| {
         let state = state.read(cx);
-        assert_eq!(state.workspace().docks.bottom.open, !stored_open);
+        assert_ne!(state.workspace().resize_mode, stored_mode);
         assert!(state.workspace_persist_pending());
     });
     assert_eq!(
-        app.get_settings().unwrap().workspace.docks.bottom.open,
-        stored_open,
-        "dock changes are not written on the GPUI thread one by one"
+        app.get_settings().unwrap().workspace.resize_mode,
+        stored_mode,
+        "canvas changes are not written on the GPUI thread one by one"
     );
     cx.executor()
         .advance_clock(crate::state::WORKSPACE_PERSIST_DEBOUNCE);
     cx.run_until_parked();
     cx.update(|cx| assert!(!state.read(cx).workspace_persist_pending()));
-    assert_eq!(
-        app.get_settings().unwrap().workspace.docks.bottom.open,
-        !stored_open
+    assert_ne!(
+        app.get_settings().unwrap().workspace.resize_mode,
+        stored_mode
     );
     assert_eq!(applies(cx), (theme_before + 1, menu_before + 1));
 }

@@ -11,6 +11,7 @@
   "spectrum.config.display": "表示モード",
   "spectrum.config.fft": "FFT サイズ",
   "spectrum.config.grid": "グリッドを表示",
+  "spectrum.config.latchReset": "ピークリセット",
   "spectrum.config.palette": "配色",
   "spectrum.config.peak": "ピークホールド",
   "spectrum.config.range": "レンジ",
@@ -24,7 +25,8 @@
   "spectrum.display.bars": "バー",
   "spectrum.display.curve": "カーブ",
   "spectrum.display.segmentedLed": "セグメント LED",
-  "spectrum.idle": "再生を待機中…",
+  "spectrum.latchReset.manual": "手動のみ",
+  "spectrum.latchReset.onTrackChange": "切替・停止時",
   "spectrum.name": "スペクトラムアナライザー",
   "spectrum.palette.classic": "クラシック",
   "spectrum.palette.darkScope": "ダークスコープ",
@@ -43,5 +45,8 @@
   "spectrum.tap.postFader": "フェーダー後",
   "spectrum.tap.preFader": "フェーダー前",
   "spectrum.window.blackmanHarris": "Blackman-Harris",
-  "spectrum.window.hann": "ハン窓"
+  "spectrum.window.hann": "ハン窓",
+  "spectrum.config.sectionDisplay": "表示",
+  "spectrum.config.sectionAnalysis": "信号と解析",
+  "spectrum.config.sectionBallistics": "バリスティクス"
 }

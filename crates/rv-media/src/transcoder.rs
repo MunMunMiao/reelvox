@@ -14,8 +14,7 @@ use rv_core::{
 };
 use rv_db::{DatabaseError, LibraryDatabase};
 use rv_taglib::{
-    TaglibPicture, TaglibPictureInput, TaglibWriteOptions, read_audio_metadata,
-    read_audio_tags_and_properties, write_audio_metadata,
+    TaglibCallOptions, TaglibErrorKind, TaglibExecutor, TaglibPicture, TaglibPictureInput,
 };
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
@@ -29,6 +28,8 @@ use crate::support::{
     absolute_path, check_readable_file, file_stem_name, path_to_string, positive_i32,
     rename_to_new_file, require_regular_file, sync_parent_dirs, sync_regular_file,
 };
+
+use crate::taglib_exec::default_taglib_executor;
 
 /// Pre-input coarse seek margin (in milliseconds) for long CUE album images so FFmpeg
 /// skips preceding minutes in O(1) while still decoding 2s of pre-roll for sample-accurate
@@ -135,6 +136,7 @@ pub struct TranscodeFileOutput {
 
 #[derive(Debug, Clone)]
 pub struct TranscodeTracksRequest {
+    pub taglib: Option<Arc<dyn TaglibExecutor>>,
     pub worklist_id: i64,
     pub track_ids: Vec<i64>,
     pub dest_dir: Option<PathBuf>,
@@ -145,6 +147,7 @@ pub struct TranscodeTracksRequest {
 impl From<&TranscodeStartParams> for TranscodeTracksRequest {
     fn from(params: &TranscodeStartParams) -> Self {
         Self {
+            taglib: None,
             worklist_id: params.worklist_id,
             track_ids: params.track_ids.clone(),
             dest_dir: params.dest_dir.as_ref().map(PathBuf::from),
@@ -222,18 +225,24 @@ struct SourceTagSnapshot {
     pictures: Vec<TaglibPicture>,
 }
 
-async fn read_source_snapshot(source_abs: &Path, carries_cover: bool) -> Option<SourceTagSnapshot> {
+async fn read_source_snapshot(
+    source_abs: &Path,
+    carries_cover: bool,
+    taglib: Arc<dyn TaglibExecutor>,
+) -> Option<SourceTagSnapshot> {
     let path = source_abs.to_path_buf();
     tokio::task::spawn_blocking(move || {
         if carries_cover {
-            let meta = read_audio_metadata(&path).ok()?;
+            let meta = taglib.read_metadata(&path).ok()?;
             Some(SourceTagSnapshot {
                 bits_per_sample: positive_i32(meta.bits_per_sample),
                 properties: meta.properties,
                 pictures: meta.pictures,
             })
         } else {
-            let summary = read_audio_tags_and_properties(&path).ok()?;
+            let summary = taglib
+                .read_tags_and_properties(&path, TaglibCallOptions::default())
+                .ok()?;
             Some(SourceTagSnapshot {
                 bits_per_sample: positive_i32(summary.bits_per_sample),
                 properties: summary.properties,
@@ -279,6 +288,13 @@ pub(crate) fn append_time_range_args(
 
 pub async fn transcode_file(
     request: &TranscodeFileRequest,
+) -> Result<TranscodeFileOutput, TranscodeError> {
+    transcode_file_with_taglib(request, default_taglib_executor()).await
+}
+
+async fn transcode_file_with_taglib(
+    request: &TranscodeFileRequest,
+    taglib: Arc<dyn TaglibExecutor>,
 ) -> Result<TranscodeFileOutput, TranscodeError> {
     let source_text = path_to_string(&request.source_path);
     if source_text
@@ -340,7 +356,8 @@ pub async fn transcode_file(
 
     // Read source tags & audio properties once via TagLib; avoid spawning ffprobe
     // for WAV bit depth unless TagLib cannot supply bits_per_sample.
-    let source_snapshot = read_source_snapshot(&source_abs, preset.carries_cover).await;
+    let source_snapshot =
+        read_source_snapshot(&source_abs, preset.carries_cover, Arc::clone(&taglib)).await;
     let mut source_bit_depth = source_snapshot
         .as_ref()
         .and_then(|snapshot| snapshot.bits_per_sample);
@@ -413,9 +430,9 @@ pub async fn transcode_file(
     }
 
     let (tags_carried, cover_carried) = match source_snapshot {
-        Some(snapshot) => write_tags_and_cover(snapshot, tmp_path, request, &preset)
-            .await
-            .unwrap_or_default(),
+        Some(snapshot) => {
+            write_tags_and_cover(snapshot, tmp_path, request, &preset, taglib).await?
+        }
         None => (false, false),
     };
     if request
@@ -782,6 +799,7 @@ async fn write_tags_and_cover(
     tmp_path: &Path,
     request: &TranscodeFileRequest,
     preset: &TranscodePreset,
+    taglib: Arc<dyn TaglibExecutor>,
 ) -> Result<(bool, bool), TranscodeError> {
     let mut merged = source_meta.properties;
     if let Some(overrides) = &request.tag_overrides {
@@ -812,19 +830,22 @@ async fn write_tags_and_cover(
         Some(pictures)
     };
     let written = tokio::task::spawn_blocking(move || {
-        write_audio_metadata(
-            &tmp,
-            &TaglibWriteOptions {
-                properties: Some(merged),
-                pictures: pictures_for_write,
-                id3v2_version: version,
-            },
-        )
+        taglib.write_metadata(&tmp, Some(&merged), pictures_for_write.as_deref(), version)
     })
     .await
-    .map_err(|error| TranscodeError::io(error.to_string()))?
-    .map_err(|error| TranscodeError::io(error.to_string()))?;
-    Ok((written.unsaved_fields.is_empty(), cover_carried))
+    .map_err(|error| TranscodeError::failed(error.to_string()))?;
+    match written {
+        Ok(written) => Ok((written.unsaved_fields.is_empty(), cover_carried)),
+        Err(error)
+            if matches!(
+                error.kind(),
+                TaglibErrorKind::Crashed | TaglibErrorKind::Timeout
+            ) =>
+        {
+            Err(TranscodeError::failed(error.to_string()))
+        }
+        Err(_) => Ok((false, false)),
+    }
 }
 
 async fn transcode_one_track(
@@ -875,17 +896,23 @@ async fn transcode_one_track(
         }
         tags
     });
-    transcode_file(&TranscodeFileRequest {
-        source_path: PathBuf::from(&track.row.path),
-        dest_dir: request.dest_dir.clone(),
-        preset_id: request.preset_id,
-        stem,
-        id3v2_version: None,
-        time_range,
-        tag_overrides,
-        cancel: request.cancel.clone(),
-        ffmpeg_path: None,
-    })
+    transcode_file_with_taglib(
+        &TranscodeFileRequest {
+            source_path: PathBuf::from(&track.row.path),
+            dest_dir: request.dest_dir.clone(),
+            preset_id: request.preset_id,
+            stem,
+            id3v2_version: None,
+            time_range,
+            tag_overrides,
+            cancel: request.cancel.clone(),
+            ffmpeg_path: None,
+        },
+        request
+            .taglib
+            .clone()
+            .unwrap_or_else(default_taglib_executor),
+    )
     .await
 }
 

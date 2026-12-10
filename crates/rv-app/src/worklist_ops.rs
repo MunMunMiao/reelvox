@@ -5,8 +5,8 @@
 //! is for callers already on a blocking thread and for tests.
 
 use rv_core::{
-    LibraryChangeReason, LibraryQuery, PasteTracksParams, PasteTracksResult, ReorderWorklistParams,
-    RpcErrorPayload, WorklistMembershipCount, WorklistOrderResult,
+    LibraryQuery, PasteTracksParams, PasteTracksResult, ReorderWorklistParams, RpcErrorPayload,
+    WorklistMembershipCount, WorklistOrderResult,
 };
 
 use crate::error::{internal_error, rpc};
@@ -87,8 +87,10 @@ impl AppService {
         &self,
         params: PasteTracksParams,
     ) -> Result<PasteTracksResult, RpcErrorPayload> {
-        self.run_blocking(move |app| app.paste_worklist_tracks_blocking(&params))
+        self.library_session()
+            .paste_tracks(params)
             .await
+            .map(|outcome| outcome.result)
     }
 
     /// Blocking form of [`Self::paste_worklist_tracks`].
@@ -96,11 +98,9 @@ impl AppService {
         &self,
         params: &PasteTracksParams,
     ) -> Result<PasteTracksResult, RpcErrorPayload> {
-        let result = rpc(self.repo().paste_worklist_tracks(params))?;
-        if !result.inserted_track_ids.is_empty() || result.removed_from_source > 0 {
-            self.library_changed(LibraryChangeReason::Worklists, params.track_ids.clone());
-        }
-        Ok(result)
+        self.library_session()
+            .paste_tracks_blocking(params)
+            .map(|outcome| outcome.result)
     }
 
     /// Validates the reorder against the live membership and applies it in one transaction,
@@ -111,8 +111,10 @@ impl AppService {
         &self,
         params: ReorderWorklistParams,
     ) -> Result<WorklistOrderResult, RpcErrorPayload> {
-        self.run_blocking(move |app| app.reorder_worklist_blocking(&params))
+        self.library_session()
+            .reorder_tracks_checked(params)
             .await
+            .map(|outcome| outcome.result)
     }
 
     /// Blocking form of [`Self::reorder_worklist`].
@@ -120,13 +122,8 @@ impl AppService {
         &self,
         params: &ReorderWorklistParams,
     ) -> Result<WorklistOrderResult, RpcErrorPayload> {
-        let result = rpc(self.repo().reorder_worklist(params))?;
-        if !result.repositioned_track_ids.is_empty() {
-            self.library_changed(
-                LibraryChangeReason::Worklists,
-                result.repositioned_track_ids.clone(),
-            );
-        }
-        Ok(result)
+        self.library_session()
+            .reorder_tracks_checked_blocking(params)
+            .map(|outcome| outcome.result)
     }
 }

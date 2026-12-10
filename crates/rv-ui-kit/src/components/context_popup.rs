@@ -1,28 +1,32 @@
 //! Point-anchored overlay menu host built on `deferred`
-//! + `anchored()` + `POPUP_PRIORITY`.
+//! + `Positioner::corner` + `POPUP_PRIORITY`.
 //!
-//! Replaces hand-rolled `deferred(anchored()...)` blocks across library context
+//! Replaces hand-rolled deferred popover blocks across library context
 //! menus, header column menus, dock tab menus, and project worklist menus while
 //! supporting both custom menu surfaces (`MonoMenuRow`) and
 //! `gpui_kit::component::menu::PopupMenu`.
 
 use super::focus_scope::FocusScope;
-use super::overlay_layer::{BackgroundOverlayGate, BackgroundPopoverToken, OverlayLayerRegistry};
+use super::overlay_layer::{
+    BackgroundOverlayGate, BackgroundPopoverToken, ExtendBeyondWindow as _, OverlayLayerRegistry,
+};
 use crate::theme::MonoTheme;
 use crate::theme::metrics;
 use gpui_kit::base::actions::Cancel;
 use gpui_kit::base::input::Escape as InputEscape;
 use gpui_kit::base::{
-    DeferredPopover, GlobalState, LayoutDirection, LogicalStyledExt, POPUP_PRIORITY,
+    DeferredPopover, GlobalState, LayoutDirection, LogicalStyledExt, POPUP_PRIORITY, Positioner,
     StyledExt as _, TestSupportExt, logical_anchor,
 };
 use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Anchor, AnyElement, App, ElementId, Empty, Entity, FocusHandle, IntoElement, KeyDownEvent,
-    MouseButton, ParentElement, Pixels, Point, RenderOnce, Role, ScrollHandle, SharedString,
-    StyleRefinement, Styled, WeakFocusHandle, Window, anchored, deferred, div, px,
+    AbsoluteLength, Anchor, AnimationExt as _, AnyElement, App, ElementId, Empty, Entity,
+    FocusHandle, IntoElement, KeyDownEvent, MouseButton, ParentElement, Pixels, Point, RenderOnce,
+    Role, ScrollHandle, SharedString, StyleRefinement, Styled, WeakFocusHandle, Window, deferred,
+    div, px,
 };
+use rv_core::ElevationLevel;
 use std::rc::Rc;
 
 type CloseCallback = Rc<dyn Fn(&mut Window, &mut App)>;
@@ -45,7 +49,7 @@ pub struct ContextPopup {
     theme: MonoTheme,
     open: bool,
     anchor: Anchor,
-    margin: Pixels,
+    margin: AbsoluteLength,
     surface: bool,
     role: Option<Role>,
     accessibility_label: Option<SharedString>,
@@ -59,9 +63,11 @@ pub struct ContextPopup {
     max_height: Option<Pixels>,
     scroll_handle: Option<ScrollHandle>,
     popup_menu: Option<Entity<PopupMenu>>,
+    surface_id: Option<ElementId>,
     style: StyleRefinement,
     children: Vec<AnyElement>,
     on_close: Option<CloseCallback>,
+    on_cancel: Option<CloseCallback>,
     on_key_down: Option<KeyCallback>,
 }
 
@@ -83,7 +89,7 @@ impl ContextPopup {
             theme,
             open: true,
             anchor: Anchor::TopLeft,
-            margin: metrics::SPACE_8,
+            margin: metrics::SPACE_8.into(),
             surface: true,
             role: Some(Role::Menu),
             accessibility_label: None,
@@ -97,9 +103,11 @@ impl ContextPopup {
             max_height: None,
             scroll_handle: None,
             popup_menu: None,
+            surface_id: None,
             style: StyleRefinement::default(),
             children: Vec::new(),
             on_close: None,
+            on_cancel: None,
             on_key_down: None,
         }
     }
@@ -125,6 +133,13 @@ impl ContextPopup {
         self
     }
 
+    /// Optional observed wrapper ID around a hosted [`PopupMenu`], preserving stable
+    /// surface IDs for scoped test queries (`window.within("...-surface")`).
+    pub fn surface_id(mut self, id: impl Into<ElementId>) -> Self {
+        self.surface_id = Some(id.into());
+        self
+    }
+
     pub fn open(mut self, open: bool) -> Self {
         self.open = open;
         self
@@ -136,12 +151,12 @@ impl ContextPopup {
         self
     }
 
-    pub fn margin(mut self, margin: Pixels) -> Self {
-        self.margin = margin;
+    pub fn margin(mut self, margin: impl Into<AbsoluteLength>) -> Self {
+        self.margin = margin.into();
         self
     }
 
-    /// Paints the menu panel chrome (`bg_elev`, `border_strong`, `radius_lg`, shadow).
+    /// Paints the menu panel chrome (`bg_elev`, `border_strong`, `RADIUS_XL`, popover elevation).
     /// Disable (`false`) for multi-column submenu layers or `PopupMenu` wrappers.
     pub fn surface(mut self, surface: bool) -> Self {
         self.surface = surface;
@@ -205,6 +220,13 @@ impl ContextPopup {
 
     pub fn on_close(mut self, handler: impl Fn(&mut Window, &mut App) + 'static) -> Self {
         self.on_close = Some(Rc::new(handler));
+        self
+    }
+
+    /// Optional capture-phase handler for `Cancel` (Escape) when hosting a child
+    /// `PopupMenu` that needs synchronous dismissal and focus restoration.
+    pub fn on_cancel(mut self, handler: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_cancel = Some(Rc::new(handler));
         self
     }
 
@@ -274,8 +296,11 @@ impl RenderOnce for ContextPopup {
                 state.origin = window.focused(cx).map(|h| h.downgrade());
                 let target = initial_focus.as_ref().unwrap_or(&scope.root);
                 target.focus(window, cx);
-            } else if !open && state.was_open && auto_focus && restore_focus_on_close {
-                scope.restore_focus(state.origin.take(), window, cx);
+            } else if !open && state.was_open {
+                OverlayLayerRegistry::bump_menu_close_epoch(window, cx);
+                if auto_focus && restore_focus_on_close {
+                    scope.restore_focus(state.origin.take(), window, cx);
+                }
             }
             state.was_open = open && !occluded;
             scope
@@ -302,6 +327,7 @@ impl RenderOnce for ContextPopup {
                         state.origin = None;
                         state.was_open = false;
                     });
+                    OverlayLayerRegistry::bump_menu_close_epoch(window, cx);
                     if let Some(cb) = &on_close {
                         cb(window, cx);
                     }
@@ -327,6 +353,7 @@ impl RenderOnce for ContextPopup {
             {
                 origin.focus(window, cx);
             }
+            OverlayLayerRegistry::bump_menu_close_epoch(window, cx);
             if let Some(cb) = &on_close {
                 cb(window, cx);
             }
@@ -335,6 +362,9 @@ impl RenderOnce for ContextPopup {
         let action_close = escape_close.clone();
         let cancel_close = escape_close;
 
+        let backdrop_id = ElementId::Name(format!("context-popup-backdrop-{:?}", self.id).into());
+        let enter_id = ElementId::Name(format!("context-popup-enter-{:?}", self.id).into());
+        let popup_menu_for_backdrop = self.popup_menu.clone();
         let container = div()
             .id(self.id)
             .test_support()
@@ -353,8 +383,11 @@ impl RenderOnce for ContextPopup {
                     .bg(theme.bg_elev)
                     .border_1()
                     .border_color(theme.border_strong)
-                    .rounded(px(theme.radius_lg))
-                    .shadow(crate::theme::mono_popover_shadow(&theme))
+                    .rounded(metrics::RADIUS_XL)
+                    .shadow(crate::elevation::elevation_shadows(
+                        ElevationLevel::Popover,
+                        &theme,
+                    ))
                     .text_start(cx)
             })
             .when_some(self.max_height, |this, max_h| {
@@ -374,10 +407,16 @@ impl RenderOnce for ContextPopup {
                 if let Some(extra) = &on_key_down {
                     extra(event, window, cx);
                 }
-                if close_on_escape && event.keystroke.key == "escape" {
+                if !has_popup_menu && close_on_escape && event.keystroke.key == "escape" {
                     capture_close(window, cx);
                     cx.stop_propagation();
                 }
+            })
+            .when_some(self.on_cancel, |this, on_cancel| {
+                this.capture_action(move |_: &Cancel, window, cx| {
+                    on_cancel(window, cx);
+                    cx.stop_propagation();
+                })
             })
             .on_action(move |_: &InputEscape, window, cx| {
                 if close_on_escape {
@@ -391,32 +430,101 @@ impl RenderOnce for ContextPopup {
                     cx.stop_propagation();
                 }
             })
-            .when(self.close_on_outside_press, |this| {
-                let outside_state = keyed_state;
-                this.when_some(outside_close, |this, cb| {
-                    this.on_mouse_down_out(move |_, window, cx| {
-                        outside_state.update(cx, |state, _| {
-                            state.origin = None;
-                        });
-                        cb(window, cx);
-                    })
-                })
+            .when_some(self.popup_menu, |this, menu| {
+                if let Some(surface_id) = self.surface_id {
+                    this.child(div().id(surface_id).test_support().child(menu))
+                } else {
+                    this.child(menu)
+                }
             })
-            .when_some(self.popup_menu, |this, menu| this.child(menu))
             .children(self.children)
             .refine_style(&self.style);
 
-        deferred(BackgroundOverlayGate::new(
+        // Snap entrance: fade in while rising one micro-slide into the corner.
+        let container = if crate::motion::should_animate(cx) {
+            let animation =
+                crate::motion::enter_animation(crate::motion::dur_snap(), rv_core::EASE_SNAP);
+            container
+                .with_animation(enter_id, animation, |this, delta| {
+                    this.opacity(delta)
+                        .mt(metrics::MOTION_SLIDE_SM * (1.0 - delta))
+                })
+                .into_any_element()
+        } else {
+            container.into_any_element()
+        };
+
+        let viewport = window.viewport_size();
+        let menu_layer = deferred(BackgroundOverlayGate::new(
             in_modal,
-            anchored()
-                .anchor(resolved_anchor)
-                .position(self.position)
-                .snap_to_window_with_margin(self.margin)
-                .child(container)
+            div()
+                .absolute()
+                .size_0()
+                .child(
+                    Positioner::corner(resolved_anchor, self.position)
+                        .margin(self.margin.to_pixels(window.rem_size()))
+                        .occlude()
+                        .child(container),
+                )
                 .into_any_element(),
         ))
         .with_priority(POPUP_PRIORITY)
-        .into_any_element()
+        .extend_beyond_window();
+
+        if self.close_on_outside_press {
+            let backdrop_state = keyed_state;
+            let backdrop_close = outside_close;
+            let dismiss = Rc::new(move |window: &mut Window, cx: &mut App| {
+                backdrop_state.update(cx, |state, _| {
+                    state.origin = None;
+                });
+                OverlayLayerRegistry::bump_menu_close_epoch(window, cx);
+                if let Some(menu) = &popup_menu_for_backdrop {
+                    menu.update(cx, |_, cx| cx.emit(gpui_kit::DismissEvent));
+                }
+                if let Some(cb) = &backdrop_close {
+                    cb(window, cx);
+                }
+            });
+            let dismiss_right = Rc::clone(&dismiss);
+            let dismiss_middle = Rc::clone(&dismiss);
+            let backdrop = Positioner::corner(Anchor::TopLeft, Point::default())
+                .margin(px(0.))
+                .child(
+                    div()
+                        .id(backdrop_id)
+                        .w(viewport.width)
+                        .h(viewport.height)
+                        .occlude()
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            dismiss(window, cx);
+                            cx.stop_propagation();
+                        })
+                        .on_mouse_down(MouseButton::Right, move |_, window, cx| {
+                            dismiss_right(window, cx);
+                            cx.stop_propagation();
+                        })
+                        .on_mouse_down(MouseButton::Middle, move |_, window, cx| {
+                            dismiss_middle(window, cx);
+                            cx.stop_propagation();
+                        }),
+                );
+            // Keep the full-viewport dismiss backdrop inside the window while the menu itself
+            // renders in its own beyond-window layer (matching upstream `ContextMenu::build_menu`).
+            let backdrop_layer = deferred(BackgroundOverlayGate::new(
+                in_modal,
+                div().absolute().size_0().child(backdrop).into_any_element(),
+            ))
+            .with_priority(POPUP_PRIORITY);
+            div()
+                .absolute()
+                .size_0()
+                .child(backdrop_layer)
+                .child(menu_layer)
+                .into_any_element()
+        } else {
+            menu_layer.into_any_element()
+        }
     }
 }
 
@@ -425,10 +533,11 @@ mod tests {
     use super::*;
     use crate::components::{MonoButton, MonoButtonVariant, MonoMenuRow};
     use crate::theme::apply_theme_to_gpui;
+    use gpui_kit::InputEvent;
     use gpui_kit::component::menu::PopupMenu;
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{Context, DismissEvent, Render, Subscription, TestAppContext, point, size};
-    use rv_core::{Locale, ThemePreference};
+    use rv_core::{ColorThemeId, Locale, ThemePreference, UiFontSize};
     use std::cell::Cell;
 
     gpui_kit::actions!(context_popup_test, [TestMenuAction]);
@@ -533,34 +642,32 @@ mod tests {
         gpui_kit::Entity<ContextPopupHarness>,
         gpui_kit::AnyWindowHandle,
     ) {
-        let theme = MonoTheme::resolve(ThemePreference::Dark, true);
+        let theme = MonoTheme::resolve(ColorThemeId::StudioStone, ThemePreference::Dark, true);
         let underlying_clicks = Rc::new(Cell::new(0));
         let action_clicks = Rc::new(Cell::new(0));
-        let (window, entity) = cx.update(|cx| {
+        cx.update(|cx| {
             gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
             let locale = if rtl { Locale::Ar } else { Locale::EnUs };
-            apply_theme_to_gpui(ThemePreference::Dark, locale, true, cx);
-            gpui_kit::open_window(
-                gpui_kit::WindowOptions {
-                    window_bounds: Some(gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds::new(
-                        gpui_kit::Point::default(),
-                        size(px(500.), px(400.)),
-                    ))),
-                    ..Default::default()
-                },
+            apply_theme_to_gpui(
+                ColorThemeId::StudioStone,
+                ThemePreference::Dark,
+                locale,
+                true,
+                UiFontSize::Default,
                 cx,
-                |_, cx| {
-                    cx.new(|cx| ContextPopupHarness {
-                        open_pos,
-                        underlying_clicks: Rc::clone(&underlying_clicks),
-                        action_clicks: Rc::clone(&action_clicks),
-                        anchor_focus: cx.focus_handle(),
-                        theme,
-                    })
-                },
-            )
-            .expect("open context popup window")
+            );
         });
+        let (window, entity) =
+            crate::test_support::open_test_window(cx, Some(size(px(500.), px(400.))), |_, cx| {
+                cx.new(|cx| ContextPopupHarness {
+                    open_pos,
+                    underlying_clicks: Rc::clone(&underlying_clicks),
+                    action_clicks: Rc::clone(&action_clicks),
+                    anchor_focus: cx.focus_handle(),
+                    theme,
+                })
+            });
         (underlying_clicks, action_clicks, entity, window)
     }
 
@@ -639,42 +746,43 @@ mod tests {
         .unwrap();
 
         // PopupMenu integration with DismissEvent.
-        let theme = MonoTheme::resolve(ThemePreference::Dark, true);
-        let (menu_window, _) = cx.update(|cx| {
+        let theme = MonoTheme::resolve(ColorThemeId::StudioStone, ThemePreference::Dark, true);
+        cx.update(|cx| {
             gpui_kit::init(cx);
-            apply_theme_to_gpui(ThemePreference::Dark, Locale::EnUs, true, cx);
-            gpui_kit::open_window(
-                gpui_kit::WindowOptions {
-                    window_bounds: Some(gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds::new(
-                        gpui_kit::Point::default(),
-                        size(px(400.), px(300.)),
-                    ))),
-                    ..Default::default()
-                },
+            cx.set_reduce_motion(true);
+            apply_theme_to_gpui(
+                ColorThemeId::StudioStone,
+                ThemePreference::Dark,
+                Locale::EnUs,
+                true,
+                UiFontSize::Default,
                 cx,
-                |window, cx| {
-                    let menu = PopupMenu::build(window, cx, |menu, _, _| {
-                        menu.menu("Open", Box::new(TestMenuAction))
-                    });
-                    cx.new(|cx| {
-                        let _sub = cx.subscribe(
-                            &menu,
-                            |this: &mut PopupMenuHostHarness, _, _: &DismissEvent, cx| {
-                                this.open_pos = None;
-                                cx.notify();
-                            },
-                        );
-                        PopupMenuHostHarness {
-                            menu,
-                            open_pos: Some(point(px(360.), px(280.))),
-                            _sub,
-                            theme,
-                        }
-                    })
-                },
-            )
-            .expect("open popup menu host window")
+            );
         });
+        let (menu_window, _) = crate::test_support::open_test_window(
+            cx,
+            Some(size(px(400.), px(300.))),
+            |window, cx| {
+                let menu = PopupMenu::build(window, cx, |menu, _, _| {
+                    menu.menu("Open", Box::new(TestMenuAction))
+                });
+                cx.new(|cx| {
+                    let _sub = cx.subscribe(
+                        &menu,
+                        |this: &mut PopupMenuHostHarness, _, _: &DismissEvent, cx| {
+                            this.open_pos = None;
+                            cx.notify();
+                        },
+                    );
+                    PopupMenuHostHarness {
+                        menu,
+                        open_pos: Some(point(px(360.), px(280.))),
+                        _sub,
+                        theme,
+                    }
+                })
+            },
+        );
 
         cx.update_window(menu_window, |_, window, cx| {
             window.render_frame(cx);
@@ -685,5 +793,201 @@ mod tests {
             assert!(bounds.bottom() <= px(292.5));
         })
         .unwrap();
+    }
+
+    struct BlankAreaDismissHarness {
+        open_pos: Option<Point<Pixels>>,
+        strip_state: crate::components::HorizontalTabStripState,
+        input_state: Entity<gpui_kit::component::input::InputState>,
+        theme: MonoTheme,
+    }
+
+    impl Render for BlankAreaDismissHarness {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let theme = self.theme;
+            let view = cx.entity();
+            let view_right = view.clone();
+            div()
+                .id("blank-dismiss-root")
+                .test_support()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(
+                    crate::components::tab_strip_bar("blank-tab-bar", &theme, cx).child(
+                        crate::components::HorizontalTabStrip::new(
+                            "blank-tab-strip",
+                            Some("Tabs".into()),
+                            self.strip_state.clone(),
+                            theme,
+                        )
+                        .on_background_right_click(move |ev, _, cx| {
+                            let pos = ev.position;
+                            view_right.update(cx, |this, cx| {
+                                this.open_pos = Some(pos);
+                                cx.notify();
+                            });
+                        })
+                        .child(
+                            crate::components::strip_tab(
+                                "blank-tab-0",
+                                "All",
+                                true,
+                                None,
+                                &theme,
+                                cx,
+                            )
+                            .px_2()
+                            .child("All"),
+                        ),
+                    ),
+                )
+                .child(
+                    div()
+                        .id("blank-input-row")
+                        .test_support()
+                        .p_4()
+                        .child(crate::components::MonoInput::new(&self.input_state, theme)),
+                )
+                .when_some(self.open_pos, |this, pos| {
+                    this.child(
+                        ContextPopup::new("strip-context-popup", pos, theme)
+                            .w(px(160.))
+                            .on_close(move |_, cx| {
+                                view.update(cx, |this, cx| {
+                                    this.open_pos = None;
+                                    cx.notify();
+                                });
+                            })
+                            .child(MonoMenuRow::new("strip-menu-item", "Rename", theme)),
+                    )
+                })
+        }
+    }
+
+    #[gpui_kit::test]
+    fn context_popup_dismisses_on_tab_strip_blank_and_input_press(cx: &mut TestAppContext) {
+        let theme = MonoTheme::resolve(ColorThemeId::StudioStone, ThemePreference::Dark, true);
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+            apply_theme_to_gpui(
+                ColorThemeId::StudioStone,
+                ThemePreference::Dark,
+                Locale::EnUs,
+                true,
+                UiFontSize::Default,
+                cx,
+            );
+        });
+        let (window, _) = crate::test_support::open_test_window(
+            cx,
+            Some(size(px(500.), px(360.))),
+            |window, cx| {
+                let input_state =
+                    cx.new(|cx| gpui_kit::component::input::InputState::new(window, cx));
+                cx.new(|_| BlankAreaDismissHarness {
+                    open_pos: None,
+                    strip_state: crate::components::HorizontalTabStripState::new(),
+                    input_state,
+                    theme,
+                })
+            },
+        );
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let root_origin = window.find("blank-dismiss-root").bounds().origin;
+            let strip = window.find("blank-tab-strip").bounds();
+            let first_tab = window.find("blank-tab-0").bounds();
+            let blank_pos = point(
+                ((first_tab.right() + strip.right()) * 0.5).max(first_tab.right() + px(12.)),
+                strip.center().y,
+            );
+            let other_blank = point(strip.right() - px(16.), strip.center().y);
+            let send_right_click = |window: &mut Window, pos: Point<Pixels>, cx: &mut App| {
+                window.dispatch_event(
+                    gpui_kit::MouseMoveEvent {
+                        position: pos,
+                        ..Default::default()
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                window.render_frame(cx);
+                window.dispatch_event(
+                    gpui_kit::MouseDownEvent {
+                        position: pos,
+                        button: MouseButton::Right,
+                        click_count: 1,
+                        ..Default::default()
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                window.dispatch_event(
+                    gpui_kit::MouseUpEvent {
+                        position: pos,
+                        button: MouseButton::Right,
+                        click_count: 1,
+                        ..Default::default()
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+            };
+
+            // Right-clicking blank tab strip opens ContextPopup.
+            send_right_click(window, blank_pos, cx);
+            window.render_frame(cx);
+            assert!(window.find("strip-context-popup").visible());
+
+            // Left-clicking another blank area inside HorizontalTabStrip dismisses ContextPopup.
+            window.click_at("blank-dismiss-root", other_blank - root_origin, cx);
+            window.render_frame(cx);
+            assert!(window.try_find("strip-context-popup").is_none());
+
+            // Re-open, then left-clicking an Input (which stops Capture propagation) still dismisses.
+            send_right_click(window, blank_pos, cx);
+            window.render_frame(cx);
+            assert!(window.find("strip-context-popup").visible());
+            let input_center = window.find("blank-input-row").bounds().center();
+            window.click_at("blank-dismiss-root", input_center - root_origin, cx);
+            window.render_frame(cx);
+            assert!(window.try_find("strip-context-popup").is_none());
+
+            // Re-open, then right-clicking outside blank space dismisses cleanly.
+            send_right_click(window, blank_pos, cx);
+            window.render_frame(cx);
+            assert!(window.find("strip-context-popup").visible());
+            send_right_click(window, other_blank, cx);
+            window.render_frame(cx);
+            assert!(window.try_find("strip-context-popup").is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn context_popup_enters_with_snap_slide_and_keeps_the_rtl_corner(cx: &mut TestAppContext) {
+        let (_, _, _, window) = setup_context_harness(cx, true, Some(point(px(300.), px(60.))));
+        cx.update(|cx| cx.set_reduce_motion(false));
+
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        let start = cx
+            .update_window(window, |_, window, _| window.find("ctx-popup").bounds())
+            .unwrap();
+        // RTL mirrors Anchor::TopLeft to the right edge at the requested x.
+        assert!((start.right() - px(300.)).abs() <= px(2.));
+
+        cx.executor().advance_clock(crate::motion::dur_snap());
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        let settled = cx
+            .update_window(window, |_, window, _| window.find("ctx-popup").bounds())
+            .unwrap();
+        // The entrance starts one 4 px micro-slide below and rises into the corner.
+        assert!((start.origin.y - settled.origin.y - px(4.)).abs() <= px(1.));
+        assert!((settled.right() - px(300.)).abs() <= px(2.));
     }
 }

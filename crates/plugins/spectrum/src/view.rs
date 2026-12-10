@@ -1,6 +1,5 @@
 //! The spectrum tab: live tap reads, header readout, `⚙` configuration and canvas paint.
 
-use rv_ui_kit::components::MonoSwitch;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Instant;
@@ -8,21 +7,22 @@ use std::time::Instant;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, IntoElement, ParentElement, Render, SharedString, Styled,
-    Subscription, WeakEntity, Window, div, px,
+    App, Context, IntoElement, ParentElement, Render, SharedString, Styled, Subscription,
+    WeakEntity, Window, div, px,
 };
 use rv_audio::analysis::{
-    ChannelMode, FalloffSpeed, FreqScale, SpectrumAnalyzer, SpectrumPeakMode, SpectrumSlope,
-    WindowKind, extract_channel_frames, freq_to_note,
+    ChannelMode, FalloffSpeed, FreqScale, LatchResetMode, SpectrumAnalyzer, SpectrumPeakMode,
+    SpectrumSlope, WindowKind, extract_channel_frames, freq_to_note,
 };
 use rv_audio::{AudioTap, AudioTapLease, AudioTapSnapshot, TapPoint};
 use rv_core::MeterPaletteChoice;
 use rv_plugin_api::realtime::{
-    StartupPump, analyzer_config_popover, analyzer_header, config_row, schedule_realtime_frame,
+    StartupPump, analyzer_header, meter_palette_swatch, schedule_realtime_frame,
 };
-use rv_plugin_api::{HostEvent, PluginHost};
+use rv_plugin_api::{HostEvent, PluginHost, TabVisibility};
 use rv_ui_kit::components::{
-    MonoButton, MonoButtonSize, PlotCanvas, PlotPoint, compact_select_end,
+    BlockSettingsOption, BlockSettingsPopover, BlockSettingsRow, BlockSettingsSection,
+    BlockSettingsSegment, PlotCanvas, PlotPoint,
 };
 use rv_ui_kit::theme::{MeterPalette, MonoTheme, metrics};
 
@@ -36,8 +36,12 @@ pub struct SpectrumView {
     host: PluginHost,
     state: SpectrumState,
     tap: AudioTap,
-    _lease: AudioTapLease,
+    visible: bool,
+    lease: Option<AudioTapLease>,
     snapshot: AudioTapSnapshot,
+    last_voice_id: u64,
+    last_sample_rate: u32,
+    last_seen_seq: Option<u64>,
     channel_frames: Vec<Vec<f32>>,
     analyzer: SpectrumAnalyzer,
     last_tick: Instant,
@@ -63,82 +67,153 @@ impl SpectrumView {
     pub(crate) fn new(tab_id: SharedString, host: PluginHost, cx: &mut Context<Self>) -> Self {
         let state = host.state::<SpectrumState>(cx).sanitized();
         let tap = host.services().app(cx).transport().audio_tap();
-        let lease = tap.subscribe();
+        let visible = host.services().tab_visibility(&tab_id, cx) == TabVisibility::Visible;
+        let lease = visible.then(|| tap.subscribe());
         let events = host.services().events(cx);
-        let subscription = cx.subscribe(&events, |view: &mut Self, _, event, cx| {
-            if matches!(event, HostEvent::PlayerChanged { .. }) {
+        let subscription = cx.subscribe(&events, |view: &mut Self, _, event, cx| match event {
+            HostEvent::TabVisibilityChanged { tab_id, visibility } if tab_id == &view.tab_id => {
+                view.visible = *visibility == TabVisibility::Visible;
+                view.lease = view.visible.then(|| view.tap.subscribe());
+                view.startup_pump = StartupPump::new();
+                if view.visible {
+                    view.startup_pump =
+                        StartupPump::for_player(view.host.services().player(cx).status);
+                    view.last_tick = Instant::now();
+                    cx.notify();
+                }
+            }
+            HostEvent::TabClosed { tab_id } if tab_id == &view.tab_id => {
+                view.visible = false;
+                view.lease = None;
+                view.startup_pump = StartupPump::new();
+            }
+            HostEvent::PlayerChanged(player) if view.visible => {
                 view.last_tick = Instant::now();
-                view.startup_pump.arm();
+                view.startup_pump = StartupPump::for_player(player.status);
                 cx.notify();
             }
+            _ => {}
         });
+        let startup_pump = if visible {
+            StartupPump::for_player(host.services().player(cx).status)
+        } else {
+            StartupPump::new()
+        };
         Self {
             id: format!("spectrum-{tab_id}").into(),
             tab_id,
             host,
             state,
             tap,
-            _lease: lease,
+            visible,
+            lease,
             snapshot: AudioTapSnapshot::default(),
+            last_voice_id: 0,
+            last_sample_rate: 48_000,
+            last_seen_seq: None,
             channel_frames: Vec::new(),
             analyzer: SpectrumAnalyzer::new(2048),
             last_tick: Instant::now(),
             hover_point: None,
             plot_size: Rc::new(Cell::new((0.0, 0.0))),
             config_open: false,
-            startup_pump: StartupPump::new(),
+            startup_pump,
             _events: subscription,
         }
+    }
+
+    fn animation_step(&mut self, dt_secs: f32) -> bool {
+        let moving = self.tick(dt_secs);
+        self.visible && (self.startup_pump.step(self.snapshot.is_signal_active()) || moving)
     }
 
     /// One analysis tick: drain the tap, split channels, run the FFT and return whether the
     /// analyser still has motion worth another frame.
     fn tick(&mut self, dt_secs: f32) -> bool {
+        if !self.visible {
+            return false;
+        }
         let dt = dt_secs.clamp(0.0, 0.25);
         let max_frames = usize::from(self.state.fft_size).max(2);
         self.tap
             .read_snapshot(self.state.tap_point, max_frames, &mut self.snapshot);
-        let active = self.snapshot.signal_active && !self.snapshot.samples.is_empty();
-        if self.snapshot.channels == 0 {
-            self.channel_frames.clear();
-        } else {
-            extract_channel_frames(
-                &self.snapshot.samples,
-                self.snapshot.channels,
-                self.state.channel_mode,
-                &mut self.channel_frames,
-            );
+        if self.snapshot.sample_rate > 0 {
+            self.last_sample_rate = self.snapshot.sample_rate;
         }
-        self.analyzer.update(
-            &self.channel_frames,
-            self.sample_rate(),
-            active,
-            dt,
-            self.state.analyzer_config(),
-        );
-        self.startup_pump.step(!self.analyzer.is_settled(active))
+        let config = self.state.analyzer_config();
+
+        let voice_id = self.snapshot.voice_id;
+        if voice_id != 0 && self.last_voice_id != voice_id {
+            if self.last_voice_id != 0 && self.state.latch_reset == LatchResetMode::OnTrackChange {
+                self.analyzer.release_latches();
+            }
+            self.last_voice_id = voice_id;
+        }
+
+        let active = self.snapshot.is_signal_active();
+        if active {
+            if self.last_seen_seq != Some(self.snapshot.seq) {
+                self.last_seen_seq = Some(self.snapshot.seq);
+                extract_channel_frames(
+                    &self.snapshot.samples,
+                    self.snapshot.channels,
+                    self.state.channel_mode,
+                    &mut self.channel_frames,
+                );
+                self.analyzer
+                    .update(&self.channel_frames, self.sample_rate(), true, dt, config);
+            } else {
+                // Advance attack/release ballistics on intermediate 60/120 Hz frames without re-running FFT.
+                self.analyzer
+                    .update(&[], self.sample_rate(), true, dt, config);
+            }
+        } else {
+            self.last_seen_seq = Some(self.snapshot.seq);
+            self.analyzer
+                .update(&[], self.sample_rate(), false, dt, config);
+        }
+        !self.analyzer.is_settled(active, config.peak_mode)
     }
 
     fn sample_rate(&self) -> u32 {
-        if self.snapshot.sample_rate == 0 {
-            48_000
-        } else {
+        if self.snapshot.sample_rate > 0 {
             self.snapshot.sample_rate
+        } else {
+            self.last_sample_rate
         }
     }
 
     fn edit(&mut self, cx: &mut Context<Self>, mutate: impl FnOnce(&mut SpectrumState)) {
+        let previous = self.state.clone();
         let mut state = self.state.clone();
         mutate(&mut state);
         self.state = state.sanitized();
-        self.analyzer.reset_peaks();
+        let dsp_changed = previous.tap_point != self.state.tap_point
+            || previous.band_count != self.state.band_count
+            || previous.channel_mode != self.state.channel_mode
+            || previous.freq_scale != self.state.freq_scale
+            || previous.fft_size != self.state.fft_size
+            || previous.window_kind != self.state.window_kind
+            || previous.range_db != self.state.range_db
+            || previous.slope != self.state.slope
+            || previous.peak_hold != self.state.peak_hold;
+        if dsp_changed {
+            self.analyzer.reset_peaks();
+        }
+        self.last_seen_seq = None;
         self.host.set_state(&self.state, cx);
+        cx.notify();
+    }
+
+    fn reset_peaks(&mut self, cx: &mut Context<Self>) {
+        self.analyzer.reset_peaks();
         cx.notify();
     }
 
     fn reset_defaults(&mut self, cx: &mut Context<Self>) {
         self.state = SpectrumState::default();
         self.analyzer.reset_peaks();
+        self.last_seen_seq = None;
         self.host.set_state(&self.state, cx);
         cx.notify();
     }
@@ -195,7 +270,7 @@ impl SpectrumView {
         Some(format!("{frequency_text}{note} · {db:.1} dB"))
     }
 
-    fn paint_data(&self, palette: MeterPalette, idle_hint: String) -> PaintData {
+    fn paint_data(&self, palette: MeterPalette) -> PaintData {
         PaintData {
             series: self
                 .analyzer
@@ -208,341 +283,318 @@ impl SpectrumView {
             freq_scale: self.state.freq_scale,
             range_db: self.state.range_db,
             show_grid: self.state.show_grid,
-            peak_hold: self.state.peak_hold != SpectrumPeakMode::Off,
+            peak_mode: self.state.peak_hold,
             palette,
             hover: self.hover_point,
-            active: self.snapshot.signal_active && !self.snapshot.samples.is_empty(),
+            #[cfg(any(test, feature = "test-support"))]
+            active: self.snapshot.is_signal_active(),
             sample_rate: self.sample_rate(),
-            idle_hint,
         }
     }
 
-    fn config_rows(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn config_sections(
+        &self,
+        theme: MonoTheme,
+        cx: &mut Context<Self>,
+    ) -> Vec<BlockSettingsSection> {
         let view = cx.entity().downgrade();
-        let theme = self.host.services().theme(cx);
         let tab = self.tab_id.as_ref();
-        let mut rows = Vec::new();
 
-        let palette = [
-            MeterPaletteChoice::Monochrome,
-            MeterPaletteChoice::Classic,
-            MeterPaletteChoice::DarkScope,
-        ]
-        .into_iter()
-        .map(|value| {
-            let (key, slug) = palette_parts(value);
-            choice(
-                format!("spectrum-{tab}-opt-palette-{slug}"),
-                self.host.t(key, cx),
-                value,
-                self.state.palette,
-            )
-        })
-        .collect();
-        rows.push(select_row(
-            view.clone(),
+        // Section 1: Display
+        let palette_row = BlockSettingsRow::drill(
             format!("spectrum-{tab}-palette"),
-            self.host.t(palette_parts(self.state.palette).0, cx),
-            palette,
-            |this, value, cx| this.edit(cx, move |state| state.palette = value),
+            "palette",
             self.host.t("spectrum.config.palette", cx),
-            theme,
-            cx,
-        ));
-
-        let tap_point = [TapPoint::PreFader, TapPoint::PostFader]
+            self.host.t(palette_parts(self.state.palette).0, cx),
+            Some(meter_palette_swatch(self.state.palette, &theme)),
+            [
+                MeterPaletteChoice::Monochrome,
+                MeterPaletteChoice::Classic,
+                MeterPaletteChoice::DarkScope,
+            ]
             .into_iter()
             .map(|value| {
-                let (key, slug) = tap_parts(value);
-                choice(
-                    format!("spectrum-{tab}-opt-tap-{slug}"),
+                let (key, slug) = palette_parts(value);
+                let view = view.clone();
+                BlockSettingsOption::new(
+                    format!("spectrum-{tab}-opt-palette-{slug}"),
                     self.host.t(key, cx),
-                    value,
-                    self.state.tap_point,
+                    self.state.palette == value,
+                    move |_, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.edit(cx, move |state| state.palette = value);
+                        });
+                    },
                 )
+                .swatch(Some(meter_palette_swatch(value, &theme)))
             })
-            .collect();
-        rows.push(select_row(
-            view.clone(),
-            format!("spectrum-{tab}-tap"),
-            self.host.t(tap_parts(self.state.tap_point).0, cx),
-            tap_point,
-            |this, value, cx| this.edit(cx, move |state| state.tap_point = value),
-            self.host.t("spectrum.config.tap", cx),
-            theme,
-            cx,
-        ));
+            .collect(),
+        );
 
-        let display = [
+        let display_choices = [
             SpectrumDisplayMode::Bars,
             SpectrumDisplayMode::Curve,
             SpectrumDisplayMode::SegmentedLed,
-        ]
-        .into_iter()
-        .map(|value| {
-            let (key, slug) = display_parts(value);
-            choice(
-                format!("spectrum-{tab}-opt-mode-{slug}"),
-                self.host.t(key, cx),
-                value,
-                self.state.display_mode,
-            )
-        })
-        .collect();
-        rows.push(select_row(
+        ];
+        let display_row = segmented_row(
             view.clone(),
             format!("spectrum-{tab}-mode"),
-            self.host.t(display_parts(self.state.display_mode).0, cx),
-            display,
-            |this, value, cx| this.edit(cx, move |state| state.display_mode = value),
             self.host.t("spectrum.config.display", cx),
-            theme,
-            cx,
-        ));
-
-        let bands = crate::state::BAND_CHOICES
-            .into_iter()
-            .map(|value| {
-                choice(
-                    format!("spectrum-{tab}-opt-bands-{value}"),
-                    value.to_string(),
-                    value,
-                    self.state.band_count,
+            &display_choices,
+            self.state.display_mode,
+            |v| {
+                let (key, slug) = display_parts(v);
+                (
+                    format!("spectrum-{tab}-opt-mode-{slug}"),
+                    self.host.t(key, cx),
                 )
-            })
-            .collect();
-        rows.push(select_row(
+            },
+            |this, value, cx| this.edit(cx, move |state| state.display_mode = value),
+        );
+
+        let bands_row = segmented_inline_row(
             view.clone(),
             format!("spectrum-{tab}-bands"),
-            self.state.band_count.to_string(),
-            bands,
-            |this, value, cx| this.edit(cx, move |state| state.band_count = value),
             self.host.t("spectrum.config.bands", cx),
-            theme,
-            cx,
-        ));
+            &crate::state::BAND_CHOICES,
+            self.state.band_count,
+            |v| (format!("spectrum-{tab}-opt-bands-{v}"), v.to_string()),
+            |this, value, cx| this.edit(cx, move |state| state.band_count = value),
+        );
 
-        let channels = [
-            ChannelMode::MonoMix,
-            ChannelMode::StereoLr,
-            ChannelMode::MidSide,
-            ChannelMode::All,
-        ]
-        .into_iter()
-        .map(|value| {
-            let (key, slug) = channel_parts(value);
-            choice(
-                format!("spectrum-{tab}-opt-channels-{slug}"),
-                self.host.t(key, cx),
-                value,
-                self.state.channel_mode,
-            )
-        })
-        .collect();
-        rows.push(select_row(
+        let grid_view = view.clone();
+        let grid_row = BlockSettingsRow::switch(
+            format!("spectrum-{tab}-toggle-grid"),
+            self.host.t("spectrum.config.grid", cx),
+            self.state.show_grid,
+            move |checked, _, cx| {
+                let _ = grid_view.update(cx, |this, cx| {
+                    this.edit(cx, move |state| state.show_grid = checked);
+                });
+            },
+        );
+
+        let display_section =
+            BlockSettingsSection::titled(self.host.t("spectrum.config.sectionDisplay", cx))
+                .row(palette_row)
+                .row(display_row)
+                .row(bands_row)
+                .row(grid_row);
+
+        // Section 2: Signal & Analysis
+        let tap_row = segmented_row(
+            view.clone(),
+            format!("spectrum-{tab}-tap"),
+            self.host.t("spectrum.config.tap", cx),
+            &[TapPoint::PreFader, TapPoint::PostFader],
+            self.state.tap_point,
+            |v| {
+                let (key, slug) = tap_parts(v);
+                (
+                    format!("spectrum-{tab}-opt-tap-{slug}"),
+                    self.host.t(key, cx),
+                )
+            },
+            |this, value, cx| this.edit(cx, move |state| state.tap_point = value),
+        );
+
+        let channels_row = drill_row(
             view.clone(),
             format!("spectrum-{tab}-channels"),
-            self.host.t(channel_parts(self.state.channel_mode).0, cx),
-            channels,
-            |this, value, cx| this.edit(cx, move |state| state.channel_mode = value),
+            "channels",
             self.host.t("spectrum.config.channels", cx),
-            theme,
-            cx,
-        ));
-
-        let scales = [FreqScale::Log, FreqScale::Linear]
-            .into_iter()
-            .map(|value| {
-                let (key, slug) = scale_parts(value);
-                choice(
-                    format!("spectrum-{tab}-opt-scale-{slug}"),
+            self.host.t(channel_parts(self.state.channel_mode).0, cx),
+            &[
+                ChannelMode::MonoMix,
+                ChannelMode::StereoLr,
+                ChannelMode::MidSide,
+                ChannelMode::All,
+            ],
+            self.state.channel_mode,
+            |v| {
+                let (key, slug) = channel_parts(v);
+                (
+                    format!("spectrum-{tab}-opt-channels-{slug}"),
                     self.host.t(key, cx),
-                    value,
-                    self.state.freq_scale,
                 )
-            })
-            .collect();
-        rows.push(select_row(
+            },
+            |this, value, cx| this.edit(cx, move |state| state.channel_mode = value),
+        );
+
+        let scale_row = segmented_row(
             view.clone(),
             format!("spectrum-{tab}-scale"),
-            self.host.t(scale_parts(self.state.freq_scale).0, cx),
-            scales,
-            |this, value, cx| this.edit(cx, move |state| state.freq_scale = value),
             self.host.t("spectrum.config.scale", cx),
-            theme,
-            cx,
-        ));
-
-        let fft = crate::state::FFT_CHOICES
-            .into_iter()
-            .map(|value| {
-                choice(
-                    format!("spectrum-{tab}-opt-fft-{value}"),
-                    value.to_string(),
-                    value,
-                    self.state.fft_size,
+            &[FreqScale::Log, FreqScale::Linear],
+            self.state.freq_scale,
+            |v| {
+                let (key, slug) = scale_parts(v);
+                (
+                    format!("spectrum-{tab}-opt-scale-{slug}"),
+                    self.host.t(key, cx),
                 )
-            })
-            .collect();
-        rows.push(select_row(
+            },
+            |this, value, cx| this.edit(cx, move |state| state.freq_scale = value),
+        );
+
+        let fft_row = segmented_inline_row(
             view.clone(),
             format!("spectrum-{tab}-fft"),
-            self.state.fft_size.to_string(),
-            fft,
-            |this, value, cx| this.edit(cx, move |state| state.fft_size = value),
             self.host.t("spectrum.config.fft", cx),
-            theme,
-            cx,
-        ));
+            &crate::state::FFT_CHOICES,
+            self.state.fft_size,
+            |v| (format!("spectrum-{tab}-opt-fft-{v}"), v.to_string()),
+            |this, value, cx| this.edit(cx, move |state| state.fft_size = value),
+        );
 
-        let windows = [WindowKind::Hann, WindowKind::BlackmanHarris]
-            .into_iter()
-            .map(|value| {
-                let (key, slug) = window_parts(value);
-                choice(
-                    format!("spectrum-{tab}-opt-window-{slug}"),
-                    self.host.t(key, cx),
-                    value,
-                    self.state.window_kind,
-                )
-            })
-            .collect();
-        rows.push(select_row(
+        let window_row = drill_row(
             view.clone(),
             format!("spectrum-{tab}-window"),
-            self.host.t(window_parts(self.state.window_kind).0, cx),
-            windows,
-            |this, value, cx| this.edit(cx, move |state| state.window_kind = value),
+            "window",
             self.host.t("spectrum.config.window", cx),
-            theme,
-            cx,
-        ));
-
-        let ranges = crate::state::RANGE_CHOICES
-            .into_iter()
-            .map(|value| {
-                choice(
-                    format!("spectrum-{tab}-opt-range-{value}"),
-                    format!("-{value} dB"),
-                    value,
-                    self.state.range_db,
+            self.host.t(window_parts(self.state.window_kind).0, cx),
+            &[WindowKind::Hann, WindowKind::BlackmanHarris],
+            self.state.window_kind,
+            |v| {
+                let (key, slug) = window_parts(v);
+                (
+                    format!("spectrum-{tab}-opt-window-{slug}"),
+                    self.host.t(key, cx),
                 )
-            })
-            .collect();
-        rows.push(select_row(
+            },
+            |this, value, cx| this.edit(cx, move |state| state.window_kind = value),
+        );
+
+        let range_row = segmented_inline_row(
             view.clone(),
             format!("spectrum-{tab}-range"),
-            format!("-{} dB", self.state.range_db),
-            ranges,
-            |this, value, cx| this.edit(cx, move |state| state.range_db = value),
             self.host.t("spectrum.config.range", cx),
-            theme,
-            cx,
-        ));
+            &crate::state::RANGE_CHOICES,
+            self.state.range_db,
+            |v| (format!("spectrum-{tab}-opt-range-{v}"), format!("-{v}")),
+            |this, value, cx| this.edit(cx, move |state| state.range_db = value),
+        );
 
-        let slopes = [
-            SpectrumSlope::Flat0,
-            SpectrumSlope::Pink3,
-            SpectrumSlope::Master4_5,
-        ]
-        .into_iter()
-        .map(|value| {
-            let (key, slug) = slope_parts(value);
-            choice(
-                format!("spectrum-{tab}-opt-slope-{slug}"),
-                self.host.t(key, cx),
-                value,
-                self.state.slope,
-            )
-        })
-        .collect();
-        rows.push(select_row(
+        let slope_row = drill_row(
             view.clone(),
             format!("spectrum-{tab}-slope"),
-            self.host.t(slope_parts(self.state.slope).0, cx),
-            slopes,
-            |this, value, cx| this.edit(cx, move |state| state.slope = value),
+            "slope",
             self.host.t("spectrum.config.slope", cx),
-            theme,
-            cx,
-        ));
-
-        let smoothing = [FalloffSpeed::Fast, FalloffSpeed::Medium, FalloffSpeed::Slow]
-            .into_iter()
-            .map(|value| {
-                let (key, slug) = smoothing_parts(value);
-                choice(
-                    format!("spectrum-{tab}-opt-smoothing-{slug}"),
+            self.host.t(slope_parts(self.state.slope).0, cx),
+            &[
+                SpectrumSlope::Flat0,
+                SpectrumSlope::Pink3,
+                SpectrumSlope::Master4_5,
+            ],
+            self.state.slope,
+            |v| {
+                let (key, slug) = slope_parts(v);
+                (
+                    format!("spectrum-{tab}-opt-slope-{slug}"),
                     self.host.t(key, cx),
-                    value,
-                    self.state.smoothing,
                 )
-            })
-            .collect();
-        rows.push(select_row(
+            },
+            |this, value, cx| this.edit(cx, move |state| state.slope = value),
+        );
+
+        let analysis_section =
+            BlockSettingsSection::titled(self.host.t("spectrum.config.sectionAnalysis", cx))
+                .row(tap_row)
+                .row(channels_row)
+                .row(scale_row)
+                .row(fft_row)
+                .row(window_row)
+                .row(range_row)
+                .row(slope_row);
+
+        // Section 3: Ballistics
+        let smoothing_row = segmented_row(
             view.clone(),
             format!("spectrum-{tab}-smoothing"),
-            self.host.t(smoothing_parts(self.state.smoothing).0, cx),
-            smoothing,
-            |this, value, cx| this.edit(cx, move |state| state.smoothing = value),
             self.host.t("spectrum.config.smoothing", cx),
-            theme,
-            cx,
-        ));
+            &[FalloffSpeed::Fast, FalloffSpeed::Medium, FalloffSpeed::Slow],
+            self.state.smoothing,
+            |v| {
+                let (key, slug) = smoothing_parts(v);
+                (
+                    format!("spectrum-{tab}-opt-smoothing-{slug}"),
+                    self.host.t(key, cx),
+                )
+            },
+            |this, value, cx| this.edit(cx, move |state| state.smoothing = value),
+        );
 
-        let peaks = [
-            SpectrumPeakMode::Off,
-            SpectrumPeakMode::Decay,
-            SpectrumPeakMode::Infinite,
-        ]
-        .into_iter()
-        .map(|value| {
-            let (key, slug) = peak_parts(value);
-            choice(
-                format!("spectrum-{tab}-opt-peak-{slug}"),
-                self.host.t(key, cx),
-                value,
-                self.state.peak_hold,
-            )
-        })
-        .collect();
-        rows.push(select_row(
+        let peak_row = drill_row(
             view.clone(),
             format!("spectrum-{tab}-peak"),
-            self.host.t(peak_parts(self.state.peak_hold).0, cx),
-            peaks,
-            |this, value, cx| this.edit(cx, move |state| state.peak_hold = value),
+            "peak",
             self.host.t("spectrum.config.peak", cx),
-            theme,
-            cx,
-        ));
+            self.host.t(peak_parts(self.state.peak_hold).0, cx),
+            &[
+                SpectrumPeakMode::Off,
+                SpectrumPeakMode::Decay,
+                SpectrumPeakMode::Infinite,
+            ],
+            self.state.peak_hold,
+            |v| {
+                let (key, slug) = peak_parts(v);
+                (
+                    format!("spectrum-{tab}-opt-peak-{slug}"),
+                    self.host.t(key, cx),
+                )
+            },
+            |this, value, cx| this.edit(cx, move |state| state.peak_hold = value),
+        );
 
-        let grid_label = self.host.t("spectrum.config.grid", cx);
-        let grid_view = view;
-        let grid = MonoSwitch::new(
-            SharedString::from(format!("spectrum-{tab}-toggle-grid")),
-            theme,
-        )
-        .small()
-        .checked(self.state.show_grid)
-        .accessibility_label(SharedString::from(grid_label.clone()))
-        .on_change(move |checked, _, cx| {
-            let checked = *checked;
-            let _ = grid_view.update(cx, |this, cx| {
-                this.edit(cx, move |state| state.show_grid = checked);
-            });
-        });
-        rows.push(config_row(grid_label, grid, &theme, cx));
+        let latch_row = drill_row(
+            view,
+            format!("spectrum-{tab}-latchreset"),
+            "latchreset",
+            self.host.t("spectrum.config.latchReset", cx),
+            self.host.t(latch_reset_parts(self.state.latch_reset).0, cx),
+            &[LatchResetMode::OnTrackChange, LatchResetMode::Manual],
+            self.state.latch_reset,
+            |v| {
+                let (key, slug) = latch_reset_parts(v);
+                (
+                    format!("spectrum-{tab}-opt-latchreset-{slug}"),
+                    self.host.t(key, cx),
+                )
+            },
+            |this, value, cx| this.edit(cx, move |state| state.latch_reset = value),
+        );
 
-        rows
+        let ballistics_section =
+            BlockSettingsSection::titled(self.host.t("spectrum.config.sectionBallistics", cx))
+                .row(smoothing_row)
+                .row(peak_row)
+                .row(latch_row);
+
+        vec![display_section, analysis_section, ballistics_section]
     }
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn step_for_test(&mut self, dt_secs: f32, cx: &mut Context<Self>) -> bool {
         self.last_tick = Instant::now();
-        let keep = self.tick(dt_secs);
+        let keep = self.animation_step(dt_secs);
         cx.notify();
         keep
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn peak_caps_for_test(&self) -> f32 {
+        self.analyzer
+            .series()
+            .iter()
+            .flat_map(|series| &series.caps)
+            .copied()
+            .fold(0.0, f32::max)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn is_idle_for_test(&self, cx: &App) -> bool {
+        let theme = self.host.services().theme(cx);
+        render::is_idle(&self.paint_data(theme.meter_palette(self.state.palette)))
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -574,53 +626,78 @@ impl Render for SpectrumView {
         let now = Instant::now();
         let dt = now.saturating_duration_since(self.last_tick).as_secs_f32();
         self.last_tick = now;
-        let keep_animating = self.tick(dt);
+        let keep_animating = self.animation_step(dt);
         schedule_realtime_frame(keep_animating, window);
 
         let readout = self.readout(cx);
         let view = cx.entity().downgrade();
 
+        let title = self.host.t("spectrum.config.title", cx);
+        let reset_label = self.host.t("spectrum.config.reset", cx);
+        let back_label = self.host.t("shell.blockSettings.back", cx);
+        let reset_view = view.clone();
         let toggle_view = view.clone();
-        let toggle = move |_: &mut Window, cx: &mut App| {
+        let mut popover = BlockSettingsPopover::new(
+            format!("spectrum-{}-config-popover", self.tab_id),
+            format!("spectrum-{}-config-btn", self.tab_id),
+            title.clone(),
+            title,
+            theme,
+        )
+        .open(self.config_open)
+        .back_label(back_label)
+        .reset(
+            format!("spectrum-{}-reset", self.tab_id),
+            reset_label,
+            move |_, cx| {
+                let _ = reset_view.update(cx, |this, cx| this.reset_defaults(cx));
+            },
+        )
+        .on_open_change(move |open, _, cx| {
             let _ = toggle_view.update(cx, |this, cx| {
-                this.config_open = !this.config_open;
+                this.config_open = open;
                 cx.notify();
             });
-        };
+        });
+        if self.config_open {
+            popover = popover.sections(self.config_sections(theme, cx));
+        }
         let header = analyzer_header(
             format!("spectrum-{}-header", self.tab_id),
             readout.clone(),
             format!("spectrum-{}-readout", self.tab_id),
             None,
-            format!("spectrum-{}-config-btn", self.tab_id),
-            self.host.t("spectrum.config.title", cx),
-            self.config_open,
-            toggle,
+            popover.into_any_element(),
             &theme,
             cx,
         );
 
-        let data = self.paint_data(palette, self.host.t("spectrum.idle", cx));
+        let data = self.paint_data(palette);
         let plot_size = Rc::clone(&self.plot_size);
         let hover_view = view.clone();
+        let click_view = view;
+        let rem_size = window.rem_size();
         let canvas = PlotCanvas::new(format!("spectrum-{}-canvas", self.tab_id), move |painter| {
             plot_size.set(painter.size());
-            render::paint(painter, &data);
+            render::paint(painter, &data, rem_size);
         })
         .bg(palette.bg)
         .a11y_label(SharedString::from(readout))
         .on_hover(move |point, _, cx| {
             let _ = hover_view.update(cx, |this, cx| this.set_hover(point, cx));
+        })
+        .on_click(move |_, cx| {
+            let _ = click_view.update(cx, |this, cx| this.reset_peaks(cx));
         });
 
-        let mut root = div()
+        div()
             .id(self.id.clone())
             .test_support()
             .flex()
             .flex_col()
             .size_full()
             .overflow_hidden()
-            .bg(theme.bg_panel)
+            .bg(theme.bg)
             .text_color(theme.fg)
             .text_size(metrics::FONT_SIZE_XS)
             .child(header)
@@ -631,67 +708,113 @@ impl Render for SpectrumView {
                     .min_w(px(0.))
                     .relative()
                     .child(canvas),
-            );
-
-        if self.config_open {
-            let rows = self.config_rows(cx);
-            let reset_view = view.clone();
-            let close_view = view;
-            let popover = analyzer_config_popover(
-                format!("spectrum-{}-config-popover", self.tab_id),
-                self.host.t("spectrum.config.title", cx),
-                format!("spectrum-{}-reset", self.tab_id),
-                self.host.t("spectrum.config.reset", cx),
-                move |_, cx| {
-                    let _ = reset_view.update(cx, |this, cx| this.reset_defaults(cx));
-                },
-                move |_, cx| {
-                    let _ = close_view.update(cx, |this, cx| {
-                        this.config_open = false;
-                        cx.notify();
-                    });
-                },
-                rows,
-                &theme,
-                cx,
-            );
-            root = root.child(popover);
-        }
-
-        root
+            )
     }
 }
 
-fn select_row<T, F>(
+fn segmented_row<T, F>(
     view: WeakEntity<SpectrumView>,
-    trigger_id: String,
-    current_label: String,
-    options: Vec<(String, String, T, bool)>,
-    on_select: F,
-    label: String,
-    theme: MonoTheme,
-    cx: &App,
-) -> AnyElement
-where
-    T: Copy + 'static,
-    F: Fn(&mut SpectrumView, T, &mut Context<SpectrumView>) + 'static,
-{
-    let trigger = MonoButton::new(SharedString::from(trigger_id), current_label)
-        .size(MonoButtonSize::Xs)
-        .build(&theme, cx);
-    let control = compact_select_end(trigger, options, theme, move |value, cx| {
-        let _ = view.update(cx, |this, cx| on_select(this, value, cx));
-    });
-    config_row(label, control, &theme, cx)
-}
-
-fn choice<T: Copy + PartialEq>(
     id: String,
     label: String,
-    value: T,
+    choices: &[T],
     current: T,
-) -> (String, String, T, bool) {
-    (id, label, value, value == current)
+    describe: impl Fn(T) -> (String, String),
+    on_select: F,
+) -> BlockSettingsRow
+where
+    T: Copy + PartialEq + 'static,
+    F: Fn(&mut SpectrumView, T, &mut Context<SpectrumView>) + 'static,
+{
+    segmented_row_inner(
+        view, id, label, choices, current, false, describe, on_select,
+    )
+}
+
+fn segmented_inline_row<T, F>(
+    view: WeakEntity<SpectrumView>,
+    id: String,
+    label: String,
+    choices: &[T],
+    current: T,
+    describe: impl Fn(T) -> (String, String),
+    on_select: F,
+) -> BlockSettingsRow
+where
+    T: Copy + PartialEq + 'static,
+    F: Fn(&mut SpectrumView, T, &mut Context<SpectrumView>) + 'static,
+{
+    segmented_row_inner(view, id, label, choices, current, true, describe, on_select)
+}
+
+fn segmented_row_inner<T, F>(
+    view: WeakEntity<SpectrumView>,
+    id: String,
+    label: String,
+    choices: &[T],
+    current: T,
+    inline: bool,
+    describe: impl Fn(T) -> (String, String),
+    on_select: F,
+) -> BlockSettingsRow
+where
+    T: Copy + PartialEq + 'static,
+    F: Fn(&mut SpectrumView, T, &mut Context<SpectrumView>) + 'static,
+{
+    let values: Vec<T> = choices.to_vec();
+    let selected_index = values.iter().position(|v| *v == current).unwrap_or(0);
+    let segments = values
+        .iter()
+        .copied()
+        .map(|value| {
+            let (seg_id, seg_label) = describe(value);
+            BlockSettingsSegment::new(seg_id, seg_label)
+        })
+        .collect();
+    let on_select = move |ix: usize, _: &mut Window, cx: &mut App| {
+        if let Some(&value) = values.get(ix) {
+            let _ = view.update(cx, |this, cx| on_select(this, value, cx));
+        }
+    };
+    if inline {
+        BlockSettingsRow::segmented_inline(id, label, segments, selected_index, on_select)
+    } else {
+        BlockSettingsRow::segmented(id, label, segments, selected_index, on_select)
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "drill helper mirrors exact stable ids and localized option descriptions"
+)]
+fn drill_row<T, F>(
+    view: WeakEntity<SpectrumView>,
+    trigger_id: String,
+    subpage_key: &'static str,
+    label: String,
+    current_label: String,
+    choices: &[T],
+    current: T,
+    describe: impl Fn(T) -> (String, String),
+    on_select: F,
+) -> BlockSettingsRow
+where
+    T: Copy + PartialEq + 'static,
+    F: Fn(&mut SpectrumView, T, &mut Context<SpectrumView>) + 'static,
+{
+    let on_select = Rc::new(on_select);
+    let options = choices
+        .iter()
+        .copied()
+        .map(|value| {
+            let (opt_id, opt_label) = describe(value);
+            let view = view.clone();
+            let on_select = Rc::clone(&on_select);
+            BlockSettingsOption::new(opt_id, opt_label, value == current, move |_, cx| {
+                let _ = view.update(cx, |this, cx| on_select(this, value, cx));
+            })
+        })
+        .collect();
+    BlockSettingsRow::drill(trigger_id, subpage_key, label, current_label, None, options)
 }
 
 fn palette_parts(value: MeterPaletteChoice) -> (&'static str, &'static str) {
@@ -761,5 +884,12 @@ fn peak_parts(value: SpectrumPeakMode) -> (&'static str, &'static str) {
         SpectrumPeakMode::Off => ("spectrum.peak.off", "off"),
         SpectrumPeakMode::Decay => ("spectrum.peak.decay", "decay"),
         SpectrumPeakMode::Infinite => ("spectrum.peak.infinite", "infinite"),
+    }
+}
+
+fn latch_reset_parts(value: LatchResetMode) -> (&'static str, &'static str) {
+    match value {
+        LatchResetMode::OnTrackChange => ("spectrum.latchReset.onTrackChange", "onTrackChange"),
+        LatchResetMode::Manual => ("spectrum.latchReset.manual", "manual"),
     }
 }

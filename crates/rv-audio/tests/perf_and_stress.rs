@@ -36,6 +36,7 @@ fn ffmpeg() -> PathBuf {
 
 fn test_player(headless: bool) -> AudioPlayer {
     AudioPlayer::with_config(AudioPlayerConfig {
+        taglib: None,
         headless,
         ffmpeg_path: Some(ffmpeg()),
     })

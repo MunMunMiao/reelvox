@@ -1,6 +1,6 @@
 //! Rule list rendering and the per-rule toggle/text commands.
 use rv_ui_kit::components::MonoButton;
-use rv_ui_kit::components::{MonoInput, MonoInputSize};
+use rv_ui_kit::components::{MonoInput, MonoInputSize, SurfaceCard};
 
 use super::*;
 use rv_ui_kit::theme::metrics;
@@ -26,13 +26,10 @@ impl BatchView {
                         ("extract", "properties.batch.rule.filenameToTags")
                     }
                 };
-                div()
+                SurfaceCard::subtle(theme)
                     .id(SharedString::from(format!("multi-rule-{tab_id}-{uid}")))
-                    .test_support()
                     .p_2()
-                    .border_1()
-                    .border_color(theme.border)
-                    .rounded(px(theme.radius_sm))
+                    .rounded(metrics::RADIUS_SM)
                     .flex()
                     .flex_col()
                     .gap_1()
@@ -274,11 +271,10 @@ impl BatchView {
                         let kind_owned = kind.to_owned();
                         let active = selected.iter().any(|item| item == field);
                         let label = self.host.t(label_key, cx);
-                        Checkbox::new(SharedString::from(format!("multi-{kind}-{uid}-{field}")))
+                        MonoCheckbox::new(SharedString::from(format!("multi-{kind}-{uid}-{field}")))
                             .xsmall()
                             .checked(active)
                             .accessibility_label(label.clone())
-                            .cursor_pointer()
                             .child(observed_text(label))
                             .on_change(move |_, _w, cx| {
                                 let field_owned = field_owned.clone();

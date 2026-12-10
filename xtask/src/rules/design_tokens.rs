@@ -11,10 +11,20 @@
 //!   rejected everywhere except
 //!   `crates/rv-ui-kit/src/theme.rs`, which projects `rv_core::ThemeTokens` onto GPUI.
 //!   `transparent_black()` stays allowed: it is the absence of a colour, not a colour.
+//! * Numeric-literal `Duration::from_*(<literal>)` arguments to `Animation::new`,
+//!   `Transition::new`, `Spring::new`, `ShimmerText::duration`, `.duration` and
+//!   `with_animation` are rejected outside `crates/rv-ui-kit/src/motion.rs`.
+//! * In `crates/rv-ui-kit/src/theme.rs`, scalable metrics (`FONT_SIZE_*`, `LINE_HEIGHT_*`,
+//!   `SPACE_*`, `CONTROL_H_*`, `ICON_SIZE_*`) must be `Rems` (`rem_tokens!` / `rems(...)`).
+//!   Defining them as `Pixels` — inside `pixel_tokens!(...)` or as `const NAME: Pixels` —
+//!   is rejected. `RADIUS_*` and `MOTION_SLIDE_*` may stay `Pixels`.
+//! * `.agents/skills/ui-component-primitives/SKILL.md` and its `.claude` mirror must both
+//!   exist and stay byte-identical.
 //!
 //! Anything left on purpose is listed in [`TOKEN_EXCEPTION_CAPS`] under a zero-growth cap.
 
 use std::collections::BTreeMap;
+use std::fs;
 use std::path::Path;
 
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
@@ -25,6 +35,13 @@ use crate::token::{Source, Sources, ident, punct};
 
 const COLOR_FUNCTIONS: &[&str] = &["rgb", "rgba", "hsla", "hsl", "white", "black"];
 const SIZE_FUNCTIONS: &[&str] = &["px", "rems"];
+
+/// The only module allowed to define motion timings.
+const MOTION_FILE: &str = "crates/rv-ui-kit/src/motion.rs";
+
+/// The mandatory UI component/design-primitive skill and its checked-in mirror.
+const SKILL_FILE: &str = ".agents/skills/ui-component-primitives/SKILL.md";
+const SKILL_MIRROR: &str = ".claude/skills/ui-component-primitives/SKILL.md";
 
 /// Verified zero-growth caps; never raise counts or omit the domain rationale.
 ///
@@ -37,6 +54,7 @@ enum Kind {
     TypeSize,
     Size,
     Color,
+    Motion,
 }
 
 impl Kind {
@@ -50,6 +68,9 @@ impl Kind {
             }
             Self::Color => {
                 "raw colour; add a semantic colour to `rv_core::ThemeTokens` and read it from `MonoTheme` (only `rv_ui_kit::theme` may build colours from channels)"
+            }
+            Self::Motion => {
+                "raw animation duration literal; use `rv_ui_kit::motion::{dur_*, delay_hover_reveal, transition_*, spring_*}` (only `rv_ui_kit::motion` defines timings)"
             }
         }
     }
@@ -70,6 +91,10 @@ struct Context {
     type_size: bool,
     /// The token projection may build colours from channels.
     color_allowed: bool,
+    /// The motion module may define raw animation durations.
+    motion_allowed: bool,
+    /// Inside an animation/motion constructor's arguments.
+    motion: bool,
 }
 
 fn paren(token: Option<&TokenTree>) -> Option<&proc_macro2::Group> {
@@ -153,6 +178,48 @@ fn const_item_len(tokens: &[TokenTree], i: usize) -> Option<usize> {
     (eq > 0).then_some(j + end - i + 1)
 }
 
+/// A `Duration::from_*(<numeric literal>)` call starting at `i`, rendered for the report.
+fn duration_literal(tokens: &[TokenTree], i: usize) -> Option<String> {
+    if !ident(&tokens[i], "Duration")
+        || !tokens.get(i + 1).is_some_and(|token| punct(token, ':'))
+        || !tokens.get(i + 2).is_some_and(|token| punct(token, ':'))
+    {
+        return None;
+    }
+    let Some(TokenTree::Ident(factory)) = tokens.get(i + 3) else {
+        return None;
+    };
+    if !factory.to_string().starts_with("from_") {
+        return None;
+    }
+    let inner: Vec<_> = paren(tokens.get(i + 4))?.stream().into_iter().collect();
+    let (_, text) = numeric_literal(&inner)?;
+    Some(format!("Duration::{factory}({text})"))
+}
+
+/// Whether the parenthesised group at `group` belongs to an animation/motion constructor.
+fn is_motion_call(tokens: &[TokenTree], group: usize) -> bool {
+    if group == 0 {
+        return false;
+    }
+    let Some(TokenTree::Ident(callee)) = tokens.get(group - 1) else {
+        return false;
+    };
+    if callee == "duration" {
+        return group >= 3
+            && (punct(&tokens[group - 2], '.')
+                || (punct(&tokens[group - 2], ':') && punct(&tokens[group - 3], ':')));
+    }
+    if callee == "with_animation" {
+        return group >= 2 && punct(&tokens[group - 2], '.');
+    }
+    callee == "new"
+        && group >= 4
+        && punct(&tokens[group - 2], ':')
+        && punct(&tokens[group - 3], ':')
+        && matches!(tokens.get(group - 4), Some(TokenTree::Ident(kind)) if kind == "Animation" || kind == "Transition" || kind == "Spring")
+}
+
 fn scan_stream(stream: TokenStream, context: Context, sites: &mut Sites) {
     let tokens: Vec<_> = stream.into_iter().collect();
     let mut const_until = 0;
@@ -172,14 +239,25 @@ fn scan_stream(stream: TokenStream, context: Context, sites: &mut Sites) {
                     && i >= 2
                     && punct(&tokens[i - 2], '.')
                     && ident(&tokens[i - 1], "text_size");
+                let motion_args =
+                    group.delimiter() == Delimiter::Parenthesis && is_motion_call(&tokens, i);
                 let context = Context {
                     type_size: context.type_size || text_size_args,
+                    motion: context.motion || motion_args,
                     ..context
                 };
                 scan_stream(group.stream(), context, sites);
             }
             continue;
         };
+        if context.motion
+            && !context.motion_allowed
+            && let Some(text) = duration_literal(&tokens, i)
+        {
+            sites
+                .violations
+                .push((name.span().start().line, Kind::Motion, text));
+        }
         let method = i > 0 && punct(&tokens[i - 1], '.');
         let Some(args) = paren(tokens.get(i + 1)) else {
             continue;
@@ -219,12 +297,108 @@ fn scan_stream(stream: TokenStream, context: Context, sites: &mut Sites) {
     }
 }
 
-fn scan(source: &Source, color_allowed: bool) -> Sites {
+/// Scalable UI metrics. These share `window.rem_size()` and must not be frozen as `Pixels`.
+const SCALABLE_PREFIXES: &[&str] = &[
+    "FONT_SIZE_",
+    "LINE_HEIGHT_",
+    "SPACE_",
+    "CONTROL_H_",
+    "ICON_SIZE_",
+];
+
+fn is_scalable_metric(name: &str) -> bool {
+    SCALABLE_PREFIXES
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+}
+
+fn scalable_pixels_message(name: &str) -> String {
+    format!(
+        "scalable UI token {name} in rv-ui-kit/src/theme.rs must use Rems (rem_tokens!), not Pixels, so UiFontSize / window.rem_size() scales the entire app on one zoom axis"
+    )
+}
+
+/// `const` / `static` item at `i` whose name is a scalable metric and whose type is `Pixels`.
+fn scalable_pixels_const(tokens: &[TokenTree], i: usize) -> Option<(usize, String)> {
+    let len = const_item_len(tokens, i)?;
+    let mut name_at = i + 1;
+    if tokens.get(name_at).is_some_and(|token| ident(token, "mut")) {
+        name_at += 1;
+    }
+    let TokenTree::Ident(name) = &tokens[name_at] else {
+        return None;
+    };
+    let name_text = name.to_string();
+    if !is_scalable_metric(&name_text) {
+        return None;
+    }
+    let item = &tokens[i..i + len];
+    let eq = item.iter().position(|token| punct(token, '='))?;
+    let colon = item.iter().position(|token| punct(token, ':'))?;
+    if colon >= eq {
+        return None;
+    }
+    let typed_pixels = item[colon + 1..eq]
+        .iter()
+        .any(|token| ident(token, "Pixels"));
+    typed_pixels.then_some((name.span().start().line, name_text))
+}
+
+fn collect_pixel_macro_names(group: &proc_macro2::Group, found: &mut Vec<(usize, String)>) {
+    for token in group.stream() {
+        match token {
+            TokenTree::Ident(name) => {
+                let name_text = name.to_string();
+                if is_scalable_metric(&name_text) {
+                    found.push((name.span().start().line, name_text));
+                }
+            }
+            TokenTree::Group(inner) => collect_pixel_macro_names(&inner, found),
+            _ => {}
+        }
+    }
+}
+
+/// Scalable metric names defined as `Pixels` in `theme.rs`: either listed in `pixel_tokens!(...)`
+/// or declared `const NAME: Pixels = ...` (including `gpui_kit::Pixels`).
+fn scalable_pixel_tokens(stream: TokenStream) -> Vec<(usize, String)> {
+    fn walk(tokens: &[TokenTree], found: &mut Vec<(usize, String)>) {
+        let mut i = 0;
+        while i < tokens.len() {
+            if let Some(hit) = scalable_pixels_const(tokens, i) {
+                found.push(hit);
+            }
+            if ident(&tokens[i], "pixel_tokens")
+                && tokens.get(i + 1).is_some_and(|token| punct(token, '!'))
+                && let Some(TokenTree::Group(group)) = tokens.get(i + 2)
+            {
+                collect_pixel_macro_names(group, found);
+                i += 3;
+                continue;
+            }
+            if let TokenTree::Group(group) = &tokens[i] {
+                let inner: Vec<_> = group.stream().into_iter().collect();
+                walk(&inner, found);
+            }
+            i += 1;
+        }
+    }
+    let tokens: Vec<_> = stream.into_iter().collect();
+    let mut found = Vec::new();
+    walk(&tokens, &mut found);
+    found.sort_by(|left, right| left.0.cmp(&right.0).then(left.1.cmp(&right.1)));
+    found.dedup();
+    found
+}
+
+fn scan(source: &Source, color_allowed: bool, motion_allowed: bool) -> Sites {
     let mut sites = Sites::default();
     let context = Context {
         in_const: false,
         type_size: false,
         color_allowed,
+        motion_allowed,
+        motion: false,
     };
     scan_stream(source.production_tokens(), context, &mut sites);
     sites.violations.sort_by_key(|(line, _, _)| *line);
@@ -243,7 +417,16 @@ fn check_with_caps(sources: &Sources, caps: &[(&str, usize, &str)], report: &mut
     for (path, source) in files {
         scanned += 1;
         let rel = path.strip_prefix(root).unwrap_or(path);
-        let sites = scan(source, rel == Path::new(THEME_FILE));
+        let sites = scan(
+            source,
+            rel == Path::new(THEME_FILE),
+            rel == Path::new(MOTION_FILE),
+        );
+        if rel == Path::new(THEME_FILE) {
+            for (line, name) in scalable_pixel_tokens(source.production_tokens()) {
+                report.error(root, path, line, scalable_pixels_message(&name));
+            }
+        }
         totals[0] += sites.definitions;
         totals[1] += sites.hairlines;
         counts.insert(rel.to_owned(), sites.violations.len());
@@ -300,8 +483,41 @@ fn check_with_caps(sources: &Sources, caps: &[(&str, usize, &str)], report: &mut
     ));
 }
 
+/// Both UI-skill mirrors must exist and stay byte-identical. Fixtures and `xtask`'s own
+/// directory are not workspace roots, so the check only runs where `crates/rv-ui/src`
+/// and the root manifest both exist.
+fn check_skill_parity(root: &Path, report: &mut Report) {
+    if !(root.join("Cargo.toml").is_file() && root.join("crates/rv-ui/src").is_dir()) {
+        return;
+    }
+    let canonical = fs::read(root.join(SKILL_FILE));
+    let mirror = fs::read(root.join(SKILL_MIRROR));
+    match (canonical, mirror) {
+        (Ok(canonical), Ok(mirror)) if canonical != mirror => report.error(
+            root,
+            &root.join(SKILL_MIRROR),
+            1,
+            format!("`{SKILL_MIRROR}` diverges from `{SKILL_FILE}`; keep both skill mirrors byte-identical"),
+        ),
+        (Ok(_), Ok(_)) => {}
+        (Err(_), _) => report.error(
+            root,
+            &root.join(SKILL_FILE),
+            1,
+            format!("missing mandatory `{SKILL_FILE}`; read it before editing any GPUI view or component"),
+        ),
+        (Ok(_), Err(_)) => report.error(
+            root,
+            &root.join(SKILL_MIRROR),
+            1,
+            format!("missing mandatory mirror `{SKILL_MIRROR}` of `{SKILL_FILE}`"),
+        ),
+    }
+}
+
 pub(crate) fn check(sources: &Sources, report: &mut Report) {
     check_with_caps(sources, TOKEN_EXCEPTION_CAPS, report);
+    check_skill_parity(&sources.root, report);
 }
 
 #[cfg(test)]
@@ -321,7 +537,11 @@ mod tests {
     }
 
     fn sites(text: &str) -> Sites {
-        scan(&Source::parse(text).expect("valid Rust tokens"), false)
+        scan(
+            &Source::parse(text).expect("valid Rust tokens"),
+            false,
+            false,
+        )
     }
 
     #[test]
@@ -583,6 +803,189 @@ mod tests {
                 "{path}"
             );
             assert!(rationale.starts_with("[DOMAIN_EXCEPTION]"), "{path}");
+        }
+    }
+
+    const MOTION_BAD: &str = r#"fn bad(cx: App) {
+    let _ = Animation::new(Duration::from_millis(150));
+    let _ = Transition::new(Duration::from_secs(2));
+    let _ = Spring::new(Duration::from_secs_f32(0.2));
+    let _ = ShimmerText::new("x").duration(Duration::from_millis(1400));
+    row.with_animation("id", Animation::new(Duration::from_micros(1500)), |d, t| d);
+    let _ = Animation::new(Duration::from_nanos(5));
+}
+"#;
+
+    #[test]
+    fn raw_animation_duration_literals_are_rejected_outside_motion() {
+        let report = report_for(&[("crates/plugins/demo/src/view.rs", MOTION_BAD)]);
+        assert_eq!(report.errors.len(), 6, "{:#?}", report.errors);
+        for (line, text) in [
+            (2, "Duration::from_millis(150)"),
+            (3, "Duration::from_secs(2)"),
+            (4, "Duration::from_secs_f32(0.2)"),
+            (5, "Duration::from_millis(1400)"),
+            (6, "Duration::from_micros(1500)"),
+            (7, "Duration::from_nanos(5)"),
+        ] {
+            assert!(
+                report.errors.iter().any(|error| error
+                    .starts_with(&format!("crates/plugins/demo/src/view.rs:{line}: `{text}`"))
+                    && error.contains("rv_ui_kit::motion")),
+                "{line}: {:#?}",
+                report.errors
+            );
+        }
+        // `motion.rs` is where timings are defined.
+        assert!(
+            report_for(&[("crates/rv-ui-kit/src/motion.rs", MOTION_BAD)])
+                .errors
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn computed_motion_durations_and_non_animation_timers_stay_clean() {
+        let code = r#"fn f(cycle_secs: f32, cx: App) {
+    row.with_animation("m", Animation::new(Duration::from_secs_f32(cycle_secs)).repeat(), |d, t| d);
+    cx.background_executor().timer(Duration::from_millis(300));
+    tokio::time::sleep(Duration::from_millis(50));
+}
+const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(200);
+const COPIED_RESET_DELAY: Duration = Duration::from_millis(1400);
+"#;
+        let report = report_for(&[("crates/rv-ui-kit/src/components/marquee_text.rs", code)]);
+        assert!(report.errors.is_empty(), "{:#?}", report.errors);
+    }
+
+    #[test]
+    fn theme_scalable_metrics_reject_pixels_and_accept_rems() {
+        let names = [
+            "FONT_SIZE_MD",
+            "SPACE_8",
+            "CONTROL_H_MD",
+            "LINE_HEIGHT_SM",
+            "ICON_SIZE_SM",
+        ];
+        let bad_macro = "\
+pixel_tokens!(
+    FONT_SIZE_MD,
+    SPACE_8,
+    CONTROL_H_MD,
+    LINE_HEIGHT_SM,
+    ICON_SIZE_SM,
+);
+";
+        let macro_report = report_for(&[("crates/rv-ui-kit/src/theme.rs", bad_macro)]);
+        assert_eq!(
+            macro_report.errors.len(),
+            names.len(),
+            "{:#?}",
+            macro_report.errors
+        );
+        for name in names {
+            assert!(
+                macro_report.errors.iter().any(|error| {
+                    error.starts_with("crates/rv-ui-kit/src/theme.rs:")
+                        && error.contains(&scalable_pixels_message(name))
+                }),
+                "{name}: {:#?}",
+                macro_report.errors
+            );
+        }
+
+        let bad_const = "pub const FONT_SIZE_MD: Pixels = px(13.);\n\
+pub const SPACE_8: Pixels = px(8.);\n\
+pub const CONTROL_H_MD: Pixels = px(28.);\n\
+pub const LINE_HEIGHT_SM: Pixels = px(16.);\n\
+pub const ICON_SIZE_SM: Pixels = px(14.);\n";
+        let const_report = report_for(&[("crates/rv-ui-kit/src/theme.rs", bad_const)]);
+        assert_eq!(
+            const_report.errors.len(),
+            names.len(),
+            "{:#?}",
+            const_report.errors
+        );
+        for name in names {
+            assert!(
+                const_report.errors.iter().any(|error| {
+                    error.starts_with("crates/rv-ui-kit/src/theme.rs:")
+                        && error.contains(&scalable_pixels_message(name))
+                }),
+                "{name}: {:#?}",
+                const_report.errors
+            );
+        }
+        // A named const is not a raw-literal hit; the failure is the `Pixels` type itself.
+        assert!(
+            const_report
+                .errors
+                .iter()
+                .all(|error| error.contains("must use Rems")),
+            "{:#?}",
+            const_report.errors
+        );
+
+        let good = "\
+rem_tokens!(
+    FONT_SIZE_MD,
+    SPACE_8,
+    CONTROL_H_MD,
+    LINE_HEIGHT_SM,
+    ICON_SIZE_SM,
+);
+pub const FONT_SIZE_MD: Rems = rems(0.8125);
+pixel_tokens!(
+    RADIUS_MD,
+    MOTION_SLIDE_SM,
+);
+pub const RADIUS_MD: Pixels = px(8.);
+pub const MOTION_SLIDE_SM: Pixels = px(4.);
+";
+        let good_report = report_for(&[("crates/rv-ui-kit/src/theme.rs", good)]);
+        assert!(good_report.errors.is_empty(), "{:#?}", good_report.errors);
+
+        // The check is theme.rs only. The same const elsewhere stays a legal named size.
+        let elsewhere = report_for(&[(
+            "crates/rv-ui/src/pane.rs",
+            "pub const FONT_SIZE_MD: Pixels = px(13.);\n",
+        )]);
+        assert!(elsewhere.errors.is_empty(), "{:#?}", elsewhere.errors);
+    }
+
+    #[test]
+    fn ui_component_primitives_skill_and_its_mirror_must_exist_and_match() {
+        let skill = ".agents/skills/ui-component-primitives/SKILL.md";
+        let mirror = ".claude/skills/ui-component-primitives/SKILL.md";
+        let cases: Vec<(Vec<(&str, &str)>, Option<&str>)> = vec![
+            (
+                vec![("Cargo.toml", ""), (skill, "same"), (mirror, "same")],
+                None,
+            ),
+            (
+                vec![("Cargo.toml", ""), (mirror, "same")],
+                Some("missing mandatory `"),
+            ),
+            (
+                vec![("Cargo.toml", ""), (skill, "same")],
+                Some("missing mandatory mirror"),
+            ),
+            (
+                vec![("Cargo.toml", ""), (skill, "left"), (mirror, "right")],
+                Some("diverges"),
+            ),
+        ];
+        for (files, expected) in cases {
+            let (_fixture, sources) = Fixture::ui_sources(&files);
+            let mut report = Report::default();
+            check(&sources, &mut report);
+            match expected {
+                None => assert!(report.errors.is_empty(), "{:?}", report.errors),
+                Some(needle) => {
+                    assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+                    assert!(report.errors[0].contains(needle), "{:?}", report.errors);
+                }
+            }
         }
     }
 

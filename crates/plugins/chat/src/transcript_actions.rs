@@ -259,12 +259,7 @@ impl ChatView {
         }
         self.locating_track = None;
         if located && self.host.services().active_track_id(cx) == Some(track_id) {
-            let key = if self.is_in_popout(cx) {
-                "agent.write.locateToastPopout"
-            } else {
-                "agent.write.locateToast"
-            };
-            self.toast(cx, key, ToastTone::Ok);
+            self.toast(cx, "agent.write.locateToast", ToastTone::Ok);
         }
         cx.notify();
     }

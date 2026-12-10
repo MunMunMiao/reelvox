@@ -112,6 +112,12 @@ impl SettingsService {
                 if let Some(Some(value)) = patch.theme.as_ref() {
                     persist(tx, telemetry, SettingsKey::Theme, value, &mut changed)?;
                 }
+                if let Some(Some(value)) = patch.color_theme.as_ref() {
+                    persist(tx, telemetry, SettingsKey::ColorTheme, value, &mut changed)?;
+                }
+                if let Some(Some(value)) = patch.ui_font_size.as_ref() {
+                    persist(tx, telemetry, SettingsKey::UiFontSize, value, &mut changed)?;
+                }
                 if let Some(Some(value)) = patch.library.as_ref() {
                     persist(tx, telemetry, SettingsKey::Library, value, &mut changed)?;
                 }
@@ -195,7 +201,7 @@ fn load_settings_inner(
     let rows = stmt.query_map((), |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
     })?;
-    let mut raw_map = HashMap::with_capacity(8);
+    let mut raw_map = HashMap::with_capacity(9);
     let mut row_count = 0usize;
     for row in rows {
         let (key, value) = row?;
@@ -219,6 +225,18 @@ fn load_settings_inner(
     let settings = AppSettings {
         locale: decode_field(&raw_map, SettingsKey::Locale, defaults.locale, |_| true),
         theme: decode_field(&raw_map, SettingsKey::Theme, defaults.theme, |_| true),
+        color_theme: decode_field(
+            &raw_map,
+            SettingsKey::ColorTheme,
+            defaults.color_theme,
+            |_| true,
+        ),
+        ui_font_size: decode_field(
+            &raw_map,
+            SettingsKey::UiFontSize,
+            defaults.ui_font_size,
+            |_| true,
+        ),
         library: decode_field(&raw_map, SettingsKey::Library, defaults.library, library_ok),
         playback: decode_field(
             &raw_map,
@@ -242,6 +260,8 @@ fn settings_key_name(key: SettingsKey) -> &'static str {
     match key {
         SettingsKey::Locale => "locale",
         SettingsKey::Theme => "theme",
+        SettingsKey::ColorTheme => "colorTheme",
+        SettingsKey::UiFontSize => "uiFontSize",
         SettingsKey::Library => "library",
         SettingsKey::Playback => "playback",
         SettingsKey::Startup => "startup",

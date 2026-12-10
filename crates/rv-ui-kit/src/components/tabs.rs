@@ -72,6 +72,11 @@ enum NavEntry {
 }
 
 /// Vertical navigation tab list with group headings. See the [module docs](self).
+///
+/// `gpui_kit 0.13.0`'s Base `Tab` keeps its focus handle in private keyed state and uses manual
+/// activation, so callers cannot restore focus to the active tab or hand it to a dialog as initial
+/// focus; `NavTabs` takes one caller-owned [`FocusHandle`] per tab and moves selection with focus
+/// instead.
 #[derive(IntoElement)]
 pub struct NavTabs {
     id: ElementId,
@@ -164,6 +169,7 @@ impl NavTabs {
         cx: &App,
     ) -> AnyElement {
         let theme = *theme;
+        let focus_ring = crate::elevation::focus_ring_shadows(&theme, theme.bg_chrome);
         MonoButton::bare(tab.id.clone())
             .build_base(&theme)
             .track_focus(&tab.focus)
@@ -176,14 +182,14 @@ impl NavTabs {
             .flex_row_dir(cx)
             .items_center()
             .gap(metrics::SPACE_10)
-            .rounded(px(theme.radius_md))
+            .rounded(metrics::RADIUS_MD)
             .border_1()
             .border_color(if active {
                 theme.tab_active_border
             } else {
                 gpui_kit::transparent_black()
             })
-            .focus_visible(move |style| style.border_color(theme.focus))
+            .focus_visible(move |style| style.border_color(theme.focus).shadow(focus_ring))
             .bg(if active {
                 theme.tab_active_bg
             } else {
@@ -281,6 +287,10 @@ impl RenderOnce for NavTabs {
 }
 
 /// `Role::TabList` row hosting [`strip_tab`] chips. See the [module docs](self).
+///
+/// `gpui_kit 0.13.0`'s `TabBar` rewrites every child id to its index and offers no drag
+/// reorder, cross-zone drop or inline rename, so the strip stays a plain flex row while the
+/// chip chrome, focus ring and tab semantics live in [`strip_tab`].
 pub fn tab_strip(id: impl Into<ElementId>, label: Option<SharedString>) -> TabListElement {
     div()
         .id(id)
@@ -315,7 +325,7 @@ pub fn strip_tab_overlay_close(
     cx: &App,
     close_btn: gpui_kit::base::Button,
 ) -> AnyElement {
-    const OVERLAY_FADE_W: gpui_kit::Pixels = px(10.);
+    const OVERLAY_FADE_W: gpui_kit::Rems = gpui_kit::rems(10. / rv_core::REM_BASE_PX);
     let rtl = gpui_kit::base::LayoutDirection::global(cx).is_rtl();
     let backdrop = if selected {
         theme.tab_active_bg
@@ -387,6 +397,7 @@ pub fn strip_tab(
     cx: &App,
 ) -> ObservedElement<Stateful<Div>> {
     let theme = *theme;
+    let focus_ring = crate::elevation::focus_ring_shadows(&theme, theme.bg_chrome);
     div()
         .id(id)
         .test_support()
@@ -396,7 +407,7 @@ pub fn strip_tab(
         .flex_row_dir(cx)
         .items_center()
         .gap_1()
-        .rounded(px(theme.radius_sm))
+        .rounded(metrics::RADIUS_SM)
         .border_1()
         .border_color(if selected {
             theme.tab_active_border
@@ -417,7 +428,7 @@ pub fn strip_tab(
             this.role(Role::Tab)
                 .aria_selected(selected)
                 .track_focus(focus)
-                .focus_visible(move |style| style.border_color(theme.focus))
+                .focus_visible(move |style| style.border_color(theme.focus).shadow(focus_ring))
                 .when(!selected, |this| {
                     this.hover(move |style| style.bg(theme.tab_hover_bg).text_color(theme.fg))
                 })
@@ -431,7 +442,7 @@ mod tests {
     use gpui_kit::base::test_support::texts;
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{AnyWindowHandle, Context, Render, TestAppContext, size};
-    use rv_core::{Locale, ThemePreference};
+    use rv_core::{ColorThemeId, Locale, ThemePreference, UiFontSize};
     use std::cell::RefCell;
 
     struct NavHarness {
@@ -488,32 +499,29 @@ mod tests {
     }
 
     fn open(cx: &mut TestAppContext) -> (AnyWindowHandle, Rc<RefCell<Vec<usize>>>) {
-        let theme = MonoTheme::resolve(ThemePreference::Dark, true);
+        let theme = MonoTheme::resolve(ColorThemeId::StudioStone, ThemePreference::Dark, true);
         let selections = Rc::new(RefCell::new(Vec::new()));
-        let (window, _) = cx.update(|cx| {
+        cx.update(|cx| {
             gpui_kit::init(cx);
-            apply_theme_to_gpui(ThemePreference::Dark, Locale::EnUs, true, cx);
-            gpui_kit::open_window(
-                gpui_kit::WindowOptions {
-                    window_bounds: Some(gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds::new(
-                        gpui_kit::Point::default(),
-                        size(px(320.), px(240.)),
-                    ))),
-                    ..Default::default()
-                },
+            apply_theme_to_gpui(
+                ColorThemeId::StudioStone,
+                ThemePreference::Dark,
+                Locale::EnUs,
+                true,
+                UiFontSize::Default,
                 cx,
-                |_, cx| {
-                    cx.new(|cx| NavHarness {
-                        selected: 0,
-                        focus: std::array::from_fn(|_| cx.focus_handle()),
-                        strip_focus: cx.focus_handle(),
-                        selections: Rc::clone(&selections),
-                        theme,
-                    })
-                },
-            )
-            .expect("open nav window")
+            );
         });
+        let (window, _) =
+            crate::test_support::open_test_window(cx, Some(size(px(320.), px(240.))), |_, cx| {
+                cx.new(|cx| NavHarness {
+                    selected: 0,
+                    focus: std::array::from_fn(|_| cx.focus_handle()),
+                    strip_focus: cx.focus_handle(),
+                    selections: Rc::clone(&selections),
+                    theme,
+                })
+            });
         (window, selections)
     }
 
@@ -578,7 +586,10 @@ mod tests {
             assert_eq!(live.role(), Some(Role::Tab));
             assert_eq!(live.selected(), Some(true));
             assert_eq!(live.label(), Some("Doc A"));
-            assert_eq!(live.bounds().size.height, metrics::CONTROL_H_TAB);
+            assert_eq!(
+                live.bounds().size.height,
+                metrics::CONTROL_H_TAB.to_pixels(window.rem_size())
+            );
             let inert = window.find("strip-b");
             assert_ne!(
                 inert.role(),

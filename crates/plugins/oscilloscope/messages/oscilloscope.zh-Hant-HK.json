@@ -18,7 +18,6 @@
   "oscilloscope.config.trigger": "觸發",
   "oscilloscope.config.verticalGain": "垂直增益",
   "oscilloscope.config.viewMode": "檢視",
-  "oscilloscope.idle": "等待播放…",
   "oscilloscope.name": "示波器",
   "oscilloscope.palette.classic": "經典",
   "oscilloscope.palette.darkScope": "深黑儀器屏",
@@ -36,5 +35,7 @@
   "oscilloscope.view.xy": "X-Y",
   "oscilloscope.width.medium": "中",
   "oscilloscope.width.thick": "粗",
-  "oscilloscope.width.thin": "細"
+  "oscilloscope.width.thin": "細",
+  "oscilloscope.config.sectionDisplay": "波形顯示",
+  "oscilloscope.config.sectionCapture": "取樣與觸發"
 }

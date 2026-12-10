@@ -1,9 +1,24 @@
 name: FFmpeg sidecars
 
-# Builds the audio-only LGPL ffmpeg/ffprobe pairs for Apple Silicon and Windows x64.
-# Also callable from bundle.yml, which consumes the artifacts.
+# Builds and verifies the audio-only LGPL 2.1+ ffmpeg/ffprobe sidecars for
+# macos-arm64, windows-amd64, and linux-amd64 (static Alpine/musl ELF).
+#
+# Per-PR / push runs verify all 3 platforms with read-only permissions and
+# upload temporary artifacts only. Passing `release_tag` on a manual
+# workflow_dispatch run on `main` additionally publishes an immutable GitHub
+# Release (--latest=false) with platform archives, matching upstream sources,
+# SHA256SUMS.txt, and sidecars.lock.
+#
+# Stage-1 note: `workflow_call` stays temporarily until Stage 2 Task 8 decouples
+# bundle.yml from ffmpeg.yml so actionlint remains green across Stage 1.
 on:
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Immutable release tag to publish (e.g. ffmpeg-9.0.2-r1); leave blank for build & verify only"
+        required: false
+        default: ""
+        type: string
   workflow_call:
   pull_request:
     paths:
@@ -17,38 +32,34 @@ permissions:
   contents: read
 
 concurrency:
-  group: ffmpeg-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ffmpeg-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 
 jobs:
   macos:
-    name: sidecars (aarch64-apple-darwin)
+    name: sidecars (macos-arm64)
     runs-on: macos-latest
     timeout-minutes: 120
     env:
-      TRIPLE: aarch64-apple-darwin
+      PLATFORM: macos-arm64
     steps:
-      - name: Check out
+      - name: Check out with TagLib submodule
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
 
       - name: Cache downloads and the build tree
-        # Keyed by the pinned sources and the build scripts, so a version bump
-        # or a configure-line change rebuilds instead of reusing stale output.
-        # Only work/ is cached: out/ holds the binaries that are verified and
-        # uploaded, and every job builds them from this run's scripts. The step
-        # below turns "out/ is never a cache path" into a failing check.
+        # Only work/ is cached: out/ holds the verified binaries produced by
+        # this run's scripts and is asserted absent below.
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             scripts/build-ffmpeg/work
-          key: ffmpeg-${{ runner.os }}-${{ env.TRIPLE }}-${{ hashFiles('scripts/build-ffmpeg/versions.env', 'scripts/build-ffmpeg/components.env', 'scripts/build-ffmpeg/build.sh', 'scripts/build-ffmpeg/build-windows.sh') }}
+          key: ffmpeg-${{ runner.os }}-${{ env.PLATFORM }}-${{ hashFiles('scripts/build-ffmpeg/versions.env', 'scripts/build-ffmpeg/components.env', 'scripts/build-ffmpeg/build-macos.sh') }}
           restore-keys: |
-            ffmpeg-${{ runner.os }}-${{ env.TRIPLE }}-
+            ffmpeg-${{ runner.os }}-${{ env.PLATFORM }}-
 
       - name: Confirm no build output came from the cache
-        # Regression guard for a stale-sidecar incident: out/ must never be
-        # restored from a cache, so the uploaded artifact always comes from
-        # this run's scripts (see docs/ci.md).
         run: |
           set -euo pipefail
           if [ -e scripts/build-ffmpeg/out ]; then
@@ -56,65 +67,61 @@ jobs:
             exit 1
           fi
 
-      - name: Ensure build tools and a sample-generating ffmpeg
+      - name: Ensure build tools
         run: |
           set -euo pipefail
-          # The runner image ships clang, cmake, make and shasum; pkg-config and
-          # a system ffmpeg come from Homebrew.
+          # Runner image ships clang, make, ar, nm, strip, lipo, and shasum.
+          # Never install system ffmpeg: verify.sh is completely self-contained.
           command -v pkg-config >/dev/null 2>&1 || brew install pkg-config
-          command -v ffmpeg >/dev/null 2>&1 || brew install ffmpeg
+          command -v cmake >/dev/null 2>&1 || brew install cmake
           pkg-config --version
-          ffmpeg -version | head -n 1
+          cmake --version | head -n 1
 
       - name: Build ffmpeg and ffprobe
-        run: scripts/build-ffmpeg/build.sh "$TRIPLE"
+        run: scripts/build-ffmpeg/build-macos.sh "$PLATFORM"
 
       - name: Verify the sidecars
         run: |
           set -euo pipefail
-          SYS_FFMPEG="$(command -v ffmpeg)"
-          SYS_FFPROBE="$(command -v ffprobe)"
-          export SYS_FFMPEG SYS_FFPROBE
-          scripts/build-ffmpeg/verify.sh "$TRIPLE"
-          scripts/build-ffmpeg/tests/check-build.sh "$TRIPLE"
+          scripts/build-ffmpeg/verify.sh "$PLATFORM"
           scripts/build-ffmpeg/tests/test-verify-negative.sh
 
       - name: Upload sidecars and checksums
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ffmpeg-${{ env.TRIPLE }}
-          path: scripts/build-ffmpeg/out/${{ env.TRIPLE }}/
+          name: ffmpeg-${{ env.PLATFORM }}
+          path: scripts/build-ffmpeg/out/${{ env.PLATFORM }}/
           if-no-files-found: error
 
   windows:
-    name: sidecars (x86_64-pc-windows-msvc)
+    name: sidecars (windows-amd64)
     runs-on: windows-latest
     timeout-minutes: 120
+    env:
+      PLATFORM: windows-amd64
     steps:
-      - name: Check out
+      - name: Check out with TagLib submodule
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
 
       - name: Normalize line endings for the build scripts
         # actions/checkout does not override core.autocrlf, so a Windows
-        # checkout can write CRLF. bash then rejects `set -euo pipefail\r`, and
-        # sourcing versions.env keeps a trailing CR in every value.
+        # checkout can write CRLF.
         shell: bash
         run: |
           set -euo pipefail
           find scripts -type f \( -name '*.sh' -o -name '*.env' \) -exec sed -i 's/\r$//' {} +
 
-      # Order matters: the MSVC environment must be exported before the MSYS2
-      # shell runs, and that shell must inherit the Windows PATH so cl.exe,
-      # nmake.exe and lib.exe stay reachable.
+      # Order matters: MSVC environment must be exported before MSYS2 runs, and
+      # MSYS2 must inherit the Windows PATH for cl.exe, nmake.exe, lib.exe,
+      # dumpbin.exe, and CMake.
       - name: Set up the MSVC environment
         uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
         with:
           arch: x64
 
       - name: Set up MSYS2
-        # CMake is deliberately not installed here: the inherited Windows PATH
-        # supplies the runner image's CMake, which drives the NMake Makefiles
-        # generator for Opus using the MSVC environment exported above.
         uses: msys2/setup-msys2@ec48f7c5447b3140e2b088413ae3a55687bccb6e # v2.33.0
         with:
           msystem: MINGW64
@@ -134,18 +141,16 @@ jobs:
             ca-certificates
 
       - name: Cache downloads and the build tree
-        # work/ only, for the reason given in the macOS job: out/ must never
-        # come from a cache.
+        # work/ only; out/ must never come from a cache.
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             scripts/build-ffmpeg/work
-          key: ffmpeg-${{ runner.os }}-x86_64-pc-windows-msvc-${{ hashFiles('scripts/build-ffmpeg/versions.env', 'scripts/build-ffmpeg/components.env', 'scripts/build-ffmpeg/build.sh', 'scripts/build-ffmpeg/build-windows.sh') }}
+          key: ffmpeg-${{ runner.os }}-${{ env.PLATFORM }}-${{ hashFiles('scripts/build-ffmpeg/versions.env', 'scripts/build-ffmpeg/components.env', 'scripts/build-ffmpeg/build-windows.sh') }}
           restore-keys: |
-            ffmpeg-${{ runner.os }}-x86_64-pc-windows-msvc-
+            ffmpeg-${{ runner.os }}-${{ env.PLATFORM }}-
 
       - name: Confirm no build output came from the cache
-        # Same guard as the macOS job: out/ must start empty in every run.
         shell: bash
         run: |
           set -euo pipefail
@@ -156,15 +161,427 @@ jobs:
 
       - name: Build ffmpeg.exe and ffprobe.exe
         shell: msys2 {0}
-        run: ./scripts/build-ffmpeg/build-windows.sh x86_64-pc-windows-msvc
+        run: ./scripts/build-ffmpeg/build-windows.sh "$PLATFORM"
 
       - name: Verify the Windows binaries
         shell: msys2 {0}
-        run: ./scripts/build-ffmpeg/tests/verify-windows.sh x86_64-pc-windows-msvc
+        run: ./scripts/build-ffmpeg/verify.sh "$PLATFORM"
 
       - name: Upload sidecars and checksums
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ffmpeg-x86_64-pc-windows-msvc
-          path: scripts/build-ffmpeg/out/x86_64-pc-windows-msvc/
+          name: ffmpeg-${{ env.PLATFORM }}
+          path: scripts/build-ffmpeg/out/${{ env.PLATFORM }}/
           if-no-files-found: error
+
+  linux:
+    name: sidecars (linux-amd64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      PLATFORM: linux-amd64
+    steps:
+      - name: Check out with TagLib submodule
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+
+      - name: Cache downloads and the build tree
+        # work/ only; out/ must never come from a cache.
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            scripts/build-ffmpeg/work
+          key: ffmpeg-${{ runner.os }}-${{ env.PLATFORM }}-${{ hashFiles('scripts/build-ffmpeg/versions.env', 'scripts/build-ffmpeg/components.env', 'scripts/build-ffmpeg/build-linux.sh') }}
+          restore-keys: |
+            ffmpeg-${{ runner.os }}-${{ env.PLATFORM }}-
+
+      - name: Confirm no build output came from the cache
+        run: |
+          set -euo pipefail
+          if [ -e scripts/build-ffmpeg/out ]; then
+            echo "::error::scripts/build-ffmpeg/out was restored from a cache; remove it from the cache paths in this workflow"
+            exit 1
+          fi
+
+      - name: Build and verify static musl sidecars in Alpine container
+        # Run Alpine via docker on ubuntu-latest instead of job-level
+        # `container:` because GitHub Actions' bundled glibc Node JS runner for
+        # checkout/cache/upload-artifact crashes in musl containers. ALPINE_IMAGE
+        # is sourced from versions.env so there is one pinned version.
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC1091
+          . scripts/build-ffmpeg/versions.env
+          if [ -z "${ALPINE_IMAGE:-}" ]; then
+            echo "::error::ALPINE_IMAGE is not set in scripts/build-ffmpeg/versions.env"
+            exit 1
+          fi
+          HOST_UID="$(id -u)"
+          HOST_GID="$(id -g)"
+          docker run --rm --platform linux/amd64 \
+            -e PLATFORM="$PLATFORM" \
+            -e HOST_UID="$HOST_UID" \
+            -e HOST_GID="$HOST_GID" \
+            -v "${GITHUB_WORKSPACE:-$PWD}:/work" \
+            -w /work \
+            "$ALPINE_IMAGE" \
+            /bin/sh -eu -c '
+              apk add --no-cache \
+                bash build-base cmake pkgconf nasm curl tar xz gzip sed gawk \
+                coreutils binutils file python3 gnupg ca-certificates
+              rc=0
+              if bash scripts/build-ffmpeg/build-linux.sh "$PLATFORM"; then
+                bash scripts/build-ffmpeg/verify.sh "$PLATFORM" || rc=$?
+              else
+                rc=$?
+              fi
+              chown -R "$HOST_UID:$HOST_GID" scripts/build-ffmpeg/work scripts/build-ffmpeg/out 2>/dev/null || true
+              exit "$rc"
+            '
+
+      - name: Upload sidecars and checksums
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ffmpeg-${{ env.PLATFORM }}
+          path: scripts/build-ffmpeg/out/${{ env.PLATFORM }}/
+          if-no-files-found: error
+
+  publish:
+    name: publish sidecars release
+    needs: [macos, windows, linux]
+    if: github.event_name == 'workflow_dispatch' && inputs.release_tag != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ inputs.release_tag }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Enforce main branch, tag format, and release immutability
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF:-}" != "refs/heads/main" ]; then
+            echo "::error::Sidecar releases can only be published from refs/heads/main (got '${GITHUB_REF:-unset}')"
+            exit 1
+          fi
+          if [[ ! "$RELEASE_TAG" =~ ^ffmpeg-[0-9]+\.[0-9]+(\.[0-9]+)?-r[0-9]+$ ]]; then
+            echo "::error::Invalid release_tag '$RELEASE_TAG' (expected ^ffmpeg-[0-9]+\\.[0-9]+(\\.[0-9]+)?-r[0-9]+$, e.g. ffmpeg-9.0.2-r1)"
+            exit 1
+          fi
+          # shellcheck disable=SC1091
+          . scripts/build-ffmpeg/versions.env
+          case "$RELEASE_TAG" in
+            "ffmpeg-${FFMPEG_VERSION}-r"*) ;;
+            *)
+              echo "::error::release_tag '$RELEASE_TAG' does not match versions.env FFMPEG_VERSION=$FFMPEG_VERSION"
+              exit 1
+              ;;
+          esac
+
+          check_absent() {
+            local endpoint=$1 label=$2
+            local hdr="$RUNNER_TEMP/gh-check.hdr"
+            local err="$RUNNER_TEMP/gh-check.err"
+            local rc=0 code=""
+            gh api --include "$endpoint" >"$hdr" 2>"$err" || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              echo "::error::$label '$RELEASE_TAG' already exists; releases are immutable — increment -r<REV>"
+              exit 1
+            fi
+            code=$(tr -d '\r' <"$hdr" | awk '/^HTTP\/[0-9.]+ [0-9]+/ { code = $2 } END { print code }')
+            if [ "$code" != "404" ]; then
+              echo "::error::Failed checking $label '$RELEASE_TAG' (exit=$rc, http=${code:-none})"
+              cat "$err" >&2 || true
+              exit 1
+            fi
+          }
+
+          check_absent "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" "Release"
+          check_absent "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" "Git tag"
+          existing_tags=$(gh release list --limit 100 --json tagName --jq '.[].tagName')
+          if grep -qxF "$RELEASE_TAG" <<< "$existing_tags"; then
+            echo "::error::Release (or draft) '$RELEASE_TAG' already exists; releases are immutable — increment -r<REV>"
+            exit 1
+          fi
+
+      - name: Download macos-arm64 artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ffmpeg-macos-arm64
+          path: dist/artifacts/macos-arm64
+
+      - name: Download windows-amd64 artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ffmpeg-windows-amd64
+          path: dist/artifacts/windows-amd64
+
+      - name: Download linux-amd64 artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ffmpeg-linux-amd64
+          path: dist/artifacts/linux-amd64
+
+      - name: Download, verify, and package LGPL corresponding sources
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC1091
+          . scripts/build-ffmpeg/versions.env
+          command -v gpg >/dev/null 2>&1 || { echo "::error::gpg is required to verify FFmpeg source signature"; exit 1; }
+
+          stage="dist/sources-stage"
+          rm -rf "$stage"
+          mkdir -p "$stage/scripts/build-ffmpeg" dist/release
+
+          ffmpeg_tar="ffmpeg-${FFMPEG_VERSION}.tar.xz"
+          ffmpeg_sig="${ffmpeg_tar}.asc"
+          ffmpeg_key="ffmpeg-devel.asc"
+          lame_tar="lame-${LAME_VERSION}.tar.gz"
+          opus_tar="opus-${OPUS_VERSION}.tar.gz"
+
+          curl -fL --retry 5 --retry-delay 3 --connect-timeout 20 -o "$stage/$ffmpeg_tar" "$FFMPEG_URL"
+          curl -fL --retry 5 --retry-delay 3 --connect-timeout 20 -o "$stage/$ffmpeg_sig" "$FFMPEG_SIG_URL"
+          curl -fL --retry 5 --retry-delay 3 --connect-timeout 20 -o "$RUNNER_TEMP/$ffmpeg_key" "$FFMPEG_GPG_KEY_URL"
+          curl -fL --retry 5 --retry-delay 3 --connect-timeout 20 -o "$stage/$lame_tar" "$LAME_URL"
+          curl -fL --retry 5 --retry-delay 3 --connect-timeout 20 -o "$stage/$opus_tar" "$OPUS_URL"
+
+          printf '%s  %s\n%s  %s\n%s  %s\n' \
+            "$FFMPEG_SHA256" "$stage/$ffmpeg_tar" \
+            "$LAME_SHA256" "$stage/$lame_tar" \
+            "$OPUS_SHA256" "$stage/$opus_tar" | sha256sum -c --strict -
+
+          gpg_home="$RUNNER_TEMP/gpg-home"
+          rm -rf "$gpg_home"
+          mkdir -p "$gpg_home"
+          chmod 700 "$gpg_home"
+          GNUPGHOME="$gpg_home" gpg --batch --quiet --import "$RUNNER_TEMP/$ffmpeg_key"
+          GNUPGHOME="$gpg_home" gpg --batch --status-fd 1 --verify "$stage/$ffmpeg_sig" "$stage/$ffmpeg_tar" \
+            >"$RUNNER_TEMP/gpg-verify.status" 2>"$RUNNER_TEMP/gpg-verify.log"
+          if ! grep -qE "^\[GNUPG:\] VALIDSIG $FFMPEG_GPG_FINGERPRINT( |$)" "$RUNNER_TEMP/gpg-verify.status"; then
+            cat "$RUNNER_TEMP/gpg-verify.log" >&2
+            echo "::error::FFmpeg GPG signature verification failed (expected VALIDSIG $FFMPEG_GPG_FINGERPRINT)"
+            exit 1
+          fi
+
+          cp \
+            scripts/build-ffmpeg/build-macos.sh \
+            scripts/build-ffmpeg/build-windows.sh \
+            scripts/build-ffmpeg/build-linux.sh \
+            scripts/build-ffmpeg/versions.env \
+            scripts/build-ffmpeg/components.env \
+            "$stage/scripts/build-ffmpeg/"
+          cp -R scripts/build-ffmpeg/LICENSES "$stage/scripts/build-ffmpeg/LICENSES"
+          chmod 0755 \
+            "$stage/scripts/build-ffmpeg/build-macos.sh" \
+            "$stage/scripts/build-ffmpeg/build-windows.sh" \
+            "$stage/scripts/build-ffmpeg/build-linux.sh"
+          chmod 0644 \
+            "$stage/$ffmpeg_tar" \
+            "$stage/$ffmpeg_sig" \
+            "$stage/$lame_tar" \
+            "$stage/$opus_tar" \
+            "$stage/scripts/build-ffmpeg/versions.env" \
+            "$stage/scripts/build-ffmpeg/components.env"
+          find "$stage/scripts/build-ffmpeg/LICENSES" -type f -exec chmod 0644 {} +
+
+          tar -C "$stage" --sort=name -czf dist/release/reelvox-ffmpeg-sources.tar.gz \
+            "$ffmpeg_tar" \
+            "$ffmpeg_sig" \
+            "$lame_tar" \
+            "$opus_tar" \
+            scripts/build-ffmpeg
+
+      - name: Archive platform sidecars, generate SHA256SUMS.txt and sidecars.lock
+        run: |
+          set -euo pipefail
+          # actions/download-artifact strips Unix execute bits; restore 0755 before packing .tar.gz.
+          chmod 0755 \
+            dist/artifacts/macos-arm64/ffmpeg-macos-arm64 \
+            dist/artifacts/macos-arm64/ffprobe-macos-arm64 \
+            dist/artifacts/linux-amd64/ffmpeg-linux-amd64 \
+            dist/artifacts/linux-amd64/ffprobe-linux-amd64
+          chmod 0644 \
+            dist/artifacts/macos-arm64/BUILD_INFO.txt \
+            dist/artifacts/macos-arm64/SHA256SUMS \
+            dist/artifacts/windows-amd64/ffmpeg-windows-amd64.exe \
+            dist/artifacts/windows-amd64/ffprobe-windows-amd64.exe \
+            dist/artifacts/windows-amd64/BUILD_INFO.txt \
+            dist/artifacts/windows-amd64/SHA256SUMS \
+            dist/artifacts/linux-amd64/BUILD_INFO.txt \
+            dist/artifacts/linux-amd64/SHA256SUMS
+
+          for plat in macos-arm64 windows-amd64 linux-amd64; do
+            (cd "dist/artifacts/$plat" && sha256sum -c --strict SHA256SUMS)
+          done
+
+          tar -C dist/artifacts/macos-arm64 --sort=name -czf dist/release/reelvox-ffmpeg-macos-arm64.tar.gz \
+            ffmpeg-macos-arm64 ffprobe-macos-arm64 BUILD_INFO.txt SHA256SUMS
+          tar -C dist/artifacts/linux-amd64 --sort=name -czf dist/release/reelvox-ffmpeg-linux-amd64.tar.gz \
+            ffmpeg-linux-amd64 ffprobe-linux-amd64 BUILD_INFO.txt SHA256SUMS
+
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import tarfile
+          import zipfile
+          from pathlib import Path
+
+          def sha256_file(path: Path) -> str:
+              h = hashlib.sha256()
+              with path.open("rb") as f:
+                  for chunk in iter(lambda: f.read(65536), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          def parse_env(path: Path) -> dict[str, str]:
+              env: dict[str, str] = {}
+              for raw in path.read_text(encoding="utf-8").splitlines():
+                  line = raw.strip()
+                  if not line or line.startswith("#") or "=" not in line:
+                      continue
+                  k, v = line.split("=", 1)
+                  env[k.strip()] = v.strip()
+              return env
+
+          artifacts_dir = Path("dist/artifacts")
+          release_dir = Path("dist/release")
+          versions = parse_env(Path("scripts/build-ffmpeg/versions.env"))
+
+          win_dir = artifacts_dir / "windows-amd64"
+          win_files = [
+              "ffmpeg-windows-amd64.exe",
+              "ffprobe-windows-amd64.exe",
+              "BUILD_INFO.txt",
+              "SHA256SUMS",
+          ]
+          win_zip = release_dir / "reelvox-ffmpeg-windows-amd64.zip"
+          with zipfile.ZipFile(win_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+              for name in win_files:
+                  src = win_dir / name
+                  if not src.is_file():
+                      raise SystemExit(f"missing Windows artifact file: {src}")
+                  zf.write(src, arcname=name)
+
+          # Verify Unix archives preserve 0755 on executables and have clean root-level names.
+          for plat, binaries in (
+              ("macos-arm64", ("ffmpeg-macos-arm64", "ffprobe-macos-arm64")),
+              ("linux-amd64", ("ffmpeg-linux-amd64", "ffprobe-linux-amd64")),
+          ):
+              tar_path = release_dir / f"reelvox-ffmpeg-{plat}.tar.gz"
+              expected = set(binaries) | {"BUILD_INFO.txt", "SHA256SUMS"}
+              seen = set()
+              with tarfile.open(tar_path, "r:gz") as tf:
+                  for member in tf.getmembers():
+                      if "/" in member.name or member.name in ("", ".", ".."):
+                          raise SystemExit(f"unexpected tar member path in {tar_path}: {member.name!r}")
+                      seen.add(member.name)
+                      if member.name in binaries and (member.mode & 0o755) != 0o755:
+                          raise SystemExit(f"binary {member.name} in {tar_path} is not 0755 (mode={oct(member.mode)})")
+              if seen != expected:
+                  raise SystemExit(f"unexpected members in {tar_path}: {sorted(seen)} != {sorted(expected)}")
+
+          with zipfile.ZipFile(win_zip, "r") as zf:
+              if set(zf.namelist()) != set(win_files):
+                  raise SystemExit(f"unexpected members in {win_zip}: {zf.namelist()}")
+
+          sources_tar = release_dir / "reelvox-ffmpeg-sources.tar.gz"
+          if not sources_tar.is_file():
+              raise SystemExit(f"missing sources archive: {sources_tar}")
+
+          platforms_spec = {
+              "macos-arm64": {
+                  "asset": "reelvox-ffmpeg-macos-arm64.tar.gz",
+                  "binaries": ("ffmpeg-macos-arm64", "ffprobe-macos-arm64"),
+              },
+              "windows-amd64": {
+                  "asset": "reelvox-ffmpeg-windows-amd64.zip",
+                  "binaries": ("ffmpeg-windows-amd64.exe", "ffprobe-windows-amd64.exe"),
+              },
+              "linux-amd64": {
+                  "asset": "reelvox-ffmpeg-linux-amd64.tar.gz",
+                  "binaries": ("ffmpeg-linux-amd64", "ffprobe-linux-amd64"),
+              },
+          }
+
+          lock = {
+              "schema_version": 1,
+              "repo": os.environ["GITHUB_REPOSITORY"],
+              "release_tag": os.environ["RELEASE_TAG"],
+              "versions": {
+                  "ffmpeg": versions["FFMPEG_VERSION"],
+                  "lame": versions["LAME_VERSION"],
+                  "opus": versions["OPUS_VERSION"],
+              },
+              "sources": {
+                  "asset": sources_tar.name,
+                  "sha256": sha256_file(sources_tar),
+              },
+              "platforms": {},
+          }
+
+          archive_names = [sources_tar.name]
+          for plat, spec in platforms_spec.items():
+              asset_path = release_dir / spec["asset"]
+              archive_names.append(spec["asset"])
+              bin_hashes = {}
+              for bin_name in spec["binaries"]:
+                  bin_path = artifacts_dir / plat / bin_name
+                  if not bin_path.is_file():
+                      raise SystemExit(f"missing binary: {bin_path}")
+                  bin_hashes[bin_name] = sha256_file(bin_path)
+              lock["platforms"][plat] = {
+                  "asset": spec["asset"],
+                  "sha256": sha256_file(asset_path),
+                  "binaries": bin_hashes,
+              }
+
+          sums_lines = [
+              f"{sha256_file(release_dir / name)}  {name}\n"
+              for name in sorted(archive_names)
+          ]
+          (release_dir / "SHA256SUMS.txt").write_text("".join(sums_lines), encoding="utf-8")
+          (release_dir / "sidecars.lock").write_text(
+              json.dumps(lock, indent=2) + "\n", encoding="utf-8"
+          )
+
+          notes = (
+              f"Audio-only LGPL 2.1+ FFmpeg sidecars for Reelvox (`{os.environ['RELEASE_TAG']}`).\n\n"
+              f"- **FFmpeg**: {versions['FFMPEG_VERSION']} (LGPL-2.1-or-later, `--disable-gpl --disable-version3 --disable-network --disable-autodetect`)\n"
+              f"- **LAME**: {versions['LAME_VERSION']} (LGPL-2.0-or-later, embedded `mpglib` decoder stripped)\n"
+              f"- **Opus**: {versions['OPUS_VERSION']} (BSD-3-Clause)\n"
+              f"- **Platforms**: `macos-arm64`, `windows-amd64`, `linux-amd64` (Alpine `{versions['ALPINE_IMAGE']}` static musl ELF)\n\n"
+              "Corresponding upstream source archives and exact build scripts/notices are attached in "
+              "`reelvox-ffmpeg-sources.tar.gz`. Checksums are in `SHA256SUMS.txt` and `sidecars.lock`.\n"
+          )
+          Path("dist/release-notes.md").write_text(notes, encoding="utf-8")
+          PY
+
+          (cd dist/release && sha256sum -c --strict SHA256SUMS.txt)
+          {
+            echo "## Sidecar lockfile (\`$RELEASE_TAG\`)"
+            echo ""
+            echo '```json'
+            cat dist/release/sidecars.lock
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Create immutable GitHub Release
+        run: |
+          set -euo pipefail
+          gh release create "$RELEASE_TAG" \
+            --target "$GITHUB_SHA" \
+            --latest=false \
+            --title "FFmpeg audio sidecars ($RELEASE_TAG)" \
+            --notes-file dist/release-notes.md \
+            dist/release/reelvox-ffmpeg-macos-arm64.tar.gz \
+            dist/release/reelvox-ffmpeg-windows-amd64.zip \
+            dist/release/reelvox-ffmpeg-linux-amd64.tar.gz \
+            dist/release/reelvox-ffmpeg-sources.tar.gz \
+            dist/release/SHA256SUMS.txt \
+            dist/release/sidecars.lock

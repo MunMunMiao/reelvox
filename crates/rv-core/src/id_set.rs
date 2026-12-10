@@ -61,6 +61,26 @@ pub fn dedup_ids(ids: &[i64]) -> Vec<i64> {
     ids.iter().copied().filter(|id| seen.insert(*id)).collect()
 }
 
+/// Canonical `"tracks:<sorted,deduped-csv>"` runtime ID for positive track IDs, or `None` when empty.
+pub fn canonical_tracks_run_id(ids: &[i64]) -> Option<String> {
+    use std::fmt::Write as _;
+
+    let mut normalized: Vec<i64> = ids.iter().copied().filter(|&id| id > 0).collect();
+    if normalized.is_empty() {
+        return None;
+    }
+    normalized.sort_unstable();
+    normalized.dedup();
+    let mut out = String::from("tracks:");
+    for (index, id) in normalized.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "{id}");
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -88,5 +108,16 @@ mod tests {
         assert_eq!(dedup_ids(&[3, 1, 3, 2, 1, -4, 2]), [3, 1, 2, -4]);
         let long: Vec<i64> = (0..200).chain((0..200).rev()).collect();
         assert_eq!(dedup_ids(&long), (0..200).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn canonical_tracks_run_id_filters_sorts_and_dedups() {
+        assert_eq!(canonical_tracks_run_id(&[]), None);
+        assert_eq!(canonical_tracks_run_id(&[0, -5]), None);
+        assert_eq!(canonical_tracks_run_id(&[42]), Some("tracks:42".to_owned()));
+        assert_eq!(
+            canonical_tracks_run_id(&[9, 0, 3, 9, -2, 7]),
+            Some("tracks:3,7,9".to_owned())
+        );
     }
 }

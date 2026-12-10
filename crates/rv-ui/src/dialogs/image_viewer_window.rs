@@ -7,9 +7,9 @@ use gpui_kit::base::{LogicalStyledExt, TestSupportExt, TestTextExt};
 use gpui_kit::component::Icon;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    BoxShadow, Context, Entity, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ObjectFit, ParentElement, PinchEvent, Pixels, Point, Render, RenderImage,
-    ScrollEvent, SharedString, Styled, Subscription, WeakFocusHandle, Window, div, img, px,
+    Context, Entity, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ObjectFit, ParentElement, PinchEvent, Pixels, Point, Rems, Render, RenderImage, ScrollEvent,
+    SharedString, Styled, Subscription, WeakFocusHandle, Window, div, img, px, rems,
 };
 use rv_ui_kit::components::MonoButton;
 use rv_ui_kit::components::focus_scope::FocusScope;
@@ -27,17 +27,12 @@ const TOOLBAR_BOTTOM_OFFSET: Pixels = px(22.);
 /// Title / subtitle truncation widths inside the zoom toolbar.
 const TITLE_MAX_W: Pixels = px(180.);
 const SUBTITLE_MAX_W: Pixels = px(120.);
-/// Hairline divider between the caption and the zoom controls.
-const TOOLBAR_DIVIDER_H: Pixels = px(14.);
 /// The zoom percentage keeps its width while digits change.
-const ZOOM_LABEL_MIN_W: Pixels = px(48.);
+const ZOOM_LABEL_MIN_W: Rems = rems(48. / rv_core::REM_BASE_PX);
 /// Corner tools (reset, close) are 28 px circles.
 const CORNER_TOOL_RADIUS: Pixels = px(14.);
-/// Elevation of the artwork frame.
-const STAGE_SHADOW_Y: Pixels = px(28.);
-const STAGE_SHADOW_BLUR: Pixels = px(80.);
 /// Loading / missing-artwork glyph in an empty frame.
-const PLACEHOLDER_ICON_SIZE: Pixels = px(36.);
+const PLACEHOLDER_ICON_SIZE: Rems = rems(36. / rv_core::REM_BASE_PX);
 
 /// Fallback overlay and the view used by a dedicated viewer window.
 pub struct ImageViewerWindow {
@@ -405,6 +400,7 @@ impl ImageViewerWindow {
                             .h(metrics::CONTROL_H_XL)
                             .rounded_full()
                             .bg(theme.viewer_surface.opacity(0.68))
+                            // [DOMAIN_EXCEPTION] image viewer dark-chrome hairline
                             .border_1()
                             .border_color(white.opacity(0.16))
                             .text_color(white)
@@ -437,7 +433,12 @@ impl ImageViewerWindow {
                                     .text_color(white.opacity(0.65))
                                     .child(subtitle)
                             }))
-                            .child(div().w(px(1.)).h(TOOLBAR_DIVIDER_H).bg(white.opacity(0.15)))
+                            .child(
+                                div()
+                                    .w(px(1.))
+                                    .h(metrics::ICON_SIZE_MD)
+                                    .bg(white.opacity(0.15)),
+                            )
                             .child(viewer_toolbar_tool(
                                 "image-viewer-zoom-out",
                                 IconName::ZoomOut,
@@ -540,6 +541,7 @@ fn viewer_tool(
         .text_color(white)
         .hover(move |style| style.bg(theme.viewer_control_hover.opacity(0.86)))
         .active(move |style| style.bg(theme.viewer_control_active.opacity(0.92)))
+        // [DOMAIN_EXCEPTION] image viewer dark-chrome hairline
         .border_1()
         .border_color(white.opacity(0.16))
         .on_click(on_click)
@@ -598,7 +600,6 @@ fn stage_image(
             || width > viewport_w
             || height > viewport_h);
     let white = theme.viewer_fg;
-    let black = theme.viewer_shadow;
     let frame = div()
         .id("image-viewer-image")
         .test_support()
@@ -612,13 +613,14 @@ fn stage_image(
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(theme.radius_lg))
+        .rounded(metrics::RADIUS_LG)
+        // [DOMAIN_EXCEPTION] image viewer dark-chrome hairline
         .border_1()
         .border_color(white.opacity(0.09))
-        .shadow(vec![
-            BoxShadow::new(px(0.), STAGE_SHADOW_Y, black.opacity(0.52))
-                .blur_radius(STAGE_SHADOW_BLUR),
-        ])
+        .shadow(rv_ui_kit::elevation::elevation_shadows(
+            rv_core::ElevationLevel::ViewerStage,
+            &theme,
+        ))
         .overflow_hidden()
         .aria_label(SharedString::from(label))
         .on_mouse_down(

@@ -1,7 +1,6 @@
 ---
 name: import-new-music
 description: "Import audio files, folders, or .cue sheets into a worklist, audit newly added tracks for scan errors or missing tags/covers, and tidy confirmed metadata. Trigger phrases: import this folder, add new music, scan my downloads, I added an album, bring these files into the library, 导入音乐, 添加新歌, 扫描下载目录, 我刚放进去几张专辑."
-license: CC0-1.0
 metadata:
   owner: reelvox
   version: "2"

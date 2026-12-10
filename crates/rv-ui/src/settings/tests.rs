@@ -5,15 +5,17 @@ use std::time::Duration;
 
 use gpui_kit::Styled;
 use gpui_kit::base::{LayoutDirection, LogicalStyledExt as _};
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::test::{ElementSnapshot, TestAppContextExt, TestQueryExt, TestWindowExt};
 use gpui_kit::{
     AppContext, ElementId, Entity, Focusable, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, ParentElement, PlatformInput, Render, Role, ScrollDelta, TestAppContext, div,
     point, px, size,
 };
-use rv_app::{AppServiceConfig, DesktopShellHooks, HeadlessDesktopShellHooks};
+use rv_app::{AppService, AppServiceConfig, DesktopShellHooks, HeadlessDesktopShellHooks};
 use rv_core::{
-    FrontendLogLevel, Locale, PlaybackMode, SUPPORTED_LOCALES, SettingsPatch, ThemePreference,
+    ColorThemeId, FrontendLogLevel, Locale, MeterPaletteChoice, PlaybackMode, SUPPORTED_LOCALES,
+    SettingsKey, SettingsPatch, ThemePreference, UiFontSize,
 };
 use rv_i18n::t;
 
@@ -21,7 +23,7 @@ use super::SettingsDialogView;
 use super::chrome::Probe;
 use super::search_index::filter_settings_search_entries;
 use crate::state::{SettingsTab, WorkbenchState};
-use crate::test_support::{UI_WAIT, boot_state, window_options};
+use crate::test_support::{UI_WAIT, boot_state};
 use rv_ui_kit::components::ToastTone;
 use rv_ui_kit::theme;
 
@@ -78,23 +80,25 @@ fn boot_with_config(
         configure(config);
     });
     cx.update(|cx| {
+        cx.set_reduce_motion(true);
         state.update(cx, |state, _| state.note_viewport(1280., 820.));
-        let (window, host) = gpui_kit::open_window(
-            window_options(size(px(1280.), px(820.))),
-            cx,
-            |window, cx| {
-                let dialog = cx.new(|cx| SettingsDialogView::new(state.clone(), window, cx));
-                cx.new(|_| SettingsHost { dialog })
-            },
-        )
-        .expect("window");
-        Boot {
-            window,
-            state,
-            hooks,
-            dialog: host.read(cx).dialog.clone(),
-        }
-    })
+    });
+    let state_for_window = state.clone();
+    let (window, host) = rv_ui_kit::test_support::open_test_window(
+        cx,
+        Some(size(px(1280.), px(820.))),
+        move |window, cx| {
+            let dialog = cx.new(|cx| SettingsDialogView::new(state_for_window, window, cx));
+            cx.new(|_| SettingsHost { dialog })
+        },
+    );
+    let dialog = cx.read(|cx| host.read(cx).dialog.clone());
+    Boot {
+        window,
+        state,
+        hooks,
+        dialog,
+    }
 }
 
 fn press(cx: &mut TestAppContext, boot: &Boot, key: &str) {
@@ -119,6 +123,34 @@ fn open_tab(cx: &mut TestAppContext, boot: &Boot, tab: SettingsTab) {
             .update(cx, |state, cx| state.open_settings(tab, cx));
     });
     render(cx, boot.window);
+}
+
+fn reveal_settings_target(cx: &mut TestAppContext, boot: &Boot, id: &str) {
+    let target = gpui_kit::SharedString::from(id.to_owned());
+    cx.update_window(boot.window, |_, window, cx| {
+        window.render_frame(cx);
+        window.scroll(
+            "settings-content-scroll",
+            ScrollDelta::Pixels(point(px(0.), px(8_000.))),
+            cx,
+        );
+        window.render_frame(cx);
+        for _ in 0..40 {
+            if window
+                .try_find(target.clone())
+                .is_some_and(|element| element.visible())
+            {
+                return;
+            }
+            window.scroll(
+                "settings-content-scroll",
+                ScrollDelta::Pixels(point(px(0.), px(-90.))),
+                cx,
+            );
+            window.render_frame(cx);
+        }
+    })
+    .unwrap();
 }
 
 fn click(cx: &mut TestAppContext, boot: &Boot, id: &str) {
@@ -296,7 +328,7 @@ fn general_tab_theme_locale_rtl_columns_and_roots(cx: &mut TestAppContext) {
             .expect("root");
         boot.state.update(cx, |state, cx| state.reload_library(cx));
     });
-    open_tab(cx, &boot, SettingsTab::General);
+    open_tab(cx, &boot, SettingsTab::Appearance);
     cx.update_window(boot.window, |_, window, cx| {
         window.render_frame(cx);
         let tabs = window
@@ -322,6 +354,7 @@ fn general_tab_theme_locale_rtl_columns_and_roots(cx: &mut TestAppContext) {
             ThemePreference::System
         );
     });
+    open_tab(cx, &boot, SettingsTab::General);
     for locale in SUPPORTED_LOCALES {
         click(cx, &boot, "settings-locale-trigger");
         assert_eq!(
@@ -704,8 +737,8 @@ async fn about_tab_versions_reveal_logs_and_redacted_export(cx: &mut TestAppCont
         let version = |id: &str| window.find(id.to_owned()).value().unwrap().to_owned();
         assert_eq!(version("about-app-version"), app_version);
         assert!(!version("about-rust-version").is_empty());
-        assert!(version("about-gpui-kit-version").contains("0.11.0"));
-        assert!(version("about-rig-version").contains("0.47.1"));
+        assert!(version("about-gpui-kit-version").contains("0.13.0"));
+        assert!(version("about-rig-version").contains("0.47.2"));
         assert!(!version("about-taglib-version").is_empty());
         assert!(!version("about-sqlite-version").is_empty());
         assert!(!version("about-platform").is_empty());
@@ -1071,6 +1104,9 @@ async fn settings_keyboard_search_focus_trap_and_license_disclosure(cx: &mut Tes
             assert_eq!(window.focused(cx).as_ref(), Some(expect));
         }
         window.press("down", cx);
+        assert_eq!(window.find("settings-tab-appearance").focused(), Some(true));
+        assert_eq!(boot.state.read(cx).settings_tab(), SettingsTab::Appearance);
+        window.press("down", cx);
         assert_eq!(window.find("settings-tab-playback").focused(), Some(true));
         assert_eq!(boot.state.read(cx).settings_tab(), SettingsTab::Playback);
         window.press("tab", cx);
@@ -1118,7 +1154,7 @@ async fn settings_keyboard_search_focus_trap_and_license_disclosure(cx: &mut Tes
         assert!(window.try_find("settings-search-empty").is_none());
     })
     .unwrap();
-    type_into(cx, boot.window, "settings-search-input", "mode");
+    type_into(cx, boot.window, "settings-search-input", "playback");
     cx.update_window(boot.window, |_, window, _| {
         for id in [
             "settings-search-result-playback",
@@ -1157,6 +1193,26 @@ async fn settings_keyboard_search_focus_trap_and_license_disclosure(cx: &mut Tes
     wait_for_element(cx, &boot, "settings-licences").await;
     cx.update_window(boot.window, |_, window, cx| {
         assert!(window.find("settings-licences").visible());
+        let app_license = window.find("about-licence-app");
+        assert_eq!(app_license.label(), Some("Reelvox · MIT"));
+        assert_eq!(app_license.role(), Some(Role::Button));
+        assert_eq!(app_license.expanded(), Some(false));
+        window.click("about-licence-app", cx);
+        assert_eq!(window.find("about-licence-app").expanded(), Some(true));
+        window.scroll(
+            "settings-content-scroll",
+            ScrollDelta::Pixels(point(px(0.), px(-160.))),
+            cx,
+        );
+        assert!(window.find("about-licence-text-app").visible());
+        assert_eq!(
+            painted_text(window, "about-licence-text-app"),
+            [include_str!("../../../../LICENSE")]
+        );
+        window.click("about-licence-app", cx);
+        assert_eq!(window.find("about-licence-app").expanded(), Some(false));
+        assert!(window.try_find("about-licence-text-app").is_none());
+
         let license = window.find("about-licence-taglib");
         assert_eq!(license.label(), Some("TagLib · MPL 1.1"));
         assert_eq!(license.role(), Some(Role::Button));
@@ -1459,28 +1515,18 @@ fn settings_surfaces_and_controls_fit_narrow_ltr_cjk_and_rtl(cx: &mut TestAppCon
                     state.set_locale(locale, cx);
                 });
             });
-            for tab in [SettingsTab::General, SettingsTab::Playback] {
+            for tab in [
+                SettingsTab::General,
+                SettingsTab::Appearance,
+                SettingsTab::Playback,
+            ] {
                 open_tab(cx, &boot, tab);
                 cx.update_window(boot.window, |_, window, cx| {
                     window.render_frame(cx);
                     let theme = boot.state.read(cx).mono_theme();
                     for (id, fill) in [
-                        (
-                            "settings-sidebar",
-                            if theme.is_dark {
-                                theme.bg
-                            } else {
-                                theme.bg_chrome
-                            },
-                        ),
-                        (
-                            "settings-header",
-                            if theme.is_dark {
-                                theme.bg_chrome
-                            } else {
-                                theme.bg
-                            },
-                        ),
+                        ("settings-sidebar", theme.surface_sidebar),
+                        ("settings-header", theme.bg),
                     ] {
                         let bounds = window.find(id).bounds().scale(window.scale_factor());
                         assert!(
@@ -1496,7 +1542,8 @@ fn settings_surfaces_and_controls_fit_narrow_ltr_cjk_and_rtl(cx: &mut TestAppCon
                     );
                     assert_eq!(window.find("settings-header").bounds().size.height, px(44.));
                     let control = match tab {
-                        SettingsTab::General => "settings-theme-options",
+                        SettingsTab::General => "settings-locale-trigger",
+                        SettingsTab::Appearance => "settings-theme-options",
                         _ => "settings-playback-mode-options",
                     };
                     assert_eq!(window.find(control).bounds().size.height, px(32.));
@@ -1578,9 +1625,17 @@ fn semantic_surfaces_paint_once_and_only_errors_announce_alerts(cx: &mut TestApp
     for preference in [ThemePreference::Light, ThemePreference::Dark] {
         cx.update(|cx| {
             gpui_kit::init(cx);
-            apply_theme_to_gpui(preference, Locale::EnUs, false, cx);
+            cx.set_reduce_motion(true);
+            apply_theme_to_gpui(
+                ColorThemeId::StudioStone,
+                preference,
+                Locale::EnUs,
+                false,
+                UiFontSize::Default,
+                cx,
+            );
         });
-        let theme = MonoTheme::resolve(preference, false);
+        let theme = MonoTheme::resolve(ColorThemeId::StudioStone, preference, false);
         let window = cx.open_window(size(px(420.), px(400.)), |_, _| Surfaces(theme));
         cx.update_window(window.into(), |_, window, cx| {
             window.render_frame(cx);
@@ -1617,6 +1672,465 @@ fn semantic_surfaces_paint_once_and_only_errors_announce_alerts(cx: &mut TestApp
                     .iter()
                     .any(|quad| quad.bounds == neutral && quad.border_color == theme.border)
             );
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn appearance_tab_switches_all_ten_color_themes_and_persists(cx: &mut TestAppContext) {
+    let boot = boot(cx);
+    open_tab(cx, &boot, SettingsTab::Appearance);
+    cx.update_window(boot.window, |_, window, _| {
+        let radios = window
+            .within("settings-color-theme-grid")
+            .find_all_by_role(Role::RadioButton);
+        assert_eq!(radios.len(), ColorThemeId::ALL.len());
+        assert!(window.find("settings-color-theme-default-badge").visible());
+        assert_eq!(
+            window.find("settings-color-theme-studio-stone").checked(),
+            Some(true)
+        );
+    })
+    .unwrap();
+
+    for id in ColorThemeId::ALL
+        .into_iter()
+        .skip(1)
+        .chain(std::iter::once(ColorThemeId::StudioStone))
+    {
+        let card_id = format!("settings-color-theme-{}", id.as_str());
+        reveal_settings_target(cx, &boot, &card_id);
+        click(cx, &boot, &card_id);
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let state = boot.state.read(cx);
+            assert_eq!(state.color_theme(), id);
+            assert_eq!(state.mono_theme().color_theme, id);
+            assert!(theme::hsla_near(
+                cx.theme().colors.primary,
+                state.mono_theme().accent_fill
+            ));
+            assert_eq!(state.app().get_settings().unwrap().color_theme, id);
+        });
+        cx.update_window(boot.window, |_, window, _| {
+            for candidate in ColorThemeId::ALL {
+                let candidate_id = format!("settings-color-theme-{}", candidate.as_str());
+                assert_eq!(
+                    window.find(candidate_id).checked(),
+                    Some(candidate == id),
+                    "expected only {id} checked"
+                );
+            }
+        })
+        .unwrap();
+    }
+
+    reveal_settings_target(cx, &boot, "settings-color-theme-nordic-fjord");
+    click(cx, &boot, "settings-color-theme-nordic-fjord");
+    cx.run_until_parked();
+    let reset = cx.update(|cx| {
+        let app = boot.state.read(cx).app().clone();
+        app.reset_settings(&rv_core::SettingsResetParams {
+            keys: SettingsKey::ALL.to_vec(),
+        })
+        .unwrap()
+    });
+    assert_eq!(reset.settings.color_theme, ColorThemeId::StudioStone);
+}
+
+#[gpui_kit::test]
+fn appearance_tab_switches_all_four_ui_font_sizes_and_persists(cx: &mut TestAppContext) {
+    let hits = filter_settings_search_entries("font-size", Locale::EnUs, &[]);
+    assert!(
+        hits.iter()
+            .any(|entry| entry.id == "font-size" && entry.item_id == "font-size"),
+        "font-size must be a searchable appearance row: {hits:?}"
+    );
+    for label in [
+        t(Locale::EnUs, "settings.appearance.fontSize.compact"),
+        t(Locale::EnUs, "settings.appearance.fontSize.default"),
+        t(Locale::EnUs, "settings.appearance.fontSize.large"),
+        t(Locale::EnUs, "settings.appearance.fontSize.extraLarge"),
+    ] {
+        assert!(
+            filter_settings_search_entries(label, Locale::EnUs, &[])
+                .iter()
+                .any(|entry| entry.id == "font-size"),
+            "option label {label:?} must find font-size"
+        );
+    }
+    let zh = t(Locale::ZhHans, "settings.appearance.fontSize");
+    assert!(
+        filter_settings_search_entries(zh, Locale::ZhHans, &[])
+            .iter()
+            .any(|entry| entry.id == "font-size")
+    );
+
+    let boot = boot(cx);
+    open_tab(cx, &boot, SettingsTab::Appearance);
+    cx.update_window(boot.window, |_, window, _| {
+        let tabs = window
+            .within("settings-font-size-options")
+            .find_all_by_role(Role::Tab);
+        let labels: Vec<Option<&str>> = tabs.iter().map(|tab| tab.label()).collect();
+        assert_eq!(
+            labels,
+            vec![
+                Some("Compact"),
+                Some("Default"),
+                Some("Large"),
+                Some("Extra large"),
+            ]
+        );
+        assert_eq!(
+            window.find("settings-font-size-default").selected(),
+            Some(true)
+        );
+    })
+    .unwrap();
+
+    let mut compact_control = px(0.);
+    let mut compact_row = px(0.);
+    let mut extra_control = px(0.);
+    let mut extra_row = px(0.);
+    for size in UiFontSize::ALL {
+        let id = format!("settings-font-size-{}", size.as_str());
+        click(cx, &boot, &id);
+        cx.run_until_parked();
+        render(cx, boot.window);
+        cx.update(|cx| {
+            let state = boot.state.read(cx);
+            assert_eq!(state.ui_font_size(), size);
+            assert_eq!(cx.theme().font_size, px(size.rem_size_px()));
+            assert_eq!(state.app().get_settings().unwrap().ui_font_size, size);
+        });
+        cx.update_window(boot.window, |_, window, _| {
+            assert_eq!(window.rem_size(), px(size.rem_size_px()));
+            assert_eq!(window.find(id.clone()).selected(), Some(true));
+            let control = window
+                .find("settings-font-size-options")
+                .bounds()
+                .size
+                .height;
+            let row = window.find("font-size").bounds().size.height;
+            assert!(
+                control > px(0.) && row > control,
+                "{size:?} row {row:?} control {control:?}"
+            );
+            match size {
+                UiFontSize::Compact => {
+                    compact_control = control;
+                    compact_row = row;
+                }
+                UiFontSize::ExtraLarge => {
+                    extra_control = control;
+                    extra_row = row;
+                }
+                UiFontSize::Default | UiFontSize::Large => {}
+            }
+        })
+        .unwrap();
+    }
+    assert!(
+        extra_control > compact_control,
+        "Extra large control {extra_control:?} must grow past Compact {compact_control:?}"
+    );
+    assert!(
+        extra_row > compact_row,
+        "Extra large row {extra_row:?} must grow past Compact {compact_row:?}"
+    );
+    let compact_bar = theme::metrics::CONTROL_H_LG.to_pixels(px(UiFontSize::Compact.rem_size_px()));
+    let extra_bar =
+        theme::metrics::CONTROL_H_LG.to_pixels(px(UiFontSize::ExtraLarge.rem_size_px()));
+    assert!(
+        (compact_control - compact_bar).abs() < px(1.),
+        "Compact segmented bar {compact_control:?} must track the 14px rem axis ({compact_bar:?})"
+    );
+    assert!(
+        (extra_control - extra_bar).abs() < px(1.),
+        "Extra large segmented bar {extra_control:?} must track the 20px rem axis ({extra_bar:?})"
+    );
+
+    click(cx, &boot, "settings-font-size-default");
+    cx.run_until_parked();
+    render(cx, boot.window);
+    cx.update(|cx| {
+        let state = boot.state.read(cx);
+        assert_eq!(state.ui_font_size(), UiFontSize::Default);
+        assert_eq!(cx.theme().font_size, px(UiFontSize::Default.rem_size_px()));
+        assert_eq!(
+            state.app().get_settings().unwrap().ui_font_size,
+            UiFontSize::Default
+        );
+    });
+    cx.update_window(boot.window, |_, window, _| {
+        assert_eq!(window.rem_size(), px(UiFontSize::Default.rem_size_px()));
+        assert_eq!(
+            window.find("settings-font-size-default").selected(),
+            Some(true)
+        );
+    })
+    .unwrap();
+
+    type_into(cx, boot.window, "settings-search-input", "font-size");
+    click(cx, &boot, "settings-search-result-font-size");
+    cx.update(|cx| {
+        assert_eq!(boot.state.read(cx).settings_tab(), SettingsTab::Appearance);
+    });
+    with_settings(cx, &boot, |view, _, _| {
+        assert_eq!(view.highlighted_item.as_deref(), Some("font-size"));
+    });
+}
+
+#[gpui_kit::test]
+fn cold_boot_applies_persisted_color_theme_and_system_dark_flip_preserves_it(
+    cx: &mut TestAppContext,
+) {
+    let (dir, runtime) = crate::test_support::test_runtime(cx);
+    let app = Arc::new(
+        AppService::open(AppServiceConfig::in_memory_for_testing(&dir)).expect("app service"),
+    );
+    app.set_settings(SettingsPatch {
+        color_theme: Some(Some(ColorThemeId::PhosphorJade)),
+        theme: Some(Some(ThemePreference::System)),
+        ..SettingsPatch::default()
+    })
+    .unwrap();
+
+    let state = cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+        cx.new(|cx| WorkbenchState::new_with_library_loading(Arc::clone(&app), runtime, true, cx))
+    });
+    cx.update(|cx| {
+        let snap = state.read(cx);
+        let expected_light =
+            theme::MonoTheme::resolve(ColorThemeId::PhosphorJade, ThemePreference::System, false);
+        assert_eq!(snap.color_theme(), ColorThemeId::PhosphorJade);
+        assert_eq!(snap.mono_theme(), expected_light);
+        assert!(!snap.is_dark());
+        assert!(!cx.theme().is_dark());
+        assert!(theme::hsla_near(
+            cx.theme().colors.primary,
+            expected_light.accent_fill
+        ));
+    });
+
+    cx.update(|cx| {
+        state.update(cx, |state, cx| state.set_system_dark(true, cx));
+        let snap = state.read(cx);
+        let expected_dark =
+            theme::MonoTheme::resolve(ColorThemeId::PhosphorJade, ThemePreference::System, true);
+        assert_eq!(snap.color_theme(), ColorThemeId::PhosphorJade);
+        assert_eq!(snap.mono_theme(), expected_dark);
+        assert!(snap.is_dark());
+        assert!(cx.theme().is_dark());
+        assert!(theme::hsla_near(
+            cx.theme().colors.primary,
+            expected_dark.accent_fill
+        ));
+    });
+
+    cx.update(|cx| {
+        state.update(cx, |state, cx| state.set_system_dark(false, cx));
+        let snap = state.read(cx);
+        assert_eq!(snap.color_theme(), ColorThemeId::PhosphorJade);
+        assert!(!snap.is_dark());
+        assert!(!cx.theme().is_dark());
+    });
+}
+
+#[gpui_kit::test]
+fn appearance_tab_search_and_rtl_narrow_layout_containment(cx: &mut TestAppContext) {
+    use crate::ui_tree_audit::{
+        assert_no_unexpected_text_overlap, assert_subtree_contained, assert_visible_not_clipped,
+    };
+
+    let boot = boot(cx);
+    open_tab(cx, &boot, SettingsTab::General);
+
+    type_into(cx, boot.window, "settings-search-input", "Nordic");
+    press(cx, &boot, "enter");
+    cx.update(|cx| {
+        assert_eq!(boot.state.read(cx).settings_tab(), SettingsTab::Appearance);
+    });
+    with_settings(cx, &boot, |view, _, _| {
+        assert_eq!(
+            view.highlighted_item.as_deref(),
+            Some("color-theme-nordic-fjord")
+        );
+    });
+    cx.update_window(boot.window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("settings-color-theme-nordic-fjord").visible());
+        let theme = boot.state.read(cx).mono_theme();
+        let bounds = window
+            .find("settings-color-theme-nordic-fjord")
+            .bounds()
+            .scale(window.scale_factor());
+        let quads = painted_quads(window);
+        assert!(
+            quads
+                .iter()
+                .any(|quad| quad.bounds == bounds && quad.background == theme.accent_soft.into()),
+            "matched card must paint accent_soft fill"
+        );
+        assert!(
+            quads
+                .iter()
+                .any(|quad| quad.bounds == bounds && quad.border_color == theme.accent),
+            "matched card must paint accent border"
+        );
+    })
+    .unwrap();
+
+    cx.update(|cx| {
+        boot.state
+            .update(cx, |state, cx| state.set_locale(Locale::ZhHans, cx));
+    });
+    render(cx, boot.window);
+    type_into(cx, boot.window, "settings-search-input", "黑胶");
+    press(cx, &boot, "enter");
+    cx.update(|cx| {
+        assert_eq!(boot.state.read(cx).settings_tab(), SettingsTab::Appearance);
+    });
+    with_settings(cx, &boot, |view, _, _| {
+        assert_eq!(
+            view.highlighted_item.as_deref(),
+            Some("color-theme-vinyl-gold")
+        );
+    });
+
+    for (w, h, expect_two_cols) in [(920., 640., true), (560., 640., false)] {
+        resize_settings(cx, &boot, w, h);
+        for locale in [Locale::EnUs, Locale::ZhHans, Locale::Ar] {
+            cx.update(|cx| {
+                boot.state
+                    .update(cx, |state, cx| state.set_locale(locale, cx));
+            });
+            open_tab(cx, &boot, SettingsTab::Appearance);
+            cx.update_window(boot.window, |_, window, cx| {
+                window.render_frame(cx);
+                let stone = window.find("settings-color-theme-studio-stone").bounds();
+                let slate = window.find("settings-color-theme-mineral-slate").bounds();
+                if expect_two_cols {
+                    assert!(
+                        (stone.origin.y - slate.origin.y).abs() <= px(1.),
+                        "{locale:?} @ {w}x{h}: first two cards should share row: {stone:?} vs {slate:?}"
+                    );
+                    if locale == Locale::Ar {
+                        assert!(
+                            stone.origin.x > slate.origin.x,
+                            "RTL 2-col must mirror first card right of second: {stone:?} vs {slate:?}"
+                        );
+                    } else {
+                        assert!(
+                            stone.origin.x < slate.origin.x,
+                            "LTR 2-col must place first card left of second: {stone:?} vs {slate:?}"
+                        );
+                    }
+                } else {
+                    assert!(
+                        slate.origin.y > stone.bottom() - px(1.)
+                            && (stone.origin.x - slate.origin.x).abs() <= px(1.),
+                        "{locale:?} @ {w}x{h}: narrow width must collapse to 1 column: {stone:?} vs {slate:?}"
+                    );
+                }
+                assert_visible_not_clipped(window, &["settings-theme-options", "settings-close"]);
+                assert_subtree_contained(window, "settings-dialog");
+                assert_no_unexpected_text_overlap(window, Some("settings-dialog"));
+            })
+            .unwrap();
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn all_stage_cards_and_default_analyzers_paint_unified_bg_surface(cx: &mut TestAppContext) {
+    let crate::test_support::Boot { window, state, .. } = crate::test_support::boot(cx);
+    let (chat_tab, peak_tab, chat_block_id, peak_block_id) = cx.update(|cx| {
+        state.update(cx, |state, cx| {
+            let chat_tab = state.add_canvas_block("chat", cx).expect("chat block");
+            let peak_tab = state
+                .add_canvas_block("peak-meter", cx)
+                .expect("peak-meter block");
+            let chat_item = state
+                .workspace()
+                .items
+                .iter()
+                .find(|item| item.contains_tab(&chat_tab))
+                .expect("chat item")
+                .clone();
+            state.activate_canvas_tab(&chat_tab, cx);
+            let peak_item_id = state
+                .workspace()
+                .items
+                .iter()
+                .find(|item| item.contains_tab(&peak_tab))
+                .expect("peak item")
+                .id()
+                .to_owned();
+            let chat_surface_id = match &chat_item {
+                rv_core::CanvasItem::Block { id, .. } => format!("canvas-block-{id}"),
+                rv_core::CanvasItem::Group { id, .. } => format!("canvas-group-{id}"),
+            };
+            (
+                chat_tab,
+                peak_tab,
+                chat_surface_id,
+                format!("canvas-block-{peak_item_id}"),
+            )
+        })
+    });
+
+    for (color_theme, pref) in [
+        (ColorThemeId::StudioStone, ThemePreference::Light),
+        (ColorThemeId::StudioStone, ThemePreference::Dark),
+        (ColorThemeId::NordicFjord, ThemePreference::Light),
+        (ColorThemeId::GraphiteCobalt, ThemePreference::Dark),
+    ] {
+        cx.update(|cx| {
+            state.update(cx, |state, cx| {
+                state.set_color_theme(color_theme, cx);
+                state.set_theme(pref, cx);
+            });
+        });
+        render(cx, window);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let theme = state.read(cx).mono_theme();
+            assert_eq!(
+                theme.meter_palette(MeterPaletteChoice::Monochrome).bg,
+                theme.bg
+            );
+            assert_eq!(
+                theme.meter_palette(MeterPaletteChoice::Classic).bg,
+                theme.bg
+            );
+            if pref == ThemePreference::Light {
+                assert_eq!(theme.bg, gpui_kit::rgb(0xff_ff_ff).into());
+            }
+
+            let quads = painted_quads(window);
+            let expected_bg: gpui_kit::Background = theme.bg.into();
+            let scale = window.scale_factor();
+            for id in [
+                "library-plugin-root".to_owned(),
+                chat_block_id.clone(),
+                peak_block_id.clone(),
+                format!("chat-tab-pane-{chat_tab}"),
+                "chat-header".to_owned(),
+                format!("peak-meter-{peak_tab}"),
+            ] {
+                let bounds = window.find(id.clone()).bounds().scale(scale);
+                assert!(
+                    quads
+                        .iter()
+                        .any(|quad| quad.bounds == bounds && quad.background == expected_bg),
+                    "{id} did not paint unified theme.bg in {color_theme:?}/{pref:?}"
+                );
+            }
         })
         .unwrap();
     }

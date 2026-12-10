@@ -485,3 +485,17 @@ fn cover_cache_reads_legacy_16_hex_meta_and_ignores_short_hash_hints() {
     // short hint reaches TagLib extraction rather than silently cloning Track 9's bytes.
     assert!(short_hit_err.is_err());
 }
+
+#[test]
+fn cache_extracts_primary_cover_with_the_injected_taglib() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("source.flac");
+    let taglib = Arc::new(crate::taglib_exec::tests::RecordingTaglib::default());
+    let cache = CoverCache::with_taglib(dir.path().join("covers"), taglib.clone());
+
+    let art = cache.get_cover(1, &path, 100, 10).unwrap().unwrap();
+    assert_eq!(art.bytes, [1, 2, 3]);
+    assert_eq!(art.mime, "image/png");
+    assert_eq!(art.version, cover_hash(&art.bytes));
+    assert_eq!(*taglib.cover_calls.lock().unwrap(), [path]);
+}

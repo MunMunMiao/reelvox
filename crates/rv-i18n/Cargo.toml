@@ -2,6 +2,7 @@
 name = "rv-i18n"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 rust-version.workspace = true
 description = "Compile-time message catalogs and native menu copy."

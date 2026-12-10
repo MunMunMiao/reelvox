@@ -12,9 +12,9 @@
 mod build_script;
 
 mod agent;
+mod canvas;
 mod chat_usage;
 mod columns;
-mod dock_tree;
 mod edit;
 mod events;
 pub mod hash;
@@ -29,8 +29,11 @@ mod media;
 mod menu_action;
 mod model_reasoning;
 pub mod net;
+mod playback_clock;
 mod rpc;
+mod selection;
 mod settings;
+mod table_math;
 mod tag_value;
 pub mod telemetry;
 mod time;
@@ -39,9 +42,9 @@ mod wire;
 mod workspace;
 
 pub use agent::*;
+pub use canvas::*;
 pub use chat_usage::*;
 pub use columns::*;
-pub use dock_tree::*;
 pub use edit::*;
 pub use events::*;
 pub use health::*;
@@ -55,8 +58,11 @@ pub use media::*;
 pub use menu_action::*;
 pub use model_reasoning::*;
 pub use net::is_loopback_host;
+pub use playback_clock::*;
 pub use rpc::*;
+pub use selection::*;
 pub use settings::*;
+pub use table_math::*;
 pub use tag_value::*;
 pub use telemetry::*;
 pub use time::now_iso;
@@ -101,6 +107,30 @@ mod contract_tests {
         let patch: SettingsPatch = serde_json::from_value(json!({"theme": null})).unwrap();
         assert_eq!(patch.theme, Some(None));
         assert_eq!(serde_json::to_value(patch).unwrap(), json!({"theme": null}));
+        let color_patch: SettingsPatch =
+            serde_json::from_value(json!({"colorTheme": null})).unwrap();
+        assert_eq!(color_patch.color_theme, Some(None));
+        assert_eq!(
+            serde_json::to_value(color_patch).unwrap(),
+            json!({"colorTheme": null})
+        );
+        let color_set: SettingsPatch =
+            serde_json::from_value(json!({"colorTheme": "phosphor-jade"})).unwrap();
+        assert_eq!(
+            color_set.color_theme,
+            Some(Some(ColorThemeId::PhosphorJade))
+        );
+        let font_patch: SettingsPatch =
+            serde_json::from_value(json!({"uiFontSize": null})).unwrap();
+        assert_eq!(font_patch.ui_font_size, Some(None));
+        assert_eq!(
+            serde_json::to_value(font_patch).unwrap(),
+            json!({"uiFontSize": null})
+        );
+        let font_set: SettingsPatch =
+            serde_json::from_value(json!({"uiFontSize": "extra-large"})).unwrap();
+        assert_eq!(font_set.ui_font_size, Some(Some(UiFontSize::ExtraLarge)));
+        assert!(font_set.color_theme.is_none());
         assert!(accepts::<UpdateMcpServerInput>(
             json!({"id":1,"clientId":null})
         ));
@@ -118,12 +148,32 @@ mod contract_tests {
         for (input, valid) in parse_cases {
             assert_eq!(accepts::<PlaybackSettings>(input), valid);
         }
-        assert!(accepts::<DockZone>(
-            json!({"open":false,"size":300,"root":null,"activeGroupId":null})
-        ));
-        assert!(!accepts::<DockZone>(
-            json!({"open":false,"size":300,"activeGroupId":null})
-        ));
+        assert!(accepts::<CanvasItem>(json!({
+            "type": "block",
+            "id": "b1",
+            "tabId": "t1",
+            "rect": {"col": 0, "row": 0, "colSpan": 8, "rowSpan": 6}
+        })));
+        assert!(!accepts::<CanvasItem>(json!({
+            "type": "block",
+            "id": "b1",
+            "rect": {"col": 0, "row": 0, "colSpan": 8, "rowSpan": 6}
+        })));
+        assert!(accepts::<OpenToolWindowInput>(json!({
+            "windowId": "win-1",
+            "tabId": "t-1",
+            "title": "Inspector"
+        })));
+        assert!(!accepts::<OpenToolWindowInput>(json!({
+            "windowId": "win-1",
+            "tabId": "t-1",
+            "title": "Inspector",
+            "bounds": null
+        })));
+        assert!(accepts::<BackendEvent>(json!({
+            "topic": "transcode:queueChanged",
+            "payload": {}
+        })));
         assert!(accepts::<AgentStreamWireEvent>(
             json!({"kind":"end","streamId":"x","error":null})
         ));
@@ -174,8 +224,14 @@ mod contract_tests {
             let back: RpcErrorCode = serde_json::from_str(&json).unwrap();
             assert_eq!(back, code);
         }
-        assert_eq!(BackendEventTopic::ALL.len(), 10);
-        assert_eq!(MenuAction::ALL.len(), 72);
+        assert_eq!(BackendEventTopic::ALL.len(), 11);
+        for topic in BackendEventTopic::ALL {
+            let json = serde_json::to_string(&topic).unwrap();
+            assert_eq!(json, format!("\"{}\"", topic.as_str()));
+            let back: BackendEventTopic = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, topic);
+        }
+        assert_eq!(MenuAction::ALL.len(), 70);
         assert_eq!(
             current_platform().as_str(),
             std::env::consts::OS
@@ -199,19 +255,41 @@ mod contract_tests {
             json["locale"], "en-US",
             "settings fields stay at the top level"
         );
+        assert_eq!(json["colorTheme"], "studio-stone");
+        assert_eq!(json["uiFontSize"], "default");
         assert_eq!(
             serde_json::from_value::<AppSettings>(json.clone()).unwrap(),
             snapshot.settings,
             "an older reader ignores the revision"
+        );
+        let mut missing_color_theme = json.clone();
+        missing_color_theme
+            .as_object_mut()
+            .unwrap()
+            .remove("colorTheme");
+        assert!(
+            !accepts::<AppSettings>(missing_color_theme),
+            "AppSettings.colorTheme is required without serde default shim"
+        );
+        let mut missing_ui_font_size = json.clone();
+        missing_ui_font_size
+            .as_object_mut()
+            .unwrap()
+            .remove("uiFontSize");
+        let without_font: AppSettings = serde_json::from_value(missing_ui_font_size).unwrap();
+        assert_eq!(
+            without_font.ui_font_size,
+            UiFontSize::Default,
+            "snapshots written before uiFontSize deserialize to the 16px baseline"
         );
         assert_eq!(
             serde_json::from_value::<SettingsSnapshot>(json).unwrap(),
             snapshot
         );
         let legacy: SettingsChangedPayload =
-            serde_json::from_value(serde_json::json!({ "keys": ["theme"] })).unwrap();
+            serde_json::from_value(serde_json::json!({ "keys": ["theme", "colorTheme"] })).unwrap();
         assert_eq!(legacy.revision, 0);
-        assert_eq!(legacy.keys, [SettingsKey::Theme]);
+        assert_eq!(legacy.keys, [SettingsKey::Theme, SettingsKey::ColorTheme]);
     }
 
     #[test]
@@ -226,6 +304,38 @@ mod contract_tests {
         let legacy: AppSettings = serde_json::from_value(json).unwrap();
         assert!(!legacy.library.auto_size_columns);
         assert_eq!(legacy.library.columns, settings.library.columns);
+
+        let mixed: LibrarySettings = serde_json::from_value(serde_json::json!({
+            "columns": ["cover", "title", "health", "duration"],
+            "columnWidths": {},
+        }))
+        .unwrap();
+        assert_eq!(
+            mixed.columns,
+            vec![ColumnId::Cover, ColumnId::Title, ColumnId::Duration]
+        );
+
+        let health_only: LibrarySettings = serde_json::from_value(serde_json::json!({
+            "columns": ["health"],
+            "columnWidths": {},
+        }))
+        .unwrap();
+        assert_eq!(health_only.columns, CORE_COLUMN_IDS.to_vec());
+
+        let explicit_empty: LibrarySettings = serde_json::from_value(serde_json::json!({
+            "columns": [],
+            "columnWidths": {},
+        }))
+        .unwrap();
+        assert!(explicit_empty.columns.is_empty());
+
+        assert!(
+            serde_json::from_value::<LibrarySettings>(serde_json::json!({
+                "columns": ["bogus"],
+                "columnWidths": {},
+            }))
+            .is_err()
+        );
     }
 
     #[test]
@@ -233,19 +343,27 @@ mod contract_tests {
         let settings = AppSettings::default();
         assert!(settings.library.auto_size_columns);
         assert_eq!(settings.locale, Locale::EnUs);
+        assert_eq!(settings.color_theme, ColorThemeId::StudioStone);
+        assert_eq!(settings.ui_font_size, UiFontSize::Default);
         assert!((settings.playback.volume - 1.0).abs() < f64::EPSILON);
         assert!(settings.playback.transcode_fallback);
         assert_eq!(settings.playback.cache_limit_bytes, Some(512 * 1024 * 1024));
         assert_eq!(settings.library.columns, CORE_COLUMN_IDS.to_vec());
         let workspace = settings.workspace;
-        assert!(!workspace.docks.left.open);
-        assert_eq!(workspace.docks.left.size, 300);
-        assert!(workspace.docks.right.open);
-        assert_eq!(workspace.docks.right.size, 360);
-        assert!(!workspace.docks.bottom.open);
-        assert_eq!(workspace.docks.bottom.size, 240);
-
-        assert!(workspace.docks.tab_ids().is_empty());
+        assert_eq!(
+            workspace,
+            WorkspaceState::from_preset(LayoutPresetId::ClassicWorkbench)
+        );
+        assert_eq!(workspace.resize_mode, CanvasResizeMode::FollowNoOverflow);
+        assert!(workspace.fixed_canvas_size.is_none());
+        assert_eq!(workspace.items.len(), 3);
+        assert_eq!(workspace.tabs.len(), 4);
+        assert!(workspace.validate().is_ok());
+        assert!(is_rpc_method("windows.openToolWindow"));
+        assert!(is_rpc_method("windows.closeToolWindow"));
+        assert!(!is_rpc_method("windows.openPopout"));
+        assert!(!is_rpc_method("windows.dockBack"));
+        assert!(!is_rpc_method("windows.closePopout"));
         assert!(is_rtl_locale(Locale::Ar));
         assert!(!is_rtl_locale(Locale::EnUs));
         assert_eq!(Locale::from_code("zh-Hant-HK"), Some(Locale::ZhHantHk));
@@ -319,5 +437,73 @@ mod contract_tests {
         let set: UpdateMcpServerInput =
             serde_json::from_value(serde_json::json!({"id": 4, "clientId": "desktop"})).unwrap();
         assert_eq!(set.client_id, Some(Some("desktop".to_owned())));
+    }
+
+    #[test]
+    fn color_theme_ids_and_settings_keys_round_trip() {
+        let cases = [
+            (ColorThemeId::StudioStone, "studio-stone"),
+            (ColorThemeId::MineralSlate, "mineral-slate"),
+            (ColorThemeId::GraphiteCobalt, "graphite-cobalt"),
+            (ColorThemeId::VinylGold, "vinyl-gold"),
+            (ColorThemeId::PhosphorJade, "phosphor-jade"),
+            (ColorThemeId::NordicFjord, "nordic-fjord"),
+            (ColorThemeId::TokyoViolet, "tokyo-violet"),
+            (ColorThemeId::SakuraRose, "sakura-rose"),
+            (ColorThemeId::KyotoMatcha, "kyoto-matcha"),
+            (ColorThemeId::ObsidianMono, "obsidian-mono"),
+        ];
+        assert_eq!(ColorThemeId::default(), ColorThemeId::StudioStone);
+        assert_eq!(ColorThemeId::ALL.len(), cases.len());
+        for (theme, wire) in cases {
+            assert_eq!(theme.as_str(), wire);
+            assert_eq!(theme.to_string(), wire);
+            let json = serde_json::to_string(&theme).unwrap();
+            assert_eq!(json, format!("\"{wire}\""));
+            let back: ColorThemeId = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, theme);
+        }
+
+        let font_cases = [
+            (UiFontSize::Compact, "compact", 14.0, 0.875),
+            (UiFontSize::Default, "default", 16.0, 1.0),
+            (UiFontSize::Large, "large", 18.0, 1.125),
+            (UiFontSize::ExtraLarge, "extra-large", 20.0, 1.25),
+        ];
+        assert_eq!(UiFontSize::default(), UiFontSize::Default);
+        assert_eq!(UiFontSize::Default.rem_size_px(), REM_BASE_PX);
+        let fonts: Vec<UiFontSize> = font_cases.iter().map(|(size, ..)| *size).collect();
+        assert_eq!(UiFontSize::ALL.as_slice(), fonts.as_slice());
+        for (size, wire, px, scale) in font_cases {
+            assert_eq!(size.as_str(), wire);
+            assert_eq!(size.to_string(), wire);
+            assert_eq!(size.rem_size_px(), px);
+            assert_eq!(size.scale(), scale);
+            let json = serde_json::to_string(&size).unwrap();
+            assert_eq!(json, format!("\"{wire}\""));
+            let back: UiFontSize = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, size);
+        }
+        assert!(serde_json::from_str::<UiFontSize>("\"huge\"").is_err());
+
+        let key_cases = [
+            (SettingsKey::Locale, "locale"),
+            (SettingsKey::Theme, "theme"),
+            (SettingsKey::ColorTheme, "colorTheme"),
+            (SettingsKey::UiFontSize, "uiFontSize"),
+            (SettingsKey::Library, "library"),
+            (SettingsKey::Playback, "playback"),
+            (SettingsKey::Startup, "startup"),
+            (SettingsKey::Diagnostics, "diagnostics"),
+            (SettingsKey::Workspace, "workspace"),
+        ];
+        let keys: Vec<SettingsKey> = key_cases.iter().map(|(key, _)| *key).collect();
+        assert_eq!(SettingsKey::ALL.as_slice(), keys.as_slice());
+        for (key, wire) in key_cases {
+            let json = serde_json::to_string(&key).unwrap();
+            assert_eq!(json, format!("\"{wire}\""));
+            let back: SettingsKey = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, key);
+        }
     }
 }

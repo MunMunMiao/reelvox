@@ -3,7 +3,7 @@
 //! Index the shell preferences alongside entries supplied by plugins.
 
 use crate::state::SettingsTab;
-use rv_core::LibraryRootRow;
+use rv_core::{ColorThemeId, LibraryRootRow};
 use rv_i18n::t;
 use rv_plugin_api::SettingsSearchContribution;
 
@@ -63,22 +63,55 @@ fn entry(
 /// Built-in entries for the active locale, including the rows the GPUI shell adds.
 pub(super) fn builtin_settings_search_entries(locale: rv_core::Locale) -> Vec<SettingsSearchEntry> {
     let text = |key: &str| t(locale, key).to_owned();
-    vec![
+    let mut entries = vec![
         entry(
             "general",
             SettingsTab::General,
             "general",
             text("settings.section.general"),
             text("settings.general.description"),
-            &["appearance", "language", "restore workspace"],
+            &["language", "restore workspace"],
+        ),
+        entry(
+            "appearance",
+            SettingsTab::Appearance,
+            "appearance",
+            text("settings.section.appearance"),
+            text("settings.appearance.description"),
+            &["appearance", "theme", "color", "dark", "light", "system"],
         ),
         entry(
             "theme",
-            SettingsTab::General,
+            SettingsTab::Appearance,
             "theme",
             text("settings.general.appearance"),
             text("settings.general.appearanceHint"),
-            &["theme", "dark", "light", "system"],
+            &["theme", "appearance", "dark", "light", "system"],
+        ),
+        entry(
+            "font-size",
+            SettingsTab::Appearance,
+            "font-size",
+            text("settings.appearance.fontSize"),
+            text("settings.appearance.fontSizeHint"),
+            &[
+                "font-size",
+                "font size",
+                "compact",
+                "default",
+                "large",
+                "extra large",
+                "extra-large",
+                "typography",
+            ],
+        ),
+        entry(
+            "color-themes",
+            SettingsTab::Appearance,
+            "color-themes",
+            text("settings.appearance.themesGroup"),
+            text("settings.appearance.themesHint"),
+            &["color themes", "palette", "themes"],
         ),
         entry(
             "language",
@@ -219,7 +252,7 @@ pub(super) fn builtin_settings_search_entries(locale: rv_core::Locale) -> Vec<Se
             &[
                 "license",
                 "open source",
-                "CC0",
+                "MIT",
                 "MPL",
                 "LGPL",
                 "utfcpp",
@@ -227,7 +260,47 @@ pub(super) fn builtin_settings_search_entries(locale: rv_core::Locale) -> Vec<Se
                 "lame",
             ],
         ),
-    ]
+    ];
+    if let Some(font) = entries.iter_mut().find(|entry| entry.id == "font-size") {
+        for key in [
+            "settings.appearance.fontSize.compact",
+            "settings.appearance.fontSize.default",
+            "settings.appearance.fontSize.large",
+            "settings.appearance.fontSize.extraLarge",
+        ] {
+            let localized = text(key);
+            let english = t(rv_core::Locale::EnUs, key).to_owned();
+            if !font
+                .keywords
+                .iter()
+                .any(|word| word.eq_ignore_ascii_case(&localized))
+            {
+                font.keywords.push(localized);
+            }
+            if !font
+                .keywords
+                .iter()
+                .any(|word| word.eq_ignore_ascii_case(&english))
+            {
+                font.keywords.push(english);
+            }
+        }
+    }
+    for id in ColorThemeId::ALL {
+        let key = id.as_str();
+        let name_key = format!("settings.theme.{key}.name");
+        let desc_key = format!("settings.theme.{key}.desc");
+        let english_name = t(rv_core::Locale::EnUs, &name_key);
+        entries.push(entry(
+            &format!("color-theme-{key}"),
+            SettingsTab::Appearance,
+            &format!("color-theme-{key}"),
+            text(&name_key),
+            text(&desc_key),
+            &[key, english_name, "theme", "color"],
+        ));
+    }
+    entries
 }
 
 pub(super) fn plugin_search_entry(

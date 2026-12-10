@@ -1,6 +1,9 @@
 {
   "$schema": "https://inlang.com/schema/inlang-message-format",
   "lyrics.name": "歌詞",
+  "lyrics.live.name": "即時歌詞",
+  "lyrics.live.open": "開啟即時歌詞",
+  "lyrics.track.name": "歌詞檢視／編輯",
   "lyrics.command.open": "開啟歌詞",
   "lyrics.menu.view": "檢視歌詞",
   "lyrics.menu.edit": "編輯歌詞",
@@ -24,6 +27,7 @@
   "lyrics.empty.noTrackDesc": "開始播放即可跟隨顯示歌詞，或在曲庫中右鍵單曲檢視或編輯歌詞。",
   "lyrics.empty.noLyricsTitle": "暫無歌詞",
   "lyrics.empty.noLyricsDesc": "可立即輸入有軸或無軸歌詞，或匯入已有的 .lrc 檔案。",
+  "lyrics.live.noLyricsDesc": "目前曲目暫無歌詞，可開啟單曲歌詞編輯器輸入或匯入歌詞。",
   "lyrics.empty.startEdit": "開始編輯歌詞",
   "lyrics.empty.importLrc": "匯入 .lrc",
   "lyrics.editor.kindSynced": "有時間軸",

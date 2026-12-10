@@ -1,7 +1,6 @@
 //! Collapsible thinking trace and read-only tool rows.
 
 use rv_ui_kit::theme::metrics;
-use std::time::Duration;
 
 use gpui_kit::base::{LogicalStyledExt, TestSupportExt, TestTextExt};
 use gpui_kit::component::shimmer::ShimmerText;
@@ -11,7 +10,7 @@ use gpui_kit::{
     StyleRefinement, div,
 };
 
-use rv_ui_kit::components::{Disclosure, DisclosureChevron};
+use rv_ui_kit::components::{Disclosure, DisclosureChevron, SurfaceCard};
 
 use super::ChatView;
 use super::message_parts::{ActivityItem, ActivityKind, ToolCallState, ToolStatus, trace_summary};
@@ -41,16 +40,17 @@ pub(crate) fn render_activity(
             })
         )
     });
-    let visible: Vec<&ActivityItem> = items
+    let visible: Vec<ActivityItem> = items
         .iter()
         .filter(|item| match &item.kind {
             ActivityKind::Thinking { content, redacted } => !content.trim().is_empty() || *redacted,
             ActivityKind::Tool(_) | ActivityKind::Snapshot { .. } => true,
         })
+        .cloned()
         .collect();
     let thinking_count = visible
         .iter()
-        .filter(|item| matches!(item.kind, ActivityKind::Thinking { .. }))
+        .filter(|item| matches!(&item.kind, ActivityKind::Thinking { .. }))
         .count();
     let tool_count = visible
         .iter()
@@ -102,7 +102,7 @@ pub(crate) fn render_activity(
                     .bg(theme.fg_2)
                     .with_animation(
                         SharedString::from(format!("trace-pulse-{trace_key}")),
-                        Animation::new(Duration::from_millis(1400)).repeat(),
+                        Animation::new(rv_ui_kit::motion::dur_pulse()).repeat(),
                         |this, delta| {
                             let wave = 1.0 - (delta * 2.0 - 1.0).abs();
                             this.opacity(0.35 + wave * 0.65)
@@ -127,6 +127,7 @@ pub(crate) fn render_activity(
                 .aria_label(summary.clone())
                 .child(
                     ShimmerText::new(summary.clone())
+                        .duration(rv_ui_kit::motion::dur_shimmer())
                         .text_size(metrics::FONT_SIZE_SM)
                         .text_color(summary_color),
                 )
@@ -142,6 +143,8 @@ pub(crate) fn render_activity(
                 .into_any_element()
         });
     let view = pane_entity.clone();
+    let body_entity = pane_entity.clone();
+    let body_id = format!("thinking-trace-body-{trace_key}");
     Disclosure::new(card_id, toggle_id, theme)
         .open(open)
         .chevron(DisclosureChevron::Trailing)
@@ -154,14 +157,13 @@ pub(crate) fn render_activity(
                 pane.toggle_trace(&message_id, &group_id, cx);
             });
         })
-        .when(open, |this| {
-            let mut body = div()
-                .mt(metrics::SPACE_6)
+        .content_fn(move |_, cx| {
+            let pane = body_entity.read(cx);
+            let mut body = SurfaceCard::code(theme)
+                .id(body_id)
                 .rounded(metrics::RADIUS_MD)
-                .border_1()
-                .border_color(theme.border)
+                .mt(metrics::SPACE_6)
                 .p(metrics::SPACE_14)
-                .bg(theme.surface_code)
                 .flex()
                 .flex_col()
                 .gap_2();
@@ -170,10 +172,10 @@ pub(crate) fn render_activity(
                     div()
                         .id(("chat-trace-step", index))
                         .test_support()
-                        .child(render_activity_item(pane_entity, pane, item, cx)),
+                        .child(render_activity_item(&body_entity, pane, &item, cx)),
                 );
             }
-            this.content(body)
+            body.into_any_element()
         })
         .into_any_element()
 }

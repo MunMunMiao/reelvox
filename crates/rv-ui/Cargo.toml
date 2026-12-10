@@ -2,6 +2,7 @@
 name = "rv-ui"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 rust-version.workspace = true
 description = "GPUI desktop workbench shell and UI panes."
@@ -16,9 +17,9 @@ path = "src/main.rs"
 
 [features]
 default = ["gpui-fast"]
-gpui-fast = ["gpui-kit/gpui-fast"]
+gpui-fast = ["gpui-kit/gpui-fast", "rv-ui-kit/gpui-fast"]
 devtools = ["dep:gpui-devtools", "gpui-kit/inspector", "gpui-kit/profiler"]
-test-support = ["gpui-kit/test-support", "rv-app/test-support", "rv-ui-kit/test-support", "rv-plugin-chat/test-support", "rv-plugin-cover-viewer/test-support", "rv-plugin-lyrics/test-support", "rv-plugin-oscilloscope/test-support", "rv-plugin-peak-meter/test-support", "rv-plugin-properties/test-support", "rv-plugin-spectrogram/test-support", "rv-plugin-spectrum/test-support", "rv-plugin-transcode/test-support", "dep:tempfile"]
+test-support = ["gpui-kit/test-support", "rv-app/test-support", "rv-ui-kit/test-support", "rv-plugin-chat/test-support", "rv-plugin-cover-viewer/test-support", "rv-plugin-library/test-support", "rv-plugin-lyrics/test-support", "rv-plugin-oscilloscope/test-support", "rv-plugin-peak-meter/test-support", "rv-plugin-player/test-support", "rv-plugin-properties/test-support", "rv-plugin-spectrogram/test-support", "rv-plugin-spectrum/test-support", "rv-plugin-transcode/test-support", "dep:tempfile"]
 
 [[test]]
 name = "plugins"
@@ -42,6 +43,8 @@ rv-i18n.workspace = true
 rv-ui-kit.workspace = true
 rv-plugin-api.workspace = true
 rv-plugin-chat.workspace = true
+rv-plugin-library.workspace = true
+rv-plugin-player.workspace = true
 rv-plugin-cover-viewer.workspace = true
 rv-plugin-lyrics.workspace = true
 rv-plugin-oscilloscope.workspace = true

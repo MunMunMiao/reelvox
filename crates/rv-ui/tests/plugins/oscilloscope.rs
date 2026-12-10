@@ -2,7 +2,7 @@ use gpui_kit::test::TestWindowExt;
 use gpui_kit::{AnyWindowHandle, AppContext, Entity, SharedString, TestAppContext, px, size};
 use rv_audio::analysis::ChannelMode;
 use rv_audio::{PlayerStateSnapshot, PlayerStatus, TapPoint};
-use rv_core::DockZoneId;
+use rv_core::{CanvasItem, GridRect, WorkspaceState};
 use rv_i18n::Locale;
 use rv_plugin_api::realtime::STARTUP_PUMP_FRAMES;
 use rv_plugin_api::{decode_state, encode_state};
@@ -10,10 +10,12 @@ use rv_plugin_oscilloscope::test_support::{
     OscilloscopeState, OscilloscopeView, ScopeLineWidth, ScopeViewMode,
 };
 use rv_ui::WorkbenchState;
-use rv_ui::test_support::{Boot, boot, open_pane, painted_under, render, run_tool_command};
+use rv_ui::actions::OpenPlugin;
+use rv_ui::test_support::{Boot, boot, open_pane, painted_under, render};
 use rv_ui::ui_tree_audit::{assert_no_unexpected_text_overlap, assert_within_viewport};
 
 const PLUGIN: &str = "oscilloscope";
+const LIVE_RUN_ID: &str = "live";
 const SAMPLE_RATE: u32 = 48_000;
 
 fn tab_ids(cx: &mut TestAppContext, state: &Entity<WorkbenchState>) -> Vec<String> {
@@ -30,16 +32,15 @@ fn tab_ids(cx: &mut TestAppContext, state: &Entity<WorkbenchState>) -> Vec<Strin
 }
 
 fn open_default_tab(cx: &mut TestAppContext, state: &Entity<WorkbenchState>) -> String {
-    let before = tab_ids(cx, state);
     cx.update(|cx| {
         state.update(cx, |state, cx| {
-            run_tool_command(state, PLUGIN, "open", Vec::new(), cx);
+            state.launch_default_entry(PLUGIN, None, cx);
         });
     });
-    tab_ids(cx, state)
-        .into_iter()
-        .find(|id| !before.contains(id))
-        .expect("a new oscilloscope tab")
+    cx.run_until_parked();
+    let tabs = tab_ids(cx, state);
+    assert_eq!(tabs.len(), 1, "oscilloscope singleton tab");
+    tabs.into_iter().next().expect("oscilloscope tab")
 }
 
 fn open_state_tab(
@@ -49,7 +50,14 @@ fn open_state_tab(
 ) -> String {
     cx.update(|cx| {
         state.update(cx, |state, cx| {
-            state.open_plugin_tab(PLUGIN, DockZoneId::Bottom, None, encode_state(scope), cx)
+            let tab_id = state
+                .add_canvas_block(PLUGIN, cx)
+                .expect("mount oscilloscope canvas block");
+            let mut ws = state.workspace().clone();
+            ws.tabs.get_mut(&tab_id).expect("oscilloscope tab").state = encode_state(scope);
+            state.apply_synced_workspace(ws, "test", cx);
+            state.set_editing_layout(false, cx);
+            tab_id
         })
     })
 }
@@ -91,15 +99,15 @@ fn choose(
 ) {
     ensure_config_open(cx, window, tab);
     cx.update_window(window, |_, window, cx| {
-        window.click(
-            SharedString::from(format!("oscilloscope-{tab}-sel-{trigger}")),
-            cx,
-        );
-        window.render_frame(cx);
-        window.click(
-            SharedString::from(format!("oscilloscope-{tab}-opt-{option}")),
-            cx,
-        );
+        let opt_id = SharedString::from(format!("oscilloscope-{tab}-opt-{option}"));
+        if window.try_find(opt_id.clone()).is_none() {
+            window.click(
+                SharedString::from(format!("oscilloscope-{tab}-sel-{trigger}")),
+                cx,
+            );
+            window.render_frame(cx);
+        }
+        window.click(opt_id, cx);
         window.render_frame(cx);
     })
     .expect("workbench");
@@ -127,29 +135,162 @@ fn reset_to_defaults(cx: &mut TestAppContext, window: AnyWindowHandle, tab: &str
 }
 
 #[gpui_kit::test]
-fn opens_overlay_and_xy_tabs_side_by_side_independently(cx: &mut TestAppContext) {
+fn oscilloscope_is_a_singleton_hides_from_add_menu_and_focuses_on_reopen(cx: &mut TestAppContext) {
+    let module = rv_plugin_oscilloscope::module();
+    assert!(module.settings_pages().is_empty());
+    assert_eq!(module.entries().len(), 1);
+    assert!(module.entries()[0].manifest().menu_items.is_empty());
+
     let boot: Boot = boot(cx);
-    let first = open_default_tab(cx, &boot.state);
-    let (window, first_pane) = open_pane::<OscilloscopeView>(cx, &boot.state, &first);
+    cx.update_window(boot.window, |_, window, cx| {
+        window.render_frame(cx);
+        boot.state
+            .update(cx, |state, cx| state.set_editing_layout(true, cx));
+        window.render_frame(cx);
+        window.click("titlebar-add-block", cx);
+        window.render_frame(cx);
+        assert!(window.find("palette-add-oscilloscope").visible());
+        window.press("escape", cx);
+    })
+    .expect("workbench");
+
+    let tab = open_default_tab(cx, &boot.state);
+    cx.read(|cx| {
+        assert_eq!(
+            boot.state.read(cx).workspace().tabs[&tab].run_id,
+            LIVE_RUN_ID
+        );
+    });
+    let (window, pane) = open_pane::<OscilloscopeView>(cx, &boot.state, &tab);
     render(cx, window);
-    assert_eq!(snapshot(cx, &first_pane).view_mode, ScopeViewMode::Overlay);
+    assert_eq!(snapshot(cx, &pane).view_mode, ScopeViewMode::Overlay);
 
-    choose(cx, window, &first, "view", "view-xyvector");
-    assert_eq!(snapshot(cx, &first_pane).view_mode, ScopeViewMode::XyVector);
+    choose(cx, window, &tab, "view", "view-xyvector");
+    assert_eq!(snapshot(cx, &pane).view_mode, ScopeViewMode::XyVector);
 
-    let second = open_default_tab(cx, &boot.state);
-    let (second_window, second_pane) = open_pane::<OscilloscopeView>(cx, &boot.state, &second);
-    render(cx, second_window);
-    assert_eq!(snapshot(cx, &second_pane).view_mode, ScopeViewMode::Overlay);
+    cx.update_window(boot.window, |_, window, cx| {
+        window.render_frame(cx);
+        if !boot.state.read(cx).is_editing_layout() {
+            boot.state
+                .update(cx, |state, cx| state.set_editing_layout(true, cx));
+            window.render_frame(cx);
+        }
+        window.click("titlebar-add-block", cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("palette-add-oscilloscope").is_none(),
+            "running singleton must hide from + Add Block palette"
+        );
+        window.press("escape", cx);
 
-    // The first tab keeps its own X-Y configuration and the second stays at the defaults.
-    assert_eq!(snapshot(cx, &first_pane).view_mode, ScopeViewMode::XyVector);
-    let persisted: OscilloscopeState =
-        cx.read(|cx| decode_state(&boot.state.read(cx).workspace().tabs[&first].state));
-    assert_eq!(persisted.view_mode, ScopeViewMode::XyVector);
-    let persisted_second: OscilloscopeState =
-        cx.read(|cx| decode_state(&boot.state.read(cx).workspace().tabs[&second].state));
-    assert_eq!(persisted_second, OscilloscopeState::default());
+        boot.state.update(cx, |state, cx| {
+            let other = state
+                .add_canvas_block("spectrum", cx)
+                .expect("mount spectrum block");
+            let mut ws = state.workspace().clone();
+            let scope_item_rect = ws
+                .items
+                .iter()
+                .find(|item| item.contains_tab(&tab))
+                .expect("oscilloscope item")
+                .rect();
+            ws.items
+                .retain(|item| !item.contains_tab(&tab) && !item.contains_tab(&other));
+            ws.items.push(CanvasItem::Group {
+                id: "scope-spec-group".into(),
+                tab_ids: vec![tab.clone(), other.clone()],
+                active_tab_id: other.clone(),
+                rect: GridRect::new(
+                    scope_item_rect.col,
+                    scope_item_rect.row,
+                    scope_item_rect.col_span.max(20),
+                    scope_item_rect.row_span.max(8),
+                ),
+            });
+            state.apply_synced_workspace(ws, "test", cx);
+            let active = state
+                .workspace()
+                .items
+                .iter()
+                .find(|item| item.contains_tab(&other))
+                .expect("group")
+                .active_tab_id()
+                .to_owned();
+            assert_eq!(active, other);
+        });
+    })
+    .expect("workbench");
+    cx.run_until_parked();
+    let other = cx.read(|cx| {
+        boot.state
+            .read(cx)
+            .workspace()
+            .tabs
+            .values()
+            .find(|t| t.plugin == "spectrum")
+            .expect("spectrum tab")
+            .id
+            .clone()
+    });
+
+    cx.update_window(boot.window, |_, window, cx| {
+        window.dispatch_action(
+            Box::new(OpenPlugin {
+                plugin: PLUGIN.into(),
+            }),
+            cx,
+        );
+    })
+    .expect("workbench");
+    cx.run_until_parked();
+    assert_eq!(tab_ids(cx, &boot.state), vec![tab.clone()]);
+    cx.read(|cx| {
+        let ws: &WorkspaceState = boot.state.read(cx).workspace();
+        let active = ws
+            .items
+            .iter()
+            .find(|item| item.contains_tab(&tab))
+            .map(|item| item.active_tab_id());
+        assert_eq!(active, Some(tab.as_str()));
+        let persisted: OscilloscopeState = decode_state(&ws.tabs[&tab].state);
+        assert_eq!(persisted.view_mode, ScopeViewMode::XyVector);
+    });
+
+    cx.update(|cx| {
+        boot.state
+            .update(cx, |state, cx| state.activate_canvas_tab(&other, cx));
+        boot.state
+            .update(cx, |state, cx| state.launch_default_entry(PLUGIN, None, cx));
+    });
+    cx.run_until_parked();
+    assert_eq!(tab_ids(cx, &boot.state), vec![tab.clone()]);
+    cx.read(|cx| {
+        let active = boot
+            .state
+            .read(cx)
+            .workspace()
+            .items
+            .iter()
+            .find(|item| item.contains_tab(&tab))
+            .map(|item| item.active_tab_id());
+        assert_eq!(active, Some(tab.as_str()));
+    });
+
+    cx.update_window(boot.window, |_, window, cx| {
+        boot.state.update(cx, |state, cx| {
+            state.close_canvas_tabs_by_id(std::slice::from_ref(&tab), cx);
+            state.set_editing_layout(true, cx);
+        });
+        window.render_frame(cx);
+        window.click("titlebar-add-block", cx);
+        window.render_frame(cx);
+        assert!(
+            window.find("palette-add-oscilloscope").visible(),
+            "closed singleton must reappear in + Add Block palette"
+        );
+        window.press("escape", cx);
+    })
+    .expect("workbench");
 }
 
 #[gpui_kit::test]
@@ -211,7 +352,15 @@ fn xy_mode_reports_out_of_phase_correlation_and_handles_mono(cx: &mut TestAppCon
         stereo.push(*value);
         stereo.push(-*value);
     }
-    tap.inject_test_samples(&stereo, 2, SAMPLE_RATE, 1.0, 1, true);
+    tap.inject_test_samples(
+        &stereo,
+        2,
+        SAMPLE_RATE,
+        1.0,
+        1,
+        1,
+        rv_audio::TapStreamState::Active,
+    );
     cx.update(|cx| {
         pane.update(cx, |view, cx| {
             assert!(view.step_for_test(cx), "an active signal keeps animating");
@@ -234,7 +383,15 @@ fn xy_mode_reports_out_of_phase_correlation_and_handles_mono(cx: &mut TestAppCon
     );
 
     // A mono source must stay finite and report one channel.
-    tap.inject_test_samples(&left, 1, SAMPLE_RATE, 1.0, 2, true);
+    tap.inject_test_samples(
+        &left,
+        1,
+        SAMPLE_RATE,
+        1.0,
+        1,
+        2,
+        rv_audio::TapStreamState::Active,
+    );
     cx.update(|cx| {
         pane.update(cx, |view, cx| {
             let _ = view.step_for_test(cx);
@@ -279,7 +436,15 @@ fn oscilloscope_split_six_channel_fits_rtl_and_narrow_pane(cx: &mut TestAppConte
     let canvas = format!("{root}-canvas");
     for (index, locale) in [Locale::EnUs, Locale::Ar].into_iter().enumerate() {
         let generation = 10 + index as u64;
-        tap.inject_test_samples(&samples, 6, SAMPLE_RATE, 1.0, generation, true);
+        tap.inject_test_samples(
+            &samples,
+            6,
+            SAMPLE_RATE,
+            1.0,
+            1,
+            generation,
+            rv_audio::TapStreamState::Active,
+        );
         cx.update(|cx| {
             boot.state
                 .update(cx, |state, cx| state.set_locale(locale, cx));
@@ -346,4 +511,124 @@ fn player_changed_arms_startup_pump_frames_then_settles(cx: &mut TestAppContext)
             );
         });
     });
+}
+
+#[gpui_kit::test]
+fn real_playback_stop_pause_and_next_clear_oscilloscope_trails(cx: &mut TestAppContext) {
+    use super::playback::{seed_wav, transport, wait_for_signal};
+
+    let boot = boot(cx);
+    let dir = tempfile::tempdir().unwrap();
+    let loud = seed_wav(&boot, cx, dir.path(), 1, "Alpha", true);
+    let quiet = seed_wav(&boot, cx, dir.path(), 2, "Bravo", false);
+    let tab = open_default_tab(cx, &boot.state);
+    let (_, pane) = open_pane::<OscilloscopeView>(cx, &boot.state, &tab);
+    let tap = cx.read(|cx| boot.state.read(cx).audio_tap_for_test());
+    let assert_loud = |cx: &mut TestAppContext| {
+        let snapshot = wait_for_signal(cx, &tap, true);
+        cx.update(|cx| {
+            pane.update(cx, |view, cx| {
+                assert!(view.step_for_test(cx));
+                assert!(!view.trails_for_test().is_empty());
+                assert!(view.latest_correlation() > 0.9);
+            })
+        });
+        snapshot.voice_id
+    };
+
+    transport(
+        &boot,
+        cx,
+        |state, cx| state.play_track_at(loud, 0.0, cx),
+        PlayerStatus::Playing,
+        Some(loud),
+    );
+    assert_loud(cx);
+    transport(
+        &boot,
+        cx,
+        WorkbenchState::stop_playback,
+        PlayerStatus::Idle,
+        None,
+    );
+    cx.update(|cx| {
+        pane.update(cx, |view, cx| {
+            // Stop smoothly collapses waveform trails rather than blinking out in one frame.
+            assert!(view.step_for_test(cx));
+            assert!(!view.trails_for_test().is_empty());
+            let settled = (0..60).any(|_| !view.step_for_test(cx));
+            assert!(settled && !view.step_for_test(cx));
+            assert!(view.trails_for_test().is_empty());
+            assert_eq!(view.latest_correlation(), 0.0);
+        })
+    });
+    assert_eq!(tap.stream_state(), rv_audio::TapStreamState::Closed);
+
+    transport(
+        &boot,
+        cx,
+        |state, cx| state.play_track_at(loud, 0.0, cx),
+        PlayerStatus::Playing,
+        Some(loud),
+    );
+    assert_loud(cx);
+    transport(
+        &boot,
+        cx,
+        WorkbenchState::toggle_play_pause,
+        PlayerStatus::Paused,
+        Some(loud),
+    );
+    cx.update(|cx| {
+        pane.update(cx, |view, cx| {
+            // Pause collapses waveform trails with the exact same smooth animation as Stop.
+            assert!(view.step_for_test(cx));
+            assert!(!view.trails_for_test().is_empty());
+            let settled = (0..60).any(|_| !view.step_for_test(cx));
+            assert!(settled && !view.step_for_test(cx));
+            assert!(view.trails_for_test().is_empty());
+            assert_eq!(view.latest_correlation(), 0.0);
+        })
+    });
+    transport(
+        &boot,
+        cx,
+        WorkbenchState::toggle_play_pause,
+        PlayerStatus::Playing,
+        Some(loud),
+    );
+    let voice = assert_loud(cx);
+    transport(
+        &boot,
+        cx,
+        WorkbenchState::play_next,
+        PlayerStatus::Playing,
+        Some(quiet),
+    );
+    assert_ne!(wait_for_signal(cx, &tap, false).voice_id, voice);
+    cx.update(|cx| {
+        pane.update(cx, |view, cx| {
+            assert!(view.step_for_test(cx));
+            // Next pushes the new quiet trace smoothly while retaining previous phosphor trails
+            // instead of wiping the display blank in one frame.
+            assert!(view.trails_for_test().len() >= 2);
+            let latest = view.trails_for_test().last().expect("latest trace");
+            assert!(
+                latest
+                    .channels
+                    .iter()
+                    .flatten()
+                    .all(|sample| sample.abs() < 0.002)
+            );
+            assert_eq!(view.latest_correlation(), 0.0);
+        })
+    });
+    transport(
+        &boot,
+        cx,
+        WorkbenchState::play_previous,
+        PlayerStatus::Playing,
+        Some(loud),
+    );
+    assert_loud(cx);
 }

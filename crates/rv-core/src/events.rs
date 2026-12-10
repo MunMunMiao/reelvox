@@ -96,12 +96,11 @@ pub struct LocateTrackPayload {
     pub worklist_id: Option<i64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct TranscodeQueueChangedPayload {}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "topic", content = "payload")]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "events are short-lived values moved through a broadcast channel; boxing the largest payload would add an allocation per event"
-)]
 pub enum BackendEvent {
     #[serde(rename = "library:changed")]
     LibraryChanged(LibraryChangedPayload),
@@ -123,4 +122,6 @@ pub enum BackendEvent {
     ImageViewerHide(ImageViewerHidePayload),
     #[serde(rename = "windows:locateTrack")]
     WindowsLocateTrack(LocateTrackPayload),
+    #[serde(rename = "transcode:queueChanged")]
+    TranscodeQueueChanged(TranscodeQueueChangedPayload),
 }

@@ -5,8 +5,8 @@ use crate::theme::MonoTheme;
 use crate::theme::metrics;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{
-    Button as BaseButton, LogicalStyledExt, ObservedElement, StyledExt as _, TestSupportExt,
-    TestTextExt,
+    A11yDisabledExt as _, Button as BaseButton, LogicalStyledExt, ObservedElement, StyledExt as _,
+    TestSupportExt, TestTextExt,
 };
 use gpui_kit::component::Icon;
 use gpui_kit::component::menu::PopupMenuItem;
@@ -16,10 +16,11 @@ use gpui_kit::{
     KeyDownEvent, MouseButton, ParentElement, RenderOnce, Role, ScrollHandle, SharedString,
     Stateful, StyleRefinement, Styled, Toggled, Window, canvas, div, px,
 };
+use rv_core::ElevationLevel;
 use std::rc::Rc;
 
 /// Height of a non-interactive section label inside a menu surface.
-const SECTION_LABEL_H: gpui_kit::Pixels = metrics::CONTROL_H_XS;
+const SECTION_LABEL_H: gpui_kit::Rems = metrics::CONTROL_H_XS;
 
 /// Elevated container for menu rows and popovers.
 ///
@@ -36,18 +37,25 @@ pub fn mono_menu_surface(
         .flex()
         .flex_col()
         .gap(metrics::SPACE_2)
-        .p(metrics::SPACE_4)
+        .p(metrics::SPACE_6)
         .bg(theme.bg_elev)
         .border_1()
         .border_color(theme.border_strong)
-        .rounded(px(theme.radius_lg))
-        .shadow(crate::theme::mono_popover_shadow(theme))
+        .rounded(metrics::RADIUS_XL)
+        .shadow(crate::elevation::elevation_shadows(
+            ElevationLevel::Popover,
+            theme,
+        ))
         .occlude()
 }
 
 /// Horizontal hairline separator between menu sections.
 pub fn mono_menu_separator(theme: &MonoTheme) -> Div {
-    div().h(px(1.)).my_1().flex_shrink_0().bg(theme.border)
+    div()
+        .h(px(1.))
+        .my_1()
+        .flex_shrink_0()
+        .bg(theme.divider_subtle)
 }
 
 /// Non-interactive section heading inside a menu surface.
@@ -278,6 +286,8 @@ impl RenderOnce for MonoMenuRow {
         let aria_label = self.aria_label.unwrap_or_else(|| self.label.clone());
         let check_on = self.checked == Some(true);
         let id_for_scroll = SharedString::from(format!("{:?}", self.id));
+        let focus_ring = crate::elevation::focus_ring_shadows(&self.theme, self.theme.bg_elev);
+        let focus_border = self.theme.focus;
 
         let button = MonoButton::bare(self.id)
             .variant(MonoButtonVariant::Subtle)
@@ -293,7 +303,8 @@ impl RenderOnce for MonoMenuRow {
             .items_center()
             .justify_flex_start()
             .gap_2()
-            .rounded(px(self.theme.radius_sm))
+            .rounded(metrics::RADIUS_SM)
+            .focus_visible(move |style| style.border_color(focus_border).shadow(focus_ring.clone()))
             .text_size(metrics::FONT_SIZE_SM)
             .text_color(fg)
             .bg(bg)
@@ -500,7 +511,7 @@ pub fn move_menu_focus(
     cx.stop_propagation();
 }
 
-/// Non-interactive `11px` `fg_3` section heading for `gpui_kit::component::menu::PopupMenu`.
+/// Non-interactive muted section heading for `gpui_kit::component::menu::PopupMenu`.
 pub fn mono_popup_menu_header(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
@@ -515,13 +526,12 @@ pub fn mono_popup_menu_header(
             .cursor_default()
             .flex_1()
             .min_w_0()
-            .h(metrics::CONTROL_H_XS)
             .flex_row_dir(cx)
             .items_center()
             .overflow_hidden()
             .whitespace_nowrap()
             .text_ellipsis()
-            .text_size(metrics::FONT_SIZE_XS)
+            .text_xs()
             .font_weight(gpui_kit::FontWeight::MEDIUM)
             .text_color(theme.fg_3)
             .aria_label(label.clone())
@@ -530,12 +540,15 @@ pub fn mono_popup_menu_header(
     .disabled(true)
 }
 
-/// Compact `PopupMenu` item builder (`12px`, single or two-line, stable ID).
+type TrailingBuilder = Rc<dyn Fn(&mut Window, &mut App) -> AnyElement>;
+
+/// Compact `PopupMenu` item builder (rem-aligned with `PopupMenu`, single or two-line, stable ID).
 ///
 /// Implements `Into<PopupMenuItem>` so callers can pass it directly to `PopupMenu::item(...)`.
 pub struct MonoPopupMenuItem {
     id: ElementId,
     label: SharedString,
+    aria_label: Option<SharedString>,
     subtitle: Option<SharedString>,
     icon: Option<IconName>,
     checked: Option<bool>,
@@ -543,6 +556,7 @@ pub struct MonoPopupMenuItem {
     destructive: bool,
     mono: bool,
     theme: MonoTheme,
+    trailing: Option<TrailingBuilder>,
     action: Option<Box<dyn Action>>,
     on_click: Option<MenuClickHandler>,
 }
@@ -561,6 +575,7 @@ impl MonoPopupMenuItem {
         Self {
             id: id.into(),
             label: label.into(),
+            aria_label: None,
             subtitle: None,
             icon: None,
             checked: None,
@@ -568,9 +583,15 @@ impl MonoPopupMenuItem {
             destructive: false,
             mono: false,
             theme,
+            trailing: None,
             action: None,
             on_click: None,
         }
+    }
+
+    pub fn aria_label(mut self, label: impl Into<SharedString>) -> Self {
+        self.aria_label = Some(label.into());
+        self
     }
 
     pub fn subtitle(mut self, subtitle: impl Into<SharedString>) -> Self {
@@ -603,6 +624,16 @@ impl MonoPopupMenuItem {
         self
     }
 
+    /// Trailing element rendered at the logical end of a single-line menu row
+    /// (for example a count badge, status indicator, or drill-in chevron).
+    pub fn trailing(
+        mut self,
+        builder: impl Fn(&mut Window, &mut App) -> AnyElement + 'static,
+    ) -> Self {
+        self.trailing = Some(Rc::new(builder));
+        self
+    }
+
     pub fn action(mut self, action: Box<dyn Action>) -> Self {
         self.action = Some(action);
         self
@@ -619,12 +650,15 @@ impl MonoPopupMenuItem {
     pub fn into_item(self) -> PopupMenuItem {
         let id = self.id;
         let label = self.label;
+        let effective_aria = self.aria_label.unwrap_or_else(|| label.clone());
+        let inner_aria = effective_aria.clone();
         let subtitle = self.subtitle;
         let checked = self.checked;
         let disabled = self.disabled;
         let destructive = self.destructive;
         let mono = self.mono;
         let theme = self.theme;
+        let trailing = self.trailing;
         let fg = if disabled {
             theme.fg_3
         } else if destructive {
@@ -633,11 +667,11 @@ impl MonoPopupMenuItem {
             theme.fg
         };
 
-        let mut item = PopupMenuItem::element(move |_, cx| {
+        let mut item = PopupMenuItem::element(move |window, cx| {
             let row = div()
                 .id(id.clone())
                 .test_support()
-                .aria_label(label.clone())
+                .aria_label(inner_aria.clone())
                 .when_some(checked, |this, c| this.aria_toggled(Toggled::from(c)))
                 .when(!disabled, |this| this.cursor_pointer())
                 .when(disabled, |this| this.cursor_default())
@@ -648,13 +682,12 @@ impl MonoPopupMenuItem {
                 row.flex()
                     .flex_col()
                     .gap(px(1.))
-                    .py(metrics::SPACE_2)
+                    .py_0p5()
                     .child(
                         div()
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
-                            .text_size(metrics::FONT_SIZE_SM)
                             .text_color(fg)
                             .when(mono, |this| {
                                 this.font_family(crate::theme::mono_font_family(cx))
@@ -666,28 +699,42 @@ impl MonoPopupMenuItem {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
-                            .text_size(metrics::FONT_SIZE_2XS)
+                            .text_xs()
                             .text_color(theme.fg_3)
                             .child(sub.clone().test_text(sub.clone())),
                     )
+                    .a11y_disabled(disabled)
                     .into_any_element()
             } else {
-                row.min_h(metrics::CONTROL_H_MD)
-                    .py(metrics::SPACE_2)
-                    .flex_row_dir(cx)
+                let trailing_el = trailing.as_ref().map(|build| build(window, cx));
+                // Inherit `PopupMenu`'s `rems(1.625)` row height and `.text_sm()` typography
+                // so custom items stay pixel-identical in height and font size to built-in
+                // `PopupMenuItem::Item` and `PopupMenuItem::Submenu` rows at any `rem_size`.
+                row.flex_row_dir(cx)
                     .items_center()
+                    .gap_2()
                     .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .text_size(metrics::FONT_SIZE_SM)
                     .text_color(fg)
                     .when(mono, |this| {
                         this.font_family(crate::theme::mono_font_family(cx))
                     })
-                    .child(label.clone().test_text(label.clone()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(label.clone().test_text(label.clone())),
+                    )
+                    .when_some(trailing_el, |this, el| {
+                        this.child(div().flex_shrink_0().child(el))
+                    })
+                    .a11y_disabled(disabled)
                     .into_any_element()
             }
         })
+        .accessibility_label(effective_aria)
         .disabled(disabled);
 
         if let Some(icon) = self.icon {
@@ -724,7 +771,7 @@ mod tests {
     use crate::theme::apply_theme_to_gpui;
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{Context, Render, TestAppContext, size};
-    use rv_core::{Locale, ThemePreference};
+    use rv_core::{ColorThemeId, Locale, ThemePreference, UiFontSize};
 
     struct MenuRowHarness {
         menu_focus: FocusHandle,
@@ -766,29 +813,26 @@ mod tests {
 
     #[gpui_kit::test]
     fn mono_menu_row_preserves_ids_checkbox_radio_roles_and_arrow_focus(cx: &mut TestAppContext) {
-        let theme = MonoTheme::resolve(ThemePreference::Dark, true);
-        let (window, entity) = cx.update(|cx| {
+        let theme = MonoTheme::resolve(ColorThemeId::StudioStone, ThemePreference::Dark, true);
+        cx.update(|cx| {
             gpui_kit::init(cx);
-            apply_theme_to_gpui(ThemePreference::Dark, Locale::EnUs, true, cx);
-            gpui_kit::open_window(
-                gpui_kit::WindowOptions {
-                    window_bounds: Some(gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds::new(
-                        gpui_kit::Point::default(),
-                        size(px(360.), px(260.)),
-                    ))),
-                    ..Default::default()
-                },
+            apply_theme_to_gpui(
+                ColorThemeId::StudioStone,
+                ThemePreference::Dark,
+                Locale::EnUs,
+                true,
+                UiFontSize::Default,
                 cx,
-                |_, cx| {
-                    cx.new(|cx| MenuRowHarness {
-                        menu_focus: cx.focus_handle(),
-                        checked: true,
-                        theme,
-                    })
-                },
-            )
-            .expect("open menu row window")
+            );
         });
+        let (window, entity) =
+            crate::test_support::open_test_window(cx, Some(size(px(360.), px(260.))), |_, cx| {
+                cx.new(|cx| MenuRowHarness {
+                    menu_focus: cx.focus_handle(),
+                    checked: true,
+                    theme,
+                })
+            });
 
         let menu_focus = cx.update(|cx| entity.read(cx).menu_focus.clone());
         cx.update_window(window, |_, window, cx| {
@@ -842,49 +886,46 @@ mod tests {
             }
         }
 
-        let theme = MonoTheme::resolve(ThemePreference::Dark, true);
+        let theme = MonoTheme::resolve(ColorThemeId::StudioStone, ThemePreference::Dark, true);
         let clicks = Rc::new(std::cell::Cell::new(0));
         let clicks_clone = Rc::clone(&clicks);
-        let (window, _) = cx.update(|cx| {
+        cx.update(|cx| {
             gpui_kit::init(cx);
-            apply_theme_to_gpui(ThemePreference::Dark, Locale::EnUs, true, cx);
-            gpui_kit::open_window(
-                gpui_kit::WindowOptions {
-                    window_bounds: Some(gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds::new(
-                        gpui_kit::Point::default(),
-                        size(px(360.), px(280.)),
-                    ))),
-                    ..Default::default()
-                },
+            apply_theme_to_gpui(
+                ColorThemeId::StudioStone,
+                ThemePreference::Dark,
+                Locale::EnUs,
+                true,
+                UiFontSize::Default,
                 cx,
-                |window, cx| {
-                    let menu = PopupMenu::build(window, cx, move |menu, _, _| {
-                        menu.item(mono_popup_menu_header("pm-hdr", "Reasoning", theme))
-                            .item(
-                                MonoPopupMenuItem::new("pm-high", "High", theme)
-                                    .subtitle("Thinks longer before answering")
-                                    .checked(true)
-                                    .on_click(move |_, _, _| {
-                                        clicks_clone.set(clicks_clone.get() + 1);
-                                    }),
-                            )
-                            .item(
-                                MonoPopupMenuItem::new("pm-disabled", "Locked", theme)
-                                    .disabled(true),
-                            )
-                    });
-                    menu.focus_handle(cx).focus(window, cx);
-                    cx.new(|cx| {
-                        let sub = cx.subscribe(
-                            &menu,
-                            |_: &mut PopupItemsHarness, _, _: &gpui_kit::DismissEvent, _| {},
-                        );
-                        PopupItemsHarness { menu, _sub: sub }
-                    })
-                },
-            )
-            .expect("open popup items window")
+            );
         });
+        let (window, _) = crate::test_support::open_test_window(
+            cx,
+            Some(size(px(360.), px(280.))),
+            |window, cx| {
+                let menu = PopupMenu::build(window, cx, move |menu, _, _| {
+                    menu.item(mono_popup_menu_header("pm-hdr", "Reasoning", theme))
+                        .item(
+                            MonoPopupMenuItem::new("pm-high", "High", theme)
+                                .subtitle("Thinks longer before answering")
+                                .checked(true)
+                                .on_click(move |_, _, _| {
+                                    clicks_clone.set(clicks_clone.get() + 1);
+                                }),
+                        )
+                        .item(MonoPopupMenuItem::new("pm-disabled", "Locked", theme).disabled(true))
+                });
+                menu.focus_handle(cx).focus(window, cx);
+                cx.new(|cx| {
+                    let sub = cx.subscribe(
+                        &menu,
+                        |_: &mut PopupItemsHarness, _, _: &gpui_kit::DismissEvent, _| {},
+                    );
+                    PopupItemsHarness { menu, _sub: sub }
+                })
+            },
+        );
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);

@@ -2,7 +2,7 @@
 
 use super::ChatView;
 use super::code_block::CodeBlockData;
-use super::message_actions::{assistant_footer, error_banner, user_bubble};
+use super::message_actions::{assistant_footer, error_banner, track_actions_hover, user_bubble};
 use super::message_parts::MessagePart;
 use super::thinking_trace::render_activity;
 use super::transcript_cache::{
@@ -20,10 +20,12 @@ use gpui_kit::component::shimmer::ShimmerText;
 use gpui_kit::component::text::{MarkdownNode, TextView, TextViewStyle, markdown_ast::Node};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Entity, IntoElement, Role, SharedString, StyleRefinement, div, px,
+    AnyElement, App, Entity, IntoElement, Pixels, Role, SharedString, StyleRefinement, div, px,
 };
 use rv_app::is_safe_external_url;
-use rv_ui_kit::components::{Disclosure, DisclosureChevron, MonoButton, MonoButtonSize};
+use rv_ui_kit::components::{
+    Disclosure, DisclosureChevron, MonoButton, MonoButtonSize, SurfaceCard,
+};
 use rv_ui_kit::theme::metrics;
 use rv_ui_kit::theme::{MonoTheme, tabular_font_features};
 use std::sync::Arc;
@@ -138,10 +140,8 @@ pub(crate) fn render_message_list(
                     .flex()
                     .justify_center()
                     .child(
-                        div()
-                            .rounded_full()
-                            .bg(theme.bg_elev)
-                            .shadow(rv_ui_kit::theme::mono_popover_shadow(&theme))
+                        SurfaceCard::floating_pill("chat-jump-to-bottom-shell", theme)
+                            .animated_enter(true)
                             .child(
                                 MonoButton::icon_only(
                                     "chat-jump-to-bottom",
@@ -224,6 +224,7 @@ fn render_transcript_row(
                 .child(
                     ShimmerText::new(label)
                         .id(SharedString::from(format!("{id}-shimmer")))
+                        .duration(rv_ui_kit::motion::dur_shimmer())
                         .text_size(metrics::FONT_SIZE_SM)
                         .text_color(theme.fg_2),
                 )
@@ -383,7 +384,11 @@ fn assistant_message(
         tps,
         is_last,
     } = message;
-    let assistant_group = SharedString::from(format!("chat-assistant-group-{id}"));
+    let actions_hover = window.use_keyed_state(
+        SharedString::from(format!("chat-reply-actions-hover-{id}")),
+        cx,
+        |_, _| false,
+    );
     let last_activity = segments
         .iter()
         .rposition(|segment| matches!(segment, CachedSegment::ActivityGroup { .. }));
@@ -392,7 +397,7 @@ fn assistant_message(
         .id(SharedString::from(format!(
             "agent-message-assistant-{index}"
         )))
-        .group(assistant_group.clone())
+        .on_hover(track_actions_hover(actions_hover))
         .test_support()
         .role(Role::Group)
         .w_full()
@@ -453,7 +458,6 @@ fn assistant_message(
                 tps,
                 is_last,
             },
-            assistant_group,
             window,
             cx,
         ));
@@ -468,6 +472,7 @@ struct CachedMarkdownElement {
     code_blocks: Arc<[CachedCodeBlock]>,
     theme: MonoTheme,
     locale: rv_core::Locale,
+    rem_size: Pixels,
     first_code_index: usize,
     image_source_ptr: Option<usize>,
     style: TextViewStyle,
@@ -476,9 +481,20 @@ struct CachedMarkdownElement {
 
 #[cfg_attr(
     not(feature = "test-support"),
+    expect(
+        dead_code,
+        reason = "re-exported by the test-support feature for integration tests"
+    )
+)]
+#[cfg_attr(
+    not(feature = "test-support"),
     expect(unreachable_pub, reason = "Exposed to chat integration tests")
 )]
 pub fn markdown_text_view_style(theme: &MonoTheme) -> TextViewStyle {
+    markdown_text_view_style_at(theme, px(rv_core::REM_BASE_PX))
+}
+
+fn markdown_text_view_style_at(theme: &MonoTheme, rem_size: Pixels) -> TextViewStyle {
     let mut style = TextViewStyle {
         is_dark: theme.is_dark,
         highlight_theme: if theme.is_dark {
@@ -487,12 +503,17 @@ pub fn markdown_text_view_style(theme: &MonoTheme) -> TextViewStyle {
             HighlightTheme::default_light()
         },
         paragraph_gap: PARAGRAPH_GAP,
-        heading_base_font_size: metrics::FONT_SIZE_LG,
-        heading_font_size: Some(std::sync::Arc::new(|level, _base| match level {
-            1 => metrics::FONT_SIZE_2XL,
-            2 => metrics::FONT_SIZE_XL,
-            3 => metrics::FONT_SIZE_LG,
-            _ => metrics::FONT_SIZE_LG,
+        // The resolver's second argument is this base. Passing the live `1rem`
+        // makes each heading token scale with `UiFontSize`.
+        heading_base_font_size: rem_size,
+        heading_font_size: Some(std::sync::Arc::new(|level, rem_size| {
+            match level {
+                1 => metrics::FONT_SIZE_2XL,
+                2 => metrics::FONT_SIZE_XL,
+                3 => metrics::FONT_SIZE_LG,
+                _ => metrics::FONT_SIZE_LG,
+            }
+            .to_pixels(rem_size)
         })),
         ..TextViewStyle::default()
     };
@@ -573,6 +594,7 @@ fn markdown(
                     gpui_kit::base::Button::new(format!("{id}-{index}"))
                         .role(Role::Link)
                         .accessibility_label(label.clone())
+                        .cursor_pointer()
                         .w_0()
                         .h_0()
                         .opacity(0.)
@@ -580,8 +602,13 @@ fn markdown(
                         .text_size(metrics::FONT_SIZE_SM)
                         .text_color(theme.accent)
                         .focus_visible(move |style| {
-                            style.w_auto().h_auto().px_1().opacity(1.).bg(theme.bg_elev)
-                                .border_1().border_color(theme.accent)
+                            style
+                                .w_auto()
+                                .h_auto()
+                                .px_1()
+                                .opacity(1.)
+                                .bg(theme.bg_elev)
+                                .shadow(rv_ui_kit::elevation::focus_ring_shadows(&theme, theme.bg))
                         })
                         .child(label.clone())
                         .on_click(move |event, _, _| {
@@ -613,6 +640,7 @@ fn markdown(
         .filter(|cached| {
             cached.theme == theme
                 && cached.locale == locale
+                && cached.rem_size == window.rem_size()
                 && cached.first_code_index == first_code_index
                 && cached.image_source_ptr == image_source_ptr
                 && (Arc::ptr_eq(&cached.code_offsets, code_offsets)
@@ -635,7 +663,8 @@ fn markdown(
                 .borrow_mut()
                 .markdown_builds += 1;
         }
-        let style = markdown_text_view_style(&theme);
+        let rem_size = window.rem_size();
+        let style = markdown_text_view_style_at(&theme, rem_size);
         let message_key = message_id.to_owned();
         let code_offsets_for_ext = Arc::clone(code_offsets);
         let code_blocks_for_ext = Arc::clone(code_blocks);
@@ -705,6 +734,7 @@ fn markdown(
                 code_blocks: code_blocks_for_ext,
                 theme,
                 locale,
+                rem_size,
                 first_code_index,
                 image_source_ptr,
                 style: style.clone(),

@@ -2,10 +2,12 @@
   "$schema": "https://inlang.com/schema/inlang-message-format",
   "coverViewer.command.open": "カバービューアーを開く",
   "coverViewer.empty": "カバー画像なし",
+  "coverViewer.live.name": "ライブカバー",
   "coverViewer.loading": "カバーを読み込み中…",
   "coverViewer.menu.view": "カバーを表示",
   "coverViewer.name": "カバービューアー",
   "coverViewer.tab.count": "{count} 曲",
   "coverViewer.tab.following": "♪ カバー",
+  "coverViewer.track.name": "カバービューアー",
   "coverViewer.untitled": "名称未設定"
 }

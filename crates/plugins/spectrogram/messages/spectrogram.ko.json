@@ -54,16 +54,20 @@
   "spectrogram.header.exportPng": "PNG 내보내기",
   "spectrogram.header.resetZoom": "1:1",
   "spectrogram.header.swapAb": "A/B 바꾸기",
+  "spectrogram.live.name": "실시간 스펙트로그램",
   "spectrogram.loading": "분석 중… {percent}%",
   "spectrogram.menu.inspect": "스펙트로그램 분석",
   "spectrogram.name": "스펙트로그램",
   "spectrogram.probe.compare": "{time} · {freq} · A {dbA} | B {dbB} (Δ {delta})",
-  "spectrogram.probe.idle": "그래프 위로 마우스를 움직이면 시간, 주파수, 레벨이 표시됩니다.",
   "spectrogram.probe.single": "{time} · {freq} · {db}",
   "spectrogram.tab.count": "{count}개 스펙트로그램",
   "spectrogram.tab.following": "♪ 스펙트로그램",
   "spectrogram.toast.exportErr": "PNG 내보내기 실패: {error}",
   "spectrogram.toast.exportOk": "스펙트로그램 PNG를 저장했습니다",
   "spectrogram.toast.maxTracks": "처음 {max}개 트랙을 비교합니다",
-  "spectrogram.untitled": "제목 없음"
+  "spectrogram.track.name": "스펙트로그램 뷰어",
+  "spectrogram.untitled": "제목 없음",
+  "spectrogram.config.sectionDisplay": "보기 및 색상",
+  "spectrogram.config.sectionAnalysis": "분석 설정",
+  "spectrogram.config.sectionCompare": "비교"
 }

@@ -179,11 +179,11 @@ fn a_failed_settings_write_rolls_back_and_toasts(cx: &mut TestAppContext) {
 }
 
 /// The old race: a window-bounds save wrote the stored workspace directly and then installed
-/// it, dropping a dock change still waiting for its debounce.
+/// it, dropping a canvas workspace change still waiting for its debounce.
 #[gpui_kit::test]
-fn window_bounds_and_a_pending_dock_change_both_persist(cx: &mut TestAppContext) {
+fn window_bounds_and_a_pending_workspace_change_both_persist(cx: &mut TestAppContext) {
     let (state, app) = boot_debounced(cx);
-    let stored_open = app.get_settings().unwrap().workspace.docks.bottom.open;
+    let stored_mode = app.get_settings().unwrap().workspace.resize_mode;
     let bounds = rv_core::WindowBounds {
         x: 40,
         y: 50,
@@ -192,17 +192,17 @@ fn window_bounds_and_a_pending_dock_change_both_persist(cx: &mut TestAppContext)
     };
     cx.update(|cx| {
         state.update(cx, |state, cx| {
-            state.toggle_dock(DockZoneId::Bottom, cx);
+            state.toggle_canvas_resize_mode(cx);
             state.set_main_window_bounds(bounds.clone(), cx);
             let workspace = state.workspace();
-            assert_eq!(workspace.docks.bottom.open, !stored_open);
+            assert_ne!(workspace.resize_mode, stored_mode);
             assert_eq!(workspace.main_window_bounds.as_ref(), Some(&bounds));
             assert!(state.workspace_persist_pending());
         })
     });
     let stored = app.get_settings().unwrap().workspace;
     assert_eq!(
-        stored.docks.bottom.open, stored_open,
+        stored.resize_mode, stored_mode,
         "no write on the GPUI thread"
     );
     assert_ne!(stored.main_window_bounds.as_ref(), Some(&bounds));
@@ -213,9 +213,9 @@ fn window_bounds_and_a_pending_dock_change_both_persist(cx: &mut TestAppContext)
     cx.update(|cx| state.update(cx, |state, cx| state.drain_pending_events(cx)));
     cx.run_until_parked();
     let stored = app.get_settings().unwrap().workspace;
-    assert_eq!(
-        stored.docks.bottom.open, !stored_open,
-        "the dock change survives"
+    assert_ne!(
+        stored.resize_mode, stored_mode,
+        "the canvas change survives"
     );
     assert_eq!(
         stored.main_window_bounds.as_ref(),
@@ -225,7 +225,7 @@ fn window_bounds_and_a_pending_dock_change_both_persist(cx: &mut TestAppContext)
     cx.update(|cx| {
         let state = state.read(cx);
         assert!(!state.workspace_persist_pending());
-        assert_eq!(state.workspace().docks.bottom.open, !stored_open);
+        assert_ne!(state.workspace().resize_mode, stored_mode);
         assert_eq!(state.workspace().main_window_bounds.as_ref(), Some(&bounds));
     });
     assert_eq!(refreshes(cx, &state), 0);
@@ -247,7 +247,7 @@ fn the_quit_flush_writes_every_pending_settings_write(cx: &mut TestAppContext) {
         state.update(cx, |state, cx| {
             state.set_theme(ThemePreference::Light, cx);
             state.set_locale(rv_core::Locale::Ja, cx);
-            state.toggle_dock(DockZoneId::Bottom, cx);
+            state.toggle_canvas_resize_mode(cx);
             state.set_main_window_bounds(bounds.clone(), cx);
             state.flush_pending_settings_writes(cx);
             assert!(!state.workspace_persist_pending());
@@ -256,10 +256,7 @@ fn the_quit_flush_writes_every_pending_settings_write(cx: &mut TestAppContext) {
     let flushed = app.get_settings().unwrap();
     assert_eq!(flushed.theme, ThemePreference::Light);
     assert_eq!(flushed.locale, rv_core::Locale::Ja);
-    assert_eq!(
-        flushed.workspace.docks.bottom.open,
-        !stored.workspace.docks.bottom.open
-    );
+    assert_ne!(flushed.workspace.resize_mode, stored.workspace.resize_mode);
     assert_eq!(flushed.workspace.main_window_bounds.as_ref(), Some(&bounds));
     let revision = app.settings_snapshot().unwrap().revision;
     cx.executor()
@@ -287,7 +284,7 @@ fn an_own_workspace_echo_never_replaces_an_unrestored_local_workspace(cx: &mut T
     let (state, app) = boot_debounced(cx);
     let tokio = cx.update(|cx| state.read(cx).tokio_handle().clone());
     let mut stored = app.get_settings().unwrap().workspace;
-    stored.docks.left.open = true;
+    stored.resize_mode = rv_core::CanvasResizeMode::FixedScroll;
     let mut startup = app.get_settings().unwrap().startup;
     startup.restore_workspace = false;
     app.set_settings(SettingsPatch {
@@ -312,7 +309,11 @@ fn an_own_workspace_echo_never_replaces_an_unrestored_local_workspace(cx: &mut T
     let echo = app.settings_snapshot().unwrap().revision + 1;
     cx.update(|cx| {
         unrestored.update(cx, |state, cx| {
-            assert!(!state.workspace().docks.left.open, "not restored");
+            assert_eq!(
+                state.workspace().resize_mode,
+                rv_core::CanvasResizeMode::FollowNoOverflow,
+                "not restored"
+            );
             state.set_main_window_bounds(bounds.clone(), cx);
             // The persist's echo arrives first (another reader re-reads meanwhile).
             state.apply_backend_event_for_test(
@@ -333,8 +334,9 @@ fn an_own_workspace_echo_never_replaces_an_unrestored_local_workspace(cx: &mut T
     cx.update(|cx| {
         let state = unrestored.read(cx);
         assert!(state.settings_revision_for_test() >= echo);
-        assert!(
-            !state.workspace().docks.left.open,
+        assert_eq!(
+            state.workspace().resize_mode,
+            rv_core::CanvasResizeMode::FollowNoOverflow,
             "the stored layout stays out of the window"
         );
         assert_eq!(state.workspace().main_window_bounds.as_ref(), Some(&bounds));

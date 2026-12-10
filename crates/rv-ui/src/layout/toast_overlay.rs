@@ -22,14 +22,14 @@ impl Render for ToastOverlay {
         let retry_disabled =
             snapshot.import_dialog().scanning || !snapshot.allows_modal(Modal::Import);
         let items = snapshot
-            .toasts()
-            .iter()
-            .map(|toast| {
+            .toast_entries()
+            .map(|(toast, status)| {
                 let id = toast.id;
                 ToastItem {
                     id,
                     message: toast.message.clone().into(),
                     tone: toast.tone,
+                    status,
                     action: toast.action.as_ref().map(|(label, retry)| {
                         let retry = retry.clone();
                         let state = self.state.clone();

@@ -12,6 +12,10 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::Path;
 use std::ptr;
 
+mod executor;
+
+pub use executor::{TaglibCallOptions, TaglibExecutor, TaglibPriority};
+
 const PICTURES_NONE: c_int = 0;
 const PICTURES_INSPECT: c_int = 1;
 const PICTURES_FULL: c_int = 2;
@@ -25,6 +29,8 @@ pub enum TaglibErrorKind {
     Save,
     InvalidInput,
     Internal,
+    Crashed,
+    Timeout,
 }
 
 impl TaglibErrorKind {
@@ -47,6 +53,8 @@ impl TaglibErrorKind {
             Self::Save => "save",
             Self::InvalidInput => "invalid-input",
             Self::Internal => "internal",
+            Self::Crashed => "crashed",
+            Self::Timeout => "timeout",
         }
     }
 }
@@ -64,6 +72,14 @@ impl TaglibError {
             kind,
             message: message.into(),
         }
+    }
+
+    pub fn crashed(message: impl Into<String>) -> Self {
+        Self::new(TaglibErrorKind::Crashed, message)
+    }
+
+    pub fn timeout(message: impl Into<String>) -> Self {
+        Self::new(TaglibErrorKind::Timeout, message)
     }
 
     pub fn kind(&self) -> TaglibErrorKind {
@@ -114,7 +130,8 @@ pub struct TaglibAudioSummary {
     pub primary_picture_mime: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TaglibPictureInput {
     pub data: Vec<u8>,
     pub mime_type: Option<String>,
@@ -133,7 +150,8 @@ impl TaglibPictureInput {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TaglibWriteOptions {
     pub properties: Option<BTreeMap<String, Vec<String>>>,
     pub pictures: Option<Vec<TaglibPictureInput>>,
@@ -864,6 +882,57 @@ fn cstring_or_empty(value: Option<&str>) -> Result<CString, TaglibError> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn worker_errors_have_stable_wire_names() {
+        for (error, kind, name) in [
+            (
+                TaglibError::crashed("child exited"),
+                TaglibErrorKind::Crashed,
+                "crashed",
+            ),
+            (
+                TaglibError::timeout("deadline elapsed"),
+                TaglibErrorKind::Timeout,
+                "timeout",
+            ),
+        ] {
+            assert_eq!(error.kind(), kind);
+            assert_eq!(kind.as_str(), name);
+            let json = serde_json::to_string(&kind).unwrap();
+            assert_eq!(json, format!("\"{name}\""));
+            assert_eq!(
+                serde_json::from_str::<TaglibErrorKind>(&json).unwrap(),
+                kind
+            );
+        }
+    }
+
+    #[test]
+    fn write_options_and_picture_input_round_trip() {
+        let picture = TaglibPictureInput {
+            data: vec![0, 0xff, 7],
+            mime_type: Some("image/png".into()),
+            description: None,
+            picture_type: Some("Front Cover".into()),
+        };
+        let json = serde_json::to_vec(&picture).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<TaglibPictureInput>(&json).unwrap(),
+            picture
+        );
+
+        let options = TaglibWriteOptions {
+            properties: Some(BTreeMap::from([("TITLE".into(), vec!["Track".into()])])),
+            pictures: Some(vec![picture]),
+            id3v2_version: Some(3),
+        };
+        let json = serde_json::to_vec(&options).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<TaglibWriteOptions>(&json).unwrap(),
+            options
+        );
+    }
+
     use super::*;
     use std::fs;
     use std::process::Command;

@@ -433,17 +433,8 @@ impl ChatView {
         expect(unreachable_pub, reason = "Exposed to chat integration tests")
     )]
     pub fn sync_active_transcript_scroller(&mut self, force_reset: bool, cx: &mut Context<Self>) {
-        self.sync_transcript_scroller_for(self.chat.conversation_id, force_reset, cx);
-    }
-
-    pub(crate) fn sync_transcript_scroller_for(
-        &mut self,
-        conversation_id: Option<i64>,
-        force_reset: bool,
-        cx: &mut Context<Self>,
-    ) {
-        let is_active = self.chat.conversation_id == conversation_id;
-        let compacting = is_active && self.compacting;
+        let conversation_id = self.chat.conversation_id;
+        let compacting = self.compacting;
         let locale = self.locale(cx);
         let image_source_ptr = self
             .markdown_image_source
@@ -455,14 +446,7 @@ impl ChatView {
         let undone_batches = &self.undone_batches;
         let undo_busy = &self.undo_busy;
         let diff_rev = self.diff_rev;
-        let view = if is_active {
-            Some(&mut self.conversation)
-        } else {
-            self.background_conversations.get_mut(&conversation_id)
-        };
-        let Some(view) = view else {
-            return;
-        };
+        let view = &mut self.conversation;
         let Some(scroller) = view.scroller.clone() else {
             return;
         };

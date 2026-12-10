@@ -54,16 +54,20 @@
   "spectrogram.header.exportPng": "Exporter en PNG",
   "spectrogram.header.resetZoom": "1:1",
   "spectrogram.header.swapAb": "Inverser A/B",
+  "spectrogram.live.name": "Spectrogramme en direct",
   "spectrogram.loading": "Analyse… {percent} %",
   "spectrogram.menu.inspect": "Analyser le spectrogramme",
   "spectrogram.name": "Spectrogramme",
   "spectrogram.probe.compare": "{time} · {freq} · A {dbA} | B {dbB} (Δ {delta})",
-  "spectrogram.probe.idle": "Survolez le graphique pour lire le temps, la fréquence et le niveau.",
   "spectrogram.probe.single": "{time} · {freq} · {db}",
   "spectrogram.tab.count": "{count} spectrogrammes",
   "spectrogram.tab.following": "♪ Spectrogramme",
   "spectrogram.toast.exportErr": "Échec de l'export PNG : {error}",
   "spectrogram.toast.exportOk": "PNG du spectrogramme enregistré",
   "spectrogram.toast.maxTracks": "Comparaison des {max} premières pistes",
-  "spectrogram.untitled": "Sans titre"
+  "spectrogram.track.name": "Visionneuse de spectrogramme",
+  "spectrogram.untitled": "Sans titre",
+  "spectrogram.config.sectionDisplay": "Affichage",
+  "spectrogram.config.sectionAnalysis": "Analyse",
+  "spectrogram.config.sectionCompare": "Comparaison"
 }

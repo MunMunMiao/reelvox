@@ -9,7 +9,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::SystemTime;
 
+use rv_taglib::TaglibExecutor;
 use serde::{Deserialize, Serialize};
+
+use crate::taglib_exec::in_process_taglib_executor;
 
 use super::{AudioCacheError, cache_directory_exists, cover_hash};
 
@@ -383,6 +386,7 @@ impl CoverCacheState {
 
 #[derive(Debug)]
 struct CoverCacheInner {
+    taglib: Arc<dyn TaglibExecutor>,
     dir: PathBuf,
     state: Mutex<CoverCacheState>,
     hits: AtomicU64,
@@ -421,17 +425,40 @@ pub struct CoverCache {
 
 impl CoverCache {
     pub fn new(cache_dir: impl AsRef<Path>) -> Self {
-        Self::with_limits(
-            cache_dir,
+        Self::with_taglib(
+            cache_dir.as_ref().to_path_buf(),
+            in_process_taglib_executor(),
+        )
+    }
+
+    pub fn with_taglib(cache_dir: impl Into<PathBuf>, taglib: Arc<dyn TaglibExecutor>) -> Self {
+        Self::with_taglib_and_limits(
+            cache_dir.into(),
+            taglib,
             DEFAULT_COVER_CACHE_MAX_ENTRIES,
             DEFAULT_COVER_CACHE_MAX_BYTES,
         )
     }
 
     pub fn with_limits(cache_dir: impl AsRef<Path>, max_entries: usize, max_bytes: u64) -> Self {
+        Self::with_taglib_and_limits(
+            cache_dir.as_ref().to_path_buf(),
+            in_process_taglib_executor(),
+            max_entries,
+            max_bytes,
+        )
+    }
+
+    fn with_taglib_and_limits(
+        dir: PathBuf,
+        taglib: Arc<dyn TaglibExecutor>,
+        max_entries: usize,
+        max_bytes: u64,
+    ) -> Self {
         Self {
             inner: Arc::new(CoverCacheInner {
-                dir: cache_dir.as_ref().to_path_buf(),
+                dir,
+                taglib,
                 state: Mutex::new(CoverCacheState::new(max_entries, max_bytes)),
                 hits: AtomicU64::new(0),
                 misses: AtomicU64::new(0),
@@ -932,7 +959,13 @@ impl CoverCache {
                 }
 
                 // Step 4: Full TagLib extraction + atomic disk write (100% OUTSIDE any mutex!).
-                let extracted = extract_and_write_cover(audio_path, &dir, &meta_path, &bin_path);
+                let extracted = extract_and_write_cover(
+                    self.inner.taglib.as_ref(),
+                    audio_path,
+                    &dir,
+                    &meta_path,
+                    &bin_path,
+                );
                 match extracted {
                     Err(err) => {
                         {
@@ -1164,29 +1197,29 @@ struct ExtractedCover {
 }
 
 fn extract_and_write_cover(
+    taglib: &dyn TaglibExecutor,
     audio_path: &Path,
     dir: &Path,
     meta_path: &Path,
     bin_path: &Path,
 ) -> Result<Option<ExtractedCover>, AudioCacheError> {
-    let (_, outcome) =
-        rv_taglib::read_audio_metadata_streaming_cover(audio_path, |slice, raw_mime| {
-            let version = cover_hash(slice);
-            let mime = if raw_mime.is_empty() {
-                "application/octet-stream".to_owned()
-            } else {
-                raw_mime.to_owned()
-            };
-            let stamp = write_cover_entry(dir, meta_path, bin_path, &version, &mime, slice)?;
-            Ok::<_, AudioCacheError>(ExtractedCover {
-                version,
-                mime,
-                bytes: slice.to_vec(),
-                stamp,
-            })
-        })
+    let (_, cover) = taglib
+        .read_primary_cover(audio_path)
         .map_err(|err| AudioCacheError::Metadata(err.to_string()))?;
-    outcome.transpose()
+    let Some((bytes, mut mime)) = cover else {
+        return Ok(None);
+    };
+    if mime.is_empty() {
+        mime = "application/octet-stream".to_owned();
+    }
+    let version = cover_hash(&bytes);
+    let stamp = write_cover_entry(dir, meta_path, bin_path, &version, &mime, &bytes)?;
+    Ok(Some(ExtractedCover {
+        version,
+        mime,
+        bytes,
+        stamp,
+    }))
 }
 
 fn parse_cover_meta(meta_path: &Path) -> Result<Option<CoverMeta>, AudioCacheError> {

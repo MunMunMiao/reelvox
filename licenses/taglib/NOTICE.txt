@@ -3,7 +3,7 @@ TagLib and utfcpp
 Reelvox uses TagLib to read and write audio tags. The desktop application
 links TagLib statically. For the TagLib files offered under LGPL 2.1 or MPL
 1.1, Reelvox uses the MPL 1.1 option. See MPL-1.1.txt. This does not
-apply CC0 to TagLib or MPL to independently licensed third-party files.
+apply Reelvox's MIT license to TagLib or MPL to independently licensed third-party files.
 The source files retain their original copyright and license notices; upstream
 contributors are listed in TagLib's AUTHORS file.
 

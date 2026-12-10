@@ -2,6 +2,7 @@
 use rv_ui_kit::components::MonoButton;
 
 use super::*;
+use gpui_kit::px;
 use rv_ui_kit::theme::{metrics, tabular_font_features};
 
 impl SingleView {

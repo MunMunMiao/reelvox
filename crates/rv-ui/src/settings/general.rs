@@ -1,52 +1,33 @@
-//! General tab: appearance, language, startup, columns, and library roots.
+//! General tab: language, startup, columns, and library roots.
 
 use crate::state::WorkbenchState;
-use gpui_kit::assets::IconName;
 use gpui_kit::base::{LogicalStyledExt as _, TestSupportExt};
-use gpui_kit::component::select::{Select, SelectItem};
 use gpui_kit::prelude::*;
-use gpui_kit::{
-    AnyElement, App, Entity, Focusable as _, IntoElement, SharedString, Window, div, px,
-};
-use rv_core::{
-    CORE_COLUMN_IDS, ColumnId, OPTIONAL_COLUMN_IDS, SettingsPatch, StartupSettings, ThemePreference,
-};
+use gpui_kit::{AnyElement, App, Entity, IntoElement, SharedString, Window, div, px};
+use rv_core::{CORE_COLUMN_IDS, ColumnId, OPTIONAL_COLUMN_IDS, SettingsPatch, StartupSettings};
 use rv_i18n::{column_label, t};
 use rv_ui_kit::components::MonoSwitch;
 use rv_ui_kit::components::MonoToggleChip;
 use rv_ui_kit::components::{
-    FieldRow, InlineConfirm, MonoButton, MonoButtonSize, MonoButtonVariant, SectionHeader,
+    FieldRow, InlineConfirm, MonoButton, MonoButtonSize, MonoButtonVariant, MonoInputSize,
+    MonoSelect, SectionHeader,
 };
 use rv_ui_kit::theme::MonoTheme;
 use rv_ui_kit::theme::metrics;
 
 use super::SettingsDialogView;
-use rv_plugin_api::settings::segmented_tabs_with_icons;
 
 /// Width of the language select (fits the longest native locale name).
 const LOCALE_SELECT_W: gpui_kit::Pixels = px(196.);
 
-#[derive(Clone)]
-pub(super) struct LocaleChoice(pub rv_core::Locale);
+pub(super) type LocaleChoice = rv_ui_kit::components::MonoSelectItem<rv_core::Locale>;
 
-impl SelectItem for LocaleChoice {
-    type Value = rv_core::Locale;
-    fn title(&self) -> SharedString {
-        self.0.display_name().into()
-    }
-    fn value(&self) -> &Self::Value {
-        &self.0
-    }
-    fn render(&self, _: &mut Window, _: &mut App) -> impl IntoElement {
-        div()
-            .id(SharedString::from(format!(
-                "settings-locale-{}",
-                self.0.code()
-            )))
-            .test_support()
-            .aria_label(self.title())
-            .child(self.title())
-    }
+pub(super) fn locale_choice(locale: rv_core::Locale) -> LocaleChoice {
+    LocaleChoice::new(
+        format!("settings-locale-{}", locale.code()),
+        locale.display_name(),
+        locale,
+    )
 }
 
 /// Rows for the General tab. Each row is a direct scroll child so search can jump to it.
@@ -56,11 +37,10 @@ pub(super) fn render_rows(
     cx: &mut Context<SettingsDialogView>,
 ) -> Vec<AnyElement> {
     let state = view.state.clone();
-    let (theme, settings_theme, rtl, restore, columns, auto_size, roots) = {
+    let (theme, rtl, restore, columns, auto_size, roots) = {
         let snapshot = state.read(cx);
         (
             snapshot.mono_theme(),
-            snapshot.settings().theme,
             snapshot.is_rtl(),
             snapshot.settings().startup.restore_workspace,
             snapshot.visible_columns().to_vec(),
@@ -74,95 +54,16 @@ pub(super) fn render_rows(
     let mark = |id: &str| highlighted.as_deref() == Some(id);
     let mut rows = Vec::new();
 
-    rows.push(
-        SectionHeader::new(
-            "settings-general-appearance",
-            text("settings.general.appearanceGroup"),
-            theme,
-        )
-        .into_any_element(),
-    );
-    view.reveal_row(&view.scroll, "theme", rows.len());
-    let theme_state = state.clone();
-    let appearance = segmented_tabs_with_icons(
-        (
-            "settings-theme-options",
-            text("settings.general.appearance"),
-        ),
-        [
-            (
-                "settings-theme-system",
-                text("shell.theme.system"),
-                ThemePreference::System,
-                Some(IconName::Monitor),
-            ),
-            (
-                "settings-theme-light",
-                text("shell.theme.light"),
-                ThemePreference::Light,
-                Some(IconName::Sun),
-            ),
-            (
-                "settings-theme-dark",
-                text("shell.theme.dark"),
-                ThemePreference::Dark,
-                Some(IconName::Moon),
-            ),
-        ],
-        settings_theme,
-        &theme,
-        move |pref, cx| theme_state.update(cx, |state, cx| state.set_theme(pref, cx)),
-    );
-    rows.push(
-        FieldRow::new("theme", text("settings.general.appearance"), theme)
-            .hint(Some(text("settings.general.appearanceHint").into()))
-            .highlighted(mark("theme"))
-            .control(appearance)
-            .into_any_element(),
-    );
-
     if view.locale_select.read(cx).selected_value() != Some(&locale) {
         view.locale_select.update(cx, |select, cx| {
             select.set_selected_value(&locale, window, cx)
         });
     }
-    let locale_body = div()
-        .w(LOCALE_SELECT_W)
-        .h(metrics::CONTROL_H_LG)
-        .bg(if theme.is_dark {
-            theme.bg
-        } else {
-            theme.bg_elev
-        })
-        .rounded(px(theme.radius_md))
-        .hover(move |style| style.bg(theme.surface_menu_hover))
-        .child(
-            Select::new(&view.locale_select)
-                .id("settings-locale-trigger")
-                .appearance(false)
-                .h(metrics::CONTROL_H_LG)
-                .py(metrics::SPACE_0)
-                .px(metrics::SPACE_10)
-                .text_size(metrics::FONT_SIZE_MD)
-                .text_color(theme.fg)
-                .rounded(px(theme.radius_md))
-                .border_1()
-                .border_color(
-                    if view
-                        .locale_select
-                        .read(cx)
-                        .focus_handle(cx)
-                        .is_focused(window)
-                        && window.last_input_was_keyboard()
-                    {
-                        theme.focus
-                    } else {
-                        theme.input_border
-                    },
-                )
-                .cursor_pointer()
-                .accessibility_label(text("settings.general.language")),
-        );
+    let locale_body = MonoSelect::new(&view.locale_select, theme)
+        .id("settings-locale-trigger")
+        .size(MonoInputSize::Lg)
+        .accessibility_label(text("settings.general.language"))
+        .w(LOCALE_SELECT_W);
     view.reveal_row(&view.scroll, "language", rows.len());
     rows.push(
         FieldRow::new("language", text("settings.general.language"), theme)

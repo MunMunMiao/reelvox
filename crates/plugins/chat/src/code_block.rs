@@ -2,15 +2,11 @@
 
 use super::ChatView;
 use super::transcript_cache::CachedCodeBlock;
-use gpui_kit::base::{LogicalStyledExt, TestSupportExt, TestTextExt};
-use gpui_kit::component::Sizable as _;
-use gpui_kit::component::clipboard::Clipboard;
-use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::text::{TextView, TextViewStyle};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, Entity, IntoElement, SharedString, StyleRefinement, div, px};
+use rv_ui_kit::components::CodeCard;
 use rv_ui_kit::theme::MonoTheme;
-use rv_ui_kit::theme::metrics;
 
 #[derive(Clone)]
 pub(super) struct CodeBlockData {
@@ -72,7 +68,6 @@ pub(super) fn render_code_block(
     } else {
         copy_label.to_owned()
     };
-    let copy_id = id.clone();
     let entity = entity.clone();
     let code_for_click: SharedString = cached_block
         .map(|block| block.code.clone())
@@ -90,95 +85,39 @@ pub(super) fn render_code_block(
         .rounded(px(0.))
         .text_left()
         .whitespace_nowrap();
-    let card = div()
-        .w_full()
-        .min_w(px(0.))
-        .rounded(px(card_theme.radius_lg))
-        .border_1()
-        .border_color(card_theme.border)
-        .bg(card_theme.surface_code)
-        .overflow_hidden()
-        .child(
-            div()
-                .px(metrics::SPACE_14)
-                .pt(metrics::SPACE_8)
-                .pb(metrics::SPACE_4)
-                .bg(card_theme.bg_chrome)
-                .border_b(px(1.))
-                .border_color(card_theme.border)
-                .flex_row_dir(app_cx)
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .id(SharedString::from(format!(
-                            "chat-code-lang-{message_key}-{index}"
-                        )))
-                        .test_support()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .text_size(metrics::FONT_SIZE_SM)
-                        .text_color(card_theme.fg_3)
-                        .aria_label(shown.clone())
-                        .test_text(shown.clone())
-                        .child(shown),
-                )
-                .child(
-                    Clipboard::new(SharedString::from(id))
-                        .small()
-                        .value(code_for_click)
-                        .accessibility_label(label.clone())
-                        .tooltip(label)
-                        .on_copied(move |_, _, cx| {
-                            entity
-                                .update(cx, |pane, cx| pane.note_code_copied(copy_id.clone(), cx));
-                        }),
-                ),
+    let copy_id = SharedString::from(id);
+    CodeCard::new(
+        SharedString::from(format!("chat-code-card-{message_key}-{index}")),
+        shown,
+        code_for_click,
+        card_theme,
+    )
+    .lang_id(SharedString::from(format!(
+        "chat-code-lang-{message_key}-{index}"
+    )))
+    .copy_id(copy_id.clone())
+    .scroll_id(SharedString::from(format!(
+        "chat-code-scroll-{message_key}-{index}"
+    )))
+    .copy_label(label)
+    .copied(copied)
+    .on_copied(move |_, cx| {
+        entity.update(cx, |pane, cx| {
+            pane.note_code_copied(copy_id.to_string(), cx)
+        });
+    })
+    .scroll_handle(scroll)
+    .body(
+        TextView::markdown(
+            SharedString::from(format!("md-code-{message_key}-{index}")),
+            fenced,
         )
-        .child(
-            div()
-                .relative()
-                .w_full()
-                .min_w_0()
-                .child(
-                    div()
-                        .id(SharedString::from(format!(
-                            "chat-code-scroll-{message_key}-{index}"
-                        )))
-                        .test_support()
-                        .track_scroll(&scroll)
-                        .flex()
-                        .w_full()
-                        .min_w_0()
-                        .text_left()
-                        .overflow_x_scroll()
-                        .pb(metrics::SPACE_6)
-                        .child(
-                            TextView::markdown(
-                                SharedString::from(format!("md-code-{message_key}-{index}")),
-                                fenced,
-                            )
-                            .style(inner)
-                            // Let the scroll handle measure the code's intrinsic width.
-                            .flex_none()
-                            .min_w_full()
-                            .code_block_actions(|_, _, _| div())
-                            .selectable(true),
-                        ),
-                )
-                .child(
-                    div().absolute().inset_0().child(
-                        Scrollbar::horizontal(&scroll)
-                            .id(SharedString::from(format!(
-                                "chat-code-scrollbar-{message_key}-{index}"
-                            )))
-                            .mode(ScrollbarMode::Always)
-                            .viewport_from_layout(),
-                    ),
-                ),
-        );
-
-    card.into_any_element()
+        .style(inner)
+        // Let the scroll handle measure the code's intrinsic width.
+        .flex_none()
+        .min_w_full()
+        .code_block_actions(|_, _, _| div())
+        .selectable(true),
+    )
+    .into_any_element()
 }

@@ -2,10 +2,12 @@
   "$schema": "https://inlang.com/schema/inlang-message-format",
   "coverViewer.command.open": "Ouvrir la visionneuse de pochettes",
   "coverViewer.empty": "Aucune pochette",
+  "coverViewer.live.name": "Pochette en direct",
   "coverViewer.loading": "Chargement de la pochette…",
   "coverViewer.menu.view": "Afficher la pochette",
   "coverViewer.name": "Visionneuse de pochettes",
   "coverViewer.tab.count": "{count} pistes",
   "coverViewer.tab.following": "♪ Pochette",
+  "coverViewer.track.name": "Visionneuse de pochettes",
   "coverViewer.untitled": "Sans titre"
 }

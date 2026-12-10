@@ -11,9 +11,9 @@ use gpui_kit::{
 };
 use rv_app::AppServiceConfig;
 use rv_core::{
-    BackendEvent, CreateMcpServerInput, CreateProviderInput, DockZoneId, IdParams, Locale,
-    McpAuthKind, McpConnectionState, McpToolsParams, NameParams, PlaybackMode, ProviderKind,
-    SUPPORTED_LOCALES, SettingsPatch, SkillSourceKind, ThemePreference,
+    BackendEvent, CreateMcpServerInput, CreateProviderInput, IdParams, Locale, McpAuthKind,
+    McpConnectionState, McpToolsParams, NameParams, PlaybackMode, ProviderKind, SUPPORTED_LOCALES,
+    SettingsPatch, SkillSourceKind, ThemePreference,
 };
 use rv_i18n::t;
 
@@ -22,7 +22,7 @@ use rv_plugin_chat::test_support::settings::*;
 use rv_ui::settings::SettingsDialogView;
 use rv_ui::settings::test_support::settings_accesskit;
 use rv_ui::state::{SettingsTab, WorkbenchState};
-use rv_ui::test_support::{UI_WAIT, boot as boot_workbench, boot_state, until, window_options};
+use rv_ui::test_support::{UI_WAIT, boot as boot_workbench, boot_state, until};
 use rv_ui_kit::theme;
 
 const PROVIDERS: SettingsTab = SettingsTab::Plugin {
@@ -41,8 +41,9 @@ const LYRICS: SettingsTab = SettingsTab::Plugin {
     plugin: "lyrics",
     page: "general",
 };
-const TABS: [SettingsTab; 7] = [
+const TABS: [SettingsTab; 8] = [
     SettingsTab::General,
+    SettingsTab::Appearance,
     SettingsTab::Playback,
     SettingsTab::About,
     PROVIDERS,
@@ -84,22 +85,24 @@ fn boot_with_config(
 ) -> Boot {
     let state = boot_state(cx, false, configure);
     cx.update(|cx| {
+        cx.set_reduce_motion(true);
         state.update(cx, |state, _| state.note_viewport(1280., 820.));
-        let (window, host) = gpui_kit::open_window(
-            window_options(size(px(1280.), px(820.))),
-            cx,
-            |window, cx| {
-                let dialog = cx.new(|cx| SettingsDialogView::new(state.clone(), window, cx));
-                cx.new(|_| SettingsHost { dialog })
-            },
-        )
-        .expect("window");
-        Boot {
-            window,
-            state,
-            dialog: host.read(cx).dialog.clone(),
-        }
-    })
+    });
+    let state_for_window = state.clone();
+    let (window, host) = rv_ui_kit::test_support::open_test_window(
+        cx,
+        Some(size(px(1280.), px(820.))),
+        move |window, cx| {
+            let dialog = cx.new(|cx| SettingsDialogView::new(state_for_window, window, cx));
+            cx.new(|_| SettingsHost { dialog })
+        },
+    );
+    let dialog = cx.read(|cx| host.read(cx).dialog.clone());
+    Boot {
+        window,
+        state,
+        dialog,
+    }
 }
 
 fn press(cx: &mut TestAppContext, boot: &Boot, key: &str) {
@@ -155,6 +158,30 @@ fn scroll_to_bottom(cx: &mut TestAppContext, boot: &Boot, id: &str) {
         window.render_frame(cx);
     })
     .expect("scroll the settings window");
+}
+
+fn scroll_into_view(cx: &mut TestAppContext, boot: &Boot, container: &str, target: &str) {
+    cx.update_window(boot.window, |_, window, cx| {
+        window.render_frame(cx);
+        let box_bounds = window.find(container.to_owned()).bounds();
+        let target_bounds = window.find(target.to_owned()).bounds();
+        let delta_y = if target_bounds.bottom() > box_bounds.bottom() {
+            box_bounds.bottom() - target_bounds.bottom() - px(16.)
+        } else if target_bounds.top() < box_bounds.top() {
+            box_bounds.top() - target_bounds.top() + px(16.)
+        } else {
+            px(0.)
+        };
+        if delta_y != px(0.) {
+            window.scroll(
+                container.to_owned(),
+                ScrollDelta::Pixels(point(px(0.), delta_y)),
+                cx,
+            );
+            window.render_frame(cx);
+        }
+    })
+    .expect("scroll target into view");
 }
 
 fn label_of(cx: &mut TestAppContext, window: gpui_kit::AnyWindowHandle, id: &str) -> String {
@@ -254,6 +281,7 @@ fn tab_id(tab: SettingsTab) -> String {
 fn section_key(tab: SettingsTab) -> &'static str {
     match tab {
         SettingsTab::General => "settings.section.general",
+        SettingsTab::Appearance => "settings.section.appearance",
         SettingsTab::Playback => "settings.section.playback",
         SettingsTab::About => "settings.section.about",
         PROVIDERS => "providers.section",
@@ -378,6 +406,7 @@ fn settings_sidebar_groups_chat_pages_under_plugin_name(cx: &mut TestAppContext)
             [
                 "Preferences",
                 "General",
+                "Appearance",
                 "Playback",
                 "About & Diagnostics",
                 "AI Chat",
@@ -523,61 +552,44 @@ async fn closing_settings_clears_plugin_page_secret_inputs(cx: &mut TestAppConte
 }
 
 #[gpui_kit::test]
-fn tab_menu_plugin_settings_opens_first_page(cx: &mut TestAppContext) {
+fn host_plugin_settings_pages_open_requested_page_and_skip_non_settings_plugins(
+    cx: &mut TestAppContext,
+) {
     let boot = boot_workbench(cx);
-    let tab_menu = "dock-menu-plugin-settings";
-    for plugin in ["transcode", "properties", "cover-viewer", "chat"] {
-        let tab = cx.update(|cx| {
-            boot.state.update(cx, |state, cx| {
-                let tab = state.open_plugin_tab(
-                    plugin,
-                    DockZoneId::Right,
-                    None,
-                    serde_json::Value::Null,
-                    cx,
-                );
-                state.activate_dock_tab(&tab, cx);
-                tab
-            })
-        });
-        cx.update_window(boot.window, |_, window, cx| {
-            window.render_frame(cx);
-            window.right_click(format!("dock-tab-{tab}"), cx);
+    let registry_modules = [
+        ("transcode", rv_plugin_transcode::module()),
+        ("properties", rv_plugin_properties::module()),
+        ("cover-viewer", rv_plugin_cover_viewer::module()),
+        ("chat", rv_plugin_chat::module()),
+    ];
+    for (id, module) in registry_modules {
+        assert_eq!(module.id(), id);
+        if id == "chat" {
+            let pages: Vec<_> = module.settings_pages().iter().map(|p| p.id).collect();
+            assert_eq!(pages, vec!["providers", "skills", "mcp"]);
+        } else {
             assert!(
-                window.try_find("dock-menu-close").is_some(),
-                "tab menu for {plugin}"
+                module.settings_pages().is_empty(),
+                "{id} contributes no settings pages"
             );
-            if plugin == "chat" {
-                assert!(
-                    window.try_find(tab_menu).is_some(),
-                    "chat contributes settings pages"
-                );
-                assert!(window.find(tab_menu).visible());
-                window.click(tab_menu, cx);
-                assert_eq!(boot.state.read(cx).settings_tab(), PROVIDERS);
-                window.render_frame(cx);
-                assert!(window.find("settings-dialog").visible());
-                assert_eq!(
-                    window.find("settings-tab-chat-providers").selected(),
-                    Some(true)
-                );
-                assert!(window.find("providers-workbench").visible());
-            } else {
-                assert!(
-                    window.try_find(tab_menu).is_none(),
-                    "{plugin} contributes no settings pages"
-                );
-                window.press("escape", cx);
-            }
-        })
-        .unwrap();
-        if plugin != "chat" {
-            cx.update(|cx| {
-                boot.state
-                    .update(cx, |state, cx| state.close_dock_tab(&tab, cx))
-            });
         }
     }
+
+    cx.update(|cx| {
+        let host = rv_ui::test_support::plugin_host(boot.state.read(cx), None);
+        host.services().open_settings_page("chat", "providers", cx);
+    });
+    cx.update_window(boot.window, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(boot.state.read(cx).settings_tab(), PROVIDERS);
+        assert!(window.find("settings-dialog").visible());
+        assert_eq!(
+            window.find("settings-tab-chat-providers").selected(),
+            Some(true)
+        );
+        assert!(window.find("providers-workbench").visible());
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]
@@ -861,6 +873,7 @@ fn modal_chrome_search_escape_and_all_six_tabs(cx: &mut TestAppContext) {
         );
         for id in [
             "settings-tab-general",
+            "settings-tab-appearance",
             "settings-tab-playback",
             "settings-tab-about",
             "settings-tab-chat-providers",
@@ -873,6 +886,7 @@ fn modal_chrome_search_escape_and_all_six_tabs(cx: &mut TestAppContext) {
     })
     .unwrap();
     for (key, active) in [
+        ("down", SettingsTab::Appearance),
         ("down", SettingsTab::Playback),
         ("end", LYRICS),
         ("up", MCP),
@@ -884,6 +898,7 @@ fn modal_chrome_search_escape_and_all_six_tabs(cx: &mut TestAppContext) {
         cx.update(|cx| assert_eq!(boot.state.read(cx).settings_tab(), active));
     }
     for (id, tab) in [
+        ("settings-tab-appearance", "settings.section.appearance"),
         ("settings-tab-playback", "settings.section.playback"),
         ("settings-tab-about", "settings.section.about"),
         ("settings-tab-chat-providers", "providers.section"),
@@ -1215,10 +1230,10 @@ async fn skills_filter_toggle_install_and_remove(cx: &mut TestAppContext) {
     });
     assert_eq!(body, detail.body);
     assert!(body.contains("read_skill_resource"), "{body}");
-    assert_eq!(
-        label_of(cx, boot.window, "skill-meta-license"),
-        t(Locale::EnUs, "skills.preview.license")
-    );
+    cx.update_window(boot.window, |_, window, _| {
+        assert!(window.try_find("skill-meta-license").is_none());
+    })
+    .unwrap();
     assert_eq!(
         label_of(cx, boot.window, "skill-meta-allowed-tools"),
         t(Locale::EnUs, "skills.preview.allowedTools")
@@ -1248,7 +1263,7 @@ async fn skills_filter_toggle_install_and_remove(cx: &mut TestAppContext) {
     let folder = tempfile::tempdir().unwrap();
     std::fs::write(
         folder.path().join("SKILL.md"),
-        "---\nname: demo-skill\ndescription: Demonstrate a user skill\ncompatibility: \"Local audio libraries\"\n---\n\nDo the demo steps.\n",
+        "---\nname: demo-skill\ndescription: Demonstrate a user skill\nlicense: MIT\ncompatibility: \"Local audio libraries\"\n---\n\nDo the demo steps.\n",
     )
     .unwrap();
     click(cx, &boot, "skills-install-toggle");
@@ -1281,6 +1296,10 @@ async fn skills_filter_toggle_install_and_remove(cx: &mut TestAppContext) {
     wait_for_element(cx, &boot, "skill-body").await;
     let installed = label_of(cx, boot.window, "skill-body");
     assert!(installed.contains("Do the demo steps."), "{installed}");
+    assert_eq!(
+        label_of(cx, boot.window, "skill-meta-license"),
+        t(Locale::EnUs, "skills.preview.license")
+    );
     assert_eq!(
         label_of(cx, boot.window, "skill-meta-compatibility"),
         "Compatibility"
@@ -1607,6 +1626,7 @@ async fn settings_read_and_catalog_errors_can_be_retried(cx: &mut TestAppContext
         assert_eq!(player.mode, PlaybackMode::Shuffle);
         assert_eq!(player.volume, 0.37);
     });
+    open_tab(cx, &boot, SettingsTab::Appearance);
     cx.update_window(boot.window, |_, window, _| {
         assert!(window.try_find("settings-read-error-retry").is_none());
         let theme_tabs = window
@@ -1695,6 +1715,7 @@ fn settings_clears_credentials_errors_and_armed_actions(cx: &mut TestAppContext)
     with_providers(cx, &boot, |view, _, cx| {
         assert!(!view.providers.add_key.read(cx).presentation().is_masked())
     });
+    scroll_into_view(cx, &boot, "provider-add-form", "provider-add-cancel");
     click(cx, &boot, "provider-add-cancel");
     with_providers(cx, &boot, |view, _, cx| {
         assert!(view.providers.add_key.read(cx).presentation().is_masked());
@@ -1799,6 +1820,13 @@ async fn providers_loopback_discovery_test_and_star(cx: &mut TestAppContext) {
         tested.rsplit_once(" · ").map(|(_, count)| count),
         Some("2 models")
     );
+    let detail_id = cx.update(|cx| {
+        format!(
+            "provider-detail-{}",
+            boot.state.read(cx).app().providers_list().unwrap()[0].id
+        )
+    });
+    scroll_into_view(cx, &boot, &detail_id, "provider-edit-cancel");
     click(cx, &boot, "provider-edit-cancel");
     click(cx, &boot, "provider-fetch-models-btn");
     received.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -1862,13 +1890,7 @@ async fn providers_loopback_discovery_test_and_star(cx: &mut TestAppContext) {
             "gpt-test"
         );
     });
-    let detail_id = cx.update(|cx| {
-        format!(
-            "provider-detail-{}",
-            boot.state.read(cx).app().providers_list().unwrap()[0].id
-        )
-    });
-    scroll_to_bottom(cx, &boot, &detail_id);
+    scroll_into_view(cx, &boot, &detail_id, "provider-edit-cancel");
     click(cx, &boot, "provider-edit-cancel");
     click(cx, &boot, "provider-model-star-gpt-other");
     cx.update(|cx| {
@@ -3263,7 +3285,7 @@ fn settings_radio_groups_select_and_move_focus_with_navigation_keys(cx: &mut Tes
     let boot = boot(cx);
     for (tab, group, first, last) in [
         (
-            SettingsTab::General,
+            SettingsTab::Appearance,
             "settings-theme-options",
             "settings-theme-system",
             "settings-theme-dark",
@@ -4375,6 +4397,12 @@ fn mcp_control_labels_scope_servers_tools_and_headers_in_every_locale(cx: &mut T
                     format!("{} {name}", t(locale, "mcp.form.headers.remove"))
                 );
             }
+            scroll_into_view(
+                cx,
+                &boot,
+                &format!("mcp-server-detail-{}", server.id),
+                "mcp-edit-cancel",
+            );
             click(cx, &boot, "mcp-edit-cancel");
             assert_eq!(
                 label_of(cx, boot.window, "mcp-delete-btn"),

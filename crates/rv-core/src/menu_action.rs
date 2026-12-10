@@ -52,12 +52,8 @@ pub enum MenuAction {
     PlaybackModeRandom,
     #[serde(rename = "playback:mode:shuffle")]
     PlaybackModeShuffle,
-    #[serde(rename = "view:toggleLeftDock")]
-    ViewToggleLeftDock,
-    #[serde(rename = "view:toggleRightDock")]
-    ViewToggleRightDock,
-    #[serde(rename = "view:toggleBottomDock")]
-    ViewToggleBottomDock,
+    #[serde(rename = "view:toggleEditLayout")]
+    ViewToggleEditLayout,
     #[serde(rename = "view:resetLayout")]
     ViewResetLayout,
     #[serde(rename = "view:column:reset")]
@@ -80,8 +76,6 @@ pub enum MenuAction {
     ViewColumnToggleYear,
     #[serde(rename = "view:column:toggle:format")]
     ViewColumnToggleFormat,
-    #[serde(rename = "view:column:toggle:health")]
-    ViewColumnToggleHealth,
     #[serde(rename = "view:column:toggle:duration")]
     ViewColumnToggleDuration,
     #[serde(rename = "view:column:toggle:cover")]
@@ -148,10 +142,12 @@ pub enum MenuAction {
     ViewLocaleFr,
     #[serde(rename = "view:locale:ru")]
     ViewLocaleRu,
+    #[serde(rename = "help:welcomeWalkthrough")]
+    HelpWelcomeWalkthrough,
 }
 
 impl MenuAction {
-    pub const ALL: [Self; 72] = [
+    pub const ALL: [Self; 70] = [
         Self::SettingsGeneral,
         Self::SettingsPlayback,
         Self::SettingsAbout,
@@ -176,9 +172,7 @@ impl MenuAction {
         Self::PlaybackModeRepeatOne,
         Self::PlaybackModeRandom,
         Self::PlaybackModeShuffle,
-        Self::ViewToggleLeftDock,
-        Self::ViewToggleRightDock,
-        Self::ViewToggleBottomDock,
+        Self::ViewToggleEditLayout,
         Self::ViewResetLayout,
         Self::ViewColumnReset,
         Self::ViewColumnToggleTitle,
@@ -190,7 +184,6 @@ impl MenuAction {
         Self::ViewColumnToggleDiscNo,
         Self::ViewColumnToggleYear,
         Self::ViewColumnToggleFormat,
-        Self::ViewColumnToggleHealth,
         Self::ViewColumnToggleDuration,
         Self::ViewColumnToggleCover,
         Self::ViewColumnToggleSampleSpec,
@@ -224,6 +217,7 @@ impl MenuAction {
         Self::ViewLocaleEs,
         Self::ViewLocaleFr,
         Self::ViewLocaleRu,
+        Self::HelpWelcomeWalkthrough,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -252,9 +246,7 @@ impl MenuAction {
             Self::PlaybackModeRepeatOne => "playback:mode:repeat-one",
             Self::PlaybackModeRandom => "playback:mode:random",
             Self::PlaybackModeShuffle => "playback:mode:shuffle",
-            Self::ViewToggleLeftDock => "view:toggleLeftDock",
-            Self::ViewToggleRightDock => "view:toggleRightDock",
-            Self::ViewToggleBottomDock => "view:toggleBottomDock",
+            Self::ViewToggleEditLayout => "view:toggleEditLayout",
             Self::ViewResetLayout => "view:resetLayout",
             Self::ViewColumnReset => "view:column:reset",
             Self::ViewColumnToggleTitle => "view:column:toggle:title",
@@ -266,7 +258,6 @@ impl MenuAction {
             Self::ViewColumnToggleDiscNo => "view:column:toggle:discNo",
             Self::ViewColumnToggleYear => "view:column:toggle:year",
             Self::ViewColumnToggleFormat => "view:column:toggle:format",
-            Self::ViewColumnToggleHealth => "view:column:toggle:health",
             Self::ViewColumnToggleDuration => "view:column:toggle:duration",
             Self::ViewColumnToggleCover => "view:column:toggle:cover",
             Self::ViewColumnToggleSampleSpec => "view:column:toggle:sampleSpec",
@@ -300,6 +291,7 @@ impl MenuAction {
             Self::ViewLocaleEs => "view:locale:es",
             Self::ViewLocaleFr => "view:locale:fr",
             Self::ViewLocaleRu => "view:locale:ru",
+            Self::HelpWelcomeWalkthrough => "help:welcomeWalkthrough",
         }
     }
 
@@ -319,18 +311,38 @@ mod tests {
     use super::MenuAction;
 
     #[test]
-    fn removed_dedupe_organize_actions_do_not_deserialize() {
-        for raw in ["\"dialog:organize\"", "\"dialog:duplicates\""] {
+    fn removed_actions_do_not_deserialize_and_new_canvas_actions_round_trip() {
+        for raw in [
+            "\"dialog:organize\"",
+            "\"dialog:duplicates\"",
+            "\"view:toggleLeftDock\"",
+            "\"view:toggleRightDock\"",
+            "\"view:toggleBottomDock\"",
+        ] {
             assert!(
                 serde_json::from_str::<MenuAction>(raw).is_err(),
                 "{raw} must be unknown"
             );
         }
-        assert_eq!(MenuAction::ALL.len(), 72);
+        assert_eq!(MenuAction::ALL.len(), 70);
         assert!(
             MenuAction::ALL
                 .iter()
                 .all(|action| !matches!(action.as_str(), "dialog:organize" | "dialog:duplicates"))
         );
+
+        for (action, wire) in [
+            (MenuAction::ViewToggleEditLayout, "view:toggleEditLayout"),
+            (
+                MenuAction::HelpWelcomeWalkthrough,
+                "help:welcomeWalkthrough",
+            ),
+        ] {
+            assert_eq!(action.as_str(), wire);
+            assert_eq!(MenuAction::from_code(wire), Some(action));
+            let json = serde_json::to_string(&action).unwrap();
+            assert_eq!(json, format!("\"{wire}\""));
+            assert_eq!(serde_json::from_str::<MenuAction>(&json).unwrap(), action);
+        }
     }
 }

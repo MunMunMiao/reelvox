@@ -11,56 +11,118 @@ use gpui_kit::{
     Subscription, TestAppContext, Window, size,
 };
 use rv_audio::PlayerStatus;
-use rv_core::{DockZoneId, MenuAction, SettingsPatch};
+use rv_core::{MenuAction, SettingsPatch, WorkspaceState};
 use rv_plugin_api::{
-    CommandContribution, HostEvent, Invocation, MenuContribution, MenuGroup, MenuItemAction,
-    NewTab, Plugin, PluginCategory, PluginHost, PluginManifest, SubmenuItem, decode_state,
+    CommandContribution, EntryManifest, HostEvent, Invocation, LaunchPlan, LauncherContribution,
+    MenuContribution, MenuGroup, MenuItemAction, PluginCategory, PluginEntry, PluginHost,
+    PluginModule, SelectionScope, SettingsPageContribution, SubmenuItem, SurfaceKind, decode_state,
     encode_state,
 };
 use serde::{Deserialize, Serialize};
 
-use super::{PluginRegistry, builtin_plugins};
-use crate::state::{WorkbenchState, active_group_placement};
-use crate::test_support::{Boot, boot, dock_control_id, edit_text, seed_one_track, seed_tracks};
+use super::{PluginRegistry, builtin_modules};
+use crate::state::{SettingsTab, WorkbenchState};
+use crate::test_support::{Boot, boot, edit_text, seed_one_track, seed_tracks, wait_for_element};
 use crate::tests::{sample_wav, wait_until};
 use rv_plugin_properties::PropertiesTabState;
 
-#[derive(Debug)]
-struct Probe {
-    manifest: PluginManifest,
-    calls: RefCell<Vec<(String, Invocation)>>,
+struct ProbeSettingsView;
+
+impl Render for ProbeSettingsView {
+    fn render(
+        &mut self,
+        _: &mut Window,
+        _: &mut gpui_kit::Context<Self>,
+    ) -> impl gpui_kit::IntoElement {
+        Label::new("Probe Settings").id("probe-settings-body")
+    }
 }
 
-impl Probe {
-    fn new() -> Rc<Self> {
-        Rc::new(Self {
-            manifest: PluginManifest {
-                id: "probe",
-                name_key: "shell.dock.newChat",
+struct ProbeModule {
+    entries: Vec<Rc<dyn PluginEntry>>,
+    pages: Vec<SettingsPageContribution>,
+}
+
+impl std::fmt::Debug for ProbeModule {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ProbeModule")
+            .field("id", &self.id())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ProbeModule {
+    fn new(with_submenu: bool) -> (Rc<Self>, Rc<ProbeItemEntry>) {
+        let live: Rc<dyn PluginEntry> = Rc::new(ProbeLiveEntry(EntryManifest {
+            id: "probe.live",
+            module_id: "probe",
+            name_key: "shell.dock.newChat",
+            icon: IconName::Play,
+            category: PluginCategory::View,
+            selection: SelectionScope::Any,
+            launcher: Some(LauncherContribution {
+                run_id: "live",
+                command_label_key: "shell.dock.newChat",
+                keywords: &["probe"],
+            }),
+            surface: SurfaceKind::CanvasBlock {
+                default_span: (16, 16),
+            },
+            min_size: size(Default::default(), Default::default()),
+            menu_items: vec![],
+            commands: vec![],
+        }));
+        let mut menu_items = vec![
+            MenuContribution {
+                id: "look",
+                group: MenuGroup::View,
+                order: -10,
+                label_key: |_| "properties.menu.view",
+                enabled: |_| true,
+                action: MenuItemAction::Command("look"),
+            },
+            MenuContribution {
+                id: "fix",
+                group: MenuGroup::Edit,
+                order: 0,
+                label_key: |_| "properties.menu.view",
+                enabled: |ctx| ctx.track_ids.len() == 1,
+                action: MenuItemAction::Command("ping"),
+            },
+        ];
+        if with_submenu {
+            menu_items.push(MenuContribution {
+                id: "more",
+                group: MenuGroup::View,
+                order: 0,
+                label_key: |_| "shell.dock.newChat",
+                enabled: |_| true,
+                action: MenuItemAction::Submenu(|_, host, cx| {
+                    vec![SubmenuItem {
+                        id: "option".into(),
+                        label: host.t("shell.dock.newChat", cx).into(),
+                        command: "ping",
+                        arg: Some("option-value".into()),
+                    }]
+                }),
+            });
+        }
+        let item = Rc::new(ProbeItemEntry {
+            manifest: EntryManifest {
+                id: "probe.item",
+                module_id: "probe",
+                name_key: "properties.menu.view",
                 icon: IconName::Play,
-                category: PluginCategory::View,
-                new_tab_command: Some("new"),
-                default_zone: DockZoneId::Right,
+                category: PluginCategory::Edit,
+                selection: SelectionScope::SingleOnly,
+                launcher: None,
+                surface: SurfaceKind::CanvasBlock {
+                    default_span: (8, 8),
+                },
                 min_size: size(Default::default(), Default::default()),
-                menu_items: vec![
-                    MenuContribution {
-                        id: "look",
-                        group: MenuGroup::View,
-                        order: -10,
-                        label_key: |_| "properties.menu.view",
-                        enabled: |_| true,
-                        action: MenuItemAction::Command("look"),
-                    },
-                    MenuContribution {
-                        id: "fix",
-                        group: MenuGroup::Edit,
-                        order: 0,
-                        label_key: |_| "properties.menu.view",
-                        enabled: |ctx| ctx.track_ids.len() == 1,
-                        action: MenuItemAction::Command("ping"),
-                    },
-                ],
-                commands: ["ping", "new", "look"]
+                menu_items,
+                commands: ["ping", "look"]
                     .into_iter()
                     .map(|id| CommandContribution {
                         id,
@@ -68,30 +130,69 @@ impl Probe {
                         keywords: if id == "ping" { &["ping"] } else { &[] },
                         shortcuts: &[],
                         native_menu: None,
-                        needs_selection: id == "look",
+                        selection: if id == "look" {
+                            SelectionScope::SingleOnly
+                        } else {
+                            SelectionScope::Any
+                        },
+                        hidden: false,
                     })
                     .collect(),
-                settings_pages: vec![],
             },
             calls: RefCell::default(),
-        })
+        });
+        let module = Rc::new(Self {
+            entries: vec![live, item.clone()],
+            pages: vec![SettingsPageContribution {
+                id: "probe-settings",
+                label_key: "shell.dock.pluginSettings",
+                icon: IconName::Settings,
+            }],
+        });
+        (module, item)
     }
+}
+
+impl PluginModule for ProbeModule {
+    fn id(&self) -> &'static str {
+        "probe"
+    }
+
+    fn name_key(&self) -> &'static str {
+        "shell.dock.pluginSettings"
+    }
+
+    fn entries(&self) -> &[Rc<dyn PluginEntry>] {
+        &self.entries
+    }
+
+    fn settings_pages(&self) -> &[SettingsPageContribution] {
+        &self.pages
+    }
+
+    fn settings_page(
+        &self,
+        page_id: &str,
+        _host: PluginHost,
+        _window: &mut Window,
+        cx: &mut App,
+    ) -> Option<AnyView> {
+        (page_id == "probe-settings").then(|| cx.new(|_| ProbeSettingsView).into())
+    }
+}
+
+#[derive(Debug)]
+struct ProbeLiveEntry(EntryManifest);
+
+#[derive(Debug)]
+struct ProbeItemEntry {
+    manifest: EntryManifest,
+    calls: RefCell<Vec<(String, Invocation)>>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
 struct ProbeTabState {
-    follow: bool,
     track_ids: Vec<i64>,
-}
-
-impl ProbeTabState {
-    fn new_tab(&self) -> NewTab {
-        NewTab {
-            title: None,
-            state: encode_state(self),
-            zone: None,
-        }
-    }
 }
 
 struct ProbeView {
@@ -112,9 +213,9 @@ impl Render for ProbeView {
     }
 }
 
-impl Plugin for Probe {
-    fn manifest(&self) -> &PluginManifest {
-        &self.manifest
+impl PluginEntry for ProbeLiveEntry {
+    fn manifest(&self) -> &EntryManifest {
+        &self.0
     }
 
     fn create_view(
@@ -124,18 +225,13 @@ impl Plugin for Probe {
         _: &mut Window,
         cx: &mut App,
     ) -> AnyView {
-        let ProbeTabState { follow, track_ids } = host.state(cx);
-        let track_id = if follow {
-            host.services().now_playing(cx).map(|track| track.track_id)
-        } else {
-            track_ids.first().copied()
-        };
+        let track_id = host.services().player(cx).track_id();
         let events = host.services().events(cx);
         cx.new(|cx| ProbeView {
             track_id,
             _events: cx.subscribe(&events, move |view: &mut ProbeView, _, event, cx| {
-                if follow && let HostEvent::PlayerChanged { now_playing } = event {
-                    view.track_id = now_playing.as_ref().map(|track| track.track_id);
+                if let HostEvent::PlayerChanged(player) = event {
+                    view.track_id = player.track_id();
                     host.services()
                         .set_tab_title(&tab_id, Some("♪ probe".into()), cx);
                     cx.notify();
@@ -144,95 +240,151 @@ impl Plugin for Probe {
         })
         .into()
     }
+}
 
-    fn run_command(&self, command: &str, invocation: Invocation, host: &PluginHost, cx: &mut App) {
-        match command {
-            "new" => {
-                if let Some(tab_id) = host.find_tab("probe", cx, |tab: &ProbeTabState| tab.follow) {
-                    host.services().focus_tab(&tab_id, cx);
-                } else {
-                    let state = ProbeTabState {
-                        follow: true,
-                        track_ids: vec![],
-                    };
-                    host.services().open_tab("probe", state.new_tab(), cx);
-                }
-            }
-            "look" => {
-                let state = ProbeTabState {
-                    follow: false,
+impl PluginEntry for ProbeItemEntry {
+    fn manifest(&self) -> &EntryManifest {
+        &self.manifest
+    }
+
+    fn create_view(
+        &self,
+        _tab_id: SharedString,
+        host: PluginHost,
+        _: &mut Window,
+        cx: &mut App,
+    ) -> AnyView {
+        let ProbeTabState { track_ids } = host.state(cx);
+        let track_id = track_ids.first().copied();
+        let events = host.services().events(cx);
+        cx.new(|cx| ProbeView {
+            track_id,
+            _events: cx.subscribe(&events, move |_, _, _, _| {}),
+        })
+        .into()
+    }
+
+    fn plan_command(
+        &self,
+        command_id: &str,
+        invocation: Invocation,
+        _host: &PluginHost,
+        _cx: &mut App,
+    ) -> Option<LaunchPlan> {
+        if command_id == "look" {
+            let track_id = invocation.track_ids.first().copied()?;
+            return Some(LaunchPlan {
+                run_id: format!("look:{track_id}"),
+                state: encode_state(&ProbeTabState {
                     track_ids: invocation.track_ids,
-                };
-                host.services().open_tab("probe", state.new_tab(), cx);
-            }
-            _ => self.calls.borrow_mut().push((command.into(), invocation)),
+                }),
+                title: None,
+            });
         }
+        self.calls
+            .borrow_mut()
+            .push((command_id.into(), invocation));
+        None
     }
 }
 
-fn install_probe(cx: &mut TestAppContext) -> Rc<Probe> {
-    let probe = Probe::new();
+fn install_probe(cx: &mut TestAppContext) -> (Rc<ProbeModule>, Rc<ProbeItemEntry>) {
+    let (module, item) = ProbeModule::new(false);
     cx.update(|cx| {
-        let mut plugins = builtin_plugins();
-        plugins.push(probe.clone());
-        PluginRegistry::install(cx, plugins);
+        let mut modules = builtin_modules();
+        modules.push(module.clone());
+        PluginRegistry::install(cx, modules);
     });
-    probe
+    (module, item)
 }
 
 #[gpui_kit::test]
 fn row_menu_groups_plugin_items_by_group_and_order(cx: &mut TestAppContext) {
-    let probe = install_probe(cx);
+    let (probe, _) = install_probe(cx);
     let Boot { window, state, .. } = boot(cx);
     let ids = seed_tracks(&state, cx);
+    wait_for_element(cx, window, format!("track-row-{}", ids[0]));
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
         window.right_click(format!("track-row-{}", ids[0]), cx);
-        let menu = window.within("track-context-menu");
+        let menu = window.within("library-row-menu-surface");
+        let transcode_as_label = rv_i18n::t(rv_core::Locale::EnUs, "transcode.menu.transcodeAs");
         let order = [
-            "ctx-play",
-            "ctx-group-view",
-            "ctx-probe-look",
-            "ctx-cover-viewer-view",
-            "ctx-lyrics-view",
-            "ctx-group-edit",
-            "ctx-probe-fix",
-            "ctx-properties-edit",
-            "ctx-lyrics-edit",
-            "ctx-group-process",
-            "ctx-transcode-add",
-            "ctx-transcode-transcode-as",
-            "ctx-copy-tracks",
-            "ctx-remove-from-worklist",
+            "ctx-row-play",
+            "ctx-plugin-probe.item-look",
+            "ctx-plugin-cover-viewer.track-view",
+            "ctx-plugin-spectrogram.track-inspect",
+            "ctx-plugin-lyrics.track-view",
+            "ctx-plugin-probe.item-fix",
+            "ctx-plugin-properties-edit",
+            "ctx-plugin-lyrics.track-edit",
+            "ctx-plugin-transcode.dispatch-add",
+            "ctx-row-copy",
+            "ctx-row-remove-worklist",
             "ctx-undo-edit",
         ];
         for [first, second] in order.array_windows() {
-            assert!(menu.find(*first).bounds().top() < menu.find(*second).bounds().top());
+            assert!(
+                menu.find(*first).bounds().top() < menu.find(*second).bounds().top(),
+                "{first} should appear above {second}"
+            );
         }
+        assert!(
+            menu.find("ctx-plugin-transcode.dispatch-add")
+                .bounds()
+                .top()
+                < menu.find_by_label(transcode_as_label).bounds().top()
+                && menu.find_by_label(transcode_as_label).bounds().top()
+                    < menu.find("ctx-row-copy").bounds().top(),
+            "transcode-as submenu should sit between transcode add and copy"
+        );
         window.press("escape", cx);
         PluginRegistry::install(cx, vec![probe]);
         window.right_click(format!("track-row-{}", ids[0]), cx);
-        assert!(window.try_find("ctx-group-process").is_none());
+        assert!(
+            window
+                .try_find("ctx-plugin-transcode.dispatch-add")
+                .is_none()
+        );
     })
     .unwrap();
 }
 
 #[gpui_kit::test]
-fn single_only_item_is_disabled_for_multi_selection(cx: &mut TestAppContext) {
-    let probe = install_probe(cx);
+fn single_only_item_omitted_for_multi_selection_and_kept_for_single_selection(
+    cx: &mut TestAppContext,
+) {
+    let (_, probe) = install_probe(cx);
     let Boot { window, state, .. } = boot(cx);
     let ids = seed_tracks(&state, cx);
+    wait_for_element(cx, window, format!("track-row-{}", ids[0]));
     cx.update_window(window, |_, window, cx| {
         state.update(cx, |state, cx| state.select_tracks(ids[..2].to_vec(), cx));
         window.render_frame(cx);
         window.right_click(format!("track-row-{}", ids[0]), cx);
-        assert_eq!(window.find("ctx-probe-fix").disabled(), Some(true));
-        window.click("ctx-probe-fix", cx);
-        assert!(window.find("ctx-probe-fix").visible());
+        // Review Focus #5: SingleOnly entries omitted completely on multi-select; SingleOrMulti kept.
+        assert!(window.try_find("ctx-plugin-probe.item-fix").is_none());
+        assert!(window.try_find("ctx-plugin-probe.item-look").is_none());
+        assert!(window.try_find("ctx-plugin-lyrics.track-view").is_none());
+        assert!(window.try_find("ctx-plugin-lyrics.track-edit").is_none());
+        assert!(window.find("ctx-plugin-cover-viewer.track-view").visible());
+        assert!(
+            window
+                .find("ctx-plugin-spectrogram.track-inspect")
+                .visible()
+        );
+        assert!(window.find("ctx-plugin-properties-edit").visible());
+        assert!(window.find("ctx-plugin-transcode.dispatch-add").visible());
         window.press("escape", cx);
         window.right_click(format!("track-row-{}", ids[2]), cx);
-        assert_ne!(window.find("ctx-probe-fix").disabled(), Some(true));
-        window.click("ctx-probe-fix", cx);
+        assert!(window.find("ctx-plugin-probe.item-fix").visible());
+        assert_ne!(
+            window.find("ctx-plugin-probe.item-fix").disabled(),
+            Some(true)
+        );
+        assert!(window.find("ctx-plugin-lyrics.track-view").visible());
+        assert!(window.find("ctx-plugin-lyrics.track-edit").visible());
+        window.click("ctx-plugin-probe.item-fix", cx);
     })
     .unwrap();
     let calls = probe.calls.borrow();
@@ -242,39 +394,34 @@ fn single_only_item_is_disabled_for_multi_selection(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn plugin_submenu_passes_arguments_through_the_row_menu(cx: &mut TestAppContext) {
-    let mut probe = Probe::new();
-    Rc::get_mut(&mut probe)
-        .unwrap()
-        .manifest
-        .menu_items
-        .push(MenuContribution {
-            id: "more",
-            group: MenuGroup::View,
-            order: 0,
-            label_key: |_| "properties.menu.view",
-            enabled: |_| true,
-            action: MenuItemAction::Submenu(|_, host, cx| {
-                vec![SubmenuItem {
-                    id: "option".into(),
-                    label: host.t("shell.dock.newChat", cx).into(),
-                    command: "ping",
-                    arg: Some("option-value".into()),
-                }]
-            }),
-        });
+    let (module, probe) = ProbeModule::new(true);
     cx.update(|cx| {
-        let mut plugins = builtin_plugins();
-        plugins.push(probe.clone());
-        PluginRegistry::install(cx, plugins);
+        let mut modules = builtin_modules();
+        modules.push(module);
+        PluginRegistry::install(cx, modules);
     });
     let Boot { window, state, .. } = boot(cx);
     let ids = seed_tracks(&state, cx);
+    wait_for_element(cx, window, format!("track-row-{}", ids[0]));
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
         window.right_click(format!("track-row-{}", ids[0]), cx);
-        window.click("ctx-probe-more", cx);
-        assert!(window.find("ctx-probe-more-option").visible());
-        window.click("ctx-probe-more-option", cx);
+        let more_label = rv_i18n::t(rv_core::Locale::EnUs, "shell.dock.newChat");
+        let more_pos = window
+            .within("library-row-menu-surface")
+            .find_by_label(more_label)
+            .bounds()
+            .center();
+        window.dispatch_event(
+            gpui_kit::PlatformInput::MouseMove(gpui_kit::MouseMoveEvent {
+                position: more_pos,
+                ..Default::default()
+            }),
+            cx,
+        );
+        window.render_frame(cx);
+        assert!(window.find("ctx-plugin-sub-probe.item-option").visible());
+        window.click("ctx-plugin-sub-probe.item-option", cx);
     })
     .unwrap();
     let calls = probe.calls.borrow();
@@ -285,58 +432,74 @@ fn plugin_submenu_passes_arguments_through_the_row_menu(cx: &mut TestAppContext)
 }
 
 #[gpui_kit::test]
-fn add_menu_lists_only_plugins_with_new_tab_command(cx: &mut TestAppContext) {
+fn two_tier_module_shares_settings_page_across_entries(cx: &mut TestAppContext) {
+    install_probe(cx);
+    let Boot { window, state, .. } = boot(cx);
+    cx.update(|cx| {
+        state.update(cx, |state, cx| {
+            let _ = state.add_canvas_block("probe.live", cx);
+            state.open_settings(
+                SettingsTab::Plugin {
+                    plugin: "probe",
+                    page: "probe-settings",
+                },
+                cx,
+            );
+        });
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("settings-dialog").visible());
+        assert_eq!(
+            state.read(cx).settings_tab(),
+            SettingsTab::Plugin {
+                plugin: "probe",
+                page: "probe-settings",
+            }
+        );
+        let matching_tabs = window
+            .within("settings-tabs")
+            .find_all_by_role(gpui_kit::Role::Tab)
+            .into_iter()
+            .filter(|tab| tab.label() == Some("Plugin Settings…"))
+            .collect::<Vec<_>>();
+        assert_eq!(matching_tabs.len(), 1);
+        assert!(window.find("probe-settings-body").visible());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn add_menu_hides_running_launchers_and_shows_unmounted(cx: &mut TestAppContext) {
     install_probe(cx);
     let Boot { window, state, .. } = boot(cx);
     cx.update_window(window, |_, window, cx| {
-        state.update(cx, |state, cx| {
-            state.set_dock_open(DockZoneId::Right, true, cx)
-        });
+        state.update(cx, |state, cx| state.open_block_palette(cx));
         window.render_frame(cx);
-        window.click(
-            dock_control_id(state.read(cx), DockZoneId::Right, "add"),
-            cx,
-        );
-        assert!(window.find("dock-menu-chat").visible());
-        assert!(window.find("dock-menu-transcode").visible());
-        assert!(window.try_find("dock-menu-properties").is_none());
-        assert!(window.find("dock-menu-probe").visible());
-        window.press("escape", cx);
-        state.update(cx, |state, cx| {
-            state.set_dock_open(DockZoneId::Left, true, cx)
-        });
-        window.render_frame(cx);
-        assert!(window.find("empty-new-chat").visible());
-        assert!(window.find("empty-new-transcode").visible());
-        assert!(window.try_find("empty-new-properties").is_none());
-        window.click("empty-new-chat", cx);
-    })
-    .unwrap();
-    let group = cx.read(|cx| {
-        state
-            .read(cx)
-            .workspace()
-            .docks
-            .left
-            .active_group_id
-            .clone()
-            .unwrap()
-    });
-    cx.update_window(window, |_, window, cx| {
-        window.render_frame(cx);
-        window.click(format!("dock-group-{group}-add"), cx);
-        window.click("dock-menu-chat", cx);
-    })
-    .unwrap();
-    cx.read(|cx| {
-        let state = state.read(cx);
-        let tabs = state.workspace().docks.group_tabs(&group).unwrap();
-        assert_eq!(tabs.len(), 2);
         assert!(
-            tabs.iter()
-                .all(|id| state.workspace().tabs[id].plugin == "chat")
+            window.try_find("palette-search-input").is_none(),
+            "Add Block palette must not render a search input"
         );
-    });
+        // ClassicWorkbench mounts library, player, lyrics.live, and chat, so they are excluded.
+        assert!(window.try_find("palette-add-library").is_none());
+        assert!(window.try_find("palette-add-player").is_none());
+        assert!(window.try_find("palette-add-chat").is_none());
+        assert!(window.try_find("palette-add-lyrics.live").is_none());
+        assert!(window.find("palette-add-transcode.queue").visible());
+        assert!(window.find("palette-add-cover-viewer.live").visible());
+        assert!(window.find("palette-add-peak-meter").visible());
+        assert!(window.find("palette-add-probe.live").visible());
+        assert!(window.try_find("palette-add-probe.item").is_none());
+
+        // Clicking an item mounts it on the canvas and closes the palette; reopening hides it.
+        window.click("palette-add-probe.live", cx);
+        window.render_frame(cx);
+        assert!(state.read(cx).is_entry_mounted("probe.live"));
+        state.update(cx, |state, cx| state.open_block_palette(cx));
+        window.render_frame(cx);
+        assert!(window.try_find("palette-add-probe.live").is_none());
+    })
+    .unwrap();
 }
 
 fn seed_playable_tracks(state: &Entity<WorkbenchState>, cx: &mut TestAppContext) -> [i64; 2] {
@@ -356,19 +519,20 @@ fn play_probe_track(
     track_id: i64,
     cx: &mut TestAppContext,
 ) {
+    wait_for_element(cx, window, format!("track-row-{track_id}"));
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
         window.right_click(format!("track-row-{track_id}"), cx);
-        window.click("ctx-play", cx);
+        window.click("ctx-row-play", cx);
     })
     .unwrap();
     wait_until(cx, |cx| {
         cx.read(|cx| state.read(cx).player_worker_idle_for_test())
     });
     cx.read(|cx| {
-        let player = state.read(cx).player_snapshot();
-        assert_eq!(player.track_id, Some(track_id));
-        assert_eq!(player.status, PlayerStatus::Playing);
+        let snap = state.read(cx).plugin_player_snapshot();
+        assert_eq!(snap.track_id(), Some(track_id));
+        assert_eq!(snap.status, PlayerStatus::Playing);
     });
 }
 
@@ -379,15 +543,11 @@ fn add_tab_from_menu(
     cx: &mut TestAppContext,
 ) {
     cx.update_window(window, |_, window, cx| {
-        state.update(cx, |state, cx| {
-            state.set_dock_open(DockZoneId::Right, true, cx)
-        });
+        state.update(cx, |state, cx| state.open_block_palette(cx));
         window.render_frame(cx);
-        window.click(
-            dock_control_id(state.read(cx), DockZoneId::Right, "add"),
-            cx,
-        );
-        window.click(format!("dock-menu-{plugin}"), cx);
+        window.click(format!("palette-add-{plugin}"), cx);
+        state.update(cx, |state, cx| state.set_editing_layout(false, cx));
+        window.render_frame(cx);
     })
     .unwrap();
 }
@@ -413,10 +573,10 @@ fn record_playing_ids(
     let ids = Rc::new(RefCell::new(Vec::new()));
     let observed = Rc::clone(&ids);
     let sub = cx.subscribe(&host.services().events(cx), move |_, event, _| {
-        if let HostEvent::PlayerChanged { now_playing } = event {
-            observed
-                .borrow_mut()
-                .push(now_playing.as_ref().map(|track| track.track_id));
+        if let HostEvent::PlayerChanged(player) = event
+            && player.committed
+        {
+            observed.borrow_mut().push(player.track_id());
         }
     });
     (ids, sub)
@@ -430,16 +590,28 @@ fn plugin_tab_store_keeps_entries_until_their_tabs_close(cx: &mut TestAppContext
     let (store, first, second) = cx.update(|cx| {
         let host = state.read(cx).plugin_host(None);
         let (first, second) = state.update(cx, |state, cx| {
-            let mut open = || {
-                state.open_plugin_tab(
-                    "cover-viewer",
-                    DockZoneId::Right,
-                    None,
-                    serde_json::Value::Null,
-                    cx,
-                )
-            };
-            (SharedString::from(open()), SharedString::from(open()))
+            (
+                SharedString::from(
+                    state
+                        .add_canvas_block("cover-viewer.live", cx)
+                        .expect("cover-viewer.live"),
+                ),
+                SharedString::from(
+                    state
+                        .run_plugin_command(
+                            "cover-viewer.track",
+                            "view",
+                            Invocation {
+                                track_ids: vec![1],
+                                worklist_id: None,
+                                arg: None,
+                            },
+                            None,
+                            cx,
+                        )
+                        .expect("cover-viewer.track"),
+                ),
+            )
         });
         let store = tab_store::<u8>(&host, cx);
         assert_eq!(store.entity_id(), tab_store::<u8>(&host, cx).entity_id());
@@ -452,7 +624,9 @@ fn plugin_tab_store_keeps_entries_until_their_tabs_close(cx: &mut TestAppContext
                 .entries
                 .extend([(first.clone(), 1), (second.clone(), 2)])
         });
-        state.update(cx, |state, cx| state.close_dock_tab(&first, cx));
+        state.update(cx, |state, cx| {
+            state.close_canvas_tabs_by_id(&[first.to_string()], cx)
+        });
         (store, first, second)
     });
     cx.read(|cx| {
@@ -467,7 +641,7 @@ fn player_changed_reaches_plugin_views(cx: &mut TestAppContext) {
     let Boot { window, state, .. } = boot(cx);
     let [a, b] = seed_playable_tracks(&state, cx);
     play_probe_track(window, &state, a, cx);
-    add_tab_from_menu(window, &state, "probe", cx);
+    add_tab_from_menu(window, &state, "probe.live", cx);
     assert_probe_track(window, a, cx);
 
     play_probe_track(window, &state, b, cx);
@@ -479,25 +653,37 @@ fn plugin_decides_single_follow_tab(cx: &mut TestAppContext) {
     install_probe(cx);
     let Boot { window, state, .. } = boot(cx);
     let [a, _] = seed_playable_tracks(&state, cx);
-    add_tab_from_menu(window, &state, "probe", cx);
+    add_tab_from_menu(window, &state, "probe.live", cx);
     let (host, first) = cx.read(|cx| {
         let host = state.read(cx).plugin_host(None);
-        let first = host
-            .find_tab("probe", cx, |tab: &ProbeTabState| tab.follow)
-            .unwrap();
+        let first = SharedString::from(
+            state
+                .read(cx)
+                .workspace()
+                .find_tab_by_run_id("probe.live", "live")
+                .unwrap()
+                .id
+                .clone(),
+        );
         (host, first)
     });
-    add_tab_from_menu(window, &state, "chat", cx);
-    add_tab_from_menu(window, &state, "probe", cx);
+    add_tab_from_menu(window, &state, "transcode.queue", cx);
+    cx.update(|cx| {
+        state.update(cx, |state, cx| {
+            state.launch_default_entry("probe.live", None, cx);
+        });
+    });
+    cx.run_until_parked();
     cx.read(|cx| {
-        let tabs = host.services().tabs_of("probe", cx);
+        let tabs: Vec<_> = state
+            .read(cx)
+            .workspace()
+            .tabs
+            .values()
+            .filter(|tab| tab.plugin == "probe.live")
+            .collect();
         assert_eq!(tabs.len(), 1);
         assert_eq!(tabs[0].id, first.as_str());
-        assert!(decode_state::<ProbeTabState>(&tabs[0].state).follow);
-        assert_eq!(
-            state.read(cx).active_tab(DockZoneId::Right).unwrap().id,
-            first.as_str()
-        );
     });
 
     play_probe_track(window, &state, a, cx);
@@ -514,22 +700,26 @@ fn explicit_tab_ignores_player_changed(cx: &mut TestAppContext) {
     let [a, b] = seed_playable_tracks(&state, cx);
     let host = cx.read(|cx| state.read(cx).plugin_host(None));
     let (playing_ids, _sub) = cx.update(|cx| record_playing_ids(&host, cx));
+    wait_for_element(cx, window, format!("track-row-{a}"));
     for _ in 0..2 {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.right_click(format!("track-row-{a}"), cx);
-            window.click("ctx-probe-look", cx);
+            window.click("ctx-plugin-probe.item-look", cx);
         })
         .unwrap();
     }
     cx.read(|cx| {
-        let tabs = host.services().tabs_of("probe", cx);
-        assert_eq!(tabs.len(), 2);
-        for record in &tabs {
-            let tab = decode_state::<ProbeTabState>(&record.state);
-            assert!(!tab.follow);
-            assert_eq!(tab.track_ids, [a]);
-        }
+        let tabs: Vec<_> = state
+            .read(cx)
+            .workspace()
+            .tabs
+            .values()
+            .filter(|tab| tab.plugin == "probe.item")
+            .collect();
+        assert_eq!(tabs.len(), 1);
+        let tab = decode_state::<ProbeTabState>(&tabs[0].state);
+        assert_eq!(tab.track_ids, [a]);
     });
     assert_probe_track(window, a, cx);
 
@@ -538,37 +728,44 @@ fn explicit_tab_ignores_player_changed(cx: &mut TestAppContext) {
     assert_probe_track(window, a, cx);
     cx.read(|cx| {
         assert!(
-            host.services()
-                .tabs_of("probe", cx)
-                .iter()
+            state
+                .read(cx)
+                .workspace()
+                .tabs
+                .values()
+                .filter(|tab| tab.plugin == "probe.item")
                 .all(|tab| tab.title.is_none())
         )
     });
 }
 
 #[gpui_kit::test]
-fn now_playing_is_none_after_stop_and_kept_while_paused(cx: &mut TestAppContext) {
+fn player_track_is_none_after_stop_and_kept_while_paused(cx: &mut TestAppContext) {
     let Boot { window, state, .. } = boot(cx);
     let [a, _] = seed_playable_tracks(&state, cx);
     let host = cx.read(|cx| state.read(cx).plugin_host(None));
     let (playing_ids, _sub) = cx.update(|cx| record_playing_ids(&host, cx));
-    cx.read(|cx| assert!(host.services().now_playing(cx).is_none()));
+    cx.read(|cx| assert!(host.services().player(cx).track.is_none()));
     play_probe_track(window, &state, a, cx);
 
-    cx.update(|cx| state.update(cx, |state, cx| state.seek(5.0, cx)));
+    cx.read(|cx| state.read(cx).app().playback().seek(5.0));
     wait_until(cx, |cx| {
         cx.read(|cx| state.read(cx).player_worker_idle_for_test())
     });
     cx.update(|cx| state.update(cx, WorkbenchState::toggle_play_pause));
     wait_until(cx, |cx| {
-        cx.read(|cx| state.read(cx).player_worker_idle_for_test())
+        cx.read(|cx| {
+            let s = state.read(cx);
+            s.player_worker_idle_for_test()
+                && s.plugin_player_snapshot().status == PlayerStatus::Paused
+        })
     });
     cx.read(|cx| {
         assert_eq!(
-            state.read(cx).player_snapshot().status,
+            state.read(cx).plugin_player_snapshot().status,
             PlayerStatus::Paused
         );
-        let playing = host.services().now_playing(cx).expect("paused track");
+        let playing = host.services().player(cx).track.expect("paused track");
         assert_eq!(playing.track_id, a);
         assert_eq!(playing.title, "Alpha");
         assert_eq!(playing.artist.as_deref(), Some("Artist"));
@@ -576,19 +773,33 @@ fn now_playing_is_none_after_stop_and_kept_while_paused(cx: &mut TestAppContext)
         assert_eq!(playing.cover_hash, None);
     });
 
-    cx.read(|cx| state.read(cx).player().toggle_play_pause());
+    cx.read(|cx| state.read(cx).app().playback().toggle_play_pause());
     wait_until(cx, |cx| {
-        cx.read(|cx| state.read(cx).player_snapshot().status == PlayerStatus::Playing)
+        cx.read(|cx| {
+            let s = state.read(cx);
+            s.player_worker_idle_for_test()
+                && s.plugin_player_snapshot().status == PlayerStatus::Playing
+        })
     });
     cx.update(|cx| state.update(cx, WorkbenchState::stop_playback));
     wait_until(cx, |cx| {
-        cx.read(|cx| state.read(cx).player_worker_idle_for_test())
+        cx.read(|cx| {
+            let s = state.read(cx);
+            s.player_worker_idle_for_test()
+                && s.plugin_player_snapshot().status == PlayerStatus::Idle
+        }) && playing_ids.borrow().last() == Some(&None)
     });
     cx.read(|cx| {
-        assert_eq!(state.read(cx).player_snapshot().status, PlayerStatus::Idle);
-        assert!(host.services().now_playing(cx).is_none());
+        assert_eq!(
+            state.read(cx).plugin_player_snapshot().status,
+            PlayerStatus::Idle
+        );
+        assert!(host.services().player(cx).track.is_none());
     });
-    assert_eq!(*playing_ids.borrow(), [Some(a), Some(a), Some(a), None]);
+    assert_eq!(
+        *playing_ids.borrow(),
+        [Some(a), Some(a), Some(a), Some(a), None]
+    );
 }
 
 #[gpui_kit::test]
@@ -607,7 +818,7 @@ fn seek_or_play_track_resumes_paused_current_track_and_loads_other_track_at_offs
     });
     cx.read(|cx| {
         assert_eq!(
-            state.read(cx).player_snapshot().status,
+            state.read(cx).plugin_player_snapshot().status,
             PlayerStatus::Paused
         )
     });
@@ -617,8 +828,8 @@ fn seek_or_play_track_resumes_paused_current_track_and_loads_other_track_at_offs
         cx.read(|cx| state.read(cx).player_worker_idle_for_test())
     });
     cx.read(|cx| {
-        let snapshot = state.read(cx).player_snapshot();
-        assert_eq!(snapshot.track_id, Some(a));
+        let snapshot = state.read(cx).plugin_player_snapshot();
+        assert_eq!(snapshot.track_id(), Some(a));
         assert_eq!(snapshot.status, PlayerStatus::Playing);
         assert!(
             snapshot.current_time >= 12.0,
@@ -633,8 +844,8 @@ fn seek_or_play_track_resumes_paused_current_track_and_loads_other_track_at_offs
         cx.read(|cx| state.read(cx).player_worker_idle_for_test())
     });
     cx.read(|cx| {
-        let snapshot = state.read(cx).player_snapshot();
-        assert_eq!(snapshot.track_id, Some(b));
+        let snapshot = state.read(cx).plugin_player_snapshot();
+        assert_eq!(snapshot.track_id(), Some(b));
         assert_eq!(snapshot.status, PlayerStatus::Playing);
         assert!(
             snapshot.current_time >= 30.0,
@@ -666,53 +877,66 @@ fn tab_closed_event_fires_once(cx: &mut TestAppContext) {
     let Boot { state, .. } = boot(cx);
     let host = cx.read(|cx| state.read(cx).plugin_host(None));
     let (closed, _sub) = cx.update(|cx| record_closed_tabs(&host, cx));
-    let [left, keep, right, popout, single] = cx.update(|cx| {
-        std::array::from_fn(|_| {
-            host.services().open_tab(
-                "probe",
-                NewTab {
-                    zone: Some(DockZoneId::Left),
-                    ..ProbeTabState::default().new_tab()
-                },
-                cx,
-            )
+    let [keep, single, tool_tab] = cx.update(|cx| {
+        state.update(cx, |state, cx| {
+            let keep = SharedString::from(
+                state
+                    .run_plugin_command(
+                        "probe.item",
+                        "look",
+                        Invocation {
+                            track_ids: vec![1],
+                            worklist_id: None,
+                            arg: None,
+                        },
+                        None,
+                        cx,
+                    )
+                    .unwrap(),
+            );
+            let single = SharedString::from(
+                state
+                    .run_plugin_command(
+                        "probe.item",
+                        "look",
+                        Invocation {
+                            track_ids: vec![2],
+                            worklist_id: None,
+                            arg: None,
+                        },
+                        None,
+                        cx,
+                    )
+                    .unwrap(),
+            );
+            let tool_tab = SharedString::from(
+                state
+                    .run_plugin_command(
+                        "properties",
+                        "edit",
+                        Invocation {
+                            track_ids: vec![1],
+                            worklist_id: None,
+                            arg: None,
+                        },
+                        None,
+                        cx,
+                    )
+                    .unwrap(),
+            );
+            [keep, single, tool_tab]
         })
     });
     cx.update(|cx| {
         host.services().close_tab(&single, cx);
         host.services().close_tab(&single, cx);
+        let wid = state.read(cx).tool_window_id_for_tab(&tool_tab).unwrap();
         state.update(cx, |state, cx| {
-            state.open_popout_tab(popout.to_string(), cx);
-            let window = state
-                .workspace()
-                .popouts
-                .values()
-                .find(|window| window.tab_id.as_deref() == Some(popout.as_str()))
-                .unwrap()
-                .window_id
-                .clone();
-            state.close_popout(window.clone(), cx);
-            state.close_popout(window, cx);
-            let group = state.workspace().docks.locate(&keep).unwrap().group_id;
-            state.close_tabs_to_right(&group, &keep, cx);
-            state.request_close_other_dock_tabs(&keep, cx);
-
-            state.move_tab(
-                keep.to_string(),
-                DockZoneId::Bottom,
-                active_group_placement(),
-                cx,
-            );
-            state.popout_bottom_dock(cx);
-            let bottom = state
-                .workspace()
-                .bottom_dock_popped_out_window_id
-                .clone()
-                .unwrap();
-            state.dock_back_popout(bottom, cx);
+            state.finish_close_tool_window(&wid, cx);
+            state.finish_close_tool_window(&wid, cx);
         });
     });
-    assert_eq!(*closed.borrow(), [single, popout, right, left]);
+    assert_eq!(*closed.borrow(), [single, tool_tab]);
     cx.read(|cx| assert!(host.services().tab(&keep, cx).is_some()));
 }
 
@@ -723,16 +947,31 @@ fn workspace_tab_close_for_synced_and_settings_removals(cx: &mut TestAppContext)
     let host = cx.read(|cx| state.read(cx).plugin_host(None));
     let (closed, _sub) = cx.update(|cx| record_closed_tabs(&host, cx));
     let [synced, patched, kept] = cx.update(|cx| {
-        std::array::from_fn(|_| {
-            host.services()
-                .open_tab("probe", ProbeTabState::default().new_tab(), cx)
+        state.update(cx, |state, cx| {
+            [1_i64, 2, 3].map(|track_id| {
+                SharedString::from(
+                    state
+                        .run_plugin_command(
+                            "probe.item",
+                            "look",
+                            Invocation {
+                                track_ids: vec![track_id],
+                                worklist_id: None,
+                                arg: None,
+                            },
+                            None,
+                            cx,
+                        )
+                        .unwrap(),
+                )
+            })
         })
     });
     cx.update(|cx| {
         state.update(cx, |state, cx| {
             let mut workspace = state.workspace().clone();
-            workspace.docks.remove(&synced);
             workspace.tabs.remove(synced.as_str()).unwrap();
+            workspace.normalize();
             state.apply_synced_workspace(workspace.clone(), "remote", cx);
             state.apply_synced_workspace(workspace, "remote", cx);
         });
@@ -746,8 +985,8 @@ fn workspace_tab_close_for_synced_and_settings_removals(cx: &mut TestAppContext)
     cx.update(|cx| {
         state.update(cx, |state, cx| {
             let mut workspace = state.workspace().clone();
-            workspace.docks.remove(&patched);
             workspace.tabs.remove(patched.as_str()).unwrap();
+            workspace.normalize();
             state.patch_settings(
                 SettingsPatch {
                     workspace: Some(Some(workspace)),
@@ -768,11 +1007,26 @@ fn workspace_tab_close_for_sanitized_unknown_plugin(cx: &mut TestAppContext) {
     let host = cx.read(|cx| state.read(cx).plugin_host(None));
     let (closed, _sub) = cx.update(|cx| record_closed_tabs(&host, cx));
     let id = cx.update(|cx| {
-        host.services()
-            .open_tab("probe", ProbeTabState::default().new_tab(), cx)
+        state.update(cx, |state, cx| {
+            SharedString::from(
+                state
+                    .run_plugin_command(
+                        "probe.item",
+                        "look",
+                        Invocation {
+                            track_ids: vec![1],
+                            worklist_id: None,
+                            arg: None,
+                        },
+                        None,
+                        cx,
+                    )
+                    .unwrap(),
+            )
+        })
     });
     cx.update(|cx| {
-        PluginRegistry::install(cx, builtin_plugins());
+        PluginRegistry::install(cx, builtin_modules());
         state.update(cx, |state, cx| {
             let workspace = state.workspace().clone();
             state.apply_synced_workspace(workspace.clone(), "remote", cx);
@@ -781,6 +1035,200 @@ fn workspace_tab_close_for_sanitized_unknown_plugin(cx: &mut TestAppContext) {
         });
     });
     assert_eq!(*closed.borrow(), [id]);
+}
+
+#[gpui_kit::test]
+fn rebind_tab_run_id_rejects_empty_and_collisions_and_preserves_view_identity(
+    cx: &mut TestAppContext,
+) {
+    let Boot { window, state, .. } = boot(cx);
+    let chat_new = cx.update(|cx| {
+        state.update(cx, |state, cx| {
+            state.apply_layout_preset(rv_core::LayoutPresetId::Blank, cx);
+            state.add_canvas_block("chat", cx).unwrap()
+        })
+    });
+    let session_42 = cx.update(|cx| {
+        state.update(cx, |state, cx| {
+            state
+                .run_plugin_command(
+                    "chat",
+                    "open-session",
+                    Invocation {
+                        track_ids: vec![],
+                        worklist_id: None,
+                        arg: Some("99".into()),
+                    },
+                    None,
+                    cx,
+                )
+                .unwrap()
+        })
+    });
+    cx.update(|cx| {
+        state.update(cx, |state, cx| {
+            state.rebind_tab_run_id(&session_42, "session:42".into(), cx);
+        });
+    });
+    let _ = &session_42;
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let window_id = window.window_id();
+    let mounted_before = cx.read(|cx| {
+        state
+            .read(cx)
+            .tab_runtime
+            .view(window_id, &chat_new)
+            .expect("mounted blank chat view")
+            .entity_id()
+    });
+    let host = cx.read(|cx| state.read(cx).plugin_host(None));
+    let state_events = Rc::new(RefCell::new(Vec::new()));
+    let observed = Rc::clone(&state_events);
+    let _sub = cx.update(|cx| {
+        cx.subscribe(&host.services().events(cx), move |_, event, _| {
+            if let HostEvent::TabStateChanged { tab_id } = event {
+                observed.borrow_mut().push(tab_id.to_string());
+            }
+        })
+    });
+
+    // Empty and colliding run_id rejected without mutating state.
+    cx.update(|cx| {
+        assert!(
+            !host
+                .services()
+                .rebind_tab_run_id(&chat_new, String::new(), cx)
+        );
+        assert!(
+            !host
+                .services()
+                .rebind_tab_run_id(&chat_new, "session:42".into(), cx)
+        );
+        let state = state.read(cx);
+        assert!(state.workspace().validate().is_ok());
+        assert!(state_events.borrow().is_empty());
+
+        // Valid promotion preserves tab.id and mounted AnyView entity identity.
+        assert!(
+            host.services()
+                .rebind_tab_run_id(&chat_new, "session:1".into(), cx)
+        );
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.read(|cx| {
+        let state = state.read(cx);
+        assert!(state.workspace().validate().is_ok());
+        assert_eq!(state.workspace().tabs[&chat_new].run_id, "session:1");
+        assert!(host.services().has_running_tab("chat", "session:1", cx));
+        assert_eq!(
+            state
+                .tab_runtime
+                .view(window_id, &chat_new)
+                .expect("view stays mounted without retirement")
+                .entity_id(),
+            mounted_before
+        );
+    });
+    assert_eq!(*state_events.borrow(), vec![chat_new]);
+}
+
+#[gpui_kit::test]
+fn open_plugin_tab_dedups_and_sanitizes_invalid_workspace_run_ids(cx: &mut TestAppContext) {
+    let Boot { state, .. } = boot(cx);
+    let ids = cx.update(|cx| {
+        state.update(cx, |state, cx| {
+            let first = state
+                .run_plugin_command(
+                    "properties",
+                    "edit",
+                    Invocation {
+                        track_ids: vec![7],
+                        worklist_id: None,
+                        arg: None,
+                    },
+                    None,
+                    cx,
+                )
+                .unwrap();
+            assert_eq!(
+                state
+                    .run_plugin_command(
+                        "properties",
+                        "edit",
+                        Invocation {
+                            track_ids: vec![7],
+                            worklist_id: None,
+                            arg: None,
+                        },
+                        None,
+                        cx,
+                    )
+                    .unwrap(),
+                first
+            );
+            let popped = state.add_canvas_block("lyrics.live", cx).unwrap();
+            assert_eq!(
+                state.launch_default_entry("lyrics.live", None, cx).unwrap(),
+                popped
+            );
+            (first, popped)
+        })
+    });
+    cx.read(|cx| {
+        let state = state.read(cx);
+        assert_eq!(
+            state
+                .tool_windows()
+                .values()
+                .filter(|rec| rec.entry_id == "properties" && rec.tab.run_id == "tracks:7")
+                .count(),
+            1
+        );
+        assert_eq!(
+            state
+                .workspace()
+                .tabs
+                .values()
+                .filter(|tab| tab.plugin == "lyrics.live" && tab.run_id == "live")
+                .count(),
+            1
+        );
+        assert!(state.find_tab_record(&ids.0).is_some());
+        assert!(state.workspace().tabs.contains_key(&ids.1));
+    });
+
+    cx.update(|cx| {
+        state.update(cx, |state, cx| {
+            let mut workspace = WorkspaceState::default();
+            let mut blank = state.workspace().tabs[&ids.1].clone();
+            blank.id = "bad-empty".into();
+            blank.run_id.clear();
+            let mut dup_a = state.workspace().tabs[&ids.1].clone();
+            dup_a.id = "dup-a".into();
+            let mut dup_b = dup_a.clone();
+            dup_b.id = "dup-b".into();
+            workspace.tabs.insert("bad-empty".into(), blank);
+            workspace.tabs.insert("dup-a".into(), dup_a);
+            workspace.tabs.insert("dup-b".into(), dup_b);
+
+            let sanitized =
+                crate::state::sanitize_workspace(workspace.clone(), PluginRegistry::global(cx));
+            assert!(sanitized.validate().is_ok());
+            assert!(!sanitized.tabs.contains_key("bad-empty"));
+            assert!(!sanitized.tabs.contains_key("dup-b"));
+
+            state.apply_synced_workspace(workspace, "remote", cx);
+            assert!(!state.workspace().tabs.contains_key("bad-empty"));
+            assert!(!state.workspace().tabs.contains_key("dup-b"));
+            assert!(state.workspace().validate().is_ok());
+        });
+    });
 }
 
 #[gpui_kit::test]
@@ -864,7 +1312,7 @@ fn notify_plugin_settings_changed_broadcasts_plugin_event(cx: &mut TestAppContex
 
 #[gpui_kit::test]
 fn command_center_runs_plugin_command(cx: &mut TestAppContext) {
-    let probe = install_probe(cx);
+    let (_, probe) = install_probe(cx);
     let Boot { window, state, .. } = boot(cx);
     let ids = seed_tracks(&state, cx);
     cx.update_window(window, |_, window, cx| {
@@ -921,15 +1369,14 @@ fn properties_opens_one_tab_per_file_and_one_per_set(cx: &mut TestAppContext) {
     cx.read(|cx| {
         let state = state.read(cx);
         let mut tabs: Vec<_> = state
-            .workspace()
-            .tabs
+            .tool_windows()
             .values()
-            .filter_map(PropertiesTabState::from_record)
+            .filter_map(|rec| PropertiesTabState::from_record(&rec.tab))
             .map(|tab| tab.track_ids)
             .collect();
         tabs.sort();
         assert_eq!(tabs, [vec![a], vec![a, b]]);
-        assert_eq!(state.root_tab_ids(DockZoneId::Bottom).len(), 2);
+        assert_eq!(state.tool_windows().len(), 2);
     });
 }
 
@@ -938,47 +1385,44 @@ fn dirty_plugin_tab_still_guards_close_and_quit(cx: &mut TestAppContext) {
     let Boot { window, state, .. } = boot(cx);
     let id = cx.update(|cx| {
         state.update(cx, |state, cx| {
-            state.set_bottom_height(380., cx);
             let track = sample_wav(&state.app().data_dir().join("draft.wav"), 1, "Alpha", 1000);
             seed_one_track(state, cx, track)
         })
     });
+    wait_for_element(cx, window, format!("track-row-{id}"));
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
         window.right_click(format!("track-row-{id}"), cx);
-        window.click("ctx-properties-edit", cx);
+        window.click("ctx-plugin-properties-edit", cx);
     })
     .unwrap();
-    let tab = cx.read(|cx| {
-        state
-            .read(cx)
-            .active_tab(DockZoneId::Bottom)
-            .unwrap()
-            .id
-            .clone()
+    let (wid, tab) = cx.read(|cx| {
+        let rec = state.read(cx).tool_windows().values().next().unwrap();
+        (rec.window_id.clone(), rec.tab.id.clone())
     });
+    let tool_task = cx.update(|cx| crate::app::open_tool_window(state.clone(), wid.clone(), cx));
+    let tool_win = rv_ui_kit::test_support::resolve_test_task(cx, tool_task).unwrap();
     let title = format!("track-field-{tab}-TITLE");
-    wait_until(cx, |cx| {
-        cx.update_window(window, |_, window, cx| {
-            window.render_frame(cx);
-            window
-                .try_find(title.clone())
-                .is_some_and(|field| field.visible() && field.value() == Some("Alpha"))
-        })
-        .unwrap()
-    });
-    cx.update_window(window, |_, window, cx| {
+    wait_for_element(cx, tool_win, title.clone());
+    cx.update_window(tool_win, |_, window, cx| {
         assert_ne!(window.find(title.clone()).disabled(), Some(true));
         window.click(title, cx);
     })
     .unwrap();
-    edit_text(cx, window, " edited");
-    cx.update_window(window, |_, window, cx| {
+    edit_text(cx, tool_win, " edited");
+    cx.update_window(tool_win, |_, window, cx| {
+        window.activate_window();
         assert!(state.read(cx).tab_dirty(&tab, cx));
-        window.hover(format!("dock-tab-{tab}"), cx);
-        window.click(format!("dock-tab-close-{tab}"), cx);
-        assert!(window.find("dirty-tab-close-dialog").visible());
-        window.click("dirty-tab-close-cancel", cx);
+    })
+    .unwrap();
+    cx.dispatch_action(tool_win, crate::actions::CloseWindow);
+    crate::test_support::render(cx, tool_win);
+    cx.update_window(tool_win, |_, window, cx| {
+        assert!(window.find("tool-window-discard-dialog").visible());
+        window.click("tool-window-discard-cancel", cx);
+    })
+    .unwrap();
+    cx.update_window(window, |_, window, cx| {
         state.update(cx, |state, cx| assert!(!state.request_quit(cx)));
         window.render_frame(cx);
         assert!(window.find("quit-guard-card").visible());
@@ -988,9 +1432,9 @@ fn dirty_plugin_tab_still_guards_close_and_quit(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn removed_menu_actions_are_gone(cx: &mut TestAppContext) {
-    assert_eq!(MenuAction::ALL.len(), 72);
+    assert_eq!(MenuAction::ALL.len(), 70);
     let Boot { window, state, .. } = boot(cx);
-    let open_chat = cx.read(|cx| {
+    let open_meter = cx.read(|cx| {
         let state = state.read(cx);
         let locale = state.locale();
         let copy = rv_i18n::menu_copy(locale);
@@ -1000,15 +1444,18 @@ fn removed_menu_actions_are_gone(cx: &mut TestAppContext) {
             .find(|menu| menu.name.as_ref() == copy.edit)
             .unwrap();
         for (plugin, command, key) in [
-            ("transcode", "open", "transcode.command.open"),
+            ("transcode.dispatch", "add", "transcode.dispatch.name"),
             ("properties", "edit", "properties.command.edit"),
         ] {
-            assert!(edit.items.iter().any(|item| matches!(item,
-                MenuItem::Action { name, action, .. }
-                    if name.as_ref() == rv_i18n::t(locale, key)
-                    && action.as_any().downcast_ref::<crate::actions::RunPluginCommand>()
-                        .is_some_and(|action| action.plugin == plugin && action.command == command)
-            )));
+            assert!(
+                edit.items.iter().any(|item| matches!(item,
+                    MenuItem::Action { name, action, .. }
+                        if name.as_ref() == rv_i18n::t(locale, key)
+                        && action.as_any().downcast_ref::<crate::actions::RunPluginCommand>()
+                            .is_some_and(|action| action.plugin == plugin && action.command == command)
+                )),
+                "missing menu action {plugin}/{command}"
+            );
         }
         let view = menus
             .iter()
@@ -1038,34 +1485,30 @@ fn removed_menu_actions_are_gone(cx: &mut TestAppContext) {
                 .map(|action| action.plugin.as_str())
                 .collect::<Vec<_>>(),
             [
-                "cover-viewer",
-                "lyrics",
+                "library",
+                "player",
+                "cover-viewer.live",
+                "lyrics.live",
                 "peak-meter",
                 "spectrum",
                 "oscilloscope",
-                "spectrogram",
+                "spectrogram.live",
                 "chat",
-                "transcode",
+                "transcode.queue",
             ]
         );
         commands
             .into_iter()
-            .find(|action| action.plugin == "chat")
-            .expect("chat menu action")
+            .find(|action| action.plugin == "peak-meter")
+            .expect("peak-meter menu action")
             .clone()
     });
     let ids = seed_tracks(&state, cx);
-    let right_tabs = cx.read(|cx| state.read(cx).root_tab_ids(DockZoneId::Right).len());
     cx.update_window(window, |_, window, cx| {
-        window.dispatch_action(Box::new(open_chat), cx);
+        window.dispatch_action(Box::new(open_meter), cx);
     })
     .unwrap();
-    cx.read(|cx| {
-        assert_eq!(
-            state.read(cx).root_tab_ids(DockZoneId::Right).len(),
-            right_tabs + 1
-        )
-    });
+    cx.read(|cx| assert!(state.read(cx).is_entry_mounted("peak-meter")));
     cx.update_window(window, |_, window, cx| {
         state.update(cx, |state, cx| state.select_tracks(ids[..2].to_vec(), cx));
         window.press(
@@ -1080,8 +1523,8 @@ fn removed_menu_actions_are_gone(cx: &mut TestAppContext) {
     .unwrap();
     cx.update_window(window, |_, window, cx| {
         let transcode = crate::actions::RunPluginCommand {
-            plugin: "transcode".into(),
-            command: "open".into(),
+            plugin: "transcode.dispatch".into(),
+            command: "add".into(),
         };
         assert!(!window.bindings_for_action(&transcode).is_empty());
         window.press(
@@ -1096,16 +1539,21 @@ fn removed_menu_actions_are_gone(cx: &mut TestAppContext) {
     .unwrap();
     cx.read(|cx| {
         let state = state.read(cx);
-        let bottom = state
-            .active_tab(DockZoneId::Bottom)
-            .and_then(PropertiesTabState::from_record)
+        let props = state
+            .tool_windows()
+            .values()
+            .find(|rec| rec.entry_id == "properties")
+            .and_then(|rec| PropertiesTabState::from_record(&rec.tab))
             .unwrap();
-        let right = state
-            .active_tab(DockZoneId::Right)
-            .expect("transcode shortcut activates the queue in the right dock");
-        assert_eq!(bottom.track_ids, ids[..2]);
-        assert_eq!(right.plugin, "transcode");
-        assert_eq!(right.state["targetTrackIds"], serde_json::json!(ids[..2]));
-        assert_eq!(state.root_tab_ids(DockZoneId::Right).len(), right_tabs + 2);
+        let transcode = state
+            .tool_windows()
+            .values()
+            .find(|rec| rec.entry_id == "transcode.dispatch")
+            .expect("transcode shortcut opens standalone dispatch tool window");
+        assert_eq!(props.track_ids, ids[..2]);
+        assert_eq!(
+            transcode.tab.state["targetTrackIds"],
+            serde_json::json!(ids[..2])
+        );
     });
 }

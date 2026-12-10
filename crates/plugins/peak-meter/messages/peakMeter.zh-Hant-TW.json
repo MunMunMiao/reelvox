@@ -12,6 +12,7 @@
   "peakMeter.config.barStyle": "長條樣式",
   "peakMeter.config.channelMode": "聲道",
   "peakMeter.config.falloff": "回落速度",
+  "peakMeter.config.latchReset": "鎖定重設",
   "peakMeter.config.orientation": "方向",
   "peakMeter.config.palette": "配色",
   "peakMeter.config.peakHold": "峰值保持",
@@ -28,6 +29,8 @@
   "peakMeter.hold.hold3s": "保持 3 秒",
   "peakMeter.hold.infinite": "無限",
   "peakMeter.hold.off": "關閉",
+  "peakMeter.latchReset.manual": "僅手動",
+  "peakMeter.latchReset.onTrackChange": "切歌 / 停止時",
   "peakMeter.name": "峰值表",
   "peakMeter.orientation.auto": "自動",
   "peakMeter.orientation.horizontal": "水平",
@@ -36,7 +39,8 @@
   "peakMeter.palette.darkScope": "深色示波",
   "peakMeter.palette.monochrome": "單色",
   "peakMeter.range.value": "{db} dB",
-  "peakMeter.readout.idle": "等待播放…",
   "peakMeter.tap.postFader": "音量後",
-  "peakMeter.tap.preFader": "音量前"
+  "peakMeter.tap.preFader": "音量前",
+  "peakMeter.config.sectionDisplay": "顯示",
+  "peakMeter.config.sectionMetering": "測光與回落"
 }

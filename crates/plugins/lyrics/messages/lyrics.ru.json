@@ -1,6 +1,9 @@
 {
   "$schema": "https://inlang.com/schema/inlang-message-format",
   "lyrics.name": "Текст песни",
+  "lyrics.live.name": "Живой текст",
+  "lyrics.live.open": "Открыть живой текст",
+  "lyrics.track.name": "Просмотр и редактор текста",
   "lyrics.command.open": "Открыть текст",
   "lyrics.menu.view": "Просмотреть текст",
   "lyrics.menu.edit": "Редактировать текст",
@@ -24,6 +27,7 @@
   "lyrics.empty.noTrackDesc": "Начните воспроизведение, чтобы следить за текстом, или щёлкните правой кнопкой мыши по дорожке, чтобы просмотреть или изменить текст.",
   "lyrics.empty.noLyricsTitle": "Текста пока нет",
   "lyrics.empty.noLyricsDesc": "Добавьте синхронизированный LRC или обычный текст либо импортируйте существующий файл .lrc.",
+  "lyrics.live.noLyricsDesc": "Для этой дорожки пока нет текста. Откройте редактор дорожки, чтобы добавить текст.",
   "lyrics.empty.startEdit": "Редактировать текст",
   "lyrics.empty.importLrc": "Импорт .lrc",
   "lyrics.editor.kindSynced": "С синхронизацией (LRC)",

@@ -19,9 +19,8 @@ pub use apply::PREVIEW_DEBOUNCE;
 use form_view::{shared_text, summary_key, toggle_line};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{Disableable, LogicalStyledExt, TestSupportExt};
-use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::Icon;
 use gpui_kit::component::input::InputState;
-use gpui_kit::component::{Icon, Sizable};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     App, Context, Entity, ExternalPaths, Image, ImageFormat, IntoElement, ObjectFit, ParentElement,
@@ -47,6 +46,7 @@ use rv_plugin_api::pane::{
 use rv_plugin_api::tab_store::{TabStore, existing_tab_store, tab_store};
 use rv_plugin_api::tasks::spawn_blocking;
 use rv_plugin_api::{HostEvent, PluginHost, track_set_key};
+use rv_ui_kit::components::MonoCheckbox;
 use rv_ui_kit::components::badges::{AlertBanner, AlertTone, BadgeVariant, StatusBadge};
 use rv_ui_kit::components::empty_state::EmptyState;
 use rv_ui_kit::components::{MonoButton, MonoButtonSize, MonoButtonVariant, ToastTone};
@@ -429,6 +429,34 @@ impl BatchView {
                 entry.draft.subject.as_ref() == subject
                     && (entry.applying || entry.undoing || entry.draft.has_pending())
             })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_pending_draft_for_test(
+        host: &PluginHost,
+        tab_id: &str,
+        subject: &[i64],
+        cx: &mut App,
+    ) {
+        let history = tab_store::<BatchHistory>(host, cx);
+        history.update(cx, |store, cx| {
+            let mut draft = BatchDraft {
+                subject: Rc::from(track_set_key(subject)),
+                ..BatchDraft::default()
+            };
+            draft.modes.insert("TITLE".to_owned(), FieldMode::Set);
+            draft
+                .values
+                .insert("TITLE".to_owned(), "Updated".to_owned());
+            store.entries.insert(
+                SharedString::from(tab_id.to_owned()),
+                BatchHistory {
+                    draft,
+                    ..BatchHistory::default()
+                },
+            );
+            cx.notify();
+        });
     }
 
     /// Whether the stored form for this tab's current selection has anything to apply.

@@ -29,6 +29,8 @@ const OVERLAY_LAYER_IDS: &[&str] = &[
     "track-context-menu",
     "column-header-context-menu",
     "dock-move-to-menu",
+    "player-volume-popover",
+    "player-volume-drag-readout",
     "chat-history-menu",
     "chat-model-effort-popover",
     "chat-plus-menu",
@@ -585,12 +587,25 @@ pub fn assert_subtree_contained(window: &Window, container_id: &str) {
         if (1..=raw_path.len()).any(|len| invisible_paths.contains(&raw_path[..len])) {
             continue;
         }
-        let rect = RectSnapshot::from_bounds(text_snap.bounds());
+        let mut rect = RectSnapshot::from_bounds(text_snap.bounds());
         if rect.width <= 0.5 || rect.height <= 0.5 {
             continue;
         }
+        // `gpui-base` `InlineFlow` aligns the last visible glyph of a right-aligned wrapped line
+        // flush with the container edge, letting trailing ASCII spaces hang past the right edge
+        // while `TextSnapshot::bounds` still spans the full shaped advance width.
+        let raw_text = text_snap.text();
+        let trailing_spaces = raw_text.len() - raw_text.trim_end_matches(' ').len();
+        if trailing_spaces > 0 {
+            let total_chars = raw_text.chars().count();
+            if total_chars > trailing_spaces {
+                let hanging = ((trailing_spaces as f32 / total_chars as f32) * rect.width)
+                    .min(rect.height * 0.6 * trailing_spaces as f32);
+                rect.width = round_px((rect.width - hanging).max(0.0));
+            }
+        }
         let norm = normalize_path(raw_path);
-        check_descendant("text", text_snap.text(), &norm, rect);
+        check_descendant("text", raw_text, &norm, rect);
     }
 }
 

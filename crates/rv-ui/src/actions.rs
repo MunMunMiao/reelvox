@@ -39,9 +39,7 @@ gpui_kit::actions!(
         PlaybackModeRepeatOne,
         PlaybackModeRandom,
         PlaybackModeShuffle,
-        ViewToggleLeftDock,
-        ViewToggleRightDock,
-        ViewToggleBottomDock,
+        ViewToggleEditLayout,
         ViewResetLayout,
         ViewColumnReset,
         ViewColumnToggleTitle,
@@ -53,7 +51,6 @@ gpui_kit::actions!(
         ViewColumnToggleDiscNo,
         ViewColumnToggleYear,
         ViewColumnToggleFormat,
-        ViewColumnToggleHealth,
         ViewColumnToggleDuration,
         ViewColumnToggleCover,
         ViewColumnToggleSampleSpec,
@@ -87,10 +84,9 @@ gpui_kit::actions!(
         ViewLocaleEs,
         ViewLocaleFr,
         ViewLocaleRu,
+        HelpWelcomeWalkthrough,
         QuitApp,
         CloseWindow,
-        CloseActiveTab,
-        DockBackPopout,
         ToggleTheme,
         HideApp,
         HideOthers,
@@ -107,12 +103,6 @@ gpui_kit::actions!(
         RedoText,
         ReloadWindow,
         ToggleDevTools,
-        MoveTabToLeft,
-        MoveTabToRight,
-        MoveTabToBottom,
-        PopoutActiveTab,
-        CloseContextTab,
-        CloseOtherContextTabs,
     ]
 );
 
@@ -148,6 +138,30 @@ pub fn installed_workbench(cx: &App) -> Option<Entity<WorkbenchState>> {
         .map(|installed| installed.0.clone())
 }
 
+fn ensure_main_window_open_on_macos(cx: &mut App) {
+    if !crate::app::main_window_close_quits_app(rv_core::current_platform())
+        && crate::app::main_window(cx).is_none()
+    {
+        crate::app::focus_main_window(cx);
+    }
+}
+
+fn is_headless_playback_menu_action(action: rv_core::MenuAction) -> bool {
+    matches!(
+        action,
+        rv_core::MenuAction::PlaybackToggle
+            | rv_core::MenuAction::PlaybackStop
+            | rv_core::MenuAction::PlaybackPrev
+            | rv_core::MenuAction::PlaybackNext
+            | rv_core::MenuAction::PlaybackToggleMute
+            | rv_core::MenuAction::PlaybackModeSequential
+            | rv_core::MenuAction::PlaybackModeRepeatAll
+            | rv_core::MenuAction::PlaybackModeRepeatOne
+            | rv_core::MenuAction::PlaybackModeRandom
+            | rv_core::MenuAction::PlaybackModeShuffle
+    )
+}
+
 /// Register a global handler for every menu and shell action.
 pub fn register_app_actions(cx: &mut App) {
     register_menu_handlers(cx);
@@ -155,12 +169,18 @@ pub fn register_app_actions(cx: &mut App) {
         run_plugin_action(&action.plugin, &action.command, cx);
     });
     cx.on_action(|action: &OpenPlugin, cx| {
-        if let Some(command) = cx
+        if cx
             .try_global::<PluginRegistry>()
-            .and_then(|registry| registry.get(&action.plugin))
-            .and_then(|plugin| plugin.manifest().new_tab_command)
+            .and_then(|registry| registry.entry(&action.plugin))
+            .is_some_and(|entry| entry.manifest().launcher.is_some())
+            && let Some(state) = installed_workbench(cx)
         {
-            run_plugin_action(&action.plugin, command, cx);
+            ensure_main_window_open_on_macos(cx);
+            state.update(cx, |state, cx| {
+                if state.allows_modal(Modal::CloseDirtyTab) && !state.is_welcome_active() {
+                    state.launch_default_entry(&action.plugin, None, cx);
+                }
+            });
         }
     });
     cx.on_action(|_: &MenuPlaybackPrev, cx| {
@@ -178,15 +198,23 @@ pub fn register_app_actions(cx: &mut App) {
             return;
         };
         let allow = state.update(cx, |state, cx| state.request_quit(cx));
-        if allow && state.read(cx).auto_quit_on_confirm() {
-            crate::app::close_auxiliary_windows(cx);
-            cx.quit();
+        if allow {
+            if state.read(cx).auto_quit_on_confirm() {
+                crate::app::close_auxiliary_windows(cx);
+                cx.quit();
+            }
+        } else {
+            ensure_main_window_open_on_macos(cx);
         }
     });
     cx.on_action(|_: &CloseWindow, cx| {
-        if let Some(window_id) = crate::app::active_popout_id(cx) {
-            if let Some(state) = installed_workbench(cx) {
-                state.update(cx, |state, cx| state.dock_back_popout(window_id, cx));
+        if let Some(window_id) = crate::app::active_tool_window_id(cx) {
+            if !crate::app::request_close_active_tool_window(&window_id, cx)
+                && let Some(state) = installed_workbench(cx)
+            {
+                state.update(cx, |state, cx| {
+                    state.request_close_tool_window(&window_id, false, cx);
+                });
             }
             return;
         }
@@ -199,10 +227,11 @@ pub fn register_app_actions(cx: &mut App) {
         let Some(state) = installed_workbench(cx) else {
             return;
         };
-        let allow = state.update(cx, |state, cx| state.handle_close_window(cx));
-        if allow && state.read(cx).auto_quit_on_confirm() {
-            crate::app::close_auxiliary_windows(cx);
-            cx.quit();
+        let Some(main) = crate::app::main_window(cx) else {
+            return;
+        };
+        if crate::app::request_main_window_close(&state, cx) {
+            let _ = main.update(cx, |_, window, _| window.remove_window());
         }
     });
     cx.on_action(|_: &SpacebarPlaybackToggle, cx| {
@@ -210,14 +239,19 @@ pub fn register_app_actions(cx: &mut App) {
             state.update(cx, |state, cx| state.toggle_spacebar_playback(cx));
         }
     });
-    cx.on_action(|_: &DockBackPopout, cx| {
-        dispatch_shell(ShellCommand::DockBack, cx);
-    });
     cx.on_action(|_: &ToggleTheme, cx| dispatch_shell(ShellCommand::ToggleTheme, cx));
     cx.on_action(|_: &HideApp, cx| cx.hide());
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
     cx.on_action(|_: &UnhideOthers, cx| cx.unhide_other_apps());
-    cx.on_action(|_: &FrontApp, cx| cx.activate(true));
+    cx.on_action(|_: &FrontApp, cx| {
+        if cx.windows().is_empty()
+            && !crate::app::main_window_close_quits_app(rv_core::current_platform())
+        {
+            crate::app::focus_main_window(cx);
+        } else {
+            cx.activate(true);
+        }
+    });
     cx.on_action(|_: &MinimizeWindow, cx| {
         with_active_window(cx, |window| window.minimize_window())
     });
@@ -227,14 +261,6 @@ pub fn register_app_actions(cx: &mut App) {
     });
     cx.on_action(|_: &ReloadWindow, cx| dispatch_shell(ShellCommand::Reload, cx));
     cx.on_action(|_: &ToggleDevTools, cx| dispatch_shell(ShellCommand::DevTools, cx));
-    cx.on_action(|_: &MoveTabToLeft, cx| dispatch_shell(ShellCommand::MoveTabLeft, cx));
-    cx.on_action(|_: &MoveTabToRight, cx| dispatch_shell(ShellCommand::MoveTabRight, cx));
-    cx.on_action(|_: &MoveTabToBottom, cx| dispatch_shell(ShellCommand::MoveTabBottom, cx));
-    cx.on_action(|_: &PopoutActiveTab, cx| dispatch_shell(ShellCommand::PopoutTab, cx));
-    cx.on_action(|_: &CloseContextTab, cx| dispatch_shell(ShellCommand::CloseTab, cx));
-    cx.on_action(|_: &CloseOtherContextTabs, cx| {
-        dispatch_shell(ShellCommand::CloseOtherTabs, cx);
-    });
     cx.on_action(|_: &CutText, cx| dispatch_editor_action(Cut, cx));
     cx.on_action(|_: &CopyText, cx| dispatch_editor_action(Copy, cx));
     cx.on_action(|_: &PasteText, cx| dispatch_editor_action(Paste, cx));
@@ -246,7 +272,7 @@ pub fn register_app_actions(cx: &mut App) {
 fn run_plugin_action(plugin: &str, command: &str, cx: &mut App) {
     if let Some(state) = installed_workbench(cx) {
         state.update(cx, |state, cx| {
-            if state.allows_modal(Modal::CloseDirtyTab) {
+            if state.allows_modal(Modal::CloseDirtyTab) && !state.is_welcome_active() {
                 state.run_plugin_command(plugin, command, state.selection_invocation(), None, cx);
             }
         });
@@ -286,12 +312,6 @@ pub fn bind_global_keys(cx: &mut App) {
         KeyBinding::new("ctrl-k", LibraryFocusSearch, None),
         KeyBinding::new("cmd-shift-p", DialogCommandPalette, None),
         KeyBinding::new("ctrl-shift-p", DialogCommandPalette, None),
-        KeyBinding::new("cmd-b", ViewToggleLeftDock, None),
-        KeyBinding::new("ctrl-b", ViewToggleLeftDock, None),
-        KeyBinding::new("cmd-j", ViewToggleBottomDock, None),
-        KeyBinding::new("ctrl-j", ViewToggleBottomDock, None),
-        KeyBinding::new("cmd-\\", ViewToggleRightDock, None),
-        KeyBinding::new("ctrl-\\", ViewToggleRightDock, None),
         KeyBinding::new("cmd-h", HideApp, None),
         KeyBinding::new("cmd-alt-h", HideOthers, None),
         KeyBinding::new("cmd-m", MinimizeWindow, None),
@@ -307,10 +327,8 @@ pub fn bind_global_keys(cx: &mut App) {
         KeyBinding::new("ctrl-q", QuitApp, None),
         KeyBinding::new("cmd-w", CloseWindow, None),
         KeyBinding::new("ctrl-w", CloseWindow, None),
-        KeyBinding::new("cmd-w", CloseWindow, Some("PopoutWindow")),
-        KeyBinding::new("ctrl-w", CloseWindow, Some("PopoutWindow")),
-        KeyBinding::new("cmd-w", CloseActiveTab, Some("DockGroup")),
-        KeyBinding::new("ctrl-w", CloseActiveTab, Some("DockGroup")),
+        KeyBinding::new("cmd-w", CloseWindow, Some("ToolWindow")),
+        KeyBinding::new("ctrl-w", CloseWindow, Some("ToolWindow")),
         // GPUI resolves Root traversal and textarea indentation before raw key events.
         KeyBinding::new("tab", gpui_kit::NoAction, Some("FocusTrap")),
         KeyBinding::new("shift-tab", gpui_kit::NoAction, Some("FocusTrap")),
@@ -321,6 +339,7 @@ pub fn bind_global_keys(cx: &mut App) {
     let bindings: Vec<_> = PluginRegistry::global(cx)
         .commands()
         .into_iter()
+        .filter(|(_, command)| !command.hidden)
         .flat_map(|(plugin, command)| {
             command.shortcuts.iter().map(move |shortcut| {
                 KeyBinding::new(
@@ -349,6 +368,9 @@ pub fn dispatch_menu_action(
     cx: &mut App,
 ) {
     let _ = window;
+    if !is_headless_playback_menu_action(action) {
+        ensure_main_window_open_on_macos(cx);
+    }
     state.update(cx, |state, cx| state.apply_menu_action(action, cx));
 }
 
@@ -369,22 +391,18 @@ pub fn menu_item_for(
 
 #[derive(Clone, Copy)]
 enum ShellCommand {
-    DockBack,
     ToggleTheme,
     Reload,
     DevTools,
-    MoveTabLeft,
-    MoveTabRight,
-    MoveTabBottom,
-    PopoutTab,
-    CloseTab,
-    CloseOtherTabs,
 }
 
 fn dispatch_shell(command: ShellCommand, cx: &mut App) {
     let Some(state) = installed_workbench(cx) else {
         return;
     };
+    if matches!(command, ShellCommand::Reload) || cx.windows().is_empty() {
+        ensure_main_window_open_on_macos(cx);
+    }
     state.update(cx, |state, cx| {
         state.apply_shell_command(command_name(command), cx)
     });
@@ -392,16 +410,9 @@ fn dispatch_shell(command: ShellCommand, cx: &mut App) {
 
 fn command_name(command: ShellCommand) -> &'static str {
     match command {
-        ShellCommand::DockBack => "dock-back",
         ShellCommand::ToggleTheme => "toggle-theme",
         ShellCommand::Reload => "reload",
         ShellCommand::DevTools => "devtools",
-        ShellCommand::MoveTabLeft => "move-left",
-        ShellCommand::MoveTabRight => "move-right",
-        ShellCommand::MoveTabBottom => "move-bottom",
-        ShellCommand::PopoutTab => "popout-tab",
-        ShellCommand::CloseTab => "close-tab",
-        ShellCommand::CloseOtherTabs => "close-other-tabs",
     }
 }
 
@@ -448,9 +459,7 @@ macro_rules! each_menu_action {
             PlaybackModeRepeatOne,
             PlaybackModeRandom,
             PlaybackModeShuffle,
-            ViewToggleLeftDock,
-            ViewToggleRightDock,
-            ViewToggleBottomDock,
+            ViewToggleEditLayout,
             ViewResetLayout,
             ViewColumnReset,
             ViewColumnToggleTitle,
@@ -462,7 +471,6 @@ macro_rules! each_menu_action {
             ViewColumnToggleDiscNo,
             ViewColumnToggleYear,
             ViewColumnToggleFormat,
-            ViewColumnToggleHealth,
             ViewColumnToggleDuration,
             ViewColumnToggleCover,
             ViewColumnToggleSampleSpec,
@@ -495,7 +503,8 @@ macro_rules! each_menu_action {
             ViewLocaleAr,
             ViewLocaleEs,
             ViewLocaleFr,
-            ViewLocaleRu
+            ViewLocaleRu,
+            HelpWelcomeWalkthrough
         }
     };
 }

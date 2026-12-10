@@ -6,7 +6,7 @@ use gpui_kit::{
     Context, FocusHandle, InputEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, Render, Role, ScrollDelta, TestAppContext, point, size,
 };
-use rv_core::{Locale, ThemePreference};
+use rv_core::{ColorThemeId, Locale, ThemePreference, UiFontSize};
 use std::cell::Cell;
 
 struct StripHarness {
@@ -18,6 +18,7 @@ struct StripHarness {
     closed: Rc<Cell<usize>>,
     dragged: Rc<Cell<usize>>,
     background_clicked: Rc<Cell<usize>>,
+    root_left_clicked: Rc<Cell<usize>>,
 }
 
 #[derive(Clone)]
@@ -31,67 +32,75 @@ impl Render for TabDrag {
 
 impl Render for StripHarness {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = MonoTheme::resolve(ThemePreference::Dark, true);
+        let theme = MonoTheme::resolve(ColorThemeId::StudioStone, ThemePreference::Dark, true);
         let group: SharedString = "test-tab-group".into();
         let closed = self.closed.clone();
         let dragged = self.dragged.clone();
         let background_clicked = self.background_clicked.clone();
-        div().size_full().flex().flex_col().child(
-            tab_strip_bar("bar", &theme, cx).child(
-                HorizontalTabStrip::new(
-                    "horizontal",
-                    Some("Tabs".into()),
-                    self.state.clone(),
-                    theme,
-                )
-                .on_background_right_click(move |_, _, _| {
-                    background_clicked.set(background_clicked.get() + 1)
-                })
-                .child(
-                    strip_tab(
-                        "short-tab",
-                        "AI",
-                        self.selected,
-                        Some(&self.focus),
-                        &theme,
-                        cx,
+        let root_left_clicked = self.root_left_clicked.clone();
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                root_left_clicked.set(root_left_clicked.get() + 1);
+            })
+            .child(
+                tab_strip_bar("bar", &theme, cx).child(
+                    HorizontalTabStrip::new(
+                        "horizontal",
+                        Some("Tabs".into()),
+                        self.state.clone(),
+                        theme,
                     )
-                    .group(group.clone())
-                    .flex_shrink_0()
-                    .px_2()
-                    .child("AI")
-                    .on_drag(TabDrag, move |payload, _, _, cx| {
-                        dragged.set(dragged.get() + 1);
-                        cx.new(|_| payload.clone())
+                    .on_background_right_click(move |_, _, _| {
+                        background_clicked.set(background_clicked.get() + 1)
                     })
-                    .when(self.overlay, |this| {
-                        this.child(strip_tab_overlay_close(
-                            group,
+                    .child(
+                        strip_tab(
+                            "short-tab",
+                            "AI",
                             self.selected,
-                            self.focus.contains_focused(window, cx),
+                            Some(&self.focus),
                             &theme,
                             cx,
-                            MonoButton::new("dock-tab-close-test", "x")
-                                .build_base(&theme)
-                                .on_click(move |_, _, _| closed.set(closed.get() + 1)),
-                        ))
-                    }),
-                )
-                .children((0..self.overflow_count).map(|i| {
-                    strip_tab(
-                        SharedString::from(format!("overflow-{i}")),
-                        "Tab",
-                        false,
-                        Some(&self.focus),
-                        &theme,
-                        cx,
+                        )
+                        .group(group.clone())
+                        .flex_shrink_0()
+                        .px_2()
+                        .child("AI")
+                        .on_drag(TabDrag, move |payload, _, _, cx| {
+                            dragged.set(dragged.get() + 1);
+                            cx.new(|_| payload.clone())
+                        })
+                        .when(self.overlay, |this| {
+                            this.child(strip_tab_overlay_close(
+                                group,
+                                self.selected,
+                                self.focus.contains_focused(window, cx),
+                                &theme,
+                                cx,
+                                MonoButton::new("dock-tab-close-test", "x")
+                                    .build_base(&theme)
+                                    .on_click(move |_, _, _| closed.set(closed.get() + 1)),
+                            ))
+                        }),
                     )
-                    .flex_shrink_0()
-                    .w(px(100.))
-                    .child("Tab")
-                })),
-            ),
-        )
+                    .children((0..self.overflow_count).map(|i| {
+                        strip_tab(
+                            SharedString::from(format!("overflow-{i}")),
+                            "Tab",
+                            false,
+                            Some(&self.focus),
+                            &theme,
+                            cx,
+                        )
+                        .flex_shrink_0()
+                        .w(px(100.))
+                        .child("Tab")
+                    })),
+                ),
+            )
     }
 }
 
@@ -106,7 +115,14 @@ fn open_with_overflow(
 ) -> gpui_kit::WindowHandle<StripHarness> {
     cx.update(|cx| {
         gpui_kit::init(cx);
-        apply_theme_to_gpui(ThemePreference::Dark, locale, true, cx);
+        apply_theme_to_gpui(
+            ColorThemeId::StudioStone,
+            ThemePreference::Dark,
+            locale,
+            true,
+            UiFontSize::Default,
+            cx,
+        );
     });
     let window = cx.open_window(size(px(300.), px(80.)), |_, cx| StripHarness {
         selected: false,
@@ -117,6 +133,7 @@ fn open_with_overflow(
         closed: Rc::new(Cell::new(0)),
         dragged: Rc::new(Cell::new(0)),
         background_clicked: Rc::new(Cell::new(0)),
+        root_left_clicked: Rc::new(Cell::new(0)),
     });
     cx.run_until_parked();
     window
@@ -412,6 +429,34 @@ fn non_overflowing_rtl_strip_aligns_tabs_flush_right_and_keeps_empty_background_
             background_clicked.get(),
             1,
             "right-clicking empty trailing RTL space must trigger background menu"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn plain_left_click_on_blank_tab_strip_bubbles_without_panning(cx: &mut TestAppContext) {
+    let window = open_with_overflow(cx, Locale::EnUs, 0);
+    let root_left_clicked = window
+        .update(cx, |view, _, _| view.root_left_clicked.clone())
+        .unwrap();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let strip = window.find("horizontal").bounds();
+        let first = window.find("short-tab").bounds();
+        let blank = point((first.right() + strip.right()) * 0.5, strip.center().y);
+        drag_pointer(
+            window,
+            blank,
+            blank,
+            MouseButton::Left,
+            Modifiers::default(),
+            cx,
+        );
+        assert_eq!(
+            root_left_clicked.get(),
+            1,
+            "plain left-click on blank tab strip must bubble to parent overlays/dismiss handlers"
         );
     })
     .unwrap();

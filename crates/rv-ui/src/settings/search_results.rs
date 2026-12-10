@@ -10,8 +10,8 @@ impl SettingsDialogView {
         let state = self.state.read(cx);
         let mut dynamic = root_search_entries(state.locale(), state.library_roots());
         let host = state.plugin_host(None);
-        for plugin in PluginRegistry::global(cx).settings_plugins() {
-            let manifest = plugin.manifest();
+        for module in PluginRegistry::global(cx).settings_modules() {
+            let module_id = module.id();
             let views = self
                 .plugin_pages
                 .iter()
@@ -19,23 +19,23 @@ impl SettingsDialogView {
                     let SettingsTab::Plugin { plugin, page: id } = page.tab else {
                         return None;
                     };
-                    if plugin != manifest.id {
+                    if plugin != module_id {
                         return None;
                     }
                     page.body(cx).map(|body| (id, body))
                 })
                 .collect::<Vec<_>>();
             dynamic.extend(
-                plugin
+                module
                     .settings_search_entries(&host, &views, cx)
                     .into_iter()
                     .filter(|entry| {
-                        manifest
-                            .settings_pages
+                        module
+                            .settings_pages()
                             .iter()
                             .any(|page| page.id == entry.page_id)
                     })
-                    .map(|entry| plugin_search_entry(manifest.id, entry)),
+                    .map(|entry| plugin_search_entry(module_id, entry)),
             );
         }
         filter_settings_search_entries(query, state.locale(), &dynamic)
@@ -101,7 +101,7 @@ impl SettingsDialogView {
                             })
                             .px(metrics::SPACE_10)
                             .py_1p5()
-                            .rounded(px(theme.radius_md))
+                            .rounded(metrics::RADIUS_MD)
                             .when(index != cursor, |row| {
                                 row.hover(|style| style.bg(theme.tab_hover_bg))
                             })

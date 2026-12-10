@@ -6,6 +6,7 @@ use super::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsTab {
     General,
+    Appearance,
     Playback,
     About,
     Plugin {
@@ -19,6 +20,7 @@ impl SettingsTab {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::General => "general",
+            Self::Appearance => "appearance",
             Self::Playback => "playback",
             Self::About => "about",
             Self::Plugin { page, .. } => page,
@@ -143,24 +145,16 @@ impl Default for ImportDialogModel {
     }
 }
 
-/// Whether a clipboard payload is copied or cut from a worklist.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TrackClipboardMode {
-    Copy,
-    Cut,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellRoute {
+    Welcome,
+    Workbench { editing_layout: bool },
 }
 
-/// Tracks waiting to be pasted into a worklist.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TrackClipboard {
-    pub mode: TrackClipboardMode,
-    pub source_worklist_id: i64,
-    pub track_ids: Vec<i64>,
-}
-
-/// Undo and redo stacks for one worklist's track order.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct PlaylistHistoryBucket {
-    pub past: Vec<Vec<i64>>,
-    pub future: Vec<Vec<i64>>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolWindowRecord {
+    pub window_id: String,
+    pub entry_id: String,
+    pub tab: rv_core::TabRecord,
+    pub bounds: Option<rv_core::WindowBounds>,
 }

@@ -9,14 +9,17 @@ use gpui_kit::{
     MouseMoveEvent, ObjectFit, Pixels, Point, Render, ScrollEvent, SharedString, Size,
     Subscription, Window, div, img, px,
 };
+use rv_app::PlayerStatus;
 use rv_core::{TrackIdsParams, TrackRow};
 use rv_db::TrackQueryOptions;
-use rv_plugin_api::{CoverLoad, HostEvent, NowPlaying, PluginHost, tasks::spawn_blocking};
+use rv_plugin_api::{
+    CoverLoad, HostEvent, NowPlaying, PlayerSnapshot, PluginHost, tasks::spawn_blocking,
+};
 use rv_ui_kit::components::cover_placeholder;
 use rv_ui_kit::image_zoom::{DOUBLE_CLICK_ZOOM, anchor_zoom, fitted_image_box, wheel_zoom_factor};
 use rv_ui_kit::theme::{MonoTheme, metrics};
 
-use crate::{CoverViewerState, gallery, gallery_title};
+use crate::{LiveCoverState, TrackCoverState, gallery, gallery_title};
 
 const PLACEHOLDER_SIDE: Pixels = px(rv_core::SPACE_32 * 4.);
 
@@ -59,14 +62,25 @@ struct PanDrag {
     pan: (f32, f32),
 }
 
-pub(super) struct CoverViewerView {
+enum CoverSubject {
+    Live {
+        followed_track: Option<i64>,
+    },
+    Track {
+        track_ids: Vec<i64>,
+        expanded: Option<i64>,
+    },
+}
+
+/// Mounted cover viewer pane for either `"cover-viewer.live"` or `"cover-viewer.track"`.
+pub struct CoverViewerView {
     tab_id: SharedString,
     id: SharedString,
     host: PluginHost,
-    state: CoverViewerState,
-    followed_track: Option<i64>,
+    subject: CoverSubject,
+    zoom: f32,
+    pan: (f32, f32),
     tracks: Option<Rc<[CoverTrack]>>,
-    expanded: Option<i64>,
     full: CoverLoad,
     load_revision: u64,
     last_title: Option<String>,
@@ -76,17 +90,73 @@ pub(super) struct CoverViewerView {
     _events: Subscription,
 }
 
+impl std::fmt::Debug for CoverViewerView {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CoverViewerView")
+            .field("tab_id", &self.tab_id)
+            .field("zoom", &self.zoom)
+            .field("pan", &self.pan)
+            .finish_non_exhaustive()
+    }
+}
+
 impl CoverViewerView {
-    pub(super) fn new(tab_id: SharedString, host: PluginHost, cx: &mut Context<Self>) -> Self {
-        let state: CoverViewerState = host.state(cx);
-        let playing = state
-            .follow
-            .then(|| host.services().now_playing(cx))
-            .flatten();
+    pub(super) fn live(tab_id: SharedString, host: PluginHost, cx: &mut Context<Self>) -> Self {
+        let state: LiveCoverState = host.state(cx);
+        let player = host.services().player(cx);
+        let tracks = Self::player_tracks(&player);
+        Self::new_with_subject(
+            tab_id,
+            host,
+            CoverSubject::Live {
+                followed_track: player.track_id(),
+            },
+            state.zoom,
+            state.pan,
+            tracks,
+            None,
+            cx,
+        )
+    }
+
+    pub(super) fn track(tab_id: SharedString, host: PluginHost, cx: &mut Context<Self>) -> Self {
+        let state: TrackCoverState = host.state(cx);
+        let last_title = host
+            .services()
+            .tab(&tab_id, cx)
+            .and_then(|record| record.title);
+        Self::new_with_subject(
+            tab_id,
+            host,
+            CoverSubject::Track {
+                track_ids: state.track_ids,
+                expanded: None,
+            },
+            state.zoom,
+            state.pan,
+            None,
+            last_title,
+            cx,
+        )
+    }
+
+    fn new_with_subject(
+        tab_id: SharedString,
+        host: PluginHost,
+        subject: CoverSubject,
+        zoom: f32,
+        pan: (f32, f32),
+        tracks: Option<Rc<[CoverTrack]>>,
+        last_title: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let events = host.services().events(cx);
         let subscription = cx.subscribe(&events, |view: &mut Self, _, event, cx| match event {
-            HostEvent::PlayerChanged { now_playing } if view.state.follow => {
-                view.follow(now_playing.as_ref(), cx)
+            HostEvent::PlayerChanged(player)
+                if matches!(view.subject, CoverSubject::Live { .. }) =>
+            {
+                view.follow(player, cx);
             }
             HostEvent::LibraryChanged { .. } => view.load_tracks(cx),
             HostEvent::CoversChanged => {
@@ -101,15 +171,13 @@ impl CoverViewerView {
             id: format!("cover-viewer-{tab_id}").into(),
             tab_id,
             host,
-            followed_track: playing.as_ref().map(|track| track.track_id),
-            tracks: state
-                .follow
-                .then(|| playing.iter().map(CoverTrack::playing).collect()),
-            state,
-            expanded: None,
+            subject,
+            zoom,
+            pan,
+            tracks,
             full: CoverLoad::Loading,
             load_revision: 0,
-            last_title: None,
+            last_title,
             focus: cx.focus_handle(),
             bounds: Rc::default(),
             drag: None,
@@ -119,11 +187,89 @@ impl CoverViewerView {
         view
     }
 
-    fn follow(&mut self, playing: Option<&NowPlaying>, cx: &mut Context<Self>) {
-        let track_id = playing.map(|track| track.track_id);
-        if self.followed_track == track_id {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn live_state_snapshot(&self) -> Option<LiveCoverState> {
+        matches!(self.subject, CoverSubject::Live { .. }).then_some(LiveCoverState {
+            zoom: self.zoom,
+            pan: self.pan,
+        })
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn track_state_snapshot(&self) -> Option<TrackCoverState> {
+        match &self.subject {
+            CoverSubject::Track { track_ids, .. } => Some(TrackCoverState {
+                track_ids: track_ids.clone(),
+                zoom: self.zoom,
+                pan: self.pan,
+            }),
+            CoverSubject::Live { .. } => None,
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn zoom(&self) -> f32 {
+        self.zoom
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn pan(&self) -> (f32, f32) {
+        self.pan
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn expanded_track_id(&self) -> Option<i64> {
+        match &self.subject {
+            CoverSubject::Track { expanded, .. } => *expanded,
+            CoverSubject::Live { .. } => None,
+        }
+    }
+
+    fn persist_state(&self, cx: &mut App) {
+        match &self.subject {
+            CoverSubject::Live { .. } => {
+                self.host.set_state(
+                    &LiveCoverState {
+                        zoom: self.zoom,
+                        pan: self.pan,
+                    },
+                    cx,
+                );
+            }
+            CoverSubject::Track { track_ids, .. } => {
+                self.host.set_state(
+                    &TrackCoverState {
+                        track_ids: track_ids.clone(),
+                        zoom: self.zoom,
+                        pan: self.pan,
+                    },
+                    cx,
+                );
+            }
+        }
+    }
+
+    fn player_tracks(player: &PlayerSnapshot) -> Option<Rc<[CoverTrack]>> {
+        let playing = player.track.as_ref();
+        if player.status == PlayerStatus::Loading
+            && playing.is_some_and(|track| track.title.is_empty() && !track.has_cover)
+        {
+            return None;
+        }
+        Some(playing.into_iter().map(CoverTrack::playing).collect())
+    }
+
+    fn follow(&mut self, player: &PlayerSnapshot, cx: &mut Context<Self>) {
+        let track_id = player.track_id();
+        let CoverSubject::Live { followed_track } = &mut self.subject else {
+            return;
+        };
+        if *followed_track == track_id {
+            let Some(tracks) = Self::player_tracks(player) else {
+                return;
+            };
             let changed = match (
-                playing,
+                player.track.as_ref(),
                 self.tracks.as_deref().and_then(|tracks| tracks.first()),
             ) {
                 (Some(next), Some(current)) => {
@@ -133,14 +279,14 @@ impl CoverViewerView {
                 (None, None) => false,
             };
             if changed {
-                self.tracks = Some(playing.into_iter().map(CoverTrack::playing).collect());
+                self.tracks = Some(tracks);
                 self.full = CoverLoad::Loading;
                 cx.notify();
             }
             return;
         }
-        self.followed_track = track_id;
-        self.tracks = Some(playing.into_iter().map(CoverTrack::playing).collect());
+        *followed_track = track_id;
+        self.tracks = Self::player_tracks(player);
         self.full = CoverLoad::Loading;
         self.reset_transform(cx);
         self.load_tracks(cx);
@@ -150,13 +296,14 @@ impl CoverViewerView {
     fn load_tracks(&mut self, cx: &mut Context<Self>) {
         self.load_revision = self.load_revision.wrapping_add(1);
         let revision = self.load_revision;
-        let ids = if self.state.follow {
-            let Some(id) = self.followed_track else {
-                return;
-            };
-            vec![id]
-        } else {
-            self.state.track_ids.clone()
+        let ids = match &self.subject {
+            CoverSubject::Live { followed_track } => {
+                let Some(id) = *followed_track else {
+                    return;
+                };
+                vec![id]
+            }
+            CoverSubject::Track { track_ids, .. } => track_ids.clone(),
         };
         let app = self.host.services().app(cx);
         let params = TrackIdsParams { ids };
@@ -184,10 +331,11 @@ impl CoverViewerView {
     }
 
     fn sync_title(&mut self, cx: &mut Context<Self>) {
-        let title = if self.state.follow {
-            self.host.t("coverViewer.tab.following", cx)
-        } else if self.state.track_ids.len() > 1 {
-            gallery_title(&self.host, self.state.track_ids.len(), cx)
+        let CoverSubject::Track { track_ids, .. } = &self.subject else {
+            return;
+        };
+        let title = if track_ids.len() > 1 {
+            gallery_title(&self.host, track_ids.len(), cx)
         } else if let Some(tracks) = &self.tracks {
             tracks.first().map_or_else(
                 || self.host.t("coverViewer.untitled", cx),
@@ -198,13 +346,16 @@ impl CoverViewerView {
         };
         if self.last_title.as_ref() != Some(&title) {
             self.last_title = Some(title.clone());
-            let (host, tab) = (self.host.clone(), self.tab_id.clone());
-            cx.defer(move |cx| host.services().set_tab_title(&tab, Some(title), cx));
+            let host = self.host.clone();
+            cx.defer(move |cx| host.set_title(Some(title), cx));
         }
     }
 
     pub(super) fn expand(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
-        self.expanded = Some(id);
+        let CoverSubject::Track { expanded, .. } = &mut self.subject else {
+            return;
+        };
+        *expanded = Some(id);
         self.full = CoverLoad::Loading;
         self.reset_transform(cx);
         self.focus.focus(window, cx);
@@ -213,38 +364,28 @@ impl CoverViewerView {
 
     fn reset_transform(&mut self, cx: &mut Context<Self>) {
         // During a drag, the starting pan is the last value saved to the tab.
-        let saved_pan = self.drag.take().map_or(self.state.pan, |drag| drag.pan);
-        self.state.pan = (0., 0.);
-        if self.state.zoom != 1. || self.state.pan != saved_pan {
-            self.state.zoom = 1.;
-            self.host.set_state(&self.state, cx);
+        let saved_pan = self.drag.take().map_or(self.pan, |drag| drag.pan);
+        self.pan = (0., 0.);
+        if self.zoom != 1. || self.pan != saved_pan {
+            self.zoom = 1.;
+            self.persist_state(cx);
         }
     }
 
     fn zoom_to(&mut self, target: f32, reset_any_subunit: bool, cx: &mut Context<Self>) {
-        let (x, y) = self.state.pan;
+        let (x, y) = self.pan;
         // The image position is expressed relative to the panel center.
-        let (zoom, x, y) = anchor_zoom(
-            self.state.zoom,
-            x,
-            y,
-            target,
-            0.,
-            0.,
-            0.,
-            0.,
-            reset_any_subunit,
-        );
-        self.state.zoom = zoom;
-        self.state.pan = (x, y);
-        self.host.set_state(&self.state, cx);
+        let (zoom, x, y) = anchor_zoom(self.zoom, x, y, target, 0., 0., 0., 0., reset_any_subunit);
+        self.zoom = zoom;
+        self.pan = (x, y);
+        self.persist_state(cx);
         cx.notify();
     }
 
     fn stop_drag(&mut self, cx: &mut Context<Self>) {
         if let Some(drag) = self.drag.take() {
-            if self.state.pan != drag.pan {
-                self.host.set_state(&self.state, cx);
+            if self.pan != drag.pan {
+                self.persist_state(cx);
             }
             cx.notify();
         }
@@ -256,13 +397,14 @@ impl CoverViewerView {
         theme: MonoTheme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let current = self
-            .tracks
-            .as_deref()
-            .and_then(|tracks| match self.expanded {
-                Some(id) => tracks.iter().find(|track| track.id == id),
-                None => tracks.first(),
-            });
+        let expanded = match &self.subject {
+            CoverSubject::Track { expanded, .. } => *expanded,
+            CoverSubject::Live { .. } => None,
+        };
+        let current = self.tracks.as_deref().and_then(|tracks| match expanded {
+            Some(id) => tracks.iter().find(|track| track.id == id),
+            None => tracks.first(),
+        });
         if matches!(self.full, CoverLoad::Loading)
             && let Some(track) = current.filter(|track| track.has_cover)
         {
@@ -309,9 +451,9 @@ impl CoverViewerView {
             source.height.0 as f32,
             viewport.width.as_f32(),
             viewport.height.as_f32(),
-            self.state.zoom,
+            self.zoom,
         );
-        let (x, y) = self.state.pan;
+        let (x, y) = self.pan;
         let art = div()
             .id(format!("{}-image", self.id))
             .test_support()
@@ -326,7 +468,7 @@ impl CoverViewerView {
             .w(px(width))
             .h(px(height))
             .overflow_hidden()
-            .rounded(px(theme.radius_md))
+            .rounded(metrics::RADIUS_MD)
             .child(img(image.clone()).size_full().object_fit(ObjectFit::Fill));
         self.artwork_stage(cx).child(art).into_any_element()
     }
@@ -339,16 +481,16 @@ impl CoverViewerView {
             .overflow_hidden()
             .cursor_grab()
             .when(self.drag.is_some(), |stage| stage.cursor_grabbing())
-            .on_scroll(cx.listener(|view, event: &ScrollEvent, _, cx| {
+            .on_scroll(cx.listener(|view, event: &ScrollEvent, window, cx| {
                 let delta = -event
                     .delta
-                    .pixel_delta(metrics::LINE_HEIGHT_READING)
+                    .pixel_delta(metrics::LINE_HEIGHT_READING.to_pixels(window.rem_size()))
                     .y
                     .as_f32();
                 let factor = wheel_zoom_factor(delta, event.modifiers.control);
                 if factor != 1. {
                     view.drag = None;
-                    view.zoom_to(view.state.zoom * factor, false, cx);
+                    view.zoom_to(view.zoom * factor, false, cx);
                     cx.stop_propagation();
                 }
             }))
@@ -357,7 +499,7 @@ impl CoverViewerView {
                 cx.listener(|view, event: &MouseDownEvent, window, cx| {
                     view.focus.focus(window, cx);
                     if event.click_count == 2 {
-                        let target = if view.state.zoom > 1.001 {
+                        let target = if view.zoom > 1.001 {
                             1.
                         } else {
                             DOUBLE_CLICK_ZOOM
@@ -367,7 +509,7 @@ impl CoverViewerView {
                     } else {
                         view.drag = Some(PanDrag {
                             origin: event.position,
-                            pan: view.state.pan,
+                            pan: view.pan,
                         });
                         cx.notify();
                     }
@@ -376,7 +518,7 @@ impl CoverViewerView {
             .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, _, cx| {
                 if let Some(drag) = &view.drag {
                     let delta = event.position - drag.origin;
-                    view.state.pan = (drag.pan.0 + delta.x.as_f32(), drag.pan.1 + delta.y.as_f32());
+                    view.pan = (drag.pan.0 + delta.x.as_f32(), drag.pan.1 + delta.y.as_f32());
                     cx.notify();
                 }
             }))
@@ -401,21 +543,28 @@ impl Render for CoverViewerView {
         } else {
             viewport
         };
-        let body = if self.expanded.is_none()
-            && self.state.track_ids.len() > 1
-            && let Some(tracks) = &self.tracks
-            && !tracks.is_empty()
-        {
-            gallery::gallery(
-                self.id.clone(),
-                tracks.clone(),
-                viewport.width,
-                self.host.clone(),
-                cx.weak_entity(),
-            )
-            .into_any_element()
-        } else {
-            self.artwork(viewport, theme, cx)
+        let body = match &self.subject {
+            CoverSubject::Track {
+                track_ids,
+                expanded: None,
+            } if track_ids.len() > 1 => {
+                if let Some(tracks) = &self.tracks
+                    && !tracks.is_empty()
+                {
+                    gallery::gallery(
+                        self.id.clone(),
+                        tracks.clone(),
+                        viewport.width,
+                        self.host.clone(),
+                        cx.weak_entity(),
+                        window.rem_size(),
+                    )
+                    .into_any_element()
+                } else {
+                    self.artwork(viewport, theme, cx)
+                }
+            }
+            _ => self.artwork(viewport, theme, cx),
         };
         let bounds = self.bounds.clone();
         let view = cx.weak_entity();
@@ -426,7 +575,7 @@ impl Render for CoverViewerView {
             .relative()
             .size_full()
             .overflow_hidden()
-            .bg(theme.bg_panel)
+            .bg(theme.bg)
             .text_color(theme.fg)
             .text_size(metrics::FONT_SIZE_XS)
             .on_prepaint(move |actual, window, cx| {
@@ -438,7 +587,10 @@ impl Render for CoverViewerView {
                 }
             })
             .on_key_down(cx.listener(|view, event: &gpui_kit::KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" && view.expanded.take().is_some() {
+                if event.keystroke.key == "escape"
+                    && let CoverSubject::Track { expanded, .. } = &mut view.subject
+                    && expanded.take().is_some()
+                {
                     view.full = CoverLoad::Loading;
                     view.reset_transform(cx);
                     cx.stop_propagation();

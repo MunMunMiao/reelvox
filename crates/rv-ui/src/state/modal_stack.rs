@@ -67,17 +67,21 @@ impl WorkbenchState {
             Some(Modal::ClearWorklist) => self.cancel_clear_worklist(cx),
             Some(Modal::WorklistMenu) => self.set_worklist_actions_for(None, cx),
             Some(Modal::CommandCenter) => self.close_command_center(cx),
-            None if self.right_drawer_open() => self.set_dock_open(DockZoneId::Right, false, cx),
+            None if self.block_palette_open || self.presets_popover_open => {
+                self.block_palette_open = false;
+                self.presets_popover_open = false;
+                cx.notify();
+            }
             None => return false,
         }
         true
     }
 
-    /// Close a modal, or ask to quit when the main window is clear.
-    ///
-    /// A latch collapses a second handler in the same turn so the global
-    /// `CloseWindow` action and the root view cannot both quit.
-    pub fn handle_close_window(&mut self, cx: &mut Context<Self>) -> bool {
+    fn with_close_latch(
+        &mut self,
+        cx: &mut Context<Self>,
+        action: impl FnOnce(&mut Self, &mut Context<Self>) -> bool,
+    ) -> bool {
         if self.close_latch {
             return false;
         }
@@ -85,7 +89,7 @@ impl WorkbenchState {
         let allow = if self.close_top_modal(cx) {
             false
         } else {
-            self.request_quit(cx)
+            action(self, cx)
         };
         let this = cx.entity();
         cx.defer(move |cx| {
@@ -94,25 +98,17 @@ impl WorkbenchState {
         allow
     }
 
-    pub(super) fn undo_last_edit(&mut self, cx: &mut Context<Self>) {
-        let Some(batch_id) = self.last_edit_batch_id else {
-            return;
-        };
-        let app = Arc::clone(&self.app);
-        self.spawn_app_task(
-            cx,
-            async move { app.undo_batch(&rv_core::UndoBatchParams { batch_id }).await },
-            |state, result, cx| match result {
-                Ok(_) => {
-                    state.last_edit_batch_id = None;
-                    state.reload_after_write(cx);
-                    state.push_toast(state.t("library.bulk.undoDone"), ToastTone::Ok, cx);
-                }
-                Err(_) => {
-                    state.push_toast(state.t("library.bulk.undoFailed"), ToastTone::Err, cx);
-                }
-            },
-        );
+    /// Close a modal, or ask to quit when the main window is clear.
+    ///
+    /// A latch collapses a second handler in the same turn so the global
+    /// `CloseWindow` action and the root view cannot both quit.
+    pub fn handle_close_window(&mut self, cx: &mut Context<Self>) -> bool {
+        self.with_close_latch(cx, Self::request_quit)
+    }
+
+    /// Close a modal, or allow closing the main window while keeping the process alive.
+    pub fn handle_close_window_keep_alive(&mut self, cx: &mut Context<Self>) -> bool {
+        self.with_close_latch(cx, |_, _| true)
     }
 
     pub fn open_settings(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
@@ -121,14 +117,8 @@ impl WorkbenchState {
         }
         if let SettingsTab::Plugin { plugin, page } = tab
             && !crate::plugins::PluginRegistry::global(cx)
-                .get(plugin)
-                .is_some_and(|plugin| {
-                    plugin
-                        .manifest()
-                        .settings_pages
-                        .iter()
-                        .any(|entry| entry.id == page)
-                })
+                .module(plugin)
+                .is_some_and(|module| module.settings_pages().iter().any(|entry| entry.id == page))
         {
             return;
         }
@@ -155,45 +145,48 @@ impl WorkbenchState {
 
     /// Running AI turns and plugin jobs, without asking plugins about unsaved data.
     pub(crate) fn running_jobs(&self) -> (i64, usize) {
-        (self.active_ai_runs, self.active_long_tasks.values().sum())
+        let count_active = |jobs: &[rv_app::TranscodeJobRecord]| {
+            jobs.iter()
+                .filter(|job| {
+                    matches!(
+                        job.phase,
+                        rv_app::TranscodeJobPhase::Queued
+                            | rv_app::TranscodeJobPhase::Running { .. }
+                    )
+                })
+                .count()
+        };
+        let live = self.app.transcode_jobs_snapshot();
+        let active_transcodes = if live.is_empty() {
+            count_active(&self.transcode_jobs)
+        } else {
+            count_active(&live)
+        };
+        (
+            self.active_ai_runs,
+            self.tab_runtime
+                .quit_guard_job_count(Instant::now())
+                .saturating_add(active_transcodes),
+        )
     }
 
     pub fn quit_guard_state(&self, cx: &App) -> QuitGuardUi {
         let properties_dirty = self.has_dirty_tabs(cx);
+        let (active_ai_runs, active_long_tasks) = self.running_jobs();
         QuitGuardUi {
             request_id: self.quit_guard_request_id.clone(),
             properties_dirty,
-            active_ai_runs: self.active_ai_runs,
-            active_long_tasks: self.active_long_tasks.values().sum(),
-            active: properties_dirty
-                || self.active_ai_runs > 0
-                || !self.active_long_tasks.is_empty(),
+            active_ai_runs,
+            active_long_tasks,
+            active: properties_dirty || active_ai_runs > 0 || active_long_tasks > 0,
         }
-    }
-
-    pub(crate) fn begin_long_task(&mut self, tab_id: &str, cx: &mut Context<Self>) {
-        *self.active_long_tasks.entry(tab_id.to_owned()).or_default() += 1;
-        self.sync_quit_guard(cx);
-        cx.notify();
-    }
-
-    pub(crate) fn end_long_task(&mut self, tab_id: &str, cx: &mut Context<Self>) {
-        let Some(count) = self.active_long_tasks.get_mut(tab_id) else {
-            return;
-        };
-        *count -= 1;
-        if *count == 0 {
-            self.active_long_tasks.remove(tab_id);
-        }
-        self.sync_quit_guard(cx);
-        cx.notify();
     }
 
     pub fn handle_quit_requested_from_shell(&mut self, id: String, cx: &mut Context<Self>) {
         if self.quit_guard_request_id.as_deref() != Some(&id) && self.app.quit_ack(&id) {
             self.quit_guard_request_id = Some(id);
-            self.set_context_tab(None, None, cx);
             cx.defer(crate::app::focus_main_window);
+            cx.notify();
         }
     }
 

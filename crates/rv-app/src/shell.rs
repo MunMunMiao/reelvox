@@ -1,8 +1,7 @@
-//! Desktop shell hooks, quit confirmation, and pop-out window tracking.
+//! Desktop shell hooks, quit confirmation, and floating tool-window tracking.
 //!
-//! `QuitGuard` and `PopoutWindowManager` follow `electron/main/quit-guard.ts`
-//! and `electron/main/window-manager.ts`. URL checks follow the loopback rule
-//! in `electron/main/security.ts`, plus `https`.
+//! `QuitGuard` and `ToolWindowManager` follow the quit-confirmation and window-tracking
+//! host contracts. URL checks follow the loopback rule plus `https`.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -14,9 +13,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use rv_core::{
-    BackendEvent, LocateTrackPayload, OpenImageViewerInput, OpenPopoutInput, OpenedResult,
-    Placement, PopoutWindowKind, RpcErrorPayload, WindowBounds, WorkspaceChangedPayload,
-    WorkspaceState,
+    BackendEvent, LocateTrackPayload, OpenImageViewerInput, OpenToolWindowInput, OpenedResult,
+    RpcErrorPayload, WindowBounds, WorkspaceChangedPayload, WorkspaceState,
 };
 use uuid::Uuid;
 
@@ -216,7 +214,7 @@ type RevealCb = Arc<dyn Fn(&Path) -> Result<(), RpcErrorPayload> + Send + Sync>;
 type UrlCb = Arc<dyn Fn(&str) -> Result<(), RpcErrorPayload> + Send + Sync>;
 type IdCb = Arc<dyn Fn(&str) + Send + Sync>;
 type ConfirmCb = Arc<dyn Fn(&str, bool) + Send + Sync>;
-type PopoutCb = Arc<dyn Fn(&OpenPopoutInput) -> Result<(), RpcErrorPayload> + Send + Sync>;
+type ToolWindowCb = Arc<dyn Fn(&OpenToolWindowInput) -> Result<(), RpcErrorPayload> + Send + Sync>;
 type WorkspaceCb = Arc<dyn Fn(&WorkspaceState, &str) -> Result<(), RpcErrorPayload> + Send + Sync>;
 type ImageCb =
     Arc<dyn Fn(&OpenImageViewerInput) -> Result<OpenedResult, RpcErrorPayload> + Send + Sync>;
@@ -232,13 +230,10 @@ pub trait DesktopShellHooks: Send + Sync {
     fn on_quit_requested(&self, _request_id: &str) {}
     fn on_quit_ack(&self, _request_id: &str) {}
     fn on_confirm_quit(&self, _request_id: &str, _allow: bool) {}
-    fn open_popout(&self, _params: &OpenPopoutInput) -> Result<(), RpcErrorPayload> {
+    fn open_tool_window(&self, _params: &OpenToolWindowInput) -> Result<(), RpcErrorPayload> {
         Ok(())
     }
-    fn dock_back(&self, _window_id: &str) -> Result<(), RpcErrorPayload> {
-        Ok(())
-    }
-    fn close_popout(&self, _window_id: &str) -> Result<(), RpcErrorPayload> {
+    fn close_tool_window(&self, _window_id: &str) -> Result<(), RpcErrorPayload> {
         Ok(())
     }
     fn sync_workspace(
@@ -274,9 +269,8 @@ pub struct ProductionDesktopShellHooks {
     quit_requested: Mutex<Option<IdCb>>,
     quit_ack: Mutex<Option<IdCb>>,
     confirm_quit: Mutex<Option<ConfirmCb>>,
-    open_popout: Mutex<Option<PopoutCb>>,
-    dock_back: Mutex<Option<IdResultCb>>,
-    close_popout: Mutex<Option<IdResultCb>>,
+    open_tool_window: Mutex<Option<ToolWindowCb>>,
+    close_tool_window: Mutex<Option<IdResultCb>>,
     sync_workspace: Mutex<Option<WorkspaceCb>>,
     open_image_viewer: Mutex<Option<ImageCb>>,
     close_image_viewer: Mutex<Option<CloseImageCb>>,
@@ -325,27 +319,19 @@ impl ProductionDesktopShellHooks {
         self
     }
 
-    pub fn with_open_popout(
+    pub fn with_open_tool_window(
         self,
-        callback: impl Fn(&OpenPopoutInput) -> Result<(), RpcErrorPayload> + Send + Sync + 'static,
+        callback: impl Fn(&OpenToolWindowInput) -> Result<(), RpcErrorPayload> + Send + Sync + 'static,
     ) -> Self {
-        *lock(&self.open_popout) = Some(Arc::new(callback));
+        *lock(&self.open_tool_window) = Some(Arc::new(callback));
         self
     }
 
-    pub fn with_dock_back(
+    pub fn with_close_tool_window(
         self,
         callback: impl Fn(&str) -> Result<(), RpcErrorPayload> + Send + Sync + 'static,
     ) -> Self {
-        *lock(&self.dock_back) = Some(Arc::new(callback));
-        self
-    }
-
-    pub fn with_close_popout(
-        self,
-        callback: impl Fn(&str) -> Result<(), RpcErrorPayload> + Send + Sync + 'static,
-    ) -> Self {
-        *lock(&self.close_popout) = Some(Arc::new(callback));
+        *lock(&self.close_tool_window) = Some(Arc::new(callback));
         self
     }
 
@@ -435,22 +421,15 @@ impl DesktopShellHooks for ProductionDesktopShellHooks {
         }
     }
 
-    fn open_popout(&self, params: &OpenPopoutInput) -> Result<(), RpcErrorPayload> {
-        if let Some(callback) = lock(&self.open_popout).clone() {
+    fn open_tool_window(&self, params: &OpenToolWindowInput) -> Result<(), RpcErrorPayload> {
+        if let Some(callback) = lock(&self.open_tool_window).clone() {
             return callback(params);
         }
         Ok(())
     }
 
-    fn dock_back(&self, window_id: &str) -> Result<(), RpcErrorPayload> {
-        if let Some(callback) = lock(&self.dock_back).clone() {
-            return callback(window_id);
-        }
-        Ok(())
-    }
-
-    fn close_popout(&self, window_id: &str) -> Result<(), RpcErrorPayload> {
-        if let Some(callback) = lock(&self.close_popout).clone() {
+    fn close_tool_window(&self, window_id: &str) -> Result<(), RpcErrorPayload> {
+        if let Some(callback) = lock(&self.close_tool_window).clone() {
             return callback(window_id);
         }
         Ok(())
@@ -548,9 +527,8 @@ struct HeadlessState {
     pub quit_requests: Vec<String>,
     pub quit_acks: Vec<String>,
     pub quit_confirms: Vec<(String, bool)>,
-    pub opened_popouts: Vec<OpenPopoutInput>,
-    pub docked_back: Vec<String>,
-    pub closed_popouts: Vec<String>,
+    pub opened_tool_windows: Vec<OpenToolWindowInput>,
+    pub closed_tool_windows: Vec<String>,
     pub synced_workspaces: Vec<(WorkspaceState, String)>,
     pub opened_image_viewers: Vec<OpenImageViewerInput>,
     pub image_viewer_closes: usize,
@@ -558,9 +536,8 @@ struct HeadlessState {
     pub open_image_viewer_result: bool,
     pub fail_reveal: bool,
     pub fail_open_external: bool,
-    pub fail_open_popout: bool,
-    pub fail_dock_back: bool,
-    pub fail_close_popout: bool,
+    pub fail_open_tool_window: bool,
+    pub fail_close_tool_window: bool,
     pub fail_sync_workspace: bool,
     pub fail_open_image_viewer: bool,
     pub fail_close_image_viewer: bool,
@@ -583,9 +560,8 @@ pub struct HeadlessShellLog {
     pub quit_requests: Vec<String>,
     pub quit_acks: Vec<String>,
     pub quit_confirms: Vec<(String, bool)>,
-    pub opened_popouts: Vec<OpenPopoutInput>,
-    pub docked_back: Vec<String>,
-    pub closed_popouts: Vec<String>,
+    pub opened_tool_windows: Vec<OpenToolWindowInput>,
+    pub closed_tool_windows: Vec<String>,
     pub synced_workspaces: Vec<(WorkspaceState, String)>,
     pub opened_image_viewers: Vec<OpenImageViewerInput>,
     pub image_viewer_closes: usize,
@@ -615,9 +591,8 @@ impl HeadlessDesktopShellHooks {
             quit_requests: state.quit_requests.clone(),
             quit_acks: state.quit_acks.clone(),
             quit_confirms: state.quit_confirms.clone(),
-            opened_popouts: state.opened_popouts.clone(),
-            docked_back: state.docked_back.clone(),
-            closed_popouts: state.closed_popouts.clone(),
+            opened_tool_windows: state.opened_tool_windows.clone(),
+            closed_tool_windows: state.closed_tool_windows.clone(),
             synced_workspaces: state.synced_workspaces.clone(),
             opened_image_viewers: state.opened_image_viewers.clone(),
             image_viewer_closes: state.image_viewer_closes,
@@ -637,8 +612,12 @@ impl HeadlessDesktopShellHooks {
         lock(&self.state).fail_open_external = fail;
     }
 
-    pub fn set_fail_open_popout(&self, fail: bool) {
-        lock(&self.state).fail_open_popout = fail;
+    pub fn set_fail_open_tool_window(&self, fail: bool) {
+        lock(&self.state).fail_open_tool_window = fail;
+    }
+
+    pub fn set_fail_close_tool_window(&self, fail: bool) {
+        lock(&self.state).fail_close_tool_window = fail;
     }
 
     pub fn set_fail_open_image_viewer(&self, fail: bool) {
@@ -682,30 +661,21 @@ impl DesktopShellHooks for HeadlessDesktopShellHooks {
             .push((request_id.to_owned(), allow));
     }
 
-    fn open_popout(&self, params: &OpenPopoutInput) -> Result<(), RpcErrorPayload> {
+    fn open_tool_window(&self, params: &OpenToolWindowInput) -> Result<(), RpcErrorPayload> {
         let mut state = lock(&self.state);
-        if state.fail_open_popout {
-            return Err(internal_error("popout open failed"));
+        if state.fail_open_tool_window {
+            return Err(internal_error("tool window open failed"));
         }
-        state.opened_popouts.push(params.clone());
+        state.opened_tool_windows.push(params.clone());
         Ok(())
     }
 
-    fn dock_back(&self, window_id: &str) -> Result<(), RpcErrorPayload> {
+    fn close_tool_window(&self, window_id: &str) -> Result<(), RpcErrorPayload> {
         let mut state = lock(&self.state);
-        if state.fail_dock_back {
-            return Err(internal_error("dock back failed"));
+        if state.fail_close_tool_window {
+            return Err(internal_error("close tool window failed"));
         }
-        state.docked_back.push(window_id.to_owned());
-        Ok(())
-    }
-
-    fn close_popout(&self, window_id: &str) -> Result<(), RpcErrorPayload> {
-        let mut state = lock(&self.state);
-        if state.fail_close_popout {
-            return Err(internal_error("close popout failed"));
-        }
-        state.closed_popouts.push(window_id.to_owned());
+        state.closed_tool_windows.push(window_id.to_owned());
         Ok(())
     }
 
@@ -771,12 +741,14 @@ struct PendingQuit {
 
 struct GuardInner {
     active: bool,
+    media_active_count: usize,
     confirmed_allow: bool,
     generation: u64,
     pending: Option<PendingQuit>,
 }
 
 /// Quit confirmation gate. One unacknowledged request auto-allows after the timeout.
+#[derive(Clone)]
 pub struct QuitGuard {
     inner: Arc<Mutex<GuardInner>>,
 }
@@ -798,6 +770,7 @@ impl QuitGuard {
         Self {
             inner: Arc::new(Mutex::new(GuardInner {
                 active: false,
+                media_active_count: 0,
                 confirmed_allow: false,
                 generation: 0,
                 pending: None,
@@ -806,13 +779,26 @@ impl QuitGuard {
     }
 
     pub fn is_active(&self) -> bool {
-        lock(&self.inner).active
+        let inner = lock(&self.inner);
+        inner.active || inner.media_active_count > 0
+    }
+
+    pub fn has_active_media_jobs(&self) -> bool {
+        lock(&self.inner).media_active_count > 0
     }
 
     pub fn set_active(&self, active: bool) {
         let mut inner = lock(&self.inner);
         inner.active = active;
-        if !active {
+        if !active && inner.media_active_count == 0 {
+            inner.confirmed_allow = false;
+        }
+    }
+
+    pub(crate) fn set_media_active_count(&self, count: usize) {
+        let mut inner = lock(&self.inner);
+        inner.media_active_count = count;
+        if !inner.active && count == 0 {
             inner.confirmed_allow = false;
         }
     }
@@ -824,7 +810,7 @@ impl QuitGuard {
     {
         let request_id = {
             let mut inner = lock(&self.inner);
-            if !inner.active || inner.confirmed_allow {
+            if (!inner.active && inner.media_active_count == 0) || inner.confirmed_allow {
                 return false;
             }
             if inner.pending.is_some() {
@@ -895,6 +881,7 @@ impl QuitGuard {
             cancel_timer(&pending.cancel);
         }
         inner.active = false;
+        inner.media_active_count = 0;
         inner.confirmed_allow = false;
         inner.generation = inner.generation.wrapping_add(1);
     }
@@ -976,12 +963,12 @@ fn cancel_timer(cancel: &TimerCancel) {
     }
 }
 
-/// Parameters stored for one popped-out window. Same shape as [`OpenPopoutInput`].
-pub type PopoutOpenParams = OpenPopoutInput;
+/// Parameters stored for one floating tool window. Same shape as [`OpenToolWindowInput`].
+pub type ToolWindowOpenParams = OpenToolWindowInput;
 
 /// Live window the manager can focus or close.
 #[derive(Clone)]
-pub struct PopoutWindowHandle {
+pub struct ToolWindowHandle {
     pub is_destroyed: Arc<dyn Fn() -> bool + Send + Sync>,
     pub is_minimized: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     pub restore: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -989,75 +976,75 @@ pub struct PopoutWindowHandle {
     pub close: Arc<dyn Fn() + Send + Sync>,
 }
 
-impl std::fmt::Debug for PopoutWindowHandle {
+impl std::fmt::Debug for ToolWindowHandle {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
-            .debug_struct("PopoutWindowHandle")
+            .debug_struct("ToolWindowHandle")
             .finish_non_exhaustive()
     }
 }
 
 /// Callbacks the platform window invokes as the user moves or closes it.
 #[derive(Clone)]
-pub struct PopoutWindowHooks {
+pub struct ToolWindowHooks {
     pub on_bounds_changed: Arc<dyn Fn(WindowBounds) + Send + Sync>,
     pub on_closed_by_user: Arc<dyn Fn() + Send + Sync>,
     pub on_destroyed: Arc<dyn Fn() + Send + Sync>,
 }
 
-impl std::fmt::Debug for PopoutWindowHooks {
+impl std::fmt::Debug for ToolWindowHooks {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
-            .debug_struct("PopoutWindowHooks")
+            .debug_struct("ToolWindowHooks")
             .finish_non_exhaustive()
     }
 }
 
-/// Platform glue for [`PopoutWindowManager`].
-pub struct PopoutWindowManagerDeps {
+/// Platform glue for [`ToolWindowManager`].
+pub struct ToolWindowManagerDeps {
     pub create_window: Arc<
-        dyn Fn(PopoutOpenParams, PopoutWindowHooks) -> Result<PopoutWindowHandle, RpcErrorPayload>
+        dyn Fn(ToolWindowOpenParams, ToolWindowHooks) -> Result<ToolWindowHandle, RpcErrorPayload>
             + Send
             + Sync,
     >,
-    pub get_main_window: Arc<dyn Fn() -> Option<PopoutWindowHandle> + Send + Sync>,
+    pub get_main_window: Arc<dyn Fn() -> Option<ToolWindowHandle> + Send + Sync>,
     pub broadcast: Arc<dyn Fn(BackendEvent) + Send + Sync>,
-    pub on_dock_back: Arc<dyn Fn(&str) + Send + Sync>,
+    pub on_closed: Option<Arc<dyn Fn(&str) + Send + Sync>>,
     pub on_bounds_updated: Option<BoundsUpdated>,
 }
 
-impl std::fmt::Debug for PopoutWindowManagerDeps {
+impl std::fmt::Debug for ToolWindowManagerDeps {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
-            .debug_struct("PopoutWindowManagerDeps")
+            .debug_struct("ToolWindowManagerDeps")
             .finish_non_exhaustive()
     }
 }
 
-struct PopoutInner {
-    deps: PopoutWindowManagerDeps,
-    windows: Mutex<HashMap<String, PopoutWindowHandle>>,
+struct ToolWindowInner {
+    deps: ToolWindowManagerDeps,
+    windows: Mutex<HashMap<String, ToolWindowHandle>>,
     programmatic_closes: Mutex<HashSet<String>>,
 }
 
-/// Tracks popped-out dock windows and docks them back when the user closes the red light.
+/// Tracks floating tool windows without persisting them into `WorkspaceState`.
 #[derive(Clone)]
-pub struct PopoutWindowManager {
-    inner: Arc<PopoutInner>,
+pub struct ToolWindowManager {
+    inner: Arc<ToolWindowInner>,
 }
 
-impl std::fmt::Debug for PopoutWindowManager {
+impl std::fmt::Debug for ToolWindowManager {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
-            .debug_struct("PopoutWindowManager")
+            .debug_struct("ToolWindowManager")
             .finish_non_exhaustive()
     }
 }
 
-impl PopoutWindowManager {
-    pub fn new(deps: PopoutWindowManagerDeps) -> Self {
+impl ToolWindowManager {
+    pub fn new(deps: ToolWindowManagerDeps) -> Self {
         Self {
-            inner: Arc::new(PopoutInner {
+            inner: Arc::new(ToolWindowInner {
                 deps,
                 windows: Mutex::new(HashMap::new()),
                 programmatic_closes: Mutex::new(HashSet::new()),
@@ -1069,17 +1056,22 @@ impl PopoutWindowManager {
         lock(&self.inner.windows).keys().cloned().collect()
     }
 
-    pub fn open_popout(&self, params: PopoutOpenParams) -> Result<(), RpcErrorPayload> {
+    pub fn open_tool_window(&self, params: ToolWindowOpenParams) -> Result<(), RpcErrorPayload> {
         if let Some(existing) = lock(&self.inner.windows).get(&params.window_id).cloned()
             && !(existing.is_destroyed)()
         {
+            if existing.is_minimized.as_ref().is_some_and(|probe| probe())
+                && let Some(restore) = &existing.restore
+            {
+                restore();
+            }
             (existing.focus)();
             return Ok(());
         }
         let window_id = params.window_id.clone();
         let manager = self.clone();
         let bounds_updated = self.inner.deps.on_bounds_updated.clone();
-        let hooks = PopoutWindowHooks {
+        let hooks = ToolWindowHooks {
             on_bounds_changed: Arc::new(move |bounds| {
                 if let Some(callback) = &bounds_updated {
                     callback(&window_id, bounds);
@@ -1100,13 +1092,7 @@ impl PopoutWindowManager {
         Ok(())
     }
 
-    pub fn dock_back(&self, window_id: &str) {
-        self.close_handle(window_id, true);
-        (self.inner.deps.on_dock_back)(window_id);
-        self.focus_main(false);
-    }
-
-    pub fn close_popout(&self, window_id: &str) {
+    pub fn close_tool_window(&self, window_id: &str) {
         self.close_handle(window_id, true);
     }
 
@@ -1161,9 +1147,8 @@ impl PopoutWindowManager {
     fn on_closed_by_user(&self, window_id: &str) {
         let expected = lock(&self.inner.programmatic_closes).remove(window_id);
         lock(&self.inner.windows).remove(window_id);
-        if !expected {
-            (self.inner.deps.on_dock_back)(window_id);
-            self.focus_main(false);
+        if !expected && let Some(on_closed) = &self.inner.deps.on_closed {
+            on_closed(window_id);
         }
     }
 
@@ -1187,38 +1172,6 @@ impl PopoutWindowManager {
         }
         (main.focus)();
     }
-}
-
-/// Put a popped-out tab or the bottom dock back into `workspace`.
-pub fn apply_dock_back_to_workspace(
-    workspace: &WorkspaceState,
-    window_id: &str,
-    new_group_id: &str,
-) -> WorkspaceState {
-    let Some(popout) = workspace.popouts.get(window_id) else {
-        return workspace.clone();
-    };
-    let mut next = workspace.clone();
-    if popout.kind == PopoutWindowKind::BottomDock {
-        next.bottom_dock_popped_out_window_id = None;
-        next.docks.bottom.open = true;
-    } else if let Some(tab_id) = &popout.tab_id
-        && next.tabs.contains_key(tab_id)
-        && next
-            .docks
-            .place(
-                tab_id.clone(),
-                popout.origin_dock,
-                Placement::ActiveGroup {
-                    new_group_id: new_group_id.to_owned(),
-                },
-            )
-            .is_err()
-    {
-        return next;
-    }
-    next.popouts.remove(window_id);
-    next
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

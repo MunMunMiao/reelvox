@@ -18,7 +18,7 @@ use rv_ui_kit::theme::MonoTheme;
 use rv_ui_kit::theme::metrics;
 
 /// Rows with a leading icon tile (28 px tile + 15 px above and below).
-const ICON_ROW_MIN_H: gpui_kit::Pixels = px(58.);
+const ICON_ROW_MIN_H: gpui_kit::Rems = gpui_kit::rems(58. / rv_core::REM_BASE_PX);
 
 /// Identity and copy for a master-list row.
 #[derive(Debug)]
@@ -137,7 +137,7 @@ pub fn settings_entity_row(
                 .flex_1()
                 .min_w(px(0.))
                 .overflow_hidden()
-                .rounded(px(theme.radius_sm))
+                .rounded(metrics::RADIUS_SM)
                 .px_1()
                 .py_0p5()
                 .flex()

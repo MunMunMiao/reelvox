@@ -12,6 +12,7 @@
   "peakMeter.config.barStyle": "نمط الشريط",
   "peakMeter.config.channelMode": "القنوات",
   "peakMeter.config.falloff": "سرعة الانحدار",
+  "peakMeter.config.latchReset": "إعادة ضبط التثبيت",
   "peakMeter.config.orientation": "الاتجاه",
   "peakMeter.config.palette": "لوحة الألوان",
   "peakMeter.config.peakHold": "تثبيت الذروة",
@@ -28,6 +29,8 @@
   "peakMeter.hold.hold3s": "تثبيت 3 ثوانٍ",
   "peakMeter.hold.infinite": "لانهائي",
   "peakMeter.hold.off": "إيقاف",
+  "peakMeter.latchReset.manual": "يدوياً فقط",
+  "peakMeter.latchReset.onTrackChange": "عند تغيير المسار",
   "peakMeter.name": "مقياس الذروة",
   "peakMeter.orientation.auto": "تلقائي",
   "peakMeter.orientation.horizontal": "أفقي",
@@ -36,7 +39,8 @@
   "peakMeter.palette.darkScope": "نطاق داكن",
   "peakMeter.palette.monochrome": "أحادي اللون",
   "peakMeter.range.value": "{db} dB",
-  "peakMeter.readout.idle": "في انتظار التشغيل…",
   "peakMeter.tap.postFader": "بعد الفيدر",
-  "peakMeter.tap.preFader": "قبل الفيدر"
+  "peakMeter.tap.preFader": "قبل الفيدر",
+  "peakMeter.config.sectionDisplay": "العرض",
+  "peakMeter.config.sectionMetering": "القياس"
 }

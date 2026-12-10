@@ -9,6 +9,7 @@ pub mod dsp;
 pub mod player;
 pub mod spectrogram;
 
+mod taglib_exec;
 mod tap;
 
 #[cfg(test)]
@@ -43,11 +44,15 @@ pub use player::{
     is_native_rodio_format,
 };
 pub use spectrogram::{
-    SpectrogramChannelMode, SpectrogramData, SpectrogramFreqScale, SpectrogramRequest,
-    SpectrogramStats, SpectrogramTimeAlign, WindowKind, compute_spectrogram,
-    compute_spectrogram_from_pcm, sanitize_spectrogram_fft_size,
+    ProgressiveSpectrogramBuilder, SpectrogramChannelMode, SpectrogramColumnBatch, SpectrogramData,
+    SpectrogramDataParts, SpectrogramFreqScale, SpectrogramRequest, SpectrogramStats,
+    SpectrogramTimeAlign, WindowKind, compute_spectrogram, compute_spectrogram_from_pcm,
+    compute_spectrogram_streaming, compute_spectrogram_with_chunk_counter,
+    sanitize_spectrogram_fft_size,
 };
-pub use tap::{AudioTap, AudioTapLease, AudioTapSnapshot, TAP_BLOCK_SAMPLES, TapPoint};
+pub use tap::{
+    AudioTap, AudioTapLease, AudioTapSnapshot, TAP_BLOCK_SAMPLES, TapPoint, TapStreamState,
+};
 
 pub use rv_core::PlaybackMode;
 

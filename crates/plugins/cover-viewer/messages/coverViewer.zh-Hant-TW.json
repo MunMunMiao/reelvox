@@ -2,10 +2,12 @@
   "$schema": "https://inlang.com/schema/inlang-message-format",
   "coverViewer.command.open": "開啟封面檢視器",
   "coverViewer.empty": "沒有封面",
+  "coverViewer.live.name": "即時封面",
   "coverViewer.loading": "正在載入封面…",
   "coverViewer.menu.view": "檢視封面",
   "coverViewer.name": "封面檢視器",
   "coverViewer.tab.count": "{count} 首曲目",
   "coverViewer.tab.following": "♪ 封面",
+  "coverViewer.track.name": "封面檢視",
   "coverViewer.untitled": "未命名"
 }

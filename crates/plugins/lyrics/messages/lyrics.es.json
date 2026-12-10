@@ -1,6 +1,9 @@
 {
   "$schema": "https://inlang.com/schema/inlang-message-format",
   "lyrics.name": "Letras",
+  "lyrics.live.name": "Letras en directo",
+  "lyrics.live.open": "Abrir letras en directo",
+  "lyrics.track.name": "Visor y editor de letras",
   "lyrics.command.open": "Abrir letras",
   "lyrics.menu.view": "Ver letras",
   "lyrics.menu.edit": "Editar letras",
@@ -24,6 +27,7 @@
   "lyrics.empty.noTrackDesc": "Inicia la reproducción para seguir las letras, o haz clic derecho en cualquier pista para ver o editar sus letras.",
   "lyrics.empty.noLyricsTitle": "Aún no hay letras",
   "lyrics.empty.noLyricsDesc": "Añade letras LRC con tiempos o texto sin formato, o importa un archivo .lrc existente.",
+  "lyrics.live.noLyricsDesc": "Esta pista aún no tiene letras. Abre el editor de la pista para añadir letras.",
   "lyrics.empty.startEdit": "Editar letras",
   "lyrics.empty.importLrc": "Importar .lrc",
   "lyrics.editor.kindSynced": "Con tiempos (LRC)",

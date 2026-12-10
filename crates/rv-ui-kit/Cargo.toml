@@ -2,11 +2,13 @@
 name = "rv-ui-kit"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 rust-version.workspace = true
 description = "Shared GPUI components and design-token theme."
 
 [features]
+gpui-fast = ["gpui-kit/gpui-fast"]
 test-support = ["gpui-kit/test-support"]
 
 [dependencies]

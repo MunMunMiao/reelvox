@@ -5,17 +5,18 @@ use serde::{Deserialize, Serialize};
 
 struct WarnedInvalidState;
 
+/// Persisted state for the standalone `transcode.dispatch` tool window.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
-pub(super) struct TranscodeTabState {
-    pub(super) preset_id: TranscodePresetId,
-    pub(super) dest_dir: String,
-    pub(super) target_track_ids: Vec<i64>,
-    pub(super) worklist_id: Option<i64>,
+pub struct TranscodeDispatchState {
+    pub preset_id: TranscodePresetId,
+    pub dest_dir: String,
+    pub target_track_ids: Vec<i64>,
+    pub worklist_id: Option<i64>,
 }
 
-impl TranscodeTabState {
-    pub(super) fn from_record(record: &TabRecord, host: &PluginHost, cx: &mut App) -> Self {
+impl TranscodeDispatchState {
+    pub(crate) fn from_record(record: &TabRecord, host: &PluginHost, cx: &mut App) -> Self {
         if record.state.is_null() {
             return Self::default();
         }

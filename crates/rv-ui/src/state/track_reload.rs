@@ -101,12 +101,6 @@ impl WorkbenchState {
         self.track_reloads_started
     }
 
-    /// `(counts and overview fetched, selection summarized)` by the last reload.
-    #[cfg(test)]
-    pub(crate) fn last_reload_plan_for_test(&self) -> (bool, bool) {
-        self.last_reload_plan
-    }
-
     fn reload_plan(&self, locate: Option<LocateTrack>) -> (ReloadPlan, ReloadKeys) {
         let keys = ReloadKeys {
             selection: (self.selection_revision, self.library_revision),
@@ -119,7 +113,7 @@ impl WorkbenchState {
         let plan = ReloadPlan {
             reload_library: self.library_reload_pending,
             locate,
-            playing_id: self.player_snapshot.track_id,
+            playing_id: self.playback_snapshot.player_state.track_id,
             summarize,
             counts: self.counts_key != Some((self.query.worklist_id, self.library_revision)),
         };
@@ -210,7 +204,7 @@ impl WorkbenchState {
         }
         self.query = result.query;
         if reload_library {
-            let playing_id = self.player_snapshot.track_id;
+            let playing_id = self.playback_snapshot.player_state.track_id;
             self.playing_track = result
                 .playing_track
                 .filter(|row| Some(row.id) == playing_id);
@@ -224,7 +218,7 @@ impl WorkbenchState {
                     let row = task.await;
                     let _ = this.update(cx, |state, cx| {
                         if state.library_revision == revision
-                            && state.player_snapshot.track_id == Some(id)
+                            && state.playback_snapshot.player_state.track_id == Some(id)
                             && state.playing_track.is_none()
                         {
                             state.playing_track = row;
@@ -286,23 +280,8 @@ impl WorkbenchState {
         worklists: Vec<WorklistSummary>,
         cx: &mut Context<Self>,
     ) {
-        let previous = std::mem::replace(&mut self.worklists, worklists);
-        if std::mem::take(&mut self.queue_worklist_check)
-            && let Some(worklist_id) = self
-                .playback_queue_query
-                .as_ref()
-                .and_then(|query| query.worklist_id)
-        {
-            let summary = |lists: &[WorklistSummary]| {
-                lists
-                    .iter()
-                    .find(|list| list.id == worklist_id)
-                    .map(|list| (list.track_count, list.updated_at.clone()))
-            };
-            if summary(&previous) != summary(&self.worklists) {
-                self.refresh_playback_queue(cx);
-            }
-        }
+        let _previous = std::mem::replace(&mut self.worklists, worklists);
+        self.queue_worklist_check = false;
         self.sync_worklist_query();
         self.sync_plugin_worklists(cx);
     }
@@ -354,8 +333,11 @@ impl WorkbenchState {
         let worklist_id = self.query.worklist_id;
         let result = query_tracks_for_table(&self.app, &self.query);
         if reload_library {
-            self.playing_track =
-                query_playing_track(&self.app, self.player_snapshot.track_id, &result);
+            self.playing_track = query_playing_track(
+                &self.app,
+                self.playback_snapshot.player_state.track_id,
+                &result,
+            );
         }
         self.apply_track_page(worklist_id, result.map(PreparedPage::new), cx);
         let key = Some((worklist_id, self.library_revision));
@@ -411,6 +393,18 @@ impl WorkbenchState {
         worklist_id: Option<i64>,
         cx: &mut Context<Self>,
     ) {
+        if !self.is_entry_mounted("library") {
+            self.pending_locate_track_id = None;
+            self.push_toast(
+                self.t("shell.layout.locateUnavailable"),
+                ToastTone::Warn,
+                cx,
+            );
+            self.plugin_services
+                .emit(HostEvent::LocateFailed { track_id }, cx);
+            return;
+        }
+        let _ = self.focus_or_place_canvas_entry("library", cx);
         self.locate_request_revision = self.locate_request_revision.wrapping_add(1);
         let replaced = self.locate_request.replace(LocateTrack {
             id: track_id,
@@ -456,13 +450,21 @@ impl WorkbenchState {
         self.selection_anchor = Some(track_id);
         self.pending_locate_track_id = Some(track_id);
         self.pending_locate_revision = self.pending_locate_revision.wrapping_add(1);
-        self.plugin_services
-            .emit(HostEvent::LocateFinished { track_id }, cx);
         if let Some(summary) = selection {
             self.selection_summary = summary;
             self.summary_key = (self.selection_revision, self.library_revision);
             self.selection_summary_task = None;
         }
+        self.sync_selection_slice(cx);
+        self.plugin_services
+            .emit(HostEvent::LocateFinished { track_id }, cx);
+        self.plugin_services.emit(
+            HostEvent::LocateRequested {
+                track_id,
+                worklist_id: self.active_worklist_id(),
+            },
+            cx,
+        );
         if self.native_dialogs {
             cx.defer(crate::app::focus_main_window);
         }

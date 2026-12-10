@@ -30,6 +30,7 @@ use super::{
 };
 use crate::decoder::DecodeCancelToken;
 use crate::dsp::{BiquadEqBank, ReplayGainMode, ReplayGainSettings};
+use crate::tap::next_tap_generation;
 
 /// Default grace window while `Paused` before suspending the OS audio hardware stream.
 pub(super) const DEFAULT_PAUSE_SUSPEND_GRACE: Duration = Duration::from_secs(2);
@@ -270,6 +271,7 @@ pub(super) struct OutputEngine {
     pub(super) backend: Option<Backend>,
     pub(super) clock: EngineClock,
     pause_suspend_at: Option<Instant>,
+    current_voice_id: u64,
     /// Set when the engine shuts down: stream reads stop waiting for FFmpeg.
     pub(super) release: Arc<AtomicBool>,
     pub(super) stream_error: Arc<Mutex<Option<String>>>,
@@ -289,6 +291,7 @@ impl OutputEngine {
             backend: None,
             clock: EngineClock::System,
             pause_suspend_at: None,
+            current_voice_id: 0,
             release: Arc::new(AtomicBool::new(false)),
             stream_error: Arc::new(Mutex::new(None)),
             stream_ready: Arc::new(AtomicBool::new(false)),
@@ -416,6 +419,7 @@ impl OutputEngine {
         } else {
             match open_default_cpal_stream(
                 &self.shared.stream_callbacks,
+                &self.shared.telemetry.hardware_overruns,
                 Some(&self.shared.tap_hub),
             ) {
                 Ok((port, format, stream)) => {
@@ -535,7 +539,7 @@ impl OutputEngine {
             .active_stream
             .as_ref()
             .map(|worker| worker.cancel.clone());
-        self.enqueue_block(pipeline, dsp, transcoded, seek_seconds, autoplay, cancel)?;
+        self.enqueue_block(pipeline, dsp, transcoded, start, autoplay, cancel)?;
         if transcoded && let Some(message) = self.poll_stream_error() {
             return Err(message);
         }
@@ -563,7 +567,16 @@ impl OutputEngine {
             decode_source.replay_gain_db = match cached {
                 Some(gain_db) => gain_db,
                 None => {
-                    let gain_db = rv_taglib::read_audio_tags_and_properties(&source.file_path)
+                    let gain_db = self
+                        .shared
+                        .taglib
+                        .read_tags_and_properties(
+                            &source.file_path,
+                            rv_taglib::TaglibCallOptions {
+                                priority: rv_taglib::TaglibPriority::Interactive,
+                                timeout: Some(Duration::from_secs(3)),
+                            },
+                        )
                         .ok()
                         .and_then(|metadata| replay_gain.gain_db(&metadata.properties));
                     *lock_mutex(&self.shared.replay_gain_cache) = Some(ReplayGainCacheEntry {
@@ -640,7 +653,7 @@ impl OutputEngine {
                 limit_peaks: false,
             },
             transcoded,
-            seek_seconds,
+            PlaybackStart::LoadAt(seek_seconds),
             autoplay,
             None,
         )
@@ -655,7 +668,7 @@ impl OutputEngine {
         pipeline: Box<dyn BlockSource>,
         dsp: VoiceDsp,
         transcoded: bool,
-        seek_seconds: f64,
+        start: PlaybackStart,
         autoplay: bool,
         cancel: Option<DecodeCancelToken>,
     ) -> Result<(), String> {
@@ -695,7 +708,7 @@ impl OutputEngine {
         let control = Arc::new(PlaybackControl::new(
             !transcoded,
             !autoplay,
-            (seek_seconds * f64::from(sample_rate.get())).round() as u64,
+            (start.seconds() * f64::from(sample_rate.get())).round() as u64,
             channels,
             sample_rate,
         ));
@@ -710,9 +723,17 @@ impl OutputEngine {
             None
         };
 
+        let preserves_voice = matches!(start, PlaybackStart::SeekTo(_))
+            || matches!(start, PlaybackStart::RestartAt(pos) if pos > 0.0);
+        if !preserves_voice || self.current_voice_id == 0 {
+            self.current_voice_id = next_tap_generation();
+        }
         let backend = self.backend.as_mut().expect("audio backend");
         // The old voice goes silent before the new one can supply samples.
         backend.retire_source();
+        self.shared
+            .tap_hub
+            .clear_history_silent_for_voice(self.current_voice_id);
         self.shared.rms.store(0.0f64.to_bits(), Ordering::Relaxed);
         backend.gain_bits.store(gain.to_bits(), Ordering::Relaxed);
         let dsp_stage = DspStage::new(
@@ -728,6 +749,7 @@ impl OutputEngine {
             dsp_stage,
             Arc::clone(&backend.gain_bits),
             Arc::clone(&self.shared.telemetry.buffer_underruns),
+            self.current_voice_id,
         );
         backend.feeder = Some(VoiceFeeder::start(
             FeedSetup {
@@ -803,6 +825,8 @@ impl OutputEngine {
         GLOBAL_DECODE_ERRORS.fetch_add(1, Ordering::Relaxed);
         self.active_stream.take();
         self.stop_output();
+        self.shared.tap_hub.close_stream();
+        self.current_voice_id = 0;
         let mut model = lock_mutex(&self.shared.model);
         self.shared.generation.fetch_add(1, Ordering::SeqCst);
         model.loaded = false;
@@ -893,6 +917,7 @@ impl OutputEngine {
             {
                 source.paused.store(true, Ordering::Release);
             }
+            self.shared.tap_hub.set_stream_silent();
             model.snapshot.status = PlayerStatus::Paused;
             publish(&mut model, &self.shared.watch);
         }
@@ -970,6 +995,8 @@ impl OutputEngine {
     pub(super) fn stop(&mut self) {
         self.active_stream.take();
         self.stop_output();
+        self.shared.tap_hub.close_stream();
+        self.current_voice_id = 0;
         let mut model = lock_mutex(&self.shared.model);
         self.shared.generation.fetch_add(1, Ordering::SeqCst);
         let volume = model.snapshot.volume;
@@ -1049,6 +1076,7 @@ impl OutputEngine {
             self.active_stream.take();
             lock_mutex(&self.stream_error).take();
             self.stop_output();
+            self.shared.tap_hub.clear_history_silent();
             let mut model = lock_mutex(&self.shared.model);
             model.playback_armed = false;
             model.time_hold = false;
@@ -1195,6 +1223,7 @@ impl OutputEngine {
             self.shared.generation.fetch_add(1, Ordering::SeqCst);
             model.playback_armed = false;
             model.time_hold = false;
+            self.shared.tap_hub.set_stream_silent();
             model.snapshot.status = PlayerStatus::Paused;
             model.snapshot.current_time = 0.0;
             publish(&mut model, &self.shared.watch);

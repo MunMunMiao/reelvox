@@ -16,7 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache};
 use image::{Rgba, RgbaImage};
 use rv_audio::{SpectrogramData, SpectrogramFreqScale, SpectrogramTimeAlign};
-use rv_core::{RgbaColor, SpectrogramOverlayTokens, ThemeTokens};
+use rv_core::{ColorThemeId, RgbaColor, SpectrogramOverlayTokens, ThemeTokens};
 
 use crate::colormap::{TextureParams, render_diff_rgba, render_track_rgba};
 use crate::state::{
@@ -101,14 +101,15 @@ pub(crate) fn render_export_png_image(
     config: &SpectrogramConfig,
     viewport: &ViewportState,
     wipe_pos: f32,
+    color_theme: ColorThemeId,
     light_theme: bool,
     header_title: &str,
 ) -> RgbaImage {
     let config = config.sanitized();
     let theme = if light_theme {
-        ThemeTokens::light()
+        ThemeTokens::light(color_theme)
     } else {
-        ThemeTokens::dark()
+        ThemeTokens::dark(color_theme)
     };
     let track_count = tracks.len();
     let multi = track_count >= 2;
@@ -446,6 +447,7 @@ fn texture_params(
         height: rect.h,
         max_hz,
         total_duration_sec: (total > 0.0).then_some(total),
+        expected_track_duration_sec: None,
         config,
         light_theme,
     }
@@ -901,8 +903,15 @@ mod tests {
         }];
         let config = SpectrogramConfig::default();
         let viewport = ViewportState::default();
-        let image =
-            render_export_png_image(&tracks, &config, &viewport, 0.5, false, "夜曲 · 频谱对比");
+        let image = render_export_png_image(
+            &tracks,
+            &config,
+            &viewport,
+            0.5,
+            ColorThemeId::StudioStone,
+            false,
+            "夜曲 · 频谱对比",
+        );
         assert_eq!((image.width(), image.height()), (1600, 900));
 
         let mut distinct = std::collections::HashSet::new();
@@ -917,7 +926,15 @@ mod tests {
             "the exported heatmap must not be one flat colour"
         );
 
-        let blank = render_export_png_image(&tracks, &config, &viewport, 0.5, false, "");
+        let blank = render_export_png_image(
+            &tracks,
+            &config,
+            &viewport,
+            0.5,
+            ColorThemeId::StudioStone,
+            false,
+            "",
+        );
         let mut header_diff = 0usize;
         for y in 0..60 {
             for x in MARGIN_LEFT..1500 {
@@ -935,8 +952,15 @@ mod tests {
         zoomed.zoom_time_at(0.5, 4.0);
         zoomed.zoom_freq_at(0.5, 2.0);
         assert!(zoomed.is_zoomed());
-        let zoom_image =
-            render_export_png_image(&tracks, &config, &zoomed, 0.5, false, "夜曲 · 频谱对比");
+        let zoom_image = render_export_png_image(
+            &tracks,
+            &config,
+            &zoomed,
+            0.5,
+            ColorThemeId::StudioStone,
+            false,
+            "夜曲 · 频谱对比",
+        );
         assert_ne!(
             zoom_image.as_raw(),
             image.as_raw(),
@@ -1096,8 +1120,24 @@ mod tests {
             show_cutoff_guides: false,
             ..with_guides
         };
-        let a = render_export_png_image(&tracks, &with_guides, &viewport, 0.5, false, "Zoom");
-        let b = render_export_png_image(&tracks, &without_guides, &viewport, 0.5, false, "Zoom");
+        let a = render_export_png_image(
+            &tracks,
+            &with_guides,
+            &viewport,
+            0.5,
+            ColorThemeId::StudioStone,
+            false,
+            "Zoom",
+        );
+        let b = render_export_png_image(
+            &tracks,
+            &without_guides,
+            &viewport,
+            0.5,
+            ColorThemeId::StudioStone,
+            false,
+            "Zoom",
+        );
 
         let header_h = TOP_PAD + 2 * LINE_H + 12;
         let plot_h = a.height().saturating_sub(header_h + MARGIN_BOTTOM).max(1);
@@ -1136,5 +1176,39 @@ mod tests {
             vec![y_20k, y_16k],
             "cutoff guides must paint strictly at the normalized 20 kHz and 16 kHz rows"
         );
+    }
+
+    #[test]
+    fn export_png_respects_active_color_theme() {
+        let tracks = vec![ExportTrackMeta {
+            title: "Theme test".to_owned(),
+            specs_line: String::new(),
+            data: tone_track(0.5),
+        }];
+        let config = SpectrogramConfig::default();
+        let viewport = ViewportState::default();
+        let stone = render_export_png_image(
+            &tracks,
+            &config,
+            &viewport,
+            0.5,
+            ColorThemeId::StudioStone,
+            false,
+            "Theme test",
+        );
+        let fjord = render_export_png_image(
+            &tracks,
+            &config,
+            &viewport,
+            0.5,
+            ColorThemeId::NordicFjord,
+            false,
+            "Theme test",
+        );
+        let expected_stone = rgba8(ThemeTokens::dark(ColorThemeId::StudioStone).bg);
+        let expected_fjord = rgba8(ThemeTokens::dark(ColorThemeId::NordicFjord).bg);
+        assert_eq!(stone.get_pixel(0, 0).0, expected_stone);
+        assert_eq!(fjord.get_pixel(0, 0).0, expected_fjord);
+        assert_ne!(stone.get_pixel(0, 0), fjord.get_pixel(0, 0));
     }
 }

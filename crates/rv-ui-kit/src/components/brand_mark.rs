@@ -6,27 +6,26 @@ use crate::theme::MonoTheme;
 use gpui_kit::base::TestSupportExt;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Animation, AnimationExt, App, ElementId, IntoElement, Pixels, RenderOnce, Transformation,
-    Window, div, radians, svg,
+    Animation, AnimationExt, App, DefiniteLength, ElementId, IntoElement, RenderOnce,
+    Transformation, Window, div, radians, svg,
 };
 use std::f32::consts::TAU;
-use std::time::Duration;
 
 /// A two-tone reel, with no scheduled animation frames while idle or reducing motion.
 #[derive(Debug, IntoElement)]
 pub struct BrandMark {
     id: ElementId,
-    size: Pixels,
+    size: DefiniteLength,
     theme: MonoTheme,
     tile: bool,
     spinning: bool,
 }
 
 impl BrandMark {
-    pub fn new(size: Pixels, theme: MonoTheme) -> Self {
+    pub fn new(size: impl Into<DefiniteLength>, theme: MonoTheme) -> Self {
         Self {
             id: "brand-mark".into(),
-            size,
+            size: size.into(),
             theme,
             tile: false,
             spinning: false,
@@ -50,8 +49,11 @@ impl BrandMark {
 }
 
 impl RenderOnce for BrandMark {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = self.theme;
+        let size = self
+            .size
+            .to_pixels(gpui_kit::px(0.).into(), window.rem_size());
         let reel = svg()
             .path(BRAND_REEL_PATH)
             .size_full()
@@ -59,7 +61,7 @@ impl RenderOnce for BrandMark {
         let reel = if self.spinning && motion::should_animate(cx) {
             reel.with_animation(
                 (self.id.clone(), "rotation"),
-                Animation::new(Duration::from_secs(9)).repeat(),
+                Animation::new(motion::dur_reel_spin()).repeat(),
                 |reel, phase| {
                     reel.with_transformation(Transformation::rotate(radians(phase * TAU)))
                 },
@@ -72,15 +74,15 @@ impl RenderOnce for BrandMark {
             .id(self.id)
             .test_support()
             .relative()
-            .size(self.size)
+            .size(size)
             .flex_shrink_0()
             .when(self.tile, |mark| {
                 mark.child(
                     div()
                         .absolute()
                         .inset_0()
-                        .rounded(self.size * (15.25 / 64.))
-                        .border(self.size * (1.5 / 64.))
+                        .rounded(size * (15.25 / 64.))
+                        .border(size * (1.5 / 64.))
                         .border_color(theme.brand_tile_border)
                         .bg(theme.brand_tile_bg),
                 )
@@ -106,7 +108,7 @@ mod tests {
     use super::*;
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{Context, Render, TestAppContext, px, size};
-    use rv_core::ThemePreference;
+    use rv_core::{ColorThemeId, ThemePreference};
 
     struct BrandHarness {
         spinning: bool,
@@ -115,10 +117,13 @@ mod tests {
     impl Render for BrandHarness {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             div().child(
-                BrandMark::new(px(44.), MonoTheme::resolve(ThemePreference::Dark, true))
-                    .id("test-brand")
-                    .tile(true)
-                    .spinning(self.spinning),
+                BrandMark::new(
+                    px(44.),
+                    MonoTheme::resolve(ColorThemeId::StudioStone, ThemePreference::Dark, true),
+                )
+                .id("test-brand")
+                .tile(true)
+                .spinning(self.spinning),
             )
         }
     }

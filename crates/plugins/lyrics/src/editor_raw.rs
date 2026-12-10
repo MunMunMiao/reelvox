@@ -7,7 +7,8 @@ use gpui_kit::base::{Disableable as _, LogicalStyledExt};
 use gpui_kit::component::input::TextareaState;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Entity, IntoElement, ParentElement, SharedString, Styled, Window, div, px,
+    AnyElement, App, Entity, IntoElement, ParentElement, Rems, SharedString, Styled, Window, div,
+    px, rems,
 };
 use rv_media::lyrics::{LyricsSaveBlockReason, LyricsWritePlan};
 use rv_plugin_api::PluginHost;
@@ -18,7 +19,7 @@ use rv_ui_kit::components::{
 use rv_ui_kit::theme::{MonoTheme, metrics};
 
 /// Keeps the editor usable when the dock pane is short.
-const TEXTAREA_MIN_H: gpui_kit::Pixels = px(120.);
+const TEXTAREA_MIN_H: Rems = rems(120. / rv_core::REM_BASE_PX);
 
 /// Callbacks for the raw editor's utility row.
 pub(crate) struct TextEditorHandlers {

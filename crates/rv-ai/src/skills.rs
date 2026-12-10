@@ -1828,4 +1828,40 @@ Body.
         let restored = svc.set_enabled("album-cleanup", true).unwrap();
         assert!(restored.enabled);
     }
+
+    #[test]
+    fn builtin_skills_omit_redundant_license_frontmatter() {
+        let skills_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/skills");
+        let mut skill_files = Vec::new();
+        for entry in fs::read_dir(&skills_root).expect("assets/skills directory") {
+            let entry = entry.expect("skill directory entry");
+            let skill_md = entry.path().join("SKILL.md");
+            if skill_md.is_file() {
+                skill_files.push(skill_md);
+            }
+        }
+        skill_files.sort();
+        assert_eq!(
+            skill_files.len(),
+            builtins().len(),
+            "every built-in skill directory must be compiled in"
+        );
+        for path in &skill_files {
+            let raw = fs::read_to_string(path).expect("read SKILL.md");
+            let parsed = parse_skill(&raw).expect("parse built-in SKILL.md");
+            assert!(
+                parsed.license.is_none(),
+                "{} must omit redundant license frontmatter (inherits root MIT LICENSE), found {:?}",
+                path.display(),
+                parsed.license
+            );
+        }
+        for builtin in builtins() {
+            assert!(
+                builtin.parsed.license.is_none(),
+                "built-in skill {} must omit license frontmatter",
+                builtin.parsed.name
+            );
+        }
+    }
 }

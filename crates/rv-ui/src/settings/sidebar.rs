@@ -29,11 +29,7 @@ impl SettingsDialogView {
             .flex_col()
             .gap(metrics::SPACE_10)
             .p(metrics::SPACE_12)
-            .bg(if theme.is_dark {
-                theme.bg
-            } else {
-                theme.bg_chrome
-            })
+            .bg(theme.surface_sidebar)
             .border_e(px(1.), cx)
             .border_color(theme.border)
             .child(
@@ -105,16 +101,21 @@ impl SettingsDialogView {
         .group(preferences)
         .tabs(
             TABS.into_iter()
-                .zip([IconName::Settings, IconName::Volume2, IconName::Info])
+                .zip([
+                    IconName::Settings,
+                    IconName::Sun,
+                    IconName::Volume2,
+                    IconName::Info,
+                ])
                 .map(|(tab, icon)| nav_tab(tab, icon)),
         );
-        for plugin in PluginRegistry::global(cx).settings_plugins() {
-            let manifest = plugin.manifest();
-            nav = nav.group(self.state.read(cx).t(manifest.name_key)).tabs(
-                manifest.settings_pages.iter().map(|page| {
+        for module in PluginRegistry::global(cx).settings_modules() {
+            let module_id = module.id();
+            nav = nav.group(self.state.read(cx).t(module.name_key())).tabs(
+                module.settings_pages().iter().map(|page| {
                     nav_tab(
                         SettingsTab::Plugin {
-                            plugin: manifest.id,
+                            plugin: module_id,
                             page: page.id,
                         },
                         page.icon,

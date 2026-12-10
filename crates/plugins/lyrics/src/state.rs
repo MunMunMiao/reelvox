@@ -1,12 +1,13 @@
 //! Per-tab lyrics state, the editor draft, and the plugin's dirty-tab store.
 //!
-//! [`LyricsTabState`] travels with the tab in `TabRecord.state` and holds only the subject
-//! (`follow`, `track_id`, `mode`) plus display configuration; switching a font size or an
-//! alignment never remounts the view. [`LyricsDraft`] is the runtime editing buffer: one
-//! document at a time, `Synced` or `Unsynced`, never two parallel drafts. Dirty flags live in
-//! a [`TabStore`] so `Plugin::has_unsaved_changes` can answer while the pane is unmounted.
+//! [`LiveLyricsTabState`] and [`TrackLyricsTabState`] travel with their tabs in
+//! `TabRecord.state` and hold only the subject (`track_id`, `mode` on track tabs) plus
+//! display configuration; switching a font size or an alignment never remounts the view.
+//! [`LyricsDraft`] is the runtime editing buffer: one document at a time, `Synced` or
+//! `Unsynced`, never two parallel drafts. Dirty flags live in a [`TabStore`] so
+//! `PluginEntry::has_unsaved_changes` can answer while the pane is unmounted.
 
-// The test-support module re-exports the public state vocabulary; `LyricsTabState` and
+// The test-support module re-exports the public state vocabulary; state structs and
 // `LyricsDraft` stay crate-internal. Outside those builds every `pub` item here is
 // unreachable, which is intended.
 #![cfg_attr(
@@ -17,7 +18,7 @@
     )
 )]
 
-use gpui_kit::{App, Pixels, SharedString};
+use gpui_kit::{App, Rems, SharedString};
 use rv_media::lyrics::{
     LoadedLyrics, LrcDocument, LyricsKind, LyricsPluginSettings, bake_offset_ms, format_lrc,
     format_plain_text, parse_lyrics, sort_lines_by_time, strip_timestamps,
@@ -69,8 +70,8 @@ impl LyricsFontSize {
     /// Every choice in display order.
     pub const ALL: [Self; 4] = [Self::Sm, Self::Md, Self::Lg, Self::Xl];
 
-    /// Primary lyric line size.
-    pub fn primary_px(self) -> Pixels {
+    /// Primary lyric line size, as a rem token.
+    pub fn primary_px(self) -> Rems {
         match self {
             Self::Sm => metrics::FONT_SIZE_SM,
             Self::Md => metrics::FONT_SIZE_LG,
@@ -79,8 +80,8 @@ impl LyricsFontSize {
         }
     }
 
-    /// Translation line size.
-    pub fn secondary_px(self) -> Pixels {
+    /// Translation line size, as a rem token.
+    pub fn secondary_px(self) -> Rems {
         match self {
             Self::Sm => metrics::FONT_SIZE_2XS,
             Self::Md => metrics::FONT_SIZE_SM,
@@ -142,7 +143,29 @@ impl LyricsConfig {
     }
 }
 
-/// Persisted state of one lyrics tab.
+/// Persisted state of the playback-following live lyrics tab.
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        unreachable_pub,
+        reason = "Re-exported by the plugin's test-support module"
+    )
+)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct LiveLyricsTabState {
+    pub config: LyricsConfig,
+}
+
+impl LiveLyricsTabState {
+    /// Clamps configuration.
+    pub(crate) fn normalized(mut self) -> Self {
+        self.config = self.config.sanitized();
+        self
+    }
+}
+
+/// Persisted state of one track-bound lyrics viewer/editor tab.
 #[cfg_attr(
     not(any(test, feature = "test-support")),
     expect(
@@ -152,40 +175,50 @@ impl LyricsConfig {
 )]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
-pub struct LyricsTabState {
-    /// Follow the player's current track.
-    pub follow: bool,
-    /// Fixed subject for a pinned tab.
-    pub track_id: Option<i64>,
+pub struct TrackLyricsTabState {
+    pub track_id: i64,
     pub mode: LyricsMode,
     pub config: LyricsConfig,
 }
 
-impl Default for LyricsTabState {
+impl Default for TrackLyricsTabState {
     fn default() -> Self {
         Self {
-            follow: true,
-            track_id: None,
+            track_id: 0,
             mode: LyricsMode::View,
             config: LyricsConfig::default(),
         }
     }
 }
 
-impl LyricsTabState {
-    /// Decodes a tab record, falling back to defaults for old or corrupt state.
+impl TrackLyricsTabState {
+    /// Decodes a tab record, falling back to `run_id` (`"track:<id>"`) when `trackId` is absent.
     pub(crate) fn from_record(record: &rv_core::TabRecord) -> Self {
-        rv_plugin_api::decode_state(&record.state)
+        let mut state: Self = rv_plugin_api::decode_state(&record.state);
+        if state.track_id <= 0
+            && let Some(track_id) = parse_track_run_id(&record.run_id)
+        {
+            state.track_id = track_id;
+        }
+        state.normalized()
     }
 
-    /// Clamps configuration and pins `follow` off for a fixed subject.
+    /// Clamps configuration.
     pub(crate) fn normalized(mut self) -> Self {
         self.config = self.config.sanitized();
-        if self.track_id.is_some() {
-            self.follow = false;
-        }
         self
     }
+}
+
+pub(crate) fn track_run_id(track_id: i64) -> String {
+    format!("track:{track_id}")
+}
+
+pub(crate) fn parse_track_run_id(run_id: &str) -> Option<i64> {
+    run_id
+        .strip_prefix("track:")
+        .and_then(|rest| rest.parse::<i64>().ok())
+        .filter(|&id| id > 0)
 }
 
 /// The editor's one in-memory document.
@@ -538,10 +571,27 @@ mod tests {
     }
 
     #[test]
-    fn tab_state_round_trips_camel_case_json_and_defaults_missing_fields() {
-        let state = LyricsTabState {
-            follow: false,
-            track_id: Some(42),
+    fn live_and_track_tab_states_round_trip_camel_case_json_and_recover_track_id() {
+        let live = LiveLyricsTabState {
+            config: LyricsConfig {
+                font_size: LyricsFontSize::Xl,
+                offset_ms: 99_999,
+                ..LyricsConfig::default()
+            },
+        };
+        let live_json = serde_json::to_string(&live).expect("serialize live state");
+        assert!(live_json.contains("\"fontSize\":\"xl\""));
+        let parsed_live: LiveLyricsTabState =
+            serde_json::from_str(&live_json).expect("deserialize live state");
+        assert_eq!(parsed_live, live);
+        assert_eq!(parsed_live.normalized().config.offset_ms, MAX_OFFSET_MS);
+        assert_eq!(
+            serde_json::from_str::<LiveLyricsTabState>("{}").expect("empty live state"),
+            LiveLyricsTabState::default()
+        );
+
+        let track = TrackLyricsTabState {
+            track_id: 42,
             mode: LyricsMode::Edit,
             config: LyricsConfig {
                 font_size: LyricsFontSize::Lg,
@@ -552,40 +602,32 @@ mod tests {
                 offset_ms: -300,
             },
         };
-        let json = serde_json::to_string(&state).expect("serialize tab state");
+        let json = serde_json::to_string(&track).expect("serialize track state");
         assert!(json.contains("\"trackId\":42"));
         assert!(json.contains("\"mode\":\"edit\""));
         assert!(json.contains("\"fontSize\":\"lg\""));
         assert!(json.contains("\"align\":\"left\""));
         assert!(json.contains("\"offsetMs\":-300"));
-        let parsed: LyricsTabState = serde_json::from_str(&json).expect("deserialize tab state");
-        assert_eq!(parsed, state);
+        assert!(!json.contains("follow"));
+        let parsed: TrackLyricsTabState =
+            serde_json::from_str(&json).expect("deserialize track state");
+        assert_eq!(parsed, track);
 
-        let parsed: LyricsTabState =
-            serde_json::from_str("{\"trackId\":7}").expect("deserialize partial state");
-        assert!(parsed.follow, "missing follow defaults to following");
-        assert_eq!(parsed.track_id, Some(7));
-        assert_eq!(parsed.mode, LyricsMode::View);
-        assert_eq!(parsed.config, LyricsConfig::default());
-    }
-
-    #[test]
-    fn normalized_pins_follow_off_for_a_fixed_subject() {
-        let state = LyricsTabState {
-            follow: true,
-            track_id: Some(9),
-            config: LyricsConfig {
-                offset_ms: 12_000,
-                ..LyricsConfig::default()
-            },
-            ..LyricsTabState::default()
-        }
-        .normalized();
-        assert!(!state.follow);
-        assert_eq!(state.config.offset_ms, MAX_OFFSET_MS);
-
-        let following = LyricsTabState::default().normalized();
-        assert!(following.follow);
+        let record = rv_core::TabRecord {
+            id: "tab-1".to_owned(),
+            plugin: crate::LYRICS_TRACK_ENTRY.to_owned(),
+            run_id: track_run_id(7),
+            title: None,
+            state: serde_json::json!({ "mode": "edit", "config": { "offsetMs": -99_999 } }),
+        };
+        let decoded = TrackLyricsTabState::from_record(&record);
+        assert_eq!(decoded.track_id, 7);
+        assert_eq!(decoded.mode, LyricsMode::Edit);
+        assert_eq!(decoded.config.offset_ms, MIN_OFFSET_MS);
+        assert_eq!(parse_track_run_id("track:0"), None);
+        assert_eq!(parse_track_run_id("track:-3"), None);
+        assert_eq!(parse_track_run_id("live"), None);
+        assert_eq!(parse_track_run_id("track:42"), Some(42));
     }
 
     #[test]

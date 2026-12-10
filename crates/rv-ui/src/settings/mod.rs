@@ -4,6 +4,7 @@
 //! form state, the async bridge into [`rv_app::AppService`], and the modal chrome.
 
 mod about;
+mod appearance;
 mod chrome;
 mod general;
 mod header;
@@ -45,8 +46,9 @@ use chrome::Probe;
 use keyboard::{handle_escape, handle_key, handle_search_key};
 use search_index::{SearchTarget, SettingsSearchEntry};
 
-pub(super) const TABS: [SettingsTab; 3] = [
+pub(super) const TABS: [SettingsTab; 4] = [
     SettingsTab::General,
+    SettingsTab::Appearance,
     SettingsTab::Playback,
     SettingsTab::About,
 ];
@@ -104,7 +106,7 @@ impl SettingsDialogView {
         let locale_select = cx.new(|cx| {
             gpui_kit::component::select::SelectState::new(
                 rv_core::SUPPORTED_LOCALES
-                    .map(general::LocaleChoice)
+                    .map(general::locale_choice)
                     .to_vec(),
                 Some(gpui_kit::component::IndexPath::new(
                     rv_core::SUPPORTED_LOCALES
@@ -386,6 +388,10 @@ impl SettingsDialogView {
         let patch = rv_core::SettingsPatch {
             locale: (current.locale != settings.locale).then_some(Some(settings.locale)),
             theme: (current.theme != settings.theme).then_some(Some(settings.theme)),
+            color_theme: (current.color_theme != settings.color_theme)
+                .then_some(Some(settings.color_theme)),
+            ui_font_size: (current.ui_font_size != settings.ui_font_size)
+                .then_some(Some(settings.ui_font_size)),
             library: (current.library != settings.library).then(|| Some(settings.library.clone())),
             // A failed write can reload persisted settings before applying their audio side effects.
             playback: (retry || current.playback != settings.playback)
@@ -526,11 +532,7 @@ impl SettingsDialogView {
             )
         };
         let (width, height) = dialog_size(viewport);
-        let content_bg = if theme.is_dark {
-            theme.bg_chrome
-        } else {
-            theme.bg
-        };
+        let content_bg = theme.bg;
         let state = self.state.clone();
         let query = self.search_query.clone();
         let active_tab = std::rc::Rc::new(Cell::new(None));
@@ -543,12 +545,13 @@ impl SettingsDialogView {
             .map_or_else(Default::default, |controls| {
                 controls.update(cx, |controls, cx| controls.chrome(width <= 760., cx))
             });
+        let nested_open = page_chrome.modal.is_some();
         let dialog = ModalDialog::new("settings-dialog", theme)
             .open(true)
-            .topmost(page_chrome.modal.is_none())
+            .topmost(!nested_open)
+            .nested_dimmed(nested_open)
             .width(px(width))
             .max_width(gpui_kit::relative(1.0))
-            .radius(theme.radius_lg)
             .focus_handle(self.focus.clone())
             .initial_focus(tab_focus)
             .restore_focus_on_close(false)
@@ -636,7 +639,7 @@ impl SettingsDialogView {
                                     ))
                                 },
                             )
-                            .child(self.content(window, cx, tab, active_tab)),
+                            .child(self.content(window, cx, tab, width, active_tab)),
                     ),
             );
         div().child(dialog).children(page_chrome.modal)
@@ -646,7 +649,9 @@ impl SettingsDialogView {
 fn dialog_size(viewport: (f64, f64)) -> (f32, f32) {
     let vw = viewport.0.max(1.0) as f32;
     let vh = viewport.1.max(1.0) as f32;
-    let width = (vw * 0.92).clamp(520.0, 1040.0).min(vw);
+    // 548px is the narrow floor that still fits the four-label font-size bar (302px at
+    // the 16px rem) beside the 216px sidebar without crossing the dialog edge.
+    let width = (vw * 0.92).clamp(548.0, 1040.0).min(vw);
     let height = (vh * 0.86).min(700.0);
     (width, height)
 }
@@ -657,14 +662,19 @@ impl SettingsDialogView {
         window: &mut Window,
         cx: &mut Context<Self>,
         tab: SettingsTab,
+        dialog_width: f32,
         active_tab: std::rc::Rc<Cell<Option<gpui_kit::accesskit::NodeId>>>,
     ) -> impl IntoElement {
         let scrollable = matches!(
             tab,
-            SettingsTab::General | SettingsTab::Playback | SettingsTab::About
+            SettingsTab::General
+                | SettingsTab::Appearance
+                | SettingsTab::Playback
+                | SettingsTab::About
         );
         let rows = match tab {
             SettingsTab::General => general::render_rows(self, window, cx),
+            SettingsTab::Appearance => appearance::render_rows(self, dialog_width, cx),
             SettingsTab::Playback => playback::render_rows(self, window, cx),
             SettingsTab::About => about::render_rows(self, cx),
             SettingsTab::Plugin { .. } => self
@@ -718,14 +728,14 @@ impl SettingsDialogView {
 pub(super) fn section_key(tab: SettingsTab, cx: &App) -> &'static str {
     match tab {
         SettingsTab::General => "settings.section.general",
+        SettingsTab::Appearance => "settings.section.appearance",
         SettingsTab::Playback => "settings.section.playback",
         SettingsTab::About => "settings.section.about",
         SettingsTab::Plugin { plugin, page } => PluginRegistry::global(cx)
-            .get(plugin)
-            .and_then(|plugin| {
-                plugin
-                    .manifest()
-                    .settings_pages
+            .module(plugin)
+            .and_then(|module| {
+                module
+                    .settings_pages()
                     .iter()
                     .find(|entry| entry.id == page)
             })
@@ -751,8 +761,7 @@ impl Render for SettingsDialogView {
             }
             let theme = self.state.read(cx).mono_theme();
             return div()
-                .id("settings-dialog-closed")
-                .test_support()
+                .child(div().id("settings-dialog-closed").test_support())
                 .child(
                     ModalDialog::new("settings-dialog", theme)
                         .open(false)

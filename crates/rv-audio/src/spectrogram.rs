@@ -9,11 +9,13 @@
 use std::fs::File;
 use std::io::BufReader;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use rodio::Source;
 use serde::{Deserialize, Serialize};
 
-use crate::analysis::{ChannelMode, build_window, channel_labels, fft_in_place, linear_to_dbfs};
+use crate::analysis::{ChannelMode, FftPlan, build_window, channel_labels, linear_to_dbfs};
 use crate::decoder::{
     AudioDecodeError, AudioDecodeErrorCode, DecodeCancelToken, DecodeOptions, stream_audio_pcm,
 };
@@ -27,11 +29,17 @@ const SPECTROGRAM_BUDGET_BYTES: usize = 20 * 1024 * 1024;
 /// Lowest dB the grids store, and the digital-silence reading.
 const DB_FLOOR: f32 = -160.0;
 /// Native decode read size in samples (interleaved), also the cancellation check cadence.
-const NATIVE_CHUNK_SAMPLES: usize = 4096;
+const NATIVE_CHUNK_SAMPLES: usize = 4_096;
 /// Fallback sample rate when neither the library nor a probe supplied one.
 const FALLBACK_SAMPLE_RATE: u32 = 48_000;
 /// Fallback channel count for the FFmpeg path.
 const FALLBACK_CHANNELS: u16 = 2;
+/// Minimum columns before emitting the first progressive batch immediately.
+const FIRST_BATCH_MIN_COLUMNS: usize = 4;
+/// Maximum wait before emitting a non-empty first progressive batch.
+const FIRST_BATCH_MAX_WAIT: Duration = Duration::from_millis(10);
+/// Minimum interval between subsequent progressive batches.
+const SUBSEQUENT_BATCH_INTERVAL: Duration = Duration::from_millis(12);
 
 /// Vertical frequency mapping of a spectrogram.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -100,7 +108,7 @@ pub struct SpectrogramRequest {
 }
 
 /// Objective acoustic measurements of the whole analysed stream.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SpectrogramStats {
     pub sample_rate: u32,
     pub channels: u16,
@@ -128,7 +136,61 @@ pub struct SpectrogramData {
     side_grid: Option<Vec<i16>>,
 }
 
+/// Owned data for transferring quantised grids between processes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpectrogramDataParts {
+    pub stats: SpectrogramStats,
+    pub fft_size: usize,
+    pub window: WindowKind,
+    pub columns: usize,
+    pub freq_bins: usize,
+    pub grids: Vec<Vec<i16>>,
+    pub mid_grid: Option<Vec<i16>>,
+    pub side_grid: Option<Vec<i16>>,
+}
+
 impl SpectrogramData {
+    pub fn into_parts(self) -> SpectrogramDataParts {
+        SpectrogramDataParts {
+            stats: self.stats,
+            fft_size: self.fft_size,
+            window: self.window,
+            columns: self.columns,
+            freq_bins: self.freq_bins,
+            grids: self.grids,
+            mid_grid: self.mid_grid,
+            side_grid: self.side_grid,
+        }
+    }
+
+    pub fn from_parts(parts: SpectrogramDataParts) -> Result<Self, AudioDecodeError> {
+        let cell_count = parts.columns.checked_mul(parts.freq_bins);
+        if cell_count.is_none_or(|count| count == 0)
+            || parts.grids.is_empty()
+            || parts
+                .grids
+                .iter()
+                .chain(&parts.mid_grid)
+                .chain(&parts.side_grid)
+                .any(|grid| Some(grid.len()) != cell_count)
+        {
+            return Err(AudioDecodeError::new(
+                AudioDecodeErrorCode::InvalidInput,
+                "Invalid spectrogram grid dimensions",
+            ));
+        }
+        Ok(Self {
+            stats: parts.stats,
+            fft_size: parts.fft_size,
+            window: parts.window,
+            columns: parts.columns,
+            freq_bins: parts.freq_bins,
+            grids: parts.grids,
+            mid_grid: parts.mid_grid,
+            side_grid: parts.side_grid,
+        })
+    }
+
     pub fn stats(&self) -> &SpectrogramStats {
         &self.stats
     }
@@ -147,6 +209,18 @@ impl SpectrogramData {
 
     pub fn freq_bins(&self) -> usize {
         self.freq_bins
+    }
+
+    pub fn physical_grids(&self) -> &[Vec<i16>] {
+        &self.grids
+    }
+
+    pub fn mid_grid(&self) -> Option<&[i16]> {
+        self.mid_grid.as_deref()
+    }
+
+    pub fn side_grid(&self) -> Option<&[i16]> {
+        self.side_grid.as_deref()
     }
 
     /// Bytes held by the quantised grids.
@@ -373,20 +447,234 @@ pub fn sanitize_spectrogram_fft_size(size: usize) -> usize {
     best
 }
 
+/// Incremental column delta emitted during streaming spectrogram analysis.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpectrogramColumnBatch {
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub fft_size: usize,
+    pub window: WindowKind,
+    pub freq_bins: usize,
+    /// Number of 2:1 `merge_columns` halvings applied to previously emitted columns before appending `grids`.
+    pub merge_count: u32,
+    pub appended_columns: usize,
+    pub total_frames: u64,
+    pub progress: f32,
+    /// Column-major appended slices (`appended_columns * freq_bins` each), one per analysed channel.
+    pub grids: Vec<Vec<i16>>,
+    pub mid_grid: Option<Vec<i16>>,
+    pub side_grid: Option<Vec<i16>>,
+}
+
+#[derive(Debug, Clone)]
+struct ProgressiveState {
+    sample_rate: u32,
+    channels: u16,
+    fft_size: usize,
+    window: WindowKind,
+    freq_bins: usize,
+    columns: usize,
+    total_frames: u64,
+    grids: Vec<Vec<i16>>,
+    mid_grid: Option<Vec<i16>>,
+    side_grid: Option<Vec<i16>>,
+}
+
+/// Incrementally assembles [`SpectrogramColumnBatch`] deltas into partial [`SpectrogramData`] snapshots.
+#[derive(Debug, Clone, Default)]
+pub struct ProgressiveSpectrogramBuilder {
+    inner: Option<ProgressiveState>,
+}
+
+impl ProgressiveSpectrogramBuilder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn apply_batch(&mut self, batch: SpectrogramColumnBatch) -> Result<(), AudioDecodeError> {
+        if batch.sample_rate == 0
+            || batch.channels == 0
+            || batch.fft_size == 0
+            || batch.freq_bins == 0
+            || batch.grids.is_empty()
+        {
+            return Err(AudioDecodeError::new(
+                AudioDecodeErrorCode::InvalidInput,
+                "Invalid spectrogram column batch dimensions",
+            ));
+        }
+        let expected_len = batch
+            .appended_columns
+            .checked_mul(batch.freq_bins)
+            .ok_or_else(|| {
+                AudioDecodeError::new(
+                    AudioDecodeErrorCode::InvalidInput,
+                    "Spectrogram column batch dimensions overflow",
+                )
+            })?;
+        if batch
+            .grids
+            .iter()
+            .chain(&batch.mid_grid)
+            .chain(&batch.side_grid)
+            .any(|grid| grid.len() != expected_len)
+        {
+            return Err(AudioDecodeError::new(
+                AudioDecodeErrorCode::InvalidInput,
+                "Spectrogram column batch grid length mismatch",
+            ));
+        }
+
+        match &mut self.inner {
+            None => {
+                self.inner = Some(ProgressiveState {
+                    sample_rate: batch.sample_rate,
+                    channels: batch.channels,
+                    fft_size: batch.fft_size,
+                    window: batch.window,
+                    freq_bins: batch.freq_bins,
+                    columns: batch.appended_columns,
+                    total_frames: batch.total_frames,
+                    grids: batch.grids,
+                    mid_grid: batch.mid_grid,
+                    side_grid: batch.side_grid,
+                });
+            }
+            Some(state) => {
+                if state.sample_rate != batch.sample_rate
+                    || state.channels != batch.channels
+                    || state.fft_size != batch.fft_size
+                    || state.window != batch.window
+                    || state.freq_bins != batch.freq_bins
+                    || state.grids.len() != batch.grids.len()
+                    || state.mid_grid.is_some() != batch.mid_grid.is_some()
+                    || state.side_grid.is_some() != batch.side_grid.is_some()
+                {
+                    return Err(AudioDecodeError::new(
+                        AudioDecodeErrorCode::InvalidInput,
+                        "Spectrogram column batch stream metadata mismatch",
+                    ));
+                }
+                for _ in 0..batch.merge_count {
+                    if state.columns == 0 {
+                        break;
+                    }
+                    for grid in &mut state.grids {
+                        merge_grid(grid, state.freq_bins);
+                    }
+                    if let Some(grid) = state.mid_grid.as_mut() {
+                        merge_grid(grid, state.freq_bins);
+                    }
+                    if let Some(grid) = state.side_grid.as_mut() {
+                        merge_grid(grid, state.freq_bins);
+                    }
+                    state.columns /= 2;
+                }
+                for (dst, src) in state.grids.iter_mut().zip(batch.grids) {
+                    dst.extend_from_slice(&src);
+                }
+                if let (Some(dst), Some(src)) = (state.mid_grid.as_mut(), batch.mid_grid) {
+                    dst.extend_from_slice(&src);
+                }
+                if let (Some(dst), Some(src)) = (state.side_grid.as_mut(), batch.side_grid) {
+                    dst.extend_from_slice(&src);
+                }
+                state.columns = state
+                    .columns
+                    .checked_add(batch.appended_columns)
+                    .ok_or_else(|| {
+                        AudioDecodeError::new(
+                            AudioDecodeErrorCode::InvalidInput,
+                            "Spectrogram column count overflow",
+                        )
+                    })?;
+                state.total_frames = state.total_frames.max(batch.total_frames);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn snapshot(&self) -> Option<SpectrogramData> {
+        let state = self.inner.as_ref()?;
+        if state.columns == 0 || state.freq_bins == 0 || state.grids.is_empty() {
+            return None;
+        }
+        let duration_secs = state.total_frames as f64 / f64::from(state.sample_rate);
+        Some(SpectrogramData {
+            stats: SpectrogramStats {
+                sample_rate: state.sample_rate,
+                channels: state.channels,
+                total_frames: state.total_frames,
+                duration_secs,
+                peak_dbfs: DB_FLOOR,
+                rms_dbfs: DB_FLOOR,
+                clipped_samples: 0,
+                measured_cutoff_hz: None,
+            },
+            fft_size: state.fft_size,
+            window: state.window,
+            columns: state.columns,
+            freq_bins: state.freq_bins,
+            grids: state.grids.clone(),
+            mid_grid: state.mid_grid.clone(),
+            side_grid: state.side_grid.clone(),
+        })
+    }
+}
+
 /// Analyses `request`, reporting progress in `0.0 ..= 1.0`.
 pub fn compute_spectrogram(
     request: &SpectrogramRequest,
     cancel: &DecodeCancelToken,
     mut on_progress: impl FnMut(f32),
 ) -> Result<SpectrogramData, AudioDecodeError> {
+    compute_spectrogram_with_chunk_counter(request, cancel, &mut on_progress, None)
+}
+
+/// Analyses PCM and counts decoded chunks independently of duration-based progress.
+pub fn compute_spectrogram_with_chunk_counter(
+    request: &SpectrogramRequest,
+    cancel: &DecodeCancelToken,
+    on_progress: &mut impl FnMut(f32),
+    chunk_counter: Option<&AtomicU64>,
+) -> Result<SpectrogramData, AudioDecodeError> {
+    compute_spectrogram_inner(request, cancel, on_progress, None, chunk_counter)
+}
+
+/// Analyses `request` while emitting incremental [`SpectrogramColumnBatch`] deltas.
+pub fn compute_spectrogram_streaming(
+    request: &SpectrogramRequest,
+    cancel: &DecodeCancelToken,
+    on_progress: &mut impl FnMut(f32),
+    on_batch: &mut impl FnMut(SpectrogramColumnBatch),
+    chunk_counter: Option<&AtomicU64>,
+) -> Result<SpectrogramData, AudioDecodeError> {
+    compute_spectrogram_inner(request, cancel, on_progress, Some(on_batch), chunk_counter)
+}
+
+fn compute_spectrogram_inner(
+    request: &SpectrogramRequest,
+    cancel: &DecodeCancelToken,
+    on_progress: &mut impl FnMut(f32),
+    on_batch: Option<&mut dyn FnMut(SpectrogramColumnBatch)>,
+    chunk_counter: Option<&AtomicU64>,
+) -> Result<SpectrogramData, AudioDecodeError> {
     if cancel.is_cancelled() {
         return Err(cancelled_error());
     }
     let fft_size = sanitize_spectrogram_fft_size(request.fft_size);
     let native_allowed = request.start_ms.is_none() && request.duration_ms.is_none();
+    let mut emitter = StreamEmitter::new(on_batch);
 
     if native_allowed {
-        match decode_native(request, cancel, fft_size, &mut on_progress)? {
+        match decode_native(
+            request,
+            cancel,
+            fft_size,
+            on_progress,
+            &mut emitter,
+            chunk_counter,
+        )? {
             NativeOutcome::Done(data) => return Ok(data),
             NativeOutcome::Unsupported(error) => {
                 if request.ffmpeg_path.is_none() {
@@ -396,7 +684,14 @@ pub fn compute_spectrogram(
         }
     }
 
-    decode_streamed(request, cancel, fft_size, &mut on_progress)
+    decode_streamed(
+        request,
+        cancel,
+        fft_size,
+        on_progress,
+        &mut emitter,
+        chunk_counter,
+    )
 }
 
 /// Analyses interleaved PCM already in memory; the deterministic test and fixture entry point.
@@ -426,11 +721,61 @@ enum NativeOutcome {
     Unsupported(AudioDecodeError),
 }
 
+struct StreamEmitter<'a> {
+    started: Instant,
+    last_emit: Option<Instant>,
+    on_batch: Option<&'a mut dyn FnMut(SpectrogramColumnBatch)>,
+}
+
+impl<'a> StreamEmitter<'a> {
+    fn new(on_batch: Option<&'a mut dyn FnMut(SpectrogramColumnBatch)>) -> Self {
+        Self {
+            started: Instant::now(),
+            last_emit: None,
+            on_batch,
+        }
+    }
+
+    fn maybe_emit(&mut self, accumulator: &mut Accumulator, progress: f32) {
+        let Some(on_batch) = self.on_batch.as_deref_mut() else {
+            return;
+        };
+        let unsent = accumulator.unsent_columns();
+        if unsent == 0 {
+            return;
+        }
+        let now = Instant::now();
+        let should_emit = match self.last_emit {
+            None => {
+                unsent >= FIRST_BATCH_MIN_COLUMNS
+                    || now.duration_since(self.started) >= FIRST_BATCH_MAX_WAIT
+            }
+            Some(last) => now.duration_since(last) >= SUBSEQUENT_BATCH_INTERVAL,
+        };
+        if should_emit && let Some(batch) = accumulator.take_batch(progress) {
+            self.last_emit = Some(now);
+            on_batch(batch);
+        }
+    }
+
+    fn flush(&mut self, accumulator: &mut Accumulator) {
+        let Some(on_batch) = self.on_batch.as_deref_mut() else {
+            return;
+        };
+        if let Some(batch) = accumulator.take_batch(1.0) {
+            self.last_emit = Some(Instant::now());
+            on_batch(batch);
+        }
+    }
+}
+
 fn decode_native(
     request: &SpectrogramRequest,
     cancel: &DecodeCancelToken,
     fft_size: usize,
     on_progress: &mut impl FnMut(f32),
+    emitter: &mut StreamEmitter<'_>,
+    chunk_counter: Option<&AtomicU64>,
 ) -> Result<NativeOutcome, AudioDecodeError> {
     let file = File::open(&request.file_path).map_err(|err| {
         AudioDecodeError::new(
@@ -438,7 +783,7 @@ fn decode_native(
             format!("Cannot open audio file: {err}"),
         )
     })?;
-    let mut decoder = match rodio::Decoder::new(BufReader::new(file)) {
+    let mut decoder = match rodio::Decoder::new(BufReader::with_capacity(64 * 1024, file)) {
         Ok(decoder) => decoder,
         Err(err) => {
             return Ok(NativeOutcome::Unsupported(AudioDecodeError::new(
@@ -464,22 +809,25 @@ fn decode_native(
         if cancel.is_cancelled() {
             return Err(cancelled_error());
         }
-        match decoder.next() {
-            Some(sample) => {
-                chunk.push(sample);
-                if chunk.len() >= NATIVE_CHUNK_SAMPLES {
-                    accumulator.push_interleaved(&chunk);
-                    chunk.clear();
-                    progress.update(accumulator.total_frames, on_progress);
-                }
-            }
-            None => break,
+        chunk.clear();
+        for sample in decoder.by_ref().take(NATIVE_CHUNK_SAMPLES) {
+            chunk.push(sample);
         }
-    }
-    if !chunk.is_empty() {
+        if chunk.is_empty() {
+            break;
+        }
+        if cancel.is_cancelled() {
+            return Err(cancelled_error());
+        }
         accumulator.push_interleaved(&chunk);
+        count_chunk(chunk_counter);
+        progress.update(accumulator.total_frames, on_progress);
+        let frac = progress.current(accumulator.total_frames);
+        emitter.maybe_emit(&mut accumulator, frac);
     }
+    accumulator.finalize_short_stream();
     progress.finish(on_progress);
+    emitter.flush(&mut accumulator);
     Ok(NativeOutcome::Done(accumulator.finish()))
 }
 
@@ -488,6 +836,8 @@ fn decode_streamed(
     cancel: &DecodeCancelToken,
     fft_size: usize,
     on_progress: &mut impl FnMut(f32),
+    emitter: &mut StreamEmitter<'_>,
+    chunk_counter: Option<&AtomicU64>,
 ) -> Result<SpectrogramData, AudioDecodeError> {
     if cancel.is_cancelled() {
         return Err(cancelled_error());
@@ -519,12 +869,23 @@ fn decode_streamed(
         &request.file_path,
         |pcm| {
             accumulator.push_interleaved(pcm);
+            count_chunk(chunk_counter);
             progress.update(accumulator.total_frames, on_progress);
+            let frac = progress.current(accumulator.total_frames);
+            emitter.maybe_emit(&mut accumulator, frac);
         },
         &options,
     )?;
+    accumulator.finalize_short_stream();
     progress.finish(on_progress);
+    emitter.flush(&mut accumulator);
     Ok(accumulator.finish())
+}
+
+fn count_chunk(counter: Option<&AtomicU64>) {
+    if let Some(counter) = counter {
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 fn cancelled_error() -> AudioDecodeError {
@@ -548,6 +909,18 @@ impl Progress {
         Self {
             expected_frames,
             last: -1.0,
+        }
+    }
+
+    fn current(&self, frames: u64) -> f32 {
+        let Some(expected) = self.expected_frames.filter(|expected| *expected > 0.0) else {
+            return 0.0;
+        };
+        let progress = (frames as f64 / expected) as f32;
+        if progress.is_finite() {
+            progress.clamp(0.0, 0.99)
+        } else {
+            0.0
         }
     }
 
@@ -582,6 +955,17 @@ fn quantize_db(db: f32) -> i16 {
     (db.clamp(DB_FLOOR, 0.0) * 100.0).round() as i16
 }
 
+#[inline]
+fn power_to_quantized_db(re: f32, im: f32, scale_sq: f32) -> i16 {
+    let power = (re * re + im * im) * scale_sq;
+    let db = if power > 1.0e-32 {
+        (10.0 * power.log10()).max(DB_FLOOR)
+    } else {
+        DB_FLOOR
+    };
+    quantize_db(db)
+}
+
 /// One streaming STFT pass: rolling windows -> quantised columns -> stats.
 struct Accumulator {
     sample_rate: u32,
@@ -592,18 +976,21 @@ struct Accumulator {
     fft_size: usize,
     bins: usize,
     window: WindowKind,
-    window_sum: f32,
+    scale_sq: f32,
     window_coeffs: Vec<f32>,
+    fft_full: Option<FftPlan>,
+    fft_half: Option<FftPlan>,
+    rfft_twiddles: Vec<(f32, f32)>,
     re: Vec<f32>,
     im: Vec<f32>,
     rings: Vec<Vec<f32>>,
-    mid_ring: Option<Vec<f32>>,
-    side_ring: Option<Vec<f32>>,
     ring_pos: usize,
     filled: usize,
     since_column: usize,
     hop: usize,
     columns: usize,
+    emitted_columns: usize,
+    pending_merges: u32,
     effective_max_columns: usize,
     grids: Vec<Vec<i16>>,
     mid_grid: Option<Vec<i16>>,
@@ -639,19 +1026,30 @@ impl Accumulator {
         );
         let window_coeffs = build_window(window, fft_size);
         let window_sum = window_coeffs.iter().sum::<f32>().max(f32::MIN_POSITIVE);
+        let scale = 2.0 / window_sum;
+        let scale_sq = scale * scale;
+        let fft_full = (analyzed >= 2).then(|| FftPlan::new(fft_size));
+        let has_odd_channel = analyzed % 2 == 1;
+        let half_n = fft_size / 2;
+        let fft_half = has_odd_channel.then(|| FftPlan::new(half_n));
+        let rfft_twiddles = if has_odd_channel {
+            (0..half_n)
+                .map(|k| {
+                    let angle = -std::f64::consts::TAU * k as f64 / fft_size as f64;
+                    (angle.cos() as f32, angle.sin() as f32)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mut grids = Vec::with_capacity(analyzed);
         for _ in 0..analyzed {
             grids.push(Vec::new());
         }
-        let (mid_ring, mid_grid, side_ring, side_grid) = if analyzed >= 2 {
-            (
-                Some(vec![0.0; fft_size]),
-                Some(Vec::new()),
-                Some(vec![0.0; fft_size]),
-                Some(Vec::new()),
-            )
+        let (mid_grid, side_grid) = if analyzed >= 2 {
+            (Some(Vec::new()), Some(Vec::new()))
         } else {
-            (None, None, None, None)
+            (None, None)
         };
         Self {
             sample_rate,
@@ -660,23 +1058,26 @@ impl Accumulator {
             fft_size,
             bins,
             window,
-            window_sum,
+            scale_sq,
             window_coeffs,
+            fft_full,
+            fft_half,
+            rfft_twiddles,
             re: vec![0.0; fft_size],
             im: vec![0.0; fft_size],
             rings: (0..analyzed).map(|_| vec![0.0; fft_size]).collect(),
-            mid_ring,
-            side_ring,
             ring_pos: 0,
             filled: 0,
             since_column: 0,
             hop: hop.max(1),
             columns: 0,
+            emitted_columns: 0,
+            pending_merges: 0,
             effective_max_columns: effective_max_columns.max(2),
             grids,
             mid_grid,
             side_grid,
-            column_scratch: Vec::with_capacity(bins),
+            column_scratch: vec![0; bins],
             peak_abs: 0.0,
             sum_sq: 0.0,
             sample_count: 0,
@@ -691,98 +1092,354 @@ impl Accumulator {
             return;
         }
         let frames = samples.len() / stride;
-        for frame in 0..frames {
-            let base = frame * stride;
-            for (channel, ring) in self.rings.iter_mut().enumerate() {
-                ring[self.ring_pos] = samples[base + channel];
+        let sample_end = frames * stride;
+        if sample_end == 0 {
+            return;
+        }
+
+        let mut peak_abs = self.peak_abs;
+        let mut sum_sq = self.sum_sq;
+        let mut clipped = self.clipped;
+        for &sample in &samples[..sample_end] {
+            let magnitude = sample.abs();
+            if magnitude > peak_abs {
+                peak_abs = magnitude;
             }
-            if let (Some(mid), Some(side)) = (self.mid_ring.as_mut(), self.side_ring.as_mut()) {
-                let left = samples[base];
-                let right = samples[base + 1];
-                mid[self.ring_pos] = (left + right) * 0.5;
-                side[self.ring_pos] = (left - right) * 0.5;
+            sum_sq += f64::from(sample) * f64::from(sample);
+            if magnitude >= 1.0 - 1.0e-6 {
+                clipped += 1;
             }
-            for sample in &samples[base..base + stride] {
-                let magnitude = sample.abs();
-                if magnitude > self.peak_abs {
-                    self.peak_abs = magnitude;
-                }
-                self.sum_sq += f64::from(*sample) * f64::from(*sample);
-                if magnitude >= 1.0 - 1.0e-6 {
-                    self.clipped += 1;
-                }
-                self.sample_count += 1;
-            }
-            self.ring_pos = (self.ring_pos + 1) % self.fft_size;
-            self.filled = (self.filled + 1).min(self.fft_size);
-            self.total_frames += 1;
-            self.since_column += 1;
-            if self.filled == self.fft_size && self.since_column >= self.hop {
+        }
+        self.peak_abs = peak_abs;
+        self.sum_sq = sum_sq;
+        self.clipped = clipped;
+        self.sample_count += sample_end as u64;
+
+        let n = self.fft_size;
+        let mask = n - 1;
+        let mut cursor = 0usize;
+        while cursor < frames {
+            let remaining = frames - cursor;
+            let need_fill = n - self.filled;
+            let need_hop = self.hop.saturating_sub(self.since_column);
+            let needed = need_fill.max(need_hop).max(1);
+            let advance = remaining.min(needed);
+
+            let copy_frames = advance.min(n);
+            let skip = advance - copy_frames;
+            let start_frame = cursor + skip;
+            let write_start = (self.ring_pos + skip) & mask;
+            let first_part = copy_frames.min(n - write_start);
+            let second_part = copy_frames - first_part;
+
+            self.write_ring_slices(
+                samples,
+                stride,
+                start_frame,
+                write_start,
+                first_part,
+                second_part,
+            );
+
+            self.ring_pos = (self.ring_pos + advance) & mask;
+            self.filled = (self.filled + advance).min(n);
+            self.total_frames += advance as u64;
+            self.since_column += advance;
+            cursor += advance;
+
+            if self.filled == n && self.since_column >= self.hop {
                 self.emit_column();
                 self.since_column = 0;
             }
         }
     }
 
+    fn write_ring_slices(
+        &mut self,
+        samples: &[f32],
+        stride: usize,
+        start_frame: usize,
+        write_start: usize,
+        first_part: usize,
+        second_part: usize,
+    ) {
+        if self.analyzed == 1 && stride == 1 {
+            let ring = &mut self.rings[0];
+            ring[write_start..write_start + first_part]
+                .copy_from_slice(&samples[start_frame..start_frame + first_part]);
+            if second_part > 0 {
+                let s2 = start_frame + first_part;
+                ring[..second_part].copy_from_slice(&samples[s2..s2 + second_part]);
+            }
+            return;
+        }
+        if self.analyzed == 2 && stride == 2 {
+            let (left_head, right_tail) = self.rings.split_at_mut(1);
+            let left = &mut left_head[0];
+            let right = &mut right_tail[0];
+            let base1 = start_frame * 2;
+            for (i, &[l, r]) in samples[base1..base1 + first_part * 2]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .enumerate()
+            {
+                left[write_start + i] = l;
+                right[write_start + i] = r;
+            }
+            if second_part > 0 {
+                let base2 = (start_frame + first_part) * 2;
+                for (i, &[l, r]) in samples[base2..base2 + second_part * 2]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .enumerate()
+                {
+                    left[i] = l;
+                    right[i] = r;
+                }
+            }
+            return;
+        }
+        let base1 = start_frame * stride;
+        for (i, frame) in samples[base1..base1 + first_part * stride]
+            .chunks_exact(stride)
+            .enumerate()
+        {
+            for (ch, ring) in self.rings.iter_mut().enumerate() {
+                ring[write_start + i] = frame[ch];
+            }
+        }
+        if second_part > 0 {
+            let base2 = (start_frame + first_part) * stride;
+            for (i, frame) in samples[base2..base2 + second_part * stride]
+                .chunks_exact(stride)
+                .enumerate()
+            {
+                for (ch, ring) in self.rings.iter_mut().enumerate() {
+                    ring[i] = frame[ch];
+                }
+            }
+        }
+    }
+
     /// Computes one column for every lane and merges 2:1 when the adaptive ceiling is reached.
     fn emit_column(&mut self) {
-        for channel in 0..self.analyzed {
-            self.compute_lane(channel);
-            self.grids[channel].extend_from_slice(&self.column_scratch);
-        }
-        if self.mid_ring.is_some() {
-            self.compute_lane(self.analyzed);
-            if let Some(grid) = self.mid_grid.as_mut() {
-                grid.extend_from_slice(&self.column_scratch);
+        let n = self.fft_size;
+        let half = n / 2;
+        let mask = n - 1;
+        let pos = self.ring_pos & mask;
+        let filled = self.filled;
+        let bins = self.bins;
+        let scale_sq = self.scale_sq;
+
+        let pair_count = self.analyzed / 2;
+        if let Some(fft_full) = self.fft_full.as_ref() {
+            for pair_idx in 0..pair_count {
+                let ch_a = pair_idx * 2;
+                let ch_b = ch_a + 1;
+                Self::window_pair_into(
+                    &self.rings[ch_a],
+                    &self.rings[ch_b],
+                    &self.window_coeffs,
+                    pos,
+                    filled,
+                    n,
+                    &mut self.re,
+                    &mut self.im,
+                );
+                fft_full.transform(&mut self.re, &mut self.im);
+
+                let (head, tail) = self.grids.split_at_mut(ch_b);
+                let grid_a = &mut head[ch_a];
+                let grid_b = &mut tail[0];
+                grid_a.reserve(bins);
+                grid_b.reserve(bins);
+
+                if pair_idx == 0 {
+                    let mid_grid = self.mid_grid.as_mut();
+                    let side_grid = self.side_grid.as_mut();
+                    if let (Some(mid), Some(side)) = (mid_grid, side_grid) {
+                        mid.reserve(bins);
+                        side.reserve(bins);
+                        for k in 0..=half {
+                            let m = (n - k) & mask;
+                            let (zr_k, zi_k) = (self.re[k], self.im[k]);
+                            let (zr_m, zi_m) = (self.re[m], self.im[m]);
+                            let a_re = 0.5 * (zr_k + zr_m);
+                            let a_im = 0.5 * (zi_k - zi_m);
+                            let b_re = 0.5 * (zi_k + zi_m);
+                            let b_im = -0.5 * (zr_k - zr_m);
+                            grid_a.push(power_to_quantized_db(a_re, a_im, scale_sq));
+                            grid_b.push(power_to_quantized_db(b_re, b_im, scale_sq));
+                            let mid_re = 0.5 * (a_re + b_re);
+                            let mid_im = 0.5 * (a_im + b_im);
+                            let side_re = 0.5 * (a_re - b_re);
+                            let side_im = 0.5 * (a_im - b_im);
+                            mid.push(power_to_quantized_db(mid_re, mid_im, scale_sq));
+                            side.push(power_to_quantized_db(side_re, side_im, scale_sq));
+                        }
+                        continue;
+                    }
+                }
+
+                for k in 0..=half {
+                    let m = (n - k) & mask;
+                    let (zr_k, zi_k) = (self.re[k], self.im[k]);
+                    let (zr_m, zi_m) = (self.re[m], self.im[m]);
+                    let a_re = 0.5 * (zr_k + zr_m);
+                    let a_im = 0.5 * (zi_k - zi_m);
+                    let b_re = 0.5 * (zi_k + zi_m);
+                    let b_im = -0.5 * (zr_k - zr_m);
+                    grid_a.push(power_to_quantized_db(a_re, a_im, scale_sq));
+                    grid_b.push(power_to_quantized_db(b_re, b_im, scale_sq));
+                }
             }
         }
-        if self.side_ring.is_some() {
-            self.compute_lane(self.analyzed + 1);
-            if let Some(grid) = self.side_grid.as_mut() {
-                grid.extend_from_slice(&self.column_scratch);
+
+        if self.analyzed % 2 == 1
+            && let Some(fft_half) = self.fft_half.as_ref()
+        {
+            let ch = self.analyzed - 1;
+            Self::window_mono_packed_into(
+                &self.rings[ch],
+                &self.window_coeffs,
+                pos,
+                filled,
+                n,
+                &mut self.re[..half],
+                &mut self.im[..half],
+            );
+            fft_half.transform(&mut self.re[..half], &mut self.im[..half]);
+            self.column_scratch.resize(bins, 0);
+            let zr0 = self.re[0];
+            let zi0 = self.im[0];
+            self.column_scratch[0] = power_to_quantized_db(zr0 + zi0, 0.0, scale_sq);
+            self.column_scratch[half] = power_to_quantized_db(zr0 - zi0, 0.0, scale_sq);
+            for k in 1..=half / 2 {
+                let m = half - k;
+                let (zr_k, zi_k) = (self.re[k], self.im[k]);
+                let (zr_m, zi_m) = (self.re[m], self.im[m]);
+                let e_re = 0.5 * (zr_k + zr_m);
+                let e_im = 0.5 * (zi_k - zi_m);
+                let o_re = 0.5 * (zi_k + zi_m);
+                let o_im = -0.5 * (zr_k - zr_m);
+                let (wr, wi) = self.rfft_twiddles[k];
+                let tr = wr * o_re - wi * o_im;
+                let ti = wr * o_im + wi * o_re;
+                self.column_scratch[k] = power_to_quantized_db(e_re + tr, e_im + ti, scale_sq);
+                self.column_scratch[m] = power_to_quantized_db(e_re - tr, ti - e_im, scale_sq);
             }
+            self.grids[ch].extend_from_slice(&self.column_scratch);
         }
+
         self.columns += 1;
         if self.columns >= self.effective_max_columns {
             self.merge_columns();
         }
     }
 
-    fn compute_lane(&mut self, lane: usize) {
-        self.re.fill(0.0);
-        self.im.fill(0.0);
-        let ring = if lane < self.analyzed {
-            &self.rings[lane]
-        } else if lane == self.analyzed {
-            self.mid_ring.as_ref().expect("mid ring exists when laned")
-        } else {
-            self.side_ring
-                .as_ref()
-                .expect("side ring exists when laned")
-        };
-        let (pos, filled, n) = (self.ring_pos, self.filled, self.fft_size);
-        for (k, coeff) in self.window_coeffs.iter().enumerate() {
-            if filled >= n {
-                self.re[k] = ring[(pos + k) % n] * *coeff;
-            } else if k < filled {
-                self.re[k] = ring[k] * *coeff;
-            } else {
-                break;
+    fn window_pair_into(
+        ring_a: &[f32],
+        ring_b: &[f32],
+        window_coeffs: &[f32],
+        pos: usize,
+        filled: usize,
+        n: usize,
+        re: &mut [f32],
+        im: &mut [f32],
+    ) {
+        if filled >= n {
+            let tail = n - pos;
+            let (w_hi, w_lo) = window_coeffs.split_at(tail);
+            let ra_hi = &ring_a[pos..];
+            let rb_hi = &ring_b[pos..];
+            for i in 0..tail {
+                let w = w_hi[i];
+                re[i] = ra_hi[i] * w;
+                im[i] = rb_hi[i] * w;
             }
+            let ra_lo = &ring_a[..pos];
+            let rb_lo = &ring_b[..pos];
+            for i in 0..pos {
+                let w = w_lo[i];
+                re[tail + i] = ra_lo[i] * w;
+                im[tail + i] = rb_lo[i] * w;
+            }
+        } else {
+            let count = filled.min(n);
+            for i in 0..count {
+                let w = window_coeffs[i];
+                re[i] = ring_a[i] * w;
+                im[i] = ring_b[i] * w;
+            }
+            re[count..n].fill(0.0);
+            im[count..n].fill(0.0);
         }
-        fft_in_place(&mut self.re, &mut self.im);
-        let scale = 2.0 / self.window_sum;
-        self.column_scratch.clear();
-        for bin in 0..self.bins {
-            let re = self.re[bin];
-            let im = self.im[bin];
-            let magnitude = (re * re + im * im).sqrt() * scale;
-            let db = if magnitude > f32::MIN_POSITIVE {
-                20.0 * magnitude.log10()
+    }
+
+    fn window_mono_packed_into(
+        ring: &[f32],
+        window_coeffs: &[f32],
+        pos: usize,
+        filled: usize,
+        n: usize,
+        re: &mut [f32],
+        im: &mut [f32],
+    ) {
+        let half = n / 2;
+        if filled >= n {
+            let tail = n - pos;
+            if pos & 1 == 0 {
+                let tail_pairs = tail / 2;
+                let lo_pairs = pos / 2;
+                for j in 0..tail_pairs {
+                    let s = pos + 2 * j;
+                    let w = 2 * j;
+                    re[j] = ring[s] * window_coeffs[w];
+                    im[j] = ring[s + 1] * window_coeffs[w + 1];
+                }
+                for j in 0..lo_pairs {
+                    let s = 2 * j;
+                    let w = tail + 2 * j;
+                    re[tail_pairs + j] = ring[s] * window_coeffs[w];
+                    im[tail_pairs + j] = ring[s + 1] * window_coeffs[w + 1];
+                }
             } else {
-                DB_FLOOR
-            };
-            self.column_scratch.push(quantize_db(db));
+                let tail_pairs = tail / 2;
+                let lo_pairs = (pos - 1) / 2;
+                for j in 0..tail_pairs {
+                    let s = pos + 2 * j;
+                    let w = 2 * j;
+                    re[j] = ring[s] * window_coeffs[w];
+                    im[j] = ring[s + 1] * window_coeffs[w + 1];
+                }
+                re[tail_pairs] = ring[n - 1] * window_coeffs[tail - 1];
+                im[tail_pairs] = ring[0] * window_coeffs[tail];
+                for j in 0..lo_pairs {
+                    let s = 1 + 2 * j;
+                    let w = tail + 1 + 2 * j;
+                    re[tail_pairs + 1 + j] = ring[s] * window_coeffs[w];
+                    im[tail_pairs + 1 + j] = ring[s + 1] * window_coeffs[w + 1];
+                }
+            }
+        } else {
+            let count = filled.min(n);
+            let pairs = count / 2;
+            for j in 0..pairs {
+                let idx = 2 * j;
+                re[j] = ring[idx] * window_coeffs[idx];
+                im[j] = ring[idx + 1] * window_coeffs[idx + 1];
+            }
+            if count & 1 == 1 {
+                re[pairs] = ring[count - 1] * window_coeffs[count - 1];
+                im[pairs] = 0.0;
+                re[pairs + 1..half].fill(0.0);
+                im[pairs + 1..half].fill(0.0);
+            } else {
+                re[pairs..half].fill(0.0);
+                im[pairs..half].fill(0.0);
+            }
         }
     }
 
@@ -798,14 +1455,66 @@ impl Accumulator {
             merge_grid(grid, bins);
         }
         self.columns /= 2;
+        self.emitted_columns /= 2;
+        self.pending_merges += 1;
         self.hop = self.hop.saturating_mul(2);
     }
 
-    fn finish(mut self) -> SpectrogramData {
+    fn unsent_columns(&self) -> usize {
+        self.columns.saturating_sub(self.emitted_columns)
+    }
+
+    fn take_batch(&mut self, progress: f32) -> Option<SpectrogramColumnBatch> {
+        let appended_columns = self.unsent_columns();
+        if appended_columns == 0 {
+            return None;
+        }
+        let start_idx = self.emitted_columns * self.bins;
+        let grids = self
+            .grids
+            .iter()
+            .map(|grid| grid[start_idx..].to_vec())
+            .collect();
+        let mid_grid = self
+            .mid_grid
+            .as_ref()
+            .map(|grid| grid[start_idx..].to_vec());
+        let side_grid = self
+            .side_grid
+            .as_ref()
+            .map(|grid| grid[start_idx..].to_vec());
+        let merge_count = self.pending_merges;
+        self.emitted_columns = self.columns;
+        self.pending_merges = 0;
+        Some(SpectrogramColumnBatch {
+            sample_rate: self.sample_rate,
+            channels: self.channels,
+            fft_size: self.fft_size,
+            window: self.window,
+            freq_bins: self.bins,
+            merge_count,
+            appended_columns,
+            total_frames: self.total_frames,
+            progress: if progress.is_finite() {
+                progress.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+            grids,
+            mid_grid,
+            side_grid,
+        })
+    }
+
+    fn finalize_short_stream(&mut self) {
         // A stream shorter than one FFT window still yields one zero-padded column.
         if self.columns == 0 && self.total_frames > 0 && self.filled > 0 {
             self.emit_column();
         }
+    }
+
+    fn finish(mut self) -> SpectrogramData {
+        self.finalize_short_stream();
         let duration_secs = if self.sample_rate > 0 {
             self.total_frames as f64 / f64::from(self.sample_rate)
         } else {
@@ -848,39 +1557,32 @@ impl Accumulator {
         let mut voiced = Vec::new();
         for (column, slice) in grid.chunks_exact(bins).enumerate() {
             let peak = slice.iter().copied().max().unwrap_or(i16::MIN);
-            if f32::from(peak) * 0.01 > -75.0 {
+            if peak > -7_500 {
                 voiced.push(column);
             }
         }
         if voiced.is_empty() {
             return None;
         }
-        let mut envelope = vec![DB_FLOOR; bins];
+        let mut envelope = vec![i16::MIN; bins];
         let mut values = Vec::with_capacity(voiced.len());
+        let p95_index = (voiced.len() * 95 / 100).min(voiced.len() - 1);
         for (bin, slot) in envelope.iter_mut().enumerate() {
             values.clear();
-            values.extend(
-                voiced
-                    .iter()
-                    .map(|column| f32::from(grid[column * bins + bin]) * 0.01),
-            );
-            values.sort_unstable_by(f32::total_cmp);
-            let index = (values.len() * 95 / 100).min(values.len().saturating_sub(1));
-            *slot = values.get(index).copied().unwrap_or(DB_FLOOR);
+            values.extend(voiced.iter().map(|column| grid[column * bins + bin]));
+            let (_, &mut p95, _) = values.select_nth_unstable(p95_index);
+            *slot = p95;
         }
-        let max_envelope = envelope.iter().copied().fold(f32::MIN, f32::max);
-        if max_envelope <= -85.0 {
+        let max_envelope = envelope.iter().copied().max().unwrap_or(i16::MIN);
+        if max_envelope <= -8_500 {
             return None;
         }
         let top_start = (bins * 95 / 100).min(bins - 1);
         let mut top = envelope[top_start..].to_vec();
-        top.sort_unstable_by(f32::total_cmp);
-        let noise_floor = top
-            .get(top.len() / 2)
-            .copied()
-            .unwrap_or(DB_FLOOR)
-            .min(-70.0);
-        let threshold = (-85.0f32).max(noise_floor + 12.0);
+        let mid = top.len() / 2;
+        let (_, &mut median, _) = top.select_nth_unstable(mid);
+        let noise_floor = median.min(-7_000);
+        let threshold = (-8_500_i16).max(noise_floor.saturating_add(1_200));
         for bin in (2..bins).rev() {
             if envelope[bin] >= threshold
                 && envelope[bin - 1] >= threshold
@@ -929,6 +1631,7 @@ fn initial_hop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::analysis::fft_in_place;
     use std::path::Path;
 
     fn sine_samples(
@@ -1179,16 +1882,58 @@ mod tests {
             source_channels: None,
             start_ms: None,
             duration_ms: None,
-            expected_duration_ms: Some(500.0),
+            expected_duration_ms: None,
             fft_size: 2048,
             window: WindowKind::Hann,
             max_columns: 256,
         };
         let cancel = DecodeCancelToken::new();
-        let data = compute_spectrogram(&request, &cancel, |_| {}).expect("native decode");
+        let chunks = AtomicU64::new(0);
+        let data =
+            compute_spectrogram_with_chunk_counter(&request, &cancel, &mut |_| {}, Some(&chunks))
+                .expect("native decode");
+        assert_eq!(
+            chunks.load(Ordering::Relaxed),
+            samples.len().div_ceil(NATIVE_CHUNK_SAMPLES) as u64
+        );
         assert_eq!(data.stats().sample_rate, 44_100);
         assert_eq!(data.stats().channels, 1);
         assert!(data.columns() > 0);
+    }
+
+    #[test]
+    fn spectrogram_parts_round_trip_and_reject_invalid_grids() {
+        let pcm = sine_samples(8_000, 2, 0.1, &[(1_000.0, 0.5)]);
+        let parts =
+            compute_spectrogram_from_pcm(&pcm, 8_000, 2, 512, WindowKind::Hann, 128).into_parts();
+        assert_eq!(
+            SpectrogramData::from_parts(parts.clone())
+                .unwrap()
+                .into_parts(),
+            parts
+        );
+        for corrupt in [
+            (|p: &mut SpectrogramDataParts| p.columns = 0) as fn(&mut SpectrogramDataParts),
+            |p| p.freq_bins = 0,
+            |p| p.columns = usize::MAX,
+            |p| p.grids.clear(),
+            |p| {
+                p.grids[0].pop();
+            },
+            |p| {
+                p.mid_grid = Some(vec![]);
+            },
+            |p| {
+                p.side_grid = Some(vec![]);
+            },
+        ] {
+            let mut malformed = parts.clone();
+            corrupt(&mut malformed);
+            assert_eq!(
+                SpectrogramData::from_parts(malformed).unwrap_err().code(),
+                AudioDecodeErrorCode::InvalidInput
+            );
+        }
     }
 
     #[test]
@@ -1251,5 +1996,703 @@ mod tests {
         assert_eq!(sanitize_spectrogram_fft_size(1500), 1024);
         assert_eq!(sanitize_spectrogram_fft_size(5000), 4096);
         assert_eq!(sanitize_spectrogram_fft_size(9000), 8192);
+    }
+
+    fn reference_stft_column(
+        rings: &[Vec<f32>],
+        ring_pos: usize,
+        filled: usize,
+        fft_size: usize,
+        window_coeffs: &[f32],
+        window_sum: f32,
+    ) -> (Vec<Vec<i16>>, Option<Vec<i16>>, Option<Vec<i16>>) {
+        let bins = fft_size / 2 + 1;
+        let scale = 2.0 / window_sum;
+        let transform_ring = |ring: &[f32]| -> Vec<i16> {
+            let mut re = vec![0.0f32; fft_size];
+            let mut im = vec![0.0f32; fft_size];
+            for (k, coeff) in window_coeffs.iter().enumerate() {
+                if filled >= fft_size {
+                    re[k] = ring[(ring_pos + k) % fft_size] * *coeff;
+                } else if k < filled {
+                    re[k] = ring[k] * *coeff;
+                } else {
+                    break;
+                }
+            }
+            fft_in_place(&mut re, &mut im);
+            (0..bins)
+                .map(|bin| {
+                    let magnitude = (re[bin] * re[bin] + im[bin] * im[bin]).sqrt() * scale;
+                    let db = if magnitude > f32::MIN_POSITIVE {
+                        20.0 * magnitude.log10()
+                    } else {
+                        DB_FLOOR
+                    };
+                    quantize_db(db)
+                })
+                .collect()
+        };
+
+        let grids: Vec<Vec<i16>> = rings.iter().map(|ring| transform_ring(ring)).collect();
+        let (mid, side) = if rings.len() >= 2 {
+            let mut mid_ring = vec![0.0f32; fft_size];
+            let mut side_ring = vec![0.0f32; fft_size];
+            for i in 0..fft_size {
+                mid_ring[i] = (rings[0][i] + rings[1][i]) * 0.5;
+                side_ring[i] = (rings[0][i] - rings[1][i]) * 0.5;
+            }
+            (
+                Some(transform_ring(&mid_ring)),
+                Some(transform_ring(&side_ring)),
+            )
+        } else {
+            (None, None)
+        };
+        (grids, mid, side)
+    }
+
+    fn reference_measured_cutoff(
+        grid: &[i16],
+        columns: usize,
+        bins: usize,
+        sample_rate: u32,
+        fft_size: usize,
+    ) -> Option<f32> {
+        if columns == 0 || bins < 3 || grid.is_empty() {
+            return None;
+        }
+        let mut voiced = Vec::new();
+        for (column, slice) in grid.chunks_exact(bins).enumerate() {
+            let peak = slice.iter().copied().max().unwrap_or(i16::MIN);
+            if f32::from(peak) * 0.01 > -75.0 {
+                voiced.push(column);
+            }
+        }
+        if voiced.is_empty() {
+            return None;
+        }
+        let mut envelope = vec![DB_FLOOR; bins];
+        let mut values = Vec::with_capacity(voiced.len());
+        for (bin, slot) in envelope.iter_mut().enumerate() {
+            values.clear();
+            values.extend(
+                voiced
+                    .iter()
+                    .map(|column| f32::from(grid[column * bins + bin]) * 0.01),
+            );
+            values.sort_unstable_by(f32::total_cmp);
+            let index = (values.len() * 95 / 100).min(values.len().saturating_sub(1));
+            *slot = values.get(index).copied().unwrap_or(DB_FLOOR);
+        }
+        let max_envelope = envelope.iter().copied().fold(f32::MIN, f32::max);
+        if max_envelope <= -85.0 {
+            return None;
+        }
+        let top_start = (bins * 95 / 100).min(bins - 1);
+        let mut top = envelope[top_start..].to_vec();
+        top.sort_unstable_by(f32::total_cmp);
+        let noise_floor = top
+            .get(top.len() / 2)
+            .copied()
+            .unwrap_or(DB_FLOOR)
+            .min(-70.0);
+        let threshold = (-85.0f32).max(noise_floor + 12.0);
+        for bin in (2..bins).rev() {
+            if envelope[bin] >= threshold
+                && envelope[bin - 1] >= threshold
+                && envelope[bin - 2] >= threshold
+            {
+                let hz = bin as f32 * sample_rate as f32 / fft_size as f32;
+                return Some(hz.min(sample_rate as f32 * 0.5));
+            }
+        }
+        None
+    }
+
+    fn reference_spectrogram_from_pcm(
+        samples: &[f32],
+        sample_rate: u32,
+        channels: u16,
+        fft_size: usize,
+        window: WindowKind,
+        max_columns: usize,
+        expected_duration_ms: Option<f64>,
+    ) -> (
+        Vec<Vec<i16>>,
+        Option<Vec<i16>>,
+        Option<Vec<i16>>,
+        usize,
+        Option<f32>,
+    ) {
+        let analyzed = usize::from(channels.max(1)).min(MAX_ANALYZED_CHANNELS);
+        let stride = usize::from(channels.max(1));
+        let fft_size = sanitize_spectrogram_fft_size(fft_size);
+        let bins = fft_size / 2 + 1;
+        let grid_count = if analyzed >= 2 { analyzed + 2 } else { 1 };
+        let cap_by_mem = SPECTROGRAM_BUDGET_BYTES / (bins * grid_count * 2).max(1);
+        let effective_max_columns =
+            (max_columns.clamp(64, 2048).min(cap_by_mem.max(64)) & !1).max(2);
+        let mut hop = initial_hop(
+            fft_size,
+            effective_max_columns,
+            expected_duration_ms,
+            sample_rate,
+        )
+        .max(1);
+        let window_coeffs = build_window(window, fft_size);
+        let window_sum = window_coeffs.iter().sum::<f32>().max(f32::MIN_POSITIVE);
+        let mut rings = vec![vec![0.0f32; fft_size]; analyzed];
+        let mut grids = vec![Vec::new(); analyzed];
+        let mut mid_grid = (analyzed >= 2).then(Vec::new);
+        let mut side_grid = (analyzed >= 2).then(Vec::new);
+        let mut ring_pos = 0usize;
+        let mut filled = 0usize;
+        let mut since_column = 0usize;
+        let mut columns = 0usize;
+        let frames = samples.len() / stride;
+        for frame in 0..frames {
+            let base = frame * stride;
+            for (ch, ring) in rings.iter_mut().enumerate() {
+                ring[ring_pos] = samples[base + ch];
+            }
+            ring_pos = (ring_pos + 1) % fft_size;
+            filled = (filled + 1).min(fft_size);
+            since_column += 1;
+            if filled == fft_size && since_column >= hop {
+                let (col_grids, col_mid, col_side) = reference_stft_column(
+                    &rings,
+                    ring_pos,
+                    filled,
+                    fft_size,
+                    &window_coeffs,
+                    window_sum,
+                );
+                for (dst, src) in grids.iter_mut().zip(col_grids) {
+                    dst.extend_from_slice(&src);
+                }
+                if let (Some(dst), Some(src)) = (mid_grid.as_mut(), col_mid) {
+                    dst.extend_from_slice(&src);
+                }
+                if let (Some(dst), Some(src)) = (side_grid.as_mut(), col_side) {
+                    dst.extend_from_slice(&src);
+                }
+                columns += 1;
+                if columns >= effective_max_columns {
+                    for grid in &mut grids {
+                        merge_grid(grid, bins);
+                    }
+                    if let Some(grid) = mid_grid.as_mut() {
+                        merge_grid(grid, bins);
+                    }
+                    if let Some(grid) = side_grid.as_mut() {
+                        merge_grid(grid, bins);
+                    }
+                    columns /= 2;
+                    hop = hop.saturating_mul(2);
+                }
+                since_column = 0;
+            }
+        }
+        if columns == 0 && frames > 0 && filled > 0 {
+            let (col_grids, col_mid, col_side) = reference_stft_column(
+                &rings,
+                ring_pos,
+                filled,
+                fft_size,
+                &window_coeffs,
+                window_sum,
+            );
+            for (dst, src) in grids.iter_mut().zip(col_grids) {
+                dst.extend_from_slice(&src);
+            }
+            if let (Some(dst), Some(src)) = (mid_grid.as_mut(), col_mid) {
+                dst.extend_from_slice(&src);
+            }
+            if let (Some(dst), Some(src)) = (side_grid.as_mut(), col_side) {
+                dst.extend_from_slice(&src);
+            }
+            columns += 1;
+        }
+        let cutoff = reference_measured_cutoff(&grids[0], columns, bins, sample_rate, fft_size);
+        (grids, mid_grid, side_grid, columns, cutoff)
+    }
+
+    fn assert_grids_match_reference(
+        label: &str,
+        actual: &SpectrogramData,
+        ref_grids: &[Vec<i16>],
+        ref_mid: Option<&[i16]>,
+        ref_side: Option<&[i16]>,
+    ) {
+        let compare_lane = |lane_name: &str, actual_grid: &[i16], expected_grid: &[i16]| {
+            assert_eq!(
+                actual_grid.len(),
+                expected_grid.len(),
+                "{label}/{lane_name} len"
+            );
+            let mut max_active_diff = 0i32;
+            for (idx, (&a, &e)) in actual_grid.iter().zip(expected_grid.iter()).enumerate() {
+                if e > -9_500 {
+                    let diff = (i32::from(a) - i32::from(e)).abs();
+                    max_active_diff = max_active_diff.max(diff);
+                    assert!(
+                        diff <= 2,
+                        "{label}/{lane_name} cell {idx}: actual={a} expected={e} (diff={diff})"
+                    );
+                } else if e > -11_000 {
+                    let diff = (i32::from(a) - i32::from(e)).abs();
+                    assert!(
+                        diff <= 25,
+                        "{label}/{lane_name} low-level cell {idx}: actual={a} expected={e} (diff={diff})"
+                    );
+                } else {
+                    assert!(
+                        a <= -10_500,
+                        "{label}/{lane_name} quiet cell {idx}: actual={a} expected={e}"
+                    );
+                }
+            }
+            assert!(max_active_diff <= 2);
+        };
+        assert_eq!(
+            actual.physical_grids().len(),
+            ref_grids.len(),
+            "{label} grid count"
+        );
+        for (ch, (a, e)) in actual
+            .physical_grids()
+            .iter()
+            .zip(ref_grids.iter())
+            .enumerate()
+        {
+            compare_lane(&format!("ch{ch}"), a, e);
+        }
+        match (actual.mid_grid(), ref_mid) {
+            (Some(a), Some(e)) => compare_lane("mid", a, e),
+            (None, None) => {}
+            other => panic!("{label} mid presence mismatch: {other:?}"),
+        }
+        match (actual.side_grid(), ref_side) {
+            (Some(a), Some(e)) => compare_lane("side", a, e),
+            (None, None) => {}
+            other => panic!("{label} side presence mismatch: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn packed_real_fft_matches_reference_across_dc_nyquist_channels_and_short_streams() {
+        let sr = 48_000u32;
+
+        // 1) DC offset (0.25) + Nyquist (sample_rate / 2) in mono and stereo.
+        for channels in [1u16, 2u16] {
+            let frames = 4096usize;
+            let stride = usize::from(channels);
+            let mut samples = vec![0.0f32; frames * stride];
+            for frame in 0..frames {
+                let nyq = if frame % 2 == 0 { 0.25 } else { -0.25 };
+                let val = 0.25 + nyq;
+                for ch in 0..stride {
+                    samples[frame * stride + ch] = val;
+                }
+            }
+            let actual =
+                compute_spectrogram_from_pcm(&samples, sr, channels, 1024, WindowKind::Hann, 256);
+            let (rg, rm, rs, rcols, rcutoff) = reference_spectrogram_from_pcm(
+                &samples,
+                sr,
+                channels,
+                1024,
+                WindowKind::Hann,
+                256,
+                None,
+            );
+            assert_eq!(actual.columns(), rcols);
+            assert_eq!(actual.stats().measured_cutoff_hz, rcutoff);
+            assert_grids_match_reference(
+                &format!("dc_nyq_ch{channels}"),
+                &actual,
+                &rg,
+                rm.as_deref(),
+                rs.as_deref(),
+            );
+            let dc = actual.physical_grids()[0][0];
+            let nyq = actual.physical_grids()[0][actual.freq_bins() - 1];
+            assert!(dc > -700 && dc < -500, "0.25 DC expected ~-602, got {dc}");
+            assert!(
+                nyq > -700 && nyq < -500,
+                "0.25 Nyquist expected ~-602, got {nyq}"
+            );
+        }
+
+        // 2) Asymmetric L-only (1 kHz) + R-only (7 kHz).
+        let frames = 8192usize;
+        let mut asym = Vec::with_capacity(frames * 2);
+        for frame in 0..frames {
+            let t = frame as f64 / f64::from(sr);
+            asym.push((std::f64::consts::TAU * 1_000.0 * t).sin() as f32 * 0.5);
+            asym.push((std::f64::consts::TAU * 7_000.0 * t).sin() as f32 * 0.5);
+        }
+        let actual_asym = compute_spectrogram_from_pcm(&asym, sr, 2, 2048, WindowKind::Hann, 256);
+        let (rg, rm, rs, rcols, rcutoff) =
+            reference_spectrogram_from_pcm(&asym, sr, 2, 2048, WindowKind::Hann, 256, None);
+        assert_eq!(actual_asym.columns(), rcols);
+        assert_eq!(actual_asym.stats().measured_cutoff_hz, rcutoff);
+        assert_grids_match_reference("asym_lr", &actual_asym, &rg, rm.as_deref(), rs.as_deref());
+
+        // 3) In-phase / anti-phase Mid vs Side.
+        let bin_freq = 43.0 * f64::from(sr) / 2048.0;
+        let mut in_phase = Vec::with_capacity(frames * 2);
+        let mut anti_phase = Vec::with_capacity(frames * 2);
+        for frame in 0..frames {
+            let t = frame as f64 / f64::from(sr);
+            let s = (std::f64::consts::TAU * bin_freq * t).sin() as f32 * 0.5;
+            in_phase.extend_from_slice(&[s, s]);
+            anti_phase.extend_from_slice(&[s, -s]);
+        }
+        let same = compute_spectrogram_from_pcm(&in_phase, sr, 2, 2048, WindowKind::Hann, 256);
+        let (rg_same, rm_same, rs_same, _, _) =
+            reference_spectrogram_from_pcm(&in_phase, sr, 2, 2048, WindowKind::Hann, 256, None);
+        assert_grids_match_reference(
+            "in_phase",
+            &same,
+            &rg_same,
+            rm_same.as_deref(),
+            rs_same.as_deref(),
+        );
+        let inverted =
+            compute_spectrogram_from_pcm(&anti_phase, sr, 2, 2048, WindowKind::Hann, 256);
+        let (rg_inv, rm_inv, rs_inv, _, _) =
+            reference_spectrogram_from_pcm(&anti_phase, sr, 2, 2048, WindowKind::Hann, 256, None);
+        assert_grids_match_reference(
+            "anti_phase",
+            &inverted,
+            &rg_inv,
+            rm_inv.as_deref(),
+            rs_inv.as_deref(),
+        );
+        let mid_peak = same
+            .sample_db(
+                SpectrogramChannelMode::Mid,
+                0,
+                0.08,
+                bin_freq as f32,
+                None,
+                SpectrogramTimeAlign::Seconds,
+            )
+            .unwrap();
+        let side_cancel = same
+            .sample_db(
+                SpectrogramChannelMode::Side,
+                0,
+                0.08,
+                bin_freq as f32,
+                None,
+                SpectrogramTimeAlign::Seconds,
+            )
+            .unwrap();
+        assert!(
+            (mid_peak - (-6.02)).abs() < 0.5,
+            "in-phase Mid peak={mid_peak}"
+        );
+        assert!(
+            side_cancel <= -150.0,
+            "in-phase Side should cancel <= -150 dB, got {side_cancel}"
+        );
+        let mid_cancel = inverted
+            .sample_db(
+                SpectrogramChannelMode::Mid,
+                0,
+                0.08,
+                bin_freq as f32,
+                None,
+                SpectrogramTimeAlign::Seconds,
+            )
+            .unwrap();
+        let side_peak = inverted
+            .sample_db(
+                SpectrogramChannelMode::Side,
+                0,
+                0.08,
+                bin_freq as f32,
+                None,
+                SpectrogramTimeAlign::Seconds,
+            )
+            .unwrap();
+        assert!(
+            mid_cancel <= -150.0,
+            "anti-phase Mid should cancel <= -150 dB, got {mid_cancel}"
+        );
+        assert!(
+            (side_peak - (-6.02)).abs() < 0.5,
+            "anti-phase Side peak={side_peak}"
+        );
+
+        // 4) 1, 2, 3, and 6 channels + ultra-short (< fft_size) streams.
+        for channels in [1u16, 2, 3, 6] {
+            for &frames_count in &[6144usize, 300usize] {
+                let stride = usize::from(channels);
+                let mut pcm = Vec::with_capacity(frames_count * stride);
+                for frame in 0..frames_count {
+                    let t = frame as f64 / f64::from(sr);
+                    for ch in 0..stride {
+                        let hz = 500.0 + ch as f64 * 1_100.0;
+                        pcm.push((std::f64::consts::TAU * hz * t).sin() as f32 * 0.4);
+                    }
+                }
+                let actual = compute_spectrogram_from_pcm(
+                    &pcm,
+                    sr,
+                    channels,
+                    2048,
+                    WindowKind::BlackmanHarris,
+                    256,
+                );
+                let (rg, rm, rs, rcols, rcutoff) = reference_spectrogram_from_pcm(
+                    &pcm,
+                    sr,
+                    channels,
+                    2048,
+                    WindowKind::BlackmanHarris,
+                    256,
+                    None,
+                );
+                assert_eq!(actual.columns(), rcols);
+                assert_eq!(actual.stats().measured_cutoff_hz, rcutoff);
+                if frames_count == 300 {
+                    assert_eq!(actual.columns(), 1);
+                }
+                assert_grids_match_reference(
+                    &format!("ch{channels}_frames{frames_count}"),
+                    &actual,
+                    &rg,
+                    rm.as_deref(),
+                    rs.as_deref(),
+                );
+            }
+        }
+
+        // 5) Odd ring_pos wrap in mono / trailing odd channel (hop = 281, odd!).
+        for channels in [1u16, 3u16] {
+            let frames_count = 8_000usize;
+            let stride = usize::from(channels);
+            let mut pcm = Vec::with_capacity(frames_count * stride);
+            for frame in 0..frames_count {
+                let t = frame as f64 / f64::from(sr);
+                for ch in 0..stride {
+                    let hz = 750.0 + ch as f64 * 1_500.0;
+                    pcm.push((std::f64::consts::TAU * hz * t).sin() as f32 * 0.4);
+                }
+            }
+            let expected_ms = Some(375.0); // 18_000 / 64 = 281 (odd hop)
+            let mut acc =
+                Accumulator::new(sr, channels, 1024, WindowKind::Hamming, 64, expected_ms);
+            assert_eq!(
+                acc.hop % 2,
+                1,
+                "expected odd hop for odd ring_pos coverage, got {}",
+                acc.hop
+            );
+            acc.push_interleaved(&pcm);
+            let actual = acc.finish();
+            let (rg, rm, rs, rcols, rcutoff) = reference_spectrogram_from_pcm(
+                &pcm,
+                sr,
+                channels,
+                1024,
+                WindowKind::Hamming,
+                64,
+                expected_ms,
+            );
+            assert_eq!(actual.columns(), rcols);
+            assert_eq!(actual.stats().measured_cutoff_hz, rcutoff);
+            assert_grids_match_reference(
+                &format!("odd_hop_ch{channels}"),
+                &actual,
+                &rg,
+                rm.as_deref(),
+                rs.as_deref(),
+            );
+        }
+    }
+
+    #[test]
+    fn block_skipping_ring_matches_frame_by_frame_when_hop_exceeds_fft_size() {
+        let sr = 48_000u32;
+        let frames = 480_000usize; // 10.0 s
+        let mut samples = Vec::with_capacity(frames * 2);
+        for frame in 0..frames {
+            let t = frame as f64 / f64::from(sr);
+            let l = (std::f64::consts::TAU * 1_000.0 * t).sin() as f32 * 0.4
+                + (std::f64::consts::TAU * 9_500.0 * t).sin() as f32 * 0.25;
+            let r = (std::f64::consts::TAU * 2_500.0 * t).sin() as f32 * 0.35
+                + (std::f64::consts::TAU * 14_000.0 * t).sin() as f32 * 0.2;
+            samples.push(l);
+            samples.push(r);
+        }
+        // Place clipped samples in both skipped and kept regions.
+        samples[200] = 1.0;
+        samples[3_740 * 2 + 1] = -1.0;
+
+        let mut block_acc = Accumulator::new(sr, 2, 1024, WindowKind::Hann, 128, Some(10_000.0));
+        assert!(
+            block_acc.hop > block_acc.fft_size,
+            "hop {} must exceed fft_size {}",
+            block_acc.hop,
+            block_acc.fft_size
+        );
+        for chunk in samples.chunks(16_384) {
+            block_acc.push_interleaved(chunk);
+        }
+        let block_data = block_acc.finish();
+
+        let mut frame_acc = Accumulator::new(sr, 2, 1024, WindowKind::Hann, 128, Some(10_000.0));
+        for frame in samples.as_chunks::<2>().0 {
+            frame_acc.push_interleaved(frame);
+        }
+        let frame_data = frame_acc.finish();
+
+        assert_eq!(block_data.stats(), frame_data.stats());
+        assert_eq!(block_data.columns(), frame_data.columns());
+        assert_eq!(block_data.physical_grids(), frame_data.physical_grids());
+        assert_eq!(block_data.mid_grid(), frame_data.mid_grid());
+        assert_eq!(block_data.side_grid(), frame_data.side_grid());
+    }
+
+    #[test]
+    fn progressive_builder_matches_batch_across_online_column_merges() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("long_merge.wav");
+        let sr = 48_000u32;
+        let samples = sine_samples(sr, 2, 6.0, &[(1_000.0, 0.4), (11_000.0, 0.3)]);
+        write_wav(&path, sr, 2, &samples);
+
+        let request = SpectrogramRequest {
+            file_path: path,
+            ffmpeg_path: None,
+            source_sample_rate: None,
+            source_channels: None,
+            start_ms: None,
+            duration_ms: None,
+            expected_duration_ms: None,
+            fft_size: 1024,
+            window: WindowKind::Hann,
+            max_columns: 64,
+        };
+        let cancel = DecodeCancelToken::new();
+        let mut batches = Vec::new();
+        let mut builder = ProgressiveSpectrogramBuilder::new();
+        let streamed_final = compute_spectrogram_streaming(
+            &request,
+            &cancel,
+            &mut |_| {},
+            &mut |batch| {
+                batches.push(batch.clone());
+                builder.apply_batch(batch).expect("valid batch");
+            },
+            None,
+        )
+        .expect("streaming decode");
+
+        assert!(
+            batches.len() >= 2,
+            "expected >= 2 batches, got {}",
+            batches.len()
+        );
+        assert!(
+            batches.iter().any(|batch| batch.merge_count >= 1),
+            "expected at least one batch with merge_count >= 1, got {:?}",
+            batches.iter().map(|b| b.merge_count).collect::<Vec<_>>()
+        );
+        let snapshot = builder.snapshot().expect("non-empty builder snapshot");
+        assert_eq!(snapshot.columns(), streamed_final.columns());
+        assert_eq!(snapshot.freq_bins(), streamed_final.freq_bins());
+        assert_eq!(snapshot.physical_grids(), streamed_final.physical_grids());
+        assert_eq!(snapshot.mid_grid(), streamed_final.mid_grid());
+        assert_eq!(snapshot.side_grid(), streamed_final.side_grid());
+
+        let batch_final = compute_spectrogram(&request, &cancel, |_| {}).expect("batch decode");
+        assert_eq!(streamed_final.into_parts(), batch_final.into_parts());
+    }
+
+    #[test]
+    fn progressive_builder_validates_batches_and_handles_merge_from_single_column() {
+        let mut empty = ProgressiveSpectrogramBuilder::new();
+        assert!(empty.snapshot().is_none());
+
+        let valid_batch = |merge_count, cols, fill: i16| SpectrogramColumnBatch {
+            sample_rate: 48_000,
+            channels: 2,
+            fft_size: 1024,
+            window: WindowKind::Hann,
+            freq_bins: 513,
+            merge_count,
+            appended_columns: cols,
+            total_frames: cols as u64 * 512,
+            progress: 0.25,
+            grids: vec![vec![fill; cols * 513], vec![fill; cols * 513]],
+            mid_grid: Some(vec![fill; cols * 513]),
+            side_grid: Some(vec![fill; cols * 513]),
+        };
+
+        // Reject invalid dimensions on initial batch.
+        let mut bad_zero_sr = valid_batch(0, 1, -1000);
+        bad_zero_sr.sample_rate = 0;
+        assert_eq!(
+            empty.apply_batch(bad_zero_sr).unwrap_err().code(),
+            AudioDecodeErrorCode::InvalidInput
+        );
+
+        let mut bad_grid_len = valid_batch(0, 2, -1000);
+        bad_grid_len.grids[0].pop();
+        assert_eq!(
+            empty.apply_batch(bad_grid_len).unwrap_err().code(),
+            AudioDecodeErrorCode::InvalidInput
+        );
+
+        // Apply a 1-column batch, then merge_count = 1 (which empties 1 -> 0 before appending 4).
+        empty.apply_batch(valid_batch(0, 1, -500)).unwrap();
+        assert_eq!(empty.snapshot().unwrap().columns(), 1);
+        empty.apply_batch(valid_batch(1, 4, -800)).unwrap();
+        let snap = empty.snapshot().unwrap();
+        assert_eq!(snap.columns(), 4);
+        assert!(snap.physical_grids()[0].iter().all(|&v| v == -800));
+
+        // Reject metadata mismatch on subsequent batch.
+        let mut bad_sr = valid_batch(0, 1, -1000);
+        bad_sr.sample_rate = 44_100;
+        assert_eq!(
+            empty.apply_batch(bad_sr).unwrap_err().code(),
+            AudioDecodeErrorCode::InvalidInput
+        );
+    }
+
+    #[test]
+    fn fft_plan_matches_reference_fft_in_place_across_sizes() {
+        for size in [512usize, 1024, 2048, 4096, 8192] {
+            let plan = FftPlan::new(size);
+            let mut re_plan = Vec::with_capacity(size);
+            let mut im_plan = Vec::with_capacity(size);
+            for i in 0..size {
+                re_plan.push((i as f32 * 0.173).sin());
+                im_plan.push((i as f32 * 0.317).cos());
+            }
+            let mut re_ref = re_plan.clone();
+            let mut im_ref = im_plan.clone();
+            plan.transform(&mut re_plan, &mut im_plan);
+            fft_in_place(&mut re_ref, &mut im_ref);
+            let max_err = re_plan
+                .iter()
+                .zip(&re_ref)
+                .chain(im_plan.iter().zip(&im_ref))
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max_err < 0.02, "FftPlan size={size} drifted by {max_err}");
+        }
+        // Invalid sizes do not panic.
+        let mut buf = vec![1.0f32; 4];
+        let mut im_buf = buf.clone();
+        FftPlan::new(0).transform(&mut buf, &mut im_buf);
+        FftPlan::new(3).transform(&mut buf, &mut im_buf);
     }
 }

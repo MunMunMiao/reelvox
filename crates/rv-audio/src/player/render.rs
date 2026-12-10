@@ -12,6 +12,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
+use std::time::{Duration, Instant};
 
 use rtrb::{Consumer, Producer, PushError};
 
@@ -19,7 +20,7 @@ use super::telemetry::GLOBAL_BUFFER_UNDERRUNS;
 use crate::dsp::{
     BiquadEqBank, DEFAULT_SMOOTH_FRAMES, EqPlan, SmoothedGain, finalize_block_and_rms,
 };
-use crate::tap::{AudioTapHub, TapWriter, next_tap_generation};
+use crate::tap::{AudioTapHub, TapStreamState, TapWriter, next_tap_generation};
 
 /// Maximum channel count whose DSP block is stored inline in [`DspStage`].
 const INLINE_DSP_CHANNELS: usize = 8;
@@ -296,6 +297,7 @@ pub(super) struct Voice {
     gain_smoother: SmoothedGain,
     underruns: Arc<AtomicU64>,
     generation: u64,
+    voice_id: u64,
     /// Bumped when a new voice or a seek ring arrives, so the tap flushes stale samples.
     tap_generation: u64,
     /// Whether a sample has been rendered: before the first one an empty ring is a slow start
@@ -317,6 +319,7 @@ impl Voice {
         dsp: DspStage,
         gain_bits: Arc<AtomicU32>,
         underruns: Arc<AtomicU64>,
+        voice_id: u64,
     ) -> (Box<Self>, VoiceRings) {
         let (swaps_tx, swaps) = rtrb::RingBuffer::new(SWAP_CAPACITY);
         let (retired_rings, retired_rx) = rtrb::RingBuffer::new(RETIRED_RING_CAPACITY);
@@ -333,6 +336,7 @@ impl Voice {
             gain_smoother: SmoothedGain::new(initial_gain, DEFAULT_SMOOTH_FRAMES),
             underruns,
             generation: 0,
+            voice_id,
             tap_generation: next_tap_generation(),
             started: false,
         });
@@ -403,7 +407,17 @@ impl Voice {
 
     /// Renders whole frames into `out`; a trailing partial frame is left silent. The optional tap
     /// writer receives the Pre-fader samples and the gain in force, allocation- and lock-free.
-    pub(super) fn render(&mut self, out: &mut [f32], mut tap: Option<&mut TapWriter>) {
+    #[cfg(test)]
+    pub(super) fn render(&mut self, out: &mut [f32], tap: Option<&mut TapWriter>) {
+        self.render_with_delay(out, tap, Duration::ZERO);
+    }
+
+    pub(super) fn render_with_delay(
+        &mut self,
+        out: &mut [f32],
+        mut tap: Option<&mut TapWriter>,
+        output_delay: Duration,
+    ) {
         self.adopt_swaps();
         let channels = self.dsp.channels();
         let frames_len = (out.len() / channels) * channels;
@@ -414,7 +428,7 @@ impl Voice {
             self.gain_smoother.set_immediate(target_gain);
             out.fill(0.0);
             if let Some(writer) = tap.as_deref_mut() {
-                writer.set_signal_active(false);
+                writer.set_stream_state(TapStreamState::Silent);
             }
             return;
         }
@@ -423,6 +437,15 @@ impl Voice {
         } else {
             self.gain_smoother.set_target(target_gain);
         }
+        let sample_rate = self.sample_rate();
+        let clamped_delay = TapWriter::clamp_sync_delay(output_delay, sample_rate);
+        let base_play_at =
+            if !clamped_delay.is_zero() && tap.as_deref().is_some_and(TapWriter::has_consumers) {
+                Some(Instant::now() + clamped_delay)
+            } else {
+                None
+            };
+        let rate = u64::from(sample_rate.max(1));
         let mut written = 0;
         while written < out.len() {
             if self.dsp.is_drained() && !self.refill() {
@@ -435,7 +458,7 @@ impl Voice {
                 }
                 out[written..].fill(0.0);
                 if let Some(writer) = tap.as_deref_mut() {
-                    writer.set_signal_active(false);
+                    writer.set_stream_state(TapStreamState::Silent);
                 }
                 return;
             }
@@ -445,13 +468,19 @@ impl Voice {
             self.gain_smoother
                 .apply_copy(target, &pending[..take], channels);
             if let Some(writer) = tap.as_deref_mut() {
-                writer.set_signal_active(true);
-                writer.push_samples(
+                writer.set_stream_state(TapStreamState::Active);
+                let chunk_play_at = base_play_at.map(|base| {
+                    let offset_frames = (written / channels) as u64;
+                    base + Duration::from_nanos(offset_frames.saturating_mul(1_000_000_000) / rate)
+                });
+                writer.push_samples_timed(
                     &pending[..take],
                     channels,
-                    self.sample_rate(),
+                    sample_rate,
                     self.gain_smoother.current(),
+                    self.voice_id,
                     self.tap_generation,
+                    chunk_play_at,
                 );
             }
             self.dsp.consume(take);
@@ -530,15 +559,18 @@ impl RtOutput {
     /// The device callback: fills `out` (interleaved, whole frames) with the current voice, or
     /// silence.
     pub(super) fn render(&mut self, out: &mut [f32]) {
+        self.render_with_delay(out, Duration::ZERO);
+    }
+
+    /// Renders one device callback period with the OS-reported output latency to the hardware DAC.
+    pub(super) fn render_with_delay(&mut self, out: &mut [f32], output_delay: Duration) {
         self.adopt();
+        if let Some(tap) = &mut self.tap {
+            tap.begin_render();
+        }
         match self.voice.as_mut() {
-            Some(voice) => voice.render(out, self.tap.as_mut()),
-            None => {
-                out.fill(0.0);
-                if let Some(tap) = self.tap.as_mut() {
-                    tap.set_signal_active(false);
-                }
-            }
+            Some(voice) => voice.render_with_delay(out, self.tap.as_mut(), output_delay),
+            None => out.fill(0.0),
         }
     }
 }

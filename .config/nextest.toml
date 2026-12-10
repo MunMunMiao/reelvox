@@ -29,6 +29,7 @@ filter = '''
     ))
     | (package(=rv-media) & test(/^(binaries|lyrics|transcoder)::tests::|^tests::(cue_scan|edit_batch|perf_bench|probe_binaries|scan_stream|transcode)::/))
     | (package(=rv-app) & test(/^tests::(coverage|e2e|perf_benchmarks|settings)::/))
+    | (package(=rv-app) & binary(=worker_isolation) & test(/^transcode_/))
     | package(=rv-taglib)
 '''
 test-group = "media-tools"

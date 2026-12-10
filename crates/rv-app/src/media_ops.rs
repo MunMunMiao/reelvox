@@ -17,9 +17,10 @@ use rv_db::LibraryDatabase;
 use rv_media::scope::{ScopeError, load_tracks_in_worklist};
 use rv_media::{
     ApplyEditsRequest, PartialEditCommit, ScanError, ScanOptions, TranscodeError,
-    TranscodeTracksRequest, apply_track_edits, import_library_paths, scan_library_root,
-    transcode_loaded_tracks_with_progress, undo_edit_batch,
+    TranscodeTracksRequest, apply_track_edits_with_progress, import_library_paths,
+    scan_library_root, transcode_loaded_tracks_with_progress, undo_edit_batch_with_progress,
 };
+use rv_taglib::TaglibExecutor;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -77,15 +78,24 @@ pub(crate) struct MediaOperations {
     active: Mutex<HashMap<String, Arc<AtomicBool>>>,
     events: tokio::sync::broadcast::Sender<MediaProgress>,
     telemetry: Arc<InvocationMetricsRegistry>,
+    taglib: Option<Arc<dyn TaglibExecutor>>,
 }
 
 impl MediaOperations {
-    pub(crate) fn new(telemetry: Arc<InvocationMetricsRegistry>) -> Self {
+    pub(crate) fn new(
+        telemetry: Arc<InvocationMetricsRegistry>,
+        taglib: Option<Arc<dyn TaglibExecutor>>,
+    ) -> Self {
         Self {
             active: Mutex::default(),
             events: tokio::sync::broadcast::channel(256).0,
             telemetry,
+            taglib,
         }
+    }
+
+    pub(crate) fn taglib_executor(&self) -> Option<Arc<dyn TaglibExecutor>> {
+        self.taglib.clone()
     }
 
     pub(crate) fn subscribe(&self) -> tokio::sync::broadcast::Receiver<MediaProgress> {
@@ -160,6 +170,7 @@ impl MediaOperations {
         let initial = run.progress.clone();
         let events = self.events.clone();
         let options = ScanOptions {
+            taglib: self.taglib_executor(),
             worklist_id,
             full,
             cancel: Some(run.cancel.clone()),
@@ -246,6 +257,7 @@ impl MediaOperations {
         })?;
         let mut run = self.begin(MediaOperation::Transcode, tracks.len() as i64, true);
         let request = TranscodeTracksRequest {
+            taglib: self.taglib_executor(),
             worklist_id: params.worklist_id,
             track_ids: params.track_ids.clone(),
             dest_dir: params.dest_dir.as_ref().map(PathBuf::from),
@@ -276,16 +288,26 @@ impl MediaOperations {
         Ok(result)
     }
 
-    pub(crate) async fn observe_mutation<T, E>(
+    pub(crate) async fn observe_mutation<T, E, F: Future<Output = Result<T, E>>>(
         &self,
         operation: MediaOperation,
         total: i64,
-        future: impl Future<Output = Result<T, E>>,
+        work: impl FnOnce(Arc<dyn Fn(usize, usize) + Send + Sync>) -> F,
         outcomes: impl FnOnce(&T) -> (i64, i64, i64),
     ) -> Result<T, E> {
         let metric_span = self.telemetry.begin_op(operation.metric_op());
         let mut run = self.begin(operation, total, false);
-        let result = future.await;
+        let initial = run.progress.clone();
+        let events = self.events.clone();
+        let result = work(Arc::new(move |processed, total| {
+            let _ = events.send(MediaProgress {
+                phase: MediaPhase::Processing,
+                processed: i64::try_from(processed).unwrap_or(i64::MAX),
+                total: i64::try_from(total).unwrap_or(i64::MAX),
+                ..initial.clone()
+            });
+        }))
+        .await;
         match &result {
             Ok(report) => {
                 let (completed, skipped, failed) = outcomes(report);
@@ -377,6 +399,7 @@ impl LibraryToolMediaOps for AppMediaOps {
         Box::pin(async move {
             let total = edits.len() as i64;
             let request = ApplyEditsRequest {
+                taglib: self.operations.taglib_executor(),
                 source: EditSource::Agent,
                 summary: summary.to_owned(),
                 data_dir: self.data_dir.clone(),
@@ -395,7 +418,7 @@ impl LibraryToolMediaOps for AppMediaOps {
                 .observe_mutation(
                     operation,
                     total,
-                    apply_track_edits(&self.db, &request),
+                    |progress| apply_track_edits_with_progress(&self.db, &request, Some(progress)),
                     |result| edit_outcomes(total, result),
                 )
                 .await
@@ -437,7 +460,15 @@ impl LibraryToolMediaOps for AppMediaOps {
                 .observe_mutation(
                     MediaOperation::Undo,
                     0,
-                    undo_edit_batch(&self.db, batch_id),
+                    |progress| {
+                        undo_edit_batch_with_progress(
+                            &self.db,
+                            batch_id,
+                            &self.data_dir,
+                            Some(progress),
+                            self.operations.taglib_executor(),
+                        )
+                    },
                     undo_outcomes,
                 )
                 .await
@@ -501,7 +532,7 @@ mod tests {
 
     #[test]
     fn media_operations_recover_after_poisoned_active_mutex() {
-        let operations = MediaOperations::new(Arc::new(InvocationMetricsRegistry::new()));
+        let operations = MediaOperations::new(Arc::new(InvocationMetricsRegistry::new()), None);
         let active = operations.begin(MediaOperation::Scan, 1, true);
         let op_id = active.progress.operation_id.clone();
 

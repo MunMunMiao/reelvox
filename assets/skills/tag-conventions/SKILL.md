@@ -1,7 +1,6 @@
 ---
 name: tag-conventions
 description: "Canonical tag-formatting rules for multi-artist arrays, ALBUMARTIST, disc/track numbers, ISO dates, genres, whitespace, and CJK/script fidelity. Trigger phrases: tag conventions, tagging rules, how should I tag, multi-artist, album artist, feat. credits, 标签规范, 标签怎么写, 多个艺术家, 专辑艺术家, feat. 怎么写."
-license: CC0-1.0
 metadata:
   owner: reelvox
   version: "2"

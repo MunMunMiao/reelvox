@@ -89,7 +89,6 @@ impl ChatView {
         if !was_open {
             self.plus_focus.focus(window, cx);
             self.plus_open = true;
-            self.plus_scroll.set_offset(gpui_kit::Point::default());
         }
         cx.notify();
     }

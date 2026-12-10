@@ -13,7 +13,7 @@ use gpui_kit::component::input::InputState;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     App, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle, IntoElement, ParentElement,
-    Render, SharedString, Styled, Subscription, Window, div, px,
+    Render, SharedString, Styled, Subscription, Window, div,
 };
 use rv_core::js_trim;
 use rv_core::{
@@ -34,7 +34,7 @@ use rv_ui_kit::format::{format_bytes, format_duration};
 use uuid::Uuid;
 
 /// Label column of the single-track properties forms (common and all-tags views).
-pub(super) const FIELD_LABEL_W: gpui_kit::Pixels = gpui_kit::px(112.);
+pub(super) const FIELD_LABEL_W: gpui_kit::Rems = gpui_kit::rems(112. / rv_core::REM_BASE_PX);
 
 mod common_view;
 mod editing;
@@ -299,6 +299,21 @@ impl SingleView {
             .entries
             .get(tab_id)
             .is_some_and(|draft| draft.saving)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_saving_draft_for_test(host: &PluginHost, tab_id: &str, cx: &mut App) {
+        let drafts = tab_store::<TrackDraft>(host, cx);
+        drafts.update(cx, |store, cx| {
+            store.entries.insert(
+                SharedString::from(tab_id.to_owned()),
+                TrackDraft {
+                    saving: true,
+                    ..TrackDraft::default()
+                },
+            );
+            cx.notify();
+        });
     }
 
     /// The record's draft was replaced from outside: the cached editor state is stale,

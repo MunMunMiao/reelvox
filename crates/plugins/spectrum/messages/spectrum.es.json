@@ -11,6 +11,7 @@
   "spectrum.config.display": "Modo de visualización",
   "spectrum.config.fft": "Tamaño FFT",
   "spectrum.config.grid": "Mostrar cuadrícula",
+  "spectrum.config.latchReset": "Reinicio de pico",
   "spectrum.config.palette": "Paleta",
   "spectrum.config.peak": "Retención de pico",
   "spectrum.config.range": "Rango",
@@ -24,7 +25,8 @@
   "spectrum.display.bars": "Barras",
   "spectrum.display.curve": "Curva",
   "spectrum.display.segmentedLed": "LED segmentado",
-  "spectrum.idle": "Esperando reproducción…",
+  "spectrum.latchReset.manual": "Solo manual",
+  "spectrum.latchReset.onTrackChange": "Al cambiar pista",
   "spectrum.name": "Analizador de espectro",
   "spectrum.palette.classic": "Clásica",
   "spectrum.palette.darkScope": "Pantalla oscura",
@@ -43,5 +45,8 @@
   "spectrum.tap.postFader": "Post-fader",
   "spectrum.tap.preFader": "Pre-fader",
   "spectrum.window.blackmanHarris": "Blackman-Harris",
-  "spectrum.window.hann": "Hann"
+  "spectrum.window.hann": "Hann",
+  "spectrum.config.sectionDisplay": "Visualización",
+  "spectrum.config.sectionAnalysis": "Señal y análisis",
+  "spectrum.config.sectionBallistics": "Dinámica"
 }

@@ -126,6 +126,43 @@ impl WorkbenchState {
         self.refresh_selection(cx);
     }
 
+    pub(crate) fn set_plugin_selection(
+        &mut self,
+        worklist_id: Option<i64>,
+        track_ids: Arc<[i64]>,
+        active_id: Option<i64>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut worklist_changed = false;
+        if let Some(wid) = worklist_id
+            && self.workspace.active_worklist_id != Some(wid)
+        {
+            self.workspace.active_worklist_id = Some(wid);
+            self.sync_plugin_worklists(cx);
+            if self.workspace_published {
+                self.settings.workspace.active_worklist_id = Some(wid);
+                self.schedule_workspace_persist(cx);
+            }
+            worklist_changed = true;
+        }
+        let selection_changed = self.selected_track_ids.as_ref() != track_ids.as_ref()
+            || self.active_track_id != active_id;
+        if selection_changed {
+            self.selected_track_ids = Arc::clone(&track_ids);
+            let mut set = super::i64_set_with_capacity(track_ids.len());
+            for &id in track_ids.iter() {
+                set.insert(id);
+            }
+            self.selected_track_id_set = Arc::new(set);
+            self.active_track_id = active_id;
+            self.selection_anchor = active_id;
+            self.selection_revision = self.selection_revision.wrapping_add(1);
+            self.refresh_selection(cx);
+        } else if worklist_changed {
+            cx.notify();
+        }
+    }
+
     pub fn select_track_mode(
         &mut self,
         track_id: i64,

@@ -1,0 +1,32 @@
+[package]
+name = "rv-plugin-library"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+description = "Worklist tabs and virtualized track library table plugin for Reelvox."
+
+[features]
+test-support = []
+
+[dependencies]
+gpui-kit.workspace = true
+rv-app.workspace = true
+rv-core.workspace = true
+rv-i18n.workspace = true
+rv-plugin-api.workspace = true
+rv-ui-kit.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support", "gpui-fast"] }
+rv-ui-kit = { workspace = true, features = ["test-support"] }
+rv-app = { workspace = true, features = ["test-support"] }
+rv-db.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

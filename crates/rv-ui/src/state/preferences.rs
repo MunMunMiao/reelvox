@@ -8,12 +8,16 @@
 use super::settings_writes::SettingsOp;
 use super::*;
 
-/// Inputs of the native menu bar: locale, theme, playback mode, and visible columns.
+/// Inputs of the native menu bar: locale, theme, playback mode, visible columns, edit mode,
+/// mounted library flag, and welcome mode.
 pub(super) type MenuInputs = (
     rv_core::Locale,
     ThemePreference,
     PlaybackMode,
     Vec<ColumnId>,
+    bool,
+    bool,
+    bool,
 );
 
 impl WorkbenchState {
@@ -38,7 +42,19 @@ impl WorkbenchState {
     }
 
     pub fn tokens(&self) -> rv_core::ThemeTokens {
-        rv_core::ThemeTokens::for_theme(self.settings.theme, self.system_dark)
+        rv_core::ThemeTokens::for_theme(
+            self.settings.color_theme,
+            self.settings.theme,
+            self.system_dark,
+        )
+    }
+
+    pub fn color_theme(&self) -> ColorThemeId {
+        self.settings.color_theme
+    }
+
+    pub fn ui_font_size(&self) -> rv_core::UiFontSize {
+        self.settings.ui_font_size
     }
 
     pub fn is_dark(&self) -> bool {
@@ -84,7 +100,12 @@ impl WorkbenchState {
     pub fn note_viewport(&mut self, width: f64, height: f64) {
         if width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0 {
             self.viewport = (width, height);
-            self.shared_viewport.set(width, height);
+            if let Ok(mut guard) = self.shared_viewport.lock() {
+                *guard = gpui_kit::size(
+                    gpui_kit::px(width as f32),
+                    gpui_kit::px(height as f32 + crate::menu::IN_WINDOW_MENU_HEIGHT),
+                );
+            }
         }
     }
 
@@ -101,9 +122,22 @@ impl WorkbenchState {
             && self.viewport != (width, height)
         {
             self.note_viewport(width, height);
-            self.dock_layout
-                .update(cx, |layout, cx| layout.notify_viewport_change(cx));
-            cx.notify();
+            let workspace = self.workspace.clone();
+            let entries = PluginRegistry::global(cx).entry_map();
+            let vp = gpui_kit::size(
+                gpui_kit::px(width as f32),
+                gpui_kit::px(height as f32 + crate::menu::IN_WINDOW_MENU_HEIGHT),
+            );
+            let stage_changed = self.canvas_layout.update(cx, |layout, cx| {
+                let changed = layout.note_viewport_size(vp, &workspace, Some(&entries));
+                if changed {
+                    cx.notify();
+                }
+                changed
+            });
+            if stage_changed || self.settings_open() || self.command_center_open() {
+                cx.notify();
+            }
         }
     }
 
@@ -127,6 +161,26 @@ impl WorkbenchState {
         self.write_patch(
             SettingsPatch {
                 theme: Some(Some(theme)),
+                ..SettingsPatch::default()
+            },
+            cx,
+        );
+    }
+
+    pub fn set_color_theme(&mut self, color_theme: ColorThemeId, cx: &mut Context<Self>) {
+        self.write_patch(
+            SettingsPatch {
+                color_theme: Some(Some(color_theme)),
+                ..SettingsPatch::default()
+            },
+            cx,
+        );
+    }
+
+    pub fn set_ui_font_size(&mut self, ui_font_size: rv_core::UiFontSize, cx: &mut Context<Self>) {
+        self.write_patch(
+            SettingsPatch {
+                ui_font_size: Some(Some(ui_font_size)),
                 ..SettingsPatch::default()
             },
             cx,
@@ -187,7 +241,7 @@ impl WorkbenchState {
             return;
         }
         if let Some(Some(playback)) = patch.playback {
-            self.player_snapshot.mode = playback.mode;
+            self.playback_snapshot.player_state.mode = playback.mode;
         }
         self.enqueue_settings_write(
             SettingsOp::Patch {
@@ -216,14 +270,23 @@ impl WorkbenchState {
         self.publish_workspace_snapshot(self.workspace.clone(), cx);
     }
 
-    fn publish_workspace_snapshot(&mut self, workspace: WorkspaceState, cx: &mut Context<Self>) {
+    pub(crate) fn publish_workspace_snapshot(
+        &mut self,
+        workspace: WorkspaceState,
+        cx: &mut Context<Self>,
+    ) {
+        if self.has_persisted_workspace {
+            self.workspace_published = true;
+        }
         self.replace_workspace(workspace, cx);
-        let _ = self.app.sync_workspace(&SyncWorkspaceParams {
-            workspace: self.workspace.clone(),
-            sender_window_id: MAIN_SENDER.to_owned(),
-        });
-        self.drain_events(cx);
-        self.schedule_workspace_persist(cx);
+        if self.has_persisted_workspace {
+            let _ = self.app.sync_workspace(&SyncWorkspaceParams {
+                workspace: self.workspace.clone(),
+                sender_window_id: MAIN_SENDER.to_owned(),
+            });
+            self.drain_events(cx);
+            self.schedule_workspace_persist(cx);
+        }
         cx.notify();
         self.schedule_window_reconcile(cx);
     }

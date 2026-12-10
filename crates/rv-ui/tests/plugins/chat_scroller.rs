@@ -5,14 +5,28 @@ use gpui_kit::test::{TestAppContextExt, TestWindowExt};
 use gpui_kit::{AppContext, ScrollDelta, TestAppContext, px, size};
 use rv_ai::StoredMessage;
 use rv_core::{
-    AgentStreamWireEvent, CreateConversationInput, CreateProviderInput, Locale, ProviderKind,
+    AgentStreamWireEvent, CanvasItem, CreateConversationInput, CreateProviderInput, GridRect,
+    Locale, ProviderKind,
 };
 use serde_json::json;
 
 use super::chat::{boot, interact, render, stored, until_loaded};
-use rv_plugin_chat::test_support::TranscriptPerfStats;
-use rv_ui::test_support::UI_WAIT;
+use rv_plugin_chat::test_support::{ChatView, TranscriptPerfStats, session_run_id};
+use rv_ui::test_support::{Boot, UI_WAIT, boot as boot_workbench};
 use rv_ui::ui_tree_audit::assert_within_viewport;
+
+fn chat_item_scope(state: &rv_ui::WorkbenchState, tab_id: &str) -> String {
+    let item = state
+        .workspace()
+        .items
+        .iter()
+        .find(|item| item.contains_tab(tab_id))
+        .expect("chat canvas item");
+    match item {
+        CanvasItem::Block { id, .. } => format!("canvas-block-{id}"),
+        CanvasItem::Group { id, .. } => format!("canvas-group-{id}"),
+    }
+}
 
 fn seed_rich_messages(count: usize, tag: &str) -> Vec<StoredMessage> {
     (0..count)
@@ -411,8 +425,52 @@ async fn scroller_streams_tail_remeasures_only_dirty_rows_and_respects_manual_sc
 
 #[gpui_kit::test]
 async fn scroller_session_switch_new_chat_and_rtl_layout_remain_clean(cx: &mut TestAppContext) {
-    let (window, pane, state, app) = boot(cx);
-    let worklist = cx.update(|cx| state.read(cx).active_worklist_id());
+    let Boot {
+        window,
+        view,
+        state,
+    } = boot_workbench(cx);
+    cx.update_window(window, |_, window, cx| {
+        window.resize(size(px(1280.), px(640.)));
+        window.bounds_changed(cx);
+        state.update(cx, |state, cx| {
+            state.note_viewport(1280.0, 640.0);
+            let mut ws = state.workspace().clone();
+            ws.items
+                .retain(|item| item.id() != "preset-classic-library");
+            ws.tabs.remove("tab-library-main");
+            for item in &mut ws.items {
+                if let CanvasItem::Group {
+                    id,
+                    active_tab_id,
+                    rect,
+                    ..
+                } = item
+                    && id == "preset-classic-right"
+                {
+                    *active_tab_id = "tab-chat-new".to_owned();
+                    *rect = GridRect::new(28, 0, 20, 28);
+                }
+            }
+            state.apply_synced_workspace(ws, "test", cx);
+            state.set_editing_layout(false, cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    let (app, worklist, alpha_tab_id) = cx.read(|cx| {
+        let workbench = state.read(cx);
+        let tab = workbench
+            .active_canvas_tab_for_plugin("chat", cx)
+            .expect("default chat tab");
+        assert_eq!(tab.run_id, "new");
+        (
+            workbench.app().clone(),
+            workbench.active_worklist_id(),
+            tab.id.clone(),
+        )
+    });
     let (provider_id, alpha_id) = create_test_provider(&app, worklist);
     let beta = app
         .agent_conversation_create(CreateConversationInput {
@@ -430,49 +488,92 @@ async fn scroller_session_switch_new_chat_and_rtl_layout_remain_clean(cx: &mut T
         .save_stored_messages(beta.id, &seed_rich_messages(10, "Beta"))
         .unwrap();
 
+    let alpha_pane = cx.read(|cx| {
+        view.read(cx)
+            .mounted_view_for_test(&alpha_tab_id)
+            .expect("mounted initial chat pane")
+            .downcast::<ChatView>()
+            .expect("chat view")
+    });
     cx.update(|cx| {
-        pane.update(cx, |pane, cx| {
+        alpha_pane.update(cx, |pane, cx| {
             pane.select_conversation(alpha_id, cx);
             pane.reload_for_test(cx);
         });
     });
     until_loaded(cx, window).await;
     cx.wait_for(window, UI_WAIT, |_, cx| {
-        pane.read(cx).conversation.rows.len() == 44
+        let pane = alpha_pane.read(cx);
+        !pane.conversation.loading_latest && pane.conversation.rows.len() == 44
     })
     .await;
 
-    cx.update_window(window, |_, window, cx| {
-        window.resize(size(px(1000.), px(520.)));
-        window.render_frame(cx);
-    })
-    .unwrap();
-    cx.update(|cx| pane.update(cx, |pane, cx| pane.scroll_to_item_for_test(5, cx)));
+    cx.update(|cx| {
+        alpha_pane.update(cx, |pane, cx| pane.scroll_to_item_for_test(5, cx));
+    });
     render(cx, window);
     cx.update_window(window, |_, window, cx| {
-        assert_eq!(pane.read(cx).scroller_item_count(cx), 44);
-        assert!(pane.read(cx).scroller_is_scrolled_up(cx));
+        assert_eq!(alpha_pane.read(cx).scroller_item_count(cx), 44);
+        assert!(alpha_pane.read(cx).scroller_is_scrolled_up(cx));
         assert!(window.find("chat-jump-to-bottom").visible());
     })
     .unwrap();
 
-    // Switch to shorter Beta session: scroller resets cleanly to Beta's 10 items at tail.
-    cx.update(|cx| pane.update(cx, |pane, cx| pane.select_conversation(beta.id, cx)));
+    // Selecting Beta from Alpha opens a separate session tab and mounts Beta's tail-following scroller.
+    cx.update(|cx| {
+        alpha_pane.update(cx, |pane, cx| pane.select_conversation(beta.id, cx));
+    });
     cx.wait_for(window, UI_WAIT, |_, cx| {
-        let pane = pane.read(cx);
+        state
+            .read(cx)
+            .active_canvas_tab_for_plugin("chat", cx)
+            .is_some_and(|tab| tab.run_id == session_run_id(beta.id))
+    })
+    .await;
+    render(cx, window);
+    let beta_tab_id = cx.read(|cx| {
+        state
+            .read(cx)
+            .active_canvas_tab_for_plugin("chat", cx)
+            .expect("active beta tab")
+            .id
+            .clone()
+    });
+    assert_ne!(beta_tab_id, alpha_tab_id);
+    let beta_pane = cx.read(|cx| {
+        view.read(cx)
+            .mounted_view_for_test(&beta_tab_id)
+            .expect("mounted beta chat pane")
+            .downcast::<ChatView>()
+            .expect("chat view")
+    });
+    assert_ne!(beta_pane, alpha_pane);
+    cx.wait_for(window, UI_WAIT, |_, cx| {
+        let pane = beta_pane.read(cx);
         pane.test_conversation_id() == Some(beta.id)
             && !pane.conversation.loading_latest
             && pane.conversation.rows.len() == 10
     })
     .await;
     render(cx, window);
+    let beta_scope = cx.read(|cx| chat_item_scope(state.read(cx), &beta_tab_id));
     cx.update_window(window, |_, window, cx| {
-        let view = pane.read(cx);
+        let view = beta_pane.read(cx);
         assert_eq!(view.scroller_item_count(cx), 10);
         assert!(view.scroller_is_following_tail(cx));
         assert!(!view.scroller_is_scrolled_up(cx));
-        assert!(window.try_find("chat-jump-to-bottom").is_none());
-        assert!(window.try_find("agent-message-assistant-9").is_some());
+        assert!(
+            window
+                .within(beta_scope.clone())
+                .try_find("chat-jump-to-bottom")
+                .is_none()
+        );
+        assert!(
+            window
+                .within(beta_scope.clone())
+                .try_find("agent-message-assistant-9")
+                .is_some()
+        );
         let painted = texts(window);
         assert!(
             painted
@@ -480,49 +581,100 @@ async fn scroller_session_switch_new_chat_and_rtl_layout_remain_clean(cx: &mut T
                 .any(|entry| entry.text().contains("Beta Report 9")),
             "expected Beta tail content"
         );
+        assert_eq!(alpha_pane.read(cx).test_conversation_id(), Some(alpha_id));
     })
     .unwrap();
 
-    // Switch back to Alpha: preserved per-session scroller state stays at item 5 with jump button.
-    cx.update(|cx| pane.update(cx, |pane, cx| pane.select_conversation(alpha_id, cx)));
+    // Selecting Alpha from Beta focuses Alpha's existing tab with its scroller state at item 5.
+    cx.update(|cx| {
+        beta_pane.update(cx, |pane, cx| pane.select_conversation(alpha_id, cx));
+    });
     cx.wait_for(window, UI_WAIT, |_, cx| {
-        pane.read(cx).test_conversation_id() == Some(alpha_id)
+        state
+            .read(cx)
+            .active_canvas_tab_for_plugin("chat", cx)
+            .is_some_and(|tab| tab.id == alpha_tab_id)
     })
     .await;
     render(cx, window);
+    let alpha_scope = cx.read(|cx| chat_item_scope(state.read(cx), &alpha_tab_id));
     cx.update_window(window, |_, window, cx| {
-        let view = pane.read(cx);
+        let view = alpha_pane.read(cx);
         assert_eq!(view.scroller_item_count(cx), 44);
         assert!(view.scroller_is_scrolled_up(cx));
         assert_eq!(view.scroller_logical_top(cx).unwrap().item_ix, 5);
-        assert!(window.find("chat-jump-to-bottom").visible());
+        assert!(
+            window
+                .within(alpha_scope.clone())
+                .find("chat-jump-to-bottom")
+                .visible()
+        );
     })
     .unwrap();
 
     // Test RTL (ar) layout with scrolled-up transcript and jump button inside viewport.
     cx.update(|cx| {
         state.update(cx, |state, cx| state.set_locale(Locale::Ar, cx));
-        pane.update(cx, |pane, cx| {
+        alpha_pane.update(cx, |pane, cx| {
             pane.sync_active_transcript_scroller(false, cx);
             cx.notify();
         });
     });
     render(cx, window);
     cx.update_window(window, |_, window, cx| {
-        let jump = window.find("chat-jump-to-bottom");
+        let jump = window
+            .within(alpha_scope.clone())
+            .find("chat-jump-to-bottom");
         assert!(jump.visible());
-        assert_within_viewport(window, &["chat-jump-to-bottom", "chat-transcript"]);
-        assert_eq!(pane.read(cx).scroller_item_count(cx), 44);
+        assert_within_viewport(window, &["chat-jump-to-bottom", &alpha_scope]);
+        let transcript = window
+            .within(alpha_scope.clone())
+            .find("chat-transcript")
+            .bounds();
+        let viewport = window.viewport_size();
+        assert!(
+            transcript.right() <= viewport.width + px(1.0)
+                && transcript.bottom() <= viewport.height + px(1.0),
+            "RTL chat-transcript ({transcript:?}) exceeded viewport ({viewport:?})"
+        );
+        assert_eq!(alpha_pane.read(cx).scroller_item_count(cx), 44);
     })
     .unwrap();
 
-    // Starting a new chat resets scroller to 0 items without jump-to-bottom.
-    cx.update(|cx| pane.update(cx, |pane, cx| pane.new_chat(cx)));
+    // Starting a new chat opens a fresh "new" tab with 0 items without clearing Alpha's session.
+    cx.update(|cx| alpha_pane.update(cx, |pane, cx| pane.new_chat(cx)));
+    cx.wait_for(window, UI_WAIT, |_, cx| {
+        state
+            .read(cx)
+            .active_canvas_tab_for_plugin("chat", cx)
+            .is_some_and(|tab| tab.run_id == "new")
+    })
+    .await;
     render(cx, window);
     cx.update_window(window, |_, window, cx| {
-        assert_eq!(pane.read(cx).scroller_item_count(cx), 0);
-        assert!(!pane.read(cx).scroller_is_scrolled_up(cx));
-        assert!(window.try_find("chat-jump-to-bottom").is_none());
+        let new_tab = state
+            .read(cx)
+            .active_canvas_tab_for_plugin("chat", cx)
+            .expect("new chat tab");
+        let new_scope = chat_item_scope(state.read(cx), &new_tab.id);
+        let new_pane = view
+            .read(cx)
+            .mounted_view_for_test(&new_tab.id)
+            .expect("mounted new chat pane")
+            .downcast::<ChatView>()
+            .expect("chat view");
+        assert_ne!(new_pane, alpha_pane);
+        assert_eq!(new_pane.read(cx).test_conversation_id(), None);
+        assert_eq!(new_pane.read(cx).scroller_item_count(cx), 0);
+        assert!(!new_pane.read(cx).scroller_is_scrolled_up(cx));
+        assert!(
+            window
+                .within(new_scope)
+                .try_find("chat-jump-to-bottom")
+                .is_none()
+        );
+        assert_eq!(alpha_pane.read(cx).test_conversation_id(), Some(alpha_id));
+        assert_eq!(alpha_pane.read(cx).scroller_item_count(cx), 44);
     })
     .unwrap();
 }

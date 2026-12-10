@@ -409,6 +409,70 @@ async fn transcode_uses_the_preflight_snapshot_and_cancels_after_the_last_cue_fi
 }
 
 #[tokio::test]
+async fn media_edit_and_undo_emit_processing_progress() {
+    use crate::{MediaOperation, MediaPhase};
+
+    let test = open_app();
+    let tracks = [
+        test.dir.path().join("first.wav"),
+        test.dir.path().join("second.wav"),
+    ];
+    write_wav(&tracks[0], 250);
+    write_wav(&tracks[1], 500);
+    let worklist = test.app.db().default_worklist_id();
+    test.app
+        .dispatch(
+            "worklists.addPaths",
+            json!({"worklistId":worklist,"paths":tracks}),
+        )
+        .await
+        .unwrap();
+    let rows = test
+        .app
+        .dispatch("library.query", json!({"worklistId":worklist}))
+        .await
+        .unwrap();
+    let ids: Vec<i64> = rows["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(ids.len(), 2);
+
+    let mut progress = test.app.subscribe_media_progress();
+    let edited = test.app.dispatch(
+        "edit.batchApply",
+        json!({"worklistId":worklist,"trackIds":ids,"fields":{"TITLE":{"kind":"set","values":["Edited"]}},"rules":[]}),
+    ).await.unwrap();
+    test.app
+        .dispatch("edit.undoBatch", json!({"batchId":edited["batchId"]}))
+        .await
+        .unwrap();
+
+    let events = std::iter::from_fn(|| progress.try_recv().ok()).collect::<Vec<_>>();
+    for operation in [MediaOperation::BatchEdit, MediaOperation::Undo] {
+        let events = events
+            .iter()
+            .filter(|event| event.operation == operation)
+            .collect::<Vec<_>>();
+        assert_eq!(events.first().unwrap().phase, MediaPhase::Started);
+        assert_eq!(events.last().unwrap().phase, MediaPhase::Finished);
+        assert!(
+            events
+                .iter()
+                .all(|event| event.operation_id == events[0].operation_id)
+        );
+        let processing = events
+            .iter()
+            .filter(|event| event.phase == MediaPhase::Processing)
+            .map(|event| (event.processed, event.total))
+            .collect::<Vec<_>>();
+        assert_eq!(processing, [(1, 2), (2, 2)], "{operation:?}");
+    }
+}
+
+#[tokio::test]
 async fn media_mutations_publish_terminal_progress_with_matching_operation_ids() {
     use crate::{MediaOperation, MediaPhase};
 
@@ -463,6 +527,12 @@ async fn media_mutations_publish_terminal_progress_with_matching_operation_ids()
         let missing_batch = params["batchId"] == 99999;
         let result = test.app.dispatch(method, params).await;
         let start = progress.try_recv().unwrap();
+        if !missing_batch {
+            let processing = progress.try_recv().unwrap();
+            assert_eq!(processing.operation_id, start.operation_id);
+            assert_eq!(processing.phase, MediaPhase::Processing);
+            assert_eq!((processing.processed, processing.total), (1, 1));
+        }
         let end = progress.try_recv().unwrap();
         assert_eq!(start.operation, operation);
         assert_eq!(start.phase, MediaPhase::Started);
@@ -1250,4 +1320,164 @@ async fn cue_track_analyzes_only_subtrack_slice() {
     );
     assert_eq!(data.stats().sample_rate, 44_100);
     assert_eq!(data.stats().channels, 2);
+}
+
+#[tokio::test]
+async fn transcode_queue_runs_sequentially_without_worklist_holds_quit_guard_and_cancels() {
+    use crate::{EnqueueTranscodeInput, TranscodeJobPhase};
+    use rv_core::{BackendEvent, TranscodePresetId};
+
+    let test = open_app();
+    let app = &test.app;
+    let out_dir = test.dir.path().join("queued_out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    let tracks = [
+        test.dir.path().join("queue_one.wav"),
+        test.dir.path().join("queue_two.wav"),
+        test.dir.path().join("queue_three.wav"),
+    ];
+    for path in &tracks {
+        write_wav(path, 500);
+    }
+    let worklist = app.db().default_worklist_id();
+    app.dispatch(
+        "worklists.addPaths",
+        json!({"worklistId": worklist, "paths": tracks}),
+    )
+    .await
+    .unwrap();
+    let ids: Vec<i64> = app
+        .repo()
+        .query_tracks(&rv_core::LibraryQuery::default())
+        .unwrap()
+        .rows
+        .into_iter()
+        .map(|row| row.id)
+        .collect();
+    assert_eq!(ids.len(), 3);
+
+    let mut events = app.subscribe_events();
+    let job1 = app
+        .transcode_enqueue(EnqueueTranscodeInput {
+            preset_id: TranscodePresetId::Flac,
+            dest_dir: Some(out_dir.clone()),
+            worklist_id: None,
+            track_ids: vec![ids[0], ids[1]],
+        })
+        .unwrap();
+    let job2 = app
+        .transcode_enqueue(EnqueueTranscodeInput {
+            preset_id: TranscodePresetId::Flac,
+            dest_dir: Some(out_dir.clone()),
+            worklist_id: None,
+            track_ids: vec![ids[2]],
+        })
+        .unwrap();
+    let job3 = app
+        .transcode_enqueue(EnqueueTranscodeInput {
+            preset_id: TranscodePresetId::Flac,
+            dest_dir: Some(out_dir.clone()),
+            worklist_id: None,
+            track_ids: vec![ids[0]],
+        })
+        .unwrap();
+
+    // Active jobs hold QuitGuard even if external callers call set_quit_guard(false).
+    assert!(app.quit_guard().is_active());
+    assert!(app.quit_guard().has_active_media_jobs());
+    app.set_quit_guard(false);
+    assert!(app.quit_guard().is_active());
+
+    // Cancel queued job3 before it runs.
+    assert!(app.transcode_cancel(job3));
+
+    // Wait for job1 & job2 to complete sequentially.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let jobs = app.transcode_jobs_snapshot();
+        let j1 = jobs.iter().find(|j| j.job_id == job1).unwrap();
+        let j2 = jobs.iter().find(|j| j.job_id == job2).unwrap();
+        let j3 = jobs.iter().find(|j| j.job_id == job3).unwrap();
+        assert!(matches!(j3.phase, TranscodeJobPhase::Cancelled));
+        if matches!(j1.phase, TranscodeJobPhase::Completed(_))
+            && matches!(j2.phase, TranscodeJobPhase::Completed(_))
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "sequential transcode queue timed out: {jobs:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    assert!(!app.quit_guard().is_active());
+    assert!(!app.quit_guard().has_active_media_jobs());
+
+    let jobs = app.transcode_jobs_snapshot();
+    match &jobs.iter().find(|j| j.job_id == job1).unwrap().phase {
+        TranscodeJobPhase::Completed(res) => assert_eq!(res.completed, 2),
+        other => panic!("unexpected job1 phase: {other:?}"),
+    }
+    match &jobs.iter().find(|j| j.job_id == job2).unwrap().phase {
+        TranscodeJobPhase::Completed(res) => assert_eq!(res.completed, 1),
+        other => panic!("unexpected job2 phase: {other:?}"),
+    }
+    assert!(
+        std::iter::from_fn(|| events.try_recv().ok())
+            .any(|ev| matches!(ev, BackendEvent::TranscodeQueueChanged(_)))
+    );
+
+    // Clear removes all completed/cancelled jobs and emits TranscodeQueueChanged.
+    app.transcode_clear_finished();
+    assert!(app.transcode_jobs_snapshot().is_empty());
+    assert!(
+        std::iter::from_fn(|| events.try_recv().ok())
+            .any(|ev| matches!(ev, BackendEvent::TranscodeQueueChanged(_)))
+    );
+
+    // Verify cooperative cancellation of a running job.
+    let long_wav = test.dir.path().join("long_queue.wav");
+    write_wav(&long_wav, 8_000);
+    app.dispatch(
+        "worklists.addPaths",
+        json!({"worklistId": worklist, "paths": [long_wav]}),
+    )
+    .await
+    .unwrap();
+    let long_id = app
+        .repo()
+        .query_tracks(&rv_core::LibraryQuery::default())
+        .unwrap()
+        .rows
+        .into_iter()
+        .find(|row| row.path.ends_with("long_queue.wav"))
+        .unwrap()
+        .id;
+    let cancel_out = test.dir.path().join("cancel_out");
+    std::fs::create_dir_all(&cancel_out).unwrap();
+    let job_cancel = app
+        .transcode_enqueue(EnqueueTranscodeInput {
+            preset_id: TranscodePresetId::Flac,
+            dest_dir: Some(cancel_out),
+            worklist_id: None,
+            track_ids: vec![long_id, ids[0], ids[1]],
+        })
+        .unwrap();
+    assert!(app.transcode_cancel(job_cancel));
+    let cancel_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let snap = app.transcode_jobs_snapshot();
+        let rec = snap.iter().find(|j| j.job_id == job_cancel).unwrap();
+        if matches!(rec.phase, TranscodeJobPhase::Cancelled) {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < cancel_deadline);
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(!app.quit_guard().is_active());
+    app.transcode_clear_finished();
+    assert!(app.transcode_jobs_snapshot().is_empty());
+    app.dispose().await;
 }

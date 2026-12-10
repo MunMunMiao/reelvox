@@ -218,10 +218,12 @@ pub enum BackendEventTopic {
     ImageViewerHide,
     #[serde(rename = "windows:locateTrack")]
     WindowsLocateTrack,
+    #[serde(rename = "transcode:queueChanged")]
+    TranscodeQueueChanged,
 }
 
 impl BackendEventTopic {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::LibraryChanged,
         Self::SettingsChanged,
         Self::WorkspaceChanged,
@@ -232,6 +234,7 @@ impl BackendEventTopic {
         Self::ImageViewerShow,
         Self::ImageViewerHide,
         Self::WindowsLocateTrack,
+        Self::TranscodeQueueChanged,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -246,14 +249,15 @@ impl BackendEventTopic {
             Self::ImageViewerShow => "image-viewer:show",
             Self::ImageViewerHide => "image-viewer:hide",
             Self::WindowsLocateTrack => "windows:locateTrack",
+            Self::TranscodeQueueChanged => "transcode:queueChanged",
         }
     }
 }
 
 /// `gpui-kit` version this workspace is pinned to.
-pub const GPUI_KIT_VERSION: &str = "0.11.0";
+pub const GPUI_KIT_VERSION: &str = "0.13.0";
 /// `rig` version this workspace is pinned to.
-pub const RIG_VERSION: &str = "0.47.1";
+pub const RIG_VERSION: &str = "0.47.2";
 
 /// Compiler version captured while building `rv-core`.
 pub fn rustc_version() -> &'static str {

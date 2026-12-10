@@ -7,7 +7,7 @@ use rv_core::{
     CreateMcpServerInput, CreateProviderInput, CreateWorklistParams, DuplicateWorklistParams,
     FrontendLogEntry, IdParams, InstallSkillParams, LibraryPage, LibraryQuery, ListValuesParams,
     LocateTrackParams, McpToolsParams, MessagesListParams, MoveTracksParams, NameParams,
-    OpenImageViewerInput, OpenPopoutInput, PathParams, QuitAckParams, RenameConversationParams,
+    OpenImageViewerInput, OpenToolWindowInput, PathParams, QuitAckParams, RenameConversationParams,
     RenameWorklistParams, ReorderTracksParams, ReorderWorklistsParams, SelectionCoverKind,
     SelectionSharedField, SelectionSummary, SetApiKeyParams, SetCoverInput, SetMcpSecretParams,
     SetSkillEnabledParams, SettingsPatch, SettingsResetParams, SyncWorkspaceParams, TrackDetail,
@@ -592,11 +592,13 @@ pub(crate) fn confirm_quit(params: &Value) -> Result<ConfirmQuitParams, RpcError
     Ok(parsed)
 }
 
-pub(crate) fn open_popout(params: &Value) -> Result<OpenPopoutInput, RpcErrorPayload> {
+pub(crate) fn open_tool_window(params: &Value) -> Result<OpenToolWindowInput, RpcErrorPayload> {
     require_object(params)?;
-    nonnullable_fields(params, &["tabId", "bounds"])?;
-    let parsed: OpenPopoutInput = parse(params)?;
+    nonnullable_fields(params, &["bounds"])?;
+    let parsed: OpenToolWindowInput = parse(params)?;
     non_empty("windowId", &parsed.window_id)?;
+    non_empty("tabId", &parsed.tab_id)?;
+    non_empty("title", &parsed.title)?;
     if let Some(value) = &parsed.bounds {
         window_bounds("bounds", value)?;
     }
@@ -643,11 +645,6 @@ pub(crate) fn validate_workspace_schema(workspace: &WorkspaceState) -> Result<()
         window_bounds("mainWindowBounds", bounds)?;
     }
     optional_positive("activeWorklistId", workspace.active_worklist_id)?;
-    for popout in workspace.popouts.values() {
-        if let Some(bounds) = &popout.bounds {
-            window_bounds("popouts.bounds", bounds)?;
-        }
-    }
     workspace
         .validate()
         .map_err(|error| invalid_argument(error.to_string()))
@@ -784,6 +781,8 @@ fn check_response_value(
                 ("columnWidths", _) => (32, 2000),
                 ("columnWeights", _) => (1, 1000),
                 ("byContainer", _) => (0, safe),
+                ("fixedCanvasSize", "width") => (360, safe),
+                ("fixedCanvasSize", "height") => (220, safe),
                 (
                     _,
                     "id"
@@ -1338,9 +1337,10 @@ pub(crate) fn stream_params(params: &AgentStreamStartParams) -> Result<(), RpcEr
 
 #[cfg(test)]
 mod workspace_tests {
-    use super::sync_workspace;
+    use super::{open_tool_window, sync_workspace};
     use rv_core::{
-        DockNode, PopoutWindowKind, PopoutWindowState, TabRecord, WindowBounds, WorkspaceState,
+        CanvasItem, CanvasResizeMode, CanvasSizePx, GridRect, LayoutPresetId, TabRecord,
+        WindowBounds, WorkspaceState,
     };
     use serde_json::json;
 
@@ -1363,54 +1363,108 @@ mod workspace_tests {
             ..WorkspaceState::default()
         };
         assert!(sync_workspace(&json!({"workspace": narrow, "senderWindowId": "main"})).is_err());
+
         let mut tabs = std::collections::BTreeMap::new();
         tabs.insert(
             "t".into(),
             TabRecord {
                 id: "t".into(),
                 plugin: "properties".into(),
+                run_id: "tracks:1".into(),
                 title: Some("T".into()),
                 state: json!({"trackIds": [1]}),
             },
         );
-        let mut duplicate = WorkspaceState {
+        let duplicate = WorkspaceState {
+            resize_mode: CanvasResizeMode::FollowNoOverflow,
+            fixed_canvas_size: None,
+            items: vec![
+                CanvasItem::Block {
+                    id: "b1".into(),
+                    tab_id: "t".into(),
+                    rect: GridRect {
+                        col: 0,
+                        row: 0,
+                        col_span: 12,
+                        row_span: 12,
+                    },
+                },
+                CanvasItem::Block {
+                    id: "b2".into(),
+                    tab_id: "t".into(),
+                    rect: GridRect {
+                        col: 12,
+                        row: 0,
+                        col_span: 12,
+                        row_span: 12,
+                    },
+                },
+            ],
             tabs,
-            ..WorkspaceState::default()
+            active_worklist_id: None,
+            main_window_bounds: None,
+            grid_version: rv_core::CURRENT_GRID_VERSION,
         };
-        duplicate.docks.left.root = Some(DockNode::Group {
-            id: "g".into(),
-            tab_ids: vec!["t".into(), "t".into()],
-            active_tab_id: Some("t".into()),
-        });
-        duplicate.docks.left.active_group_id = Some("g".into());
         assert!(
             sync_workspace(&json!({"workspace": duplicate, "senderWindowId": "main"})).is_err()
         );
-        let orphan = WorkspaceState {
-            bottom_dock_popped_out_window_id: Some("missing".into()),
-            ..WorkspaceState::default()
-        };
-        assert!(sync_workspace(&json!({"workspace": orphan, "senderWindowId": "main"})).is_err());
-        let mut popouts = std::collections::BTreeMap::new();
-        popouts.insert(
-            "bot".into(),
-            PopoutWindowState {
-                window_id: "bot".into(),
-                kind: PopoutWindowKind::BottomDock,
-                tab_id: None,
-                origin_dock: rv_core::DockZoneId::Bottom,
-                bounds: None,
+
+        let mut unplaced_tabs = std::collections::BTreeMap::new();
+        unplaced_tabs.insert(
+            "t1".into(),
+            TabRecord {
+                id: "t1".into(),
+                plugin: "chat".into(),
+                run_id: "default".into(),
+                title: None,
+                state: json!({}),
             },
         );
-        let popped = WorkspaceState {
-            popouts,
-            bottom_dock_popped_out_window_id: Some("bot".into()),
+        let unplaced = WorkspaceState {
+            resize_mode: CanvasResizeMode::FollowNoOverflow,
+            fixed_canvas_size: None,
+            items: Vec::new(),
+            tabs: unplaced_tabs,
+            active_worklist_id: None,
+            main_window_bounds: None,
+            grid_version: rv_core::CURRENT_GRID_VERSION,
+        };
+        assert!(sync_workspace(&json!({"workspace": unplaced, "senderWindowId": "main"})).is_err());
+
+        let fixed = WorkspaceState {
+            resize_mode: CanvasResizeMode::FixedScroll,
+            fixed_canvas_size: Some(CanvasSizePx {
+                width: 1440,
+                height: 900,
+            }),
             ..WorkspaceState::default()
         };
-        assert!(sync_workspace(&json!({"workspace": popped, "senderWindowId": "main"})).is_ok());
+        assert!(sync_workspace(&json!({"workspace": fixed, "senderWindowId": "main"})).is_ok());
+
+        let mut dup_run_id = json!(WorkspaceState::from_preset(LayoutPresetId::Blank));
+        dup_run_id["items"] = json!([
+            {
+                "type": "group",
+                "id": "g",
+                "tabIds": ["t1", "t2"],
+                "activeTabId": "t1",
+                "rect": {"col": 0, "row": 0, "colSpan": 8, "rowSpan": 8}
+            }
+        ]);
+        dup_run_id["tabs"]["t1"] = json!({
+            "id": "t1",
+            "plugin": "lyrics.live",
+            "runId": "live",
+            "state": null
+        });
+        dup_run_id["tabs"]["t2"] = json!({
+            "id": "t2",
+            "plugin": "lyrics.live",
+            "runId": "live",
+            "state": null
+        });
         assert!(
-            sync_workspace(&json!({"workspace": WorkspaceState::default(), "senderWindowId": ""}))
-                .is_ok()
+            sync_workspace(&json!({"workspace": dup_run_id, "senderWindowId": "main"})).is_err()
         );
     }
 
@@ -1420,34 +1474,10 @@ mod workspace_tests {
         let validate =
             |workspace| sync_workspace(&json!({"workspace":workspace,"senderWindowId":""}));
         assert!(validate(default.clone()).is_ok());
-        for zone in ["left", "right", "bottom"] {
-            let mut missing = default.clone();
-            missing["docks"][zone]
-                .as_object_mut()
-                .unwrap()
-                .remove("root");
-            assert!(validate(missing).unwrap_err().message.contains("root"));
-        }
-        let mut popped = default.clone();
-        popped["popouts"]["external"] =
-            json!({"kind":"bottom-dock","windowId":"external","originDock":"bottom"});
-        popped["bottomDockPoppedOutWindowId"] = json!("external");
-        assert!(
-            validate(popped.clone())
-                .unwrap_err()
-                .message
-                .contains("tabId")
-        );
-        popped["popouts"]["external"]["tabId"] = serde_json::Value::Null;
-        assert!(validate(popped).is_ok());
-        let mut dock_array = default.clone();
-        dock_array["docks"]["left"] = json!([false, 300, null, null]);
-        assert!(
-            validate(dock_array)
-                .unwrap_err()
-                .message
-                .contains("expected an object")
-        );
+
+        let mut missing_items = default.clone();
+        missing_items.as_object_mut().unwrap().remove("items");
+        assert!(validate(missing_items).is_err());
 
         let mut bounds = default.clone();
         bounds["mainWindowBounds"] =
@@ -1468,15 +1498,44 @@ mod workspace_tests {
         );
 
         let mut opaque = default;
-        opaque["docks"]["right"]["size"] = json!(360.0);
-        opaque["docks"]["right"]["activeGroupId"] = json!("g");
-        opaque["docks"]["right"]["root"] =
-            json!({"type":"group","id":"g","tabIds":["test"],"activeTabId":"test"});
         let state = json!({"trackIds":[-1, 9_007_199_254_740_992_i64], "size": 1.0});
-        opaque["tabs"]["test"] = json!({"id":"test","plugin":"example","state":state});
+        opaque["items"] = json!([{
+            "type": "block",
+            "id": "b-test",
+            "tabId": "test",
+            "rect": {"col": 0, "row": 0, "colSpan": 8, "rowSpan": 8}
+        }]);
+        opaque["tabs"] = json!({
+            "test": {"id":"test","plugin":"example","runId":"default","state":state}
+        });
         let parsed = validate(opaque).unwrap();
-        assert_eq!(parsed.workspace.docks.right.size, 360);
         assert_eq!(parsed.workspace.tabs["test"].state, state);
+
+        assert!(
+            open_tool_window(&json!({
+                "windowId": "win-1",
+                "tabId": "t-1",
+                "title": "Inspector"
+            }))
+            .is_ok()
+        );
+        assert!(
+            open_tool_window(&json!({
+                "windowId": "win-1",
+                "tabId": "t-1",
+                "title": "Inspector",
+                "bounds": null
+            }))
+            .is_err()
+        );
+        assert!(
+            open_tool_window(&json!({
+                "windowId": "win-1",
+                "tabId": "",
+                "title": "Inspector"
+            }))
+            .is_err()
+        );
     }
 
     #[test]

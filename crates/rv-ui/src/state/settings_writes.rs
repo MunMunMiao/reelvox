@@ -94,13 +94,12 @@ pub(super) struct SettingsSync {
     refreshed_for: u64,
     workspace_timer: Option<Task<()>>,
     /// The local workspace changed since the last persist captured it.
-    workspace_dirty: bool,
-    pub(super) popout_positions_dirty: bool,
+    pub(super) workspace_dirty: bool,
     pub(super) window_displays_dirty: bool,
     /// A quit flush is writing on the calling thread; nothing starts in the background.
     flushing: bool,
-    /// What the last workspace persist captured: (workspace, popout positions, displays).
-    last_capture: (bool, bool, bool),
+    /// What the last workspace persist captured: (workspace, displays).
+    last_capture: (bool, bool),
     /// Run (deferred) once no settings write is queued or running.
     idle_waiters: Vec<Box<dyn FnOnce(&mut gpui_kit::App)>>,
     /// Fixtures that restart the workbench read the stored workspace right after a change;
@@ -126,10 +125,9 @@ impl SettingsSync {
             refreshed_for: 0,
             workspace_timer: None,
             workspace_dirty: false,
-            popout_positions_dirty: false,
             window_displays_dirty: false,
             flushing: false,
-            last_capture: (false, false, false),
+            last_capture: (false, false),
             idle_waiters: Vec::new(),
             #[cfg(test)]
             debounced_workspace: false,
@@ -160,6 +158,12 @@ fn overlay(settings: &mut AppSettings, patch: &SettingsPatch) {
     }
     if let Some(Some(theme)) = patch.theme {
         settings.theme = theme;
+    }
+    if let Some(Some(color_theme)) = patch.color_theme {
+        settings.color_theme = color_theme;
+    }
+    if let Some(Some(ui_font_size)) = patch.ui_font_size {
+        settings.ui_font_size = ui_font_size;
     }
     if let Some(Some(library)) = &patch.library {
         settings.library = library.clone();
@@ -216,7 +220,7 @@ impl WorkbenchState {
         };
         let id = self.settings_sync.next_id;
         self.settings_sync.next_id += 1;
-        let on_player_queue = write.op.touches_playback();
+        let _on_player_queue = write.op.touches_playback();
         let runner = self.settings_runner(&write.op);
         let superseded = Arc::new(Mutex::new(false));
         let gate = Arc::clone(&superseded);
@@ -229,21 +233,13 @@ impl WorkbenchState {
             write,
             superseded,
         });
-        if on_player_queue {
-            self.enqueue_player(
-                run,
-                move |state, result, cx| state.finish_settings_write(id, result, cx),
-                cx,
-            );
-        } else {
-            let app = Arc::clone(&self.app);
-            let task = cx.background_spawn(async move { run(&app) });
-            cx.spawn(async move |this: WeakEntity<Self>, cx| {
-                let result = task.await;
-                let _ = this.update(cx, |state, cx| state.finish_settings_write(id, result, cx));
-            })
-            .detach();
-        }
+        let app = Arc::clone(&self.app);
+        let task = cx.background_spawn(async move { run(&app) });
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |state, cx| state.finish_settings_write(id, result, cx));
+        })
+        .detach();
     }
 
     /// The service call for `op`. A workspace persist captures the local workspace now.
@@ -298,19 +294,13 @@ impl WorkbenchState {
         let sync = &mut self.settings_sync;
         let captured = (
             std::mem::take(&mut sync.workspace_dirty),
-            std::mem::take(&mut sync.popout_positions_dirty),
             std::mem::take(&mut sync.window_displays_dirty),
         );
         sync.last_capture = captured;
-        let patch = captured.0.then(|| self.workspace_patch());
+        let patch = (captured.0 && self.has_persisted_workspace).then(|| self.workspace_patch());
         let mut sidecars = Vec::new();
         let data_dir = self.app.data_dir();
         if captured.1
-            && let Ok(bytes) = serde_json::to_vec(&self.popout_positions)
-        {
-            sidecars.push((data_dir.join("popout-positions.json"), bytes));
-        }
-        if captured.2
             && let Ok(bytes) = serde_json::to_vec(&self.window_displays)
         {
             sidecars.push((data_dir.join("window-displays.json"), bytes));
@@ -340,12 +330,12 @@ impl WorkbenchState {
         self.wake_settings_idle_waiters(cx);
     }
 
-    /// Whether no settings write is queued or running, so the store holds every local change.
+    /// Includes a scheduled workspace persist so recovery cannot read an older tab list.
     pub(crate) fn settings_writes_idle(&self) -> bool {
-        !self.settings_sync.writing()
+        !self.settings_sync.writing() && self.settings_sync.workspace_timer.is_none()
     }
 
-    /// Runs `waiter` (deferred) once every queued settings write has landed.
+    /// Runs `waiter` (deferred) once every settings write has landed.
     pub(crate) fn when_settings_writes_idle(
         &mut self,
         waiter: impl FnOnce(&mut gpui_kit::App) + 'static,
@@ -356,7 +346,7 @@ impl WorkbenchState {
     }
 
     fn wake_settings_idle_waiters(&mut self, cx: &mut Context<Self>) {
-        if self.settings_sync.writing() {
+        if !self.settings_writes_idle() {
             return;
         }
         for waiter in std::mem::take(&mut self.settings_sync.idle_waiters) {
@@ -523,8 +513,7 @@ impl WorkbenchState {
 
     /// Whether a workspace or window-sidecar change is waiting to be persisted.
     pub fn workspace_persist_pending(&self) -> bool {
-        self.local_workspace_pending()
-            || self.settings_sync.popout_positions_dirty
+        (self.has_persisted_workspace && self.local_workspace_pending())
             || self.settings_sync.window_displays_dirty
     }
 
@@ -537,6 +526,9 @@ impl WorkbenchState {
 
     /// Marks the local workspace changed and persists it once changes pause.
     pub(super) fn schedule_workspace_persist(&mut self, cx: &mut Context<Self>) {
+        if !self.has_persisted_workspace {
+            return;
+        }
         self.settings_sync.workspace_dirty = true;
         self.schedule_sidecar_persist(cx);
     }
@@ -591,9 +583,8 @@ impl WorkbenchState {
             if matches!(active.write.op, SettingsOp::Workspace) {
                 // Whether or not that run wrote what it captured, write the current state.
                 let sync = &mut self.settings_sync;
-                let (workspace, positions, displays) = sync.last_capture;
+                let (workspace, displays) = sync.last_capture;
                 sync.workspace_dirty |= workspace;
-                sync.popout_positions_dirty |= positions;
                 sync.window_displays_dirty |= displays;
             }
             writes.push(active.write);

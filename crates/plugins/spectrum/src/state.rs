@@ -2,8 +2,8 @@
 
 use rv_audio::TapPoint;
 use rv_audio::analysis::{
-    ChannelMode, FalloffSpeed, FreqScale, SpectrumConfig, SpectrumPeakMode, SpectrumSlope,
-    WindowKind,
+    ChannelMode, FalloffSpeed, FreqScale, LatchResetMode, SpectrumConfig, SpectrumPeakMode,
+    SpectrumSlope, WindowKind,
 };
 use rv_core::MeterPaletteChoice;
 use serde::{Deserialize, Serialize};
@@ -43,6 +43,7 @@ pub struct SpectrumState {
     pub slope: SpectrumSlope,
     pub smoothing: FalloffSpeed,
     pub peak_hold: SpectrumPeakMode,
+    pub latch_reset: LatchResetMode,
     pub show_grid: bool,
 }
 
@@ -61,6 +62,7 @@ impl Default for SpectrumState {
             slope: SpectrumSlope::Flat0,
             smoothing: FalloffSpeed::Medium,
             peak_hold: SpectrumPeakMode::Decay,
+            latch_reset: LatchResetMode::default(),
             show_grid: true,
         }
     }
@@ -160,6 +162,7 @@ mod tests {
         let encoded = serde_json::to_value(SpectrumState::default()).expect("encode");
         assert_eq!(encoded["bandCount"], 64);
         assert_eq!(encoded["displayMode"], "bars");
+        assert_eq!(encoded["latchReset"], "onTrackChange");
         assert_eq!(
             decode_state::<SpectrumState>(&encoded),
             SpectrumState::default()

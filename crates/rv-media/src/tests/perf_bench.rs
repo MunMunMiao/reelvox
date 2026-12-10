@@ -305,6 +305,7 @@ fn batch_transcode_tracks_cancel_synchronously_reaps_all_children_and_cleans_tem
             let err = transcode_tracks(
                 &db,
                 &TranscodeTracksRequest {
+                    taglib: None,
                     worklist_id,
                     track_ids,
                     dest_dir: Some(dest_dir.clone()),
@@ -393,6 +394,7 @@ async fn cue_hybrid_slicing_and_metadata_carry_are_sample_accurate() {
     let result = transcode_tracks(
         &db,
         &TranscodeTracksRequest {
+            taglib: None,
             worklist_id: db.default_worklist_id(),
             track_ids: vec![track2_id],
             dest_dir: Some(out_dir),
@@ -521,6 +523,7 @@ async fn atomic_tag_edit_and_undo_leave_no_temp_artifacts_on_failure_or_success(
     let applied = apply_track_edits(
         &db,
         &ApplyEditsRequest {
+            taglib: None,
             source: EditSource::UiSingle,
             summary: "Atomic edit check".into(),
             data_dir: scratch.path("data"),
@@ -894,6 +897,7 @@ async fn edit_and_undo_550_tracks_with_cover_benchmark() {
     let applied = crate::metadata_edit::apply_track_edits(
         &db,
         &crate::metadata_edit::ApplyEditsRequest {
+            taglib: None,
             source: rv_core::EditSource::UiBatch,
             summary: "bench 550".into(),
             data_dir: scratch.path("data"),

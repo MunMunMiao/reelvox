@@ -38,13 +38,16 @@ pub(crate) struct ViewerProps<'a> {
     pub loading: bool,
 }
 
+/// Viewer callback type shared across viewer actions.
+pub(crate) type ViewerAction = Rc<dyn Fn(&mut Window, &mut App)>;
+
 /// Viewer interactions owned by the caller.
 pub(crate) struct ViewerCallbacks {
     pub on_seek_secs: Rc<dyn Fn(f64, &mut Window, &mut App)>,
-    pub on_return_active: Rc<dyn Fn(&mut Window, &mut App)>,
-    pub on_manual_scroll: Rc<dyn Fn(&mut Window, &mut App)>,
-    pub on_start_edit: Rc<dyn Fn(&mut Window, &mut App)>,
-    pub on_import_lrc: Rc<dyn Fn(&mut Window, &mut App)>,
+    pub on_return_active: ViewerAction,
+    pub on_manual_scroll: ViewerAction,
+    pub on_start_edit: ViewerAction,
+    pub on_import_lrc: Option<ViewerAction>,
 }
 
 pub(crate) fn render_viewer(
@@ -137,6 +140,14 @@ fn empty_no_track(host: &PluginHost, theme: &MonoTheme, cx: &App) -> AnyElement 
     .into_any_element()
 }
 
+fn empty_no_lyrics_desc_key(allow_import: bool) -> &'static str {
+    if allow_import {
+        "lyrics.empty.noLyricsDesc"
+    } else {
+        "lyrics.live.noLyricsDesc"
+    }
+}
+
 fn empty_no_lyrics(
     callbacks: &ViewerCallbacks,
     host: &PluginHost,
@@ -151,31 +162,33 @@ fn empty_no_lyrics(
             let on_start_edit = callbacks.on_start_edit.clone();
             move |_, window, cx| on_start_edit(window, cx)
         });
-    let import = MonoButton::new("lyrics-empty-import", host.t("lyrics.empty.importLrc", cx))
-        .variant(MonoButtonVariant::Ghost)
-        .size(MonoButtonSize::Sm)
-        .build(theme, cx)
-        .on_click({
-            let on_import_lrc = callbacks.on_import_lrc.clone();
-            move |_, window, cx| on_import_lrc(window, cx)
-        });
+    let mut actions = div()
+        .flex()
+        .flex_wrap()
+        .justify_center()
+        .gap(metrics::SPACE_8)
+        .child(edit);
+    if let Some(on_import_lrc) = &callbacks.on_import_lrc {
+        let import = MonoButton::new("lyrics-empty-import", host.t("lyrics.empty.importLrc", cx))
+            .variant(MonoButtonVariant::Ghost)
+            .size(MonoButtonSize::Sm)
+            .build(theme, cx)
+            .on_click({
+                let on_import_lrc = on_import_lrc.clone();
+                move |_, window, cx| on_import_lrc(window, cx)
+            });
+        actions = actions.child(import);
+    }
+    let desc_key = empty_no_lyrics_desc_key(callbacks.on_import_lrc.is_some());
     EmptyState::new(
         "lyrics-empty-no-lyrics",
         IconName::Captions,
         host.t("lyrics.empty.noLyricsTitle", cx),
-        host.t("lyrics.empty.noLyricsDesc", cx),
+        host.t(desc_key, cx),
         *theme,
     )
     .density(EmptyDensity::Panel)
-    .action(
-        div()
-            .flex()
-            .flex_wrap()
-            .justify_center()
-            .gap(metrics::SPACE_8)
-            .child(edit)
-            .child(import),
-    )
+    .action(actions)
     .into_any_element()
 }
 
@@ -183,7 +196,7 @@ fn lyrics_body(
     props: &ViewerProps<'_>,
     callbacks: &ViewerCallbacks,
     loaded: &LoadedLyrics,
-    pad: gpui_kit::Pixels,
+    pad: gpui_kit::Rems,
     theme: &MonoTheme,
     cx: &App,
 ) -> AnyElement {
@@ -386,7 +399,7 @@ mod tests {
     use super::*;
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{AppContext, Context, Render, TestAppContext};
-    use rv_core::ThemePreference;
+    use rv_core::{ColorThemeId, ThemePreference};
 
     struct SyncedRowHarness {
         active: bool,
@@ -420,9 +433,9 @@ mod tests {
                 on_return_active: Rc::new(|_, _| {}),
                 on_manual_scroll: Rc::new(|_, _| {}),
                 on_start_edit: Rc::new(|_, _| {}),
-                on_import_lrc: Rc::new(|_, _| {}),
+                on_import_lrc: None,
             };
-            let theme = MonoTheme::resolve(ThemePreference::Dark, true);
+            let theme = MonoTheme::resolve(ColorThemeId::StudioStone, ThemePreference::Dark, true);
             div()
                 .size_full()
                 .child(synced_row(0, &group, &props, &callbacks, &theme, cx))
@@ -431,12 +444,9 @@ mod tests {
 
     #[gpui_kit::test]
     fn active_stripe_mirrors_without_changing_row_geometry(cx: &mut TestAppContext) {
-        let (window, view) = cx.update(|cx| {
-            gpui_kit::init(cx);
-            gpui_kit::open_window(Default::default(), cx, |_, cx| {
-                cx.new(|_| SyncedRowHarness { active: false })
-            })
-            .expect("lyrics test window")
+        cx.update(gpui_kit::init);
+        let (window, view) = rv_ui_kit::test_support::open_test_window(cx, None, |_, cx| {
+            cx.new(|_| SyncedRowHarness { active: false })
         });
         for direction in [LayoutDirection::Ltr, LayoutDirection::Rtl] {
             cx.update(|cx| direction.set_global(cx));
@@ -457,7 +467,11 @@ mod tests {
                     previous = Some(bounds);
                     if active {
                         let scale = window.scale_factor();
-                        let theme = MonoTheme::resolve(ThemePreference::Dark, true);
+                        let theme = MonoTheme::resolve(
+                            ColorThemeId::StudioStone,
+                            ThemePreference::Dark,
+                            true,
+                        );
                         let stripe = window
                             .painted_quads()
                             .into_iter()
@@ -467,10 +481,11 @@ mod tests {
                             })
                             .expect("active lyric accent stripe");
                         let mut expected = gpui_kit::Edges::all(px(0.).scale(scale));
+                        let accent = metrics::SPACE_2.to_pixels(window.rem_size()).scale(scale);
                         if direction.is_rtl() {
-                            expected.right = metrics::SPACE_2.scale(scale);
+                            expected.right = accent;
                         } else {
-                            expected.left = metrics::SPACE_2.scale(scale);
+                            expected.left = accent;
                         }
                         assert_eq!(stripe.border_widths, expected);
                     }
@@ -486,5 +501,290 @@ mod tests {
         assert_eq!(format_timestamp(1_583), "[00:01.58]");
         assert_eq!(format_timestamp(65_430), "[01:05.43]");
         assert_eq!(format_timestamp(-10), "[00:00.00]");
+    }
+
+    struct ViewerLocaleHost;
+
+    impl rv_plugin_api::HostServices for ViewerLocaleHost {
+        fn locale(&self, _cx: &App) -> rv_core::Locale {
+            rv_core::Locale::EnUs
+        }
+
+        fn app(&self, _cx: &App) -> std::sync::Arc<rv_app::AppService> {
+            unreachable!()
+        }
+        fn tokio(&self, _cx: &App) -> tokio::runtime::Handle {
+            unreachable!()
+        }
+        fn theme(&self, _cx: &App) -> MonoTheme {
+            unreachable!()
+        }
+        fn is_rtl(&self, _cx: &App) -> bool {
+            false
+        }
+        fn note_text_editing(&self, _active: bool, _cx: &mut App) {}
+        fn pane_size(
+            &self,
+            _tab_id: &str,
+            _window: &Window,
+            _cx: &App,
+        ) -> gpui_kit::Size<gpui_kit::Pixels> {
+            unreachable!()
+        }
+        fn cover_thumbnail(
+            &self,
+            _track_id: i64,
+            _cover_hash: Option<&str>,
+            _cx: &mut App,
+        ) -> Option<std::sync::Arc<gpui_kit::RenderImage>> {
+            None
+        }
+        fn cover_full(
+            &self,
+            _track_id: i64,
+            _cover_hash: Option<&str>,
+            _cx: &mut App,
+        ) -> rv_plugin_api::CoverLoad {
+            unreachable!()
+        }
+        fn open_cover_lightbox(
+            &self,
+            _track_id: i64,
+            _title: String,
+            _subtitle: Option<String>,
+            _window: &mut Window,
+            _cx: &mut App,
+        ) {
+        }
+        fn events(&self, _cx: &App) -> gpui_kit::Entity<rv_plugin_api::HostEventBus> {
+            unreachable!()
+        }
+        fn notify_plugin_settings_changed(&self, _plugin: &'static str, _cx: &mut App) {}
+        fn tab(&self, _tab_id: &str, _cx: &App) -> Option<rv_core::TabRecord> {
+            None
+        }
+        fn set_tab_state(&self, _tab_id: &str, _state: serde_json::Value, _cx: &mut App) {}
+        fn set_tab_state_quiet(&self, _tab_id: &str, _state: serde_json::Value, _cx: &mut App) {}
+        fn set_tab_state_and_title(
+            &self,
+            _tab_id: &str,
+            _state: serde_json::Value,
+            _title: Option<String>,
+            _cx: &mut App,
+        ) {
+        }
+        fn set_tab_title(&self, _tab_id: &str, _title: Option<String>, _cx: &mut App) {}
+        fn drafts_changed(&self, _cx: &mut App) {}
+        fn has_running_tab(&self, _entry_id: &str, _run_id: &str, _cx: &App) -> bool {
+            false
+        }
+        fn rebind_tab_run_id(&self, _tab_id: &str, _new_run_id: String, _cx: &mut App) -> bool {
+            false
+        }
+        fn launch_default(&self, _entry_id: &'static str, _cx: &mut App) {}
+        fn close_tab(&self, _tab_id: &str, _cx: &mut App) {}
+        fn tab_visibility(&self, _tab_id: &str, _cx: &App) -> rv_plugin_api::TabVisibility {
+            rv_plugin_api::TabVisibility::Visible
+        }
+        fn acquire_keep_alive(
+            &self,
+            _tab_id: &str,
+            _kind: rv_plugin_api::KeepAliveKind,
+            _ttl: std::time::Duration,
+            _cx: &mut App,
+        ) -> rv_plugin_api::KeepAliveId {
+            unreachable!()
+        }
+        fn renew_keep_alive(
+            &self,
+            _id: rv_plugin_api::KeepAliveId,
+            _ttl: std::time::Duration,
+            _cx: &mut App,
+        ) -> bool {
+            false
+        }
+        fn release_keep_alive(&self, _id: rv_plugin_api::KeepAliveId, _cx: &mut App) {}
+        fn register_tab_task(
+            &self,
+            _tab_id: &str,
+            _abort: tokio::task::AbortHandle,
+            _cancel: Option<Box<dyn FnOnce() + Send>>,
+            _keep_alive: Option<rv_plugin_api::KeepAliveId>,
+            _cx: &mut App,
+        ) -> u64 {
+            0
+        }
+        fn unregister_tab_task(&self, _task_id: u64, _cx: &mut App) {}
+        fn worklists(&self, _cx: &App) -> Vec<rv_core::WorklistSummary> {
+            Vec::new()
+        }
+        fn active_worklist_id(&self, _cx: &App) -> Option<i64> {
+            None
+        }
+        fn selected_track_ids(&self, _cx: &App) -> std::sync::Arc<[i64]> {
+            std::sync::Arc::from([])
+        }
+        fn active_track_id(&self, _cx: &App) -> Option<i64> {
+            None
+        }
+        fn cached_track_title(&self, _track_id: i64, _cx: &App) -> Option<String> {
+            None
+        }
+        fn locate_track(&self, _track_id: i64, _worklist_id: Option<i64>, _cx: &mut App) {}
+        fn import_paths_to_worklist(
+            &self,
+            _paths: Vec<String>,
+            _worklist_id: Option<i64>,
+            _cx: &mut App,
+        ) {
+        }
+        fn reload_library(&self, _cx: &mut App) {}
+        fn last_edit_batch_id(&self, _cx: &App) -> Option<i64> {
+            None
+        }
+        fn set_last_edit_batch_id(&self, _id: Option<i64>, _cx: &mut App) {}
+        fn reload_after_write(&self, _cx: &mut App) {}
+        fn modal_open(&self, _cx: &App) -> bool {
+            false
+        }
+        fn open_settings_page(&self, _plugin: &'static str, _page: &'static str, _cx: &mut App) {}
+        fn bump_ai_catalog(&self, _cx: &mut App) {}
+        fn native_dialogs_enabled(&self, _cx: &App) -> bool {
+            false
+        }
+        fn player(&self, _cx: &App) -> rv_plugin_api::PlayerSnapshot {
+            rv_plugin_api::PlayerSnapshot::default()
+        }
+        fn seek_or_play_track(&self, _track_id: i64, _seconds: f64, _cx: &mut App) {}
+        fn run_plugin_command(
+            &self,
+            _plugin: &'static str,
+            _command: &'static str,
+            _invocation: rv_plugin_api::Invocation,
+            _cx: &mut App,
+        ) {
+        }
+        fn push_toast(
+            &self,
+            _message: String,
+            _tone: rv_ui_kit::components::ToastTone,
+            _cx: &mut App,
+        ) {
+        }
+        fn track_menu_items(
+            &self,
+            _ctx: &rv_plugin_api::MenuContext,
+            _cx: &App,
+        ) -> Vec<rv_plugin_api::ResolvedTrackMenuItem> {
+            Vec::new()
+        }
+        fn set_selection(
+            &self,
+            _worklist_id: Option<i64>,
+            _selected_ids: std::sync::Arc<[i64]>,
+            _active_id: Option<i64>,
+            _cx: &mut App,
+        ) {
+        }
+        fn search_query(&self, _cx: &App) -> Option<SharedString> {
+            None
+        }
+    }
+
+    struct EmptyNoLyricsHarness {
+        with_import: bool,
+        edit_clicks: Rc<std::cell::Cell<usize>>,
+    }
+
+    impl Render for EmptyNoLyricsHarness {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let tab_id = SharedString::from("empty-test");
+            let scroll = ScrollHandle::new();
+            let host = PluginHost::new(Rc::new(ViewerLocaleHost), None);
+            let props = ViewerProps {
+                tab_id: &tab_id,
+                track_id: Some(42),
+                loaded: None,
+                groups: &[],
+                active_index: None,
+                config: LyricsConfig::default(),
+                doc_offset_ms: 0,
+                scroll_handle: &scroll,
+                show_return_pill: false,
+                narrow: false,
+                load_error: None,
+                loading: false,
+            };
+            let edit_clicks = self.edit_clicks.clone();
+            let callbacks = ViewerCallbacks {
+                on_seek_secs: Rc::new(|_, _, _| {}),
+                on_return_active: Rc::new(|_, _| {}),
+                on_manual_scroll: Rc::new(|_, _| {}),
+                on_start_edit: Rc::new(move |_, _| {
+                    edit_clicks.set(edit_clicks.get() + 1);
+                }),
+                on_import_lrc: self
+                    .with_import
+                    .then(|| Rc::new(|_: &mut Window, _: &mut App| {}) as ViewerAction),
+            };
+            let theme = MonoTheme::resolve(ColorThemeId::StudioStone, ThemePreference::Dark, true);
+            div()
+                .size_full()
+                .child(render_viewer(props, callbacks, &host, &theme, cx))
+        }
+    }
+
+    #[gpui_kit::test]
+    fn empty_no_lyrics_omits_import_and_uses_live_copy_when_import_is_absent(
+        cx: &mut TestAppContext,
+    ) {
+        let edit_clicks = Rc::new(std::cell::Cell::new(0));
+        cx.update(gpui_kit::init);
+        let (window, view) = rv_ui_kit::test_support::open_test_window(cx, None, |_, cx| {
+            cx.new(|_| EmptyNoLyricsHarness {
+                with_import: false,
+                edit_clicks: edit_clicks.clone(),
+            })
+        });
+        assert_eq!(empty_no_lyrics_desc_key(false), "lyrics.live.noLyricsDesc");
+        assert_eq!(empty_no_lyrics_desc_key(true), "lyrics.empty.noLyricsDesc");
+        let (live_desc, track_desc) = cx.read(|cx| {
+            let host = PluginHost::new(Rc::new(ViewerLocaleHost), None);
+            (
+                host.t("lyrics.live.noLyricsDesc", cx),
+                host.t("lyrics.empty.noLyricsDesc", cx),
+            )
+        });
+        assert_ne!(live_desc, track_desc);
+        assert!(!live_desc.contains(".lrc") || !live_desc.contains("Import"));
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("lyrics-empty-no-lyrics").is_some());
+            assert!(window.try_find("lyrics-empty-edit").is_some());
+            assert!(
+                window.try_find("lyrics-empty-import").is_none(),
+                "live empty state must omit lyrics-empty-import"
+            );
+            window.click("lyrics-empty-edit", cx);
+        })
+        .expect("live empty state");
+        assert_eq!(edit_clicks.get(), 1);
+
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.with_import = true;
+                cx.notify();
+            });
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("lyrics-empty-no-lyrics").is_some());
+            assert!(window.try_find("lyrics-empty-edit").is_some());
+            assert!(
+                window.try_find("lyrics-empty-import").is_some(),
+                "track empty state keeps lyrics-empty-import"
+            );
+        })
+        .expect("track empty state");
     }
 }

@@ -5,14 +5,14 @@
 
 use std::sync::Arc;
 
-use gpui_kit::{App, RenderImage};
-use rv_audio::{DecodeCancelToken, SpectrogramData, SpectrogramTimeAlign};
-use rv_core::{SpectrogramPaletteChoice, TrackRow};
-use rv_plugin_api::PluginHost;
+use gpui_kit::{Pixels, RenderImage};
+use rv_audio::{SpectrogramData, SpectrogramTimeAlign};
+use rv_core::SpectrogramPaletteChoice;
 use rv_ui_kit::components::{PlotPainter, PlotPoint, PlotRect, PlotTextAlign};
 use rv_ui_kit::theme::{SpectrogramOverlayPalette, metrics};
 
 use crate::colormap::rgba_to_render_image;
+pub(crate) use crate::slot::TrackSlot;
 use crate::state::{CompareLayout, SpectrogramConfig, ViewportState, resolve_compare_pair};
 
 /// Below this canvas width the dB colorbar is hidden and the tick sets thin out.
@@ -23,14 +23,21 @@ pub(crate) const COMPACT_HEADER_W: f32 = 360.0;
 pub(crate) const SIDE_BY_SIDE_MIN_W: f32 = 480.0;
 
 const AXIS_LEFT_WIDE: f32 = 40.0;
-const AXIS_LEFT_NARROW: f32 = 26.0;
+const AXIS_LEFT_NARROW: f32 = 32.0;
 const COLORBAR_W: f32 = 12.0;
-const COLORBAR_GAP: f32 = 10.0;
+const COLORBAR_GAP: f32 = 8.0;
 const RIGHT_PAD: f32 = 6.0;
-const X_AXIS_H: f32 = 16.0;
+const TOP_PAD: f32 = 8.0;
+const HEADED_TOP_PAD: f32 = 4.0;
+const X_AXIS_H: f32 = 18.0;
 const HEADER_H: f32 = 14.0;
+const MIN_HEADER_H: f32 = 11.0;
 const ROW_GAP: f32 = 10.0;
+const MIN_ROW_GAP: f32 = 2.0;
 const MIN_PLOT_H: f32 = 18.0;
+const MIN_COMPACT_PLOT_H: f32 = 4.0;
+const SIDE_BY_SIDE_GAP: f32 = 36.0;
+const TEXT_LINE_H: f32 = 10.0;
 const GUIDE_DASH: f32 = 4.0;
 const CROSSHAIR_DASH: f32 = 3.0;
 const CUTOFF_GUIDES_HZ: [f32; 2] = [16_000.0, 20_000.0];
@@ -56,6 +63,8 @@ pub(crate) struct RenderTrackInfo {
     pub nyquist_hz: f32,
     pub duration_sec: f64,
     pub textures: Vec<Arc<RenderImage>>,
+    /// Smooth GPU-clipped horizontal reveal fraction (`0.0..=1.0`).
+    pub reveal_frac: f32,
     /// Failure text painted inside the slot when no texture is available.
     pub status: Option<String>,
 }
@@ -146,46 +155,146 @@ pub(crate) fn build_colorbar_texture(
     rgba_to_render_image(image)
 }
 
-fn label_for(track: &RenderTrackInfo, lane: usize, lanes: usize) -> String {
-    if lanes <= 1 {
-        return track.title.clone();
+fn header_meta(
+    track: &RenderTrackInfo,
+    lane: usize,
+    lanes: usize,
+    show_headers: bool,
+    single_track: bool,
+    include_specs: bool,
+) -> (String, String) {
+    if !show_headers {
+        return (String::new(), String::new());
     }
-    let lane_label = track.lane_labels.get(lane).copied().unwrap_or("");
-    if lane_label.is_empty() {
+    let label = if single_track {
+        track
+            .lane_labels
+            .get(lane)
+            .copied()
+            .unwrap_or("")
+            .to_owned()
+    } else if lanes <= 1 {
         track.title.clone()
     } else {
-        format!("{} · {}", track.title, lane_label)
+        match track.lane_labels.get(lane).copied().unwrap_or("") {
+            "" => track.title.clone(),
+            lane_label => format!("{} · {}", track.title, lane_label),
+        }
+    };
+    let specs = if include_specs && lane == 0 {
+        track.specs.clone()
+    } else {
+        String::new()
+    };
+    (label, specs)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RowMetrics {
+    top_pad: f32,
+    header_h: f32,
+    row_gap: f32,
+    plot_h: f32,
+    x_axis_h: f32,
+    show_x_axis: bool,
+}
+
+impl RowMetrics {
+    fn slot_height(self, rect_y: f32, plot_h: f32, show_x_axis: bool, canvas_h: f32) -> f32 {
+        let bottom_limit = canvas_h - if show_x_axis { self.x_axis_h } else { 0.0 };
+        plot_h.min((bottom_limit - rect_y).max(1.0)).max(1.0)
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "one layout row needs every slot field explicit at the call site"
-)]
-fn push_slot(
-    slots: &mut Vec<PlotSlotLayout>,
+fn unheaded_gap(avail: f32, n: f32, gaps: f32) -> f32 {
+    if gaps <= 0.0 {
+        0.0
+    } else if avail >= n * MIN_PLOT_H + gaps * ROW_GAP {
+        ROW_GAP
+    } else if avail >= n * MIN_COMPACT_PLOT_H + gaps * MIN_ROW_GAP {
+        ((avail - n * MIN_COMPACT_PLOT_H) / gaps).clamp(MIN_ROW_GAP, ROW_GAP)
+    } else {
+        ((avail - n) / gaps).clamp(0.0, MIN_ROW_GAP)
+    }
+}
+
+fn solve_vertical_rows(canvas_h: f32, rows: usize, want_headers: bool) -> RowMetrics {
+    let rows = rows.max(1);
+    let n = rows as f32;
+    let gaps = (rows - 1) as f32;
+
+    let (top_pad, header_h, row_gap, x_axis_h, show_x_axis) = if canvas_h < TOP_PAD + X_AXIS_H + n {
+        let top_pad = TOP_PAD.min((canvas_h - n).max(0.0));
+        let (x_axis_h, show_x_axis) = if (canvas_h - top_pad - n).max(0.0) >= X_AXIS_H {
+            (X_AXIS_H, true)
+        } else {
+            (0.0, false)
+        };
+        let avail = (canvas_h - top_pad - x_axis_h).max(n);
+        let row_gap = if gaps > 0.0 {
+            ((avail - n) / gaps).clamp(0.0, ROW_GAP)
+        } else {
+            0.0
+        };
+        (top_pad, 0.0, row_gap, x_axis_h, show_x_axis)
+    } else if want_headers
+        && canvas_h - HEADED_TOP_PAD - X_AXIS_H >= n * (HEADER_H + MIN_PLOT_H) + gaps * ROW_GAP
+    {
+        (HEADED_TOP_PAD, HEADER_H, ROW_GAP, X_AXIS_H, true)
+    } else if want_headers
+        && canvas_h - HEADED_TOP_PAD - X_AXIS_H >= n * (HEADER_H + MIN_COMPACT_PLOT_H)
+    {
+        let avail = canvas_h - HEADED_TOP_PAD - X_AXIS_H;
+        let row_gap = if gaps > 0.0 {
+            ((avail - n * (HEADER_H + MIN_COMPACT_PLOT_H)) / gaps).clamp(0.0, ROW_GAP)
+        } else {
+            0.0
+        };
+        (HEADED_TOP_PAD, HEADER_H, row_gap, X_AXIS_H, true)
+    } else if want_headers && canvas_h - HEADED_TOP_PAD - X_AXIS_H >= n * (MIN_HEADER_H + 1.0) {
+        let avail = canvas_h - HEADED_TOP_PAD - X_AXIS_H;
+        let row_gap = if gaps > 0.0 {
+            ((avail - n * (MIN_HEADER_H + 2.0)) / gaps).clamp(0.0, MIN_ROW_GAP)
+        } else {
+            0.0
+        };
+        let header_h = ((avail - gaps * row_gap - n * 2.0) / n).clamp(MIN_HEADER_H, HEADER_H);
+        (HEADED_TOP_PAD, header_h, row_gap, X_AXIS_H, true)
+    } else {
+        let avail = canvas_h - TOP_PAD - X_AXIS_H;
+        (TOP_PAD, 0.0, unheaded_gap(avail, n, gaps), X_AXIS_H, true)
+    };
+
+    let avail = (canvas_h - top_pad - x_axis_h).max(n);
+    let plot_h = ((avail - n * header_h - gaps * row_gap) / n).max(1.0);
+    RowMetrics {
+        top_pad,
+        header_h,
+        row_gap,
+        plot_h,
+        x_axis_h,
+        show_x_axis,
+    }
+}
+
+fn slot_of(
     track: &RenderTrackInfo,
     track_index: usize,
     lane_index: usize,
     rect: PlotRect,
-    header_y: f32,
-    label: String,
-    specs: String,
-    show_x_axis: bool,
-    show_colorbar: bool,
-) {
-    slots.push(PlotSlotLayout {
+) -> PlotSlotLayout {
+    PlotSlotLayout {
         track_index,
         lane_index,
         rect,
-        header_y,
-        label,
-        specs,
-        show_x_axis,
-        show_colorbar,
+        header_y: 0.0,
+        label: String::new(),
+        specs: String::new(),
+        show_x_axis: false,
+        show_colorbar: false,
         nyquist_hz: track.nyquist_hz,
         duration_sec: track.duration_sec,
-    });
+    }
 }
 
 /// Solves the plot rectangles for the current canvas size and comparison mode.
@@ -222,155 +331,156 @@ pub(crate) fn compute_layout(
             CompareLayout::Wipe | CompareLayout::Diff
         )
     {
-        let track = &tracks[0];
-        push_slot(
-            &mut slots,
-            track,
-            0,
-            0,
-            PlotRect {
-                x: plot_x,
-                y: 0.0,
-                w: plot_w,
-                h: (canvas_h - X_AXIS_H).max(MIN_PLOT_H),
-            },
-            0.0,
-            String::new(),
-            String::new(),
-            true,
-            colorbar,
-        );
+        let m = solve_vertical_rows(canvas_h, 1, false);
+        let rect = PlotRect {
+            x: plot_x,
+            y: m.top_pad,
+            w: plot_w,
+            h: m.slot_height(m.top_pad, m.plot_h, m.show_x_axis, canvas_h),
+        };
+        let mut slot = slot_of(&tracks[0], 0, 0, rect);
+        slot.show_x_axis = m.show_x_axis;
+        slot.show_colorbar = colorbar;
         let (a, b) = resolve_compare_pair(config, tracks.len());
-        if let (Some(track_a), Some(track_b)) = (tracks.get(a), tracks.get(b)) {
-            slots[0].nyquist_hz = track_a.nyquist_hz.min(track_b.nyquist_hz);
+        if let (Some(ta), Some(tb)) = (tracks.get(a), tracks.get(b)) {
+            slot.nyquist_hz = ta.nyquist_hz.min(tb.nyquist_hz);
+        }
+        slots.push(slot);
+        return slots;
+    }
+
+    if compare
+        && config.compare_layout == CompareLayout::SideBySide
+        && canvas_w >= SIDE_BY_SIDE_MIN_W
+    {
+        let cols = 2usize;
+        let rows = tracks.len().div_ceil(cols);
+        let max_lanes = tracks
+            .iter()
+            .map(|t| t.lane_count.max(1))
+            .max()
+            .unwrap_or(1);
+        let m = solve_vertical_rows(canvas_h, rows * max_lanes, true);
+        let show_headers = m.header_h > 0.0;
+        let slot_stride = m.header_h + m.plot_h + m.row_gap;
+        let cell_h =
+            max_lanes as f32 * (m.header_h + m.plot_h) + (max_lanes - 1) as f32 * m.row_gap;
+        let col_w = ((plot_w - SIDE_BY_SIDE_GAP) / cols as f32).max(8.0);
+        for (index, track) in tracks.iter().enumerate() {
+            let (row, col) = (index / cols, index % cols);
+            let cell_x = plot_x + col as f32 * (col_w + SIDE_BY_SIDE_GAP);
+            let cell_y = m.top_pad + row as f32 * (cell_h + m.row_gap);
+            let lanes = track.lane_count.max(1);
+            let lane_plot_h =
+                ((cell_h - (lanes - 1) as f32 * m.row_gap) / lanes as f32 - m.header_h).max(1.0);
+            for lane in 0..lanes {
+                let lane_y = if lanes == max_lanes {
+                    m.top_pad + (row * max_lanes + lane) as f32 * slot_stride
+                } else {
+                    cell_y + lane as f32 * (m.header_h + lane_plot_h + m.row_gap)
+                };
+                let rect_y = lane_y + m.header_h;
+                let show_x_axis = m.show_x_axis && lane + 1 == lanes && row + 1 == rows;
+                let h = m.slot_height(
+                    rect_y,
+                    if lanes == max_lanes {
+                        m.plot_h
+                    } else {
+                        lane_plot_h
+                    },
+                    show_x_axis,
+                    canvas_h,
+                );
+                let mut slot = slot_of(
+                    track,
+                    index,
+                    lane,
+                    PlotRect {
+                        x: cell_x,
+                        y: rect_y,
+                        w: col_w,
+                        h,
+                    },
+                );
+                slot.header_y = if show_headers { lane_y } else { 0.0 };
+                (slot.label, slot.specs) =
+                    header_meta(track, lane, lanes, show_headers, false, true);
+                slot.show_x_axis = show_x_axis;
+                slot.show_colorbar = colorbar && index == 0 && lane == 0;
+                slots.push(slot);
+            }
         }
         return slots;
     }
 
-    if !compare {
-        let track = &tracks[0];
+    let total_rows: usize = tracks.iter().map(|t| t.lane_count.max(1)).sum();
+    let want_headers = compare || total_rows > 1;
+    let m = solve_vertical_rows(canvas_h, total_rows, want_headers);
+    let show_headers = m.header_h > 0.0;
+    let stride = m.header_h + m.plot_h + m.row_gap;
+    let mut row_index = 0usize;
+    for (index, track) in tracks.iter().enumerate() {
         let lanes = track.lane_count.max(1);
-        let row_h = ((canvas_h - ROW_GAP * (lanes as f32 - 1.0)) / lanes as f32).max(MIN_PLOT_H);
         for lane in 0..lanes {
-            let row_y = lane as f32 * (row_h + ROW_GAP);
-            let headed = lanes > 1;
-            let header_h = if headed { HEADER_H } else { 0.0 };
-            let show_x_axis = lane + 1 == lanes;
-            let x_axis_h = if show_x_axis { X_AXIS_H } else { 0.0 };
-            push_slot(
-                &mut slots,
+            let row_y = m.top_pad + row_index as f32 * stride;
+            let rect_y = row_y + m.header_h;
+            let show_x_axis = m.show_x_axis && row_index + 1 == total_rows;
+            let h = m.slot_height(rect_y, m.plot_h, show_x_axis, canvas_h);
+            let mut slot = slot_of(
                 track,
-                0,
+                index,
                 lane,
                 PlotRect {
                     x: plot_x,
-                    y: row_y + header_h,
+                    y: rect_y,
                     w: plot_w,
-                    h: (row_h - header_h - x_axis_h).max(4.0),
+                    h,
                 },
-                if headed { row_y } else { 0.0 },
-                if headed {
-                    track
-                        .lane_labels
-                        .get(lane)
-                        .copied()
-                        .unwrap_or("")
-                        .to_owned()
-                } else {
-                    String::new()
-                },
-                String::new(),
-                show_x_axis,
-                colorbar && lane == 0,
             );
-        }
-        return slots;
-    }
-
-    match config.compare_layout {
-        CompareLayout::SideBySide if canvas_w >= SIDE_BY_SIDE_MIN_W => {
-            let cols = 2usize;
-            let rows = tracks.len().div_ceil(cols);
-            let row_h = ((canvas_h - ROW_GAP * (rows as f32 - 1.0)) / rows as f32).max(MIN_PLOT_H);
-            let col_w = ((plot_w - ROW_GAP) / cols as f32).max(8.0);
-            for (index, track) in tracks.iter().enumerate() {
-                let row = index / cols;
-                let col = index % cols;
-                let cell_x = plot_x + col as f32 * (col_w + ROW_GAP);
-                let cell_y = row as f32 * (row_h + ROW_GAP);
-                let lanes = track.lane_count.max(1);
-                let lane_h = (row_h / lanes as f32).max(MIN_PLOT_H);
-                for lane in 0..lanes {
-                    let lane_y = cell_y + lane as f32 * lane_h;
-                    let last_lane = lane + 1 == lanes;
-                    let show_x_axis = last_lane && row + 1 == rows;
-                    let x_axis_h = if show_x_axis { X_AXIS_H } else { 0.0 };
-                    push_slot(
-                        &mut slots,
-                        track,
-                        index,
-                        lane,
-                        PlotRect {
-                            x: cell_x,
-                            y: lane_y + HEADER_H,
-                            w: col_w,
-                            h: (lane_h - HEADER_H - x_axis_h).max(4.0),
-                        },
-                        lane_y,
-                        label_for(track, lane, lanes),
-                        if lane == 0 {
-                            track.specs.clone()
-                        } else {
-                            String::new()
-                        },
-                        show_x_axis,
-                        colorbar && index == 0,
-                    );
-                }
-            }
-        }
-        _ => {
-            let total_rows: usize = tracks.iter().map(|track| track.lane_count.max(1)).sum();
-            let row_h = ((canvas_h - ROW_GAP * (total_rows as f32 - 1.0)) / total_rows as f32)
-                .max(MIN_PLOT_H);
-            let mut row_index = 0usize;
-            for (index, track) in tracks.iter().enumerate() {
-                let lanes = track.lane_count.max(1);
-                for lane in 0..lanes {
-                    let row_y = row_index as f32 * (row_h + ROW_GAP);
-                    let show_x_axis = row_index + 1 == total_rows;
-                    let x_axis_h = if show_x_axis { X_AXIS_H } else { 0.0 };
-                    push_slot(
-                        &mut slots,
-                        track,
-                        index,
-                        lane,
-                        PlotRect {
-                            x: plot_x,
-                            y: row_y + HEADER_H,
-                            w: plot_w,
-                            h: (row_h - HEADER_H - x_axis_h).max(4.0),
-                        },
-                        row_y,
-                        label_for(track, lane, lanes),
-                        if lane == 0 {
-                            track.specs.clone()
-                        } else {
-                            String::new()
-                        },
-                        show_x_axis,
-                        colorbar && row_index == 0,
-                    );
-                    row_index += 1;
-                }
-            }
+            slot.header_y = if show_headers { row_y } else { 0.0 };
+            (slot.label, slot.specs) =
+                header_meta(track, lane, lanes, show_headers, !compare, compare);
+            slot.show_x_axis = show_x_axis;
+            slot.show_colorbar = colorbar && row_index == 0;
+            slots.push(slot);
+            row_index += 1;
         }
     }
     slots
 }
 
+fn reveal_right_for_track(slot_rect: PlotRect, viewport: &ViewportState, reveal_frac: f32) -> f32 {
+    let reveal_screen = if reveal_frac >= 0.9999 {
+        1.0
+    } else {
+        viewport
+            .norm_to_screen(reveal_frac.clamp(0.0, 1.0), 0.5)
+            .0
+            .clamp(0.0, 1.0)
+    };
+    slot_rect.x + reveal_screen * slot_rect.w
+}
+
+fn clip_rect_right(rect: PlotRect, max_right: f32) -> PlotRect {
+    let right = rect.right().min(max_right);
+    PlotRect {
+        x: rect.x,
+        y: rect.y,
+        w: (right - rect.x).max(0.0),
+        h: rect.h,
+    }
+}
+
+fn label_font(rem_size: Pixels) -> Pixels {
+    metrics::FONT_SIZE_2XS.to_pixels(rem_size)
+}
+
 /// Paints one complete spectrogram frame.
-pub(crate) fn paint_spectrogram(painter: &mut PlotPainter<'_>, input: &RenderFrameInput<'_>) {
+pub(crate) fn paint_spectrogram(
+    painter: &mut PlotPainter<'_>,
+    input: &RenderFrameInput<'_>,
+    rem_size: Pixels,
+) {
     let (canvas_w, canvas_h) = painter.size();
     if canvas_w <= 0.0 || canvas_h <= 0.0 || input.tracks.is_empty() {
         return;
@@ -391,11 +501,14 @@ pub(crate) fn paint_spectrogram(painter: &mut PlotPainter<'_>, input: &RenderFra
     let (track_a, track_b) = resolve_compare_pair(input.config, input.tracks.len());
     let max_hz = input.max_hz.max(1.0);
 
+    let mut last_y_label_bottom: Vec<(i32, f32)> = Vec::new();
     for slot in &slots {
         let Some(track) = input.tracks.get(slot.track_index) else {
             continue;
         };
-        paint_header(painter, input, slot);
+        visit_header_labels(slot, |point, text, align| {
+            draw_axis_label(painter, input, point, text, align, rem_size);
+        });
         painter.fill_rect(slot.rect, input.overlay.bg);
         let image_rect = input.viewport.image_rect_for_plot(slot.rect);
         let mut painted = false;
@@ -415,107 +528,147 @@ pub(crate) fn paint_spectrogram(painter: &mut PlotPainter<'_>, input: &RenderFra
                 w: (slot.rect.right() - split_x).max(0.0),
                 h: slot.rect.h,
             };
-            if let Some(texture) = input.tracks.get(track_a).and_then(|t| t.textures.first()) {
-                painter.draw_image(left_clip, image_rect, Arc::clone(texture));
+            if let Some(track_a_info) = input.tracks.get(track_a)
+                && let Some(texture) = track_a_info.textures.first()
+            {
+                let max_right =
+                    reveal_right_for_track(slot.rect, input.viewport, track_a_info.reveal_frac);
+                let clip = clip_rect_right(left_clip, max_right);
+                if clip.w > 0.0 {
+                    painter.draw_image(clip, image_rect, Arc::clone(texture));
+                }
                 painted = true;
             }
-            if let Some(texture) = input.tracks.get(track_b).and_then(|t| t.textures.first()) {
-                painter.draw_image(right_clip, image_rect, Arc::clone(texture));
+            if let Some(track_b_info) = input.tracks.get(track_b)
+                && let Some(texture) = track_b_info.textures.first()
+            {
+                let max_right =
+                    reveal_right_for_track(slot.rect, input.viewport, track_b_info.reveal_frac);
+                let clip = clip_rect_right(right_clip, max_right);
+                if clip.w > 0.0 {
+                    painter.draw_image(clip, image_rect, Arc::clone(texture));
+                }
                 painted = true;
             }
         } else if diff {
             if let Some(texture) = input.diff_texture {
-                painter.draw_image(slot.rect, image_rect, Arc::clone(texture));
+                let reveal_a = input.tracks.get(track_a).map_or(1.0, |t| t.reveal_frac);
+                let reveal_b = input.tracks.get(track_b).map_or(1.0, |t| t.reveal_frac);
+                let max_right =
+                    reveal_right_for_track(slot.rect, input.viewport, reveal_a.min(reveal_b));
+                let clip = clip_rect_right(slot.rect, max_right);
+                if clip.w > 0.0 {
+                    painter.draw_image(clip, image_rect, Arc::clone(texture));
+                }
                 painted = true;
             }
         } else if let Some(texture) = track.textures.get(slot.lane_index) {
-            painter.draw_image(slot.rect, image_rect, Arc::clone(texture));
+            let max_right = reveal_right_for_track(slot.rect, input.viewport, track.reveal_frac);
+            let clip = clip_rect_right(slot.rect, max_right);
+            if clip.w > 0.0 {
+                painter.draw_image(clip, image_rect, Arc::clone(texture));
+            }
             painted = true;
         }
 
         draw_grid(painter, input, slot);
         draw_frequency_guides(painter, input, slot, max_hz);
         painter.stroke_rect(slot.rect, 1.0, input.overlay.plot_border);
-        draw_axes(painter, input, slot);
+        let col_key = slot.rect.x.round() as i32;
+        let prev_bottom = last_y_label_bottom
+            .iter()
+            .find(|&&(k, _)| k == col_key)
+            .map(|&(_, y)| y);
+        if let Some(next_bottom) = draw_axes(painter, input, slot, prev_bottom, rem_size) {
+            last_y_label_bottom.retain(|&(k, _)| k != col_key);
+            last_y_label_bottom.push((col_key, next_bottom));
+        }
         if slot.show_colorbar {
-            draw_colorbar(painter, input, canvas_w, canvas_h);
+            draw_colorbar(painter, input, &slots, canvas_w, canvas_h);
         }
         draw_crosshair(painter, input, slot);
         draw_playhead(painter, input, slot);
         if !painted && let Some(status) = track.status.as_deref() {
-            painter.draw_text(
-                PlotPoint {
-                    x: slot.rect.x + slot.rect.w * 0.5,
-                    y: slot.rect.y + slot.rect.h * 0.5,
-                },
+            let center = PlotPoint {
+                x: slot.rect.x + slot.rect.w * 0.5,
+                y: slot.rect.y + slot.rect.h * 0.5,
+            };
+            draw_axis_label(
+                painter,
+                input,
+                center,
                 status,
-                metrics::FONT_SIZE_2XS,
-                input.overlay.axis_label,
                 PlotTextAlign::Center,
+                rem_size,
             );
         }
         if wipe {
-            draw_wipe_overlay(painter, input, slot, split_x_of(input, slot));
+            let split_x =
+                (slot.rect.x + input.wipe_pos * slot.rect.w).clamp(slot.rect.x, slot.rect.right());
+            draw_wipe_overlay(painter, input, slot, split_x, rem_size);
         }
     }
 }
 
-fn split_x_of(input: &RenderFrameInput<'_>, slot: &PlotSlotLayout) -> f32 {
-    (slot.rect.x + input.wipe_pos * slot.rect.w).clamp(slot.rect.x, slot.rect.right())
-}
-
-fn paint_header(
-    painter: &mut PlotPainter<'_>,
-    input: &RenderFrameInput<'_>,
+fn visit_header_labels(
     slot: &PlotSlotLayout,
+    mut emit: impl FnMut(PlotPoint, &str, PlotTextAlign),
 ) {
-    if slot.header_y <= 0.0 || slot.label.is_empty() {
+    if slot.label.is_empty() {
         return;
     }
     let y = slot.header_y + 1.0;
-    painter.draw_text(
+    emit(
         PlotPoint { x: slot.rect.x, y },
         &slot.label,
-        metrics::FONT_SIZE_2XS,
-        input.overlay.axis_label,
         PlotTextAlign::Left,
     );
     if !slot.specs.is_empty() && slot.rect.w >= COMPACT_HEADER_W {
-        painter.draw_text(
+        emit(
             PlotPoint {
                 x: slot.rect.right(),
                 y,
             },
             &slot.specs,
-            metrics::FONT_SIZE_2XS,
-            input.overlay.axis_label,
             PlotTextAlign::Right,
         );
     }
+}
+
+fn draw_axis_label(
+    painter: &mut PlotPainter<'_>,
+    input: &RenderFrameInput<'_>,
+    point: PlotPoint,
+    text: &str,
+    align: PlotTextAlign,
+    rem_size: Pixels,
+) {
+    painter.draw_text(
+        point,
+        text,
+        label_font(rem_size),
+        input.overlay.axis_label,
+        align,
+    );
 }
 
 fn draw_grid(painter: &mut PlotPainter<'_>, input: &RenderFrameInput<'_>, slot: &PlotSlotLayout) {
     if !input.config.show_grid {
         return;
     }
+    let pt = |x, y| PlotPoint { x, y };
     for fraction in [0.25, 0.5, 0.75] {
         let x = slot.rect.x + fraction * slot.rect.w;
         painter.stroke_line(
-            PlotPoint { x, y: slot.rect.y },
-            PlotPoint {
-                x,
-                y: slot.rect.bottom(),
-            },
+            pt(x, slot.rect.y),
+            pt(x, slot.rect.bottom()),
             1.0,
             input.overlay.grid,
         );
         let y = slot.rect.bottom() - fraction * slot.rect.h;
         painter.stroke_line(
-            PlotPoint { x: slot.rect.x, y },
-            PlotPoint {
-                x: slot.rect.right(),
-                y,
-            },
+            pt(slot.rect.x, y),
+            pt(slot.rect.right(), y),
             1.0,
             input.overlay.grid,
         );
@@ -572,40 +725,66 @@ fn draw_frequency_line(
     );
 }
 
-fn draw_axes(painter: &mut PlotPainter<'_>, input: &RenderFrameInput<'_>, slot: &PlotSlotLayout) {
-    let narrow = slot.rect.w < NARROW_COLORBAR_HIDE_W;
-    let fractions: &[f32] = if narrow {
+fn y_axis_fractions(slot_h: f32, narrow: bool) -> &'static [f32] {
+    if slot_h < 12.0 {
+        &[1.0]
+    } else if slot_h < 24.0 {
+        &[1.0, 0.0]
+    } else if narrow || slot_h < 48.0 {
+        &[1.0, 0.5, 0.0]
+    } else {
+        &[1.0, 0.75, 0.5, 0.25, 0.0]
+    }
+}
+
+fn x_axis_fractions(slot_w: f32) -> &'static [f32] {
+    if slot_w < 56.0 {
+        &[0.0]
+    } else if slot_w < 100.0 {
+        &[0.0, 1.0]
+    } else if slot_w < NARROW_COLORBAR_HIDE_W {
         &[0.0, 0.5, 1.0]
     } else {
         &[0.0, 0.25, 0.5, 0.75, 1.0]
-    };
-    for fraction in fractions {
+    }
+}
+
+fn visit_y_axis_labels(
+    slot: &PlotSlotLayout,
+    input: &RenderFrameInput<'_>,
+    prev_bottom_y: Option<f32>,
+    mut emit: impl FnMut(PlotPoint, &str, PlotTextAlign),
+) -> Option<f32> {
+    let narrow = slot.rect.w < NARROW_COLORBAR_HIDE_W;
+    let mut last_bottom = prev_bottom_y;
+    for fraction in y_axis_fractions(slot.rect.h, narrow) {
+        let y = slot.rect.bottom() - fraction * slot.rect.h - 5.0;
+        if let Some(prev) = last_bottom
+            && y < prev
+        {
+            continue;
+        }
         let (_, y_frac) = input.viewport.screen_to_norm(0.5, *fraction);
         let hz =
             SpectrogramData::y_frac_to_hz(y_frac, input.max_hz.max(1.0), input.config.freq_scale);
-        painter.draw_text(
+        emit(
             PlotPoint {
                 x: slot.rect.x - 4.0,
-                y: slot.rect.bottom() - fraction * slot.rect.h - 5.0,
+                y,
             },
             &format_hz_axis(hz),
-            metrics::FONT_SIZE_2XS,
-            input.overlay.axis_label,
             PlotTextAlign::Right,
         );
+        last_bottom = Some(y + TEXT_LINE_H);
     }
-    painter.stroke_line(
-        PlotPoint {
-            x: slot.rect.x,
-            y: slot.rect.bottom(),
-        },
-        PlotPoint {
-            x: slot.rect.right(),
-            y: slot.rect.bottom(),
-        },
-        1.0,
-        input.overlay.plot_border,
-    );
+    last_bottom
+}
+
+fn visit_x_axis_labels(
+    slot: &PlotSlotLayout,
+    input: &RenderFrameInput<'_>,
+    mut emit: impl FnMut(PlotPoint, &str, PlotTextAlign),
+) {
     let normalized_percent =
         input.tracks.len() >= 2 && input.config.time_align == SpectrogramTimeAlign::Normalized;
     let aligned = if input.aligned_duration > 0.0 {
@@ -616,7 +795,7 @@ fn draw_axes(painter: &mut PlotPainter<'_>, input: &RenderFrameInput<'_>, slot: 
     if !slot.show_x_axis || (!normalized_percent && aligned <= 0.0) {
         return;
     }
-    for fraction in fractions {
+    for fraction in x_axis_fractions(slot.rect.w) {
         let (time_norm, _) = input.viewport.screen_to_norm(*fraction, 0.5);
         let time_norm = time_norm.clamp(0.0, 1.0);
         let label = if normalized_percent {
@@ -632,65 +811,81 @@ fn draw_axes(painter: &mut PlotPainter<'_>, input: &RenderFrameInput<'_>, slot: 
         } else {
             PlotTextAlign::Center
         };
-        painter.draw_text(
+        emit(
             PlotPoint {
                 x: slot.rect.x + fraction * slot.rect.w,
-                y: slot.rect.bottom() + 2.0,
+                y: slot.rect.bottom() + 4.0,
             },
             &label,
-            metrics::FONT_SIZE_2XS,
-            input.overlay.axis_label,
             align,
         );
+    }
+}
+
+fn draw_axes(
+    painter: &mut PlotPainter<'_>,
+    input: &RenderFrameInput<'_>,
+    slot: &PlotSlotLayout,
+    prev_y_bottom: Option<f32>,
+    rem_size: Pixels,
+) -> Option<f32> {
+    let next_y_bottom = visit_y_axis_labels(slot, input, prev_y_bottom, |point, text, align| {
+        draw_axis_label(painter, input, point, text, align, rem_size);
+    });
+    painter.stroke_line(
+        PlotPoint {
+            x: slot.rect.x,
+            y: slot.rect.bottom(),
+        },
+        PlotPoint {
+            x: slot.rect.right(),
+            y: slot.rect.bottom(),
+        },
+        1.0,
+        input.overlay.plot_border,
+    );
+    visit_x_axis_labels(slot, input, |point, text, align| {
+        draw_axis_label(painter, input, point, text, align, rem_size);
+    });
+    next_y_bottom
+}
+
+fn colorbar_rect(slots: &[PlotSlotLayout], canvas_w: f32, canvas_h: f32) -> PlotRect {
+    let bar_top = slots
+        .iter()
+        .map(|slot| slot.rect.y)
+        .fold(f32::INFINITY, f32::min);
+    let bar_bottom = slots
+        .iter()
+        .map(|slot| slot.rect.bottom())
+        .fold(f32::NEG_INFINITY, f32::max);
+    let (y, bottom) = if bar_top.is_finite() && bar_bottom.is_finite() {
+        (bar_top, bar_bottom)
+    } else {
+        (TOP_PAD, (canvas_h - X_AXIS_H).max(TOP_PAD + 4.0))
+    };
+    let h = (bottom - y).max(1.0).min((canvas_h - y).max(1.0));
+    PlotRect {
+        x: canvas_w - RIGHT_PAD - COLORBAR_W,
+        y,
+        w: COLORBAR_W,
+        h,
     }
 }
 
 fn draw_colorbar(
     painter: &mut PlotPainter<'_>,
     input: &RenderFrameInput<'_>,
+    slots: &[PlotSlotLayout],
     canvas_w: f32,
     canvas_h: f32,
 ) {
     let Some(texture) = input.colorbar else {
         return;
     };
-    let bar = PlotRect {
-        x: canvas_w - RIGHT_PAD - COLORBAR_W,
-        y: 0.0,
-        w: COLORBAR_W,
-        h: (canvas_h - X_AXIS_H).max(MIN_PLOT_H),
-    };
+    let bar = colorbar_rect(slots, canvas_w, canvas_h);
     painter.draw_image(bar, bar, Arc::clone(texture));
     painter.stroke_rect(bar, 1.0, input.overlay.plot_border);
-    let diff = matches!(input.config.compare_layout, CompareLayout::Diff);
-    let labels: [(f32, String); 3] = if diff {
-        [
-            (1.0, "+60".to_owned()),
-            (0.5, "0".to_owned()),
-            (0.0, "-60".to_owned()),
-        ]
-    } else {
-        [
-            (1.0, format!("{}", input.config.ceiling_db)),
-            (0.0, format!("{}", input.config.floor_db)),
-            (0.5, String::new()),
-        ]
-    };
-    for (fraction, text) in labels {
-        if text.is_empty() {
-            continue;
-        }
-        painter.draw_text(
-            PlotPoint {
-                x: bar.x - 2.0,
-                y: bar.bottom() - fraction * bar.h - 5.0,
-            },
-            &text,
-            metrics::FONT_SIZE_2XS,
-            input.overlay.axis_label,
-            PlotTextAlign::Right,
-        );
-    }
 }
 
 fn draw_playhead(
@@ -766,23 +961,18 @@ fn draw_crosshair(
     }
     let x = slot.rect.x + screen_x * slot.rect.w;
     let y = slot.rect.bottom() - screen_y * slot.rect.h;
+    let pt = |x, y| PlotPoint { x, y };
     painter.stroke_dashed_line(
-        PlotPoint { x, y: slot.rect.y },
-        PlotPoint {
-            x,
-            y: slot.rect.bottom(),
-        },
+        pt(x, slot.rect.y),
+        pt(x, slot.rect.bottom()),
         1.0,
         CROSSHAIR_DASH,
         CROSSHAIR_DASH,
         input.overlay.crosshair,
     );
     painter.stroke_dashed_line(
-        PlotPoint { x: slot.rect.x, y },
-        PlotPoint {
-            x: slot.rect.right(),
-            y,
-        },
+        pt(slot.rect.x, y),
+        pt(slot.rect.right(), y),
         1.0,
         CROSSHAIR_DASH,
         CROSSHAIR_DASH,
@@ -795,6 +985,7 @@ fn draw_wipe_overlay(
     input: &RenderFrameInput<'_>,
     slot: &PlotSlotLayout,
     split_x: f32,
+    rem_size: Pixels,
 ) {
     painter.stroke_line(
         PlotPoint {
@@ -827,7 +1018,7 @@ fn draw_wipe_overlay(
                 y: slot.rect.y + 3.0,
             },
             label,
-            metrics::FONT_SIZE_2XS,
+            label_font(rem_size),
             input.overlay.badge_fg,
             PlotTextAlign::Center,
         );
@@ -897,115 +1088,6 @@ fn format_hz_axis(hz: f32) -> String {
     }
 }
 
-/// One decoded (or decoding) track inside the tab.
-pub(crate) struct TrackSlot {
-    pub(crate) track_id: i64,
-    pub(crate) title: String,
-    pub(crate) row: Option<TrackRow>,
-    pub(crate) progress: f32,
-    pub(crate) cancel: DecodeCancelToken,
-    pub(crate) data: Option<Arc<SpectrogramData>>,
-    pub(crate) error: Option<String>,
-    pub(crate) textures: Vec<Arc<RenderImage>>,
-}
-
-impl TrackSlot {
-    pub(crate) fn new(track_id: i64, title: String) -> Self {
-        Self {
-            track_id,
-            title,
-            row: None,
-            progress: 0.0,
-            cancel: DecodeCancelToken::new(),
-            data: None,
-            error: None,
-            textures: Vec::new(),
-        }
-    }
-
-    pub(crate) fn display_title(&self, host: &PluginHost, cx: &App) -> String {
-        if let Some(title) = self
-            .row
-            .as_ref()
-            .and_then(|row| row.title.as_deref())
-            .filter(|title| !title.is_empty())
-        {
-            return title.to_owned();
-        }
-        if let Some(name) = self
-            .row
-            .as_ref()
-            .and_then(|row| std::path::Path::new(&row.path).file_stem())
-            .and_then(|name| name.to_str())
-        {
-            return name.to_owned();
-        }
-        if !self.title.is_empty() {
-            return self.title.clone();
-        }
-        host.t("spectrogram.untitled", cx)
-    }
-
-    pub(crate) fn specs(&self, show_diagnostics: bool, host: &PluginHost, cx: &App) -> String {
-        let Some(row) = &self.row else {
-            return String::new();
-        };
-        let mut parts = Vec::new();
-        let mut codec = if row.codec.is_empty() {
-            row.container.to_uppercase()
-        } else {
-            row.codec.to_uppercase()
-        };
-        if let (Some(depth), Some(rate)) = (row.bit_depth, row.sample_rate) {
-            codec = format!("{codec} {depth}/{}", format_khz(rate));
-        } else if let Some(rate) = row.sample_rate {
-            codec = format!("{codec} {}", format_khz(rate));
-        }
-        if !codec.is_empty() {
-            parts.push(codec);
-        }
-        if let Some(bitrate) = row.bitrate.filter(|value| *value > 0) {
-            parts.push(format!("{}k", bitrate / 1000));
-        }
-        if show_diagnostics && let Some(data) = &self.data {
-            if let Some(cutoff) = data.stats().measured_cutoff_hz {
-                parts.push(host.t_args(
-                    "spectrogram.header.cutoff",
-                    &[("khz", &format!("{:.1}", cutoff / 1000.0))],
-                    cx,
-                ));
-            }
-            let clips = data.stats().clipped_samples;
-            if clips > 0 {
-                parts.push(host.t_args(
-                    "spectrogram.header.clips",
-                    &[("count", &clips.to_string())],
-                    cx,
-                ));
-            }
-        }
-        let duration = self
-            .data
-            .as_ref()
-            .map_or(row.duration_ms as f64 / 1000.0, |data| {
-                data.stats().duration_secs
-            });
-        if duration > 0.0 {
-            parts.push(format_clock(duration));
-        }
-        parts.join(" · ")
-    }
-}
-
-fn format_khz(rate: i64) -> String {
-    let khz = rate.max(0) as f64 / 1000.0;
-    if (khz.fract()).abs() < 0.05 {
-        format!("{khz:.0}")
-    } else {
-        format!("{khz:.1}")
-    }
-}
-
 pub(crate) fn format_probe_hz(hz: f32) -> String {
     if !hz.is_finite() || hz < 0.0 {
         return "0 Hz".to_owned();
@@ -1039,6 +1121,7 @@ mod tests {
             nyquist_hz: 24_000.0,
             duration_sec: 10.0,
             textures: Vec::new(),
+            reveal_frac: 1.0,
             status: None,
         }
     }
@@ -1053,6 +1136,7 @@ mod tests {
         let wide = compute_layout(800.0, 600.0, &tracks, &config);
         assert_eq!(wide.len(), 2);
         assert!(wide[0].rect.x < wide[1].rect.x);
+        assert!((wide[1].rect.x - wide[0].rect.right() - SIDE_BY_SIDE_GAP).abs() <= 0.01);
         let narrow = compute_layout(400.0, 600.0, &tracks, &config);
         assert_eq!(narrow.len(), 2);
         assert_eq!(narrow[0].rect.x, narrow[1].rect.x);
@@ -1080,6 +1164,11 @@ mod tests {
         let wide = compute_layout(800.0, 400.0, &tracks, &config);
         assert_eq!(wide.len(), 1);
         assert!(wide[0].show_colorbar);
+        assert!((COLORBAR_GAP - 8.0).abs() <= 0.01);
+        assert!((wide[0].rect.w - (800.0 - AXIS_LEFT_WIDE - 26.0)).abs() <= 0.01);
+        let bar = colorbar_rect(&wide, 800.0, 400.0);
+        assert!((bar.x - wide[0].rect.right() - 8.0).abs() <= 0.01);
+        assert!((bar.w - COLORBAR_W).abs() <= 0.01);
         let narrow = compute_layout(220.0, 400.0, &tracks, &config);
         assert_eq!(narrow.len(), 1);
         assert!(!narrow[0].show_colorbar);
@@ -1091,5 +1180,315 @@ mod tests {
         assert_eq!(format_clock(65.4), "1:05");
         assert_eq!(format_clock(-4.0), "0:00");
         assert_eq!(format_clock(f64::NAN), "0:00");
+    }
+
+    const TEST_CHAR_W: f32 = 7.0;
+    const TEST_LINE_H: f32 = 10.0;
+
+    #[derive(Debug, Clone)]
+    struct LabelBox {
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        #[expect(dead_code, reason = "printed in Debug failure diagnostics")]
+        text: String,
+    }
+
+    impl LabelBox {
+        fn from_draw(point: PlotPoint, text: &str, align: PlotTextAlign) -> Self {
+            let w = text.chars().count() as f32 * TEST_CHAR_W;
+            let x0 = match align {
+                PlotTextAlign::Left => point.x,
+                PlotTextAlign::Center => point.x - w * 0.5,
+                PlotTextAlign::Right => point.x - w,
+            };
+            Self {
+                x0,
+                y0: point.y,
+                x1: x0 + w,
+                y1: point.y + TEST_LINE_H,
+                text: text.to_owned(),
+            }
+        }
+
+        fn overlaps(&self, other: &Self) -> bool {
+            self.x0 < other.x1 && self.x1 > other.x0 && self.y0 < other.y1 && self.y1 > other.y0
+        }
+    }
+
+    fn test_overlay() -> SpectrogramOverlayPalette {
+        rv_ui_kit::theme::MonoTheme::resolve(
+            rv_core::ColorThemeId::StudioStone,
+            rv_core::ThemePreference::Dark,
+            false,
+        )
+        .spectrogram_overlay(false)
+    }
+
+    fn assert_layout_and_labels_in_bounds(
+        label: &str,
+        canvas_w: f32,
+        canvas_h: f32,
+        tracks: &[RenderTrackInfo],
+        config: &SpectrogramConfig,
+        max_hz: f32,
+        expect_row0_header: bool,
+    ) {
+        let slots = compute_layout(canvas_w, canvas_h, tracks, config);
+        assert!(!slots.is_empty(), "{label}: slots empty");
+        let overlay = test_overlay();
+        let viewport = ViewportState::default();
+        let aligned_duration = tracks
+            .iter()
+            .map(|t| t.duration_sec)
+            .fold(0.0_f64, f64::max);
+        let input = RenderFrameInput {
+            tracks,
+            config,
+            viewport: &viewport,
+            wipe_pos: 0.5,
+            overlay: &overlay,
+            max_hz,
+            aligned_duration,
+            playing: None,
+            hover: None,
+            colorbar: None,
+            diff_texture: None,
+        };
+
+        let mut headers_row0 = Vec::new();
+        let mut x_axis_boxes = Vec::new();
+        let mut y_axis_boxes: Vec<(i32, LabelBox)> = Vec::new();
+        let mut last_y_bottom: Vec<(i32, f32)> = Vec::new();
+        for (idx, slot) in slots.iter().enumerate() {
+            assert!(
+                slot.rect.x >= 0.0 && slot.rect.right() <= canvas_w + 0.01,
+                "{label} slot[{idx}] x out of 0..={canvas_w}: {:?}",
+                slot.rect
+            );
+            assert!(
+                slot.rect.y >= 0.0 && slot.rect.h >= 1.0,
+                "{label} slot[{idx}] invalid y/h: {:?}",
+                slot.rect
+            );
+            let reserved_bottom = if slot.show_x_axis { X_AXIS_H } else { 0.0 };
+            assert!(
+                slot.rect.bottom() + reserved_bottom <= canvas_h + 0.01,
+                "{label} slot[{idx}] bottom {:.2} + x_axis {:.2} > canvas_h {:.2}",
+                slot.rect.bottom(),
+                reserved_bottom,
+                canvas_h
+            );
+
+            visit_header_labels(slot, |pt, text, align| {
+                let b = LabelBox::from_draw(pt, text, align);
+                assert!(
+                    b.x0 >= -0.01
+                        && b.x1 <= canvas_w + 0.01
+                        && b.y0 >= 0.0
+                        && b.y1 <= canvas_h + 0.01,
+                    "{label} slot[{idx}] header {b:?} out of {canvas_w}x{canvas_h}"
+                );
+                if idx == 0 {
+                    headers_row0.push(b);
+                }
+            });
+            let col_key = slot.rect.x.round() as i32;
+            let prev_bottom = last_y_bottom
+                .iter()
+                .find(|(k, _)| *k == col_key)
+                .map(|(_, y)| *y);
+            let prev_slot_right_in_row = slots
+                .iter()
+                .filter(|other| {
+                    other.rect.right() <= slot.rect.x
+                        && other.rect.y < slot.rect.bottom()
+                        && other.rect.bottom() > slot.rect.y
+                })
+                .map(|other| other.rect.right())
+                .fold(0.0_f32, f32::max);
+            let next_bottom = visit_y_axis_labels(slot, &input, prev_bottom, |pt, text, align| {
+                let b = LabelBox::from_draw(pt, text, align);
+                assert!(
+                    b.x0 >= prev_slot_right_in_row
+                        && b.x1 <= slot.rect.x
+                        && b.y0 >= 0.0
+                        && b.y1 <= canvas_h + 0.01,
+                    "{label} slot[{idx}] y-axis {b:?} out of bounds (min_x={prev_slot_right_in_row}) for slot {:?} in {canvas_w}x{canvas_h}",
+                    slot.rect
+                );
+                y_axis_boxes.push((col_key, b));
+            });
+            if let Some(next_bottom) = next_bottom {
+                if let Some(entry) = last_y_bottom.iter_mut().find(|(k, _)| *k == col_key) {
+                    entry.1 = next_bottom;
+                } else {
+                    last_y_bottom.push((col_key, next_bottom));
+                }
+            }
+            visit_x_axis_labels(slot, &input, |pt, text, align| {
+                let b = LabelBox::from_draw(pt, text, align);
+                assert!(
+                    b.x0 >= 0.0
+                        && b.x1 <= canvas_w + 0.01
+                        && b.y0 >= slot.rect.bottom()
+                        && b.y1 <= canvas_h + 0.01,
+                    "{label} slot[{idx}] x-axis {b:?} out of bounds for slot {:?} in {canvas_w}x{canvas_h}",
+                    slot.rect
+                );
+                x_axis_boxes.push(b);
+            });
+        }
+        for i in 0..y_axis_boxes.len() {
+            for j in (i + 1)..y_axis_boxes.len() {
+                if y_axis_boxes[i].0 == y_axis_boxes[j].0 {
+                    assert!(
+                        !y_axis_boxes[i].1.overlaps(&y_axis_boxes[j].1),
+                        "{label}: overlapping y-axis labels {:?} and {:?}",
+                        y_axis_boxes[i].1,
+                        y_axis_boxes[j].1
+                    );
+                }
+            }
+        }
+        for i in 0..x_axis_boxes.len() {
+            for j in (i + 1)..x_axis_boxes.len() {
+                assert!(
+                    !x_axis_boxes[i].overlaps(&x_axis_boxes[j]),
+                    "{label}: overlapping x-axis labels {:?} and {:?}",
+                    x_axis_boxes[i],
+                    x_axis_boxes[j]
+                );
+            }
+        }
+
+        if expect_row0_header {
+            assert!(
+                !headers_row0.is_empty(),
+                "{label}: row 0 header must paint when headed"
+            );
+        }
+
+        if slots.iter().any(|s| s.show_colorbar) {
+            let bar = colorbar_rect(&slots, canvas_w, canvas_h);
+            assert!(
+                bar.y >= TOP_PAD - 0.01
+                    && bar.bottom() <= canvas_h - X_AXIS_H + 0.01
+                    && bar.x >= 0.0
+                    && bar.right() <= canvas_w + 0.01,
+                "{label} colorbar rect {bar:?} out of {canvas_w}x{canvas_h}"
+            );
+            let max_plot_right = slots
+                .iter()
+                .map(|s| s.rect.right())
+                .fold(f32::NEG_INFINITY, f32::max);
+            assert!(
+                (bar.x - max_plot_right - COLORBAR_GAP).abs() <= 0.01,
+                "{label} colorbar gap expected {COLORBAR_GAP}, got {}",
+                bar.x - max_plot_right
+            );
+            assert!(
+                (canvas_w - bar.right() - RIGHT_PAD).abs() <= 0.01,
+                "{label} colorbar right pad expected {RIGHT_PAD}, got {}",
+                canvas_w - bar.right()
+            );
+            assert!(
+                (bar.w - COLORBAR_W).abs() <= 0.01,
+                "{label} colorbar width expected {COLORBAR_W}, got {}",
+                bar.w
+            );
+        }
+    }
+
+    #[test]
+    fn single_wipe_and_diff_keep_all_labels_and_colorbar_within_bounds() {
+        let one = vec![track(1, 1)];
+        let two = vec![track(1, 1), track(2, 1)];
+        let single_cfg = SpectrogramConfig {
+            floor_db: -140,
+            ..SpectrogramConfig::default()
+        };
+        assert_layout_and_labels_in_bounds(
+            "single-wide",
+            600.0,
+            180.0,
+            &one,
+            &single_cfg,
+            22_050.0,
+            false,
+        );
+        assert_layout_and_labels_in_bounds(
+            "single-narrow-192k",
+            220.0,
+            148.0,
+            &one,
+            &single_cfg,
+            192_000.0,
+            false,
+        );
+        for (name, layout) in [("wipe", CompareLayout::Wipe), ("diff", CompareLayout::Diff)] {
+            let cfg = SpectrogramConfig {
+                compare_layout: layout,
+                floor_db: -120,
+                ..SpectrogramConfig::default()
+            };
+            assert_layout_and_labels_in_bounds(name, 640.0, 220.0, &two, &cfg, 48_000.0, false);
+        }
+    }
+
+    #[test]
+    fn split_channels_stack_and_side_by_side_paint_row_zero_header_and_fit_tight_docks() {
+        let split_cfg = SpectrogramConfig::default();
+        assert_layout_and_labels_in_bounds(
+            "split-channels",
+            600.0,
+            240.0,
+            &[track(1, 2)],
+            &split_cfg,
+            24_000.0,
+            true,
+        );
+
+        let side_cfg = SpectrogramConfig {
+            compare_layout: CompareLayout::SideBySide,
+            ..SpectrogramConfig::default()
+        };
+        assert_layout_and_labels_in_bounds(
+            "side-by-side",
+            720.0,
+            260.0,
+            &[track(1, 1), track(2, 1)],
+            &side_cfg,
+            48_000.0,
+            true,
+        );
+        assert_layout_and_labels_in_bounds(
+            "side-by-side-min-w-stereo",
+            480.0,
+            220.0,
+            &[track(1, 2), track(2, 2)],
+            &side_cfg,
+            96_000.0,
+            true,
+        );
+
+        let stack_cfg = SpectrogramConfig {
+            compare_layout: CompareLayout::Stack,
+            ..SpectrogramConfig::default()
+        };
+        // Stack up to 6 stereo tracks (12 rows) in 148 px dock height.
+        for count in 2..=6 {
+            let stereo_tracks: Vec<_> = (1..=count).map(|id| track(id, 2)).collect();
+            assert_layout_and_labels_in_bounds(
+                &format!("stack-{count}-stereo-148"),
+                720.0,
+                148.0,
+                &stereo_tracks,
+                &stack_cfg,
+                48_000.0,
+                count <= 4,
+            );
+        }
     }
 }

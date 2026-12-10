@@ -18,7 +18,6 @@
   "oscilloscope.config.trigger": "Déclenchement",
   "oscilloscope.config.verticalGain": "Gain vertical",
   "oscilloscope.config.viewMode": "Affichage",
-  "oscilloscope.idle": "En attente de lecture…",
   "oscilloscope.name": "Oscilloscope",
   "oscilloscope.palette.classic": "Classique",
   "oscilloscope.palette.darkScope": "Écran sombre",
@@ -36,5 +35,7 @@
   "oscilloscope.view.xy": "X-Y",
   "oscilloscope.width.medium": "Moyenne",
   "oscilloscope.width.thick": "Épaisse",
-  "oscilloscope.width.thin": "Fine"
+  "oscilloscope.width.thin": "Fine",
+  "oscilloscope.config.sectionDisplay": "Forme d’onde",
+  "oscilloscope.config.sectionCapture": "Capture et déclenchement"
 }

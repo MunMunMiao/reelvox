@@ -5,7 +5,7 @@ use super::*;
 use rv_ui_kit::theme::metrics;
 
 /// Fixed height of every virtualized batch-preview row (`uniform_list` requires uniform rows).
-const PREVIEW_ROW_H: gpui_kit::Pixels = metrics::CONTROL_H_LG;
+const PREVIEW_ROW_H: gpui_kit::Rems = metrics::CONTROL_H_LG;
 
 impl BatchView {
     pub(super) fn render_preview(
@@ -30,11 +30,10 @@ impl BatchView {
                 })
                 .child({
                     let only_label = self.host.t("properties.batch.onlyChanged", cx);
-                    Checkbox::new(SharedString::from(format!("multi-only-changed-{tab_id}")))
+                    MonoCheckbox::new(SharedString::from(format!("multi-only-changed-{tab_id}")))
                         .xsmall()
                         .checked(only)
                         .accessibility_label(only_label.clone())
-                        .cursor_pointer()
                         .child(observed_text(only_label))
                         .on_change(move |_, _w, cx| {
                             pane.update(cx, |this, cx| {
@@ -152,6 +151,7 @@ impl BatchView {
                 let row_count = self.filtered_preview.len();
                 let pane = cx.entity();
                 let row_tab_id = tab_id.to_owned();
+                let row_h = PREVIEW_ROW_H.to_pixels(metrics::app_rem_size(cx));
                 column = column.child(preview_table(
                     format!("multi-preview-table-{tab_id}"),
                     self.host.t("properties.batch.previewHeading", cx),
@@ -160,7 +160,7 @@ impl BatchView {
                         self.host.t("properties.batch.previewHeading", cx),
                     ],
                     row_count,
-                    PREVIEW_ROW_H,
+                    row_h,
                     &self.preview_scroll,
                     move |range, _window, cx| {
                         let this = pane.read(cx);

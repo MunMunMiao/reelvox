@@ -22,7 +22,7 @@ use rv_ui_kit::format::{format_bytes, format_bytes_u64};
 
 /// Width of the default-volume slider.
 const VOLUME_SLIDER_W: gpui_kit::Pixels = px(196.);
-const VOLUME_READOUT_W: gpui_kit::Pixels = px(36.);
+const VOLUME_READOUT_W: gpui_kit::Rems = gpui_kit::rems(36. / rv_core::REM_BASE_PX);
 
 /// Playback controls owned by the dialog.
 pub(super) struct PlaybackPane {

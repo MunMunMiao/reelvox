@@ -15,6 +15,25 @@ pub struct ApplicationMenuState<'a> {
     pub visible_columns: Option<&'a [ColumnId]>,
     pub platform: SupportedPlatform,
     pub is_dev: bool,
+    pub editing_layout: bool,
+    pub library_mounted: bool,
+    pub welcome_active: bool,
+}
+
+impl Default for ApplicationMenuState<'_> {
+    fn default() -> Self {
+        Self {
+            locale: Locale::EnUs,
+            theme: ThemePreference::System,
+            playback_mode: PlaybackMode::Sequential,
+            visible_columns: None,
+            platform: rv_core::current_platform(),
+            is_dev: false,
+            editing_layout: false,
+            library_mounted: true,
+            welcome_active: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +64,7 @@ pub enum MenuTemplateEntry {
         action: MenuAction,
         label: &'static str,
         accelerator: Option<&'static str>,
+        enabled: bool,
     },
     Radio {
         action: MenuAction,
@@ -54,6 +74,7 @@ pub enum MenuTemplateEntry {
     Checkbox {
         action: MenuAction,
         label: &'static str,
+        accelerator: Option<&'static str>,
         checked: bool,
         enabled: bool,
     },
@@ -68,7 +89,7 @@ pub enum MenuTemplateEntry {
     },
 }
 
-const COLUMN_MENU_ITEMS: [(ColumnId, MenuAction); 17] = [
+const COLUMN_MENU_ITEMS: [(ColumnId, MenuAction); 16] = [
     (ColumnId::Title, MenuAction::ViewColumnToggleTitle),
     (ColumnId::Artist, MenuAction::ViewColumnToggleArtist),
     (ColumnId::Album, MenuAction::ViewColumnToggleAlbum),
@@ -81,7 +102,6 @@ const COLUMN_MENU_ITEMS: [(ColumnId, MenuAction); 17] = [
     (ColumnId::DiscNo, MenuAction::ViewColumnToggleDiscNo),
     (ColumnId::Year, MenuAction::ViewColumnToggleYear),
     (ColumnId::Format, MenuAction::ViewColumnToggleFormat),
-    (ColumnId::Health, MenuAction::ViewColumnToggleHealth),
     (ColumnId::Duration, MenuAction::ViewColumnToggleDuration),
     (ColumnId::Cover, MenuAction::ViewColumnToggleCover),
     (ColumnId::SampleSpec, MenuAction::ViewColumnToggleSampleSpec),
@@ -106,11 +126,13 @@ fn action(
     action: MenuAction,
     label: &'static str,
     accelerator: Option<&'static str>,
+    enabled: bool,
 ) -> MenuTemplateEntry {
     MenuTemplateEntry::Action {
         action,
         label,
         accelerator,
+        enabled,
     }
 }
 
@@ -129,6 +151,8 @@ fn role(role: MenuRole, label: &'static str) -> MenuTemplateEntry {
 pub fn build_application_menu_template(state: ApplicationMenuState<'_>) -> Vec<MenuTemplateEntry> {
     let copy = menu_copy(state.locale);
     let is_mac = state.platform == SupportedPlatform::Darwin;
+    let workbench_enabled = !state.welcome_active;
+    let library_enabled = state.library_mounted && !state.welcome_active;
     let listed: Vec<ColumnId> = state
         .visible_columns
         .map(<[ColumnId]>::to_vec)
@@ -144,14 +168,20 @@ pub fn build_application_menu_template(state: ApplicationMenuState<'_>) -> Vec<M
         template.push(MenuTemplateEntry::Submenu {
             label: copy.app_name,
             items: vec![
-                action(MenuAction::SettingsAbout, copy.about, None),
+                action(MenuAction::SettingsAbout, copy.about, None, true),
                 MenuTemplateEntry::Separator,
                 action(
                     MenuAction::SettingsGeneral,
                     copy.settings,
                     Some("CmdOrCtrl+,"),
+                    true,
                 ),
-                action(MenuAction::SettingsPlayback, copy.playback_settings, None),
+                action(
+                    MenuAction::SettingsPlayback,
+                    copy.playback_settings,
+                    None,
+                    true,
+                ),
                 MenuTemplateEntry::Separator,
                 role(MenuRole::Services, copy.services),
                 MenuTemplateEntry::Separator,
@@ -169,18 +199,40 @@ pub fn build_application_menu_template(state: ApplicationMenuState<'_>) -> Vec<M
             MenuAction::ImportFolder,
             copy.add_folder,
             Some("CmdOrCtrl+O"),
+            workbench_enabled,
         ),
         action(
             MenuAction::ImportFiles,
             copy.add_files,
             Some("CmdOrCtrl+Shift+O"),
+            workbench_enabled,
         ),
-        action(MenuAction::ImportCue, copy.add_cue, None),
+        action(MenuAction::ImportCue, copy.add_cue, None, workbench_enabled),
         MenuTemplateEntry::Separator,
-        action(MenuAction::WorklistNew, copy.new_list, Some("CmdOrCtrl+N")),
-        action(MenuAction::WorklistRename, copy.rename_list, None),
-        action(MenuAction::WorklistDuplicate, copy.duplicate_list, None),
-        action(MenuAction::WorklistDelete, copy.delete_list, None),
+        action(
+            MenuAction::WorklistNew,
+            copy.new_list,
+            Some("CmdOrCtrl+N"),
+            library_enabled,
+        ),
+        action(
+            MenuAction::WorklistRename,
+            copy.rename_list,
+            None,
+            library_enabled,
+        ),
+        action(
+            MenuAction::WorklistDuplicate,
+            copy.duplicate_list,
+            None,
+            library_enabled,
+        ),
+        action(
+            MenuAction::WorklistDelete,
+            copy.delete_list,
+            None,
+            library_enabled,
+        ),
         MenuTemplateEntry::Separator,
     ];
     if is_mac {
@@ -191,8 +243,14 @@ pub fn build_application_menu_template(state: ApplicationMenuState<'_>) -> Vec<M
                 MenuAction::SettingsGeneral,
                 copy.settings,
                 Some("CmdOrCtrl+,"),
+                true,
             ),
-            action(MenuAction::SettingsPlayback, copy.playback_settings, None),
+            action(
+                MenuAction::SettingsPlayback,
+                copy.playback_settings,
+                None,
+                true,
+            ),
             MenuTemplateEntry::Separator,
             role(MenuRole::Quit, copy.quit),
         ]);
@@ -217,22 +275,26 @@ pub fn build_application_menu_template(state: ApplicationMenuState<'_>) -> Vec<M
                 MenuAction::EditUndo,
                 copy.undo_tag_edit,
                 Some("CmdOrCtrl+Shift+Z"),
+                workbench_enabled,
             ),
             action(
                 MenuAction::WorklistRemoveSelected,
                 copy.remove_selected,
                 None,
+                library_enabled,
             ),
             MenuTemplateEntry::Separator,
             action(
                 MenuAction::LibraryFocusSearch,
                 copy.find_in_library,
                 Some("CmdOrCtrl+F"),
+                workbench_enabled,
             ),
             action(
                 MenuAction::DialogCommandPalette,
                 copy.command_palette,
                 Some("CmdOrCtrl+Shift+P"),
+                workbench_enabled,
             ),
         ],
     });
@@ -240,10 +302,25 @@ pub fn build_application_menu_template(state: ApplicationMenuState<'_>) -> Vec<M
     template.push(MenuTemplateEntry::Submenu {
         label: copy.playback,
         items: vec![
-            action(MenuAction::PlaybackToggle, copy.play_pause, None),
-            action(MenuAction::PlaybackStop, copy.stop, None),
-            action(MenuAction::PlaybackPrev, copy.prev_track, None),
-            action(MenuAction::PlaybackNext, copy.next_track, None),
+            action(
+                MenuAction::PlaybackToggle,
+                copy.play_pause,
+                None,
+                workbench_enabled,
+            ),
+            action(MenuAction::PlaybackStop, copy.stop, None, workbench_enabled),
+            action(
+                MenuAction::PlaybackPrev,
+                copy.prev_track,
+                None,
+                workbench_enabled,
+            ),
+            action(
+                MenuAction::PlaybackNext,
+                copy.next_track,
+                None,
+                workbench_enabled,
+            ),
             MenuTemplateEntry::Separator,
             MenuTemplateEntry::Submenu {
                 label: copy.playback_order,
@@ -276,23 +353,36 @@ pub fn build_application_menu_template(state: ApplicationMenuState<'_>) -> Vec<M
                 ],
             },
             MenuTemplateEntry::Separator,
-            action(MenuAction::PlaybackToggleMute, copy.toggle_mute, None),
+            action(
+                MenuAction::PlaybackToggleMute,
+                copy.toggle_mute,
+                None,
+                workbench_enabled,
+            ),
         ],
     });
 
     let mut format_items = vec![
-        action(MenuAction::ViewFilterFormatAll, copy.filter_all, None),
+        action(
+            MenuAction::ViewFilterFormatAll,
+            copy.filter_all,
+            None,
+            library_enabled,
+        ),
         MenuTemplateEntry::Separator,
     ];
-    format_items.extend(FORMAT_FILTER_MENU_ITEMS.map(|(label, id)| action(id, label, None)));
+    format_items.extend(
+        FORMAT_FILTER_MENU_ITEMS.map(|(label, id)| action(id, label, None, library_enabled)),
+    );
     let mut column_items = Vec::new();
     for (column, id) in COLUMN_MENU_ITEMS {
         let checked = unique_active.contains(&column);
         column_items.push(MenuTemplateEntry::Checkbox {
             action: id,
             label: copy.column_labels.get(column),
+            accelerator: None,
             checked,
-            enabled: !(checked && unique_active.len() <= 1),
+            enabled: library_enabled && !(checked && unique_active.len() <= 1),
         });
     }
     column_items.push(MenuTemplateEntry::Separator);
@@ -300,24 +390,17 @@ pub fn build_application_menu_template(state: ApplicationMenuState<'_>) -> Vec<M
         MenuAction::ViewColumnReset,
         copy.reset_columns,
         None,
+        library_enabled,
     ));
 
     let mut view_items = vec![
-        action(
-            MenuAction::ViewToggleLeftDock,
-            copy.toggle_left_dock,
-            Some("CmdOrCtrl+B"),
-        ),
-        action(
-            MenuAction::ViewToggleBottomDock,
-            copy.toggle_bottom_dock,
-            Some("CmdOrCtrl+J"),
-        ),
-        action(
-            MenuAction::ViewToggleRightDock,
-            copy.toggle_right_dock,
-            Some("CmdOrCtrl+\\"),
-        ),
+        MenuTemplateEntry::Checkbox {
+            action: MenuAction::ViewToggleEditLayout,
+            label: copy.edit_layout,
+            accelerator: None,
+            checked: state.editing_layout,
+            enabled: workbench_enabled,
+        },
         MenuTemplateEntry::Submenu {
             label: copy.filter,
             items: vec![
@@ -328,28 +411,45 @@ pub fn build_application_menu_template(state: ApplicationMenuState<'_>) -> Vec<M
                 MenuTemplateEntry::Submenu {
                     label: copy.filter_cover,
                     items: vec![
-                        action(MenuAction::ViewFilterCoverAll, copy.filter_all, None),
+                        action(
+                            MenuAction::ViewFilterCoverAll,
+                            copy.filter_all,
+                            None,
+                            library_enabled,
+                        ),
                         action(
                             MenuAction::ViewFilterCoverPresent,
                             copy.filter_cover_present,
                             None,
+                            library_enabled,
                         ),
                         action(
                             MenuAction::ViewFilterCoverMissing,
                             copy.filter_cover_missing,
                             None,
+                            library_enabled,
                         ),
                     ],
                 },
                 MenuTemplateEntry::Separator,
-                action(MenuAction::ViewFilterClear, copy.clear_filters, None),
+                action(
+                    MenuAction::ViewFilterClear,
+                    copy.clear_filters,
+                    None,
+                    library_enabled,
+                ),
             ],
         },
         MenuTemplateEntry::Submenu {
             label: copy.columns,
             items: column_items,
         },
-        action(MenuAction::ViewResetLayout, copy.reset_layout, None),
+        action(
+            MenuAction::ViewResetLayout,
+            copy.reset_layout,
+            None,
+            workbench_enabled,
+        ),
         MenuTemplateEntry::Separator,
         MenuTemplateEntry::Submenu {
             label: copy.appearance,
@@ -426,12 +526,21 @@ pub fn build_application_menu_template(state: ApplicationMenuState<'_>) -> Vec<M
         label: copy.window_menu,
         items: window_items,
     });
+
+    let mut help_items = vec![action(
+        MenuAction::HelpWelcomeWalkthrough,
+        copy.welcome_walkthrough,
+        None,
+        true,
+    )];
     if !is_mac {
-        template.push(MenuTemplateEntry::Submenu {
-            label: copy.help,
-            items: vec![action(MenuAction::SettingsAbout, copy.about, None)],
-        });
+        help_items.push(MenuTemplateEntry::Separator);
+        help_items.push(action(MenuAction::SettingsAbout, copy.about, None, true));
     }
+    template.push(MenuTemplateEntry::Submenu {
+        label: copy.help,
+        items: help_items,
+    });
     template
 }
 
@@ -439,47 +548,19 @@ pub fn build_application_menu_template(state: ApplicationMenuState<'_>) -> Vec<M
 mod tests {
     use super::*;
 
-    #[test]
-    fn menu_accelerators_match_workbench_shortcuts() {
-        fn find(items: &[MenuTemplateEntry], wanted: MenuAction) -> Option<Option<&'static str>> {
-            items.iter().find_map(|item| match item {
-                MenuTemplateEntry::Action {
-                    action,
-                    accelerator,
-                    ..
-                } if *action == wanted => Some(*accelerator),
-                MenuTemplateEntry::Submenu { items, .. } => find(items, wanted),
-                _ => None,
-            })
-        }
-        for platform in [
-            SupportedPlatform::Darwin,
-            SupportedPlatform::Linux,
-            SupportedPlatform::Win32,
-        ] {
-            let template = build_application_menu_template(ApplicationMenuState {
-                locale: Locale::EnUs,
-                theme: ThemePreference::System,
-                playback_mode: PlaybackMode::Sequential,
-                visible_columns: None,
-                platform,
-                is_dev: true,
-            });
-            for (action, accelerator) in [
-                (MenuAction::ViewToggleLeftDock, Some("CmdOrCtrl+B")),
-                (MenuAction::ViewToggleBottomDock, Some("CmdOrCtrl+J")),
-                (MenuAction::ViewToggleRightDock, Some("CmdOrCtrl+\\")),
-                (MenuAction::DialogCommandPalette, Some("CmdOrCtrl+Shift+P")),
-                (MenuAction::PlaybackPrev, None),
-                (MenuAction::PlaybackNext, None),
-            ] {
-                assert_eq!(
-                    find(&template, action),
-                    Some(accelerator),
-                    "{platform:?} {action:?}"
-                );
+    fn find_action(items: &[MenuTemplateEntry], wanted: MenuAction) -> Option<&MenuTemplateEntry> {
+        for item in items {
+            match item {
+                MenuTemplateEntry::Action { action, .. } if *action == wanted => return Some(item),
+                MenuTemplateEntry::Submenu { items, .. } => {
+                    if let Some(found) = find_action(items, wanted) {
+                        return Some(found);
+                    }
+                }
+                _ => {}
             }
         }
+        None
     }
 
     fn find_checkbox(
@@ -503,6 +584,171 @@ mod tests {
     }
 
     #[test]
+    fn menu_accelerators_and_help_menu_match_canvas_contract() {
+        for platform in [
+            SupportedPlatform::Darwin,
+            SupportedPlatform::Linux,
+            SupportedPlatform::Win32,
+        ] {
+            let template = build_application_menu_template(ApplicationMenuState {
+                locale: Locale::EnUs,
+                theme: ThemePreference::System,
+                playback_mode: PlaybackMode::Sequential,
+                visible_columns: None,
+                platform,
+                is_dev: true,
+                editing_layout: true,
+                library_mounted: true,
+                welcome_active: false,
+            });
+            for (action, accelerator) in [
+                (MenuAction::DialogCommandPalette, Some("CmdOrCtrl+Shift+P")),
+                (MenuAction::PlaybackPrev, None),
+                (MenuAction::PlaybackNext, None),
+                (MenuAction::HelpWelcomeWalkthrough, None),
+            ] {
+                match find_action(&template, action) {
+                    Some(MenuTemplateEntry::Action {
+                        accelerator: actual,
+                        enabled,
+                        ..
+                    }) => {
+                        assert_eq!(*actual, accelerator, "{platform:?} {action:?}");
+                        assert!(*enabled, "{platform:?} {action:?} enabled");
+                    }
+                    other => panic!("missing action {action:?} on {platform:?}: {other:?}"),
+                }
+            }
+
+            match find_checkbox(&template, MenuAction::ViewToggleEditLayout) {
+                Some(MenuTemplateEntry::Checkbox {
+                    accelerator,
+                    checked,
+                    enabled,
+                    ..
+                }) => {
+                    assert_eq!(
+                        *accelerator, None,
+                        "{platform:?} ViewToggleEditLayout must have no accelerator"
+                    );
+                    assert!(*checked, "{platform:?} ViewToggleEditLayout checked");
+                    assert!(*enabled, "{platform:?} ViewToggleEditLayout enabled");
+                }
+                other => panic!("missing ViewToggleEditLayout on {platform:?}: {other:?}"),
+            }
+
+            let help_menu = template.last().expect("top-level Help menu");
+            match help_menu {
+                MenuTemplateEntry::Submenu { label, items } => {
+                    assert_eq!(*label, menu_copy(Locale::EnUs).help);
+                    assert!(
+                        find_action(items, MenuAction::HelpWelcomeWalkthrough).is_some(),
+                        "{platform:?} Help menu missing HelpWelcomeWalkthrough"
+                    );
+                    if platform != SupportedPlatform::Darwin {
+                        assert!(
+                            find_action(items, MenuAction::SettingsAbout).is_some(),
+                            "{platform:?} Help menu missing SettingsAbout"
+                        );
+                    }
+                }
+                other => panic!("expected top-level Help submenu on {platform:?}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn unmounted_library_and_welcome_mode_disable_dependent_actions() {
+        let no_library = build_application_menu_template(ApplicationMenuState {
+            library_mounted: false,
+            welcome_active: false,
+            ..Default::default()
+        });
+        for action in [
+            MenuAction::WorklistRename,
+            MenuAction::WorklistNew,
+            MenuAction::WorklistDuplicate,
+            MenuAction::WorklistDelete,
+            MenuAction::WorklistRemoveSelected,
+            MenuAction::ViewFilterClear,
+            MenuAction::ViewColumnReset,
+        ] {
+            match find_action(&no_library, action) {
+                Some(MenuTemplateEntry::Action { enabled, .. }) => {
+                    assert!(!*enabled, "{action:?} must disable when library unmounted");
+                }
+                other => panic!("missing {action:?}: {other:?}"),
+            }
+        }
+        match find_checkbox(&no_library, MenuAction::ViewColumnToggleTitle) {
+            Some(MenuTemplateEntry::Checkbox { enabled, .. }) => {
+                assert!(
+                    !*enabled,
+                    "column toggle must disable when library unmounted"
+                );
+            }
+            other => panic!("missing ViewColumnToggleTitle: {other:?}"),
+        }
+        for action in [
+            MenuAction::PlaybackToggle,
+            MenuAction::PlaybackNext,
+            MenuAction::DialogCommandPalette,
+            MenuAction::LibraryFocusSearch,
+            MenuAction::ViewResetLayout,
+            MenuAction::HelpWelcomeWalkthrough,
+        ] {
+            match find_action(&no_library, action) {
+                Some(MenuTemplateEntry::Action { enabled, .. }) => {
+                    assert!(*enabled, "{action:?} must stay enabled without library");
+                }
+                other => panic!("missing {action:?}: {other:?}"),
+            }
+        }
+        match find_checkbox(&no_library, MenuAction::ViewToggleEditLayout) {
+            Some(MenuTemplateEntry::Checkbox { enabled, .. }) => {
+                assert!(
+                    *enabled,
+                    "ViewToggleEditLayout must stay enabled without library"
+                );
+            }
+            other => panic!("missing ViewToggleEditLayout: {other:?}"),
+        }
+
+        let welcome = build_application_menu_template(ApplicationMenuState {
+            editing_layout: false,
+            library_mounted: true,
+            welcome_active: true,
+            ..Default::default()
+        });
+        match find_checkbox(&welcome, MenuAction::ViewToggleEditLayout) {
+            Some(MenuTemplateEntry::Checkbox { enabled, .. }) => {
+                assert!(!*enabled, "ViewToggleEditLayout must disable on welcome");
+            }
+            other => panic!("missing ViewToggleEditLayout: {other:?}"),
+        }
+        for action in [MenuAction::ViewResetLayout, MenuAction::WorklistRename] {
+            match find_action(&welcome, action) {
+                Some(MenuTemplateEntry::Action { enabled, .. }) => {
+                    assert!(!*enabled, "{action:?} must disable on welcome");
+                }
+                other => panic!("missing {action:?}: {other:?}"),
+            }
+        }
+        for action in [
+            MenuAction::SettingsGeneral,
+            MenuAction::SettingsAbout,
+            MenuAction::HelpWelcomeWalkthrough,
+        ] {
+            match find_action(&welcome, action) {
+                Some(MenuTemplateEntry::Action { enabled, .. }) => {
+                    assert!(*enabled, "{action:?} must stay enabled on welcome");
+                }
+                other => panic!("missing {action:?}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn duplicate_visible_column_cannot_be_unchecked() {
         let columns = [ColumnId::Title, ColumnId::Title];
         let template = build_application_menu_template(ApplicationMenuState {
@@ -512,6 +758,9 @@ mod tests {
             visible_columns: Some(&columns),
             platform: SupportedPlatform::Linux,
             is_dev: false,
+            editing_layout: false,
+            library_mounted: true,
+            welcome_active: false,
         });
         match find_checkbox(&template, MenuAction::ViewColumnToggleTitle) {
             Some(MenuTemplateEntry::Checkbox {

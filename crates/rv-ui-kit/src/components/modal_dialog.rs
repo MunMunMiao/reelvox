@@ -17,36 +17,41 @@ use gpui_kit::base::{
 use gpui_kit::component::dialog::{DialogDescription, DialogHeader, DialogTitle};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, ElementId, FocusHandle, Hsla, IntoElement, KeyDownEvent, Length,
+    AnimationExt, AnyElement, App, ElementId, FocusHandle, Hsla, IntoElement, KeyDownEvent, Length,
     ParentElement, Pixels, RenderOnce, Role, SharedString, StyleRefinement, Styled,
     WeakFocusHandle, Window, div, px,
 };
+use rv_core::ElevationLevel;
 use std::rc::Rc;
 
 /// Width and corner radius of a modal dialog that does not set its own.
 const DEFAULT_MODAL_WIDTH: Pixels = px(440.);
-const DEFAULT_MODAL_RADIUS: f32 = rv_core::RADIUS_LG;
+const DEFAULT_MODAL_RADIUS: f32 = rv_core::RADIUS_XL;
 
 /// Backdrop colour follows the resolved surface theme (`MonoTheme::scrim`).
 pub(crate) fn modal_scrim(theme: &MonoTheme) -> Hsla {
     theme.scrim
 }
 
-/// Translucent `scrim_overlay` backdrop beside a non-modal drawer.
+/// Uniform visual dim behind a floating drawer and its transparent dismiss target.
+pub fn drawer_scrim(theme: &MonoTheme) -> impl IntoElement {
+    div().absolute().inset_0().bg(theme.scrim_overlay)
+}
+
+/// Transparent dismiss target beside a non-modal drawer, paired with [`drawer_scrim`].
 ///
 /// It fills the free space, dismisses the drawer on press and is not a [`ModalDialog`]: the
 /// drawer keeps its live resize edge and no focus trap or Escape layer is installed, so the
 /// drawer's host owns those.
 pub fn drawer_backdrop(
     id: impl Into<gpui_kit::ElementId>,
-    theme: &MonoTheme,
+    _theme: &MonoTheme,
     on_dismiss: impl Fn(&mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     div()
         .id(id)
         .flex_1()
         .h_full()
-        .bg(theme.scrim_overlay)
         .on_mouse_down(gpui_kit::MouseButton::Left, move |_, window, cx| {
             on_dismiss(window, cx)
         })
@@ -199,6 +204,7 @@ pub struct ModalDialog {
     backdrop_color: Hsla,
     close_on_escape: bool,
     close_on_backdrop_press: bool,
+    nested_dimmed: bool,
     dismiss_below_y: Pixels,
     can_close: Option<ModalCanClose>,
     focus_handle: Option<FocusHandle>,
@@ -242,6 +248,7 @@ impl ModalDialog {
             backdrop_color: modal_scrim(&theme),
             close_on_escape: true,
             close_on_backdrop_press: true,
+            nested_dimmed: false,
             dismiss_below_y: px(0.),
             can_close: None,
             focus_handle: None,
@@ -334,6 +341,12 @@ impl ModalDialog {
 
     pub fn close_on_backdrop_press(mut self, allow: bool) -> Self {
         self.close_on_backdrop_press = allow;
+        self
+    }
+
+    /// Paints an inset scrim over this modal card so a stacked layer-1 modal reads above it.
+    pub fn nested_dimmed(mut self, dimmed: bool) -> Self {
+        self.nested_dimmed = dimmed;
         self
     }
 
@@ -527,9 +540,12 @@ impl RenderOnce for ModalDialog {
         let action_escape_close = Rc::clone(&escape_dismiss);
         let action_allow_close = allow_close.clone();
 
+        let modal_id = self.id.clone();
+        let nested_dimmed = self.nested_dimmed;
         let card = div()
             .id(self.id)
             .test_support()
+            .relative()
             .role(self.role)
             .when_some(aria_label.clone(), |this, label| this.aria_label(label))
             .track_focus(&card_focus)
@@ -545,7 +561,10 @@ impl RenderOnce for ModalDialog {
             .border_1()
             .border_color(theme.border_strong)
             .rounded(px(self.radius))
-            .shadow(crate::theme::mono_modal_shadow(&theme))
+            .shadow(crate::elevation::elevation_shadows(
+                ElevationLevel::Modal,
+                &theme,
+            ))
             .flex()
             .flex_col()
             .gap(metrics::SPACE_16)
@@ -579,7 +598,47 @@ impl RenderOnce for ModalDialog {
             .when_some(header, |this, header| this.child(header))
             .children(self.children)
             .when_some(self.footer, |this, footer| this.child(footer))
+            .when(nested_dimmed, |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .rounded(px(self.radius))
+                        .bg(theme.scrim.opacity(0.45))
+                        .occlude(),
+                )
+            })
             .refine_style(&self.style);
+
+        let animate = crate::motion::should_animate(cx);
+        let card = if animate {
+            card.with_animation(
+                (modal_id.clone(), "modal-enter"),
+                crate::motion::enter_animation(crate::motion::dur_base(), rv_core::EASE_OUT),
+                |card, delta| {
+                    card.opacity(delta)
+                        .mt(metrics::MOTION_SLIDE_MD * (1.0 - delta))
+                },
+            )
+            .into_any_element()
+        } else {
+            card.into_any_element()
+        };
+        let backdrop = DialogBackdrop::new()
+            .absolute()
+            .inset_0()
+            .bg(self.backdrop_color);
+        let backdrop = if animate {
+            backdrop
+                .with_animation(
+                    (modal_id, "modal-backdrop"),
+                    crate::motion::enter_animation(crate::motion::dur_base(), rv_core::EASE_OUT),
+                    |backdrop, delta| backdrop.opacity(delta),
+                )
+                .into_any_element()
+        } else {
+            backdrop.into_any_element()
+        };
 
         let cancel_allow = allow_close;
         let base_close = escape_dismiss;
@@ -595,13 +654,8 @@ impl RenderOnce for ModalDialog {
             .on_ok(|_, _, _| false)
             .on_cancel(move |_, _, cx| !has_nested_deferred_popover(cx) && cancel_allow())
             .request_close(move |_, window, cx| base_close(window, cx))
-            .backdrop(
-                DialogBackdrop::new()
-                    .absolute()
-                    .inset_0()
-                    .bg(self.backdrop_color),
-            )
-            .popup(DialogPopup::new().child(ModalScopeElement::new(card.into_any_element())))
+            .backdrop(backdrop)
+            .popup(DialogPopup::new().child(ModalScopeElement::new(card)))
             .into_any_element()
     }
 }
@@ -614,8 +668,55 @@ mod tests {
     use gpui_kit::component::dialog::DialogFooter;
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{Context, Render, TestAppContext, px, size};
-    use rv_core::{Locale, ThemePreference};
+    use rv_core::{ColorThemeId, Locale, ThemePreference, UiFontSize};
     use std::cell::Cell;
+
+    struct DrawerHarness(Rc<Cell<usize>>);
+
+    impl Render for DrawerHarness {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let theme = MonoTheme::resolve(ColorThemeId::StudioStone, ThemePreference::Dark, true);
+            let dismissals = self.0.clone();
+            div()
+                .relative()
+                .size_full()
+                .flex()
+                .flex_row()
+                .child(drawer_scrim(&theme))
+                .child(drawer_backdrop(
+                    "test-drawer-backdrop",
+                    &theme,
+                    move |_, _| {
+                        dismissals.set(dismissals.get() + 1);
+                    },
+                ))
+                .child(
+                    div()
+                        .id("test-drawer-panel")
+                        .test_support()
+                        .w(px(260.))
+                        .h_full(),
+                )
+        }
+    }
+
+    #[gpui_kit::test]
+    fn drawer_scrim_and_backdrop_dismiss_without_blocking_drawer_region(cx: &mut TestAppContext) {
+        let dismissals = Rc::new(Cell::new(0));
+        cx.update(gpui_kit::init);
+        let (window, _) = crate::test_support::open_test_window(cx, None, |_, cx| {
+            cx.new(|_| DrawerHarness(dismissals.clone()))
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("test-drawer-backdrop", cx);
+            assert_eq!(dismissals.get(), 1);
+            window.render_frame(cx);
+            window.click("test-drawer-panel", cx);
+            assert_eq!(dismissals.get(), 1);
+        })
+        .expect("update drawer test window");
+    }
 
     struct ModalHarness {
         open: bool,
@@ -725,38 +826,36 @@ mod tests {
         cx: &mut TestAppContext,
         rtl: bool,
     ) -> (gpui_kit::Entity<ModalHarness>, gpui_kit::AnyWindowHandle) {
-        let theme = MonoTheme::resolve(ThemePreference::Dark, true);
+        let theme = MonoTheme::resolve(ColorThemeId::StudioStone, ThemePreference::Dark, true);
         let close_count = Rc::new(Cell::new(0));
-        let (window, entity) = cx.update(|cx| {
+        cx.update(|cx| {
             gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
             let locale = if rtl { Locale::Ar } else { Locale::EnUs };
-            apply_theme_to_gpui(ThemePreference::Dark, locale, true, cx);
-            gpui_kit::open_window(
-                gpui_kit::WindowOptions {
-                    window_bounds: Some(gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds::new(
-                        gpui_kit::Point::default(),
-                        size(px(800.), px(600.)),
-                    ))),
-                    ..Default::default()
-                },
+            apply_theme_to_gpui(
+                ColorThemeId::StudioStone,
+                ThemePreference::Dark,
+                locale,
+                true,
+                UiFontSize::Default,
                 cx,
-                |_, cx| {
-                    cx.new(|cx| ModalHarness {
-                        open: false,
-                        alert: false,
-                        close_on_backdrop: true,
-                        can_close: true,
-                        stacked_open: false,
-                        close_count,
-                        trigger_focus: cx.focus_handle(),
-                        first_btn_focus: cx.focus_handle(),
-                        stacked_focus: cx.focus_handle(),
-                        theme,
-                    })
-                },
-            )
-            .expect("open modal test window")
+            );
         });
+        let (window, entity) =
+            crate::test_support::open_test_window(cx, Some(size(px(800.), px(600.))), |_, cx| {
+                cx.new(|cx| ModalHarness {
+                    open: false,
+                    alert: false,
+                    close_on_backdrop: true,
+                    can_close: true,
+                    stacked_open: false,
+                    close_count,
+                    trigger_focus: cx.focus_handle(),
+                    first_btn_focus: cx.focus_handle(),
+                    stacked_focus: cx.focus_handle(),
+                    theme,
+                })
+            });
         (entity, window)
     }
 
@@ -951,17 +1050,24 @@ mod tests {
             if !cx.has_global::<GlobalState>() {
                 gpui_kit::init(cx);
             }
-            apply_theme_to_gpui(ThemePreference::Dark, Locale::EnUs, true, cx);
-            gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |_, cx| {
-                cx.new(|_| OverlayHarness {
-                    modal: false,
-                    anchored: false,
-                    context: false,
-                    nested: false,
-                    theme: MonoTheme::resolve(ThemePreference::Dark, true),
-                })
+            cx.set_reduce_motion(true);
+            apply_theme_to_gpui(
+                ColorThemeId::StudioStone,
+                ThemePreference::Dark,
+                Locale::EnUs,
+                true,
+                UiFontSize::Default,
+                cx,
+            );
+        });
+        crate::test_support::open_test_window(cx, None, |_, cx| {
+            cx.new(|_| OverlayHarness {
+                modal: false,
+                anchored: false,
+                context: false,
+                nested: false,
+                theme: MonoTheme::resolve(ColorThemeId::StudioStone, ThemePreference::Dark, true),
             })
-            .unwrap()
         })
     }
 
@@ -1044,6 +1150,45 @@ mod tests {
             assert!(window.find("overlay-modal").visible());
             window.press("escape", cx);
             assert!(window.try_find("overlay-modal").is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn modal_enter_animates_and_unmounts_synchronously_on_close(cx: &mut TestAppContext) {
+        let (entity, window) = init_modal_test(cx, false);
+        cx.update(|cx| cx.set_reduce_motion(false));
+        cx.update(|cx| {
+            entity.update(cx, |harness, cx| {
+                harness.open = true;
+                cx.notify();
+            });
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("test-modal").is_some(),
+                "the modal mounts on the first frame"
+            );
+            assert!(
+                window.simulate_next_frame(cx) > 0,
+                "the modal enter animation must schedule frames"
+            );
+        })
+        .unwrap();
+
+        cx.update(|cx| {
+            entity.update(cx, |harness, cx| {
+                harness.open = false;
+                cx.notify();
+            });
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("test-modal").is_none(),
+                "closing unmounts synchronously instead of animating out"
+            );
         })
         .unwrap();
     }

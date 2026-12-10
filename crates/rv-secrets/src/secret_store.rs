@@ -1,6 +1,6 @@
 //! SQLite secret store encrypted with AES-256-GCM.
 
-use aes_gcm::aead::AeadInPlace;
+use aes_gcm::aead::AeadInOut;
 use aes_gcm::{Aes256Gcm, Key, KeyInit, Nonce, Tag};
 use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, STANDARD};
 use base64::{Engine, alphabet, engine::DecodePaddingMode};
@@ -185,12 +185,13 @@ impl AesGcmCipher {
 
     pub fn generate() -> Self {
         let mut key = [0u8; AES_KEY_BYTES];
-        rand::RngCore::fill_bytes(&mut rand::rng(), &mut key);
+        rand::Rng::fill_bytes(&mut rand::rng(), &mut key);
         Self::from_bytes(key)
     }
 
     fn aes(&self) -> Aes256Gcm {
-        Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&self.key))
+        let key: Key<Aes256Gcm> = self.key.into();
+        Aes256Gcm::new(&key)
     }
 }
 
@@ -209,11 +210,12 @@ impl SecretCipher for AesGcmCipher {
 
     fn encrypt_with_aad(&self, plaintext: &str, aad: &[u8]) -> Result<String, KeyringError> {
         let mut iv = [0u8; AES_IV_BYTES];
-        rand::RngCore::fill_bytes(&mut rand::rng(), &mut iv);
+        rand::Rng::fill_bytes(&mut rand::rng(), &mut iv);
         let mut buf = plaintext.as_bytes().to_vec();
+        let nonce: Nonce<_> = iv.into();
         let tag = self
             .aes()
-            .encrypt_in_place_detached(Nonce::from_slice(&iv), aad, &mut buf)
+            .encrypt_inout_detached(&nonce, aad, buf.as_mut_slice().into())
             .map_err(|_| KeyringError::keyring("Failed to encrypt secret"))?;
         let prefix = if aad.is_empty() {
             AES_PREFIX
@@ -258,18 +260,18 @@ impl SecretCipher for AesGcmCipher {
         let iv = decode_envelope_part(parts[0])?;
         let tag = decode_envelope_part(parts[1])?;
         let mut payload = decode_envelope_part(parts[2])?;
-        if iv.len() != AES_IV_BYTES || tag.len() != AES_TAG_BYTES {
+        let Ok(nonce) = Nonce::try_from(iv.as_slice()) else {
             return Err(KeyringError::keyring(
                 "Invalid IV or authentication tag length",
             ));
-        }
+        };
+        let Ok(tag) = Tag::try_from(tag.as_slice()) else {
+            return Err(KeyringError::keyring(
+                "Invalid IV or authentication tag length",
+            ));
+        };
         self.aes()
-            .decrypt_in_place_detached(
-                Nonce::from_slice(&iv),
-                decrypt_aad,
-                &mut payload,
-                Tag::from_slice(&tag),
-            )
+            .decrypt_inout_detached(&nonce, decrypt_aad, payload.as_mut_slice().into(), &tag)
             .map_err(|_| {
                 KeyringError::keyring(
                     "Failed to decrypt secret: authentication tag verification failed",
@@ -459,7 +461,7 @@ impl OsKeyringCipher {
         guard: &mut Option<AesGcmCipher>,
     ) -> Result<AesGcmCipher, KeyringError> {
         let mut key = [0u8; AES_KEY_BYTES];
-        rand::RngCore::fill_bytes(&mut rand::rng(), &mut key);
+        rand::Rng::fill_bytes(&mut rand::rng(), &mut key);
         if let Err(err) = self.backend.set_secret(&key) {
             key.fill(0);
             return Err(KeyringError::keyring(format!(
@@ -1088,11 +1090,13 @@ mod tests {
             assert!(!failure.to_string().contains(plain), "{sample}");
         }
 
-        let aes = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&[7u8; 32]));
+        let key: Key<Aes256Gcm> = [7u8; 32].into();
+        let aes = Aes256Gcm::new(&key);
         let iv = [1u8; 12];
+        let nonce: Nonce<_> = iv.into();
         let mut raw = vec![0xff, 0xfe, 0xfd];
         let raw_tag = aes
-            .encrypt_in_place_detached(Nonce::from_slice(&iv), b"", &mut raw)
+            .encrypt_inout_detached(&nonce, b"", raw.as_mut_slice().into())
             .unwrap();
         let envelope = format!(
             "v1:aes:{}:{}:{}",

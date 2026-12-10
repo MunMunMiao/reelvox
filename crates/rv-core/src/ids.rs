@@ -11,6 +11,106 @@ pub enum ThemePreference {
     Dark,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ColorThemeId {
+    #[default]
+    StudioStone,
+    MineralSlate,
+    GraphiteCobalt,
+    VinylGold,
+    PhosphorJade,
+    NordicFjord,
+    TokyoViolet,
+    SakuraRose,
+    KyotoMatcha,
+    ObsidianMono,
+}
+
+impl ColorThemeId {
+    pub const ALL: [Self; 10] = [
+        Self::StudioStone,
+        Self::MineralSlate,
+        Self::GraphiteCobalt,
+        Self::VinylGold,
+        Self::PhosphorJade,
+        Self::NordicFjord,
+        Self::TokyoViolet,
+        Self::SakuraRose,
+        Self::KyotoMatcha,
+        Self::ObsidianMono,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::StudioStone => "studio-stone",
+            Self::MineralSlate => "mineral-slate",
+            Self::GraphiteCobalt => "graphite-cobalt",
+            Self::VinylGold => "vinyl-gold",
+            Self::PhosphorJade => "phosphor-jade",
+            Self::NordicFjord => "nordic-fjord",
+            Self::TokyoViolet => "tokyo-violet",
+            Self::SakuraRose => "sakura-rose",
+            Self::KyotoMatcha => "kyoto-matcha",
+            Self::ObsidianMono => "obsidian-mono",
+        }
+    }
+}
+
+impl fmt::Display for ColorThemeId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Global UI root font size (`window.rem_size()` / `Theme::font_size`) controlling the
+/// shared `rem` zoom axis across GPUI, `gpui-component`, and `rv-ui-kit` tokens.
+///
+/// [`UiFontSize::Default`] (`16px`) matches GPUI and `gpui-component`'s native `1rem` baseline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UiFontSize {
+    Compact,
+    #[default]
+    Default,
+    Large,
+    ExtraLarge,
+}
+
+impl UiFontSize {
+    pub const ALL: [Self; 4] = [Self::Compact, Self::Default, Self::Large, Self::ExtraLarge];
+
+    /// Canonical `1rem` root size in logical pixels (`14 / 16 / 18 / 20`).
+    pub const fn rem_size_px(self) -> f32 {
+        match self {
+            Self::Compact => 14.0,
+            Self::Default => 16.0,
+            Self::Large => 18.0,
+            Self::ExtraLarge => 20.0,
+        }
+    }
+
+    /// Scale multiplier relative to the `16px` (`1.0`) baseline (`0.875 / 1.0 / 1.125 / 1.25`).
+    pub const fn scale(self) -> f32 {
+        self.rem_size_px() / Self::Default.rem_size_px()
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Compact => "compact",
+            Self::Default => "default",
+            Self::Large => "large",
+            Self::ExtraLarge => "extra-large",
+        }
+    }
+}
+
+impl fmt::Display for UiFontSize {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LogLevel {
@@ -27,7 +127,6 @@ pub enum ColumnId {
     Artist,
     Album,
     Format,
-    Health,
     Duration,
     Genre,
     Year,
@@ -43,13 +142,12 @@ pub enum ColumnId {
 }
 
 impl ColumnId {
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 16] = [
         Self::Cover,
         Self::Title,
         Self::Artist,
         Self::Album,
         Self::Format,
-        Self::Health,
         Self::Duration,
         Self::Genre,
         Self::Year,
@@ -70,7 +168,6 @@ impl ColumnId {
             Self::Artist => "artist",
             Self::Album => "album",
             Self::Format => "format",
-            Self::Health => "health",
             Self::Duration => "duration",
             Self::Genre => "genre",
             Self::Year => "year",
@@ -101,18 +198,6 @@ pub enum PlaybackMode {
     RepeatOne,
     Random,
     Shuffle,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum DockZoneId {
-    Left,
-    Right,
-    Bottom,
-}
-
-impl DockZoneId {
-    pub const ALL: [Self; 3] = [Self::Left, Self::Right, Self::Bottom];
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -180,13 +265,6 @@ impl ReasoningEffort {
             Self::Max => "max",
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum PopoutWindowKind {
-    Tab,
-    BottomDock,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -397,10 +475,12 @@ pub enum McpAuthKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "camelCase")]
 pub enum SettingsKey {
     Locale,
     Theme,
+    ColorTheme,
+    UiFontSize,
     Library,
     Playback,
     Startup,
@@ -409,9 +489,11 @@ pub enum SettingsKey {
 }
 
 impl SettingsKey {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::Locale,
         Self::Theme,
+        Self::ColorTheme,
+        Self::UiFontSize,
         Self::Library,
         Self::Playback,
         Self::Startup,

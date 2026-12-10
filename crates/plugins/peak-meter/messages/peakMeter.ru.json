@@ -12,6 +12,7 @@
   "peakMeter.config.barStyle": "Стиль полосы",
   "peakMeter.config.channelMode": "Каналы",
   "peakMeter.config.falloff": "Скорость спада",
+  "peakMeter.config.latchReset": "Сброс удержания",
   "peakMeter.config.orientation": "Ориентация",
   "peakMeter.config.palette": "Палитра",
   "peakMeter.config.peakHold": "Удержание пика",
@@ -28,6 +29,8 @@
   "peakMeter.hold.hold3s": "Удержание 3 с",
   "peakMeter.hold.infinite": "Бесконечно",
   "peakMeter.hold.off": "Выкл.",
+  "peakMeter.latchReset.manual": "Только вручную",
+  "peakMeter.latchReset.onTrackChange": "При смене трека",
   "peakMeter.name": "Пиковый индикатор",
   "peakMeter.orientation.auto": "Авто",
   "peakMeter.orientation.horizontal": "Горизонтальная",
@@ -36,7 +39,8 @@
   "peakMeter.palette.darkScope": "Тёмный осциллограф",
   "peakMeter.palette.monochrome": "Монохромная",
   "peakMeter.range.value": "{db} dB",
-  "peakMeter.readout.idle": "Ожидание воспроизведения…",
   "peakMeter.tap.postFader": "После фейдера",
-  "peakMeter.tap.preFader": "До фейдера"
+  "peakMeter.tap.preFader": "До фейдера",
+  "peakMeter.config.sectionDisplay": "Отображение",
+  "peakMeter.config.sectionMetering": "Измерение"
 }

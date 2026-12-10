@@ -1,6 +1,10 @@
-//! Dock tabs, popouts, and the persisted workspace document.
+//! Modular canvas workspace state, presets, and validation invariants.
 
-use crate::{DockTreeError, DockZone, DockZoneId, DockZones, PopoutWindowKind, TabRecord};
+use crate::canvas::{
+    CanvasItem, CanvasResizeMode, CanvasSizePx, GRID_COLS, GRID_ROWS, GridRect, LayoutPresetId,
+    MAX_SCROLL_GRID_COLS, MAX_SCROLL_GRID_ROWS, TabRecord, build_preset_workspace,
+};
+use crate::{MIN_STAGE_HEIGHT, MIN_STAGE_WIDTH};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 
@@ -13,52 +17,73 @@ pub struct WindowBounds {
     pub height: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PopoutWindowState {
-    pub window_id: String,
-    pub kind: PopoutWindowKind,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub tab_id: Option<String>,
-    pub origin_dock: DockZoneId,
-    #[serde(default)]
-    pub bounds: Option<WindowBounds>,
-}
+/// Schema version of the grid dimensions on [`WorkspaceState`].
+///
+/// Version `2` corresponds to the `48 × 32` (`FollowNoOverflow`) / `192 × 128` (`FixedScroll`)
+/// fine grid. Older persisted payloads (`gridVersion` omitted / `0` / `1`) are scaled `×2`
+/// automatically upon deserialization.
+pub const CURRENT_GRID_VERSION: u8 = 2;
+
+const LEGACY_GRID_COLS: u16 = 24;
+const LEGACY_GRID_ROWS: u16 = 16;
+const LEGACY_MAX_SCROLL_GRID_COLS: u16 = 96;
+const LEGACY_MAX_SCROLL_GRID_ROWS: u16 = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", from = "WorkspaceStateWire")]
 pub struct WorkspaceState {
-    pub docks: DockZones,
-    pub tabs: BTreeMap<String, TabRecord>,
-    pub popouts: BTreeMap<String, PopoutWindowState>,
     #[serde(default)]
-    pub bottom_dock_popped_out_window_id: Option<String>,
+    pub resize_mode: CanvasResizeMode,
+    /// Reference stage pixel dimensions used when `resize_mode == FixedScroll`.
+    #[serde(default)]
+    pub fixed_canvas_size: Option<CanvasSizePx>,
+    pub items: Vec<CanvasItem>,
+    /// Canvas-placed tab records only (`ToolWindow`s are session-ephemeral and live outside `WorkspaceState`).
+    pub tabs: BTreeMap<String, TabRecord>,
     #[serde(default)]
     pub active_worklist_id: Option<i64>,
     #[serde(default)]
     pub main_window_bounds: Option<WindowBounds>,
+    #[serde(default)]
+    pub grid_version: u8,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkspaceStateWire {
+    #[serde(default)]
+    resize_mode: CanvasResizeMode,
+    #[serde(default)]
+    fixed_canvas_size: Option<CanvasSizePx>,
+    items: Vec<CanvasItem>,
+    tabs: BTreeMap<String, TabRecord>,
+    #[serde(default)]
+    active_worklist_id: Option<i64>,
+    #[serde(default)]
+    main_window_bounds: Option<WindowBounds>,
+    #[serde(default)]
+    grid_version: u8,
+}
+
+impl From<WorkspaceStateWire> for WorkspaceState {
+    fn from(wire: WorkspaceStateWire) -> Self {
+        let mut state = Self {
+            resize_mode: wire.resize_mode,
+            fixed_canvas_size: wire.fixed_canvas_size,
+            items: wire.items,
+            tabs: wire.tabs,
+            active_worklist_id: wire.active_worklist_id,
+            main_window_bounds: wire.main_window_bounds,
+            grid_version: wire.grid_version,
+        };
+        state.upgrade_legacy_grid();
+        state
+    }
 }
 
 impl Default for WorkspaceState {
     fn default() -> Self {
-        let empty_zone = |open, size| DockZone {
-            open,
-            size,
-            root: None,
-            active_group_id: None,
-        };
-        Self {
-            docks: DockZones {
-                left: empty_zone(false, 300),
-                right: empty_zone(true, 360),
-                bottom: empty_zone(false, 240),
-            },
-            tabs: BTreeMap::new(),
-            popouts: BTreeMap::new(),
-            bottom_dock_popped_out_window_id: None,
-            active_worklist_id: None,
-            main_window_bounds: None,
-        }
+        Self::from_preset(LayoutPresetId::ClassicWorkbench)
     }
 }
 
@@ -69,8 +94,8 @@ fn bounds_are_usable(bounds: &WindowBounds) -> bool {
 /// Why [`WorkspaceState::validate`] rejects a workspace document.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum WorkspaceError {
-    #[error("dock size {zone} must be from 140 to 900")]
-    DockSize { zone: &'static str },
+    #[error("fixed canvas size must be at least 360x220")]
+    FixedCanvasTooSmall,
     #[error("window bounds must be at least 320x260")]
     WindowTooSmall,
     #[error("{field} must be positive")]
@@ -81,64 +106,138 @@ pub enum WorkspaceError {
     TabIdMismatch(String),
     #[error("empty plugin id for tab \"{0}\"")]
     EmptyPlugin(String),
-    #[error(transparent)]
-    Tree(#[from] DockTreeError),
-    #[error("missing dock tab \"{0}\"")]
+    #[error("empty run_id for tab \"{0}\"")]
+    EmptyRunId(String),
+    #[error("duplicate run_id \"{run_id}\" for plugin \"{plugin}\"")]
+    DuplicateRunId { plugin: String, run_id: String },
+    #[error("empty canvas item id")]
+    EmptyItemId,
+    #[error("duplicate canvas item id \"{0}\"")]
+    DuplicateItemId(String),
+    #[error("canvas item \"{id}\" rect {rect:?} is out of grid bounds")]
+    ItemOutOfBounds { id: String, rect: GridRect },
+    #[error("canvas items \"{first}\" and \"{second}\" overlap")]
+    ItemOverlap { first: String, second: String },
+    #[error("canvas group \"{0}\" must contain at least two tabs")]
+    GroupTooFewTabs(String),
+    #[error("active tab of canvas group \"{0}\" is not in tab_ids")]
+    InvalidActiveTab(String),
+    #[error("canvas item \"{0}\" references an empty tab id")]
+    EmptyPlacedTab(String),
+    #[error("missing tab record \"{0}\"")]
     MissingTabRecord(String),
-    #[error("tab \"{0}\" has no dock group or popout")]
+    #[error("tab \"{0}\" is placed more than once")]
+    DuplicatePlacedTab(String),
+    #[error("tab \"{0}\" has no canvas item")]
     UnplacedTab(String),
-    #[error("empty popout key")]
-    EmptyPopoutKey,
-    #[error("popout window_id mismatch for \"{0}\"")]
-    PopoutIdMismatch(String),
-    #[error("popout tab_id missing for \"{0}\"")]
-    PopoutTabMissing(String),
-    #[error("popout tab_id empty for \"{0}\"")]
-    PopoutTabEmpty(String),
-    #[error("missing popout tab \"{0}\"")]
-    MissingPopoutTab(String),
-    #[error("docked popout tab \"{0}\"")]
-    DockedPopoutTab(String),
-    #[error("duplicate popout tab \"{0}\"")]
-    DuplicatePopoutTab(String),
-    #[error("bottom dock tab_id set on \"{0}\"")]
-    BottomDockWithTab(String),
-    #[error("bottom_dock_popped_out_window_id is empty")]
-    BottomDockWindowEmpty,
-    #[error("bottom_dock_popped_out_window_id is not a bottom dock")]
-    BottomDockWindowNotBottomDock,
-    #[error("bottom_dock_popped_out_window_id is dangling")]
-    BottomDockWindowDangling,
-    #[error("bottom dock popout \"{0}\" is missing its workspace reference")]
-    UnreferencedBottomDock(String),
 }
 
 impl WorkspaceState {
-    /// Checks sizes, bounds, ids, and dock/popout placement.
+    pub fn from_preset(preset: LayoutPresetId) -> Self {
+        build_preset_workspace(preset)
+    }
+
+    pub fn find_tab_by_run_id(&self, plugin: &str, run_id: &str) -> Option<&TabRecord> {
+        self.tabs
+            .values()
+            .find(|tab| tab.plugin == plugin && tab.run_id == run_id)
+    }
+
+    pub fn has_run_id(&self, plugin: &str, run_id: &str) -> bool {
+        self.find_tab_by_run_id(plugin, run_id).is_some()
+    }
+
+    /// Upgrades legacy `24×16` / `96×64` workspace coordinates (`×2`) to [`CURRENT_GRID_VERSION`].
+    pub fn upgrade_legacy_grid(&mut self) {
+        if self.grid_version >= CURRENT_GRID_VERSION {
+            return;
+        }
+        let (legacy_cols, legacy_rows) = match self.resize_mode {
+            CanvasResizeMode::FollowNoOverflow => (LEGACY_GRID_COLS, LEGACY_GRID_ROWS),
+            CanvasResizeMode::FixedScroll => {
+                (LEGACY_MAX_SCROLL_GRID_COLS, LEGACY_MAX_SCROLL_GRID_ROWS)
+            }
+        };
+        if self
+            .items
+            .iter()
+            .all(|item| item.rect().fits_in(legacy_cols, legacy_rows))
+        {
+            for item in &mut self.items {
+                let r = item.rect();
+                *item.rect_mut() = GridRect::new(
+                    r.col.saturating_mul(2),
+                    r.row.saturating_mul(2),
+                    r.col_span.saturating_mul(2),
+                    r.row_span.saturating_mul(2),
+                );
+            }
+        }
+        self.grid_version = CURRENT_GRID_VERSION;
+    }
+
+    /// Unwraps any 1-tab `Group` into `CanvasItem::Block` and removes any 0-tab item.
+    pub fn normalize(&mut self) {
+        self.upgrade_legacy_grid();
+        let existing = std::mem::take(&mut self.items);
+        self.items = existing
+            .into_iter()
+            .filter_map(|item| match item {
+                CanvasItem::Block { id, tab_id, rect } => {
+                    (!tab_id.is_empty()).then_some(CanvasItem::Block { id, tab_id, rect })
+                }
+                CanvasItem::Group {
+                    id,
+                    tab_ids,
+                    active_tab_id,
+                    rect,
+                } => {
+                    let mut unique = Vec::with_capacity(tab_ids.len());
+                    for tab_id in tab_ids {
+                        if !tab_id.is_empty() && !unique.contains(&tab_id) {
+                            unique.push(tab_id);
+                        }
+                    }
+                    match unique.len() {
+                        0 => None,
+                        1 => Some(CanvasItem::Block {
+                            id,
+                            tab_id: unique.remove(0),
+                            rect,
+                        }),
+                        _ => {
+                            let next_active = if unique.contains(&active_tab_id) {
+                                active_tab_id
+                            } else {
+                                unique[0].clone()
+                            };
+                            Some(CanvasItem::Group {
+                                id,
+                                tab_ids: unique,
+                                active_tab_id: next_active,
+                                rect,
+                            })
+                        }
+                    }
+                }
+            })
+            .collect();
+    }
+
+    /// Checks bounds, grid bounds, zero overlap, group invariants, and `items` ↔ `tabs` bijection.
     ///
     /// Saved documents still deserialize when a field is out of range.
     /// Callers reject those documents here instead of inside `Deserialize`.
     pub fn validate(&self) -> Result<(), WorkspaceError> {
-        for (name, size) in [
-            ("left", self.docks.left.size),
-            ("right", self.docks.right.size),
-            ("bottom", self.docks.bottom.size),
-        ] {
-            if !(140..=900).contains(&size) {
-                return Err(WorkspaceError::DockSize { zone: name });
-            }
+        if let Some(size) = self.fixed_canvas_size
+            && (size.width < MIN_STAGE_WIDTH || size.height < MIN_STAGE_HEIGHT)
+        {
+            return Err(WorkspaceError::FixedCanvasTooSmall);
         }
         if let Some(bounds) = &self.main_window_bounds
             && !bounds_are_usable(bounds)
         {
             return Err(WorkspaceError::WindowTooSmall);
-        }
-        for popout in self.popouts.values() {
-            if let Some(bounds) = &popout.bounds
-                && !bounds_are_usable(bounds)
-            {
-                return Err(WorkspaceError::WindowTooSmall);
-            }
         }
         if self.active_worklist_id.is_some_and(|id| id <= 0) {
             return Err(WorkspaceError::NonPositiveId {
@@ -146,6 +245,7 @@ impl WorkspaceState {
             });
         }
 
+        let mut seen_run_ids: HashSet<(&str, &str)> = HashSet::with_capacity(self.tabs.len());
         for (key, tab) in &self.tabs {
             if key.is_empty() {
                 return Err(WorkspaceError::EmptyTabKey);
@@ -156,75 +256,82 @@ impl WorkspaceState {
             if tab.plugin.is_empty() {
                 return Err(WorkspaceError::EmptyPlugin(key.clone()));
             }
+            if tab.run_id.is_empty() {
+                return Err(WorkspaceError::EmptyRunId(key.clone()));
+            }
+            if !seen_run_ids.insert((tab.plugin.as_str(), tab.run_id.as_str())) {
+                return Err(WorkspaceError::DuplicateRunId {
+                    plugin: tab.plugin.clone(),
+                    run_id: tab.run_id.clone(),
+                });
+            }
         }
 
-        self.docks.validate()?;
-        let mut docked = HashSet::new();
-        for tab_id in self.docks.tab_ids() {
-            if !self.tabs.contains_key(tab_id) {
-                return Err(WorkspaceError::MissingTabRecord(tab_id.to_owned()));
+        let (max_cols, max_rows) = match self.resize_mode {
+            CanvasResizeMode::FollowNoOverflow => (GRID_COLS, GRID_ROWS),
+            CanvasResizeMode::FixedScroll => (MAX_SCROLL_GRID_COLS, MAX_SCROLL_GRID_ROWS),
+        };
+
+        let mut seen_item_ids: HashSet<&str> = HashSet::with_capacity(self.items.len());
+        let mut placed_tabs: HashSet<&str> = HashSet::with_capacity(self.tabs.len());
+
+        for (idx, item) in self.items.iter().enumerate() {
+            let item_id = item.id();
+            if item_id.is_empty() {
+                return Err(WorkspaceError::EmptyItemId);
             }
-            docked.insert(tab_id);
+            if !seen_item_ids.insert(item_id) {
+                return Err(WorkspaceError::DuplicateItemId(item_id.to_owned()));
+            }
+            let rect = item.rect();
+            if !rect.fits_in(max_cols, max_rows) {
+                return Err(WorkspaceError::ItemOutOfBounds {
+                    id: item_id.to_owned(),
+                    rect,
+                });
+            }
+            for other in self.items.iter().skip(idx + 1) {
+                if rect.overlaps(other.rect()) {
+                    return Err(WorkspaceError::ItemOverlap {
+                        first: item_id.to_owned(),
+                        second: other.id().to_owned(),
+                    });
+                }
+            }
+
+            if let CanvasItem::Group {
+                tab_ids,
+                active_tab_id,
+                ..
+            } = item
+            {
+                if tab_ids.len() < 2 {
+                    return Err(WorkspaceError::GroupTooFewTabs(item_id.to_owned()));
+                }
+                if !tab_ids.contains(active_tab_id) {
+                    return Err(WorkspaceError::InvalidActiveTab(item_id.to_owned()));
+                }
+            }
+
+            for tab_id in item.tab_ids() {
+                if tab_id.is_empty() {
+                    return Err(WorkspaceError::EmptyPlacedTab(item_id.to_owned()));
+                }
+                if !self.tabs.contains_key(tab_id) {
+                    return Err(WorkspaceError::MissingTabRecord(tab_id.clone()));
+                }
+                if !placed_tabs.insert(tab_id.as_str()) {
+                    return Err(WorkspaceError::DuplicatePlacedTab(tab_id.clone()));
+                }
+            }
         }
 
-        let mut popped = HashSet::new();
-        for (key, popout) in &self.popouts {
-            if key.is_empty() {
-                return Err(WorkspaceError::EmptyPopoutKey);
-            }
-            if popout.window_id != *key {
-                return Err(WorkspaceError::PopoutIdMismatch(key.clone()));
-            }
-            match popout.kind {
-                PopoutWindowKind::Tab => {
-                    let Some(tab_id) = popout.tab_id.as_deref() else {
-                        return Err(WorkspaceError::PopoutTabMissing(key.clone()));
-                    };
-                    if tab_id.is_empty() {
-                        return Err(WorkspaceError::PopoutTabEmpty(key.clone()));
-                    }
-                    if !self.tabs.contains_key(tab_id) {
-                        return Err(WorkspaceError::MissingPopoutTab(tab_id.to_owned()));
-                    }
-                    if docked.contains(tab_id) {
-                        return Err(WorkspaceError::DockedPopoutTab(tab_id.to_owned()));
-                    }
-                    if !popped.insert(tab_id) {
-                        return Err(WorkspaceError::DuplicatePopoutTab(tab_id.to_owned()));
-                    }
-                }
-                PopoutWindowKind::BottomDock => {
-                    if popout.tab_id.is_some() {
-                        return Err(WorkspaceError::BottomDockWithTab(key.clone()));
-                    }
-                }
-            }
-        }
-        if let Some(window_id) = &self.bottom_dock_popped_out_window_id {
-            if window_id.is_empty() {
-                return Err(WorkspaceError::BottomDockWindowEmpty);
-            }
-            match self.popouts.get(window_id) {
-                Some(popout) if popout.kind == PopoutWindowKind::BottomDock => {}
-                Some(_) => {
-                    return Err(WorkspaceError::BottomDockWindowNotBottomDock);
-                }
-                None => {
-                    return Err(WorkspaceError::BottomDockWindowDangling);
-                }
-            }
-        }
-        if let Some((id, _)) = self.popouts.iter().find(|(id, popout)| {
-            popout.kind == PopoutWindowKind::BottomDock
-                && self.bottom_dock_popped_out_window_id.as_ref() != Some(*id)
-        }) {
-            return Err(WorkspaceError::UnreferencedBottomDock(id.clone()));
-        }
         for id in self.tabs.keys() {
-            if !docked.contains(id.as_str()) && !popped.contains(id.as_str()) {
+            if !placed_tabs.contains(id.as_str()) {
                 return Err(WorkspaceError::UnplacedTab(id.clone()));
             }
         }
+
         Ok(())
     }
 }
@@ -232,80 +339,6 @@ impl WorkspaceState {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn default_workspace_has_open_empty_right_zone() {
-        let state = WorkspaceState::default();
-        assert!(!state.docks.left.open);
-        assert!(state.docks.right.open);
-        assert!(!state.docks.bottom.open);
-        assert_eq!(state.docks.left.size, 300);
-        assert_eq!(state.docks.right.size, 360);
-        assert_eq!(state.docks.bottom.size, 240);
-        let json = serde_json::to_value(&state).unwrap();
-        for zone in ["left", "right", "bottom"] {
-            assert_eq!(
-                json["docks"][zone].get("root"),
-                Some(&serde_json::Value::Null)
-            );
-        }
-    }
-
-    fn grouped_workspace(plugin: &str) -> WorkspaceState {
-        serde_json::from_value(serde_json::json!({
-            "docks": {
-                "left": {"open": false, "size": 300, "root": null, "activeGroupId": null},
-                "right": {
-                    "open": true, "size": 360, "activeGroupId": "g",
-                    "root": {"type": "group", "id": "g", "tabIds": ["tab"], "activeTabId": "tab"}
-                },
-                "bottom": {"open": false, "size": 240, "root": null, "activeGroupId": null}
-            },
-            "tabs": {"tab": {"id": "tab", "plugin": plugin, "title": null, "state": {}}},
-            "popouts": {}
-        }))
-        .expect("workspace with a group and plugin tab")
-    }
-
-    #[test]
-    fn validate_rejects_empty_plugin_id() {
-        assert_eq!(
-            grouped_workspace("").validate(),
-            Err(WorkspaceError::EmptyPlugin("tab".to_owned()))
-        );
-    }
-
-    #[test]
-    fn validate_rejects_tab_in_group_and_popout() {
-        let mut state = grouped_workspace("chat");
-        state.popouts.insert(
-            "win".to_owned(),
-            PopoutWindowState {
-                window_id: "win".to_owned(),
-                kind: PopoutWindowKind::Tab,
-                tab_id: Some("tab".to_owned()),
-                origin_dock: DockZoneId::Right,
-                bounds: None,
-            },
-        );
-        assert_eq!(
-            state.validate(),
-            Err(WorkspaceError::DockedPopoutTab("tab".to_owned()))
-        );
-    }
-
-    #[test]
-    fn legacy_v1_json_does_not_parse() {
-        let json = r#"{
-            "docks": {
-                "left": {"open":false,"size":300,"tabIds":[],"activeTabId":null},
-                "right": {"open":true,"size":360,"tabIds":[],"activeTabId":null},
-                "bottom": {"open":false,"size":240,"tabIds":[],"activeTabId":null}
-            },
-            "tabs": {}, "popouts": {}
-        }"#;
-        assert!(serde_json::from_str::<WorkspaceState>(json).is_err());
-    }
 
     fn bounds(width: i64, height: i64) -> WindowBounds {
         WindowBounds {
@@ -316,73 +349,68 @@ mod tests {
         }
     }
 
-    fn populated() -> WorkspaceState {
-        let mut state = grouped_workspace("chat");
-        state.tabs.insert(
-            "property".to_owned(),
-            TabRecord {
-                id: "property".to_owned(),
-                plugin: "properties".to_owned(),
-                title: None,
-                state: serde_json::json!({"trackIds": [9]}),
-            },
-        );
-        state.popouts.insert(
-            "win-tab".to_owned(),
-            PopoutWindowState {
-                window_id: "win-tab".to_owned(),
-                kind: PopoutWindowKind::Tab,
-                tab_id: Some("property".to_owned()),
-                origin_dock: DockZoneId::Right,
-                bounds: Some(bounds(400, 300)),
-            },
-        );
-        state.popouts.insert(
-            "win-bottom".to_owned(),
-            PopoutWindowState {
-                window_id: "win-bottom".to_owned(),
-                kind: PopoutWindowKind::BottomDock,
-                tab_id: None,
-                origin_dock: DockZoneId::Bottom,
-                bounds: None,
-            },
-        );
-        state.bottom_dock_popped_out_window_id = Some("win-bottom".to_owned());
-        state.active_worklist_id = Some(1);
-        state.main_window_bounds = Some(bounds(320, 260));
-        state
-    }
-
     fn assert_invalid(token: &str, mutate: impl FnOnce(&mut WorkspaceState)) {
-        let mut state = populated();
+        let mut state = WorkspaceState::default();
         mutate(&mut state);
         let err = state.validate().expect_err(token).to_string();
         assert!(err.contains(token), "{err}");
     }
 
     #[test]
-    fn default_and_populated_workspaces_validate() {
-        assert!(WorkspaceState::default().validate().is_ok());
-        let mut edges = populated();
-        edges.docks.left.size = 140;
-        edges.docks.right.size = 900;
-        edges.docks.bottom.size = 140;
-        edges.validate().expect("edge sizes");
+    fn default_workspace_matches_classic_workbench_and_validates() {
+        let state = WorkspaceState::default();
+        assert_eq!(
+            state,
+            WorkspaceState::from_preset(LayoutPresetId::ClassicWorkbench)
+        );
+        assert_eq!(state.resize_mode, CanvasResizeMode::FollowNoOverflow);
+        assert!(state.fixed_canvas_size.is_none());
+        assert_eq!(state.items.len(), 3);
+        assert_eq!(state.tabs.len(), 4);
+        assert!(state.validate().is_ok());
+        assert_eq!(
+            state
+                .find_tab_by_run_id("library", "main")
+                .map(|t| t.id.as_str()),
+            Some("tab-library-main")
+        );
+        assert!(state.has_run_id("chat", "new"));
+        assert!(!state.has_run_id("chat", "session:99"));
+    }
+
+    #[test]
+    fn legacy_dock_json_does_not_parse() {
+        let legacy = r#"{
+            "docks": {
+                "left": {"open":false,"size":300,"root":null,"activeGroupId":null},
+                "right": {"open":true,"size":360,"root":null,"activeGroupId":null},
+                "bottom": {"open":false,"size":240,"root":null,"activeGroupId":null}
+            },
+            "tabs": {},
+            "popouts": {}
+        }"#;
+        assert!(serde_json::from_str::<WorkspaceState>(legacy).is_err());
     }
 
     #[test]
     fn validate_rejects_every_broken_invariant() {
-        assert_invalid("dock size", |state| state.docks.left.size = 139);
-        assert_invalid("dock size", |state| state.docks.right.size = 901);
-        assert_invalid("dock size", |state| state.docks.bottom.size = 0);
+        assert_invalid("fixed canvas size", |state| {
+            state.fixed_canvas_size = Some(CanvasSizePx {
+                width: 359,
+                height: 220,
+            });
+        });
+        assert_invalid("fixed canvas size", |state| {
+            state.fixed_canvas_size = Some(CanvasSizePx {
+                width: 360,
+                height: 219,
+            });
+        });
         assert_invalid("window bounds", |state| {
             state.main_window_bounds = Some(bounds(319, 260));
         });
         assert_invalid("window bounds", |state| {
             state.main_window_bounds = Some(bounds(320, 259));
-        });
-        assert_invalid("window bounds", |state| {
-            state.popouts.get_mut("win-tab").unwrap().bounds = Some(bounds(100, 100));
         });
         assert_invalid("active_worklist_id", |state| {
             state.active_worklist_id = Some(0);
@@ -390,87 +418,155 @@ mod tests {
         assert_invalid("active_worklist_id", |state| {
             state.active_worklist_id = Some(-4);
         });
-        assert_invalid("tab id mismatch", |state| {
-            state.tabs.get_mut("tab").unwrap().id = "other".to_owned();
-        });
         assert_invalid("empty tab key", |state| {
-            let tab = state.tabs.get("tab").unwrap().clone();
+            let tab = state.tabs.values().next().unwrap().clone();
             state.tabs.insert(String::new(), tab);
         });
-        assert_invalid("missing dock tab", |state| {
-            state.tabs.remove("tab");
+        assert_invalid("tab id mismatch", |state| {
+            state.tabs.get_mut("tab-library-main").unwrap().id = "other".to_owned();
         });
-        assert_invalid("has no dock group or popout", |state| {
-            state.docks.remove("tab").unwrap();
+        assert_invalid("empty plugin id", |state| {
+            state
+                .tabs
+                .get_mut("tab-library-main")
+                .unwrap()
+                .plugin
+                .clear();
         });
-        assert_invalid("duplicate dock tab", |state| {
-            let Some(crate::DockNode::Group { tab_ids, .. }) = &mut state.docks.right.root else {
+        assert_invalid("empty run_id", |state| {
+            state
+                .tabs
+                .get_mut("tab-library-main")
+                .unwrap()
+                .run_id
+                .clear();
+        });
+        assert_invalid("duplicate run_id", |state| {
+            let chat = state.tabs.get_mut("tab-chat-new").unwrap();
+            chat.plugin = "library".to_owned();
+            chat.run_id = "main".to_owned();
+        });
+        assert_invalid("empty canvas item id", |state| {
+            *match &mut state.items[0] {
+                CanvasItem::Block { id, .. } | CanvasItem::Group { id, .. } => id,
+            } = String::new();
+        });
+        assert_invalid("duplicate canvas item id", |state| {
+            let first_id = state.items[0].id().to_owned();
+            *match &mut state.items[2] {
+                CanvasItem::Block { id, .. } | CanvasItem::Group { id, .. } => id,
+            } = first_id;
+        });
+        assert_invalid("out of grid bounds", |state| {
+            *state.items[0].rect_mut() = GridRect::new(40, 0, 16, 28);
+        });
+        assert_invalid("overlap", |state| {
+            *state.items[0].rect_mut() = GridRect::new(0, 0, 36, 28);
+        });
+        assert_invalid("at least two tabs", |state| {
+            let CanvasItem::Group { tab_ids, .. } = &mut state.items[1] else {
                 panic!("expected group");
             };
-            tab_ids.push("tab".to_owned());
+            tab_ids.pop();
         });
-        assert_invalid("active group", |state| {
-            state.docks.right.active_group_id = Some("missing".to_owned());
+        assert_invalid("active tab", |state| {
+            let CanvasItem::Group { active_tab_id, .. } = &mut state.items[1] else {
+                panic!("expected group");
+            };
+            *active_tab_id = "missing".to_owned();
         });
-        assert_invalid("popout window_id", |state| {
-            state.popouts.get_mut("win-tab").unwrap().window_id = "other".to_owned();
+        assert_invalid("missing tab record", |state| {
+            state.tabs.remove("tab-player-live");
         });
-        assert_invalid("empty popout key", |state| {
-            state.popouts.insert(
-                String::new(),
-                PopoutWindowState {
-                    window_id: String::new(),
-                    kind: PopoutWindowKind::BottomDock,
-                    tab_id: None,
-                    origin_dock: DockZoneId::Bottom,
-                    bounds: None,
+        assert_invalid("placed more than once", |state| {
+            let CanvasItem::Group { tab_ids, .. } = &mut state.items[1] else {
+                panic!("expected group");
+            };
+            tab_ids.push("tab-player-live".to_owned());
+        });
+        assert_invalid("has no canvas item", |state| {
+            state.items.pop();
+        });
+    }
+
+    #[test]
+    fn fixed_scroll_allows_192x128_and_rejects_beyond() {
+        let mut ws = WorkspaceState::from_preset(LayoutPresetId::PureListening);
+        ws.resize_mode = CanvasResizeMode::FixedScroll;
+        ws.fixed_canvas_size = Some(CanvasSizePx {
+            width: 360,
+            height: 220,
+        });
+        *ws.items[3].rect_mut() = GridRect::new(60, 36, 20, 12);
+        assert!(ws.validate().is_ok());
+
+        *ws.items[3].rect_mut() = GridRect::new(186, 124, 10, 6);
+        assert!(matches!(
+            ws.validate(),
+            Err(WorkspaceError::ItemOutOfBounds { .. })
+        ));
+    }
+
+    #[test]
+    fn legacy_24x16_workspace_migrates_to_48x32_on_deserialize() {
+        let legacy_json = serde_json::json!({
+            "resizeMode": "follow-no-overflow",
+            "items": [
+                {
+                    "type": "block",
+                    "id": "lib",
+                    "tabId": "tab-library-main",
+                    "rect": { "col": 0, "row": 0, "colSpan": 16, "rowSpan": 14 }
                 },
-            );
+                {
+                    "type": "block",
+                    "id": "player",
+                    "tabId": "tab-player-live",
+                    "rect": { "col": 0, "row": 14, "colSpan": 24, "rowSpan": 2 }
+                }
+            ],
+            "tabs": {
+                "tab-library-main": { "id": "tab-library-main", "plugin": "library", "runId": "main", "state": {} },
+                "tab-player-live": { "id": "tab-player-live", "plugin": "player", "runId": "live", "state": {} }
+            }
         });
-        assert_invalid("popout tab_id", |state| {
-            state.popouts.get_mut("win-tab").unwrap().tab_id = None;
+        let migrated: WorkspaceState =
+            serde_json::from_value(legacy_json).expect("deserialize legacy 24x16 workspace");
+        assert_eq!(migrated.grid_version, CURRENT_GRID_VERSION);
+        assert_eq!(migrated.items[0].rect(), GridRect::new(0, 0, 32, 28));
+        assert_eq!(migrated.items[1].rect(), GridRect::new(0, 28, 48, 4));
+        assert!(migrated.validate().is_ok());
+    }
+
+    #[test]
+    fn normalize_unwraps_one_tab_group_and_drops_empty_items() {
+        let mut ws = WorkspaceState::default();
+        ws.items.push(CanvasItem::Group {
+            id: "empty-group".to_owned(),
+            tab_ids: Vec::new(),
+            active_tab_id: String::new(),
+            rect: GridRect::new(0, 0, 4, 4),
         });
-        assert_invalid("popout tab_id", |state| {
-            state.popouts.get_mut("win-tab").unwrap().tab_id = Some(String::new());
-        });
-        assert_invalid("missing popout tab", |state| {
-            state.popouts.get_mut("win-tab").unwrap().tab_id = Some("gone".to_owned());
-        });
-        assert_invalid("duplicate popout tab", |state| {
-            state.popouts.insert(
-                "win-tab-2".to_owned(),
-                PopoutWindowState {
-                    window_id: "win-tab-2".to_owned(),
-                    kind: PopoutWindowKind::Tab,
-                    tab_id: Some("property".to_owned()),
-                    origin_dock: DockZoneId::Left,
-                    bounds: None,
-                },
-            );
-        });
-        assert_invalid("bottom dock tab_id", |state| {
-            state.popouts.get_mut("win-bottom").unwrap().tab_id = Some("tab".to_owned());
-        });
-        assert_invalid("missing its workspace reference", |state| {
-            state.bottom_dock_popped_out_window_id = None;
-        });
-        assert_invalid("bottom_dock_popped_out_window_id", |state| {
-            state.bottom_dock_popped_out_window_id = Some(String::new());
-        });
-        assert_invalid("bottom_dock_popped_out_window_id", |state| {
-            state.bottom_dock_popped_out_window_id = Some("missing-window".to_owned());
-        });
-        assert_invalid("bottom_dock_popped_out_window_id", |state| {
-            state.bottom_dock_popped_out_window_id = Some("win-tab".to_owned());
-        });
+        if let CanvasItem::Group { tab_ids, .. } = &mut ws.items[1] {
+            tab_ids.pop();
+        }
+        ws.tabs.remove("tab-chat-new");
+
+        ws.normalize();
+        assert_eq!(ws.items.len(), 3);
+        assert!(matches!(
+            &ws.items[1],
+            CanvasItem::Block { id, tab_id, .. } if id == "preset-classic-right" && tab_id == "tab-lyrics-live"
+        ));
+        assert!(ws.validate().is_ok());
     }
 
     #[test]
     fn lenient_deserialize_succeeds_before_validate_rejects() {
         let mut value = serde_json::to_value(WorkspaceState::default()).unwrap();
-        value["docks"]["left"]["size"] = serde_json::json!(10);
+        value["items"][0]["rect"]["colSpan"] = serde_json::json!(99);
         let state: WorkspaceState = serde_json::from_value(value).expect("lenient deserialize");
-        assert_eq!(state.docks.left.size, 10);
+        assert_eq!(state.items[0].rect().col_span, 99);
         assert!(state.validate().is_err());
     }
 }

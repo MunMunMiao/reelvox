@@ -2,7 +2,7 @@
 
 ## Quick Reference for Claude / AI Agents
 
-Read [AGENTS.md](AGENTS.md) for the authoritative `reelvox` architecture, crate tier boundaries, `gpui-kit` `0.11.0` testing contract, state-machine, lint and error conventions, LGPL FFmpeg sidecar rules, and build hygiene. Settled and rejected decisions are in [docs/project-decisions.md](docs/project-decisions.md).
+Read [AGENTS.md](AGENTS.md) for the authoritative `reelvox` architecture, crate tier boundaries, `gpui-kit` `0.13.0` testing contract, state-machine, lint and error conventions, LGPL FFmpeg sidecar rules, and build hygiene. Settled and rejected decisions are in [docs/project-decisions.md](docs/project-decisions.md).
 
 Essential commands:
 

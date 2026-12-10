@@ -3,11 +3,10 @@
 
 pub mod actions;
 pub mod app;
+pub mod canvas;
 mod cover;
 pub mod dialogs;
-pub mod dock;
 pub mod layout;
-pub mod library;
 pub mod menu;
 mod plugins;
 pub mod settings;
@@ -15,8 +14,10 @@ pub mod shell_bridge;
 pub mod state;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
+pub mod tool_window;
 #[cfg(any(test, feature = "test-support"))]
 pub mod ui_tree_audit;
+pub mod welcome;
 
 pub use app::{AppRootView, GpuiShellRuntime};
 pub use state::WorkbenchState;

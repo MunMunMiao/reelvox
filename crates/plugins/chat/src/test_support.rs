@@ -40,6 +40,7 @@ pub(super) fn record_slash_list(skills: &[SkillSummary], cursor: usize) -> Optio
     active
 }
 
+pub use crate::session_run_id;
 #[cfg(feature = "test-support")]
 pub use crate::{
     conversation_view::{CompactedContext, ConversationView},

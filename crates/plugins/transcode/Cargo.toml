@@ -2,6 +2,7 @@
 name = "rv-plugin-transcode"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 rust-version.workspace = true
 description = "Batch audio transcode queue for Reelvox."
@@ -10,17 +11,22 @@ description = "Batch audio transcode queue for Reelvox."
 test-support = []
 
 [dependencies]
-futures.workspace = true
 gpui-kit.workspace = true
 rv-app.workspace = true
 rv-core.workspace = true
-rv-media.workspace = true
 rv-plugin-api.workspace = true
 rv-ui-kit.workspace = true
 rfd.workspace = true
 serde.workspace = true
-tokio.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }
+rv-ui-kit = { workspace = true, features = ["test-support"] }
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true
