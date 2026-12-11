@@ -62,6 +62,43 @@ pub(super) fn render_section_header(
         .into_any_element()
 }
 
+fn row_frame(cx: &App) -> gpui_kit::Div {
+    div()
+        .min_h(metrics::CONTROL_H_MD)
+        .flex_row_dir(cx)
+        .items_center()
+        .justify_between()
+        .gap(metrics::SPACE_8)
+        .px(metrics::SPACE_10)
+        .py(metrics::SPACE_4)
+}
+
+fn row_label(label: SharedString, theme: MonoTheme, cx: &App) -> gpui_kit::Div {
+    div()
+        .min_w(px(0.))
+        .flex_1()
+        .text_size(metrics::FONT_SIZE_SM)
+        .text_color(theme.fg)
+        .text_start(cx)
+        .child(label.clone().test_text(label))
+}
+
+fn stepper_button(
+    id: gpui_kit::ElementId,
+    label: SharedString,
+    disabled: bool,
+    on_press: super::ActionHandler,
+    theme: &MonoTheme,
+    cx: &App,
+) -> impl IntoElement {
+    MonoButton::new(id, label)
+        .variant(MonoButtonVariant::Ghost)
+        .size(MonoButtonSize::Xs)
+        .build(theme, cx)
+        .disabled(disabled)
+        .on_click(move |_, window, cx| on_press(window, cx))
+}
+
 pub(super) fn render_row(
     row: BlockSettingsRow,
     drill_state: Entity<BlockSettingsDrillState>,
@@ -95,25 +132,13 @@ pub(super) fn render_row(
                 tabs = tabs.tab(tab);
             }
             if inline && hint.is_none() {
-                div()
-                    .min_h(metrics::CONTROL_H_MD)
-                    .flex_row_dir(cx)
-                    .items_center()
-                    .justify_between()
-                    .gap(metrics::SPACE_8)
-                    .px(metrics::SPACE_10)
+                row_frame(cx)
                     .py(metrics::SPACE_2)
                     .child(
-                        div()
-                            .min_w(px(0.))
-                            .flex_1()
+                        row_label(label, theme, cx)
                             .overflow_hidden()
                             .whitespace_nowrap()
-                            .text_ellipsis()
-                            .text_size(metrics::FONT_SIZE_SM)
-                            .text_color(theme.fg)
-                            .text_start(cx)
-                            .child(label.clone().test_text(label)),
+                            .text_ellipsis(),
                     )
                     .child(tabs)
                     .into_any_element()
@@ -157,25 +182,10 @@ pub(super) fn render_row(
                 .disabled(disabled)
                 .accessibility_label(label.clone())
                 .on_change(move |next, window, cx| on_change(*next, window, cx));
-            div()
-                .min_h(metrics::CONTROL_H_MD)
-                .flex_row_dir(cx)
-                .items_center()
-                .justify_between()
-                .gap(metrics::SPACE_8)
-                .px(metrics::SPACE_10)
-                .py(metrics::SPACE_4)
+            row_frame(cx)
                 .rounded(metrics::RADIUS_SM)
                 .hover(move |s| s.bg(theme.surface_menu_hover))
-                .child(
-                    div()
-                        .min_w(px(0.))
-                        .flex_1()
-                        .text_size(metrics::FONT_SIZE_SM)
-                        .text_color(theme.fg)
-                        .text_start(cx)
-                        .child(label.clone().test_text(label)),
-                )
+                .child(row_label(label, theme, cx))
                 .child(switch)
                 .into_any_element()
         }
@@ -263,37 +273,22 @@ pub(super) fn render_row(
             plus_label,
             plus_disabled,
             on_plus,
-        } => div()
-            .min_h(metrics::CONTROL_H_MD)
-            .flex_row_dir(cx)
-            .items_center()
-            .justify_between()
-            .gap(metrics::SPACE_8)
-            .px(metrics::SPACE_10)
-            .py(metrics::SPACE_4)
-            .child(
-                div()
-                    .min_w(px(0.))
-                    .flex_1()
-                    .text_size(metrics::FONT_SIZE_SM)
-                    .text_color(theme.fg)
-                    .text_start(cx)
-                    .child(label.clone().test_text(label)),
-            )
+        } => row_frame(cx)
+            .child(row_label(label, theme, cx))
             .child(
                 div()
                     .flex_shrink_0()
                     .flex_row_dir(cx)
                     .items_center()
                     .gap(metrics::SPACE_4)
-                    .child(
-                        MonoButton::new(minus_id, minus_label)
-                            .variant(MonoButtonVariant::Ghost)
-                            .size(MonoButtonSize::Xs)
-                            .build(&theme, cx)
-                            .disabled(minus_disabled)
-                            .on_click(move |_, window, cx| on_minus(window, cx)),
-                    )
+                    .child(stepper_button(
+                        minus_id,
+                        minus_label,
+                        minus_disabled,
+                        on_minus,
+                        &theme,
+                        cx,
+                    ))
                     .child(
                         div()
                             .min_w(STEPPER_READOUT_MIN_W)
@@ -304,14 +299,14 @@ pub(super) fn render_row(
                             .text_color(theme.fg)
                             .child(value_text.clone().test_text(value_text)),
                     )
-                    .child(
-                        MonoButton::new(plus_id, plus_label)
-                            .variant(MonoButtonVariant::Ghost)
-                            .size(MonoButtonSize::Xs)
-                            .build(&theme, cx)
-                            .disabled(plus_disabled)
-                            .on_click(move |_, window, cx| on_plus(window, cx)),
-                    ),
+                    .child(stepper_button(
+                        plus_id,
+                        plus_label,
+                        plus_disabled,
+                        on_plus,
+                        &theme,
+                        cx,
+                    )),
             )
             .into_any_element(),
         BlockSettingsRow::ChecklistGrid { columns, items } => {

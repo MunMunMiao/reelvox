@@ -254,13 +254,7 @@ pub struct AgentService {
     telemetry: Mutex<TelemetryState>,
 }
 
-impl std::fmt::Debug for AgentService {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("AgentService")
-            .finish_non_exhaustive()
-    }
-}
+crate::impl_debug_non_exhaustive!(AgentService);
 
 impl AgentService {
     /// Runs a synchronous chat-persistence call (a whole-conversation read or rewrite) on the
@@ -275,10 +269,7 @@ impl AgentService {
                 .spawn_blocking(move || work(&persistence))
                 .await
                 .map_err(|error| {
-                    ServiceError::new(
-                        RpcErrorCode::Internal,
-                        format!("Chat persistence task failed: {error}"),
-                    )
+                    ServiceError::internal(format!("Chat persistence task failed: {error}"))
                 })?,
             Err(_) => work(&persistence),
         }
@@ -420,13 +411,10 @@ impl AgentService {
                     .any(|run| run.conversation_id == conversation.id)
                 || active.compacting.contains(&conversation.id)
             {
-                return Err(ServiceError::new(
-                    RpcErrorCode::Conflict,
-                    format!(
-                        "Conversation {} already has an active operation",
-                        conversation.id
-                    ),
-                ));
+                return Err(ServiceError::conflict(format!(
+                    "Conversation {} already has an active operation",
+                    conversation.id
+                )));
             }
             active.streams.insert(
                 stream_id.to_owned(),
@@ -454,8 +442,7 @@ impl AgentService {
             .iter()
             .rposition(|message| message.role == "user")
         else {
-            return Err(ServiceError::new(
-                RpcErrorCode::InvalidArgument,
+            return Err(ServiceError::invalid_arg(
                 "Agent stream request requires a user message",
             ));
         };
@@ -760,13 +747,9 @@ impl AgentService {
                                     id: Some(message_id),
                                     name: Some(tool_result.name.to_string()),
                                     tool_call_id: Some(call_id),
-                                    tool_calls: None,
-                                    thinking: None,
-                                    block_order: None,
-                                    mid_conversation_change: None,
                                     metadata: Some(Map::from_iter([("toolResult".to_owned(), json!(&tool_result))])),
-                                    structured_output: None,
                                     created_at: Some(rv_core::now_iso()),
+                                    ..StoredMessage::default()
                                 });
                                 // Mark that a partial tool turn is in SQLite in case the future is dropped/aborted.
                                 run_guard.needs_db_tool_repair.store(true, Ordering::Release);
@@ -958,10 +941,7 @@ impl AgentService {
             );
         }
         let end_error = if cancelled {
-            Some(
-                ServiceError::new(RpcErrorCode::Cancelled, "Agent response was cancelled")
-                    .to_payload(),
-            )
+            Some(ServiceError::cancelled("Agent response was cancelled").to_payload())
         } else {
             run_error.as_ref().map(ServiceError::to_payload)
         };
@@ -981,10 +961,9 @@ impl AgentService {
                 .any(|run| run.conversation_id == conversation_id)
                 || !active.compacting.insert(conversation_id)
             {
-                return Err(ServiceError::new(
-                    RpcErrorCode::Conflict,
-                    format!("Cannot compact conversation {conversation_id} while a run is active"),
-                ));
+                return Err(ServiceError::conflict(format!(
+                    "Cannot compact conversation {conversation_id} while a run is active"
+                )));
             }
             ConversationGuard {
                 service: self,
@@ -1120,7 +1099,7 @@ fn library_deps_with_scope(deps: &LibraryToolsDeps, worklist: Option<i64>) -> Li
 
 pub fn classify_agent_error(message: &str, is_aborted: bool) -> ServiceError {
     if is_aborted {
-        return ServiceError::new(RpcErrorCode::Cancelled, "Agent response was cancelled");
+        return ServiceError::cancelled("Agent response was cancelled");
     }
     let redacted = rv_secrets::redact_sensitive_text(message);
     let lower = redacted.to_ascii_lowercase();
@@ -1130,11 +1109,11 @@ pub fn classify_agent_error(message: &str, is_aborted: bool) -> ServiceError {
         || lower.contains("invalid api key")
         || lower.contains("authentication")
     {
-        return ServiceError::new(RpcErrorCode::AuthFailed, redacted);
+        return ServiceError::auth_failed(redacted);
     }
     if lower.contains("429") || lower.contains("rate limit") || lower.contains("too many requests")
     {
-        return ServiceError::new(RpcErrorCode::RateLimited, redacted);
+        return ServiceError::rate_limited(redacted);
     }
     if lower.contains("econnrefused")
         || lower.contains("enotfound")
@@ -1143,9 +1122,9 @@ pub fn classify_agent_error(message: &str, is_aborted: bool) -> ServiceError {
         || lower.contains("network")
         || lower.contains("socket")
     {
-        return ServiceError::new(RpcErrorCode::NetworkError, redacted);
+        return ServiceError::network_error(redacted);
     }
-    ServiceError::new(RpcErrorCode::ProviderError, redacted)
+    ServiceError::provider_error(redacted)
 }
 
 pub(crate) fn classify_prompt_error(error: PromptError) -> ServiceError {
@@ -1170,9 +1149,9 @@ pub(crate) fn classify_prompt_error(error: PromptError) -> ServiceError {
         })
         .unwrap_or(&report.message);
     match (report.http_status, report.kind.code()) {
-        (Some(401 | 403), _) => ServiceError::new(RpcErrorCode::AuthFailed, message),
-        (Some(429), _) => ServiceError::new(RpcErrorCode::RateLimited, message),
-        (None, "http" | "timeout") => ServiceError::new(RpcErrorCode::NetworkError, message),
+        (Some(401 | 403), _) => ServiceError::auth_failed(message),
+        (Some(429), _) => ServiceError::rate_limited(message),
+        (None, "http" | "timeout") => ServiceError::network_error(message),
         (_, "cancelled") => classify_agent_error("", true),
         _ => classify_agent_error(message, false),
     }
@@ -1235,16 +1214,7 @@ pub fn extract_incoming_messages(
                 role: role_name(message.role),
                 content: Value::String(text),
                 id: message.id.clone(),
-                name: None,
-                tool_call_id: None,
-                tool_calls: None,
-                thinking: None,
-                block_order: None,
-                error: None,
-                mid_conversation_change: None,
-                metadata: None,
-                structured_output: None,
-                created_at: None,
+                ..StoredMessage::default()
             });
         }
     }
@@ -1254,25 +1224,10 @@ pub fn extract_incoming_messages(
             .as_deref()
             .filter(|text| !text.trim().is_empty())
     {
-        out.push(StoredMessage {
-            role: "user".to_owned(),
-            content: Value::String(prompt.to_owned()),
-            id: None,
-            name: None,
-            tool_call_id: None,
-            tool_calls: None,
-            thinking: None,
-            block_order: None,
-            error: None,
-            mid_conversation_change: None,
-            metadata: None,
-            structured_output: None,
-            created_at: None,
-        });
+        out.push(StoredMessage::new("user", Value::String(prompt.to_owned())));
     }
     if out.is_empty() {
-        return Err(ServiceError::new(
-            RpcErrorCode::InvalidArgument,
+        return Err(ServiceError::invalid_arg(
             "Agent stream request requires a non-empty prompt or messages",
         ));
     }
@@ -1581,16 +1536,12 @@ fn assistant_message(
             Value::String(text.to_owned())
         },
         id: Some(message_id),
-        name: None,
-        tool_call_id: None,
-        tool_calls: if calls.is_empty() { None } else { Some(calls) },
+        tool_calls: (!calls.is_empty()).then_some(calls),
         thinking,
         block_order,
-        error: None,
-        mid_conversation_change: None,
         metadata: (!metadata.is_empty()).then_some(metadata),
-        structured_output: None,
         created_at: Some(rv_core::now_iso()),
+        ..StoredMessage::default()
     }
 }
 

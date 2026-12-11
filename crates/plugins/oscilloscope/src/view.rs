@@ -1,25 +1,19 @@
 //! The oscilloscope tab: a real-time audio tap, the analyser, and the `⚙` configuration popover.
 
-use std::rc::Rc;
-use std::time::Instant;
-
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::prelude::*;
 use gpui_kit::{App, Context, IntoElement, Render, SharedString, Subscription, Window, div};
+use rv_audio::TapPoint;
 use rv_audio::analysis::{
     ChannelMode, OscilloscopeAnalyzer, TrailLevel, TriggerMode, channel_labels,
     extract_channel_frames,
 };
-use rv_audio::{AudioTap, AudioTapLease, AudioTapSnapshot, TapPoint};
 use rv_core::MeterPaletteChoice;
+use rv_plugin_api::PluginHost;
 use rv_plugin_api::realtime::{
-    StartupPump, analyzer_header, meter_palette_swatch, schedule_realtime_frame,
+    RealtimeTapDriver, SettingsRows, analyzer_header, meter_palette_swatch, schedule_realtime_frame,
 };
-use rv_plugin_api::{HostEvent, PluginHost, TabVisibility};
-use rv_ui_kit::components::{
-    BlockSettingsOption, BlockSettingsPopover, BlockSettingsRow, BlockSettingsSection,
-    BlockSettingsSegment, PlotCanvas,
-};
+use rv_ui_kit::components::{BlockSettingsSection, PlotCanvas};
 use rv_ui_kit::theme::{MonoTheme, metrics};
 
 use crate::render::{self, ScopeData};
@@ -146,18 +140,11 @@ pub struct OscilloscopeView {
     id: SharedString,
     host: PluginHost,
     state: OscilloscopeState,
-    tap: AudioTap,
-    visible: bool,
-    lease: Option<AudioTapLease>,
-    snapshot: AudioTapSnapshot,
+    driver: RealtimeTapDriver,
     last_channels: usize,
     last_sample_rate: u32,
-    last_seen_seq: Option<u64>,
-    lanes: Vec<Vec<f32>>,
     analyzer: OscilloscopeAnalyzer,
-    last_tick: Instant,
     config_open: bool,
-    startup_pump: StartupPump,
     _events: Subscription,
 }
 
@@ -175,76 +162,39 @@ impl std::fmt::Debug for OscilloscopeView {
 impl OscilloscopeView {
     pub(crate) fn new(tab_id: SharedString, host: PluginHost, cx: &mut Context<Self>) -> Self {
         let state: OscilloscopeState = host.state(cx);
-        let tap = host.services().app(cx).transport().audio_tap();
-        let visible = host.services().tab_visibility(&tab_id, cx) == TabVisibility::Visible;
-        let lease = visible.then(|| tap.subscribe());
-        let events = host.services().events(cx);
-        let subscription = cx.subscribe(&events, |view: &mut Self, _, event, cx| match event {
-            HostEvent::TabVisibilityChanged { tab_id, visibility } if tab_id == &view.tab_id => {
-                view.visible = *visibility == TabVisibility::Visible;
-                view.lease = view.visible.then(|| view.tap.subscribe());
-                view.startup_pump = StartupPump::new();
-                if view.visible {
-                    view.startup_pump =
-                        StartupPump::for_player(view.host.services().player(cx).status);
-                    view.last_tick = Instant::now();
-                    cx.notify();
-                }
-            }
-            HostEvent::TabClosed { tab_id } if tab_id == &view.tab_id => {
-                view.visible = false;
-                view.lease = None;
-                view.startup_pump = StartupPump::new();
-            }
-            HostEvent::PlayerChanged(player) if view.visible => {
-                view.last_tick = Instant::now();
-                view.startup_pump = StartupPump::for_player(player.status);
-                cx.notify();
-            }
-            _ => {}
-        });
-        let startup_pump = if visible {
-            StartupPump::for_player(host.services().player(cx).status)
-        } else {
-            StartupPump::new()
-        };
+        let driver = RealtimeTapDriver::new(tab_id.clone(), &host, cx);
+        let subscription =
+            RealtimeTapDriver::subscribe(&host, cx, |view: &mut Self| &mut view.driver);
         Self {
             id: format!("oscilloscope-{tab_id}").into(),
             tab_id,
             host,
             state: state.sanitized(),
-            tap,
-            visible,
-            lease,
-            snapshot: AudioTapSnapshot::default(),
+            driver,
             last_channels: 0,
             last_sample_rate: SAMPLE_RATE_FALLBACK,
-            last_seen_seq: None,
-            lanes: Vec::new(),
             analyzer: OscilloscopeAnalyzer::new(),
-            last_tick: Instant::now(),
             config_open: false,
-            startup_pump,
             _events: subscription,
         }
     }
 
     fn animation_step(&mut self, dt_secs: f32) -> bool {
         let moving = self.tick(dt_secs);
-        self.visible && (self.startup_pump.step(self.snapshot.is_signal_active()) || moving)
+        self.driver.step_animation(moving)
     }
 
     fn effective_sample_rate(&self) -> u32 {
-        if self.snapshot.sample_rate > 0 {
-            self.snapshot.sample_rate
+        if self.driver.snapshot.sample_rate > 0 {
+            self.driver.snapshot.sample_rate
         } else {
             self.last_sample_rate
         }
     }
 
     fn display_channels(&self) -> usize {
-        if self.snapshot.channels > 0 {
-            self.snapshot.channels
+        if self.driver.snapshot.channels > 0 {
+            self.driver.snapshot.channels
         } else if !self.analyzer.trails().is_empty() {
             self.last_channels
         } else {
@@ -255,7 +205,7 @@ impl OscilloscopeView {
     /// Drain the tap, rebuild the lanes and feed the analyser. Returns whether another frame is
     /// needed (the signal is active or trails are still damping smoothly to rest).
     fn tick(&mut self, dt_secs: f32) -> bool {
-        if !self.visible {
+        if !self.driver.is_visible() {
             return false;
         }
         let sample_rate = self.effective_sample_rate();
@@ -264,30 +214,34 @@ impl OscilloscopeView {
         let max_frames = window_frames
             .saturating_mul(2)
             .clamp(MIN_SNAPSHOT_FRAMES, MAX_SNAPSHOT_FRAMES);
-        self.tap
-            .read_snapshot(self.state.tap_point, max_frames, &mut self.snapshot);
-        if self.snapshot.channels > 0 {
-            self.last_channels = self.snapshot.channels;
+        self.driver.read_snapshot(self.state.tap_point, max_frames);
+        if self.driver.snapshot.channels > 0 {
+            self.last_channels = self.driver.snapshot.channels;
         }
-        if self.snapshot.sample_rate > 0 {
-            self.last_sample_rate = self.snapshot.sample_rate;
+        if self.driver.snapshot.sample_rate > 0 {
+            self.last_sample_rate = self.driver.snapshot.sample_rate;
         }
-        let active = self.snapshot.is_signal_active();
+        let active = self.driver.snapshot.is_signal_active();
         if active {
-            if self.last_seen_seq != Some(self.snapshot.seq) {
-                self.last_seen_seq = Some(self.snapshot.seq);
-                let channels = self.snapshot.channels;
+            if self.driver.last_seen_seq != Some(self.driver.snapshot.seq) {
+                self.driver.last_seen_seq = Some(self.driver.snapshot.seq);
+                let channels = self.driver.snapshot.channels;
                 let mode = self.effective_channel_mode();
-                extract_channel_frames(&self.snapshot.samples, channels, mode, &mut self.lanes);
+                extract_channel_frames(
+                    &self.driver.snapshot.samples,
+                    channels,
+                    mode,
+                    &mut self.driver.lanes,
+                );
                 if self.state.view_mode == ScopeViewMode::XyVector && channels <= 1 {
                     // A mono source has no Lissajous plane: duplicate it so the plot stays finite.
-                    let mono = self.lanes.first().cloned().unwrap_or_default();
-                    self.lanes.clear();
-                    self.lanes.push(mono.clone());
-                    self.lanes.push(mono);
+                    let mono = self.driver.lanes.first().cloned().unwrap_or_default();
+                    self.driver.lanes.clear();
+                    self.driver.lanes.push(mono.clone());
+                    self.driver.lanes.push(mono);
                 }
                 self.analyzer.update(
-                    &self.lanes,
+                    &self.driver.lanes,
                     self.effective_sample_rate(),
                     self.state.time_window_ms,
                     self.state.trigger,
@@ -298,7 +252,7 @@ impl OscilloscopeView {
                 );
             }
         } else {
-            self.last_seen_seq = Some(self.snapshot.seq);
+            self.driver.last_seen_seq = Some(self.driver.snapshot.seq);
             self.analyzer.update(
                 &[],
                 self.effective_sample_rate(),
@@ -365,303 +319,105 @@ impl OscilloscopeView {
         format!("oscilloscope-{}-sel-{key}", self.tab_id)
     }
 
-    fn current_label<T: Copy + PartialEq>(
-        &self,
-        entries: &[(T, &'static str, &'static str)],
-        current: T,
-        cx: &App,
-    ) -> String {
-        entries
-            .iter()
-            .find(|(value, _, _)| *value == current)
-            .map_or_else(String::new, |(_, _, key)| self.host.t(key, cx))
-    }
+    fn config_sections(&self, theme: &MonoTheme, cx: &Context<Self>) -> Vec<BlockSettingsSection> {
+        let rows = SettingsRows::new(&self.host, cx);
+        let opt = |suffix: &str| self.option_id(suffix);
+        let display_section = rows
+            .section("oscilloscope.config.sectionDisplay")
+            .row(rows.drill_swatched(
+                (self.select_id("palette"), "palette"),
+                "oscilloscope.config.palette",
+                &PALETTE_OPTIONS,
+                self.state.palette,
+                opt,
+                |c| meter_palette_swatch(c, theme),
+                |v, c, cx| v.edit(cx, |s| s.palette = c),
+            ))
+            .row(rows.segmented_table(
+                self.select_id("view"),
+                "oscilloscope.config.viewMode",
+                &VIEW_OPTIONS,
+                self.state.view_mode,
+                opt,
+                |v, m, cx| v.edit(cx, |s| s.view_mode = m),
+            ))
+            .row(rows.segmented_table(
+                self.select_id("width"),
+                "oscilloscope.config.lineWidth",
+                &WIDTH_OPTIONS,
+                self.state.line_width,
+                opt,
+                |v, w, cx| v.edit(cx, |s| s.line_width = w),
+            ))
+            .row(rows.segmented_table(
+                self.select_id("trail"),
+                "oscilloscope.config.trail",
+                &TRAIL_OPTIONS,
+                self.state.trail,
+                opt,
+                |v, t, cx| v.edit(cx, |s| s.trail = t),
+            ))
+            .row(rows.switch(
+                self.option_id("grid"),
+                "oscilloscope.config.showGrid",
+                self.state.show_grid,
+                |v, checked, cx| v.edit(cx, |s| s.show_grid = checked),
+            ));
 
-    fn segmented_choice<T: Copy + PartialEq + 'static>(
-        &self,
-        label_key: &'static str,
-        trigger: &str,
-        entries: &'static [(T, &'static str, &'static str)],
-        current: T,
-        cx: &mut Context<Self>,
-        apply: impl Fn(&mut Self, T, &mut Context<Self>) + 'static,
-    ) -> BlockSettingsRow {
-        let pane = cx.entity().downgrade();
-        let selected_index = entries
-            .iter()
-            .position(|(value, _, _)| *value == current)
-            .unwrap_or(0);
-        let segments = entries
-            .iter()
-            .map(|(_, id, key)| BlockSettingsSegment::new(self.option_id(id), self.host.t(key, cx)))
-            .collect();
-        BlockSettingsRow::segmented(
-            self.select_id(trigger),
-            self.host.t(label_key, cx),
-            segments,
-            selected_index,
-            move |ix, _, cx| {
-                if let Some((value, _, _)) = entries.get(ix) {
-                    let value = *value;
-                    let _ = pane.update(cx, |view, cx| apply(view, value, cx));
-                }
-            },
-        )
-    }
-
-    fn drill_choice<T: Copy + PartialEq + 'static>(
-        &self,
-        label_key: &'static str,
-        trigger: &'static str,
-        entries: &'static [(T, &'static str, &'static str)],
-        current: T,
-        cx: &mut Context<Self>,
-        apply: impl Fn(&mut Self, T, &mut Context<Self>) + 'static,
-    ) -> BlockSettingsRow {
-        let pane = cx.entity().downgrade();
-        let apply = Rc::new(apply);
-        let options = entries
-            .iter()
-            .map(|(value, id, key)| {
-                let value = *value;
-                let pane = pane.clone();
-                let apply = Rc::clone(&apply);
-                BlockSettingsOption::new(
-                    self.option_id(id),
-                    self.host.t(key, cx),
-                    value == current,
-                    move |_, cx| {
-                        let _ = pane.update(cx, |view, cx| apply(view, value, cx));
-                    },
-                )
-            })
-            .collect();
-        BlockSettingsRow::drill(
-            self.select_id(trigger),
-            trigger,
-            self.host.t(label_key, cx),
-            self.current_label(entries, current, cx),
-            None,
-            options,
-        )
-    }
-
-    fn palette_row(&self, theme: &MonoTheme, cx: &mut Context<Self>) -> BlockSettingsRow {
-        let pane = cx.entity().downgrade();
-        let current = self.state.palette;
-        let options = PALETTE_OPTIONS
-            .iter()
-            .map(|(value, id, key)| {
-                let value = *value;
-                let pane = pane.clone();
-                BlockSettingsOption::new(
-                    self.option_id(id),
-                    self.host.t(key, cx),
-                    value == current,
-                    move |_, cx| {
-                        let _ = pane.update(cx, |view, cx| view.set_palette(value, cx));
-                    },
-                )
-                .swatch(Some(meter_palette_swatch(value, theme)))
-            })
-            .collect();
-        BlockSettingsRow::drill(
-            self.select_id("palette"),
-            "palette",
-            self.host.t("oscilloscope.config.palette", cx),
-            self.current_label(&PALETTE_OPTIONS, current, cx),
-            Some(meter_palette_swatch(current, theme)),
-            options,
-        )
-    }
-
-    fn time_row(&self, cx: &mut Context<Self>) -> BlockSettingsRow {
-        let pane = cx.entity().downgrade();
-        let current = self.state.time_window_ms;
-        let options = TIME_WINDOWS_MS
-            .iter()
-            .map(|&ms| {
-                let pane = pane.clone();
-                BlockSettingsOption::new(
-                    self.option_id(&format!("time-{ms}")),
-                    format!("{ms} ms"),
-                    ms == current,
-                    move |_, cx| {
-                        let _ = pane.update(cx, |view, cx| view.set_time_window(ms, cx));
-                    },
-                )
-            })
-            .collect();
-        BlockSettingsRow::drill(
-            self.select_id("time"),
-            "time",
-            self.host.t("oscilloscope.config.timeWindow", cx),
-            format!("{current} ms"),
-            None,
-            options,
-        )
-    }
-
-    fn gain_row(&self, cx: &mut Context<Self>) -> BlockSettingsRow {
-        let pane = cx.entity().downgrade();
-        let current = self.state.vertical_gain;
-        let selected_index = VERTICAL_GAINS
-            .iter()
-            .position(|g| *g == current)
-            .unwrap_or(0);
-        let segments = VERTICAL_GAINS
-            .iter()
-            .map(|gain| {
-                BlockSettingsSegment::new(
-                    self.option_id(&format!("gain-{gain}")),
-                    format!("{gain}×"),
-                )
-            })
-            .collect();
-        BlockSettingsRow::segmented_inline(
-            self.select_id("gain"),
-            self.host.t("oscilloscope.config.verticalGain", cx),
-            segments,
-            selected_index,
-            move |ix, _, cx| {
-                if let Some(&gain) = VERTICAL_GAINS.get(ix) {
-                    let _ = pane.update(cx, |view, cx| view.set_vertical_gain(gain, cx));
-                }
-            },
-        )
-    }
-
-    fn grid_row(&self, cx: &mut Context<Self>) -> BlockSettingsRow {
-        let pane = cx.entity().downgrade();
-        BlockSettingsRow::switch(
-            self.option_id("grid"),
-            self.host.t("oscilloscope.config.showGrid", cx),
-            self.state.show_grid,
-            move |checked, _, cx| {
-                let _ = pane.update(cx, |view, cx| view.set_show_grid(checked, cx));
-            },
-        )
-    }
-
-    fn config_sections(
-        &self,
-        theme: &MonoTheme,
-        cx: &mut Context<Self>,
-    ) -> Vec<BlockSettingsSection> {
-        let display_section =
-            BlockSettingsSection::titled(self.host.t("oscilloscope.config.sectionDisplay", cx))
-                .row(self.palette_row(theme, cx))
-                .row(self.segmented_choice(
-                    "oscilloscope.config.viewMode",
-                    "view",
-                    &VIEW_OPTIONS,
-                    self.state.view_mode,
-                    cx,
-                    |view, view_mode, cx| view.set_view_mode(view_mode, cx),
-                ))
-                .row(self.segmented_choice(
-                    "oscilloscope.config.lineWidth",
-                    "width",
-                    &WIDTH_OPTIONS,
-                    self.state.line_width,
-                    cx,
-                    |view, line_width, cx| view.set_line_width(line_width, cx),
-                ))
-                .row(self.segmented_choice(
-                    "oscilloscope.config.trail",
-                    "trail",
-                    &TRAIL_OPTIONS,
-                    self.state.trail,
-                    cx,
-                    |view, trail, cx| view.set_trail(trail, cx),
-                ))
-                .row(self.grid_row(cx));
-
-        let capture_section =
-            BlockSettingsSection::titled(self.host.t("oscilloscope.config.sectionCapture", cx))
-                .row(self.segmented_choice(
-                    "oscilloscope.config.tapPoint",
-                    "tap",
-                    &TAP_OPTIONS,
-                    self.state.tap_point,
-                    cx,
-                    |view, tap_point, cx| view.set_tap_point(tap_point, cx),
-                ))
-                .row(self.drill_choice(
-                    "oscilloscope.config.channelMode",
-                    "channel",
-                    &CHANNEL_OPTIONS,
-                    self.state.channel_mode,
-                    cx,
-                    |view, channel_mode, cx| view.set_channel_mode(channel_mode, cx),
-                ))
-                .row(self.drill_choice(
-                    "oscilloscope.config.trigger",
-                    "trigger",
-                    &TRIGGER_OPTIONS,
-                    self.state.trigger,
-                    cx,
-                    |view, trigger, cx| view.set_trigger(trigger, cx),
-                ))
-                .row(self.time_row(cx))
-                .row(self.gain_row(cx));
+        let capture_section = rows
+            .section("oscilloscope.config.sectionCapture")
+            .row(rows.segmented_table(
+                self.select_id("tap"),
+                "oscilloscope.config.tapPoint",
+                &TAP_OPTIONS,
+                self.state.tap_point,
+                opt,
+                |v, t, cx| v.edit(cx, |s| s.tap_point = t),
+            ))
+            .row(rows.drill_table(
+                (self.select_id("channel"), "channel"),
+                "oscilloscope.config.channelMode",
+                &CHANNEL_OPTIONS,
+                self.state.channel_mode,
+                opt,
+                |v, m, cx| v.edit(cx, |s| s.channel_mode = m),
+            ))
+            .row(rows.drill_table(
+                (self.select_id("trigger"), "trigger"),
+                "oscilloscope.config.trigger",
+                &TRIGGER_OPTIONS,
+                self.state.trigger,
+                opt,
+                |v, t, cx| v.edit(cx, |s| s.trigger = t),
+            ))
+            .row(rows.drill(
+                (self.select_id("time"), "time"),
+                "oscilloscope.config.timeWindow",
+                &TIME_WINDOWS_MS,
+                self.state.time_window_ms,
+                |ms| (self.option_id(&format!("time-{ms}")), format!("{ms} ms")),
+                |v, ms, cx| v.edit(cx, |s| s.time_window_ms = ms),
+            ))
+            .row(rows.segmented_inline(
+                self.select_id("gain"),
+                "oscilloscope.config.verticalGain",
+                &VERTICAL_GAINS,
+                self.state.vertical_gain,
+                |g| (self.option_id(&format!("gain-{g}")), format!("{g}×")),
+                |v, g, cx| v.edit(cx, |s| s.vertical_gain = g),
+            ));
 
         vec![display_section, capture_section]
     }
 
     fn commit(&mut self, cx: &mut Context<Self>) {
-        self.last_seen_seq = None;
+        self.driver.invalidate_seq();
         self.host.set_state(&self.state, cx);
         cx.notify();
     }
 
-    fn set_palette(&mut self, palette: MeterPaletteChoice, cx: &mut Context<Self>) {
-        self.state.palette = palette;
-        self.commit(cx);
-    }
-
-    fn set_tap_point(&mut self, tap_point: TapPoint, cx: &mut Context<Self>) {
-        self.state.tap_point = tap_point;
-        self.commit(cx);
-    }
-
-    fn set_view_mode(&mut self, view_mode: ScopeViewMode, cx: &mut Context<Self>) {
-        self.state.view_mode = view_mode;
-        self.commit(cx);
-    }
-
-    fn set_channel_mode(&mut self, channel_mode: ChannelMode, cx: &mut Context<Self>) {
-        self.state.channel_mode = channel_mode;
-        self.commit(cx);
-    }
-
-    fn set_trigger(&mut self, trigger: TriggerMode, cx: &mut Context<Self>) {
-        self.state.trigger = trigger;
-        self.commit(cx);
-    }
-
-    fn set_time_window(&mut self, time_window_ms: u32, cx: &mut Context<Self>) {
-        self.state.time_window_ms = time_window_ms;
-        self.commit(cx);
-    }
-
-    fn set_vertical_gain(&mut self, vertical_gain: u8, cx: &mut Context<Self>) {
-        self.state.vertical_gain = vertical_gain;
-        self.commit(cx);
-    }
-
-    fn set_line_width(&mut self, line_width: ScopeLineWidth, cx: &mut Context<Self>) {
-        self.state.line_width = line_width;
-        self.commit(cx);
-    }
-
-    fn set_trail(&mut self, trail: TrailLevel, cx: &mut Context<Self>) {
-        self.state.trail = trail;
-        self.commit(cx);
-    }
-
-    fn set_show_grid(&mut self, show_grid: bool, cx: &mut Context<Self>) {
-        self.state.show_grid = show_grid;
+    fn edit(&mut self, cx: &mut Context<Self>, mutate: impl FnOnce(&mut OscilloscopeState)) {
+        mutate(&mut self.state);
         self.commit(cx);
     }
 
@@ -674,46 +430,32 @@ impl OscilloscopeView {
 
 impl Render for OscilloscopeView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let now = Instant::now();
-        let dt = now
-            .saturating_duration_since(self.last_tick)
-            .as_secs_f32()
-            .clamp(MIN_TICK_SECS, MAX_TICK_SECS);
-        self.last_tick = now;
+        let dt = self.driver.take_dt().clamp(MIN_TICK_SECS, MAX_TICK_SECS);
         let keep_animating = self.animation_step(dt);
         schedule_realtime_frame(keep_animating, window);
         let theme = self.host.services().theme(cx);
         let palette = theme.meter_palette(self.state.palette);
         let readout = self.readout(cx);
-        let pane = cx.entity().downgrade();
-
-        let on_reset = {
-            let pane = pane.clone();
-            move |_: &mut Window, cx: &mut App| {
-                let _ = pane.update(cx, |view, cx| view.reset_to_defaults(cx));
-            }
-        };
-        let on_open_change = move |open: bool, _: &mut Window, cx: &mut App| {
-            let _ = pane.update(cx, |view, cx| {
-                view.config_open = open;
-                cx.notify();
-            });
-        };
-        let mut popover = BlockSettingsPopover::new(
-            format!("{}-config-popover", self.id),
-            format!("{}-config-btn", self.id),
-            self.host.t("oscilloscope.config.open", cx),
-            self.host.t("oscilloscope.config.title", cx),
-            theme,
-        )
-        .open(self.config_open)
-        .back_label(self.host.t("shell.blockSettings.back", cx))
-        .reset(
-            format!("{}-reset", self.id),
-            self.host.t("oscilloscope.config.reset", cx),
-            on_reset,
-        )
-        .on_open_change(on_open_change);
+        let rows = SettingsRows::new(&self.host, cx);
+        let mut popover = rows
+            .popover(
+                (
+                    format!("{}-config-popover", self.id),
+                    format!("{}-config-btn", self.id),
+                ),
+                ("oscilloscope.config.open", "oscilloscope.config.title"),
+                self.config_open,
+                theme,
+                |view, open, cx| {
+                    view.config_open = open;
+                    cx.notify();
+                },
+            )
+            .reset(
+                format!("{}-reset", self.id),
+                rows.t("oscilloscope.config.reset"),
+                rows.action(|view, cx| view.reset_to_defaults(cx)),
+            );
         if self.config_open {
             popover = popover.sections(self.config_sections(&theme, cx));
         }
@@ -760,7 +502,7 @@ impl OscilloscopeView {
 
     pub fn step_dt_for_test(&mut self, dt_secs: f32, cx: &mut Context<Self>) -> bool {
         let keep_animating = self.animation_step(dt_secs.clamp(MIN_TICK_SECS, MAX_TICK_SECS));
-        self.last_tick = Instant::now();
+        self.driver.reset_tick();
         cx.notify();
         keep_animating
     }

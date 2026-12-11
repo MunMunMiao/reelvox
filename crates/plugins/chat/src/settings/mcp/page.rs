@@ -16,11 +16,7 @@ pub struct McpPage {
     _subscriptions: Vec<Subscription>,
 }
 
-impl std::fmt::Debug for McpPage {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.debug_struct("McpPage").finish_non_exhaustive()
-    }
-}
+debug_non_exhaustive!(McpPage);
 
 impl McpPage {
     pub(in crate::settings) fn new(

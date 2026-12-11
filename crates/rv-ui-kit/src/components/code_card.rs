@@ -39,16 +39,7 @@ pub struct CodeCard {
     style: StyleRefinement,
 }
 
-impl std::fmt::Debug for CodeCard {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("CodeCard")
-            .field("id", &self.id)
-            .field("language", &self.language)
-            .field("copied", &self.copied)
-            .finish_non_exhaustive()
-    }
-}
+impl_debug_non_exhaustive!(CodeCard, id, language, copied);
 
 impl CodeCard {
     pub fn new(
@@ -74,60 +65,27 @@ impl CodeCard {
         }
     }
 
-    /// Element id for the language label (defaults to `<id>-lang`).
-    pub fn lang_id(mut self, id: impl Into<ElementId>) -> Self {
-        self.lang_id = Some(id.into());
-        self
-    }
-
-    /// Element id for the copy button (defaults to `<id>-copy`).
-    pub fn copy_id(mut self, id: impl Into<ElementId>) -> Self {
-        self.copy_id = Some(id.into());
-        self
-    }
-
-    /// Accessible name and tooltip for the copy button.
-    pub fn copy_label(mut self, label: impl Into<SharedString>) -> Self {
-        self.copy_label = Some(label.into());
-        self
-    }
-
-    /// Shows the copy label text while the caller's copied state is active.
-    pub fn copied(mut self, copied: bool) -> Self {
-        self.copied = copied;
-        self
-    }
-
-    /// Fires immediately after the body is written to the clipboard.
-    pub fn on_copied(mut self, handler: impl Fn(&mut Window, &mut App) + 'static) -> Self {
-        self.on_copied = Some(Rc::new(handler));
-        self
-    }
-
-    /// Element id for the horizontal scroll viewport (defaults to `<id>-scroll`).
-    pub fn scroll_id(mut self, id: impl Into<ElementId>) -> Self {
-        self.scroll_id = Some(id.into());
-        self
-    }
-
-    /// Reuses a caller-owned scroll handle instead of an internally keyed one.
-    pub fn scroll_handle(mut self, scroll: ScrollHandle) -> Self {
-        self.scroll_handle = Some(scroll);
-        self
-    }
-
-    /// The code body (a `TextView::markdown` or any element).
-    pub fn body(mut self, body: impl IntoElement) -> Self {
-        self.body = Some(body.into_any_element());
-        self
+    builder_setters! {
+        /// Element id for the language label (defaults to `<id>-lang`).
+        opt_into lang_id: ElementId;
+        /// Element id for the copy button (defaults to `<id>-copy`).
+        opt_into copy_id: ElementId;
+        /// Accessible name and tooltip for the copy button.
+        opt_into copy_label: SharedString;
+        /// Shows the copy label text while the caller's copied state is active.
+        copied: bool;
+        /// Fires immediately after the body is written to the clipboard.
+        opt_rc on_copied: (&mut Window, &mut App);
+        /// Element id for the horizontal scroll viewport (defaults to `<id>-scroll`).
+        opt_into scroll_id: ElementId;
+        /// Reuses a caller-owned scroll handle instead of an internally keyed one.
+        opt scroll_handle: ScrollHandle;
+        /// The code body (a `TextView::markdown` or any element).
+        opt_el body;
     }
 }
 
-impl Styled for CodeCard {
-    fn style(&mut self) -> &mut StyleRefinement {
-        &mut self.style
-    }
-}
+impl_styled!(CodeCard);
 
 impl RenderOnce for CodeCard {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {

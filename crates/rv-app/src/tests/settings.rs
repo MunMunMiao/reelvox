@@ -1137,3 +1137,42 @@ async fn settings_accepts_fixed_canvas_minimum_bounds_360x220_in_set_and_get() {
             .is_err()
     );
 }
+
+#[test]
+fn initial_settings_cache_invalidates_on_direct_dml_and_ddl() {
+    let test = open_app();
+    let app = &test.app;
+
+    // Warm the revision-keyed cache.
+    let (first, _) = app.initial_settings().unwrap();
+    assert_eq!(first.settings.ui_font_size, UiFontSize::Default);
+
+    // Direct DML bypasses `set_settings` and must invalidate the cache.
+    app.db()
+        .with_conn(|conn| {
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES ('uiFontSize', '\"large\"')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(app.get_settings().unwrap().ui_font_size, UiFontSize::Large);
+
+    // Direct DDL (rename table away, then back) must invalidate the cache on both transitions.
+    app.db()
+        .with_conn(|conn| {
+            conn.execute_batch("ALTER TABLE settings RENAME TO settings_hidden")?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(app.get_settings().is_err());
+
+    app.db()
+        .with_conn(|conn| {
+            conn.execute_batch("ALTER TABLE settings_hidden RENAME TO settings")?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(app.get_settings().unwrap().ui_font_size, UiFontSize::Large);
+}

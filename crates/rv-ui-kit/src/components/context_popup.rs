@@ -6,39 +6,28 @@
 //! supporting both custom menu surfaces (`MonoMenuRow`) and
 //! `gpui_kit::component::menu::PopupMenu`.
 
-use super::focus_scope::FocusScope;
 use super::overlay_layer::{
-    BackgroundOverlayGate, BackgroundPopoverToken, ExtendBeyondWindow as _, OverlayLayerRegistry,
+    BackgroundOverlayGate, ExtendBeyondWindow as _, OverlayLayerRegistry, PopupOverlayState,
+    apply_popup_surface_chrome, attach_popup_key_handlers,
 };
 use crate::theme::MonoTheme;
 use crate::theme::metrics;
 use gpui_kit::base::actions::Cancel;
-use gpui_kit::base::input::Escape as InputEscape;
 use gpui_kit::base::{
-    DeferredPopover, GlobalState, LayoutDirection, LogicalStyledExt, POPUP_PRIORITY, Positioner,
-    StyledExt as _, TestSupportExt, logical_anchor,
+    LayoutDirection, LogicalStyledExt, POPUP_PRIORITY, Positioner, StyledExt as _, TestSupportExt,
+    logical_anchor,
 };
 use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AbsoluteLength, Anchor, AnimationExt as _, AnyElement, App, ElementId, Empty, Entity,
     FocusHandle, IntoElement, KeyDownEvent, MouseButton, ParentElement, Pixels, Point, RenderOnce,
-    Role, ScrollHandle, SharedString, StyleRefinement, Styled, WeakFocusHandle, Window, deferred,
-    div, px,
+    Role, ScrollHandle, SharedString, StyleRefinement, Styled, Window, deferred, div, px,
 };
-use rv_core::ElevationLevel;
 use std::rc::Rc;
 
 type CloseCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 type KeyCallback = Rc<dyn Fn(&KeyDownEvent, &mut Window, &mut App)>;
-
-struct ContextPopupState {
-    scope: FocusScope,
-    origin: Option<WeakFocusHandle>,
-    was_open: bool,
-    deferred_token: Option<DeferredPopover>,
-    bg_token: Option<BackgroundPopoverToken>,
-}
 
 /// Point-anchored overlay host rendered at `POPUP_PRIORITY` with viewport margin
 /// clamping, RTL logical anchor mirroring, occlusion, and outside/Escape dismiss.
@@ -71,14 +60,7 @@ pub struct ContextPopup {
     on_key_down: Option<KeyCallback>,
 }
 
-impl std::fmt::Debug for ContextPopup {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("ContextPopup")
-            .field("id", &self.id)
-            .finish_non_exhaustive()
-    }
-}
+impl_debug_non_exhaustive!(ContextPopup, id);
 
 impl ContextPopup {
     /// Creates a point-anchored context menu host (`surface = true`, `Role::Menu`).
@@ -133,109 +115,33 @@ impl ContextPopup {
         self
     }
 
-    /// Optional observed wrapper ID around a hosted [`PopupMenu`], preserving stable
-    /// surface IDs for scoped test queries (`window.within("...-surface")`).
-    pub fn surface_id(mut self, id: impl Into<ElementId>) -> Self {
-        self.surface_id = Some(id.into());
-        self
-    }
-
-    pub fn open(mut self, open: bool) -> Self {
-        self.open = open;
-        self
-    }
-
-    /// Logical anchor corner before RTL mirroring (`Anchor::TopLeft` mirrors to `TopRight` in RTL).
-    pub fn anchor(mut self, anchor: Anchor) -> Self {
-        self.anchor = anchor;
-        self
-    }
-
-    pub fn margin(mut self, margin: impl Into<AbsoluteLength>) -> Self {
-        self.margin = margin.into();
-        self
-    }
-
-    /// Paints the menu panel chrome (`bg_elev`, `border_strong`, `RADIUS_XL`, popover elevation).
-    /// Disable (`false`) for multi-column submenu layers or `PopupMenu` wrappers.
-    pub fn surface(mut self, surface: bool) -> Self {
-        self.surface = surface;
-        self
-    }
-
-    pub fn role(mut self, role: impl Into<Option<Role>>) -> Self {
-        self.role = role.into();
-        self
-    }
-
-    pub fn accessibility_label(mut self, label: impl Into<SharedString>) -> Self {
-        self.accessibility_label = Some(label.into());
-        self
-    }
-
-    pub fn focus_handle(mut self, handle: FocusHandle) -> Self {
-        self.focus_handle = Some(handle);
-        self
-    }
-
-    pub fn initial_focus(mut self, handle: FocusHandle) -> Self {
-        self.initial_focus = Some(handle);
-        self
-    }
-
-    pub fn auto_focus(mut self, auto_focus: bool) -> Self {
-        self.auto_focus = auto_focus;
-        self
-    }
-
-    pub fn trap_tab(mut self, trap_tab: bool) -> Self {
-        self.trap_tab = Some(trap_tab);
-        self
-    }
-
-    pub fn restore_focus_on_close(mut self, restore: bool) -> Self {
-        self.restore_focus_on_close = restore;
-        self
-    }
-
-    pub fn close_on_escape(mut self, allow: bool) -> Self {
-        self.close_on_escape = allow;
-        self
-    }
-
-    pub fn close_on_outside_press(mut self, allow: bool) -> Self {
-        self.close_on_outside_press = allow;
-        self
-    }
-
-    pub fn max_height(mut self, max_height: Pixels) -> Self {
-        self.max_height = Some(max_height);
-        self
-    }
-
-    pub fn scroll_handle(mut self, handle: ScrollHandle) -> Self {
-        self.scroll_handle = Some(handle);
-        self
-    }
-
-    pub fn on_close(mut self, handler: impl Fn(&mut Window, &mut App) + 'static) -> Self {
-        self.on_close = Some(Rc::new(handler));
-        self
-    }
-
-    /// Optional capture-phase handler for `Cancel` (Escape) when hosting a child
-    /// `PopupMenu` that needs synchronous dismissal and focus restoration.
-    pub fn on_cancel(mut self, handler: impl Fn(&mut Window, &mut App) + 'static) -> Self {
-        self.on_cancel = Some(Rc::new(handler));
-        self
-    }
-
-    pub fn on_key_down(
-        mut self,
-        handler: impl Fn(&KeyDownEvent, &mut Window, &mut App) + 'static,
-    ) -> Self {
-        self.on_key_down = Some(Rc::new(handler));
-        self
+    builder_setters! {
+        /// Optional observed wrapper ID around a hosted [`PopupMenu`], preserving stable
+        /// surface IDs for scoped test queries (`window.within("...-surface")`).
+        opt_into surface_id: ElementId;
+        open: bool;
+        /// Logical anchor corner before RTL mirroring (`Anchor::TopLeft` mirrors to `TopRight` in RTL).
+        anchor: Anchor;
+        into margin: AbsoluteLength;
+        /// Paints the menu panel chrome (`bg_elev`, `border_strong`, `RADIUS_XL`, popover elevation).
+        /// Disable (`false`) for multi-column submenu layers or `PopupMenu` wrappers.
+        surface: bool;
+        into role: Option<Role>;
+        opt_into accessibility_label: SharedString;
+        opt focus_handle: FocusHandle;
+        opt initial_focus: FocusHandle;
+        auto_focus: bool;
+        opt trap_tab: bool;
+        restore_focus_on_close: bool;
+        close_on_escape: bool;
+        close_on_outside_press: bool;
+        opt max_height: Pixels;
+        opt scroll_handle: ScrollHandle;
+        opt_rc on_close: (&mut Window, &mut App);
+        /// Optional capture-phase handler for `Cancel` (Escape) when hosting a child
+        /// `PopupMenu` that needs synchronous dismissal and focus restoration.
+        opt_rc on_cancel: (&mut Window, &mut App);
+        opt_rc on_key_down: (&KeyDownEvent, &mut Window, &mut App);
     }
 }
 
@@ -266,44 +172,20 @@ impl RenderOnce for ContextPopup {
         let keyed_state = window.use_keyed_state(
             SharedString::from(format!("context-popup:{:?}", self.id)),
             cx,
-            |_, cx| ContextPopupState {
-                scope: FocusScope::new(cx),
-                origin: None,
-                was_open: false,
-                deferred_token: None,
-                bg_token: None,
-            },
+            |_, cx| PopupOverlayState::new(cx),
         );
         let scope = keyed_state.update(cx, |state, cx| {
-            let scope = custom_focus
-                .clone()
-                .map(|root| FocusScope { root })
-                .unwrap_or_else(|| state.scope.clone());
-
-            if occluded {
-                state.origin = None;
-            }
-            if open && !occluded {
-                if state.deferred_token.is_none() && cx.has_global::<GlobalState>() {
-                    state.deferred_token = Some(GlobalState::register_deferred_popover(cx));
-                }
-            } else {
-                state.deferred_token = None;
-                state.bg_token = None;
-            }
-
-            if open && !occluded && !state.was_open && auto_focus {
-                state.origin = window.focused(cx).map(|h| h.downgrade());
-                let target = initial_focus.as_ref().unwrap_or(&scope.root);
-                target.focus(window, cx);
-            } else if !open && state.was_open {
-                OverlayLayerRegistry::bump_menu_close_epoch(window, cx);
-                if auto_focus && restore_focus_on_close {
-                    scope.restore_focus(state.origin.take(), window, cx);
-                }
-            }
-            state.was_open = open && !occluded;
-            scope
+            state.sync(
+                open,
+                occluded,
+                custom_focus.as_ref(),
+                initial_focus.as_ref(),
+                auto_focus,
+                restore_focus_on_close,
+                true,
+                window,
+                cx,
+            )
         });
 
         if !open || occluded {
@@ -322,10 +204,7 @@ impl RenderOnce for ContextPopup {
                 window,
                 Rc::new(move |window, cx| {
                     let _ = state.update(cx, |state, _| {
-                        state.deferred_token = None;
-                        state.bg_token = None;
-                        state.origin = None;
-                        state.was_open = false;
+                        state.reset_closed();
                     });
                     OverlayLayerRegistry::bump_menu_close_epoch(window, cx);
                     if let Some(cb) = &on_close {
@@ -337,9 +216,6 @@ impl RenderOnce for ContextPopup {
             );
             keyed_state.update(cx, |state, _| state.bg_token = Some(token));
         }
-        let on_key_down = self.on_key_down;
-        let close_on_escape = self.close_on_escape;
-        let key_scope = scope.clone();
         let escape_state = keyed_state.clone();
         let escape_scope = scope.clone();
         let outside_close = on_close.clone();
@@ -358,9 +234,6 @@ impl RenderOnce for ContextPopup {
                 cb(window, cx);
             }
         });
-        let capture_close = Rc::clone(&escape_close);
-        let action_close = escape_close.clone();
-        let cancel_close = escape_close;
 
         let backdrop_id = ElementId::Name(format!("context-popup-backdrop-{:?}", self.id).into());
         let enter_id = ElementId::Name(format!("context-popup-enter-{:?}", self.id).into());
@@ -376,19 +249,7 @@ impl RenderOnce for ContextPopup {
             .when(trap_tab, |this| this.tab_group().key_context("FocusTrap"))
             .occlude()
             .when(self.surface, |this| {
-                this.flex()
-                    .flex_col()
-                    .gap(metrics::SPACE_2)
-                    .p(metrics::SPACE_4)
-                    .bg(theme.bg_elev)
-                    .border_1()
-                    .border_color(theme.border_strong)
-                    .rounded(metrics::RADIUS_XL)
-                    .shadow(crate::elevation::elevation_shadows(
-                        ElevationLevel::Popover,
-                        &theme,
-                    ))
-                    .text_start(cx)
+                apply_popup_surface_chrome(this.flex().flex_col(), &theme).text_start(cx)
             })
             .when_some(self.max_height, |this, max_h| {
                 this.max_h(max_h)
@@ -396,49 +257,32 @@ impl RenderOnce for ContextPopup {
                     .when_some(self.scroll_handle, |scrollable, handle| {
                         scrollable.track_scroll(&handle)
                     })
-            })
-            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            });
+        let container = attach_popup_key_handlers(
+            container,
+            scope,
+            trap_tab,
+            self.close_on_escape,
+            !has_popup_menu,
+            false,
+            self.on_key_down,
+            escape_close,
+        )
+        .when_some(self.on_cancel, |this, on_cancel| {
+            this.capture_action(move |_: &Cancel, window, cx| {
+                on_cancel(window, cx);
                 cx.stop_propagation();
             })
-            .capture_key_down(move |event, window, cx| {
-                if trap_tab {
-                    key_scope.trap_tab(&event.keystroke, window, cx);
-                }
-                if let Some(extra) = &on_key_down {
-                    extra(event, window, cx);
-                }
-                if !has_popup_menu && close_on_escape && event.keystroke.key == "escape" {
-                    capture_close(window, cx);
-                    cx.stop_propagation();
-                }
-            })
-            .when_some(self.on_cancel, |this, on_cancel| {
-                this.capture_action(move |_: &Cancel, window, cx| {
-                    on_cancel(window, cx);
-                    cx.stop_propagation();
-                })
-            })
-            .on_action(move |_: &InputEscape, window, cx| {
-                if close_on_escape {
-                    action_close(window, cx);
-                    cx.stop_propagation();
-                }
-            })
-            .on_action(move |_: &Cancel, window, cx| {
-                if close_on_escape {
-                    cancel_close(window, cx);
-                    cx.stop_propagation();
-                }
-            })
-            .when_some(self.popup_menu, |this, menu| {
-                if let Some(surface_id) = self.surface_id {
-                    this.child(div().id(surface_id).test_support().child(menu))
-                } else {
-                    this.child(menu)
-                }
-            })
-            .children(self.children)
-            .refine_style(&self.style);
+        })
+        .when_some(self.popup_menu, |this, menu| {
+            if let Some(surface_id) = self.surface_id {
+                this.child(div().id(surface_id).test_support().child(menu))
+            } else {
+                this.child(menu)
+            }
+        })
+        .children(self.children)
+        .refine_style(&self.style);
 
         // Snap entrance: fade in while rising one micro-slide into the corner.
         let container = if crate::motion::should_animate(cx) {

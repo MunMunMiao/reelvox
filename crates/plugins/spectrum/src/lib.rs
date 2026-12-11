@@ -4,11 +4,9 @@
 use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::{AnyView, App, AppContext, Pixels, SharedString, Window, px, size};
-use rv_plugin_api::{
-    EntryManifest, LaunchPlan, LauncherContribution, PluginCategory, PluginEntry, PluginHost,
-    PluginModule, SelectionScope, SimplePluginModule, SurfaceKind, encode_state,
-};
+use gpui_kit::{Pixels, Size, px, size};
+use rv_plugin_api::PluginModule;
+use rv_plugin_api::realtime::{AnalyzerPluginSpec, realtime_analyzer_module};
 
 mod render;
 mod state;
@@ -17,64 +15,22 @@ mod view;
 pub use state::{SpectrumDisplayMode, SpectrumState};
 pub use view::SpectrumView;
 
-const ID: &str = "spectrum";
-const LIVE_RUN_ID: &str = "live";
-const MIN_WIDTH: Pixels = px(180.);
-const MIN_HEIGHT: Pixels = px(96.);
-
-#[derive(Debug)]
-struct SpectrumEntry(EntryManifest);
+const MIN_SIZE: Size<Pixels> = size(px(180.), px(96.));
 
 /// Create the built-in spectrum analyzer plugin module.
 pub fn module() -> Rc<dyn PluginModule> {
-    SimplePluginModule::new(
-        ID,
-        "spectrum.name",
-        vec![Rc::new(SpectrumEntry(EntryManifest {
-            id: ID,
-            module_id: ID,
+    realtime_analyzer_module::<SpectrumView, SpectrumState>(
+        AnalyzerPluginSpec {
+            id: "spectrum",
             name_key: "spectrum.name",
             icon: IconName::AudioLines,
-            category: PluginCategory::Analyze,
-            selection: SelectionScope::Any,
-            launcher: Some(LauncherContribution {
-                run_id: LIVE_RUN_ID,
-                command_label_key: "spectrum.command.open",
-                keywords: &["spectrum", "fft", "frequency", "eq", "analyzer"],
-            }),
-            surface: SurfaceKind::CanvasBlock {
-                default_span: (20, 8),
-            },
-            min_size: size(MIN_WIDTH, MIN_HEIGHT),
-            menu_items: vec![],
-            commands: vec![],
-        }))],
+            command_label_key: "spectrum.command.open",
+            keywords: &["spectrum", "fft", "frequency", "eq", "analyzer"],
+            default_span: (20, 8),
+            min_size: MIN_SIZE,
+        },
+        SpectrumView::new,
     )
-}
-
-impl PluginEntry for SpectrumEntry {
-    fn manifest(&self) -> &EntryManifest {
-        &self.0
-    }
-
-    fn create_view(
-        &self,
-        tab_id: SharedString,
-        host: PluginHost,
-        _: &mut Window,
-        cx: &mut App,
-    ) -> AnyView {
-        cx.new(|cx| view::SpectrumView::new(tab_id, host, cx))
-            .into()
-    }
-
-    fn plan_default(&self, _host: &PluginHost, _cx: &mut App) -> Option<LaunchPlan> {
-        Some(LaunchPlan {
-            run_id: LIVE_RUN_ID.to_owned(),
-            state: encode_state(&SpectrumState::default()),
-            title: None,
-        })
-    }
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -86,7 +42,7 @@ pub mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rv_plugin_api::{decode_state, encode_state};
+    use rv_plugin_api::{PluginCategory, SelectionScope, SurfaceKind, decode_state, encode_state};
 
     #[test]
     fn manifest_matches_the_realtime_analyzer_contract() {

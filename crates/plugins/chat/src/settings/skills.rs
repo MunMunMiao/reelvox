@@ -37,6 +37,9 @@ use rv_ui_kit::components::empty_state::EmptyDensity;
 use rv_ui_kit::components::{MonoButton, MonoButtonSize, MonoButtonVariant, ToastTone};
 use rv_ui_kit::theme::{MonoTheme, mono_font_family};
 
+use crate::settings::{
+    debug_non_exhaustive, err_banner, input_field, set_input_text, sync_input_placeholders,
+};
 use rv_plugin_api::settings::{retry_banner, segmented_tabs_control, settings_empty_state};
 
 /// Source filter for the skills list.
@@ -92,11 +95,7 @@ pub struct SkillsPane {
     placeholder_locale: Locale,
 }
 
-impl std::fmt::Debug for SkillsPane {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.debug_struct("SkillsPane").finish_non_exhaustive()
-    }
-}
+debug_non_exhaustive!(SkillsPane);
 
 impl SkillsPane {
     pub(super) fn new(locale: Locale, window: &mut Window, cx: &mut Context<SkillsPage>) -> Self {
@@ -120,13 +119,13 @@ impl SkillsPane {
             pending_install_path: None,
             picking_install: false,
             install_generation: 0,
-            search: cx.new(|cx| {
-                InputState::new(window, cx).placeholder(t(locale, "skills.search.placeholder"))
-            }),
-            install_path: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder(t(locale, "skills.install.path.placeholder"))
-            }),
+            search: input_field(t(locale, "skills.search.placeholder"), false, window, cx),
+            install_path: input_field(
+                t(locale, "skills.install.path.placeholder"),
+                false,
+                window,
+                cx,
+            ),
             placeholder_locale: locale,
         }
     }
@@ -151,14 +150,17 @@ impl SkillsPane {
             return;
         }
         self.placeholder_locale = locale;
-        for (input, key) in [
-            (&self.search, "skills.search.placeholder"),
-            (&self.install_path, "skills.install.path.placeholder"),
-        ] {
-            input.update(cx, |state, cx| {
-                state.set_placeholder(t(locale, key), window, cx)
-            });
-        }
+        sync_input_placeholders(
+            [
+                (&self.search, t(locale, "skills.search.placeholder")),
+                (
+                    &self.install_path,
+                    t(locale, "skills.install.path.placeholder"),
+                ),
+            ],
+            window,
+            cx,
+        );
     }
 }
 
@@ -288,9 +290,7 @@ pub fn focus_skill(
 ) {
     view.skills.close_install();
     view.skills.filter = SkillFilter::All;
-    view.skills
-        .search
-        .update(cx, |input, cx| input.set_value("", window, cx));
+    set_input_text(&view.skills.search, "", window, cx);
     select_skill(view, source, &name, cx);
 }
 
@@ -323,9 +323,7 @@ pub(super) fn render(
 ) -> AnyElement {
     if let Some(path) = view.skills.pending_install_path.take() {
         view.skills.install_error = None;
-        view.skills.install_path.update(cx, |input, cx| {
-            input.set_value(path, window, cx);
-        });
+        set_input_text(&view.skills.install_path, &path, window, cx);
     }
     preload(view, cx);
     let state = view.host.clone();
@@ -469,9 +467,7 @@ fn toolbar(
                         .accessibility_label(text("settings.search.clear"))
                         .on_click(cx.listener(
                             |view, _event, window, cx| {
-                                view.skills
-                                    .search
-                                    .update(cx, |input, cx| input.set_value("", window, cx));
+                                set_input_text(&view.skills.search, "", window, cx);
                             },
                         )),
                     )
@@ -599,7 +595,7 @@ fn install_form(
                     cx.notify();
                 })),
         )
-        .children(error.map(|error| skill_error("skill-install-error", error, theme)))
+        .children(error.map(|error| err_banner("skill-install-error", error, theme)))
         .child(
             div()
                 .flex_row_dir(cx)
@@ -697,10 +693,6 @@ fn install(this: &mut SkillsPage, cx: &mut Context<SkillsPage>) {
             }
         },
     );
-}
-
-fn skill_error(id: &'static str, error: String, theme: &MonoTheme) -> AlertBanner {
-    AlertBanner::new(id, AlertTone::Err, error, "", *theme).compact()
 }
 
 fn set_enabled(view: &mut SkillsPage, name: &str, enabled: bool, cx: &mut Context<SkillsPage>) {

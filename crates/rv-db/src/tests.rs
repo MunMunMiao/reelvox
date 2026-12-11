@@ -2755,3 +2755,117 @@ fn scoped_worklist_facets_match_across_small_and_large_worklists() {
         60
     );
 }
+
+#[test]
+fn parse_tags_matches_serde_json_across_edge_cases() {
+    for raw in [
+        "",
+        "{}",
+        " { } ",
+        r#"{"TITLE":["Symphony No. 9"],"GENRE":["Classical","Orchestral"]}"#,
+        r#"{ "EMPTY" : [ ] , "UNICODE" : [ "日本語 🎵", "العربية" ] }"#,
+        r#"{"ESCAPED":["a\"b\\c\nd\u0041"]}"#,
+        r#"{"DUP":["first"],"DUP":["second"]}"#,
+        r#"{"TRAIL":["x"]} extra"#,
+        "\x0c{\"FF\":[\"a\"]}",
+        "{\"FF\":\x0c[\"a\"]}",
+        r#"{"CTRL":["bad"#,
+        "not json",
+    ] {
+        let expected: BTreeMap<String, Vec<String>> = serde_json::from_str(raw).unwrap_or_default();
+        assert_eq!(crate::library_repo::parse_tags(raw), expected, "raw={raw}");
+    }
+}
+
+#[test]
+fn data_revision_advances_on_dml_and_ddl_not_reads() {
+    let db = LibraryDatabase::open_in_memory().unwrap();
+    let r0 = db.data_revision();
+    // Pure reads via `with_read` and `with_conn` do not bump revision.
+    let _: i64 = db
+        .with_read(|c| Ok(c.query_row("SELECT 1", (), |r| r.get(0))?))
+        .unwrap();
+    let _: i64 = db
+        .with_conn(|c| Ok(c.query_row("SELECT 1", (), |r| r.get(0))?))
+        .unwrap();
+    assert_eq!(db.data_revision(), r0);
+
+    // DDL (`ALTER TABLE`) must advance `data_revision()` even though `total_changes()` stays constant.
+    db.with_conn(|c| {
+        c.execute_batch("ALTER TABLE settings RENAME TO settings_ddl_test")?;
+        Ok(())
+    })
+    .unwrap();
+    let r1 = db.data_revision();
+    assert!(r1 > r0, "DDL rename must advance data_revision");
+
+    db.with_conn(|c| {
+        c.execute_batch("ALTER TABLE settings_ddl_test RENAME TO settings")?;
+        Ok(())
+    })
+    .unwrap();
+    let r2 = db.data_revision();
+    assert!(r2 > r1, "DDL restore must advance data_revision");
+
+    // DML advances `data_revision()`.
+    let repo = LibraryRepository::new(db.clone());
+    repo.set_setting("rev_test", "\"ok\"").unwrap();
+    assert!(
+        db.data_revision() > r2,
+        "DML write must advance data_revision"
+    );
+}
+
+#[test]
+fn reorder_worklist_tracks_handles_unknowns_duplicates_and_suffix_cross_references() {
+    let (_db, repo) = repo();
+    let tracks: Vec<NewTrack> = (1..=4)
+        .map(|i| track(&format!("/lib/r{i}.flac"), &format!("file:/lib/r{i}.flac")))
+        .collect();
+    let report = repo.upsert_tracks(&tracks).unwrap();
+    let ids: Vec<i64> = tracks
+        .iter()
+        .map(|t| report.track_ids_by_key[&t.track_key])
+        .collect();
+    let wl = repo.create_worklist("Adversarial Reorder", None).unwrap();
+    repo.add_tracks_to_worklist(wl.id, &ids).unwrap();
+
+    // Case 1: unknown ID with matching length and matching last element (`ids[3]` must move to pos 2).
+    repo.reorder_worklist_tracks(wl.id, &[ids[0], 999_999, ids[1], ids[3]])
+        .unwrap();
+    assert_eq!(
+        repo.worklist_track_ids(wl.id).unwrap(),
+        vec![ids[0], ids[1], ids[3], ids[2]]
+    );
+
+    // Reset to dense [0, 1, 2, 3].
+    repo.reorder_worklist_tracks(wl.id, &ids).unwrap();
+
+    // Case 2: duplicate prefix ID with matching length and matching last element.
+    repo.reorder_worklist_tracks(wl.id, &[ids[0], ids[0], ids[1], ids[3]])
+        .unwrap();
+    assert_eq!(
+        repo.worklist_track_ids(wl.id).unwrap(),
+        vec![ids[0], ids[1], ids[3], ids[2]]
+    );
+
+    // Reset to dense [0, 1, 2, 3].
+    repo.reorder_worklist_tracks(wl.id, &ids).unwrap();
+
+    // Case 3: suffix ID (`ids[3]`) appears early AND again at the end.
+    repo.reorder_worklist_tracks(wl.id, &[ids[0], ids[3], ids[1], ids[3]])
+        .unwrap();
+    assert_eq!(
+        repo.worklist_track_ids(wl.id).unwrap(),
+        vec![ids[0], ids[3], ids[1], ids[2]]
+    );
+
+    // Case 4: valid local swap (fast suffix path).
+    repo.reorder_worklist_tracks(wl.id, &ids).unwrap();
+    repo.reorder_worklist_tracks(wl.id, &[ids[0], ids[2], ids[1], ids[3]])
+        .unwrap();
+    assert_eq!(
+        repo.worklist_track_ids(wl.id).unwrap(),
+        vec![ids[0], ids[2], ids[1], ids[3]]
+    );
+}

@@ -3,101 +3,33 @@
 use crate::ids::{LibraryChangeReason, McpConnectionState, SettingsKey};
 use crate::locale::Locale;
 use crate::menu_action::MenuAction;
+use crate::wire::wire_structs;
 use crate::workspace::WorkspaceState;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LibraryChangedPayload {
-    pub reason: LibraryChangeReason,
-    pub track_ids: Vec<i64>,
+wire_structs! {
+    camel eq pub struct LibraryChangedPayload { reason: LibraryChangeReason, track_ids: Vec<i64> }
+    plain eq pub struct SettingsChangedPayload {
+        keys: Vec<SettingsKey>,
+        /// [`crate::SettingsSnapshot::revision`] of the write that changed `keys`.
+        #[serde(default)] revision: u64,
+    }
+    camel eq pub struct WorkspaceChangedPayload { workspace: WorkspaceState, sender_window_id: String }
+    camel eq pub struct QuitRequestedPayload { request_id: String }
+    camel eq pub struct McpStatusPayload {
+        server_id: i64, state: McpConnectionState, tool_count: i64, @null last_error: String,
+    }
+    camel eq pub struct AgentStatusPayload { active_streams: i64, running_conversation_ids: Vec<i64> }
+    plain eq pub struct MenuActionPayload { action: MenuAction }
+    plain eq pub struct ImageViewerShowPayload {
+        src: String, title: String, @opt subtitle: String, @opt locale: Locale, @opt vibrancy: bool,
+    }
+    #[derive(Default)]
+    plain eq pub struct ImageViewerHidePayload {}
+    camel eq pub struct LocateTrackPayload { track_id: i64, @opt worklist_id: i64 }
+    #[derive(Default)]
+    plain eq pub struct TranscodeQueueChangedPayload {}
 }
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SettingsChangedPayload {
-    pub keys: Vec<SettingsKey>,
-    /// [`crate::SettingsSnapshot::revision`] of the write that changed `keys`. A reader that
-    /// has already applied this revision (or a newer one) has nothing to re-read.
-    #[serde(default)]
-    pub revision: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WorkspaceChangedPayload {
-    pub workspace: WorkspaceState,
-    pub sender_window_id: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct QuitRequestedPayload {
-    pub request_id: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct McpStatusPayload {
-    pub server_id: i64,
-    pub state: McpConnectionState,
-    pub tool_count: i64,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub last_error: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentStatusPayload {
-    pub active_streams: i64,
-    pub running_conversation_ids: Vec<i64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MenuActionPayload {
-    pub action: MenuAction,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ImageViewerShowPayload {
-    pub src: String,
-    pub title: String,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    pub subtitle: Option<String>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    pub locale: Option<Locale>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    pub vibrancy: Option<bool>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub struct ImageViewerHidePayload {}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LocateTrackPayload {
-    pub track_id: i64,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    pub worklist_id: Option<i64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub struct TranscodeQueueChangedPayload {}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "topic", content = "payload")]

@@ -65,60 +65,15 @@ const CREATE_TRACKS_DDL: &str = concat!(
     ")"
 );
 
-const NEW_TRACK_COLUMNS: &[&str] = &[
-    "track_key",
-    "cue_path",
-    "cue_track_no",
-    "cue_start_ms",
-    "cue_end_ms",
-    "cover_hash",
-];
-
-const KNOWN_TRACK_COLUMNS: &[&str] = &[
-    "id",
-    "path",
-    "track_key",
-    "cue_path",
-    "cue_track_no",
-    "cue_start_ms",
-    "cue_end_ms",
-    "size",
-    "mtime",
-    "container",
-    "codec",
-    "duration_ms",
-    "bitrate",
-    "sample_rate",
-    "channels",
-    "bit_depth",
-    "title",
-    "artist",
-    "album",
-    "album_artist",
-    "artist_key",
-    "artist_spelling",
-    "artist_spelling_fold",
-    "album_fold",
-    "group_artist_fold",
-    "album_key",
-    "album_id",
-    "artist_id",
-    "genre",
-    "year",
-    "track_no",
-    "track_total",
-    "disc_no",
-    "disc_total",
-    "comment",
-    "has_cover",
-    "cover_hash",
-    "tags",
-    "writable",
-    "missing",
-    "scan_error",
-    "added_at",
-    "updated_at",
-];
+const NEW_TRACK_COLUMNS: &str =
+    "track_key cue_path cue_track_no cue_start_ms cue_end_ms cover_hash";
+const KNOWN_TRACK_COLUMNS: &str = concat!(
+    "id path track_key cue_path cue_track_no cue_start_ms cue_end_ms size mtime container codec ",
+    "duration_ms bitrate sample_rate channels bit_depth title artist album album_artist artist_key ",
+    "artist_spelling artist_spelling_fold album_fold group_artist_fold album_key album_id ",
+    "artist_id genre year track_no track_total disc_no disc_total comment has_cover cover_hash ",
+    "tags writable missing scan_error added_at updated_at"
+);
 
 pub const CORE_TABLES_DDL: &[&str] = &[
     CREATE_TRACKS_DDL,
@@ -304,6 +259,31 @@ pub const LIBRARY_INDEXES_DDL: &[&str] = &[
     r#"CREATE INDEX IF NOT EXISTS "tracks_track_no_desc_id" ON "tracks" ("track_no" DESC, "id" ASC)"#,
 ];
 
+/// Prebuilt batched `(drop_sql, create_sql)` for every non-unique secondary index on `"tracks"`.
+pub(crate) fn tracks_secondary_index_batches() -> (&'static str, &'static str) {
+    static BATCHES: std::sync::LazyLock<(String, String)> = std::sync::LazyLock::new(|| {
+        let mut drop_sql = String::new();
+        let mut create_sql = String::new();
+        for ddl in LIBRARY_INDEXES_DDL {
+            if !ddl.contains(r#"ON "tracks""#) {
+                continue;
+            }
+            if let Some(after_prefix) = ddl.strip_prefix(r#"CREATE INDEX IF NOT EXISTS ""#)
+                && let Some(end) = after_prefix.find('"')
+            {
+                let name = &after_prefix[..end];
+                drop_sql.push_str(r#"DROP INDEX IF EXISTS ""#);
+                drop_sql.push_str(name);
+                drop_sql.push_str("\";\n");
+                create_sql.push_str(ddl);
+                create_sql.push_str(";\n");
+            }
+        }
+        (drop_sql, create_sql)
+    });
+    (&BATCHES.0, &BATCHES.1)
+}
+
 /// Indexes earlier schema versions created that later versions drop:
 /// - v4: `tracks_album_idx` (prefix of `tracks_album_id`) and `worklist_tracks_track_id_idx`
 ///   (prefix of `worklist_tracks_track_worklist`).
@@ -380,7 +360,14 @@ fn rebuild_legacy_tracks(conn: &mut Connection, old_cols: &[String]) -> DbResult
     let copied: Vec<&str> = old_cols
         .iter()
         .map(String::as_str)
-        .filter(|name| !NEW_TRACK_COLUMNS.contains(name) && KNOWN_TRACK_COLUMNS.contains(name))
+        .filter(|name| {
+            !NEW_TRACK_COLUMNS
+                .split_ascii_whitespace()
+                .any(|c| c == *name)
+                && KNOWN_TRACK_COLUMNS
+                    .split_ascii_whitespace()
+                    .any(|c| c == *name)
+        })
         .collect();
     if !copied.contains(&"id") || !copied.contains(&"path") {
         return Err(DatabaseError::invalid_input(
@@ -461,73 +448,87 @@ fn foreign_key_matches(
     Ok(false)
 }
 
+fn swap_rebuilt_table(
+    conn: &mut Connection,
+    table: &str,
+    create_new_sql: &str,
+    copy_rows: impl FnOnce(&rusqlite::Transaction<'_>) -> DbResult<()>,
+) -> DbResult<()> {
+    let new_table = format!("{table}_new");
+    run_with_foreign_keys_off(conn, |tx| {
+        exec(
+            tx,
+            &format!("DROP TABLE IF EXISTS {}", quote_ident(&new_table)),
+        )?;
+        exec(tx, create_new_sql)?;
+        copy_rows(tx)?;
+        exec(tx, &format!("DROP TABLE {}", quote_ident(table)))?;
+        exec(
+            tx,
+            &format!(
+                "ALTER TABLE {} RENAME TO {}",
+                quote_ident(&new_table),
+                quote_ident(table)
+            ),
+        )
+    })
+}
+
 fn rebuild_legacy_conversations_if_needed(conn: &mut Connection) -> DbResult<()> {
     if foreign_key_matches(conn, "conversations", "worklists", "SET NULL")? {
         return Ok(());
     }
-    run_with_foreign_keys_off(conn, |tx| {
-        exec(tx, r#"DROP TABLE IF EXISTS "conversations_new""#)?;
-        exec(
-            tx,
-            r#"CREATE TABLE "conversations_new" (
-      "id" INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
-      "provider_id" INTEGER NOT NULL,
-      "model" TEXT NOT NULL,
-      "title" TEXT,
-      "worklist_id" INTEGER REFERENCES "worklists"("id") ON DELETE SET NULL,
-      "created_at" TEXT NOT NULL
-    )"#,
-        )?;
-        let existing = get_table_columns(tx, "conversations")?;
-        if existing.iter().any(|name| name == "worklist_id") {
+    swap_rebuilt_table(
+        conn,
+        "conversations",
+        r#"CREATE TABLE "conversations_new" (
+          "id" INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, "provider_id" INTEGER NOT NULL,
+          "model" TEXT NOT NULL, "title" TEXT,
+          "worklist_id" INTEGER REFERENCES "worklists"("id") ON DELETE SET NULL,
+          "created_at" TEXT NOT NULL
+        )"#,
+        |tx| {
+            let wl = if get_table_columns(tx, "conversations")?
+                .iter()
+                .any(|n| n == "worklist_id")
+            {
+                r#""worklist_id""#
+            } else {
+                "NULL"
+            };
             exec(
                 tx,
-                r#"INSERT INTO "conversations_new" ("id", "provider_id", "model", "title", "worklist_id", "created_at")
-        SELECT "id", "provider_id", "model", "title", "worklist_id", "created_at" FROM "conversations""#,
-            )?;
-        } else {
-            exec(
-                tx,
-                r#"INSERT INTO "conversations_new" ("id", "provider_id", "model", "title", "worklist_id", "created_at")
-        SELECT "id", "provider_id", "model", "title", NULL, "created_at" FROM "conversations""#,
-            )?;
-        }
-        exec(tx, r#"DROP TABLE "conversations""#)?;
-        exec(
-            tx,
-            r#"ALTER TABLE "conversations_new" RENAME TO "conversations""#,
-        )?;
-        Ok(())
-    })
+                &format!(
+                    r#"INSERT INTO "conversations_new" ("id", "provider_id", "model", "title", "worklist_id", "created_at")
+                       SELECT "id", "provider_id", "model", "title", {wl}, "created_at" FROM "conversations""#
+                ),
+            )
+        },
+    )
 }
 
 fn rebuild_legacy_messages_if_needed(conn: &mut Connection) -> DbResult<()> {
     if foreign_key_matches(conn, "messages", "conversations", "CASCADE")? {
         return Ok(());
     }
-    run_with_foreign_keys_off(conn, |tx| {
-        exec(tx, r#"DROP TABLE IF EXISTS "messages_new""#)?;
-        exec(
-            tx,
-            r#"CREATE TABLE "messages_new" (
-      "id" INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
-      "conversation_id" INTEGER NOT NULL REFERENCES "conversations"("id") ON DELETE CASCADE,
-      "role" TEXT NOT NULL,
-      "message" TEXT NOT NULL,
-      "created_at" TEXT NOT NULL
-    )"#,
-        )?;
-        exec(
-            tx,
-            r#"INSERT INTO "messages_new" ("id", "conversation_id", "role", "message", "created_at")
-      SELECT "m"."id", "m"."conversation_id", "m"."role", "m"."message", "m"."created_at"
-      FROM "messages" "m"
-      WHERE EXISTS (SELECT 1 FROM "conversations" "c" WHERE "c"."id" = "m"."conversation_id")"#,
-        )?;
-        exec(tx, r#"DROP TABLE "messages""#)?;
-        exec(tx, r#"ALTER TABLE "messages_new" RENAME TO "messages""#)?;
-        Ok(())
-    })
+    swap_rebuilt_table(
+        conn,
+        "messages",
+        r#"CREATE TABLE "messages_new" (
+          "id" INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+          "conversation_id" INTEGER NOT NULL REFERENCES "conversations"("id") ON DELETE CASCADE,
+          "role" TEXT NOT NULL, "message" TEXT NOT NULL, "created_at" TEXT NOT NULL
+        )"#,
+        |tx| {
+            exec(
+                tx,
+                r#"INSERT INTO "messages_new" ("id", "conversation_id", "role", "message", "created_at")
+                   SELECT "m"."id", "m"."conversation_id", "m"."role", "m"."message", "m"."created_at"
+                   FROM "messages" "m"
+                   WHERE EXISTS (SELECT 1 FROM "conversations" "c" WHERE "c"."id" = "m"."conversation_id")"#,
+            )
+        },
+    )
 }
 
 pub fn run_schema_migrations(conn: &mut Connection) -> DbResult<()> {

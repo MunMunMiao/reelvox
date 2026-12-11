@@ -18,12 +18,12 @@ use rv_media::lyrics::{
     LoadedLyrics, LrcDisplayGroup, LyricsPluginSettings, LyricsReadSource, LyricsSaveTarget,
     LyricsSourceKind, TrackLyricsSnapshot, active_line_index, build_display_groups, parse_lyrics,
 };
+use rv_plugin_api::realtime::SettingsRows;
 use rv_plugin_api::tasks::{spawn_blocking, spawn_task};
 use rv_plugin_api::{PlayerSnapshot, PluginHost, TabVisibility};
 use rv_ui_kit::components::{
-    BadgeVariant, BlockSettingsOption, BlockSettingsPopover, BlockSettingsRow,
-    BlockSettingsSection, BlockSettingsSegment, MonoButton, MonoButtonSize, MonoButtonVariant,
-    StatusBadge, ToastTone,
+    BadgeVariant, BlockSettingsRow, BlockSettingsSection, MonoButton, MonoButtonSize,
+    MonoButtonVariant, StatusBadge, ToastTone,
 };
 use rv_ui_kit::theme::{MonoTheme, metrics};
 
@@ -574,29 +574,26 @@ pub(crate) fn render_header<V: LyricsViewerHost>(
         .disabled(props.edit_disabled)
         .on_click(cx.listener(move |view, _, _window, cx| on_edit(view, cx)));
 
-    let title = viewer.host.t("lyrics.header.config", cx);
-    let reset_label = viewer.host.t("lyrics.config.resetDefaults", cx);
-    let back_label = viewer.host.t("shell.blockSettings.back", cx);
-    let reset_entity = cx.entity();
-    let toggle_entity = cx.entity();
-    let mut popover = BlockSettingsPopover::new(
-        "lyrics-config-popover",
-        "lyrics-config-btn",
-        title.clone(),
-        title,
-        *theme,
-    )
-    .open(viewer.config_open)
-    .back_label(back_label)
-    .reset("lyrics-config-reset", reset_label, move |_, cx| {
-        reset_entity.update(cx, |view, cx| reset_defaults(view, cx));
-    })
-    .on_open_change(move |open, _, cx| {
-        toggle_entity.update(cx, |view, cx| {
-            view.viewer_mut().config_open = open;
-            cx.notify();
-        });
-    });
+    let rows = SettingsRows::new(&viewer.host, cx);
+    let mut popover = rows
+        .popover(
+            (
+                "lyrics-config-popover".to_owned(),
+                "lyrics-config-btn".to_owned(),
+            ),
+            ("lyrics.header.config", "lyrics.header.config"),
+            viewer.config_open,
+            *theme,
+            |view, open, cx| {
+                view.viewer_mut().config_open = open;
+                cx.notify();
+            },
+        )
+        .reset(
+            "lyrics-config-reset",
+            rows.t("lyrics.config.resetDefaults"),
+            rows.action(|view, cx| reset_defaults(view, cx)),
+        );
     if viewer.config_open {
         popover = popover.sections(render_config_sections(view, cx));
     }
@@ -621,247 +618,139 @@ pub(crate) fn render_header<V: LyricsViewerHost>(
         .into_any_element()
 }
 
+const ALIGN_ENTRIES: &[(LyricsAlign, &str, &str)] = &[
+    (
+        LyricsAlign::Center,
+        "lyrics.config.alignCenter",
+        "lyrics.config.alignCenter",
+    ),
+    (
+        LyricsAlign::Left,
+        "lyrics.config.alignLeft",
+        "lyrics.config.alignLeft",
+    ),
+];
+const READ_SOURCE_ENTRIES: &[(LyricsReadSource, &str, &str)] = &[
+    (
+        LyricsReadSource::EmbeddedFirst,
+        "lyrics.settings.readEmbeddedFirst",
+        "lyrics.settings.readEmbeddedFirst",
+    ),
+    (
+        LyricsReadSource::SidecarFirst,
+        "lyrics.settings.readSidecarFirst",
+        "lyrics.settings.readSidecarFirst",
+    ),
+    (
+        LyricsReadSource::EmbeddedOnly,
+        "lyrics.settings.readEmbeddedOnly",
+        "lyrics.settings.readEmbeddedOnly",
+    ),
+    (
+        LyricsReadSource::SidecarOnly,
+        "lyrics.settings.readSidecarOnly",
+        "lyrics.settings.readSidecarOnly",
+    ),
+];
+const SAVE_TARGET_ENTRIES: &[(LyricsSaveTarget, &str, &str)] = &[
+    (
+        LyricsSaveTarget::EmbeddedOnly,
+        "lyrics.settings.saveEmbeddedOnly",
+        "lyrics.settings.saveEmbeddedOnly",
+    ),
+    (
+        LyricsSaveTarget::SidecarOnly,
+        "lyrics.settings.saveSidecarOnly",
+        "lyrics.settings.saveSidecarOnly",
+    ),
+    (
+        LyricsSaveTarget::EmbeddedAndSidecar,
+        "lyrics.settings.saveBoth",
+        "lyrics.settings.saveBoth",
+    ),
+];
+
 fn render_config_sections<V: LyricsViewerHost>(
     view: &V,
-    cx: &mut Context<V>,
+    cx: &Context<V>,
 ) -> Vec<BlockSettingsSection> {
     let viewer = view.viewer();
-    let host = &viewer.host;
+    let rows = SettingsRows::new(&viewer.host, cx);
     let config = view.viewer_config();
-    let entity = cx.entity();
+    let plugin_settings = viewer.plugin_settings();
 
-    let font_idx = LyricsFontSize::ALL
-        .iter()
-        .position(|value| *value == config.font_size)
-        .unwrap_or(1);
-    let font_entity = entity.clone();
-    let font_row = BlockSettingsRow::segmented(
-        "lyrics-config-font-size",
-        host.t("lyrics.config.fontSize", cx),
-        LyricsFontSize::ALL
-            .into_iter()
-            .map(|value| {
-                BlockSettingsSegment::new(
-                    format!("lyrics-config-font-size-{}", value.label_key()),
-                    host.t(value.label_key(), cx),
+    let display_section = rows
+        .section("lyrics.config.sectionDisplay")
+        .row(rows.segmented(
+            "lyrics-config-font-size",
+            "lyrics.config.fontSize",
+            &LyricsFontSize::ALL,
+            config.font_size,
+            |v| {
+                (
+                    format!("lyrics-config-font-size-{}", v.label_key()),
+                    rows.t(v.label_key()),
                 )
-            })
-            .collect(),
-        font_idx,
-        move |ix, _, cx| {
-            if let Some(&value) = LyricsFontSize::ALL.get(ix) {
-                font_entity.update(cx, |view, cx| {
-                    edit_config(view, cx, |config| config.font_size = value);
-                });
-            }
-        },
-    );
+            },
+            |v, val, cx| edit_config(v, cx, |c| c.font_size = val),
+        ))
+        .row(rows.segmented_table(
+            "lyrics-config-align",
+            "lyrics.config.align",
+            ALIGN_ENTRIES,
+            config.align,
+            |k| format!("lyrics-config-align-{k}"),
+            |v, val, cx| edit_config(v, cx, |c| c.align = val),
+        ))
+        .row(rows.switch(
+            "lyrics-config-bilingual",
+            "lyrics.config.showBilingual",
+            config.show_bilingual,
+            |v, checked, cx| edit_config(v, cx, |c| c.show_bilingual = checked),
+        ))
+        .row(rows.switch(
+            "lyrics-config-timestamps",
+            "lyrics.config.showTimestamps",
+            config.show_timestamps,
+            |v, checked, cx| edit_config(v, cx, |c| c.show_timestamps = checked),
+        ))
+        .row(rows.switch(
+            "lyrics-config-autoscroll",
+            "lyrics.config.autoScroll",
+            config.auto_scroll,
+            |v, checked, cx| edit_config(v, cx, |c| c.auto_scroll = checked),
+        ))
+        .row(BlockSettingsRow::stepper(
+            rows.t("lyrics.config.offset"),
+            format!("{} ms", config.offset_ms),
+            "lyrics-config-offset-minus",
+            rows.t("lyrics.editor.nudgeMinus"),
+            rows.action(|v, cx| edit_config(v, cx, |c| c.offset_ms -= OFFSET_STEP_MS)),
+            "lyrics-config-offset-plus",
+            rows.t("lyrics.editor.nudgePlus"),
+            rows.action(|v, cx| edit_config(v, cx, |c| c.offset_ms += OFFSET_STEP_MS)),
+        ));
 
-    let align_choices = [LyricsAlign::Center, LyricsAlign::Left];
-    let align_idx = align_choices
-        .iter()
-        .position(|value| *value == config.align)
-        .unwrap_or(0);
-    let align_entity = entity.clone();
-    let align_row = BlockSettingsRow::segmented(
-        "lyrics-config-align",
-        host.t("lyrics.config.align", cx),
-        align_choices
-            .into_iter()
-            .map(|value| {
-                BlockSettingsSegment::new(
-                    format!("lyrics-config-align-{}", align_label_key(value)),
-                    host.t(align_label_key(value), cx),
-                )
-            })
-            .collect(),
-        align_idx,
-        move |ix, _, cx| {
-            if let Some(&value) = align_choices.get(ix) {
-                align_entity.update(cx, |view, cx| {
-                    edit_config(view, cx, |config| config.align = value);
-                });
-            }
-        },
-    );
-
-    let bilingual_entity = entity.clone();
-    let bilingual_row = BlockSettingsRow::switch(
-        "lyrics-config-bilingual",
-        host.t("lyrics.config.showBilingual", cx),
-        config.show_bilingual,
-        move |checked, _, cx| {
-            bilingual_entity.update(cx, |view, cx| {
-                edit_config(view, cx, |config| config.show_bilingual = checked);
-            });
-        },
-    );
-
-    let timestamps_entity = entity.clone();
-    let timestamps_row = BlockSettingsRow::switch(
-        "lyrics-config-timestamps",
-        host.t("lyrics.config.showTimestamps", cx),
-        config.show_timestamps,
-        move |checked, _, cx| {
-            timestamps_entity.update(cx, |view, cx| {
-                edit_config(view, cx, |config| config.show_timestamps = checked);
-            });
-        },
-    );
-
-    let autoscroll_entity = entity.clone();
-    let autoscroll_row = BlockSettingsRow::switch(
-        "lyrics-config-autoscroll",
-        host.t("lyrics.config.autoScroll", cx),
-        config.auto_scroll,
-        move |checked, _, cx| {
-            autoscroll_entity.update(cx, |view, cx| {
-                edit_config(view, cx, |config| config.auto_scroll = checked);
-            });
-        },
-    );
-
-    let minus_entity = entity.clone();
-    let plus_entity = entity;
-    let offset_row = BlockSettingsRow::stepper(
-        host.t("lyrics.config.offset", cx),
-        format!("{} ms", config.offset_ms),
-        "lyrics-config-offset-minus",
-        host.t("lyrics.editor.nudgeMinus", cx),
-        move |_, cx| {
-            minus_entity.update(cx, |view, cx| {
-                edit_config(view, cx, |config| {
-                    config.offset_ms -= OFFSET_STEP_MS;
-                });
-            });
-        },
-        "lyrics-config-offset-plus",
-        host.t("lyrics.editor.nudgePlus", cx),
-        move |_, cx| {
-            plus_entity.update(cx, |view, cx| {
-                edit_config(view, cx, |config| {
-                    config.offset_ms += OFFSET_STEP_MS;
-                });
-            });
-        },
-    );
-
-    let display_section = BlockSettingsSection::titled(host.t("lyrics.config.sectionDisplay", cx))
-        .row(font_row)
-        .row(align_row)
-        .row(bilingual_row)
-        .row(timestamps_row)
-        .row(autoscroll_row)
-        .row(offset_row);
-
-    let storage_section = BlockSettingsSection::titled(host.t("lyrics.config.sectionStorage", cx))
-        .row(read_source_row(view, cx))
-        .row(save_target_row(view, cx));
+    let storage_section = rows
+        .section("lyrics.config.sectionStorage")
+        .row(rows.drill_table(
+            ("lyrics-config-read-source".to_owned(), "read-source"),
+            "lyrics.settings.readSource",
+            READ_SOURCE_ENTRIES,
+            plugin_settings.read_source,
+            str::to_owned,
+            apply_read_source,
+        ))
+        .row(rows.drill_table(
+            ("lyrics-config-save-target".to_owned(), "save-target"),
+            "lyrics.settings.saveTarget",
+            SAVE_TARGET_ENTRIES,
+            plugin_settings.save_target,
+            str::to_owned,
+            apply_save_target,
+        ));
 
     vec![display_section, storage_section]
-}
-
-fn read_source_row<V: LyricsViewerHost>(view: &V, cx: &mut Context<V>) -> BlockSettingsRow {
-    let host = &view.viewer().host;
-    let current_read_source = view.viewer().plugin_settings().read_source;
-    let current_label = host.t(
-        match current_read_source {
-            LyricsReadSource::EmbeddedFirst => "lyrics.settings.readEmbeddedFirst",
-            LyricsReadSource::SidecarFirst => "lyrics.settings.readSidecarFirst",
-            LyricsReadSource::EmbeddedOnly => "lyrics.settings.readEmbeddedOnly",
-            LyricsReadSource::SidecarOnly => "lyrics.settings.readSidecarOnly",
-        },
-        cx,
-    );
-    let entity = cx.entity();
-    let options = [
-        (
-            "lyrics.settings.readEmbeddedFirst",
-            LyricsReadSource::EmbeddedFirst,
-        ),
-        (
-            "lyrics.settings.readSidecarFirst",
-            LyricsReadSource::SidecarFirst,
-        ),
-        (
-            "lyrics.settings.readEmbeddedOnly",
-            LyricsReadSource::EmbeddedOnly,
-        ),
-        (
-            "lyrics.settings.readSidecarOnly",
-            LyricsReadSource::SidecarOnly,
-        ),
-    ]
-    .into_iter()
-    .map(|(key, value)| {
-        let entity = entity.clone();
-        BlockSettingsOption::new(
-            key,
-            host.t(key, cx),
-            value == current_read_source,
-            move |_, cx| {
-                entity.update(cx, |view, cx| apply_read_source(view, value, cx));
-            },
-        )
-    })
-    .collect();
-    BlockSettingsRow::drill(
-        "lyrics-config-read-source",
-        "read-source",
-        host.t("lyrics.settings.readSource", cx),
-        current_label,
-        None,
-        options,
-    )
-}
-
-fn save_target_row<V: LyricsViewerHost>(view: &V, cx: &mut Context<V>) -> BlockSettingsRow {
-    let host = &view.viewer().host;
-    let current_save_target = view.viewer().plugin_settings().save_target;
-    let current_label = host.t(
-        match current_save_target {
-            LyricsSaveTarget::EmbeddedOnly => "lyrics.settings.saveEmbeddedOnly",
-            LyricsSaveTarget::SidecarOnly => "lyrics.settings.saveSidecarOnly",
-            LyricsSaveTarget::EmbeddedAndSidecar => "lyrics.settings.saveBoth",
-        },
-        cx,
-    );
-    let entity = cx.entity();
-    let options = [
-        (
-            "lyrics.settings.saveEmbeddedOnly",
-            LyricsSaveTarget::EmbeddedOnly,
-        ),
-        (
-            "lyrics.settings.saveSidecarOnly",
-            LyricsSaveTarget::SidecarOnly,
-        ),
-        (
-            "lyrics.settings.saveBoth",
-            LyricsSaveTarget::EmbeddedAndSidecar,
-        ),
-    ]
-    .into_iter()
-    .map(|(key, value)| {
-        let entity = entity.clone();
-        BlockSettingsOption::new(
-            key,
-            host.t(key, cx),
-            value == current_save_target,
-            move |_, cx| {
-                entity.update(cx, |view, cx| apply_save_target(view, value, cx));
-            },
-        )
-    })
-    .collect();
-    BlockSettingsRow::drill(
-        "lyrics-config-save-target",
-        "save-target",
-        host.t("lyrics.settings.saveTarget", cx),
-        current_label,
-        None,
-        options,
-    )
 }
 
 pub(crate) fn render_viewer_body<V: LyricsViewerHost>(
@@ -934,11 +823,4 @@ pub(crate) fn render_root_shell(
         .child(header)
         .child(div().flex_1().min_h(px(0.)).flex().flex_col().child(body))
         .into_any_element()
-}
-
-fn align_label_key(align: LyricsAlign) -> &'static str {
-    match align {
-        LyricsAlign::Center => "lyrics.config.alignCenter",
-        LyricsAlign::Left => "lyrics.config.alignLeft",
-    }
 }

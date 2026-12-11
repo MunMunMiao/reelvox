@@ -1,10 +1,17 @@
 //! Window-local ownership and dismissal of background overlays beneath modals.
 
+use super::focus_scope::FocusScope;
+use crate::theme::{MonoTheme, metrics};
+use gpui_kit::base::actions::Cancel;
+use gpui_kit::base::input::Escape as InputEscape;
+use gpui_kit::base::{DeferredPopover, GlobalState};
 use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::{
-    AnyElement, App, Bounds, Context, Deferred, DismissEvent, Element, ElementId, Global,
-    GlobalElementId, InspectorElementId, LayoutId, Pixels, WeakEntity, Window, WindowId,
+    AnyElement, App, Bounds, Context, Deferred, DismissEvent, Element, ElementId, FocusHandle,
+    Global, GlobalElementId, InspectorElementId, InteractiveElement, KeyDownEvent, LayoutId,
+    MouseButton, Pixels, Styled, WeakEntity, WeakFocusHandle, Window, WindowId,
 };
+use rv_core::ElevationLevel;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
@@ -87,41 +94,45 @@ impl OverlayLayerRegistry {
         *entry = entry.wrapping_add(1);
     }
 
+    fn has_live(map: &HashMap<WindowId, Vec<Weak<()>>>, window: &Window) -> bool {
+        map.get(&window.window_handle().window_id())
+            .is_some_and(|tokens| tokens.iter().any(|t| t.strong_count() > 0))
+    }
+
+    fn push_live(map: &mut HashMap<WindowId, Vec<Weak<()>>>, window: &Window, rc: &Rc<()>) {
+        let tokens = map.entry(window.window_handle().window_id()).or_default();
+        tokens.retain(|t| t.strong_count() > 0);
+        tokens.push(Rc::downgrade(rc));
+    }
+
+    fn prune_map<T>(map: &mut HashMap<WindowId, Vec<T>>, live: impl Fn(&T) -> bool) {
+        map.retain(|_, items| {
+            items.retain(&live);
+            !items.is_empty()
+        });
+    }
+
     pub(crate) fn has_active_modal(window: &Window, cx: &App) -> bool {
         cx.try_global::<Self>()
-            .and_then(|r| r.active_modals.get(&window.window_handle().window_id()))
-            .is_some_and(|tokens| tokens.iter().any(|token| token.strong_count() > 0))
+            .is_some_and(|r| Self::has_live(&r.active_modals, window))
     }
 
     pub(crate) fn has_active_popup(window: &Window, cx: &App) -> bool {
         cx.try_global::<Self>()
-            .and_then(|r| r.active_popups.get(&window.window_handle().window_id()))
-            .is_some_and(|tokens| tokens.iter().any(|token| token.strong_count() > 0))
+            .is_some_and(|r| Self::has_live(&r.active_popups, window))
     }
 
     pub(crate) fn register_modal(window: &Window, cx: &mut App) -> ActiveModalToken {
         Self::ensure(cx);
         let token = ActiveModalToken(Rc::new(()));
-        let tokens = cx
-            .global_mut::<Self>()
-            .active_modals
-            .entry(window.window_handle().window_id())
-            .or_default();
-        tokens.retain(|token| token.strong_count() > 0);
-        tokens.push(Rc::downgrade(&token.0));
+        Self::push_live(&mut cx.global_mut::<Self>().active_modals, window, &token.0);
         token
     }
 
     pub(crate) fn register_popup(window: &Window, cx: &mut App) -> ActivePopupToken {
         Self::ensure(cx);
         let token = ActivePopupToken(Rc::new(()));
-        let tokens = cx
-            .global_mut::<Self>()
-            .active_popups
-            .entry(window.window_handle().window_id())
-            .or_default();
-        tokens.retain(|token| token.strong_count() > 0);
-        tokens.push(Rc::downgrade(&token.0));
+        Self::push_live(&mut cx.global_mut::<Self>().active_popups, window, &token.0);
         token
     }
 
@@ -196,21 +207,13 @@ impl OverlayLayerRegistry {
         Self::ensure(cx);
         let id = window.window_handle().window_id();
         let registry = cx.global_mut::<Self>();
-        registry.active_modals.retain(|_, tokens| {
-            tokens.retain(|token| token.strong_count() > 0);
-            !tokens.is_empty()
+        Self::prune_map(&mut registry.active_modals, |t| t.strong_count() > 0);
+        Self::prune_map(&mut registry.active_popups, |t| t.strong_count() > 0);
+        Self::prune_map(&mut registry.background_dismissers, |(t, _)| {
+            t.strong_count() > 0
         });
-        registry.active_popups.retain(|_, tokens| {
-            tokens.retain(|token| token.strong_count() > 0);
-            !tokens.is_empty()
-        });
-        registry.background_dismissers.retain(|_, callbacks| {
-            callbacks.retain(|(token, _)| token.strong_count() > 0);
-            !callbacks.is_empty()
-        });
-        registry.background_popup_menus.retain(|_, menus| {
-            menus.retain(|menu| menu.upgrade().is_some());
-            !menus.is_empty()
+        Self::prune_map(&mut registry.background_popup_menus, |m| {
+            m.upgrade().is_some()
         });
         let callbacks = registry
             .background_dismissers
@@ -253,6 +256,16 @@ impl ModalScopeElement {
     pub(crate) fn new(child: AnyElement) -> Self {
         Self(child)
     }
+
+    fn with_depth<R>(cx: &mut App, run: impl FnOnce(&mut App) -> R) -> R {
+        OverlayLayerRegistry::ensure(cx);
+        let depth = &cx.global::<OverlayLayerRegistry>().modal_render_depth;
+        depth.set(depth.get() + 1);
+        let out = run(cx);
+        let depth = &cx.global::<OverlayLayerRegistry>().modal_render_depth;
+        depth.set(depth.get().saturating_sub(1));
+        out
+    }
 }
 
 impl Element for ModalScopeElement {
@@ -271,13 +284,10 @@ impl Element for ModalScopeElement {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, ()) {
-        OverlayLayerRegistry::ensure(cx);
-        let depth = &cx.global::<OverlayLayerRegistry>().modal_render_depth;
-        depth.set(depth.get() + 1);
-        let layout = self.0.request_layout(window, cx);
-        let depth = &cx.global::<OverlayLayerRegistry>().modal_render_depth;
-        depth.set(depth.get().saturating_sub(1));
-        (layout, ())
+        (
+            Self::with_depth(cx, |cx| self.0.request_layout(window, cx)),
+            (),
+        )
     }
     fn prepaint(
         &mut self,
@@ -288,12 +298,7 @@ impl Element for ModalScopeElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        OverlayLayerRegistry::ensure(cx);
-        let depth = &cx.global::<OverlayLayerRegistry>().modal_render_depth;
-        depth.set(depth.get() + 1);
-        self.0.prepaint(window, cx);
-        let depth = &cx.global::<OverlayLayerRegistry>().modal_render_depth;
-        depth.set(depth.get().saturating_sub(1));
+        Self::with_depth(cx, |cx| self.0.prepaint(window, cx));
     }
     fn paint(
         &mut self,
@@ -307,6 +312,144 @@ impl Element for ModalScopeElement {
     ) {
         self.0.paint(window, cx);
     }
+}
+
+/// Shared focus, occlusion, deferred-popover, and background-dismisser lifecycle state for
+/// [`super::anchored_popover::AnchoredPopover`] and [`super::context_popup::ContextPopup`].
+pub(crate) struct PopupOverlayState {
+    pub(crate) scope: FocusScope,
+    pub(crate) origin: Option<WeakFocusHandle>,
+    pub(crate) was_open: bool,
+    pub(crate) deferred_token: Option<DeferredPopover>,
+    pub(crate) bg_token: Option<BackgroundPopoverToken>,
+}
+
+impl PopupOverlayState {
+    pub(crate) fn new(cx: &mut App) -> Self {
+        Self {
+            scope: FocusScope::new(cx),
+            origin: None,
+            was_open: false,
+            deferred_token: None,
+            bg_token: None,
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared open/close/occlusion lifecycle sync for anchored and context popups"
+    )]
+    pub(crate) fn sync(
+        &mut self,
+        open: bool,
+        occluded: bool,
+        custom_focus: Option<&FocusHandle>,
+        initial_focus: Option<&FocusHandle>,
+        auto_focus: bool,
+        restore_focus_on_close: bool,
+        bump_close_epoch: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> FocusScope {
+        let scope = custom_focus
+            .cloned()
+            .map(|root| FocusScope { root })
+            .unwrap_or_else(|| self.scope.clone());
+        if occluded {
+            self.origin = None;
+        }
+        if open && !occluded {
+            if self.deferred_token.is_none() && cx.has_global::<GlobalState>() {
+                self.deferred_token = Some(GlobalState::register_deferred_popover(cx));
+            }
+        } else {
+            self.deferred_token = None;
+            self.bg_token = None;
+        }
+        if open && !occluded && !self.was_open && auto_focus {
+            self.origin = window.focused(cx).map(|h| h.downgrade());
+            let target = initial_focus.unwrap_or(&scope.root);
+            target.focus(window, cx);
+        } else if !open && self.was_open {
+            if bump_close_epoch {
+                OverlayLayerRegistry::bump_menu_close_epoch(window, cx);
+            }
+            if auto_focus && restore_focus_on_close {
+                scope.restore_focus(self.origin.take(), window, cx);
+            }
+        }
+        self.was_open = open && !occluded;
+        scope
+    }
+
+    pub(crate) fn reset_closed(&mut self) -> Option<WeakFocusHandle> {
+        self.deferred_token = None;
+        self.bg_token = None;
+        self.was_open = false;
+        self.origin.take()
+    }
+}
+
+pub(crate) fn apply_popup_surface_chrome<E: Styled>(el: E, theme: &MonoTheme) -> E {
+    el.gap(metrics::SPACE_2)
+        .p(metrics::SPACE_4)
+        .bg(theme.bg_elev)
+        .border_1()
+        .border_color(theme.border_strong)
+        .rounded(metrics::RADIUS_XL)
+        .shadow(crate::elevation::elevation_shadows(
+            ElevationLevel::Popover,
+            theme,
+        ))
+}
+
+pub(crate) type PopupKeyDownHandler = Rc<dyn Fn(&KeyDownEvent, &mut Window, &mut App)>;
+pub(crate) type PopupCloseHandler = Rc<dyn Fn(&mut Window, &mut App)>;
+
+pub(crate) fn attach_popup_key_handlers<E: InteractiveElement>(
+    el: E,
+    key_scope: FocusScope,
+    trap_tab: bool,
+    close_on_escape: bool,
+    capture_escape: bool,
+    skip_escape_if_dropdown_open: bool,
+    on_key_down: Option<PopupKeyDownHandler>,
+    on_escape_close: PopupCloseHandler,
+) -> E {
+    let action_close = Rc::clone(&on_escape_close);
+    let cancel_close = Rc::clone(&on_escape_close);
+    el.on_mouse_down(MouseButton::Left, |_, _, cx| {
+        cx.stop_propagation();
+    })
+    .capture_key_down(move |event, window, cx| {
+        if trap_tab {
+            key_scope.trap_tab(&event.keystroke, window, cx);
+        }
+        if let Some(extra) = &on_key_down {
+            extra(event, window, cx);
+        }
+        if capture_escape
+            && close_on_escape
+            && event.keystroke.key == "escape"
+            && (!skip_escape_if_dropdown_open
+                || !OverlayLayerRegistry::has_open_dropdown_menu(window, cx))
+        {
+            on_escape_close(window, cx);
+            cx.stop_propagation();
+        }
+    })
+    .on_action(move |_: &InputEscape, window, cx| {
+        if close_on_escape {
+            action_close(window, cx);
+            cx.stop_propagation();
+        }
+    })
+    .on_action(move |_: &Cancel, window, cx| {
+        if close_on_escape {
+            cancel_close(window, cx);
+            cx.stop_propagation();
+        }
+    })
 }
 
 pub(crate) struct BackgroundOverlayGate {

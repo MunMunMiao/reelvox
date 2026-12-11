@@ -72,13 +72,7 @@ pub struct TopTitlebar {
     _subs: Vec<Subscription>,
 }
 
-impl std::fmt::Debug for TopTitlebar {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("TopTitlebar")
-            .finish_non_exhaustive()
-    }
-}
+crate::impl_debug_non_exhaustive!(TopTitlebar);
 
 impl TopTitlebar {
     pub fn new(state: Entity<WorkbenchState>, cx: &mut Context<Self>) -> Self {

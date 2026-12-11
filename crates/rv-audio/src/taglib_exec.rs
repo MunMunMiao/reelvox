@@ -1,64 +1,21 @@
-use std::collections::BTreeMap;
-use std::path::Path;
 use std::sync::Arc;
 
-use rv_taglib::{
-    TaglibAudioSummary, TaglibCallOptions, TaglibError, TaglibExecutor, TaglibMetadata,
-    TaglibPictureInput, TaglibPriority, TaglibWriteResult, read_audio_metadata,
-    read_audio_metadata_streaming_cover, read_audio_tags_and_properties,
-    write_audio_metadata_parts,
-};
-
-#[derive(Debug)]
-struct InProcessTaglib;
+use rv_taglib::{TaglibExecutor, in_process_taglib_executor as build_in_process_executor};
 
 pub(crate) fn in_process_taglib_executor() -> Arc<dyn TaglibExecutor> {
-    Arc::new(InProcessTaglib)
-}
-
-impl TaglibExecutor for InProcessTaglib {
-    fn read_summary_with_cover_hash(
-        &self,
-        path: &Path,
-        _: TaglibPriority,
-    ) -> Result<(TaglibAudioSummary, Option<String>), TaglibError> {
-        read_audio_metadata_streaming_cover(path, |bytes, _| rv_core::hash::cover_hash(bytes))
-    }
-
-    fn read_primary_cover(
-        &self,
-        path: &Path,
-    ) -> Result<(TaglibAudioSummary, Option<(Vec<u8>, String)>), TaglibError> {
-        read_audio_metadata_streaming_cover(path, |bytes, mime| (bytes.to_vec(), mime.to_owned()))
-    }
-
-    fn read_tags_and_properties(
-        &self,
-        path: &Path,
-        _: TaglibCallOptions,
-    ) -> Result<TaglibAudioSummary, TaglibError> {
-        read_audio_tags_and_properties(path)
-    }
-
-    fn read_metadata(&self, path: &Path) -> Result<TaglibMetadata, TaglibError> {
-        read_audio_metadata(path)
-    }
-
-    fn write_metadata(
-        &self,
-        path: &Path,
-        properties: Option<&BTreeMap<String, Vec<String>>>,
-        pictures: Option<&[TaglibPictureInput]>,
-        id3v2_version: Option<i32>,
-    ) -> Result<TaglibWriteResult, TaglibError> {
-        write_audio_metadata_parts(path, properties, pictures, id3v2_version)
-    }
+    build_in_process_executor(|_, bytes| rv_core::hash::cover_hash(bytes))
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::path::PathBuf;
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
     use std::sync::Mutex;
+
+    use rv_taglib::{
+        TaglibAudioSummary, TaglibCallOptions, TaglibError, TaglibMetadata, TaglibPictureInput,
+        TaglibPriority, TaglibWriteResult,
+    };
 
     use super::*;
 

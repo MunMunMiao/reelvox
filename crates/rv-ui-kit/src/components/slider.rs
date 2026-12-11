@@ -53,29 +53,16 @@ impl TrackSlider {
         }
     }
 
-    pub fn disabled(mut self, disabled: bool) -> Self {
-        self.disabled = disabled;
-        self
-    }
-    pub fn always_show_thumb(mut self, show: bool) -> Self {
-        self.always_show_thumb = show;
-        self
+    builder_setters! {
+        disabled: bool;
+        always_show_thumb: bool;
+        opt width: Pixels;
+        opt min_width: Pixels;
+        into hover_track_height: DefiniteLength;
     }
 
-    pub fn width(mut self, width: Pixels) -> Self {
-        self.width = Some(width);
-        self
-    }
-    pub fn min_width(mut self, width: Pixels) -> Self {
-        self.min_width = Some(width);
-        self
-    }
     pub fn flex_1(mut self) -> Self {
         self.flex = true;
-        self
-    }
-    pub fn hover_track_height(mut self, height: impl Into<DefiniteLength>) -> Self {
-        self.hover_track_height = height.into();
         self
     }
 

@@ -12,7 +12,6 @@ use std::time::Duration;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use rand::Rng;
-use rv_core::RpcErrorCode;
 use rv_secrets::SecretStore;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -187,15 +186,7 @@ pub struct McpOAuthProvider<'a> {
 }
 
 // Leaves out the OAuth state, PKCE verifier and secret store.
-impl std::fmt::Debug for McpOAuthProvider<'_> {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("McpOAuthProvider")
-            .field("server_id", &self.server_id)
-            .field("server_name", &self.server_name)
-            .finish_non_exhaustive()
-    }
-}
+crate::impl_debug_non_exhaustive!(McpOAuthProvider<'_> => "McpOAuthProvider", server_id, server_name);
 
 impl<'a> McpOAuthProvider<'a> {
     pub fn new(
@@ -480,9 +471,7 @@ impl<'a> McpOAuthProvider<'a> {
                 auth,
             ));
         }
-        Err(last_error.unwrap_or_else(|| {
-            ServiceError::new(RpcErrorCode::McpOauthFailed, "OAuth discovery failed")
-        }))
+        Err(last_error.unwrap_or_else(|| ServiceError::mcp_oauth("OAuth discovery failed")))
     }
 
     async fn fetch_resource(&self, url: &str) -> ServiceResult<ProtectedResourceMetadata> {
@@ -520,10 +509,7 @@ impl<'a> McpOAuthProvider<'a> {
         }
         let value = value.ok_or_else(|| {
             last_error.unwrap_or_else(|| {
-                ServiceError::new(
-                    RpcErrorCode::McpOauthFailed,
-                    "Authorization server metadata was not found",
-                )
+                ServiceError::mcp_oauth("Authorization server metadata was not found")
             })
         })?;
         let actual_issuer = value["issuer"]
@@ -559,23 +545,19 @@ impl<'a> McpOAuthProvider<'a> {
 
     async fn get_json(&self, url: &str) -> ServiceResult<Value> {
         validate_oauth_endpoint(url)?;
-        let response = self.http_for(url).get(url).send().await.map_err(|error| {
-            ServiceError::new(
-                RpcErrorCode::McpOauthFailed,
-                format!("OAuth discovery failed: {error}"),
-            )
-        })?;
+        let response =
+            self.http_for(url).get(url).send().await.map_err(|error| {
+                ServiceError::mcp_oauth(format!("OAuth discovery failed: {error}"))
+            })?;
         if !response.status().is_success() {
-            return Err(ServiceError::new(
-                RpcErrorCode::McpOauthFailed,
-                format!("OAuth discovery {} returned {}", url, response.status()),
-            ));
+            return Err(ServiceError::mcp_oauth(format!(
+                "OAuth discovery {} returned {}",
+                url,
+                response.status()
+            )));
         }
         response.json().await.map_err(|error| {
-            ServiceError::new(
-                RpcErrorCode::McpOauthFailed,
-                format!("OAuth discovery JSON failed: {error}"),
-            )
+            ServiceError::mcp_oauth(format!("OAuth discovery JSON failed: {error}"))
         })
     }
 
@@ -608,10 +590,7 @@ impl<'a> McpOAuthProvider<'a> {
             return Ok(info);
         }
         let endpoint = metadata.registration_endpoint.as_deref().ok_or_else(|| {
-            ServiceError::new(
-                RpcErrorCode::McpOauthFailed,
-                "Authorization server has no registration endpoint",
-            )
+            ServiceError::mcp_oauth("Authorization server has no registration endpoint")
         })?;
         validate_oauth_endpoint(endpoint)?;
         let mut body = json!({
@@ -631,22 +610,18 @@ impl<'a> McpOAuthProvider<'a> {
             .send()
             .await
             .map_err(|error| {
-                ServiceError::new(
-                    RpcErrorCode::McpOauthFailed,
-                    format!("Dynamic client registration failed: {error}"),
-                )
+                ServiceError::mcp_oauth(format!("Dynamic client registration failed: {error}"))
             })?;
         if !response.status().is_success() {
             let text = response.text().await.unwrap_or_default();
-            return Err(ServiceError::new(
-                RpcErrorCode::McpOauthFailed,
-                format!("Dynamic client registration failed: {text}"),
-            ));
+            return Err(ServiceError::mcp_oauth(format!(
+                "Dynamic client registration failed: {text}"
+            )));
         }
         let value: Value = response
             .json()
             .await
-            .map_err(|error| ServiceError::new(RpcErrorCode::McpOauthFailed, error.to_string()))?;
+            .map_err(|error| ServiceError::mcp_oauth(error.to_string()))?;
         let info = ClientInformation {
             client_id: value
                 .get("client_id")
@@ -662,8 +637,7 @@ impl<'a> McpOAuthProvider<'a> {
                 .map(str::to_owned),
         };
         if info.client_id.is_empty() {
-            return Err(ServiceError::new(
-                RpcErrorCode::McpOauthFailed,
+            return Err(ServiceError::mcp_oauth(
                 "Registration response missing client_id",
             ));
         }
@@ -855,21 +829,16 @@ impl<'a> McpOAuthProvider<'a> {
             .body(encode_form(&form))
             .send()
             .await
-            .map_err(|error| ServiceError::new(RpcErrorCode::McpOauthFailed, error.to_string()))?;
+            .map_err(|error| ServiceError::mcp_oauth(error.to_string()))?;
         let status = response.status();
         let text = response.text().await.unwrap_or_default();
         if !status.is_success() {
-            return Err(ServiceError::new(
-                RpcErrorCode::McpOauthFailed,
-                format!("Token endpoint failed ({status}): {text}"),
-            ));
+            return Err(ServiceError::mcp_oauth(format!(
+                "Token endpoint failed ({status}): {text}"
+            )));
         }
-        serde_json::from_str(&text).map_err(|error| {
-            ServiceError::new(
-                RpcErrorCode::McpOauthFailed,
-                format!("Token response invalid: {error}"),
-            )
-        })
+        serde_json::from_str(&text)
+            .map_err(|error| ServiceError::mcp_oauth(format!("Token response invalid: {error}")))
     }
 
     fn record_discovery(
@@ -906,8 +875,7 @@ impl<'a> McpOAuthProvider<'a> {
 
     pub fn open_authorization(&self, url: &str) -> ServiceResult<()> {
         if !self.is_interactive() {
-            return Err(ServiceError::new(
-                RpcErrorCode::McpAuthRequired,
+            return Err(ServiceError::mcp_auth_required(
                 "OAuth authorization is required before connecting",
             ));
         }
@@ -940,14 +908,11 @@ fn validate_oauth_endpoint(raw: &str) -> ServiceResult<reqwest::Url> {
     {
         return Ok(url);
     }
-    Err(ServiceError::new(
-        RpcErrorCode::McpOauthFailed,
-        "Invalid OAuth endpoint URL",
-    ))
+    Err(ServiceError::mcp_oauth("Invalid OAuth endpoint URL"))
 }
 
 fn oauth_failure(message: impl Into<String>) -> ServiceError {
-    ServiceError::new(RpcErrorCode::McpOauthFailed, message)
+    ServiceError::mcp_oauth(message)
 }
 
 fn oauth_resource_endpoint(raw: &str) -> ServiceResult<reqwest::Url> {
@@ -1037,14 +1002,7 @@ pub struct CallbackSession {
 }
 
 // Leaves out the received callback and the expected OAuth state.
-impl std::fmt::Debug for CallbackSession {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("CallbackSession")
-            .field("redirect_url", &self.redirect_url)
-            .finish_non_exhaustive()
-    }
-}
+crate::impl_debug_non_exhaustive!(CallbackSession, redirect_url);
 
 struct CallbackInner {
     outcome: Option<Result<String, String>>,
@@ -1069,14 +1027,10 @@ impl CallbackSession {
         tokio::pin!(deadline);
         loop {
             if *cancel.borrow() {
-                return Err(ServiceError::new(
-                    RpcErrorCode::McpOauthFailed,
-                    "OAuth authorization cancelled",
-                ));
+                return Err(ServiceError::mcp_oauth("OAuth authorization cancelled"));
             }
             if let Some(outcome) = self.state.lock().await.outcome.clone() {
-                return outcome
-                    .map_err(|error| ServiceError::new(RpcErrorCode::McpOauthFailed, error));
+                return outcome.map_err(ServiceError::mcp_oauth);
             }
             let notify = self.state.lock().await.notify.clone();
             let notified = notify.notified();
@@ -1086,7 +1040,7 @@ impl CallbackSession {
                 _ = &mut notified => {}
                 changed = cancel.changed() => {
                     if changed.is_err() {
-                        return Err(ServiceError::new(RpcErrorCode::McpOauthFailed, "OAuth authorization cancelled"));
+                        return Err(ServiceError::mcp_oauth("OAuth authorization cancelled"));
                     }
                 }
             }
@@ -1108,14 +1062,13 @@ pub async fn start_callback_server(
     expected_state: Option<Arc<std::sync::Mutex<Option<String>>>>,
 ) -> ServiceResult<(CallbackSession, String)> {
     let listener = TcpListener::bind("127.0.0.1:0").await.map_err(|error| {
-        ServiceError::new(
-            RpcErrorCode::McpOauthFailed,
-            format!("Failed to bind loopback OAuth callback server: {error}"),
-        )
+        ServiceError::mcp_oauth(format!(
+            "Failed to bind loopback OAuth callback server: {error}"
+        ))
     })?;
     let port = listener
         .local_addr()
-        .map_err(|error| ServiceError::new(RpcErrorCode::McpOauthFailed, error.to_string()))?
+        .map_err(|error| ServiceError::mcp_oauth(error.to_string()))?
         .port();
     let redirect = format!("http://127.0.0.1:{port}/oauth/callback");
     let expected_state = expected_state.unwrap_or_else(|| Arc::new(std::sync::Mutex::new(None)));

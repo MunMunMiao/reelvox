@@ -29,17 +29,7 @@ pub struct SelectableCard {
     children: Vec<AnyElement>,
 }
 
-impl std::fmt::Debug for SelectableCard {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("SelectableCard")
-            .field("checked", &self.checked)
-            .field("highlighted", &self.highlighted)
-            .field("disabled", &self.disabled)
-            .field("position", &self.position)
-            .finish_non_exhaustive()
-    }
-}
+impl_debug_non_exhaustive!(SelectableCard, checked, highlighted, disabled, position);
 
 impl SelectableCard {
     pub fn new(id: impl Into<ElementId>, theme: MonoTheme) -> Self {
@@ -57,39 +47,22 @@ impl SelectableCard {
         }
     }
 
-    /// Paints the selected fill (`bg_sel`) and accent border.
-    pub fn checked(mut self, checked: bool) -> Self {
-        self.checked = checked;
-        self
-    }
-
-    /// Paints the search-highlight fill (`accent_soft`) and accent border.
-    pub fn highlighted(mut self, highlighted: bool) -> Self {
-        self.highlighted = highlighted;
-        self
-    }
-
-    /// Disables pointer and keyboard activation.
-    pub fn disabled(mut self, disabled: bool) -> Self {
-        self.disabled = disabled;
-        self
+    builder_setters! {
+        /// Paints the selected fill (`bg_sel`) and accent border.
+        checked: bool;
+        /// Paints the search-highlight fill (`accent_soft`) and accent border.
+        highlighted: bool;
+        /// Disables pointer and keyboard activation.
+        disabled: bool;
+        /// Accessible name announced by assistive technology.
+        opt_into accessibility_label: SharedString;
+        /// Corner radius (defaults to [`metrics::RADIUS_MD`]).
+        radius: Pixels;
     }
 
     /// Announces the card's `pos`/`size` within its radio group.
     pub fn set_position(mut self, position: usize, size: usize) -> Self {
         self.position = Some((position, size));
-        self
-    }
-
-    /// Accessible name announced by assistive technology.
-    pub fn accessibility_label(mut self, label: impl Into<SharedString>) -> Self {
-        self.accessibility_label = Some(label.into());
-        self
-    }
-
-    /// Corner radius (defaults to [`metrics::RADIUS_MD`]).
-    pub fn radius(mut self, radius: Pixels) -> Self {
-        self.radius = radius;
         self
     }
 
@@ -120,17 +93,8 @@ impl SelectableCard {
     }
 }
 
-impl Styled for SelectableCard {
-    fn style(&mut self) -> &mut StyleRefinement {
-        &mut self.style
-    }
-}
-
-impl ParentElement for SelectableCard {
-    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
-        self.children.extend(elements);
-    }
-}
+impl_styled!(SelectableCard);
+impl_parent_element!(SelectableCard);
 
 impl RenderOnce for SelectableCard {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {

@@ -93,18 +93,13 @@ impl ConnectError {
     fn into_service(self) -> ServiceError {
         match self {
             Self::Transport(TransportError::AuthRequired { www_authenticate }) => {
-                ServiceError::new(
-                    RpcErrorCode::McpAuthRequired,
-                    if www_authenticate.is_empty() {
-                        "Authorization required".to_owned()
-                    } else {
-                        format!("Authorization required www-authenticate:{www_authenticate}")
-                    },
-                )
+                ServiceError::mcp_auth_required(if www_authenticate.is_empty() {
+                    "Authorization required".to_owned()
+                } else {
+                    format!("Authorization required www-authenticate:{www_authenticate}")
+                })
             }
-            Self::Transport(TransportError::Message(message)) => {
-                ServiceError::new(RpcErrorCode::McpConnectFailed, message)
-            }
+            Self::Transport(TransportError::Message(message)) => ServiceError::mcp_connect(message),
             Self::Service(error) => error,
         }
     }
@@ -115,13 +110,7 @@ pub struct StreamableHttpTransport {
 }
 
 // Prints no fields: the shared state carries the server's auth headers.
-impl std::fmt::Debug for StreamableHttpTransport {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("StreamableHttpTransport")
-            .finish_non_exhaustive()
-    }
-}
+crate::impl_debug_non_exhaustive!(StreamableHttpTransport);
 
 struct HttpShared {
     client: reqwest::Client,
@@ -797,11 +786,7 @@ pub struct McpManager {
     leases: Mutex<BTreeMap<i64, ConnectionLease>>,
 }
 
-impl std::fmt::Debug for McpManager {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.debug_struct("McpManager").finish_non_exhaustive()
-    }
-}
+crate::impl_debug_non_exhaustive!(McpManager);
 
 impl McpManager {
     pub fn new(
@@ -849,16 +834,13 @@ impl McpManager {
                 .optional()
                 .map_err(rv_db::DatabaseError::from)
         })?;
-        row.ok_or_else(|| {
-            ServiceError::new(RpcErrorCode::NotFound, format!("MCP server {id} not found"))
-        })
+        row.ok_or_else(|| ServiceError::not_found(format!("MCP server {id} not found")))
     }
 
     pub fn create_server(&self, input: CreateMcpServerInput) -> ServiceResult<McpServerSummary> {
         let name = input.name.trim().to_owned();
         if name.is_empty() {
-            return Err(ServiceError::new(
-                RpcErrorCode::InvalidArgument,
+            return Err(ServiceError::invalid_arg(
                 "MCP server name must be non-empty",
             ));
         }
@@ -935,8 +917,7 @@ impl McpManager {
             .unwrap_or(current.name.as_str())
             .to_owned();
         if next_name.is_empty() {
-            return Err(ServiceError::new(
-                RpcErrorCode::InvalidArgument,
+            return Err(ServiceError::invalid_arg(
                 "MCP server name must be non-empty",
             ));
         }
@@ -1066,16 +1047,14 @@ impl McpManager {
                     continue;
                 }
                 if !is_valid_mcp_header_name(trimmed) {
-                    return Err(ServiceError::new(
-                        RpcErrorCode::InvalidArgument,
-                        format!("Invalid MCP header name \"{trimmed}\""),
-                    ));
+                    return Err(ServiceError::invalid_arg(format!(
+                        "Invalid MCP header name \"{trimmed}\""
+                    )));
                 }
                 if !is_valid_mcp_header_value(value) {
-                    return Err(ServiceError::new(
-                        RpcErrorCode::InvalidArgument,
-                        format!("Invalid MCP header value for \"{trimmed}\""),
-                    ));
+                    return Err(ServiceError::invalid_arg(format!(
+                        "Invalid MCP header value for \"{trimmed}\""
+                    )));
                 }
                 clean.insert(trimmed.to_owned(), value.clone());
             }
@@ -1145,19 +1124,16 @@ impl McpManager {
         let mut leases = crate::lock_unpoisoned(&self.leases, "MCP leases");
         let server = self.get_server(id)?;
         if oauth.is_some() && server.auth_kind != McpAuthKind::Oauth {
-            return Err(ServiceError::new(
-                RpcErrorCode::InvalidArgument,
-                format!(
-                    "MCP server \"{}\" does not use OAuth authentication",
-                    server.name
-                ),
-            ));
+            return Err(ServiceError::invalid_arg(format!(
+                "MCP server \"{}\" does not use OAuth authentication",
+                server.name
+            )));
         }
         if !server.enabled {
-            return Err(ServiceError::new(
-                RpcErrorCode::InvalidArgument,
-                format!("MCP server \"{}\" is disabled", server.name),
-            ));
+            return Err(ServiceError::invalid_arg(format!(
+                "MCP server \"{}\" is disabled",
+                server.name
+            )));
         }
         self.oauth_cancel(id);
         if let Some(oauth) = oauth {
@@ -1253,7 +1229,7 @@ impl McpManager {
             return Err(if oauth {
                 oauth_cancelled()
             } else {
-                ServiceError::new(RpcErrorCode::Conflict, "MCP connection was superseded")
+                ServiceError::conflict("MCP connection was superseded")
             });
         }
         let server = self.get_server(id)?;
@@ -1416,7 +1392,7 @@ impl McpManager {
 
     pub fn import_servers_from_json(&self, raw: &str) -> ServiceResult<Vec<McpServerSummary>> {
         let import = parse_mcp_import_json(raw)
-            .map_err(|error| ServiceError::new(RpcErrorCode::InvalidArgument, error.to_string()))?;
+            .map_err(|error| ServiceError::invalid_arg(error.to_string()))?;
         let existing = self.list_servers()?;
         let mut seen_names: HashSet<String> =
             existing.iter().map(|item| item.name.clone()).collect();
@@ -1427,17 +1403,15 @@ impl McpManager {
         for input in &import.servers {
             let name = input.name.trim();
             if !seen_names.insert(name.to_owned()) {
-                return Err(ServiceError::new(
-                    RpcErrorCode::AlreadyExists,
-                    format!("MCP server \"{name}\" already exists"),
-                ));
+                return Err(ServiceError::already_exists(format!(
+                    "MCP server \"{name}\" already exists"
+                )));
             }
             let prefix = normalize_mcp_prefix(name);
             if !seen_prefixes.insert(prefix.clone()) {
-                return Err(ServiceError::new(
-                    RpcErrorCode::AlreadyExists,
-                    format!("MCP server name \"{name}\" collides with prefix \"{prefix}\""),
-                ));
+                return Err(ServiceError::already_exists(format!(
+                    "MCP server name \"{name}\" collides with prefix \"{prefix}\""
+                )));
             }
         }
         let mut created = Vec::with_capacity(import.servers.len());
@@ -1509,11 +1483,7 @@ impl McpManager {
         let headers = {
             let current = crate::lock_unpoisoned(&lease, "MCP lease");
             if !*current {
-                return Err(ServiceError::new(
-                    RpcErrorCode::Conflict,
-                    "MCP connection was superseded",
-                )
-                .into());
+                return Err(ServiceError::conflict("MCP connection was superseded").into());
             }
             self.build_headers(server)?
         };
@@ -1608,19 +1578,19 @@ impl McpManager {
         match server.auth_kind {
             McpAuthKind::Token => {
                 let token = self.secrets.get_secret(&ns, "token")?.ok_or_else(|| {
-                    ServiceError::new(
-                        RpcErrorCode::McpAuthRequired,
-                        format!("Bearer token for \"{}\" is not configured", server.name),
-                    )
+                    ServiceError::mcp_auth_required(format!(
+                        "Bearer token for \"{}\" is not configured",
+                        server.name
+                    ))
                 })?;
                 insert_header(&mut headers, "Authorization", &format!("Bearer {token}"));
             }
             McpAuthKind::Headers => {
                 let raw = self.secrets.get_secret(&ns, "headers")?.ok_or_else(|| {
-                    ServiceError::new(
-                        RpcErrorCode::McpAuthRequired,
-                        format!("Headers for \"{}\" are not configured", server.name),
-                    )
+                    ServiceError::mcp_auth_required(format!(
+                        "Headers for \"{}\" are not configured",
+                        server.name
+                    ))
                 })?;
                 let parsed: BTreeMap<String, String> =
                     serde_json::from_str(&raw).unwrap_or_default();
@@ -1675,16 +1645,14 @@ impl McpManager {
                 continue;
             }
             if item.name == name {
-                return Err(ServiceError::new(
-                    RpcErrorCode::AlreadyExists,
-                    format!("MCP server \"{name}\" already exists"),
-                ));
+                return Err(ServiceError::already_exists(format!(
+                    "MCP server \"{name}\" already exists"
+                )));
             }
             if normalize_mcp_prefix(&item.name) == prefix {
-                return Err(ServiceError::new(
-                    RpcErrorCode::AlreadyExists,
-                    format!("MCP server name \"{name}\" collides with prefix \"{prefix}\""),
-                ));
+                return Err(ServiceError::already_exists(format!(
+                    "MCP server name \"{name}\" collides with prefix \"{prefix}\""
+                )));
             }
         }
         Ok(())
@@ -1701,10 +1669,7 @@ struct OAuthTransportAuth {
 }
 
 fn oauth_cancelled() -> ServiceError {
-    ServiceError::new(
-        RpcErrorCode::McpOauthFailed,
-        "OAuth authorization cancelled",
-    )
+    ServiceError::mcp_oauth("OAuth authorization cancelled")
 }
 
 impl OAuthTransportAuth {
@@ -1722,10 +1687,7 @@ impl OAuthTransportAuth {
 
     async fn access_token(&self) -> ServiceResult<Option<String>> {
         if !*crate::lock_unpoisoned(&self.lease, "MCP lease") {
-            return Err(ServiceError::new(
-                RpcErrorCode::Conflict,
-                "MCP connection was superseded",
-            ));
+            return Err(ServiceError::conflict("MCP connection was superseded"));
         }
         let provider = self.provider();
         let Some((tokens, expired, binding)) = provider.bound_token_state(&self.server.url)? else {
@@ -2051,7 +2013,7 @@ pub fn normalize_mcp_prefix(name: &str) -> String {
 /// The normalized MCP server URL, or why [`mcp_url_problem`] rejects it.
 pub fn validate_mcp_url(raw_url: &str, allow_insecure_http: bool) -> ServiceResult<String> {
     let trimmed = raw_url.trim();
-    let invalid = |message: String| ServiceError::new(RpcErrorCode::InvalidArgument, message);
+    let invalid = |message: String| ServiceError::invalid_arg(message);
     match mcp_url_problem(raw_url, allow_insecure_http) {
         Some(UrlProblem::Required) => Err(invalid("MCP server URL must be non-empty".to_owned())),
         Some(UrlProblem::Invalid) => Err(invalid(match Url::parse(trimmed) {

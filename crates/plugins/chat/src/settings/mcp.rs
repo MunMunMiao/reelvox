@@ -1,7 +1,6 @@
 //! MCP server workbench, OAuth actions, tool policy, and JSON import.
 
 use rv_ui_kit::components::MonoSwitch;
-use rv_ui_kit::components::{MonoInput, MonoInputSize};
 use rv_ui_kit::theme::metrics;
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
@@ -39,7 +38,7 @@ mod list;
 use list::list_pane;
 mod ops;
 pub(in crate::settings) use detail::import_modal;
-use detail::{banner, clear_masked_input, server_detail};
+use detail::server_detail;
 #[cfg(feature = "test-support")]
 pub use ops::reload;
 use ops::*;
@@ -48,6 +47,10 @@ use super::mcp_helpers::{
     self, AUTH_OPTIONS, auth_kind_label, client_id_placeholder, client_secret_placeholder,
     import_placeholder, import_title, imported_servers, parse_claude_cursor_mcp_json,
     state_badge_variant, state_label, validate_mcp_url_input,
+};
+use crate::settings::{
+    clear_masked_input, debug_non_exhaustive, err_banner, form_field, input_field, input_text,
+    master_detail_workbench, set_input_text, sync_input_placeholders,
 };
 use rv_plugin_api::settings::{
     entity_id_suffix, retry_banner, segmented_tabs_control, settings_empty_state,
@@ -176,21 +179,10 @@ fn shared_oauth(cx: &mut App) -> Entity<OAuthRequests> {
     requests
 }
 
-impl std::fmt::Debug for McpPane {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.debug_struct("McpPane").finish_non_exhaustive()
-    }
-}
+debug_non_exhaustive!(McpPane);
 
 impl McpPane {
     pub(super) fn new(locale: Locale, window: &mut Window, cx: &mut Context<McpPage>) -> Self {
-        let field = |placeholder, masked, window: &mut Window, cx: &mut Context<McpPage>| {
-            cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder(placeholder)
-                    .masked(masked)
-            })
-        };
         let text = |key| t(locale, key);
         Self {
             servers: Vec::new(),
@@ -224,18 +216,18 @@ impl McpPane {
             import_submit: cx.focus_handle(),
             import_error: None,
             import_preview: None,
-            add_name: field(text("mcp.form.name.placeholder"), false, window, cx),
-            add_url: field(text("mcp.form.url.placeholder"), false, window, cx),
-            add_token: field(text("mcp.form.token.placeholder"), true, window, cx),
-            header_name: field(text("mcp.form.headers.name"), false, window, cx),
-            header_value: field(text("mcp.form.headers.value"), true, window, cx),
-            client_id: field(client_id_placeholder(locale), false, window, cx),
-            client_secret: field(client_secret_placeholder(locale), true, window, cx),
-            edit_name: field(text("mcp.form.name.placeholder"), false, window, cx),
-            edit_url: field(text("mcp.form.url.placeholder"), false, window, cx),
-            edit_client_id: field(client_id_placeholder(locale), false, window, cx),
-            edit_token: field(text("mcp.form.token.placeholder"), true, window, cx),
-            edit_client_secret: field(client_secret_placeholder(locale), true, window, cx),
+            add_name: input_field(text("mcp.form.name.placeholder"), false, window, cx),
+            add_url: input_field(text("mcp.form.url.placeholder"), false, window, cx),
+            add_token: input_field(text("mcp.form.token.placeholder"), true, window, cx),
+            header_name: input_field(text("mcp.form.headers.name"), false, window, cx),
+            header_value: input_field(text("mcp.form.headers.value"), true, window, cx),
+            client_id: input_field(client_id_placeholder(locale), false, window, cx),
+            client_secret: input_field(client_secret_placeholder(locale), true, window, cx),
+            edit_name: input_field(text("mcp.form.name.placeholder"), false, window, cx),
+            edit_url: input_field(text("mcp.form.url.placeholder"), false, window, cx),
+            edit_client_id: input_field(client_id_placeholder(locale), false, window, cx),
+            edit_token: input_field(text("mcp.form.token.placeholder"), true, window, cx),
+            edit_client_secret: input_field(client_secret_placeholder(locale), true, window, cx),
             import_text: cx.new(|cx| {
                 TextareaState::new(window, cx)
                     .rows(8)
@@ -251,22 +243,24 @@ impl McpPane {
         }
         self.placeholder_locale = locale;
         let text = |key| t(locale, key);
-        for (input, prompt) in [
-            (&self.add_name, text("mcp.form.name.placeholder")),
-            (&self.add_url, text("mcp.form.url.placeholder")),
-            (&self.add_token, text("mcp.form.token.placeholder")),
-            (&self.header_name, text("mcp.form.headers.name")),
-            (&self.header_value, text("mcp.form.headers.value")),
-            (&self.client_id, client_id_placeholder(locale)),
-            (&self.client_secret, client_secret_placeholder(locale)),
-            (&self.edit_name, text("mcp.form.name.placeholder")),
-            (&self.edit_url, text("mcp.form.url.placeholder")),
-            (&self.edit_token, text("mcp.form.token.placeholder")),
-            (&self.edit_client_id, client_id_placeholder(locale)),
-            (&self.edit_client_secret, client_secret_placeholder(locale)),
-        ] {
-            input.update(cx, |state, cx| state.set_placeholder(prompt, window, cx));
-        }
+        sync_input_placeholders(
+            [
+                (&self.add_name, text("mcp.form.name.placeholder")),
+                (&self.add_url, text("mcp.form.url.placeholder")),
+                (&self.add_token, text("mcp.form.token.placeholder")),
+                (&self.header_name, text("mcp.form.headers.name")),
+                (&self.header_value, text("mcp.form.headers.value")),
+                (&self.client_id, client_id_placeholder(locale)),
+                (&self.client_secret, client_secret_placeholder(locale)),
+                (&self.edit_name, text("mcp.form.name.placeholder")),
+                (&self.edit_url, text("mcp.form.url.placeholder")),
+                (&self.edit_token, text("mcp.form.token.placeholder")),
+                (&self.edit_client_id, client_id_placeholder(locale)),
+                (&self.edit_client_secret, client_secret_placeholder(locale)),
+            ],
+            window,
+            cx,
+        );
         self.import_text.update(cx, |state, cx| {
             state.set_placeholder(import_placeholder(locale), window, cx);
         });
@@ -332,14 +326,6 @@ impl McpPane {
     }
 }
 
-fn read_input(input: &Entity<InputState>, cx: &App) -> String {
-    input.read(cx).value().to_string()
-}
-
-fn write_input(input: &Entity<InputState>, value: &str, window: &mut Window, cx: &mut App) {
-    input.update(cx, |input, cx| input.set_value(value, window, cx));
-}
-
 pub(super) fn open_add(view: &mut McpPage, window: &mut Window, cx: &mut Context<McpPage>) {
     view.navigation.clear_reveal();
     view.mcp.reset_view();
@@ -354,20 +340,17 @@ pub(super) fn open_add(view: &mut McpPage, window: &mut Window, cx: &mut Context
     for input in [
         &view.mcp.add_name,
         &view.mcp.add_url,
-        &view.mcp.add_token,
         &view.mcp.header_name,
-        &view.mcp.header_value,
         &view.mcp.client_id,
-        &view.mcp.client_secret,
     ] {
-        write_input(input, "", window, cx);
+        set_input_text(input, "", window, cx);
     }
     for input in [
         &view.mcp.add_token,
         &view.mcp.header_value,
         &view.mcp.client_secret,
     ] {
-        input.update(cx, |input, cx| input.set_masked(true, window, cx));
+        clear_masked_input(input, window, cx);
     }
 }
 
@@ -402,8 +385,8 @@ pub(super) fn focus_server(
     view.mcp.editing = false;
     view.mcp.reset_view();
     if view.mcp.selected != Some(id) {
-        write_input(&view.mcp.edit_token, "", window, cx);
-        write_input(&view.mcp.edit_client_secret, "", window, cx);
+        set_input_text(&view.mcp.edit_token, "", window, cx);
+        set_input_text(&view.mcp.edit_client_secret, "", window, cx);
     }
     for input in [
         &view.mcp.edit_token,
@@ -446,19 +429,17 @@ pub(super) fn render(view: &mut McpPage, cx: &mut Context<McpPage>, narrow: bool
     let locale = state.services().locale(cx);
     let text = move |key: &str| rv_i18n::t(locale, key).to_owned();
     let detail = view.mcp.adding || view.mcp.selected.is_some();
-    div()
-        .id("mcp-workbench")
-        .flex_row_dir(cx)
-        .flex_1()
-        .min_h(px(0.))
-        .when(!narrow || !detail, |body| {
-            body.child(list_pane(view, &theme, &text, cx, narrow || !detail))
-        })
-        .when(detail, |body| {
-            body.child(detail_pane(view, &theme, &text, &state, cx))
-        })
-        .test_support()
-        .into_any_element()
+    let list_el =
+        (!narrow || !detail).then(|| list_pane(view, &theme, &text, cx, narrow || !detail));
+    let detail_el = detail.then(|| detail_pane(view, &theme, &text, &state, cx));
+    master_detail_workbench(
+        "mcp-workbench",
+        narrow,
+        detail,
+        |_| list_el.expect("list pane"),
+        || detail_el.expect("detail pane"),
+        cx,
+    )
 }
 
 fn secret_status_badge(
@@ -567,30 +548,6 @@ fn auth_chips(
     )
 }
 
-fn form_field(
-    id: &'static str,
-    label: String,
-    input: &Entity<InputState>,
-    masked: bool,
-    hint: Option<String>,
-    theme: &MonoTheme,
-) -> impl IntoElement {
-    div()
-        .flex()
-        .flex_col()
-        .min_w(px(0.))
-        .gap_1()
-        .child(FieldLabel::new(label.clone(), *theme).id(format!("{id}-label")))
-        .child(
-            MonoInput::new(input, *theme)
-                .size(MonoInputSize::Lg)
-                .id(id)
-                .aria_label(label)
-                .when(masked, MonoInput::mask_toggle),
-        )
-        .children(hint.map(|hint| FieldLabel::new(hint, *theme).id(format!("{id}-hint"))))
-}
-
 fn headers_editor(
     view: &McpPage,
     editing: bool,
@@ -670,9 +627,9 @@ fn headers_editor(
 }
 
 fn flush_header(view: &mut McpPage, window: &mut Window, cx: &mut Context<McpPage>) -> bool {
-    let raw_name = read_input(&view.mcp.header_name, cx);
+    let raw_name = input_text(&view.mcp.header_name, cx);
     let name = raw_name.trim();
-    let value = read_input(&view.mcp.header_value, cx);
+    let value = input_text(&view.mcp.header_value, cx);
     if name.is_empty() && value.is_empty() {
         return true;
     }
@@ -687,62 +644,138 @@ fn flush_header(view: &mut McpPage, window: &mut Window, cx: &mut Context<McpPag
             .retain(|(key, _)| !key.eq_ignore_ascii_case(name));
         view.mcp.headers.push((name.to_owned(), value));
     }
-    write_input(&view.mcp.header_name, "", window, cx);
+    set_input_text(&view.mcp.header_name, "", window, cx);
     clear_masked_input(&view.mcp.header_value, window, cx);
     view.mcp.card_error = None;
     true
 }
 
-fn add_form(
+pub(super) struct ServerFormIds {
+    pub(super) form: &'static str,
+    pub(super) name: &'static str,
+    pub(super) name_err: &'static str,
+    pub(super) url: &'static str,
+    pub(super) url_err: &'static str,
+    pub(super) insecure: &'static str,
+    pub(super) token: &'static str,
+    pub(super) token_hint: &'static str,
+    pub(super) client_id: &'static str,
+    pub(super) client_secret: &'static str,
+    pub(super) save: &'static str,
+    pub(super) cancel: &'static str,
+}
+
+pub(super) fn server_form(
     view: &mut McpPage,
+    edit_id: Option<i64>,
     theme: &MonoTheme,
     text: &impl Fn(&str) -> String,
     state: &PluginHost,
     cx: &mut Context<McpPage>,
 ) -> AnyElement {
+    let editing = edit_id.is_some();
+    let (ids, name, url, token, client_id, client_secret) = if editing {
+        (
+            ServerFormIds {
+                form: "mcp-edit-form",
+                name: "mcp-edit-name",
+                name_err: "mcp-edit-name-error",
+                url: "mcp-edit-url",
+                url_err: "mcp-edit-url-error",
+                insecure: "mcp-edit-insecure",
+                token: "mcp-edit-secret",
+                token_hint: "mcp.form.token.hintEdit",
+                client_id: "mcp-edit-client-id",
+                client_secret: "mcp-edit-secret",
+                save: "mcp-edit-save",
+                cancel: "mcp-edit-cancel",
+            },
+            view.mcp.edit_name.clone(),
+            view.mcp.edit_url.clone(),
+            view.mcp.edit_token.clone(),
+            view.mcp.edit_client_id.clone(),
+            view.mcp.edit_client_secret.clone(),
+        )
+    } else {
+        (
+            ServerFormIds {
+                form: "mcp-add-form",
+                name: "mcp-add-name",
+                name_err: "mcp-add-name-error",
+                url: "mcp-add-url",
+                url_err: "mcp-add-url-error",
+                insecure: "mcp-add-insecure",
+                token: "mcp-add-token",
+                token_hint: "mcp.form.token.hintAdd",
+                client_id: "mcp-client-id",
+                client_secret: "mcp-client-secret",
+                save: "mcp-add-save",
+                cancel: "mcp-add-cancel",
+            },
+            view.mcp.add_name.clone(),
+            view.mcp.add_url.clone(),
+            view.mcp.add_token.clone(),
+            view.mcp.client_id.clone(),
+            view.mcp.client_secret.clone(),
+        )
+    };
     let auth = view.mcp.auth;
     let allow = view.mcp.allow_insecure;
-    let error = view.mcp.card_error.clone();
-    let name = view.mcp.add_name.clone();
-    let url = view.mcp.add_url.clone();
-    let token = view.mcp.add_token.clone();
-    let client_id = view.mcp.client_id.clone();
-    let client_secret = view.mcp.client_secret.clone();
-    let draft_name = read_input(&name, cx);
-    let prefix_preview = (!draft_name.trim().is_empty()).then(|| prefix(&draft_name));
+    let error = (!editing).then(|| view.mcp.card_error.clone()).flatten();
+    let prefix_preview = (!editing)
+        .then(|| {
+            let draft = input_text(&name, cx);
+            (!draft.trim().is_empty()).then(|| prefix(&draft))
+        })
+        .flatten();
+    let save_disabled = match edit_id {
+        Some(id) => view.mcp.busy(id, cx),
+        None => view.mcp.saving,
+    };
     let state = state.clone();
     let save_state = state.clone();
+    let title = text(if editing {
+        "mcp.form.editTitle"
+    } else {
+        "mcp.form.addTitle"
+    });
     div()
-        .id("mcp-add-form")
+        .id(ids.form)
         .role(Role::Form)
-        .aria_label(text("mcp.form.addTitle"))
+        .aria_label(title.clone())
         .capture_action(cx.listener(move |this, action: &Enter, window, cx| {
             if this.submit_on_enter(action, window, cx) {
-                save_server(this, &save_state, window, cx);
+                match edit_id {
+                    Some(id) => save_edit(this, &save_state, id, window, cx),
+                    None => save_server(this, &save_state, window, cx),
+                }
                 cx.stop_propagation();
             }
         }))
-        .flex_1()
-        .min_w(px(0.))
-        .p(metrics::SPACE_24)
         .flex()
         .flex_col()
-        .gap_2()
-        .overflow_y_scroll()
-        .child(
-            div()
-                .text_size(metrics::FONT_SIZE_LG)
-                .text_color(theme.fg)
-                .child(text("mcp.form.addTitle")),
-        )
-        .child(
-            div()
-                .text_size(metrics::FONT_SIZE_XS)
-                .text_color(theme.fg_2)
-                .child(text("mcp.form.description")),
-        )
+        .when(!editing, |this| {
+            this.flex_1()
+                .min_w(px(0.))
+                .p(metrics::SPACE_24)
+                .gap_2()
+                .overflow_y_scroll()
+                .child(
+                    div()
+                        .text_size(metrics::FONT_SIZE_LG)
+                        .text_color(theme.fg)
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(metrics::FONT_SIZE_XS)
+                        .text_color(theme.fg_2)
+                        .child(text("mcp.form.description")),
+                )
+        })
+        .when(editing, |this| this.gap_1())
         .child(form_field(
-            "mcp-add-name",
+            ids.name,
             text("mcp.form.name.label"),
             &name,
             false,
@@ -752,10 +785,10 @@ fn add_form(
         .children(
             view.mcp.field_errors[0]
                 .as_deref()
-                .map(|error| banner("mcp-add-name-error", error, theme)),
+                .map(|error| err_banner(ids.name_err, error.to_owned(), theme)),
         )
         .child(form_field(
-            "mcp-add-url",
+            ids.url,
             text("mcp.form.url.label"),
             &url,
             false,
@@ -765,7 +798,7 @@ fn add_form(
         .children(
             view.mcp.field_errors[1]
                 .as_deref()
-                .map(|error| banner("mcp-add-url-error", error, theme)),
+                .map(|error| err_banner(ids.url_err, error.to_owned(), theme)),
         )
         .children(prefix_preview.map(|prefix_preview| {
             div()
@@ -780,7 +813,7 @@ fn add_form(
         .child(FieldLabel::new(text("mcp.form.auth.label"), *theme).id("mcp-form-auth-label"))
         .child(auth_chips(auth, theme, text, cx))
         .child(
-            MonoSwitch::new("mcp-add-insecure", *theme)
+            MonoSwitch::new(ids.insecure, *theme)
                 .checked(allow)
                 .label(text("mcp.form.allowInsecureHttp"))
                 .on_click(cx.listener(|this, checked, _window, cx| {
@@ -792,20 +825,20 @@ fn add_form(
         )
         .when(auth == McpAuthKind::Token, |this| {
             this.child(form_field(
-                "mcp-add-token",
+                ids.token,
                 text("mcp.form.token.label"),
                 &token,
                 true,
-                Some(text("mcp.form.token.hintAdd")),
+                Some(text(ids.token_hint)),
                 theme,
             ))
         })
         .when(auth == McpAuthKind::Headers, |this| {
-            this.child(headers_editor(view, false, theme, text, cx))
+            this.child(headers_editor(view, editing, theme, text, cx))
         })
         .when(auth == McpAuthKind::Oauth, |this| {
             this.child(form_field(
-                "mcp-client-id",
+                ids.client_id,
                 text("mcp.form.oauth.clientId.label"),
                 &client_id,
                 false,
@@ -813,7 +846,7 @@ fn add_form(
                 theme,
             ))
             .child(form_field(
-                "mcp-client-secret",
+                ids.client_secret,
                 text("mcp.form.oauth.clientSecret.label"),
                 &client_secret,
                 true,
@@ -821,14 +854,14 @@ fn add_form(
                 theme,
             ))
         })
-        .children(error.map(|error| banner("mcp-add-error", &error, theme)))
+        .children(error.map(|error| err_banner("mcp-add-error", error, theme)))
         .child(
             div()
                 .flex_row_dir(cx)
                 .gap_2()
                 .child(
                     MonoButton::new(
-                        "mcp-add-save",
+                        ids.save,
                         text(if view.mcp.saving {
                             "mcp.form.saving"
                         } else {
@@ -837,18 +870,32 @@ fn add_form(
                     )
                     .variant(MonoButtonVariant::Primary)
                     .build(theme, cx)
-                    .disabled(view.mcp.saving)
-                    .on_click(cx.listener(move |this, _event, window, cx| {
-                        save_server(this, &state, window, cx)
+                    .disabled(save_disabled)
+                    .on_click(cx.listener(move |this, _event, window, cx| match edit_id {
+                        Some(id) => save_edit(this, &state, id, window, cx),
+                        None => save_server(this, &state, window, cx),
                     })),
                 )
                 .child(
-                    MonoButton::new("mcp-add-cancel", text("mcp.cancel"))
+                    MonoButton::new(ids.cancel, text("mcp.cancel"))
                         .variant(MonoButtonVariant::Ghost)
                         .build(theme, cx)
-                        .on_click(cx.listener(|this, _event, _window, cx| {
-                            this.mcp.adding = false;
+                        .on_click(cx.listener(move |this, _event, window, cx| {
                             this.mcp.clear_form_errors();
+                            if editing {
+                                this.mcp.editing = false;
+                                this.mcp.headers.clear();
+                                set_input_text(&this.mcp.header_name, "", window, cx);
+                                for input in [
+                                    &this.mcp.edit_token,
+                                    &this.mcp.edit_client_secret,
+                                    &this.mcp.header_value,
+                                ] {
+                                    clear_masked_input(input, window, cx);
+                                }
+                            } else {
+                                this.mcp.adding = false;
+                            }
                             cx.notify();
                         })),
                 ),
@@ -857,10 +904,20 @@ fn add_form(
         .into_any_element()
 }
 
+fn add_form(
+    view: &mut McpPage,
+    theme: &MonoTheme,
+    text: &impl Fn(&str) -> String,
+    state: &PluginHost,
+    cx: &mut Context<McpPage>,
+) -> AnyElement {
+    server_form(view, None, theme, text, state, cx)
+}
+
 pub(super) fn validate_add_url(view: &mut McpPage, cx: &Context<McpPage>) {
     let locale = view.host.services().locale(cx);
     view.mcp.field_errors[1] = validate_mcp_url_input(
-        &read_input(&view.mcp.add_url, cx),
+        &input_text(&view.mcp.add_url, cx),
         view.mcp.allow_insecure,
         |key| t(locale, key).to_owned(),
     );

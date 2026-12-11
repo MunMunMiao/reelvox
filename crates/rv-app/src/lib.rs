@@ -30,7 +30,7 @@ pub use library_session::{LibraryReloadBundle, LibrarySession, LibraryWriteOutco
 pub use logging::init_tracing;
 pub use media_ops::{AppMediaOps, MediaOperation, MediaPhase, MediaProgress};
 pub use playback_controller::{PlaybackController, PlaybackUiSnapshot, monotonic_ms};
-pub use rv_audio::PlayerStatus;
+pub use rv_audio::{AudioTap, AudioTapLease, AudioTapSnapshot, PlayerStatus, TapPoint};
 pub use rv_media::lyrics::{
     LyricsKind, LyricsPluginSettings, LyricsReadSource, LyricsSaveTarget, SaveLyricsResult,
     TrackLyricsSnapshot,

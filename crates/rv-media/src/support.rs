@@ -10,9 +10,6 @@ use regex::Regex;
 use rv_core::is_ecmascript_whitespace;
 use std::sync::LazyLock;
 
-pub(crate) const JS_REGEX_WHITESPACE: &str =
-    r"\x09-\x0d \u{00a0}\u{1680}\u{2000}-\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}";
-
 static YEAR_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?-u:\b)([0-9]{4})(?-u:\b)").expect("year regex"));
 

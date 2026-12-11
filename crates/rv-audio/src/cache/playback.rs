@@ -115,7 +115,7 @@ impl PlaybackCache {
         self.pcm.lock().unwrap_or_else(|err| err.into_inner())
     }
 
-    fn direct_cache_files(&self) -> Result<Vec<(PathBuf, u64)>, AudioCacheError> {
+    fn direct_cache_files(&self, need_sizes: bool) -> Result<Vec<(PathBuf, u64)>, AudioCacheError> {
         if !cache_directory_exists(&self.dir)? {
             return Ok(Vec::new());
         }
@@ -127,25 +127,34 @@ impl PlaybackCache {
             if name.to_string_lossy().starts_with('.') {
                 continue;
             }
-            let path = entry.path();
-            let meta = match fs::symlink_metadata(&path) {
-                Ok(meta) => meta,
+            // `entry.file_type()` reads `d_type` directly without `lstat` on Unix/macOS and is
+            // false for symlinks and directories, so joining `name` onto `canonical_dir` guarantees
+            // a direct non-symlink child without per-file `canonicalize`.
+            let ft = match entry.file_type() {
+                Ok(ft) => ft,
                 Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
                 Err(err) => return Err(err.into()),
             };
-            // `is_file` on `symlink_metadata` is false for symlinks and directories, so joining `name`
-            // onto `canonical_dir` guarantees a direct non-symlink child without per-file `canonicalize`.
-            if !meta.is_file() {
+            if !ft.is_file() {
                 continue;
             }
-            out.push((canonical_dir.join(name), meta.len()));
+            let size = if need_sizes {
+                match entry.metadata() {
+                    Ok(meta) => meta.len(),
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                    Err(err) => return Err(err.into()),
+                }
+            } else {
+                0
+            };
+            out.push((canonical_dir.join(name), size));
         }
         Ok(out)
     }
 
     pub fn status(&self, limit_bytes: i64) -> Result<CacheStatus, AudioCacheError> {
         // Scan disk outside the PCM lock so active decoders are never stalled by directory I/O.
-        let files = self.direct_cache_files()?;
+        let files = self.direct_cache_files(true)?;
         let mut total: u64 = files.iter().map(|(_, size)| *size).sum();
         let mut count = files.len();
         let pcm = self.pcm();
@@ -162,7 +171,7 @@ impl PlaybackCache {
     }
 
     pub fn clear(&self, limit_bytes: i64) -> Result<CacheStatus, AudioCacheError> {
-        let files = self.direct_cache_files()?;
+        let files = self.direct_cache_files(false)?;
         {
             let mut pcm = self.pcm();
             pcm.invalidate(|_| true);
@@ -181,7 +190,7 @@ impl PlaybackCache {
     /// Trims legacy on-disk playback cache files so the combined disk + in-memory PCM usage stays
     /// within the user's configured byte budget.
     fn trim_disk(&self, limit: u64) -> Result<u64, AudioCacheError> {
-        let mut files = self.direct_cache_files()?;
+        let mut files = self.direct_cache_files(true)?;
         let mut total: u64 = files.iter().map(|(_, size)| *size).sum();
         if total > limit {
             files.sort_by_cached_key(|(path, _)| {

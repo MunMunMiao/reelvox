@@ -5,7 +5,7 @@
 //! Metal/WGPU with zero second-pass channel swap) and the WYSIWYG PNG exporter (RGBA).
 //! Rendering is pure: no GPUI context, no filesystem, no audio decoding.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use gpui_kit::RenderImage;
 use image::RgbaImage;
@@ -19,6 +19,7 @@ use crate::state::SpectrogramConfig;
 const DB_MIN_I16: i32 = -16_000;
 const DB_LUT_LEN: usize = 16_001;
 const DIFF_LUT_LEN: usize = 12_001;
+const STEREO_DELTA_LEN: usize = 4_501;
 
 /// Geometry, scale, and palette configuration key for incremental lane buffer reuse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,6 +133,30 @@ fn linear_power_lut() -> &'static [f32; DB_LUT_LEN] {
     })
 }
 
+fn stereo_delta_lut() -> &'static [i16; STEREO_DELTA_LEN] {
+    static LUT: OnceLock<Box<[i16; STEREO_DELTA_LEN]>> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut table = Vec::with_capacity(STEREO_DELTA_LEN);
+        for diff in 0..STEREO_DELTA_LEN {
+            let ratio = (1.0 + 10.0f64.powf(-(diff as f64) / 1000.0)) * 0.5;
+            table.push((1000.0 * ratio.log10()).round() as i16);
+        }
+        table
+            .into_boxed_slice()
+            .try_into()
+            .expect("4501 stereo power-average LUT entries")
+    })
+}
+
+#[inline]
+fn stereo_combined_centi(a: i16, b: i16, delta_lut: &[i16; STEREO_DELTA_LEN]) -> i32 {
+    let a = i32::from(a).clamp(DB_MIN_I16, 0);
+    let b = i32::from(b).clamp(DB_MIN_I16, 0);
+    let hi = a.max(b);
+    let diff = ((a - b).unsigned_abs() as usize).min(STEREO_DELTA_LEN - 1);
+    (hi + i32::from(delta_lut[diff])).clamp(DB_MIN_I16, 0)
+}
+
 #[inline]
 fn db_lut_index(quantized: i16) -> usize {
     (i32::from(quantized).clamp(DB_MIN_I16, 0) - DB_MIN_I16) as usize
@@ -146,34 +171,84 @@ fn to_pixel(rgb: [u8; 3], bgra: bool) -> [u8; 4] {
     }
 }
 
-fn build_palette_lut(params: &TextureParams, bgra: bool) -> (Vec<[u8; 4]>, [u8; 4]) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PaletteLutKey {
+    palette: SpectrogramPaletteChoice,
+    floor_db: i32,
+    ceiling_db: i32,
+    light_theme: bool,
+    bgra: bool,
+}
+
+type PaletteLutEntry = (PaletteLutKey, Arc<[[u8; 4]; DB_LUT_LEN]>, [u8; 4]);
+
+fn cached_palette_lut(params: &TextureParams, bgra: bool) -> (Arc<[[u8; 4]; DB_LUT_LEN]>, [u8; 4]) {
+    static CACHE: OnceLock<Mutex<Vec<PaletteLutEntry>>> = OnceLock::new();
+    let key = PaletteLutKey {
+        palette: params.config.palette,
+        floor_db: params.config.floor_db,
+        ceiling_db: params.config.ceiling_db,
+        light_theme: params.light_theme,
+        bgra,
+    };
+    let mutex = CACHE.get_or_init(|| Mutex::new(Vec::with_capacity(8)));
+    if let Ok(cache) = mutex.lock()
+        && let Some((_, lut, floor_px)) = cache.iter().find(|(k, _, _)| *k == key)
+    {
+        return (Arc::clone(lut), *floor_px);
+    }
     let floor = params.config.floor_db as f32;
     let ceiling = params.config.ceiling_db as f32;
     let span = (ceiling - floor).max(1.0);
     let inv_span = 1.0 / span;
-    let palette = params.config.palette;
-    let light = params.light_theme;
-    let floor_px = to_pixel(spectrogram_palette_rgb(palette, 0.0, light), bgra);
+    let floor_px = to_pixel(
+        spectrogram_palette_rgb(key.palette, 0.0, key.light_theme),
+        bgra,
+    );
     let mut lut = Vec::with_capacity(DB_LUT_LEN);
     for idx in 0..DB_LUT_LEN {
         let db = (idx as i32 + DB_MIN_I16) as f32 * 0.01;
         let norm = ((db - floor) * inv_span).clamp(0.0, 1.0);
         lut.push(to_pixel(
-            spectrogram_palette_rgb(palette, norm, light),
+            spectrogram_palette_rgb(key.palette, norm, key.light_theme),
             bgra,
         ));
     }
-    (lut, floor_px)
+    let boxed: Box<[[u8; 4]; DB_LUT_LEN]> = lut
+        .into_boxed_slice()
+        .try_into()
+        .expect("16001 palette LUT entries");
+    let arc: Arc<[[u8; 4]; DB_LUT_LEN]> = Arc::from(boxed);
+    if let Ok(mut cache) = mutex.lock()
+        && !cache.iter().any(|(k, _, _)| *k == key)
+    {
+        if cache.len() >= 8 {
+            cache.remove(0);
+        }
+        cache.push((key, Arc::clone(&arc), floor_px));
+    }
+    (arc, floor_px)
 }
 
-fn build_diff_lut(bgra: bool) -> Vec<[u8; 4]> {
-    let mut lut = Vec::with_capacity(DIFF_LUT_LEN);
-    for idx in 0..DIFF_LUT_LEN {
-        let delta = (idx as i32 - 6_000) as f32 * 0.01;
-        let norm = ((delta + 60.0) / 120.0).clamp(0.0, 1.0);
-        lut.push(to_pixel(spectrogram_diff_rgb(norm), bgra));
+fn diff_lut_table(bgra: bool) -> &'static [[u8; 4]; DIFF_LUT_LEN] {
+    fn build(bgra: bool) -> Box<[[u8; 4]; DIFF_LUT_LEN]> {
+        let mut lut = Vec::with_capacity(DIFF_LUT_LEN);
+        for idx in 0..DIFF_LUT_LEN {
+            let delta = (idx as i32 - 6_000) as f32 * 0.01;
+            let norm = ((delta + 60.0) / 120.0).clamp(0.0, 1.0);
+            lut.push(to_pixel(spectrogram_diff_rgb(norm), bgra));
+        }
+        lut.into_boxed_slice()
+            .try_into()
+            .expect("12001 diff LUT entries")
     }
-    lut
+    static BGRA_LUT: OnceLock<Box<[[u8; 4]; DIFF_LUT_LEN]>> = OnceLock::new();
+    static RGBA_LUT: OnceLock<Box<[[u8; 4]; DIFF_LUT_LEN]>> = OnceLock::new();
+    if bgra {
+        BGRA_LUT.get_or_init(|| build(true))
+    } else {
+        RGBA_LUT.get_or_init(|| build(false))
+    }
 }
 
 fn compute_col_for_x(
@@ -191,66 +266,31 @@ fn compute_col_for_x(
     let duration = data.stats().duration_secs.max(0.0);
     let max_col = (columns - 1) as f64;
     let cols_f64 = columns as f64;
-
-    match params.config.time_align {
-        SpectrogramTimeAlign::Seconds => {
-            let total = resolve_total(data, params);
-            for (px, slot) in out.iter_mut().enumerate() {
-                let t_norm = lerp(t_range.0, t_range.1, px as f32 / denom_x);
-                let time_sec = f64::from(t_norm) * total;
-                if !time_sec.is_finite() || time_sec < 0.0 || time_sec > duration {
-                    continue;
-                }
-                let frac = if duration > 0.0 {
-                    time_sec / duration
-                } else {
-                    0.0
-                };
-                *slot = Some((frac * cols_f64).floor().clamp(0.0, max_col) as usize);
-            }
-        }
+    let (scale_sec, bound_sec) = match params.config.time_align {
+        SpectrogramTimeAlign::Seconds => (resolve_total(data, params), duration),
         SpectrogramTimeAlign::Normalized => {
-            let partial_expected = params
+            if let Some(expected) = params
                 .expected_track_duration_sec
-                .filter(|value| value.is_finite() && *value > duration);
-            if let Some(expected) = partial_expected {
-                for (px, slot) in out.iter_mut().enumerate() {
-                    let t_norm = lerp(t_range.0, t_range.1, px as f32 / denom_x);
-                    let time_sec = f64::from(t_norm) * expected;
-                    if !time_sec.is_finite() || time_sec < 0.0 || time_sec > duration {
-                        continue;
-                    }
-                    let frac = if duration > 0.0 {
-                        time_sec / duration
-                    } else {
-                        0.0
-                    };
-                    *slot = Some((frac * cols_f64).floor().clamp(0.0, max_col) as usize);
-                }
+                .filter(|v| v.is_finite() && *v > duration)
+            {
+                (expected, duration)
             } else {
                 let total = resolve_total(data, params);
-                for (px, slot) in out.iter_mut().enumerate() {
-                    let t_norm = lerp(t_range.0, t_range.1, px as f32 / denom_x);
-                    let time_sec = f64::from(t_norm) * total;
-                    let frac = if total > 0.0 {
-                        if !time_sec.is_finite() || time_sec < 0.0 || time_sec > total {
-                            continue;
-                        }
-                        time_sec / total
-                    } else {
-                        if !time_sec.is_finite() || time_sec < 0.0 || time_sec > duration {
-                            continue;
-                        }
-                        if duration > 0.0 {
-                            time_sec / duration
-                        } else {
-                            0.0
-                        }
-                    };
-                    *slot = Some((frac * cols_f64).floor().clamp(0.0, max_col) as usize);
-                }
+                (total, if total > 0.0 { total } else { duration })
             }
         }
+    };
+    for (px, slot) in out.iter_mut().enumerate() {
+        let time_sec = f64::from(lerp(t_range.0, t_range.1, px as f32 / denom_x)) * scale_sec;
+        if !time_sec.is_finite() || time_sec < 0.0 || time_sec > bound_sec {
+            continue;
+        }
+        let frac = if bound_sec > 0.0 {
+            time_sec / bound_sec
+        } else {
+            0.0
+        };
+        *slot = Some((frac * cols_f64).floor().clamp(0.0, max_col) as usize);
     }
     out
 }
@@ -339,6 +379,94 @@ struct RasterGrid<'a> {
     floor_px: [u8; 4],
 }
 
+fn build_col_offsets(col_slice: &[Option<usize>], freq_bins: usize) -> (Vec<usize>, bool) {
+    let mut offsets = Vec::with_capacity(col_slice.len());
+    let mut all_some = true;
+    for &col_opt in col_slice {
+        match col_opt {
+            Some(col) => offsets.push(col * freq_bins),
+            None => {
+                all_some = false;
+                offsets.push(usize::MAX);
+            }
+        }
+    }
+    (offsets, all_some)
+}
+
+#[inline]
+fn rasterize_rows_dedup(
+    buf: &mut [u8],
+    stride: usize,
+    byte_x0: usize,
+    byte_x1: usize,
+    bin_for_y: &[Option<usize>],
+    floor_px: [u8; 4],
+    mut fill_bin_row: impl FnMut(usize, &mut [[u8; 4]]),
+) {
+    let mut prev_bin: Option<Option<usize>> = None;
+    for (py, &bin_opt) in bin_for_y.iter().enumerate() {
+        let row_start = py * stride;
+        if prev_bin == Some(bin_opt) {
+            let prev_start = (py - 1) * stride;
+            buf.copy_within(
+                prev_start + byte_x0..prev_start + byte_x1,
+                row_start + byte_x0,
+            );
+            continue;
+        }
+        prev_bin = Some(bin_opt);
+        let dst_slice = &mut buf[row_start + byte_x0..row_start + byte_x1];
+        let Some(bin) = bin_opt else {
+            write_row_solid(dst_slice, floor_px);
+            continue;
+        };
+        fill_bin_row(bin, dst_slice.as_chunks_mut::<4>().0);
+    }
+}
+
+#[inline]
+fn multi_channel_centi(
+    grids: &[Vec<i16>],
+    offset: usize,
+    power_lut: &[f32; DB_LUT_LEN],
+    inv_n: f32,
+) -> i32 {
+    let mut power = 0.0f32;
+    for grid in grids {
+        power += power_lut[db_lut_index(grid[offset])];
+    }
+    let mean = power * inv_n;
+    if mean > 1.0e-16 {
+        (1000.0 * mean.log10()).round() as i32
+    } else {
+        DB_MIN_I16
+    }
+}
+
+#[inline]
+fn map_col_offsets<T: Copy>(
+    col_offsets: &[usize],
+    all_some: bool,
+    dst: &mut [T],
+    fallback: T,
+    mut f: impl FnMut(usize) -> T,
+) {
+    if all_some {
+        for (&base, slot) in col_offsets.iter().zip(dst) {
+            *slot = f(base);
+        }
+    } else {
+        for (&base, slot) in col_offsets.iter().zip(dst) {
+            *slot = if base != usize::MAX {
+                f(base)
+            } else {
+                fallback
+            };
+        }
+    }
+}
+
 fn rasterize_lane_range(
     source: LaneSource<'_>,
     grid_map: &RasterGrid<'_>,
@@ -348,131 +476,107 @@ fn rasterize_lane_range(
 ) {
     let width = grid_map.width as usize;
     let freq_bins = grid_map.freq_bins;
-    let x0 = (x_start as usize).min(width);
-    let x1 = (x_end as usize).min(width);
+    let (x0, x1) = ((x_start as usize).min(width), (x_end as usize).min(width));
     if x0 >= x1 {
         return;
     }
     let col_slice = &grid_map.col_for_x[x0..x1];
-    let byte_x0 = x0 * 4;
-    let byte_x1 = x1 * 4;
-    let bin_for_y = grid_map.bin_for_y;
-    let lut = grid_map.lut;
-    let floor_px = grid_map.floor_px;
-    let stride = width * 4;
+    let (byte_x0, byte_x1, stride) = (x0 * 4, x1 * 4, width * 4);
+    let (bin_for_y, lut, floor_px) = (grid_map.bin_for_y, grid_map.lut, grid_map.floor_px);
 
-    match source {
-        LaneSource::None => {
-            for row in buf.chunks_exact_mut(stride) {
-                write_row_solid(&mut row[byte_x0..byte_x1], floor_px);
-            }
+    if matches!(source, LaneSource::None) {
+        for row in buf.chunks_exact_mut(stride) {
+            write_row_solid(&mut row[byte_x0..byte_x1], floor_px);
         }
+        return;
+    }
+    let (col_offsets, all_some) = build_col_offsets(col_slice, freq_bins);
+    let mut fill_row = |f: &mut dyn FnMut(usize, &mut [[u8; 4]])| {
+        rasterize_rows_dedup(buf, stride, byte_x0, byte_x1, bin_for_y, floor_px, f);
+    };
+    match source {
+        LaneSource::None => unreachable!(),
         LaneSource::ConstantFloorDb => {
             let db_floor_px = lut[0];
-            for (py, row) in buf.chunks_exact_mut(stride).enumerate() {
-                let dst_slice = &mut row[byte_x0..byte_x1];
-                if bin_for_y[py].is_none() {
-                    write_row_solid(dst_slice, floor_px);
-                    continue;
-                }
-                for (col_opt, dst) in col_slice.iter().zip(dst_slice.as_chunks_mut::<4>().0) {
-                    *dst = if col_opt.is_some() {
-                        db_floor_px
-                    } else {
-                        floor_px
-                    };
-                }
-            }
+            fill_row(&mut |_, dst_px| {
+                map_col_offsets(&col_offsets, all_some, dst_px, floor_px, |_| db_floor_px);
+            });
         }
         LaneSource::Single(grid) => {
-            for (py, row) in buf.chunks_exact_mut(stride).enumerate() {
-                let dst_slice = &mut row[byte_x0..byte_x1];
-                let Some(bin) = bin_for_y[py] else {
-                    write_row_solid(dst_slice, floor_px);
-                    continue;
-                };
-                for (col_opt, dst) in col_slice.iter().zip(dst_slice.as_chunks_mut::<4>().0) {
-                    *dst = match *col_opt {
-                        Some(col) => lut[db_lut_index(grid[col * freq_bins + bin])],
-                        None => floor_px,
-                    };
-                }
-            }
+            fill_row(&mut |bin, dst_px| {
+                map_col_offsets(&col_offsets, all_some, dst_px, floor_px, |base| {
+                    lut[db_lut_index(grid[base + bin])]
+                });
+            });
+        }
+        LaneSource::Combined(grids) if grids.len() == 2 => {
+            let (g0, g1, delta_lut) =
+                (grids[0].as_slice(), grids[1].as_slice(), stereo_delta_lut());
+            fill_row(&mut |bin, dst_px| {
+                map_col_offsets(&col_offsets, all_some, dst_px, floor_px, |base| {
+                    let off = base + bin;
+                    lut[(stereo_combined_centi(g0[off], g1[off], delta_lut) - DB_MIN_I16) as usize]
+                });
+            });
         }
         LaneSource::Combined(grids) => {
-            let power_lut = linear_power_lut();
-            let inv_n = 1.0f32 / grids.len() as f32;
-            for (py, row) in buf.chunks_exact_mut(stride).enumerate() {
-                let dst_slice = &mut row[byte_x0..byte_x1];
-                let Some(bin) = bin_for_y[py] else {
-                    write_row_solid(dst_slice, floor_px);
-                    continue;
-                };
-                for (col_opt, dst) in col_slice.iter().zip(dst_slice.as_chunks_mut::<4>().0) {
-                    *dst = match *col_opt {
-                        Some(col) => {
-                            let offset = col * freq_bins + bin;
-                            let mut power = 0.0f32;
-                            for grid in grids {
-                                power += power_lut[db_lut_index(grid[offset])];
-                            }
-                            let mean = power * inv_n;
-                            let db_centi = if mean > 1.0e-16 {
-                                (1000.0 * mean.log10()).round() as i32
-                            } else {
-                                DB_MIN_I16
-                            };
-                            lut[(db_centi.clamp(DB_MIN_I16, 0) - DB_MIN_I16) as usize]
-                        }
-                        None => floor_px,
-                    };
-                }
-            }
+            let (power_lut, inv_n) = (linear_power_lut(), 1.0f32 / grids.len() as f32);
+            fill_row(&mut |bin, dst_px| {
+                map_col_offsets(&col_offsets, all_some, dst_px, floor_px, |base| {
+                    let db_centi = multi_channel_centi(grids, base + bin, power_lut, inv_n);
+                    lut[(db_centi.clamp(DB_MIN_I16, 0) - DB_MIN_I16) as usize]
+                });
+            });
         }
     }
 }
 
 fn rasterize_lane_pixels(source: LaneSource<'_>, grid_map: &RasterGrid<'_>) -> RgbaImage {
-    let width = grid_map.width;
-    let height = grid_map.height;
-    let stride = (width as usize) * 4;
-    let mut buf = vec![0u8; stride * (height as usize)];
+    let (width, height) = (grid_map.width, grid_map.height);
+    let mut buf = vec![0u8; (width as usize) * 4 * (height as usize)];
     rasterize_lane_range(source, grid_map, &mut buf, 0, width);
     RgbaImage::from_raw(width, height, buf).expect("rasterizer buffer matches width * height * 4")
 }
 
-#[inline]
-fn sample_clamped_db(
+fn fill_row_clamped_centi(
     source: &LaneSource<'_>,
-    col_opt: Option<usize>,
+    col_offsets: &[usize],
     bin_opt: Option<usize>,
-    freq_bins: usize,
-    floor: f32,
-    ceiling: f32,
-    power_lut: &[f32; DB_LUT_LEN],
-) -> f32 {
-    let (Some(col), Some(bin)) = (col_opt, bin_opt) else {
-        return floor;
+    floor_centi: i32,
+    ceiling_centi: i32,
+    delta_lut: &[i16; STEREO_DELTA_LEN],
+    out: &mut [i32],
+) {
+    let Some(bin) = bin_opt else {
+        out.fill(floor_centi);
+        return;
     };
-    let offset = col * freq_bins + bin;
-    let db = match source {
-        LaneSource::None => return floor,
-        LaneSource::ConstantFloorDb => -160.0,
-        LaneSource::Single(grid) => f32::from(grid[offset]) * 0.01,
-        LaneSource::Combined(grids) => {
-            let mut power = 0.0f32;
-            for grid in *grids {
-                power += power_lut[db_lut_index(grid[offset])];
-            }
-            let mean = power / grids.len() as f32;
-            if mean > 1.0e-16 {
-                10.0 * mean.log10()
-            } else {
-                -160.0
-            }
+    match source {
+        LaneSource::None => out.fill(floor_centi),
+        LaneSource::ConstantFloorDb => {
+            let clamped = DB_MIN_I16.clamp(floor_centi, ceiling_centi);
+            map_col_offsets(col_offsets, false, out, floor_centi, |_| clamped);
         }
-    };
-    db.clamp(floor, ceiling)
+        LaneSource::Single(grid) => {
+            map_col_offsets(col_offsets, false, out, floor_centi, |base| {
+                i32::from(grid[base + bin]).clamp(floor_centi, ceiling_centi)
+            });
+        }
+        LaneSource::Combined(grids) if grids.len() == 2 => {
+            let (g0, g1) = (grids[0].as_slice(), grids[1].as_slice());
+            map_col_offsets(col_offsets, false, out, floor_centi, |base| {
+                let off = base + bin;
+                stereo_combined_centi(g0[off], g1[off], delta_lut).clamp(floor_centi, ceiling_centi)
+            });
+        }
+        LaneSource::Combined(grids) => {
+            let (power_lut, inv_n) = (linear_power_lut(), 1.0f32 / grids.len() as f32);
+            map_col_offsets(col_offsets, false, out, floor_centi, |base| {
+                multi_channel_centi(grids, base + bin, power_lut, inv_n)
+                    .clamp(floor_centi, ceiling_centi)
+            });
+        }
+    }
 }
 
 fn rasterize_diff_pixels(
@@ -494,30 +598,67 @@ fn rasterize_diff_pixels(
     let src_b = lane_source(track_b, mode, 0);
     let bins_len_a = track_a.freq_bins();
     let bins_len_b = track_b.freq_bins();
-    let floor = params.config.floor_db as f32;
-    let ceiling = params.config.ceiling_db as f32;
-    let power_lut = linear_power_lut();
-    let diff_lut = build_diff_lut(bgra);
-    let stride = (width as usize) * 4;
+    let (col_offsets_a, _) = build_col_offsets(&cols_a, bins_len_a);
+    let (col_offsets_b, _) = build_col_offsets(&cols_b, bins_len_b);
+    let floor_centi = params.config.floor_db.saturating_mul(100);
+    let ceiling_centi = params
+        .config
+        .ceiling_db
+        .saturating_mul(100)
+        .max(floor_centi);
+    let delta_lut = stereo_delta_lut();
+    let diff_lut = diff_lut_table(bgra);
+    let width_usize = width as usize;
+    let stride = width_usize * 4;
     let mut buf = vec![0u8; stride * (height as usize)];
+    let mut row_a = vec![floor_centi; width_usize];
+    let mut row_b = vec![floor_centi; width_usize];
+    let mut prev_pair: Option<(Option<usize>, Option<usize>)> = None;
+    let mut cached_bin_a: Option<Option<usize>> = None;
+    let mut cached_bin_b: Option<Option<usize>> = None;
 
-    for (py, row) in buf.chunks_exact_mut(stride).enumerate() {
+    for py in 0..height as usize {
         let bin_a = bins_a[py];
         let bin_b = bins_b[py];
+        let row_start = py * stride;
+        if prev_pair == Some((bin_a, bin_b)) {
+            let prev_start = (py - 1) * stride;
+            buf.copy_within(prev_start..prev_start + stride, row_start);
+            continue;
+        }
+        prev_pair = Some((bin_a, bin_b));
+        let row = &mut buf[row_start..row_start + stride];
         if bin_a.is_none() && bin_b.is_none() {
             write_row_solid(row, diff_lut[6_000]);
             continue;
         }
-        for (px, dst) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            let db_a = sample_clamped_db(
-                &src_a, cols_a[px], bin_a, bins_len_a, floor, ceiling, power_lut,
+        if cached_bin_a != Some(bin_a) {
+            fill_row_clamped_centi(
+                &src_a,
+                &col_offsets_a,
+                bin_a,
+                floor_centi,
+                ceiling_centi,
+                delta_lut,
+                &mut row_a,
             );
-            let db_b = sample_clamped_db(
-                &src_b, cols_b[px], bin_b, bins_len_b, floor, ceiling, power_lut,
+            cached_bin_a = Some(bin_a);
+        }
+        if cached_bin_b != Some(bin_b) {
+            fill_row_clamped_centi(
+                &src_b,
+                &col_offsets_b,
+                bin_b,
+                floor_centi,
+                ceiling_centi,
+                delta_lut,
+                &mut row_b,
             );
-            let delta = (db_a - db_b).clamp(-60.0, 60.0);
-            let idx = ((delta + 60.0) * 100.0).round() as usize;
-            *dst = diff_lut[idx.min(DIFF_LUT_LEN - 1)];
+            cached_bin_b = Some(bin_b);
+        }
+        for ((&db_a, &db_b), dst) in row_a.iter().zip(&row_b).zip(row.as_chunks_mut::<4>().0) {
+            let idx = ((db_a - db_b).clamp(-6_000, 6_000) + 6_000) as usize;
+            *dst = diff_lut[idx];
         }
     }
 
@@ -541,7 +682,7 @@ pub(crate) fn render_track_rgba(
     let height = params.height.max(1);
     let col_for_x = compute_col_for_x(data, width, params, t_range);
     let bin_for_y = compute_bin_for_y(data, height, params, f_range);
-    let (lut, floor_px) = build_palette_lut(params, false);
+    let (lut, floor_px) = cached_palette_lut(params, false);
     let source = lane_source(data, mode, lane);
     let grid_map = RasterGrid {
         freq_bins: data.freq_bins(),
@@ -549,7 +690,7 @@ pub(crate) fn render_track_rgba(
         height,
         col_for_x: &col_for_x,
         bin_for_y: &bin_for_y,
-        lut: &lut,
+        lut: lut.as_slice(),
         floor_px,
     };
     rasterize_lane_pixels(source, &grid_map)
@@ -634,7 +775,7 @@ pub(crate) fn update_track_textures_incremental(
     let height = params.height.max(1);
     let col_for_x = compute_col_for_x(data, width, params, (0.0, 1.0));
     let bin_for_y = compute_bin_for_y(data, height, params, (0.0, 1.0));
-    let (lut, floor_px) = build_palette_lut(params, true);
+    let (lut, floor_px) = cached_palette_lut(params, true);
     let lanes = data.lane_count(mode).max(1);
     let key = LaneRasterKey::from_params(data, mode, params, width, height);
     let new_px_end = col_for_x
@@ -647,7 +788,7 @@ pub(crate) fn update_track_textures_incremental(
         height,
         col_for_x: &col_for_x,
         bin_for_y: &bin_for_y,
-        lut: &lut,
+        lut: lut.as_slice(),
         floor_px,
     };
     let expected_len = (width as usize) * (height as usize) * 4;
@@ -706,8 +847,7 @@ pub(crate) fn build_track_textures(
     mode: SpectrogramChannelMode,
     params: &TextureParams,
 ) -> Vec<Arc<RenderImage>> {
-    let mut temp = Vec::new();
-    update_track_textures_incremental(data, mode, params, true, &mut temp)
+    update_track_textures_incremental(data, mode, params, true, &mut Vec::new())
 }
 
 /// Full-track `A − B` difference texture (built directly in BGRA order).
@@ -1223,5 +1363,124 @@ mod tests {
                 build_track_textures(&final_data, SpectrogramChannelMode::Combined, &final_params);
             assert_eq!(inc_final[0].as_bytes(0), full_final[0].as_bytes(0));
         }
+    }
+
+    #[test]
+    fn stereo_combined_centi_matches_exact_f64_power_average() {
+        let delta_lut = stereo_delta_lut();
+        let samples = [
+            -16_000i16, -15_999, -15_800, -12_345, -9_000, -6_000, -4_500, -3_000, -1_234, -301,
+            -100, -1, 0,
+        ];
+        for &a in &samples {
+            for &b in &samples {
+                let got = stereo_combined_centi(a, b, delta_lut);
+                let pa = 10.0f64.powf(f64::from(a) / 1000.0);
+                let pb = 10.0f64.powf(f64::from(b) / 1000.0);
+                let mean = 0.5 * (pa + pb);
+                let expected = if mean > 1.0e-16 {
+                    (1000.0 * mean.log10()).round() as i32
+                } else {
+                    DB_MIN_I16
+                }
+                .clamp(DB_MIN_I16, 0);
+                assert!(
+                    (got - expected).abs() <= 1,
+                    "stereo_combined_centi({a}, {b})={got}, expected={expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark: spectrogram colormap rasterization"]
+    fn bench_spectrogram_colormap_rasterization() {
+        use std::time::Instant;
+        let frames = 44_100 * 30;
+        let mut pcm = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let t = i as f32 * 0.015;
+            pcm.push(t.sin() * 0.4 + (t * 7.3).sin() * 0.1);
+            pcm.push((t * 1.5).cos() * 0.4 + (t * 5.1).cos() * 0.1);
+        }
+        let data_a = compute_spectrogram_from_pcm(&pcm, 44_100, 2, 2048, WindowKind::Hann, 1024);
+        let data_b = compute_spectrogram_from_pcm(&pcm, 44_100, 2, 2048, WindowKind::Hann, 1024);
+        let params_640 = TextureParams {
+            width: 640,
+            height: 320,
+            max_hz: 22_050.0,
+            total_duration_sec: Some(30.0),
+            expected_track_duration_sec: None,
+            config: SpectrogramConfig::default(),
+            light_theme: false,
+        };
+        let params_1280 = TextureParams {
+            width: 1280,
+            height: 640,
+            ..params_640
+        };
+
+        let t0 = Instant::now();
+        for _ in 0..50 {
+            let tex = build_track_textures(&data_a, SpectrogramChannelMode::Combined, &params_640);
+            std::hint::black_box(tex);
+        }
+        let combined_640_us = t0.elapsed().as_micros();
+
+        let t0 = Instant::now();
+        for _ in 0..20 {
+            let tex = build_track_textures(&data_a, SpectrogramChannelMode::Combined, &params_1280);
+            std::hint::black_box(tex);
+        }
+        let combined_1280_us = t0.elapsed().as_micros();
+
+        let t0 = Instant::now();
+        for _ in 0..50 {
+            let tex =
+                build_track_textures(&data_a, SpectrogramChannelMode::SplitChannels, &params_640);
+            std::hint::black_box(tex);
+        }
+        let split_640_us = t0.elapsed().as_micros();
+
+        let t0 = Instant::now();
+        for _ in 0..20 {
+            let tex = build_diff_texture(
+                &data_a,
+                &data_b,
+                SpectrogramChannelMode::Combined,
+                &params_640,
+            );
+            std::hint::black_box(tex);
+        }
+        let diff_640_us = t0.elapsed().as_micros();
+
+        let params_1280_log = TextureParams {
+            config: SpectrogramConfig {
+                freq_scale: SpectrogramFreqScale::Log,
+                ..SpectrogramConfig::default()
+            },
+            ..params_1280
+        };
+        let t0 = Instant::now();
+        for _ in 0..20 {
+            let tex =
+                build_track_textures(&data_a, SpectrogramChannelMode::Combined, &params_1280_log);
+            std::hint::black_box(tex);
+        }
+        let log_1280_us = t0.elapsed().as_micros();
+
+        println!(
+            "\n=== SPECTROGRAM COLORMAP BENCHMARK ===\n\
+             combined_640x320_50x_us={combined_640_us} ({:.1} us/frame)\n\
+             combined_1280x640_20x_us={combined_1280_us} ({:.1} us/frame)\n\
+             combined_log_1280x640_20x_us={log_1280_us} ({:.1} us/frame)\n\
+             split_640x320_50x_us={split_640_us} ({:.1} us/frame)\n\
+             diff_640x320_20x_us={diff_640_us} ({:.1} us/frame)",
+            combined_640_us as f64 / 50.0,
+            combined_1280_us as f64 / 20.0,
+            log_1280_us as f64 / 20.0,
+            split_640_us as f64 / 50.0,
+            diff_640_us as f64 / 20.0,
+        );
     }
 }

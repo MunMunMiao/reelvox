@@ -18,15 +18,10 @@ fn push_escaped_album_part(out: &mut String, text: &str) {
         return;
     }
     for ch in text.chars() {
-        if ch == ALBUM_KEY_ESCAPE {
+        if ch == ALBUM_KEY_ESCAPE || ch == ALBUM_KEY_DELIMITER {
             out.push(ALBUM_KEY_ESCAPE);
-            out.push(ALBUM_KEY_ESCAPE);
-        } else if ch == ALBUM_KEY_DELIMITER {
-            out.push(ALBUM_KEY_ESCAPE);
-            out.push(ALBUM_KEY_DELIMITER);
-        } else {
-            out.push(ch);
         }
+        out.push(ch);
     }
 }
 
@@ -133,47 +128,31 @@ pub fn compute_catalog_fields(
 ) -> CatalogFields {
     let raw_artist = artist.unwrap_or("");
     let spelling = raw_artist.trim_matches(rv_core::is_ecmascript_whitespace);
-    let computed_artist_key = if spelling.is_empty() {
-        String::new()
+    let (artist_key, artist_spelling_fold, artist_id) = if spelling.is_empty() {
+        (String::new(), String::new(), String::new())
     } else {
-        artist_key(spelling)
-    };
-    let artist_spelling_fold = if spelling.is_empty() {
-        String::new()
-    } else {
-        fast_lowercase(spelling)
-    };
-    let artist_id = if spelling.is_empty() {
-        String::new()
-    } else {
-        group_id("artist:v1", &computed_artist_key)
+        let key = artist_key(spelling);
+        let id = group_id("artist:v1", &key);
+        (key, fast_lowercase(spelling), id)
     };
 
     let group_artist = album_artist.unwrap_or(raw_artist);
     let album_text = album.unwrap_or("");
-    let computed_album_key = if album_text.is_empty() {
-        String::new()
+    let (album_key, album_fold, album_id) = if album_text.is_empty() {
+        (String::new(), String::new(), String::new())
     } else {
-        album_key(group_artist, album_text)
-    };
-    let album_fold = if album_text.is_empty() {
-        String::new()
-    } else {
-        fast_lowercase(album_text)
-    };
-    let album_id = if album_text.is_empty() {
-        String::new()
-    } else {
-        group_id("album:v1", &computed_album_key)
+        let key = album_key(group_artist, album_text);
+        let id = group_id("album:v1", &key);
+        (key, fast_lowercase(album_text), id)
     };
 
     CatalogFields {
-        artist_key: computed_artist_key,
+        artist_key,
         artist_spelling: spelling.to_owned(),
         artist_spelling_fold,
         album_fold,
         group_artist_fold: fast_lowercase(group_artist),
-        album_key: computed_album_key,
+        album_key,
         album_id,
         artist_id,
     }

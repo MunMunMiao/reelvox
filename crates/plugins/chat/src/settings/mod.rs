@@ -9,15 +9,20 @@ mod skills;
 use std::cell::Cell;
 use std::future::Future;
 
+use gpui_kit::base::{LogicalStyledExt as _, TestSupportExt};
 use gpui_kit::component::input::{Enter, InputState};
+use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyView, App, AppContext, Context, Entity, EntityInputHandler, FocusHandle, Focusable,
-    ScrollHandle, WeakEntity, Window,
+    AnyElement, AnyView, App, AppContext, Context, Entity, EntityInputHandler, FocusHandle,
+    Focusable, IntoElement, ScrollHandle, SharedString, WeakEntity, Window, div, px,
 };
 use rv_core::{RpcErrorCode, RpcErrorPayload, SkillSourceKind};
 use rv_plugin_api::settings::SettingsPage;
 use rv_plugin_api::tasks::{spawn_blocking_with_app, spawn_task_with_app};
 use rv_plugin_api::{PluginHost, SettingsSearchContribution};
+use rv_ui_kit::components::badges::{AlertBanner, AlertTone};
+use rv_ui_kit::components::{FieldLabel, MonoInput, MonoInputSize};
+use rv_ui_kit::theme::MonoTheme;
 
 use mcp::page::McpPage;
 use providers::page::ProvidersPage;
@@ -46,23 +51,131 @@ pub(crate) fn page(
     window: &mut Window,
     cx: &mut App,
 ) -> Option<AnyView> {
+    fn wrap<V: rv_plugin_api::settings::SettingsPageView>(
+        view: Entity<V>,
+        focus: FocusHandle,
+        cx: &mut App,
+    ) -> AnyView {
+        cx.new(|cx| SettingsPage::new(view, focus, cx)).into()
+    }
     let focus = cx.focus_handle();
-    let page: Entity<SettingsPage> = match id {
+    Some(match id {
         "providers" => {
-            let view = cx.new(|cx| ProvidersPage::new(host, focus.clone(), window, cx));
-            cx.new(|cx| SettingsPage::new(view, focus, cx))
+            let v = cx.new(|cx| ProvidersPage::new(host, focus.clone(), window, cx));
+            wrap(v, focus, cx)
         }
         "skills" => {
-            let view = cx.new(|cx| SkillsPage::new(host, focus.clone(), window, cx));
-            cx.new(|cx| SettingsPage::new(view, focus, cx))
+            let v = cx.new(|cx| SkillsPage::new(host, focus.clone(), window, cx));
+            wrap(v, focus, cx)
         }
         "mcp" => {
-            let view = cx.new(|cx| McpPage::new(host, focus.clone(), window, cx));
-            cx.new(|cx| SettingsPage::new(view, focus, cx))
+            let v = cx.new(|cx| McpPage::new(host, focus.clone(), window, cx));
+            wrap(v, focus, cx)
         }
         _ => return None,
+    })
+}
+
+macro_rules! debug_non_exhaustive {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl std::fmt::Debug for $ty {
+                fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    formatter.debug_struct(stringify!($ty)).finish_non_exhaustive()
+                }
+            }
+        )+
     };
-    Some(page.into())
+}
+use debug_non_exhaustive;
+
+fn input_field<V: 'static>(
+    placeholder: impl Into<SharedString>,
+    masked: bool,
+    window: &mut Window,
+    cx: &mut Context<V>,
+) -> Entity<InputState> {
+    cx.new(|cx| {
+        InputState::new(window, cx)
+            .placeholder(placeholder)
+            .masked(masked)
+    })
+}
+
+fn input_text(input: &Entity<InputState>, cx: &App) -> String {
+    input.read(cx).value().to_string()
+}
+
+fn set_input_text(input: &Entity<InputState>, value: &str, window: &mut Window, cx: &mut App) {
+    input.update(cx, |input, cx| input.set_value(value, window, cx));
+}
+
+fn clear_masked_input(input: &Entity<InputState>, window: &mut Window, cx: &mut App) {
+    input.update(cx, |input, cx| {
+        input.set_value("", window, cx);
+        input.set_masked(true, window, cx);
+    });
+}
+
+fn sync_input_placeholders<'a>(
+    pairs: impl IntoIterator<Item = (&'a Entity<InputState>, &'a str)>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    for (input, prompt) in pairs {
+        input.update(cx, |state, cx| state.set_placeholder(prompt, window, cx));
+    }
+}
+
+fn err_banner(id: &'static str, message: impl Into<SharedString>, theme: &MonoTheme) -> AnyElement {
+    AlertBanner::new(id, AlertTone::Err, message, "", *theme)
+        .compact()
+        .into_any_element()
+}
+
+fn form_field(
+    id: &'static str,
+    label: String,
+    input: &Entity<InputState>,
+    masked: bool,
+    hint: Option<String>,
+    theme: &MonoTheme,
+) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .min_w(px(0.))
+        .gap_1()
+        .child(FieldLabel::new(label.clone(), *theme).id(format!("{id}-label")))
+        .child(
+            MonoInput::new(input, *theme)
+                .size(MonoInputSize::Lg)
+                .id(id)
+                .aria_label(label)
+                .when(masked, MonoInput::mask_toggle),
+        )
+        .children(hint.map(|hint| FieldLabel::new(hint, *theme).id(format!("{id}-hint"))))
+}
+
+fn master_detail_workbench(
+    id: &'static str,
+    narrow: bool,
+    detail: bool,
+    list: impl FnOnce(bool) -> AnyElement,
+    pane: impl FnOnce() -> AnyElement,
+    cx: &App,
+) -> AnyElement {
+    div()
+        .id(id)
+        .flex_row_dir(cx)
+        .flex_1()
+        .min_h(px(0.))
+        .when(!narrow || !detail, |body| {
+            body.child(list(narrow || !detail))
+        })
+        .when(detail, |body| body.child(pane()))
+        .test_support()
+        .into_any_element()
 }
 
 pub(crate) fn search_entries(

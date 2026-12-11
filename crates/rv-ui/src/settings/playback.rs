@@ -357,8 +357,6 @@ pub(super) fn render_rows(
     );
 
     rows.push(cache_status_rows(view, &theme, cx).into_any_element());
-    let clear_state = state.clone();
-    let cover_state = state.clone();
     let clearing_cache = view.playback.clearing_cache;
     let clearing_cover = view.playback.clearing_cover;
     rows.push(
@@ -368,100 +366,94 @@ pub(super) fn render_rows(
             .flex_row_dir(cx)
             .flex_wrap()
             .gap_2()
-            .child(
-                MonoButton::new("settings-clear-cache", text("settings.playback.clearCache"))
-                    .build(&theme, cx)
-                    .disabled(clearing_cache)
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        if this.playback.clearing_cache {
-                            return;
-                        }
-                        this.playback.clearing_cache = true;
-                        let app = clear_state.read(cx).app().clone();
-                        let clear_state = clear_state.clone();
-                        this.spawn_service(
-                            cx,
-                            async move {
-                                tokio::task::spawn_blocking(move || {
-                                    app.playback_cache_clear()
-                                        .map_err(|error| error.to_string())
-                                })
-                                .await
-                                .unwrap_or_else(|error| Err(error.to_string()))
-                            },
-                            move |this, result, cx| {
-                                this.playback.clearing_cache = false;
-                                match result {
-                                    Ok(_) => {
-                                        this.playback.seen_limit = None;
-                                        let message =
-                                            clear_state.read(cx).t("settings.playback.cleared");
-                                        clear_state.update(cx, |state, cx| {
-                                            state.push_toast(message, ToastTone::Ok, cx);
-                                        });
-                                    }
-                                    Err(error) => {
-                                        clear_state.update(cx, |state, cx| {
-                                            state.push_toast(error, ToastTone::Err, cx);
-                                        });
-                                    }
-                                }
-                                cx.notify();
-                            },
-                        );
-                        cx.notify();
-                    })),
-            )
-            .child(
-                MonoButton::new(
-                    "settings-clear-cover-cache",
-                    cover_cache_clear_label(locale),
-                )
-                .build(&theme, cx)
-                .disabled(clearing_cover)
-                .on_click(cx.listener(move |this, _event, _window, cx| {
-                    if this.playback.clearing_cover {
-                        return;
-                    }
-                    this.playback.clearing_cover = true;
-                    let app = cover_state.read(cx).app().clone();
-                    let cover_state = cover_state.clone();
-                    this.spawn_service(
-                        cx,
-                        async move {
-                            tokio::task::spawn_blocking(move || {
-                                app.cover_cache_clear_blocking()
-                                    .map_err(|error| error.to_string())
-                            })
-                            .await
-                            .unwrap_or_else(|error| Err(error.to_string()))
-                        },
-                        move |this, result, cx| {
-                            this.playback.clearing_cover = false;
-                            match result {
-                                Ok(()) => {
-                                    this.playback.seen_limit = None;
-                                    let message =
-                                        cover_cache_cleared(cover_state.read(cx).locale());
-                                    cover_state.update(cx, |state, cx| {
-                                        state.push_toast(message.to_owned(), ToastTone::Ok, cx);
-                                    });
-                                }
-                                Err(error) => {
-                                    cover_state.update(cx, |state, cx| {
-                                        state.push_toast(error, ToastTone::Err, cx);
-                                    });
-                                }
-                            }
-                            cx.notify();
-                        },
-                    );
-                    cx.notify();
-                })),
-            )
+            .child(clear_cache_button(
+                "settings-clear-cache",
+                text("settings.playback.clearCache"),
+                clearing_cache,
+                false,
+                state.clone(),
+                &theme,
+                cx,
+            ))
+            .child(clear_cache_button(
+                "settings-clear-cover-cache",
+                rv_i18n::t(locale, "settings.playback.coverCacheClear").to_owned(),
+                clearing_cover,
+                true,
+                state,
+                &theme,
+                cx,
+            ))
             .into_any_element(),
     );
     rows
+}
+
+fn clear_cache_button(
+    id: &'static str,
+    label: String,
+    disabled: bool,
+    is_cover: bool,
+    state: Entity<WorkbenchState>,
+    theme: &MonoTheme,
+    cx: &mut Context<SettingsDialogView>,
+) -> impl IntoElement {
+    MonoButton::new(id, label)
+        .build(theme, cx)
+        .disabled(disabled)
+        .on_click(cx.listener(move |this, _event, _window, cx| {
+            let flag = if is_cover {
+                &mut this.playback.clearing_cover
+            } else {
+                &mut this.playback.clearing_cache
+            };
+            if *flag {
+                return;
+            }
+            *flag = true;
+            let app = state.read(cx).app().clone();
+            let state = state.clone();
+            this.spawn_service(
+                cx,
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        if is_cover {
+                            app.cover_cache_clear_blocking().map_err(|e| e.to_string())
+                        } else {
+                            app.playback_cache_clear()
+                                .map(|_| ())
+                                .map_err(|e| e.to_string())
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(e.to_string()))
+                },
+                move |this, result, cx| {
+                    if is_cover {
+                        this.playback.clearing_cover = false;
+                    } else {
+                        this.playback.clearing_cache = false;
+                    }
+                    match result {
+                        Ok(()) => {
+                            this.playback.seen_limit = None;
+                            let key = if is_cover {
+                                "settings.playback.coverCacheCleared"
+                            } else {
+                                "settings.playback.cleared"
+                            };
+                            let message = state.read(cx).t(key);
+                            state.update(cx, |s, cx| s.push_toast(message, ToastTone::Ok, cx));
+                        }
+                        Err(error) => {
+                            state.update(cx, |s, cx| s.push_toast(error, ToastTone::Err, cx));
+                        }
+                    }
+                    cx.notify();
+                },
+            );
+            cx.notify();
+        }))
 }
 
 fn cache_status_rows(
@@ -606,10 +598,6 @@ fn cache_status_row(
         .test_support()
 }
 
-fn cover_cache_clear_label(locale: rv_core::Locale) -> &'static str {
-    rv_i18n::t(locale, "settings.playback.coverCacheClear")
-}
-
 fn cover_summary(locale: rv_core::Locale, cover: CoverCacheStatus) -> String {
     rv_i18n::t_args(
         locale,
@@ -619,8 +607,4 @@ fn cover_summary(locale: rv_core::Locale, cover: CoverCacheStatus) -> String {
             ("count", &cover.entries.to_string()),
         ],
     )
-}
-
-fn cover_cache_cleared(locale: rv_core::Locale) -> &'static str {
-    rv_i18n::t(locale, "settings.playback.coverCacheCleared")
 }

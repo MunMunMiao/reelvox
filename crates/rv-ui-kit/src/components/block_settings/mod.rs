@@ -71,20 +71,11 @@ impl BlockSettingsSwatch {
 }
 
 /// One segment inside [`BlockSettingsRow::Segmented`].
+#[derive(Debug)]
 pub struct BlockSettingsSegment {
     pub id: ElementId,
     pub label: SharedString,
     pub aria_label: Option<SharedString>,
-}
-
-impl fmt::Debug for BlockSettingsSegment {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("BlockSettingsSegment")
-            .field("id", &self.id)
-            .field("label", &self.label)
-            .finish()
-    }
 }
 
 impl BlockSettingsSegment {
@@ -96,9 +87,8 @@ impl BlockSettingsSegment {
         }
     }
 
-    pub fn aria_label(mut self, label: impl Into<SharedString>) -> Self {
-        self.aria_label = Some(label.into());
-        self
+    builder_setters! {
+        opt_into aria_label: SharedString;
     }
 }
 
@@ -112,17 +102,7 @@ pub struct BlockSettingsOption {
     pub on_select: ActionHandler,
 }
 
-impl fmt::Debug for BlockSettingsOption {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("BlockSettingsOption")
-            .field("id", &self.id)
-            .field("label", &self.label)
-            .field("selected", &self.selected)
-            .field("disabled", &self.disabled)
-            .finish_non_exhaustive()
-    }
-}
+impl_debug_non_exhaustive!(BlockSettingsOption, id, label, selected, disabled);
 
 impl BlockSettingsOption {
     pub fn new(
@@ -141,14 +121,9 @@ impl BlockSettingsOption {
         }
     }
 
-    pub fn swatch(mut self, swatch: impl Into<Option<BlockSettingsSwatch>>) -> Self {
-        self.swatch = swatch.into();
-        self
-    }
-
-    pub fn disabled(mut self, disabled: bool) -> Self {
-        self.disabled = disabled;
-        self
+    builder_setters! {
+        into swatch: Option<BlockSettingsSwatch>;
+        disabled: bool;
     }
 }
 
@@ -162,17 +137,7 @@ pub struct BlockSettingsCheckItem {
     pub on_toggle: BoolHandler,
 }
 
-impl fmt::Debug for BlockSettingsCheckItem {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("BlockSettingsCheckItem")
-            .field("id", &self.id)
-            .field("label", &self.label)
-            .field("checked", &self.checked)
-            .field("disabled", &self.disabled)
-            .finish_non_exhaustive()
-    }
-}
+impl_debug_non_exhaustive!(BlockSettingsCheckItem, id, label, checked, disabled);
 
 impl BlockSettingsCheckItem {
     pub fn new(
@@ -191,14 +156,9 @@ impl BlockSettingsCheckItem {
         }
     }
 
-    pub fn disabled(mut self, disabled: bool) -> Self {
-        self.disabled = disabled;
-        self
-    }
-
-    pub fn tooltip(mut self, tooltip: impl Into<Option<SharedString>>) -> Self {
-        self.tooltip = tooltip.into();
-        self
+    builder_setters! {
+        disabled: bool;
+        into tooltip: Option<SharedString>;
     }
 }
 
@@ -212,17 +172,13 @@ pub struct BlockSettingsFooterAction {
     pub on_click: ActionHandler,
 }
 
-impl fmt::Debug for BlockSettingsFooterAction {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("BlockSettingsFooterAction")
-            .field("id", &self.id)
-            .field("label", &self.label)
-            .field("disabled", &self.disabled)
-            .field("close_on_click", &self.close_on_click)
-            .finish_non_exhaustive()
-    }
-}
+impl_debug_non_exhaustive!(
+    BlockSettingsFooterAction,
+    id,
+    label,
+    disabled,
+    close_on_click
+);
 
 impl BlockSettingsFooterAction {
     pub fn new(
@@ -241,14 +197,9 @@ impl BlockSettingsFooterAction {
         }
     }
 
-    pub fn disabled(mut self, disabled: bool) -> Self {
-        self.disabled = disabled;
-        self
-    }
-
-    pub fn close_on_click(mut self, close: bool) -> Self {
-        self.close_on_click = close;
-        self
+    builder_setters! {
+        disabled: bool;
+        close_on_click: bool;
     }
 }
 
@@ -346,11 +297,13 @@ impl fmt::Debug for BlockSettingsRow {
 }
 
 impl BlockSettingsRow {
-    pub fn segmented(
+    fn make_segmented(
         id: impl Into<ElementId>,
         label: impl Into<SharedString>,
         segments: Vec<BlockSettingsSegment>,
         selected_index: usize,
+        inline: bool,
+        hint: Option<SharedString>,
         on_select: impl Fn(usize, &mut Window, &mut App) + 'static,
     ) -> Self {
         Self::Segmented {
@@ -358,10 +311,20 @@ impl BlockSettingsRow {
             label: label.into(),
             segments,
             selected_index,
-            inline: false,
-            hint: None,
+            inline,
+            hint,
             on_select: Rc::new(on_select),
         }
+    }
+
+    pub fn segmented(
+        id: impl Into<ElementId>,
+        label: impl Into<SharedString>,
+        segments: Vec<BlockSettingsSegment>,
+        selected_index: usize,
+        on_select: impl Fn(usize, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        Self::make_segmented(id, label, segments, selected_index, false, None, on_select)
     }
 
     /// Compact single-line segmented row (`label` at start, shrink-wrapped XS tabs at end).
@@ -374,15 +337,7 @@ impl BlockSettingsRow {
         selected_index: usize,
         on_select: impl Fn(usize, &mut Window, &mut App) + 'static,
     ) -> Self {
-        Self::Segmented {
-            id: id.into(),
-            label: label.into(),
-            segments,
-            selected_index,
-            inline: true,
-            hint: None,
-            on_select: Rc::new(on_select),
-        }
+        Self::make_segmented(id, label, segments, selected_index, true, None, on_select)
     }
 
     pub fn segmented_with_hint(
@@ -393,15 +348,15 @@ impl BlockSettingsRow {
         hint: impl Into<SharedString>,
         on_select: impl Fn(usize, &mut Window, &mut App) + 'static,
     ) -> Self {
-        Self::Segmented {
-            id: id.into(),
-            label: label.into(),
+        Self::make_segmented(
+            id,
+            label,
             segments,
             selected_index,
-            inline: false,
-            hint: Some(hint.into()),
-            on_select: Rc::new(on_select),
-        }
+            false,
+            Some(hint.into()),
+            on_select,
+        )
     }
 
     pub fn switch(
@@ -487,26 +442,13 @@ impl BlockSettingsSection {
     }
 
     pub fn titled(label: impl Into<SharedString>) -> Self {
-        Self {
-            label: Some(label.into()),
-            badge: None,
-            rows: Vec::new(),
-        }
+        Self::new(Some(label))
     }
 
-    pub fn badge(mut self, badge: impl Into<SharedString>) -> Self {
-        self.badge = Some(badge.into());
-        self
-    }
-
-    pub fn row(mut self, row: BlockSettingsRow) -> Self {
-        self.rows.push(row);
-        self
-    }
-
-    pub fn rows(mut self, rows: impl IntoIterator<Item = BlockSettingsRow>) -> Self {
-        self.rows.extend(rows);
-        self
+    builder_setters! {
+        opt_into badge: SharedString;
+        push_into row -> rows: BlockSettingsRow;
+        into_vec rows: BlockSettingsRow;
     }
 }
 
@@ -574,14 +516,13 @@ impl BlockSettingsPopover {
         }
     }
 
-    pub fn open(mut self, open: bool) -> Self {
-        self.open = open;
-        self
-    }
-
-    pub fn back_label(mut self, label: impl Into<SharedString>) -> Self {
-        self.back_label = label.into();
-        self
+    builder_setters! {
+        open: bool;
+        into back_label: SharedString;
+        opt footer_action: BlockSettingsFooterAction;
+        opt_rc on_open_change: (bool, &mut Window, &mut App);
+        push_into section -> sections: BlockSettingsSection;
+        into_vec sections: BlockSettingsSection;
     }
 
     pub fn reset(
@@ -595,29 +536,6 @@ impl BlockSettingsPopover {
             label: label.into(),
             on_reset: Rc::new(on_reset),
         });
-        self
-    }
-
-    pub fn footer_action(mut self, action: BlockSettingsFooterAction) -> Self {
-        self.footer_action = Some(action);
-        self
-    }
-
-    pub fn on_open_change(
-        mut self,
-        handler: impl Fn(bool, &mut Window, &mut App) + 'static,
-    ) -> Self {
-        self.on_open_change = Some(Rc::new(handler));
-        self
-    }
-
-    pub fn section(mut self, section: BlockSettingsSection) -> Self {
-        self.sections.push(section);
-        self
-    }
-
-    pub fn sections(mut self, sections: impl IntoIterator<Item = BlockSettingsSection>) -> Self {
-        self.sections.extend(sections);
         self
     }
 }

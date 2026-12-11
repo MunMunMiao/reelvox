@@ -12,7 +12,6 @@ use gpui_kit::{
     AnyElement, App, ElementId, IntoElement, ParentElement, RenderOnce, SharedString,
     StyleRefinement, Styled, Window,
 };
-use std::fmt;
 
 /// Themed checkbox with built-in pointer cursor semantics.
 #[derive(IntoElement)]
@@ -22,14 +21,7 @@ pub struct MonoCheckbox {
     style: StyleRefinement,
 }
 
-impl fmt::Debug for MonoCheckbox {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("MonoCheckbox")
-            .field("disabled", &self.disabled)
-            .finish_non_exhaustive()
-    }
-}
+impl_debug_non_exhaustive!(MonoCheckbox, disabled);
 
 impl MonoCheckbox {
     pub fn new(id: impl Into<ElementId>) -> Self {
@@ -40,34 +32,17 @@ impl MonoCheckbox {
         }
     }
 
-    pub fn checked(mut self, checked: bool) -> Self {
-        self.inner = self.inner.checked(checked);
-        self
-    }
-
-    pub fn indeterminate(mut self, indeterminate: bool) -> Self {
-        self.inner = self.inner.indeterminate(indeterminate);
-        self
-    }
+    delegate_inner!(inner;
+        checked(checked: bool);
+        indeterminate(indeterminate: bool);
+        xsmall();
+        small();
+        into accessibility_label(label: SharedString);
+    );
 
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
         self.inner = self.inner.disabled(disabled);
-        self
-    }
-
-    pub fn xsmall(mut self) -> Self {
-        self.inner = self.inner.xsmall();
-        self
-    }
-
-    pub fn small(mut self) -> Self {
-        self.inner = self.inner.small();
-        self
-    }
-
-    pub fn accessibility_label(mut self, label: impl Into<SharedString>) -> Self {
-        self.inner = self.inner.accessibility_label(label);
         self
     }
 
@@ -81,11 +56,7 @@ impl MonoCheckbox {
     }
 }
 
-impl Styled for MonoCheckbox {
-    fn style(&mut self) -> &mut StyleRefinement {
-        &mut self.style
-    }
-}
+impl_styled!(MonoCheckbox);
 
 impl ParentElement for MonoCheckbox {
     fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {

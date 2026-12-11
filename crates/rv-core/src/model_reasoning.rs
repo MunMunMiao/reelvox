@@ -13,625 +13,104 @@ pub const ORDERED_REASONING_EFFORTS: &[ReasoningEffort] = &[
     ReasoningEffort::Max,
 ];
 
-const OPENAI_COMPATIBLE_EFFORTS: &[ReasoningEffort] = &[
-    ReasoningEffort::Off,
-    ReasoningEffort::Low,
-    ReasoningEffort::Medium,
-    ReasoningEffort::High,
+use ReasoningEffort as E;
+
+const OPENAI_COMPATIBLE_EFFORTS: &[E] = &[E::Off, E::Low, E::Medium, E::High];
+const UNLISTED_OLLAMA: &[E] = &[E::Off, E::High];
+const ONLY_MED: &[E] = &[E::Medium];
+const ONLY_HIGH: &[E] = &[E::High];
+const L_M_H: &[E] = &[E::Low, E::Medium, E::High];
+const M_H_XH: &[E] = &[E::Medium, E::High, E::Xhigh];
+const L_M_H_MAX: &[E] = &[E::Low, E::Medium, E::High, E::Max];
+const MIN_L_M_H: &[E] = &[E::Minimal, E::Low, E::Medium, E::High];
+const OFF_MIN_L_M_H: &[E] = &[E::Off, E::Minimal, E::Low, E::Medium, E::High];
+const OFF_L_M_H_XH: &[E] = &[E::Off, E::Low, E::Medium, E::High, E::Xhigh];
+const L_M_H_XH_MAX: &[E] = &[E::Low, E::Medium, E::High, E::Xhigh, E::Max];
+const OFF_L_M_H_XH_MAX: &[E] = &[E::Off, E::Low, E::Medium, E::High, E::Xhigh, E::Max];
+
+const ANTHROPIC_REASONING_BY_MODEL: &[(&str, &[E])] = &[
+    ("claude-opus-4-6", L_M_H_MAX),
+    ("claude-opus-4-5", L_M_H),
+    ("claude-sonnet-4-6", L_M_H_MAX),
+    ("claude-sonnet-4-5", OFF_MIN_L_M_H),
+    ("claude-haiku-4-5", OFF_MIN_L_M_H),
+    ("claude-opus-4-7", L_M_H_XH_MAX),
+    ("claude-opus-4-8", L_M_H_XH_MAX),
+    ("claude-fable-5", L_M_H_XH_MAX),
+    ("claude-sonnet-5", OFF_L_M_H_XH_MAX),
+    ("claude-opus-5", L_M_H_XH_MAX),
+    ("claude-fable-5-1", L_M_H_XH_MAX),
+    ("claude-opus-5-5", L_M_H_XH_MAX),
+    ("claude-sonnet-5-5", L_M_H_XH_MAX),
+    ("claude-haiku-5-5", OFF_L_M_H_XH_MAX),
 ];
 
-const UNLISTED_OLLAMA: &[ReasoningEffort] = &[ReasoningEffort::Off, ReasoningEffort::High];
+const OPENAI_REASONING_BY_MODEL: &[(&str, &[E])] = &[
+    ("gpt-5.2", OFF_L_M_H_XH),
+    ("gpt-5.2-pro", M_H_XH),
+    ("gpt-5.2-chat-latest", ONLY_MED),
+    ("gpt-5.1", OPENAI_COMPATIBLE_EFFORTS),
+    ("gpt-5.1-codex", L_M_H),
+    ("gpt-5", MIN_L_M_H),
+    ("gpt-5-mini", MIN_L_M_H),
+    ("gpt-5-nano", MIN_L_M_H),
+    ("gpt-5-pro", ONLY_HIGH),
+    ("gpt-5-codex", L_M_H),
+    ("gpt-5.1-codex-mini", L_M_H),
+    ("o3", L_M_H),
+    ("o3-pro", L_M_H),
+    ("o4-mini", L_M_H),
+    ("o1", L_M_H),
+    ("o1-pro", L_M_H),
+    ("o3-mini", L_M_H),
+    ("gpt-5.4-mini", OFF_L_M_H_XH),
+    ("gpt-5.4-nano", OFF_L_M_H_XH),
+    ("gpt-5.4-image-2", OFF_L_M_H_XH),
+    ("gpt-5.6-sol", OFF_L_M_H_XH_MAX),
+    ("gpt-5.6-terra", OFF_L_M_H_XH_MAX),
+    ("gpt-5.6-luna", OFF_L_M_H_XH_MAX),
+    ("gpt-5.5", OFF_L_M_H_XH),
+    ("gpt-5.5-pro", M_H_XH),
+    ("gpt-chat-latest", L_M_H),
+    ("gpt-5.6-luna-pro", OFF_L_M_H_XH_MAX),
+    ("gpt-5.6-sol-pro", OFF_L_M_H_XH_MAX),
+    ("gpt-5.6-terra-pro", OFF_L_M_H_XH_MAX),
+    ("gpt-6-astra", L_M_H_XH_MAX),
+    ("gpt-6-astra-pro", L_M_H_XH_MAX),
+    ("gpt-6-luna", OFF_L_M_H_XH_MAX),
+    ("gpt-6-luna-pro", OFF_L_M_H_XH_MAX),
+    ("gpt-6-sol", OFF_L_M_H_XH_MAX),
+    ("gpt-6-sol-pro", OFF_L_M_H_XH_MAX),
+    ("gpt-6.1-sol", L_M_H_XH_MAX),
+    ("gpt-6.1-sol-pro", L_M_H_XH_MAX),
+];
 
-const ANTHROPIC_REASONING_BY_MODEL: &[(&str, &[ReasoningEffort])] = &[
-    (
-        "claude-opus-4-6",
-        &[
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-            ReasoningEffort::Max,
-        ],
-    ),
-    (
-        "claude-opus-4-5",
-        &[
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-        ],
-    ),
-    (
-        "claude-sonnet-4-6",
-        &[
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-            ReasoningEffort::Max,
-        ],
-    ),
-    (
-        "claude-sonnet-4-5",
-        &[
-            ReasoningEffort::Off,
-            ReasoningEffort::Minimal,
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-        ],
-    ),
-    (
-        "claude-haiku-4-5",
-        &[
-            ReasoningEffort::Off,
-            ReasoningEffort::Minimal,
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-        ],
-    ),
-    (
-        "claude-opus-4-7",
-        &[
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-            ReasoningEffort::Xhigh,
-            ReasoningEffort::Max,
-        ],
-    ),
-    (
-        "claude-opus-4-8",
-        &[
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-            ReasoningEffort::Xhigh,
-            ReasoningEffort::Max,
-        ],
-    ),
-    (
-        "claude-fable-5",
-        &[
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-            ReasoningEffort::Xhigh,
-            ReasoningEffort::Max,
-        ],
-    ),
-    (
-        "claude-sonnet-5",
-        &[
-            ReasoningEffort::Off,
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-            ReasoningEffort::Xhigh,
-            ReasoningEffort::Max,
-        ],
-    ),
-    (
-        "claude-opus-5",
-        &[
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-            ReasoningEffort::Xhigh,
-            ReasoningEffort::Max,
-        ],
-    ),
-    (
-        "claude-fable-5-1",
-        &[
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-            ReasoningEffort::Xhigh,
-            ReasoningEffort::Max,
-        ],
-    ),
-    (
-        "claude-opus-5-5",
-        &[
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-            ReasoningEffort::Xhigh,
-            ReasoningEffort::Max,
-        ],
-    ),
-    (
-        "claude-sonnet-5-5",
-        &[
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-            ReasoningEffort::Xhigh,
-            ReasoningEffort::Max,
-        ],
-    ),
-    (
-        "claude-haiku-5-5",
-        &[
-            ReasoningEffort::Off,
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-            ReasoningEffort::Xhigh,
-            ReasoningEffort::Max,
-        ],
-    ),
-];
-const OPENAI_REASONING_BY_MODEL: &[(&str, &[ReasoningEffort])] = &[
-    (
-        "gpt-5.2",
-        &[
-            ReasoningEffort::Off,
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-            ReasoningEffort::Xhigh,
-        ],
-    ),
-    (
-        "gpt-5.2-pro",
-        &[
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-            ReasoningEffort::Xhigh,
-        ],
-    ),
-    ("gpt-5.2-chat-latest", &[ReasoningEffort::Medium]),
-    (
-        "gpt-5.1",
-        &[
-            ReasoningEffort::Off,
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-        ],
-    ),
-    (
-        "gpt-5.1-codex",
-        &[
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-        ],
-    ),
-    (
-        "gpt-5",
-        &[
-            ReasoningEffort::Minimal,
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-        ],
-    ),
-    (
-        "gpt-5-mini",
-        &[
-            ReasoningEffort::Minimal,
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-        ],
-    ),
-    (
-        "gpt-5-nano",
-        &[
-            ReasoningEffort::Minimal,
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-        ],
-    ),
-    ("gpt-5-pro", &[ReasoningEffort::High]),
-    (
-        "gpt-5-codex",
-        &[
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-        ],
-    ),
-    (
-        "gpt-5.1-codex-mini",
-        &[
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-        ],
-    ),
-    (
-        "o3",
-        &[
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-        ],
-    ),
-    (
-        "o3-pro",
-        &[
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-        ],
-    ),
-    (
-        "o4-mini",
-        &[
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-        ],
-    ),
-    (
-        "o1",
-        &[
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-        ],
-    ),
-    (
-        "o1-pro",
-        &[
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-        ],
-    ),
-    (
-        "o3-mini",
-        &[
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-        ],
-    ),
-    (
-        "gpt-5.4-mini",
-        &[
-            ReasoningEffort::Off,
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-            ReasoningEffort::Xhigh,
-        ],
-    ),
-    (
-        "gpt-5.4-nano",
-        &[
-            ReasoningEffort::Off,
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-            ReasoningEffort::Xhigh,
-        ],
-    ),
-    (
-        "gpt-5.4-image-2",
-        &[
-            ReasoningEffort::Off,
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-            ReasoningEffort::Xhigh,
-        ],
-    ),
-    (
-        "gpt-5.6-sol",
-        &[
-            ReasoningEffort::Off,
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-            ReasoningEffort::Xhigh,
-            ReasoningEffort::Max,
-        ],
-    ),
-    (
-        "gpt-5.6-terra",
-        &[
-            ReasoningEffort::Off,
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-            ReasoningEffort::Xhigh,
-            ReasoningEffort::Max,
-        ],
-    ),
-    (
-        "gpt-5.6-luna",
-        &[
-            ReasoningEffort::Off,
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-            ReasoningEffort::Xhigh,
-            ReasoningEffort::Max,
-        ],
-    ),
-    (
-        "gpt-5.5",
-        &[
-            ReasoningEffort::Off,
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-            ReasoningEffort::Xhigh,
-        ],
-    ),
-    (
-        "gpt-5.5-pro",
-        &[
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-            ReasoningEffort::Xhigh,
-        ],
-    ),
-    (
-        "gpt-chat-latest",
-        &[
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-        ],
-    ),
-    (
-        "gpt-5.6-luna-pro",
-        &[
-            ReasoningEffort::Off,
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-            ReasoningEffort::Xhigh,
-            ReasoningEffort::Max,
-        ],
-    ),
-    (
-        "gpt-5.6-sol-pro",
-        &[
-            ReasoningEffort::Off,
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-            ReasoningEffort::Xhigh,
-            ReasoningEffort::Max,
-        ],
-    ),
-    (
-        "gpt-5.6-terra-pro",
-        &[
-            ReasoningEffort::Off,
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-            ReasoningEffort::Xhigh,
-            ReasoningEffort::Max,
-        ],
-    ),
-    (
-        "gpt-6-astra",
-        &[
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-            ReasoningEffort::Xhigh,
-            ReasoningEffort::Max,
-        ],
-    ),
-    (
-        "gpt-6-astra-pro",
-        &[
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-            ReasoningEffort::Xhigh,
-            ReasoningEffort::Max,
-        ],
-    ),
-    (
-        "gpt-6-luna",
-        &[
-            ReasoningEffort::Off,
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-            ReasoningEffort::Xhigh,
-            ReasoningEffort::Max,
-        ],
-    ),
-    (
-        "gpt-6-luna-pro",
-        &[
-            ReasoningEffort::Off,
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-            ReasoningEffort::Xhigh,
-            ReasoningEffort::Max,
-        ],
-    ),
-    (
-        "gpt-6-sol",
-        &[
-            ReasoningEffort::Off,
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-            ReasoningEffort::Xhigh,
-            ReasoningEffort::Max,
-        ],
-    ),
-    (
-        "gpt-6-sol-pro",
-        &[
-            ReasoningEffort::Off,
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-            ReasoningEffort::Xhigh,
-            ReasoningEffort::Max,
-        ],
-    ),
-    (
-        "gpt-6.1-sol",
-        &[
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-            ReasoningEffort::Xhigh,
-            ReasoningEffort::Max,
-        ],
-    ),
-    (
-        "gpt-6.1-sol-pro",
-        &[
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-            ReasoningEffort::Xhigh,
-            ReasoningEffort::Max,
-        ],
-    ),
-];
-const GEMINI_REASONING_BY_MODEL: &[(&str, &[ReasoningEffort])] = &[
+const GEMINI_REASONING_BY_MODEL: &[(&str, &[E])] = &[
     ("gemini-4-argon", &[]),
-    (
-        "gemini-3.8-flash",
-        &[
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-        ],
-    ),
-    (
-        "gemini-3.7-flash",
-        &[
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-        ],
-    ),
-    (
-        "gemini-3.6-flash",
-        &[
-            ReasoningEffort::Minimal,
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-        ],
-    ),
-    (
-        "gemini-3.5-flash",
-        &[
-            ReasoningEffort::Minimal,
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-        ],
-    ),
-    (
-        "gemini-3.5-flash-lite",
-        &[
-            ReasoningEffort::Minimal,
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-        ],
-    ),
-    (
-        "gemini-3.1-pro-preview",
-        &[
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-        ],
-    ),
-    (
-        "gemini-3-flash-preview",
-        &[
-            ReasoningEffort::Minimal,
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-        ],
-    ),
-    (
-        "gemini-3.1-flash-lite",
-        &[
-            ReasoningEffort::Minimal,
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-        ],
-    ),
-    (
-        "gemini-3.1-flash-lite-preview",
-        &[
-            ReasoningEffort::Minimal,
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-        ],
-    ),
-    (
-        "gemini-2.5-pro",
-        &[
-            ReasoningEffort::Minimal,
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-        ],
-    ),
-    (
-        "gemini-2.5-flash-lite",
-        &[ReasoningEffort::Off, ReasoningEffort::High],
-    ),
-    (
-        "gemini-2.5-flash",
-        &[ReasoningEffort::Off, ReasoningEffort::High],
-    ),
+    ("gemini-3.8-flash", L_M_H),
+    ("gemini-3.7-flash", L_M_H),
+    ("gemini-3.6-flash", MIN_L_M_H),
+    ("gemini-3.5-flash", MIN_L_M_H),
+    ("gemini-3.5-flash-lite", MIN_L_M_H),
+    ("gemini-3.1-pro-preview", L_M_H),
+    ("gemini-3-flash-preview", MIN_L_M_H),
+    ("gemini-3.1-flash-lite", MIN_L_M_H),
+    ("gemini-3.1-flash-lite-preview", MIN_L_M_H),
+    ("gemini-2.5-pro", MIN_L_M_H),
+    ("gemini-2.5-flash-lite", UNLISTED_OLLAMA),
+    ("gemini-2.5-flash", UNLISTED_OLLAMA),
 ];
-const OLLAMA_EXACT_REASONING_BY_MODEL: &[(&str, &[ReasoningEffort])] = &[
-    (
-        "gpt-oss:latest",
-        &[
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-        ],
-    ),
-    (
-        "gpt-oss:20b",
-        &[
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-        ],
-    ),
-    (
-        "gpt-oss:120b",
-        &[
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-        ],
-    ),
+
+const OLLAMA_EXACT_REASONING_BY_MODEL: &[(&str, &[E])] = &[
+    ("gpt-oss:latest", L_M_H),
+    ("gpt-oss:20b", L_M_H),
+    ("gpt-oss:120b", L_M_H),
 ];
-const OLLAMA_REASONING_BY_FAMILY: &[(&str, &[ReasoningEffort])] = &[
-    (
-        "deepseek-r1",
-        &[ReasoningEffort::Off, ReasoningEffort::High],
-    ),
-    (
-        "deepseek-v3.1",
-        &[ReasoningEffort::Off, ReasoningEffort::High],
-    ),
-    ("qwen3", &[ReasoningEffort::Off, ReasoningEffort::High]),
+
+const OLLAMA_REASONING_BY_FAMILY: &[(&str, &[E])] = &[
+    ("deepseek-r1", UNLISTED_OLLAMA),
+    ("deepseek-v3.1", UNLISTED_OLLAMA),
+    ("qwen3", UNLISTED_OLLAMA),
 ];
 
 pub const OLLAMA_NON_REASONING_FAMILIES: &[&str] = &[

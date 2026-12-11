@@ -13,7 +13,6 @@ use gpui_kit::prelude::*;
 use gpui_kit::{
     App, ElementId, IntoElement, RenderOnce, SharedString, StyleRefinement, Styled, Window,
 };
-use std::fmt;
 
 /// Themed switch backed by `gpui_kit::component::switch::Switch`.
 #[derive(IntoElement)]
@@ -25,13 +24,7 @@ pub struct MonoSwitch {
     style: StyleRefinement,
 }
 
-impl fmt::Debug for MonoSwitch {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("MonoSwitch")
-            .field("id", &self.id)
-            .finish_non_exhaustive()
-    }
-}
+impl_debug_non_exhaustive!(MonoSwitch, id);
 
 impl MonoSwitch {
     pub fn new(id: impl Into<ElementId>, theme: MonoTheme) -> Self {
@@ -45,34 +38,17 @@ impl MonoSwitch {
         }
     }
 
-    pub fn checked(mut self, checked: bool) -> Self {
-        self.inner = self.inner.checked(checked);
-        self
-    }
+    delegate_inner!(inner;
+        checked(checked: bool);
+        into label(label: SharedString);
+        into accessibility_label(label: SharedString);
+        into tooltip(label: SharedString);
+        small();
+    );
 
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
         self.inner = self.inner.disabled(disabled);
-        self
-    }
-
-    pub fn label(mut self, label: impl Into<SharedString>) -> Self {
-        self.inner = self.inner.label(label.into());
-        self
-    }
-
-    pub fn accessibility_label(mut self, label: impl Into<SharedString>) -> Self {
-        self.inner = self.inner.accessibility_label(label);
-        self
-    }
-
-    pub fn tooltip(mut self, label: impl Into<SharedString>) -> Self {
-        self.inner = self.inner.tooltip(label);
-        self
-    }
-
-    pub fn small(mut self) -> Self {
-        self.inner = self.inner.small();
         self
     }
 
@@ -91,11 +67,7 @@ impl MonoSwitch {
     }
 }
 
-impl Styled for MonoSwitch {
-    fn style(&mut self) -> &mut StyleRefinement {
-        &mut self.style
-    }
-}
+impl_styled!(MonoSwitch);
 
 impl RenderOnce for MonoSwitch {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {

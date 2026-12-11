@@ -15,7 +15,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use regex::Regex;
 use rig::completion::message::ToolName;
 use rig::tool::{DynamicTool, ToolExecutionError, ToolOutput};
-use rv_core::{ProviderKind, RpcErrorCode, SkillDetail, SkillSourceKind, SkillSummary};
+use rv_core::{ProviderKind, SkillDetail, SkillSourceKind, SkillSummary};
 use rv_db::{LibraryDatabase, LibraryRepository};
 use serde_json::{Value, json};
 
@@ -244,10 +244,9 @@ fn builtin_detail(
     enabled: bool,
 ) -> ServiceResult<SkillDetail> {
     let Some(builtin) = builtin else {
-        return Err(ServiceError::new(
-            RpcErrorCode::NotFound,
-            format!("Skill \"{name}\" was not found"),
-        ));
+        return Err(ServiceError::not_found(format!(
+            "Skill \"{name}\" was not found"
+        )));
     };
     Ok(SkillDetail {
         summary: builtin.summary(false, enabled),
@@ -306,10 +305,7 @@ impl SkillsService {
     pub fn get(&self, name: &str) -> ServiceResult<SkillDetail> {
         let clean = name.trim();
         if clean.is_empty() {
-            return Err(ServiceError::new(
-                RpcErrorCode::InvalidArgument,
-                "Skill name must not be empty",
-            ));
+            return Err(ServiceError::invalid_arg("Skill name must not be empty"));
         }
         let disabled = self.disabled_set()?;
         let enabled = !disabled.contains(clean);
@@ -337,10 +333,7 @@ impl SkillsService {
     pub fn get_builtin(&self, name: &str) -> ServiceResult<SkillDetail> {
         let clean = name.trim();
         if clean.is_empty() {
-            return Err(ServiceError::new(
-                RpcErrorCode::InvalidArgument,
-                "Skill name must not be empty",
-            ));
+            return Err(ServiceError::invalid_arg("Skill name must not be empty"));
         }
         let enabled = !self.disabled_set()?.contains(clean);
         let builtin = builtins().iter().find(|skill| skill.parsed.name == clean);
@@ -352,78 +345,61 @@ impl SkillsService {
         let trimmed = source_path.trim();
         let abs = PathBuf::from(trimmed);
         if trimmed.is_empty() || !abs.exists() {
-            return Err(ServiceError::new(
-                RpcErrorCode::NotFound,
-                format!("Skill directory not found: {source_path}"),
-            ));
+            return Err(ServiceError::not_found(format!(
+                "Skill directory not found: {source_path}"
+            )));
         }
-        let stat = fs::symlink_metadata(&abs)
-            .map_err(|error| ServiceError::new(RpcErrorCode::IoError, error.to_string()))?;
+        let stat =
+            fs::symlink_metadata(&abs).map_err(|error| ServiceError::io(error.to_string()))?;
         if !stat.is_dir() {
-            return Err(ServiceError::new(
-                RpcErrorCode::SkillInvalid,
-                format!("Skill path is not a directory: {source_path}"),
-            ));
+            return Err(ServiceError::skill_invalid(format!(
+                "Skill path is not a directory: {source_path}"
+            )));
         }
         let skill_md = abs.join("SKILL.md");
         let md_stat = fs::symlink_metadata(&skill_md).map_err(|_| {
-            ServiceError::new(
-                RpcErrorCode::SkillInvalid,
-                format!("Missing SKILL.md inside {}", abs.display()),
-            )
+            ServiceError::skill_invalid(format!("Missing SKILL.md inside {}", abs.display()))
         })?;
         if !md_stat.is_file() {
-            return Err(ServiceError::new(
-                RpcErrorCode::SkillInvalid,
-                format!("Missing SKILL.md inside {}", abs.display()),
-            ));
+            return Err(ServiceError::skill_invalid(format!(
+                "Missing SKILL.md inside {}",
+                abs.display()
+            )));
         }
-        let raw = fs::read_to_string(&skill_md).map_err(|error| {
-            ServiceError::new(
-                RpcErrorCode::IoError,
-                format!("Could not read SKILL.md: {error}"),
-            )
-        })?;
+        let raw = fs::read_to_string(&skill_md)
+            .map_err(|error| ServiceError::io(format!("Could not read SKILL.md: {error}")))?;
         let parsed = parse_skill(&raw).map_err(|error| {
-            ServiceError::new(
-                RpcErrorCode::SkillInvalid,
-                format!("Invalid SKILL.md frontmatter: {error}"),
-            )
+            ServiceError::skill_invalid(format!("Invalid SKILL.md frontmatter: {error}"))
         })?;
         let issues = validate_skill(&parsed);
         if !issues.is_empty() {
-            return Err(ServiceError::new(
-                RpcErrorCode::SkillInvalid,
-                format!(
-                    "Skill validation failed: {}",
-                    issues
-                        .iter()
-                        .map(|issue| issue.message.as_str())
-                        .collect::<Vec<_>>()
-                        .join("; ")
-                ),
-            ));
+            return Err(ServiceError::skill_invalid(format!(
+                "Skill validation failed: {}",
+                issues
+                    .iter()
+                    .map(|issue| issue.message.as_str())
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            )));
         }
         if !name_ok(&parsed.name)
             || Path::new(&parsed.name).file_name().and_then(|n| n.to_str())
                 != Some(parsed.name.as_str())
         {
-            return Err(ServiceError::new(
-                RpcErrorCode::SkillInvalid,
-                format!("Invalid skill directory name: {}", parsed.name),
-            ));
+            return Err(ServiceError::skill_invalid(format!(
+                "Invalid skill directory name: {}",
+                parsed.name
+            )));
         }
         collect_files(&abs, "")?;
-        fs::create_dir_all(&self.user_dir)
-            .map_err(|error| ServiceError::new(RpcErrorCode::IoError, error.to_string()))?;
+        fs::create_dir_all(&self.user_dir).map_err(|error| ServiceError::io(error.to_string()))?;
         if self
             .user_dir
             .canonicalize()
             .map_err(skill_io)?
             .starts_with(abs.canonicalize().map_err(skill_io)?)
         {
-            return Err(ServiceError::new(
-                RpcErrorCode::SkillInvalid,
+            return Err(ServiceError::skill_invalid(
                 "Skill source contains the installation directory",
             ));
         }
@@ -431,14 +407,13 @@ impl SkillsService {
         let existing = fs::symlink_metadata(&dest).ok();
         if let Some(existing) = &existing {
             if !overwrite {
-                return Err(ServiceError::new(
-                    RpcErrorCode::AlreadyExists,
-                    format!("Skill \"{}\" is already installed", parsed.name),
-                ));
+                return Err(ServiceError::already_exists(format!(
+                    "Skill \"{}\" is already installed",
+                    parsed.name
+                )));
             }
             if !existing.is_dir() {
-                return Err(ServiceError::new(
-                    RpcErrorCode::SkillInvalid,
+                return Err(ServiceError::skill_invalid(
                     "Installed skill is not a directory",
                 ));
             }
@@ -470,10 +445,10 @@ impl SkillsService {
             .into_iter()
             .find(|item| item.name == parsed.name && item.source == SkillSourceKind::User)
             .ok_or_else(|| {
-                ServiceError::new(
-                    RpcErrorCode::IoError,
-                    format!("Installed skill \"{}\" could not be reloaded", parsed.name),
-                )
+                ServiceError::io(format!(
+                    "Installed skill \"{}\" could not be reloaded",
+                    parsed.name
+                ))
             })
     }
 
@@ -481,20 +456,17 @@ impl SkillsService {
         let _mutation = crate::lock_unpoisoned(&SKILL_MUTATION, "skill mutation");
         let clean = name.trim();
         if !name_ok(clean) {
-            return Err(ServiceError::new(
-                RpcErrorCode::InvalidArgument,
-                format!("Invalid user skill name: {name}"),
-            ));
+            return Err(ServiceError::invalid_arg(format!(
+                "Invalid user skill name: {name}"
+            )));
         }
         let target = self.user_dir.join(clean);
         if !target.exists() {
-            return Err(ServiceError::new(
-                RpcErrorCode::NotFound,
-                format!("User skill \"{clean}\" is not installed"),
-            ));
+            return Err(ServiceError::not_found(format!(
+                "User skill \"{clean}\" is not installed"
+            )));
         }
-        fs::remove_dir_all(target)
-            .map_err(|error| ServiceError::new(RpcErrorCode::IoError, error.to_string()))?;
+        fs::remove_dir_all(target).map_err(|error| ServiceError::io(error.to_string()))?;
         let mut disabled = self.disabled_set()?;
         if disabled.remove(clean) {
             self.save_disabled(&disabled)?;
@@ -506,10 +478,9 @@ impl SkillsService {
         let _mutation = crate::lock_unpoisoned(&SKILL_MUTATION, "skill mutation");
         let clean = name.trim();
         if !self.list()?.iter().any(|item| item.name == clean) {
-            return Err(ServiceError::new(
-                RpcErrorCode::NotFound,
-                format!("Skill \"{clean}\" was not found"),
-            ));
+            return Err(ServiceError::not_found(format!(
+                "Skill \"{clean}\" was not found"
+            )));
         }
         let mut disabled = self.disabled_set()?;
         if enabled {
@@ -522,10 +493,7 @@ impl SkillsService {
             .into_iter()
             .find(|item| item.name == clean)
             .ok_or_else(|| {
-                ServiceError::new(
-                    RpcErrorCode::NotFound,
-                    format!("Skill \"{clean}\" disappeared after toggle"),
-                )
+                ServiceError::not_found(format!("Skill \"{clean}\" disappeared after toggle"))
             })
     }
 
@@ -826,14 +794,13 @@ impl SkillsService {
             return Ok(Vec::new());
         }
         let mut out = Vec::new();
-        let entries = fs::read_dir(&self.user_dir)
-            .map_err(|error| ServiceError::new(RpcErrorCode::IoError, error.to_string()))?;
+        let entries =
+            fs::read_dir(&self.user_dir).map_err(|error| ServiceError::io(error.to_string()))?;
         for entry in entries {
-            let entry = entry
-                .map_err(|error| ServiceError::new(RpcErrorCode::IoError, error.to_string()))?;
+            let entry = entry.map_err(|error| ServiceError::io(error.to_string()))?;
             let file_type = entry
                 .file_type()
-                .map_err(|error| ServiceError::new(RpcErrorCode::IoError, error.to_string()))?;
+                .map_err(|error| ServiceError::io(error.to_string()))?;
             let name = entry.file_name();
             let Some(dir_name) = name.to_str() else {
                 continue;
@@ -900,8 +867,7 @@ fn render_agent_instructions(
         }
     }
     if rendered.encode_utf16().count().div_ceil(4) > 4000 {
-        return Err(ServiceError::new(
-            RpcErrorCode::ProviderError,
+        return Err(ServiceError::provider_error(
             "Skill catalog exceeds the 4000-token limit",
         ));
     }
@@ -918,7 +884,7 @@ fn render_skill_state(catalog: &[SkillSummary]) -> Value {
 }
 
 fn skill_io(error: std::io::Error) -> ServiceError {
-    ServiceError::new(RpcErrorCode::IoError, error.to_string())
+    ServiceError::io(error.to_string())
 }
 
 #[derive(Clone)]
@@ -955,8 +921,7 @@ fn load_cached_user_skill(
             return Ok(Some((hit.parsed.clone(), issues, hit.raw_markdown.clone())));
         }
     }
-    let raw = fs::read_to_string(skill_md)
-        .map_err(|error| ServiceError::new(RpcErrorCode::IoError, error.to_string()))?;
+    let raw = fs::read_to_string(skill_md).map_err(|error| ServiceError::io(error.to_string()))?;
     let Ok(parsed) = parse_skill(&raw) else {
         return Ok(None);
     };
@@ -1342,11 +1307,9 @@ fn parse_yaml_value(value: &str) -> Value {
 
 fn collect_files(dir: &Path, prefix: &str) -> ServiceResult<Vec<String>> {
     let mut out = Vec::new();
-    let entries = fs::read_dir(dir)
-        .map_err(|error| ServiceError::new(RpcErrorCode::IoError, error.to_string()))?;
+    let entries = fs::read_dir(dir).map_err(|error| ServiceError::io(error.to_string()))?;
     for entry in entries {
-        let entry =
-            entry.map_err(|error| ServiceError::new(RpcErrorCode::IoError, error.to_string()))?;
+        let entry = entry.map_err(|error| ServiceError::io(error.to_string()))?;
         let name = entry.file_name().to_string_lossy().to_string();
         let rel = if prefix.is_empty() {
             name.clone()
@@ -1354,12 +1317,11 @@ fn collect_files(dir: &Path, prefix: &str) -> ServiceResult<Vec<String>> {
             format!("{prefix}/{name}")
         };
         let meta = fs::symlink_metadata(entry.path())
-            .map_err(|error| ServiceError::new(RpcErrorCode::IoError, error.to_string()))?;
+            .map_err(|error| ServiceError::io(error.to_string()))?;
         if meta.file_type().is_symlink() {
-            return Err(ServiceError::new(
-                RpcErrorCode::SkillInvalid,
-                format!("Symbolic links are not permitted in skill directory: {rel}"),
-            ));
+            return Err(ServiceError::skill_invalid(format!(
+                "Symbolic links are not permitted in skill directory: {rel}"
+            )));
         }
         if meta.is_dir() {
             out.extend(collect_files(&entry.path(), &rel)?);
@@ -1371,30 +1333,22 @@ fn collect_files(dir: &Path, prefix: &str) -> ServiceResult<Vec<String>> {
 }
 
 fn copy_dir(source: &Path, dest: &Path) -> ServiceResult<()> {
-    fs::create_dir_all(dest)
-        .map_err(|error| ServiceError::new(RpcErrorCode::IoError, error.to_string()))?;
-    for entry in fs::read_dir(source)
-        .map_err(|error| ServiceError::new(RpcErrorCode::IoError, error.to_string()))?
-    {
-        let entry =
-            entry.map_err(|error| ServiceError::new(RpcErrorCode::IoError, error.to_string()))?;
+    fs::create_dir_all(dest).map_err(|error| ServiceError::io(error.to_string()))?;
+    for entry in fs::read_dir(source).map_err(|error| ServiceError::io(error.to_string()))? {
+        let entry = entry.map_err(|error| ServiceError::io(error.to_string()))?;
         let meta = fs::symlink_metadata(entry.path())
-            .map_err(|error| ServiceError::new(RpcErrorCode::IoError, error.to_string()))?;
+            .map_err(|error| ServiceError::io(error.to_string()))?;
         if meta.file_type().is_symlink() {
-            return Err(ServiceError::new(
-                RpcErrorCode::SkillInvalid,
-                format!(
-                    "Symbolic links are not permitted in skill directory: {}",
-                    entry.file_name().to_string_lossy()
-                ),
-            ));
+            return Err(ServiceError::skill_invalid(format!(
+                "Symbolic links are not permitted in skill directory: {}",
+                entry.file_name().to_string_lossy()
+            )));
         }
         let target = dest.join(entry.file_name());
         if meta.is_dir() {
             copy_dir(&entry.path(), &target)?;
         } else if meta.is_file() {
-            fs::copy(entry.path(), target)
-                .map_err(|error| ServiceError::new(RpcErrorCode::IoError, error.to_string()))?;
+            fs::copy(entry.path(), target).map_err(|error| ServiceError::io(error.to_string()))?;
         }
     }
     Ok(())
@@ -1424,10 +1378,7 @@ fn validate_resource_rel_path(name: &str, rel: &str) -> ServiceResult<()> {
         || components.peek().is_none()
         || components.any(|component| !matches!(component, Component::Normal(_)))
     {
-        return Err(ServiceError::new(
-            RpcErrorCode::InvalidArgument,
-            "Invalid skill resource path",
-        ));
+        return Err(ServiceError::invalid_arg("Invalid skill resource path"));
     }
     Ok(())
 }
@@ -1439,7 +1390,7 @@ fn read_builtin_resource(name: &str, rel: &str) -> ServiceResult<Vec<u8>> {
         .find(|skill| skill.parsed.name == name)
         .and_then(|skill| skill.resources.iter().find(|resource| resource.path == rel))
         .map(|resource| resource.bytes.to_vec())
-        .ok_or_else(|| ServiceError::new(RpcErrorCode::NotFound, "Skill resource was not found"))
+        .ok_or_else(|| ServiceError::not_found("Skill resource was not found"))
 }
 
 fn read_resource(user_dir: &Path, name: &str, rel: &str) -> ServiceResult<Vec<u8>> {
@@ -1448,22 +1399,20 @@ fn read_resource(user_dir: &Path, name: &str, rel: &str) -> ServiceResult<Vec<u8
     for component in Path::new(rel).components() {
         candidate.push(component.as_os_str());
         if fs::symlink_metadata(&candidate).is_ok_and(|meta| meta.file_type().is_symlink()) {
-            return Err(ServiceError::new(
-                RpcErrorCode::SkillInvalid,
+            return Err(ServiceError::skill_invalid(
                 "Symbolic links are not permitted",
             ));
         }
     }
     let root_canon = user_dir
         .canonicalize()
-        .map_err(|error| ServiceError::new(RpcErrorCode::NotFound, error.to_string()))?
+        .map_err(|error| ServiceError::not_found(error.to_string()))?
         .join(name);
     let file_canon = candidate
         .canonicalize()
-        .map_err(|error| ServiceError::new(RpcErrorCode::NotFound, error.to_string()))?;
+        .map_err(|error| ServiceError::not_found(error.to_string()))?;
     if !file_canon.starts_with(&root_canon) {
-        return Err(ServiceError::new(
-            RpcErrorCode::SkillInvalid,
+        return Err(ServiceError::skill_invalid(
             "Skill resource escapes the skill directory",
         ));
     }
@@ -1507,12 +1456,10 @@ fn read_regular_resource(path: &Path) -> ServiceResult<Vec<u8>> {
         const FLAGS: i32 = 0x800 | 0x2_0000;
         options.custom_flags(FLAGS);
     }
-    let io_error =
-        |error: std::io::Error| ServiceError::new(RpcErrorCode::IoError, error.to_string());
+    let io_error = |error: std::io::Error| ServiceError::io(error.to_string());
     let file = options.open(path).map_err(io_error)?;
     if !file.metadata().map_err(io_error)?.is_file() {
-        return Err(ServiceError::new(
-            RpcErrorCode::NotFound,
+        return Err(ServiceError::not_found(
             "Skill resource must be a regular file",
         ));
     }
@@ -1557,6 +1504,7 @@ fn push_xml_escaped(out: &mut String, value: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rv_core::RpcErrorCode;
 
     #[test]
     fn parses_camel_case_allowed_tools_as_list_and_scalar() {

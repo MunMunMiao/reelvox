@@ -28,14 +28,7 @@ pub struct ConfirmDialog {
     pub on_confirm: Callback,
 }
 
-impl std::fmt::Debug for ConfirmDialog {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("ConfirmDialog")
-            .field("id", &self.id)
-            .finish_non_exhaustive()
-    }
-}
+impl_debug_non_exhaustive!(ConfirmDialog, id);
 
 impl RenderOnce for ConfirmDialog {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {

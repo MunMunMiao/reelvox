@@ -29,15 +29,7 @@ pub struct MonoClipboard {
     on_copied: Option<CopiedHandler>,
 }
 
-impl std::fmt::Debug for MonoClipboard {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("MonoClipboard")
-            .field("id", &self.id)
-            .field("size", &self.size)
-            .finish_non_exhaustive()
-    }
-}
+impl_debug_non_exhaustive!(MonoClipboard, id, size);
 
 impl MonoClipboard {
     /// Creates an icon-only ghost copy button at [`MonoButtonSize::Xs`] (24 px).
@@ -55,48 +47,20 @@ impl MonoClipboard {
         }
     }
 
-    pub fn size(mut self, size: MonoButtonSize) -> Self {
-        self.size = size;
-        self
-    }
-
-    /// Sets visible button text beside the copy/check icon.
-    pub fn label(mut self, label: impl Into<SharedString>) -> Self {
-        self.label = Some(label.into());
-        self
-    }
-
-    /// Sets the tooltip shown on pointer hover.
-    pub fn tooltip(mut self, tooltip: impl Into<SharedString>) -> Self {
-        self.tooltip_text = Some(tooltip.into());
-        self
-    }
-
-    /// Overrides how long the pointer must rest before the tooltip shows.
-    pub fn tooltip_show_delay(mut self, delay: Duration) -> Self {
-        self.tooltip_show_delay = Some(delay);
-        self
-    }
-
-    /// Sets the accessible name announced by assistive technology.
-    pub fn accessibility_label(mut self, label: impl Into<SharedString>) -> Self {
-        self.accessibility_label = Some(label.into());
-        self
-    }
-
-    /// Sets the text written to the clipboard when activated.
-    pub fn value(mut self, value: impl Into<SharedString>) -> Self {
-        self.value = value.into();
-        self
-    }
-
-    /// Registers a callback invoked immediately after writing to the clipboard.
-    pub fn on_copied(
-        mut self,
-        handler: impl Fn(SharedString, &mut Window, &mut App) + 'static,
-    ) -> Self {
-        self.on_copied = Some(Rc::new(handler));
-        self
+    builder_setters! {
+        size: MonoButtonSize;
+        /// Sets visible button text beside the copy/check icon.
+        opt_into label: SharedString;
+        /// Sets the tooltip shown on pointer hover.
+        opt_into_as tooltip -> tooltip_text: SharedString;
+        /// Overrides how long the pointer must rest before the tooltip shows.
+        opt tooltip_show_delay: Duration;
+        /// Sets the accessible name announced by assistive technology.
+        opt_into accessibility_label: SharedString;
+        /// Sets the text written to the clipboard when activated.
+        into value: SharedString;
+        /// Registers a callback invoked immediately after writing to the clipboard.
+        opt_rc on_copied: (SharedString, &mut Window, &mut App);
     }
 }
 

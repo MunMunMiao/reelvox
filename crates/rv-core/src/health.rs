@@ -1,8 +1,7 @@
 //! Platform, RPC errors, event topics, and process info.
 //! Wire values match `shared/contracts/health.ts` and `AppInfoSchema`.
 
-use serde::{Deserialize, Serialize};
-use std::fmt;
+use crate::wire::{define_str_enum, impl_display_as_str, wire_structs};
 
 pub use crate::telemetry::{
     DEFAULT_SLOW_CALL_THRESHOLD_US, EventBridgeTelemetrySnapshot, InvocationMetricsRegistry,
@@ -11,30 +10,12 @@ pub use crate::telemetry::{
     SqliteTelemetrySnapshot, TelemetrySnapshot,
 };
 
-/// Host platform identifiers used by the Electron contracts (`darwin` / `win32` / `linux`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum SupportedPlatform {
-    #[serde(rename = "darwin")]
-    Darwin,
-    #[serde(rename = "win32")]
-    Win32,
-    #[serde(rename = "linux")]
-    Linux,
-}
-
-impl SupportedPlatform {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Darwin => "darwin",
-            Self::Win32 => "win32",
-            Self::Linux => "linux",
-        }
-    }
-}
-
-impl fmt::Display for SupportedPlatform {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+define_str_enum! {
+    /// Host platform identifiers used by the Electron contracts (`darwin` / `win32` / `linux`).
+    pub enum SupportedPlatform {
+        Darwin => "darwin",
+        Win32 => "win32",
+        Linux => "linux",
     }
 }
 
@@ -54,102 +35,38 @@ pub fn current_platform() -> SupportedPlatform {
     }
 }
 
-/// Stable kebab-case RPC error codes. All 25 variants from `RpcErrorCodeSchema`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum RpcErrorCode {
-    InvalidArgument,
-    NotFound,
-    AlreadyExists,
-    Conflict,
-    Busy,
-    PermissionDenied,
-    IoError,
-    DatabaseError,
-    WriteFailed,
-    CoverInvalid,
-    MediaUnavailable,
-    UnplayableFormat,
-    Cancelled,
-    Timeout,
-    Internal,
-    AuthFailed,
-    RateLimited,
-    ProviderError,
-    NetworkError,
-    KeyringError,
-    SecretMissing,
-    SkillInvalid,
-    McpAuthRequired,
-    McpConnectFailed,
-    McpOauthFailed,
-}
-
-impl RpcErrorCode {
-    pub const ALL: [Self; 25] = [
-        Self::InvalidArgument,
-        Self::NotFound,
-        Self::AlreadyExists,
-        Self::Conflict,
-        Self::Busy,
-        Self::PermissionDenied,
-        Self::IoError,
-        Self::DatabaseError,
-        Self::WriteFailed,
-        Self::CoverInvalid,
-        Self::MediaUnavailable,
-        Self::UnplayableFormat,
-        Self::Cancelled,
-        Self::Timeout,
-        Self::Internal,
-        Self::AuthFailed,
-        Self::RateLimited,
-        Self::ProviderError,
-        Self::NetworkError,
-        Self::KeyringError,
-        Self::SecretMissing,
-        Self::SkillInvalid,
-        Self::McpAuthRequired,
-        Self::McpConnectFailed,
-        Self::McpOauthFailed,
-    ];
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::InvalidArgument => "invalid-argument",
-            Self::NotFound => "not-found",
-            Self::AlreadyExists => "already-exists",
-            Self::Conflict => "conflict",
-            Self::Busy => "busy",
-            Self::PermissionDenied => "permission-denied",
-            Self::IoError => "io-error",
-            Self::DatabaseError => "database-error",
-            Self::WriteFailed => "write-failed",
-            Self::CoverInvalid => "cover-invalid",
-            Self::MediaUnavailable => "media-unavailable",
-            Self::UnplayableFormat => "unplayable-format",
-            Self::Cancelled => "cancelled",
-            Self::Timeout => "timeout",
-            Self::Internal => "internal",
-            Self::AuthFailed => "auth-failed",
-            Self::RateLimited => "rate-limited",
-            Self::ProviderError => "provider-error",
-            Self::NetworkError => "network-error",
-            Self::KeyringError => "keyring-error",
-            Self::SecretMissing => "secret-missing",
-            Self::SkillInvalid => "skill-invalid",
-            Self::McpAuthRequired => "mcp-auth-required",
-            Self::McpConnectFailed => "mcp-connect-failed",
-            Self::McpOauthFailed => "mcp-oauth-failed",
-        }
+define_str_enum! {
+    /// Stable kebab-case RPC error codes. All 25 variants from `RpcErrorCodeSchema`.
+    pub enum RpcErrorCode {
+        InvalidArgument => "invalid-argument",
+        NotFound => "not-found",
+        AlreadyExists => "already-exists",
+        Conflict => "conflict",
+        Busy => "busy",
+        PermissionDenied => "permission-denied",
+        IoError => "io-error",
+        DatabaseError => "database-error",
+        WriteFailed => "write-failed",
+        CoverInvalid => "cover-invalid",
+        MediaUnavailable => "media-unavailable",
+        UnplayableFormat => "unplayable-format",
+        Cancelled => "cancelled",
+        Timeout => "timeout",
+        Internal => "internal",
+        AuthFailed => "auth-failed",
+        RateLimited => "rate-limited",
+        ProviderError => "provider-error",
+        NetworkError => "network-error",
+        KeyringError => "keyring-error",
+        SecretMissing => "secret-missing",
+        SkillInvalid => "skill-invalid",
+        McpAuthRequired => "mcp-auth-required",
+        McpConnectFailed => "mcp-connect-failed",
+        McpOauthFailed => "mcp-oauth-failed",
     }
 }
 
-impl fmt::Display for RpcErrorCode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
+impl_display_as_str!(SupportedPlatform, RpcErrorCode);
 
 fn detail_suffix(detail: &Option<String>) -> String {
     match detail {
@@ -158,15 +75,16 @@ fn detail_suffix(detail: &Option<String>) -> String {
     }
 }
 
-/// JSON error body pushed across RPC and agent-stream failures.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
-#[error("{code}: {message}{detail}", detail = detail_suffix(detail))]
-pub struct RpcErrorPayload {
-    pub code: RpcErrorCode,
-    #[serde(deserialize_with = "crate::wire::bounded_string::<1, {usize::MAX}, _>")]
-    pub message: String,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub detail: Option<String>,
+wire_structs! {
+    /// JSON error body pushed across RPC and agent-stream failures.
+    #[derive(thiserror::Error)]
+    #[error("{code}: {message}{detail}", detail = detail_suffix(detail))]
+    plain eq pub struct RpcErrorPayload {
+        code: RpcErrorCode,
+        #[serde(deserialize_with = "crate::wire::bounded_string::<1, {usize::MAX}, _>")]
+        message: String,
+        @null detail: String,
+    }
 }
 
 impl RpcErrorPayload {
@@ -195,62 +113,20 @@ impl RpcErrorPayload {
     }
 }
 
-/// Topics of `BackendEvent`. Serialized as the exact colon-separated strings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum BackendEventTopic {
-    #[serde(rename = "library:changed")]
-    LibraryChanged,
-    #[serde(rename = "settings:changed")]
-    SettingsChanged,
-    #[serde(rename = "workspace:changed")]
-    WorkspaceChanged,
-    #[serde(rename = "quit:requested")]
-    QuitRequested,
-    #[serde(rename = "mcp:status")]
-    McpStatus,
-    #[serde(rename = "agent:status")]
-    AgentStatus,
-    #[serde(rename = "menu:action")]
-    MenuAction,
-    #[serde(rename = "image-viewer:show")]
-    ImageViewerShow,
-    #[serde(rename = "image-viewer:hide")]
-    ImageViewerHide,
-    #[serde(rename = "windows:locateTrack")]
-    WindowsLocateTrack,
-    #[serde(rename = "transcode:queueChanged")]
-    TranscodeQueueChanged,
-}
-
-impl BackendEventTopic {
-    pub const ALL: [Self; 11] = [
-        Self::LibraryChanged,
-        Self::SettingsChanged,
-        Self::WorkspaceChanged,
-        Self::QuitRequested,
-        Self::McpStatus,
-        Self::AgentStatus,
-        Self::MenuAction,
-        Self::ImageViewerShow,
-        Self::ImageViewerHide,
-        Self::WindowsLocateTrack,
-        Self::TranscodeQueueChanged,
-    ];
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::LibraryChanged => "library:changed",
-            Self::SettingsChanged => "settings:changed",
-            Self::WorkspaceChanged => "workspace:changed",
-            Self::QuitRequested => "quit:requested",
-            Self::McpStatus => "mcp:status",
-            Self::AgentStatus => "agent:status",
-            Self::MenuAction => "menu:action",
-            Self::ImageViewerShow => "image-viewer:show",
-            Self::ImageViewerHide => "image-viewer:hide",
-            Self::WindowsLocateTrack => "windows:locateTrack",
-            Self::TranscodeQueueChanged => "transcode:queueChanged",
-        }
+define_str_enum! {
+    /// Topics of `BackendEvent`. Serialized as the exact colon-separated strings.
+    pub enum BackendEventTopic {
+        LibraryChanged => "library:changed",
+        SettingsChanged => "settings:changed",
+        WorkspaceChanged => "workspace:changed",
+        QuitRequested => "quit:requested",
+        McpStatus => "mcp:status",
+        AgentStatus => "agent:status",
+        MenuAction => "menu:action",
+        ImageViewerShow => "image-viewer:show",
+        ImageViewerHide => "image-viewer:hide",
+        WindowsLocateTrack => "windows:locateTrack",
+        TranscodeQueueChanged => "transcode:queueChanged",
     }
 }
 
@@ -274,24 +150,22 @@ pub fn normalize_node_arch(arch: &str) -> &str {
     }
 }
 
-/// Process identity returned by `app.info`, adapted for the Rust shell.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AppInfo {
-    pub app_version: String,
-    pub rust_version: String,
-    pub gpui_kit_version: String,
-    pub rig_version: String,
-    pub platform: String,
-    pub arch: String,
-    pub taglib_version: String,
-    pub sqlite_version: String,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub ffmpeg_version: Option<String>,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub ffprobe_version: Option<String>,
-    pub data_dir: String,
-    pub logs_dir: String,
+wire_structs! {
+    /// Process identity returned by `app.info`, adapted for the Rust shell.
+    camel eq pub struct AppInfo {
+        app_version: String,
+        rust_version: String,
+        gpui_kit_version: String,
+        rig_version: String,
+        platform: String,
+        arch: String,
+        taglib_version: String,
+        sqlite_version: String,
+        @null ffmpeg_version: String,
+        @null ffprobe_version: String,
+        data_dir: String,
+        logs_dir: String,
+    }
 }
 
 impl AppInfo {

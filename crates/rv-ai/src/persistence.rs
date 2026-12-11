@@ -6,9 +6,7 @@
 
 use std::borrow::Cow;
 
-use rv_core::{
-    AgentMessageRow, AgentMessagesPage, ConversationSummary, CreateConversationInput, RpcErrorCode,
-};
+use rv_core::{AgentMessageRow, AgentMessagesPage, ConversationSummary, CreateConversationInput};
 use rv_db::{Connection, LibraryDatabase, OptionalExtension, shared_rows};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -24,7 +22,7 @@ const META_PREFIX: &str = "__ai_meta__:";
 pub(crate) const CANCELLED_TOOL_OUTPUT: &str = "[Tool execution cancelled before completion]";
 pub(crate) const CANCELLED_TOOL_ERROR: &str = "Tool execution cancelled";
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct StoredMessage {
     pub role: String,
@@ -52,6 +50,16 @@ pub struct StoredMessage {
     pub structured_output: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<String>,
+}
+
+impl StoredMessage {
+    pub(crate) fn new(role: impl Into<String>, content: Value) -> Self {
+        Self {
+            role: role.into(),
+            content,
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -145,7 +153,7 @@ fn message_digest(role: &str, serialized: &str) -> [u8; 32] {
 fn prepare_stored_message(message: &StoredMessage) -> ServiceResult<PreparedMessage<'_>> {
     // Serialize each StoredMessage once directly to JSON string (zero intermediate Value tree).
     let serialized = serde_json::to_string(message)
-        .map_err(|error| ServiceError::new(RpcErrorCode::InvalidArgument, error.to_string()))?;
+        .map_err(|error| ServiceError::invalid_arg(error.to_string()))?;
     Ok(PreparedMessage {
         role: message.role.as_str(),
         id: message.id.as_deref(),
@@ -155,23 +163,52 @@ fn prepare_stored_message(message: &StoredMessage) -> ServiceResult<PreparedMess
 }
 
 fn conversation_not_found(conversation_id: i64) -> ServiceError {
-    ServiceError::new(
-        RpcErrorCode::NotFound,
-        format!("Conversation {conversation_id} not found"),
-    )
+    ServiceError::not_found(format!("Conversation {conversation_id} not found"))
 }
 
 fn concurrent_write(conversation_id: i64) -> ServiceError {
-    ServiceError::new(
-        RpcErrorCode::Conflict,
-        format!("Conversation {conversation_id} changed while it was being saved"),
-    )
+    ServiceError::conflict(format!(
+        "Conversation {conversation_id} changed while it was being saved"
+    ))
 }
 
 #[derive(Debug, Clone)]
 pub struct ChatPersistence {
     db: LibraryDatabase,
 }
+
+macro_rules! map_conversation_row {
+    ($row:expr) => {{
+        let row = $row;
+        Ok(ConversationSummary {
+            id: row.get(0)?,
+            provider_id: row.get(1)?,
+            model: row.get(2)?,
+            title: row.get(3)?,
+            worklist_id: row.get(4)?,
+            created_at: row.get(5)?,
+            message_count: row.get(6)?,
+        })
+    }};
+}
+
+macro_rules! map_message_row {
+    ($row:expr) => {{
+        let row = $row;
+        let raw: String = row.get(3)?;
+        Ok(AgentMessageRow {
+            id: row.get(0)?,
+            conversation_id: row.get(1)?,
+            role: row.get(2)?,
+            message: serde_json::from_str(&raw).unwrap_or(Value::Null),
+            created_at: row.get(4)?,
+        })
+    }};
+}
+
+const CONV_SELECT: &str = r#"SELECT c."id", c."provider_id", c."model", c."title", c."worklist_id", c."created_at",
+    (SELECT COUNT("id") FROM "messages" m WHERE m."conversation_id" = c."id")
+    FROM "conversations" c"#;
 
 impl ChatPersistence {
     pub fn new(db: LibraryDatabase) -> Self {
@@ -188,47 +225,18 @@ impl ChatPersistence {
     ) -> ServiceResult<Vec<ConversationSummary>> {
         self.db
             .with_conn(|conn| {
-                let mut rows = Vec::new();
-                if let Some(worklist_id) = worklist_id {
-                    let mut stmt = conn.prepare_cached(
-                        r#"SELECT c."id", c."provider_id", c."model", c."title", c."worklist_id", c."created_at",
-                                  (SELECT COUNT("id") FROM "messages" m WHERE m."conversation_id" = c."id")
-                           FROM "conversations" c
-                           WHERE c."worklist_id" = ?1
-                           ORDER BY c."id" DESC"#,
-                    )?;
-                    let mut query_rows = stmt.query([worklist_id])?;
-                    while let Some(row) = query_rows.next()? {
-                        rows.push(ConversationSummary {
-                            id: row.get(0)?,
-                            provider_id: row.get(1)?,
-                            model: row.get(2)?,
-                            title: row.get(3)?,
-                            worklist_id: row.get(4)?,
-                            created_at: row.get(5)?,
-                            message_count: row.get(6)?,
-                        });
-                    }
+                let rows = if let Some(worklist_id) = worklist_id {
+                    let mut stmt = conn.prepare_cached(&format!(
+                        r#"{CONV_SELECT} WHERE c."worklist_id" = ?1 ORDER BY c."id" DESC"#
+                    ))?;
+                    stmt.query_map([worklist_id], |r| map_conversation_row!(r))?
+                        .collect::<Result<Vec<_>, _>>()?
                 } else {
-                    let mut stmt = conn.prepare_cached(
-                        r#"SELECT c."id", c."provider_id", c."model", c."title", c."worklist_id", c."created_at",
-                                  (SELECT COUNT("id") FROM "messages" m WHERE m."conversation_id" = c."id")
-                           FROM "conversations" c
-                           ORDER BY c."id" DESC"#,
-                    )?;
-                    let mut query_rows = stmt.query([])?;
-                    while let Some(row) = query_rows.next()? {
-                        rows.push(ConversationSummary {
-                            id: row.get(0)?,
-                            provider_id: row.get(1)?,
-                            model: row.get(2)?,
-                            title: row.get(3)?,
-                            worklist_id: row.get(4)?,
-                            created_at: row.get(5)?,
-                            message_count: row.get(6)?,
-                        });
-                    }
-                }
+                    let mut stmt =
+                        conn.prepare_cached(&format!(r#"{CONV_SELECT} ORDER BY c."id" DESC"#))?;
+                    stmt.query_map([], |r| map_conversation_row!(r))?
+                        .collect::<Result<Vec<_>, _>>()?
+                };
                 Ok(rows)
             })
             .map_err(Into::into)
@@ -236,32 +244,12 @@ impl ChatPersistence {
 
     pub fn get_conversation(&self, id: i64) -> ServiceResult<ConversationSummary> {
         let row = self.db.with_conn(|conn| {
-            let mut stmt = conn.prepare_cached(
-                r#"SELECT c."id", c."provider_id", c."model", c."title", c."worklist_id", c."created_at",
-                          (SELECT COUNT("id") FROM "messages" m WHERE m."conversation_id" = c."id")
-                   FROM "conversations" c
-                   WHERE c."id" = ?1"#,
-            )?;
-            stmt.query_row([id], |row| {
-                Ok(ConversationSummary {
-                    id: row.get(0)?,
-                    provider_id: row.get(1)?,
-                    model: row.get(2)?,
-                    title: row.get(3)?,
-                    worklist_id: row.get(4)?,
-                    created_at: row.get(5)?,
-                    message_count: row.get(6)?,
-                })
-            })
-            .optional()
-            .map_err(rv_db::DatabaseError::from)
+            let mut stmt = conn.prepare_cached(&format!(r#"{CONV_SELECT} WHERE c."id" = ?1"#))?;
+            stmt.query_row([id], |r| map_conversation_row!(r))
+                .optional()
+                .map_err(rv_db::DatabaseError::from)
         })?;
-        row.ok_or_else(|| {
-            ServiceError::new(
-                RpcErrorCode::NotFound,
-                format!("Conversation {id} not found"),
-            )
-        })
+        row.ok_or_else(|| conversation_not_found(id))
     }
 
     pub fn create_conversation(
@@ -316,20 +304,19 @@ impl ChatPersistence {
             Ok((true, true, model, conn.last_insert_rowid()))
         })?;
         if !provider_found {
-            return Err(ServiceError::new(
-                RpcErrorCode::NotFound,
-                format!("Provider {} not found", input.provider_id),
-            ));
+            return Err(ServiceError::not_found(format!(
+                "Provider {} not found",
+                input.provider_id
+            )));
         }
         if !worklist_found {
-            return Err(ServiceError::new(
-                RpcErrorCode::NotFound,
-                format!("Worklist {} not found", worklist_id.unwrap_or_default()),
-            ));
+            return Err(ServiceError::not_found(format!(
+                "Worklist {} not found",
+                worklist_id.unwrap_or_default()
+            )));
         }
         if model.is_empty() {
-            return Err(ServiceError::new(
-                RpcErrorCode::InvalidArgument,
+            return Err(ServiceError::invalid_arg(
                 "Conversation model must be non-empty",
             ));
         }
@@ -347,8 +334,7 @@ impl ChatPersistence {
     pub fn rename_conversation(&self, id: i64, title: &str) -> ServiceResult<ConversationSummary> {
         let trimmed = title.trim();
         if trimmed.is_empty() {
-            return Err(ServiceError::new(
-                RpcErrorCode::InvalidArgument,
+            return Err(ServiceError::invalid_arg(
                 "Conversation title must be non-empty",
             ));
         }
@@ -361,10 +347,7 @@ impl ChatPersistence {
             Ok(changed > 0)
         })?;
         if !updated {
-            return Err(ServiceError::new(
-                RpcErrorCode::NotFound,
-                format!("Conversation {id} not found"),
-            ));
+            return Err(conversation_not_found(id));
         }
         self.get_conversation(id)
     }
@@ -384,10 +367,7 @@ impl ChatPersistence {
             Ok(true)
         })?;
         if !deleted {
-            return Err(ServiceError::new(
-                RpcErrorCode::NotFound,
-                format!("Conversation {id} not found"),
-            ));
+            return Err(conversation_not_found(id));
         }
         Ok(())
     }
@@ -400,64 +380,34 @@ impl ChatPersistence {
     ) -> ServiceResult<AgentMessagesPage> {
         let limit = limit.unwrap_or(100).max(0);
         let page = self.db.with_conn(|conn| {
-            let exists = conn
-                .prepare_cached(r#"SELECT 1 FROM "conversations" WHERE "id" = ?1 LIMIT 1"#)?
-                .query_row([conversation_id], |row| row.get::<_, i64>(0))
-                .optional()
-                .map_err(rv_db::DatabaseError::from)?
-                .is_some();
-            if !exists {
+            if !conversation_exists(conn, conversation_id)? {
                 return Ok(None);
             }
             let total: i64 = conn
                 .prepare_cached(r#"SELECT COUNT(*) FROM "messages" WHERE "conversation_id" = ?1"#)?
                 .query_row([conversation_id], |row| row.get(0))?;
-            let mut rows = Vec::with_capacity(usize::try_from(limit.min(256)).unwrap_or(0));
-            if let Some(before_id) = before_id {
+            let mut rows = if let Some(before_id) = before_id {
                 let mut stmt = conn.prepare_cached(
                     r#"SELECT "id", "conversation_id", "role", "message", "created_at"
                        FROM "messages"
                        WHERE "conversation_id" = ?1 AND "id" < ?2
                        ORDER BY "id" DESC LIMIT ?3"#,
                 )?;
-                let mut queried = stmt.query((conversation_id, before_id, limit))?;
-                while let Some(row) = queried.next()? {
-                    let raw: String = row.get(3)?;
-                    rows.push(AgentMessageRow {
-                        id: row.get(0)?,
-                        conversation_id: row.get(1)?,
-                        role: row.get(2)?,
-                        message: serde_json::from_str(&raw).unwrap_or(Value::Null),
-                        created_at: row.get(4)?,
-                    });
-                }
+                stmt.query_map((conversation_id, before_id, limit), |r| map_message_row!(r))?
+                    .collect::<Result<Vec<_>, _>>()?
             } else {
                 let mut stmt = conn.prepare_cached(
                     r#"SELECT "id", "conversation_id", "role", "message", "created_at"
                        FROM "messages" WHERE "conversation_id" = ?1
                        ORDER BY "id" DESC LIMIT ?2"#,
                 )?;
-                let mut queried = stmt.query((conversation_id, limit))?;
-                while let Some(row) = queried.next()? {
-                    let raw: String = row.get(3)?;
-                    rows.push(AgentMessageRow {
-                        id: row.get(0)?,
-                        conversation_id: row.get(1)?,
-                        role: row.get(2)?,
-                        message: serde_json::from_str(&raw).unwrap_or(Value::Null),
-                        created_at: row.get(4)?,
-                    });
-                }
-            }
+                stmt.query_map((conversation_id, limit), |r| map_message_row!(r))?
+                    .collect::<Result<Vec<_>, _>>()?
+            };
             rows.reverse();
             Ok(Some(AgentMessagesPage { rows, total }))
         })?;
-        page.ok_or_else(|| {
-            ServiceError::new(
-                RpcErrorCode::NotFound,
-                format!("Conversation {conversation_id} not found"),
-            )
-        })
+        page.ok_or_else(|| conversation_not_found(conversation_id))
     }
 
     pub fn load_stored_messages(&self, conversation_id: i64) -> ServiceResult<Vec<StoredMessage>> {
@@ -518,13 +468,7 @@ impl ChatPersistence {
     /// Every stored row of the conversation in order, or `None` when it does not exist.
     fn read_rows(&self, conversation_id: i64) -> ServiceResult<Option<Vec<StoredRow>>> {
         Ok(self.db.with_conn(|conn| {
-            let exists = conn
-                .prepare_cached(r#"SELECT 1 FROM "conversations" WHERE "id" = ?1 LIMIT 1"#)?
-                .query_row([conversation_id], |row| row.get::<_, i64>(0))
-                .optional()
-                .map_err(rv_db::DatabaseError::from)?
-                .is_some();
-            if !exists {
+            if !conversation_exists(conn, conversation_id)? {
                 return Ok(None);
             }
             let mut stmt = conn.prepare_cached(
@@ -653,9 +597,8 @@ impl ChatPersistence {
         let prepared = messages
             .iter()
             .map(|message| {
-                let serialized = serde_json::to_string(message).map_err(|error| {
-                    ServiceError::new(RpcErrorCode::InvalidArgument, error.to_string())
-                })?;
+                let serialized = serde_json::to_string(message)
+                    .map_err(|error| ServiceError::invalid_arg(error.to_string()))?;
                 Ok(PreparedMessage {
                     role: message
                         .get("role")
@@ -706,14 +649,10 @@ impl ChatPersistence {
         let has_checkpoints = checkpoints.iter().any(|(_, value)| value.is_some());
         if writes.is_empty() && first_surplus.is_none() && !has_checkpoints {
             // Nothing to write; a missing conversation is still an error.
-            let exists = self.db.with_conn(|conn| {
-                Ok(conn
-                    .prepare_cached(r#"SELECT 1 FROM "conversations" WHERE "id" = ?1 LIMIT 1"#)?
-                    .query_row([conversation_id], |row| row.get::<_, i64>(0))
-                    .optional()?
-                    .is_some())
-            })?;
-            return if exists {
+            return if self
+                .db
+                .with_conn(|conn| conversation_exists(conn, conversation_id))?
+            {
                 Ok(SaveOutcome::Saved)
             } else {
                 Err(conversation_not_found(conversation_id))
@@ -851,7 +790,7 @@ impl ChatPersistence {
     pub fn meta_set(&self, namespace: &str, key: &str, value: &Value) -> ServiceResult<()> {
         let setting_key = meta_key(namespace, key);
         let serialized = serde_json::to_string(value)
-            .map_err(|error| ServiceError::new(RpcErrorCode::InvalidArgument, error.to_string()))?;
+            .map_err(|error| ServiceError::invalid_arg(error.to_string()))?;
         self.db
             .with_conn(|conn| shared_rows::put_setting(conn, &setting_key, &serialized))?;
         Ok(())
@@ -908,8 +847,7 @@ fn conversation_exists(conn: &Connection, id: i64) -> rv_db::DbResult<bool> {
 }
 
 fn serialize_checkpoint(checkpoint: &impl Serialize) -> ServiceResult<String> {
-    serde_json::to_string(checkpoint)
-        .map_err(|error| ServiceError::new(RpcErrorCode::InvalidArgument, error.to_string()))
+    serde_json::to_string(checkpoint).map_err(|error| ServiceError::invalid_arg(error.to_string()))
 }
 
 fn message_id_in_raw(raw: &str) -> Option<String> {
@@ -1097,14 +1035,9 @@ pub(crate) fn synthetic_cancelled_tool_message(
         id: Some(format!("tool-{call_id}")),
         name: Some(safe_name.to_owned()),
         tool_call_id: Some(call_id.to_owned()),
-        tool_calls: None,
-        thinking: None,
-        block_order: None,
         error: Some(CANCELLED_TOOL_ERROR.to_owned()),
-        mid_conversation_change: None,
-        metadata: None,
-        structured_output: None,
         created_at: Some(created_at.to_owned()),
+        ..StoredMessage::default()
     }
 }
 

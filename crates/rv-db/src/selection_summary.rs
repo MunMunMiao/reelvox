@@ -17,18 +17,22 @@ use rv_core::{
 };
 
 use crate::schema::{DatabaseError, DbResult};
+use crate::worklist_order::json_id_array;
 
 const SMALL_SELECTION_THRESHOLD: usize = 64;
-const BIT_TITLE: u16 = 1 << 0;
-const BIT_ARTIST: u16 = 1 << 1;
-const BIT_ALBUM: u16 = 1 << 2;
-const BIT_ALBUM_ARTIST: u16 = 1 << 3;
-const BIT_GENRE: u16 = 1 << 4;
-const BIT_COMMENT: u16 = 1 << 5;
-const BIT_YEAR: u16 = 1 << 6;
-const BIT_TRACK_NO: u16 = 1 << 7;
-const BIT_DISC_NO: u16 = 1 << 8;
+const SMALL_IN_BUCKET_COUNT: usize = 5; // buckets 4..=64 (2^2 .. 2^6)
+const TEXT_FIELD_NAMES: [&str; 6] = [
+    "title",
+    "artist",
+    "album",
+    "albumArtist",
+    "genre",
+    "comment",
+];
+const INT_FIELD_NAMES: [&str; 3] = ["year", "trackNo", "discNo"];
 const ALL_FIELD_BITS: u16 = (1 << 9) - 1;
+const BIT_COMMENT: u16 = 1 << 5;
+const BIT_DISC_NO: u16 = 1 << 8;
 
 const SELECTION_REF_COLUMNS: &str = r#"
 "tracks"."id", "tracks"."duration_ms", "tracks"."container", "tracks"."has_cover", "tracks"."cover_hash",
@@ -37,41 +41,48 @@ const SELECTION_REF_COLUMNS: &str = r#"
 "#;
 
 #[derive(Default)]
-enum TextFieldAcc {
+enum FieldAcc<T> {
     #[default]
     Unseen,
     AllEmpty,
-    AllSame(String),
+    AllSame(T),
     Mixed,
 }
 
-impl TextFieldAcc {
+impl FieldAcc<String> {
     #[inline]
     fn observe_ref(&mut self, value: Option<&str>) -> bool {
         let s = value.unwrap_or("");
         match self {
             Self::Unseen => {
-                if s.is_empty() {
-                    *self = Self::AllEmpty;
+                *self = if s.is_empty() {
+                    Self::AllEmpty
                 } else {
-                    *self = Self::AllSame(s.to_owned());
-                }
+                    Self::AllSame(s.to_owned())
+                };
             }
-            Self::AllEmpty => {
-                if !s.is_empty() {
-                    *self = Self::Mixed;
-                    return true;
-                }
+            Self::AllEmpty if !s.is_empty() => {
+                *self = Self::Mixed;
+                return true;
             }
-            Self::AllSame(first) => {
-                if s != first {
-                    *self = Self::Mixed;
-                    return true;
-                }
+            Self::AllSame(first) if s != first => {
+                *self = Self::Mixed;
+                return true;
             }
             Self::Mixed => return true,
+            _ => {}
         }
         false
+    }
+
+    #[inline]
+    fn seed_param(&self) -> (i64, &str) {
+        match self {
+            Self::Unseen => unreachable!("TextFieldAcc::seed_param called while Unseen"),
+            Self::AllEmpty => (1, ""),
+            Self::AllSame(val) => (1, val.as_str()),
+            Self::Mixed => (0, ""),
+        }
     }
 
     fn finish(self) -> SelectionSharedField {
@@ -83,34 +94,31 @@ impl TextFieldAcc {
     }
 }
 
-#[derive(Default)]
-enum IntFieldAcc {
-    #[default]
-    Unseen,
-    AllEmpty,
-    AllSame(i64),
-    Mixed,
-}
-
-impl IntFieldAcc {
+impl FieldAcc<i64> {
     #[inline]
     fn observe(&mut self, value: Option<i64>) -> bool {
         match (&*self, value) {
             (Self::Unseen, None) => *self = Self::AllEmpty,
             (Self::Unseen, Some(v)) => *self = Self::AllSame(v),
             (Self::AllEmpty, None) => {}
-            (Self::AllEmpty, Some(_)) => {
-                *self = Self::Mixed;
-                return true;
-            }
             (Self::AllSame(first), Some(v)) if *first == v => {}
-            (Self::AllSame(_), _) => {
+            (Self::Mixed, _) => return true,
+            _ => {
                 *self = Self::Mixed;
                 return true;
             }
-            (Self::Mixed, _) => return true,
         }
         false
+    }
+
+    #[inline]
+    fn seed_param(&self) -> (i64, Option<i64>) {
+        match self {
+            Self::Unseen => unreachable!("IntFieldAcc::seed_param called while Unseen"),
+            Self::AllEmpty => (1, None),
+            Self::AllSame(val) => (1, Some(*val)),
+            Self::Mixed => (0, None),
+        }
     }
 
     fn finish(self) -> SelectionSharedField {
@@ -170,30 +178,15 @@ fn col_opt_i64(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<Option<i
     }
 }
 
-const SMALL_IN_BUCKET_COUNT: usize = 5; // buckets 4..=64 (2^2 .. 2^6)
-
-fn small_bucket_slot(bucket: usize) -> usize {
-    debug_assert!(bucket.is_power_of_two() && (4..=SMALL_SELECTION_THRESHOLD).contains(&bucket));
-    (bucket.trailing_zeros() as usize) - 2
-}
-
-fn push_placeholders(out: &mut String, count: usize) {
-    out.reserve(count.saturating_mul(2));
-    for i in 0..count {
-        if i > 0 {
-            out.push(',');
-        }
-        out.push('?');
-    }
-}
-
 fn small_ref_sql(worklist_some: bool, bucket: usize) -> &'static str {
     static WL: [OnceLock<String>; SMALL_IN_BUCKET_COUNT] =
         [const { OnceLock::new() }; SMALL_IN_BUCKET_COUNT];
     static NO_WL: [OnceLock<String>; SMALL_IN_BUCKET_COUNT] =
         [const { OnceLock::new() }; SMALL_IN_BUCKET_COUNT];
+    debug_assert!(bucket.is_power_of_two() && (4..=SMALL_SELECTION_THRESHOLD).contains(&bucket));
+    let slot = (bucket.trailing_zeros() as usize) - 2;
     let table = if worklist_some { &WL } else { &NO_WL };
-    table[small_bucket_slot(bucket)]
+    table[slot]
         .get_or_init(|| {
             let mut sql = String::with_capacity(bucket * 2 + 256);
             sql.push_str("SELECT ");
@@ -205,138 +198,188 @@ fn small_ref_sql(worklist_some: bool, bucket: usize) -> &'static str {
                 );
             }
             sql.push_str(r#" WHERE "tracks"."id" IN ("#);
-            push_placeholders(&mut sql, bucket);
+            for i in 0..bucket {
+                if i > 0 {
+                    sql.push(',');
+                }
+                sql.push('?');
+            }
             sql.push(')');
             sql
         })
         .as_str()
 }
 
-fn encode_i64_json_array(ids: &[i64]) -> String {
-    let mut buf: Vec<u8> = Vec::with_capacity(ids.len() * 7 + 2);
-    buf.push(b'[');
-    let mut tmp = [0_u8; 21];
-    for (idx, &id) in ids.iter().enumerate() {
-        if idx > 0 {
-            buf.push(b',');
-        }
-        let negative = id < 0;
-        let mut mag = id.unsigned_abs();
-        let mut pos = tmp.len();
-        loop {
-            pos -= 1;
-            tmp[pos] = b'0' + (mag % 10) as u8;
-            mag /= 10;
-            if mag == 0 {
-                break;
-            }
-        }
-        if negative {
-            pos -= 1;
-            tmp[pos] = b'-';
-        }
-        buf.extend_from_slice(&tmp[pos..]);
-    }
-    buf.push(b']');
-    // SAFETY-FREE invariant: `buf` only contains ASCII `[`, `]`, `,`, `-`, and `'0'..='9'`.
-    String::from_utf8(buf).expect("ASCII integer JSON array")
+macro_rules! sel_sql {
+    ($select:expr, $indexed:literal, json_wl, $p1:literal, $p2:literal) => {
+        concat!(
+            r#"WITH "sel"("id") AS (SELECT "value" FROM json_each(?"#,
+            $p1,
+            r#")) SELECT "#,
+            $select,
+            r#" FROM "sel" CROSS JOIN "tracks" "t" "#,
+            $indexed,
+            r#" ON "t"."id" = "sel"."id" CROSS JOIN "worklist_tracks" "wt" ON "wt"."worklist_id" = ?"#,
+            $p2,
+            r#" AND "wt"."track_id" = "t"."id" GROUP BY "t"."container""#,
+        )
+    };
+    ($select:expr, $indexed:literal, json_no_wl, $p1:literal) => {
+        concat!(
+            r#"WITH "sel"("id") AS (SELECT "value" FROM json_each(?"#,
+            $p1,
+            r#")) SELECT "#,
+            $select,
+            r#" FROM "sel" CROSS JOIN "tracks" "t" "#,
+            $indexed,
+            r#" ON "t"."id" = "sel"."id" GROUP BY "t"."container""#,
+        )
+    };
+    ($select:expr, $indexed:literal, range_wl, $p1:literal, $p2:literal, $p3:literal) => {
+        concat!(
+            r#"SELECT "#,
+            $select,
+            r#" FROM "worklist_tracks" "wt" CROSS JOIN "tracks" "t" "#,
+            $indexed,
+            r#" ON "t"."id" = "wt"."track_id" WHERE "wt"."worklist_id" = ?"#,
+            $p3,
+            r#" AND "wt"."track_id" BETWEEN ?"#,
+            $p1,
+            r#" AND ?"#,
+            $p2,
+            r#" GROUP BY "t"."container""#,
+        )
+    };
+    ($select:expr, $indexed:literal, range_no_wl, $p1:literal, $p2:literal) => {
+        concat!(
+            r#"SELECT "#,
+            $select,
+            r#" FROM "tracks" "t" "#,
+            $indexed,
+            r#" WHERE "t"."id" BETWEEN ?"#,
+            $p1,
+            r#" AND ?"#,
+            $p2,
+            r#" GROUP BY "t"."container""#,
+        )
+    };
 }
 
-impl TextFieldAcc {
-    #[inline]
-    fn seed_param(&self) -> (i64, &str) {
-        match self {
-            Self::Unseen => unreachable!("TextFieldAcc::seed_param called while Unseen"),
-            Self::AllEmpty => (1, ""),
-            Self::AllSame(val) => (1, val.as_str()),
-            Self::Mixed => (0, ""),
-        }
-    }
-
-    #[inline]
-    fn mark_mixed(&mut self) {
-        *self = Self::Mixed;
-    }
+macro_rules! fast4_select {
+    () => {
+        r#""t"."container", COUNT(*), COALESCE(SUM("t"."duration_ms"), 0), SUM("t"."has_cover" != 0)"#
+    };
+}
+macro_rules! cover_facet_select {
+    () => {
+        concat!(
+            fast4_select!(),
+            r#",
+       MAX(?1 AND COALESCE("t"."title", '') != ?2),
+       MAX(?3 AND COALESCE("t"."artist", '') != ?4),
+       MAX(?5 AND COALESCE("t"."album", '') != ?6),
+       MAX(?7 AND COALESCE("t"."album_artist", '') != ?8),
+       MAX(?9 AND COALESCE("t"."genre", '') != ?10),
+       MAX(?11 AND "t"."year" IS NOT ?12),
+       MAX(?13 AND "t"."track_no" IS NOT ?14)"#
+        )
+    };
+}
+macro_rules! short_circuit_select {
+    () => {
+        concat!(
+            fast4_select!(),
+            r#",
+       MAX(?1  AND ("t"."has_cover" = 0 OR "t"."cover_hash" IS NOT ?2)),
+       MAX(?3  AND COALESCE("t"."title", '') != ?4),
+       MAX(?5  AND COALESCE("t"."artist", '') != ?6),
+       MAX(?7  AND COALESCE("t"."album", '') != ?8),
+       MAX(?9  AND COALESCE("t"."album_artist", '') != ?10),
+       MAX(?11 AND COALESCE("t"."genre", '') != ?12),
+       MAX(?13 AND COALESCE("t"."comment", '') != ?14),
+       MAX(?15 AND "t"."year" IS NOT ?16),
+       MAX(?17 AND "t"."track_no" IS NOT ?18),
+       MAX(?19 AND "t"."disc_no" IS NOT ?20)"#
+        )
+    };
 }
 
-impl IntFieldAcc {
-    #[inline]
-    fn seed_param(&self) -> (i64, Option<i64>) {
-        match self {
-            Self::Unseen => unreachable!("IntFieldAcc::seed_param called while Unseen"),
-            Self::AllEmpty => (1, None),
-            Self::AllSame(val) => (1, Some(*val)),
-            Self::Mixed => (0, None),
-        }
-    }
+const FAST4_JSON_WL_SQL: &str = sel_sql!(
+    fast4_select!(),
+    r#"INDEXED BY "tracks_id_facet_cover""#,
+    json_wl,
+    1,
+    2
+);
+const FAST4_JSON_NO_WL_SQL: &str = sel_sql!(
+    fast4_select!(),
+    r#"INDEXED BY "tracks_id_facet_cover""#,
+    json_no_wl,
+    1
+);
+const FAST4_RANGE_WL_SQL: &str = sel_sql!(
+    fast4_select!(),
+    r#"INDEXED BY "tracks_id_facet_cover""#,
+    range_wl,
+    1,
+    2,
+    3
+);
+const FAST4_RANGE_NO_WL_SQL: &str = sel_sql!(
+    fast4_select!(),
+    r#"INDEXED BY "tracks_id_facet_cover""#,
+    range_no_wl,
+    1,
+    2
+);
 
-    #[inline]
-    fn mark_mixed(&mut self) {
-        *self = Self::Mixed;
+const COVER_FACET_EQ_WL_SQL: &str = sel_sql!(
+    cover_facet_select!(),
+    r#"INDEXED BY "tracks_id_facet_cover""#,
+    json_wl,
+    15,
+    16
+);
+const COVER_FACET_EQ_NO_WL_SQL: &str = sel_sql!(
+    cover_facet_select!(),
+    r#"INDEXED BY "tracks_id_facet_cover""#,
+    json_no_wl,
+    15
+);
+const COVER_FACET_RANGE_WL_SQL: &str = sel_sql!(
+    cover_facet_select!(),
+    r#"INDEXED BY "tracks_id_facet_cover""#,
+    range_wl,
+    15,
+    16,
+    17
+);
+const COVER_FACET_RANGE_NO_WL_SQL: &str = sel_sql!(
+    cover_facet_select!(),
+    r#"INDEXED BY "tracks_id_facet_cover""#,
+    range_no_wl,
+    15,
+    16
+);
+
+const SHORT_CIRCUIT_EQ_JSON_WL_SQL: &str = sel_sql!(short_circuit_select!(), "", json_wl, 21, 22);
+const SHORT_CIRCUIT_EQ_JSON_NO_WL_SQL: &str = sel_sql!(short_circuit_select!(), "", json_no_wl, 21);
+const SHORT_CIRCUIT_RANGE_WL_SQL: &str =
+    sel_sql!(short_circuit_select!(), "", range_wl, 21, 22, 23);
+const SHORT_CIRCUIT_RANGE_NO_WL_SQL: &str =
+    sel_sql!(short_circuit_select!(), "", range_no_wl, 21, 22);
+
+/// Returns `Some((min, max))` iff `unique` (distinct IDs) equals the full integer interval `[min, max]`.
+pub(crate) fn contiguous_unique_range(unique: &[i64]) -> Option<(i64, i64)> {
+    let (&first, rest) = unique.split_first()?;
+    let (mut lo, mut hi) = (first, first);
+    for &id in rest {
+        lo = lo.min(id);
+        hi = hi.max(id);
     }
+    let span = hi.checked_sub(lo)?.checked_add(1)?;
+    (usize::try_from(span).ok() == Some(unique.len())).then_some((lo, hi))
 }
-
-const FAST4_JSON_WL_SQL: &str = r#"
-WITH "sel"("id") AS (SELECT "value" FROM json_each(?1))
-SELECT "t"."container", COUNT(*), COALESCE(SUM("t"."duration_ms"), 0), SUM("t"."has_cover" != 0)
-FROM "sel"
-CROSS JOIN "tracks" "t" ON "t"."id" = "sel"."id"
-CROSS JOIN "worklist_tracks" "wt" ON "wt"."worklist_id" = ?2 AND "wt"."track_id" = "t"."id"
-GROUP BY "t"."container"
-"#;
-
-const FAST4_JSON_NO_WL_SQL: &str = r#"
-WITH "sel"("id") AS (SELECT "value" FROM json_each(?1))
-SELECT "t"."container", COUNT(*), COALESCE(SUM("t"."duration_ms"), 0), SUM("t"."has_cover" != 0)
-FROM "sel"
-CROSS JOIN "tracks" "t" ON "t"."id" = "sel"."id"
-GROUP BY "t"."container"
-"#;
-
-const SHORT_CIRCUIT_EQ_JSON_WL_SQL: &str = r#"
-WITH "sel"("id") AS (SELECT "value" FROM json_each(?1))
-SELECT
-  "t"."container",
-  COUNT(*),
-  COALESCE(SUM("t"."duration_ms"), 0),
-  SUM("t"."has_cover" != 0),
-  MAX(?3  AND ("t"."has_cover" = 0 OR "t"."cover_hash" IS NOT ?4)),
-  MAX(?5  AND COALESCE("t"."title", '') != ?6),
-  MAX(?7  AND COALESCE("t"."artist", '') != ?8),
-  MAX(?9  AND COALESCE("t"."album", '') != ?10),
-  MAX(?11 AND COALESCE("t"."album_artist", '') != ?12),
-  MAX(?13 AND COALESCE("t"."genre", '') != ?14),
-  MAX(?15 AND COALESCE("t"."comment", '') != ?16),
-  MAX(?17 AND "t"."year" IS NOT ?18),
-  MAX(?19 AND "t"."track_no" IS NOT ?20),
-  MAX(?21 AND "t"."disc_no" IS NOT ?22)
-FROM "sel"
-CROSS JOIN "tracks" "t" ON "t"."id" = "sel"."id"
-CROSS JOIN "worklist_tracks" "wt" ON "wt"."worklist_id" = ?2 AND "wt"."track_id" = "t"."id"
-GROUP BY "t"."container"
-"#;
-
-const SHORT_CIRCUIT_EQ_JSON_NO_WL_SQL: &str = r#"
-WITH "sel"("id") AS (SELECT "value" FROM json_each(?1))
-SELECT
-  "t"."container",
-  COUNT(*),
-  COALESCE(SUM("t"."duration_ms"), 0),
-  SUM("t"."has_cover" != 0),
-  MAX(?2  AND ("t"."has_cover" = 0 OR "t"."cover_hash" IS NOT ?3)),
-  MAX(?4  AND COALESCE("t"."title", '') != ?5),
-  MAX(?6  AND COALESCE("t"."artist", '') != ?7),
-  MAX(?8  AND COALESCE("t"."album", '') != ?9),
-  MAX(?10 AND COALESCE("t"."album_artist", '') != ?11),
-  MAX(?12 AND COALESCE("t"."genre", '') != ?13),
-  MAX(?14 AND COALESCE("t"."comment", '') != ?15),
-  MAX(?16 AND "t"."year" IS NOT ?17),
-  MAX(?18 AND "t"."track_no" IS NOT ?19),
-  MAX(?20 AND "t"."disc_no" IS NOT ?21)
-FROM "sel"
-CROSS JOIN "tracks" "t" ON "t"."id" = "sel"."id"
-GROUP BY "t"."container"
-"#;
 
 struct SelectionSummaryAcc {
     count: i64,
@@ -347,15 +390,8 @@ struct SelectionSummaryAcc {
     common_cover_hash: Option<Option<String>>,
     cover_hash_active: bool,
     active_fields: u16,
-    f_title: TextFieldAcc,
-    f_artist: TextFieldAcc,
-    f_album: TextFieldAcc,
-    f_album_artist: TextFieldAcc,
-    f_genre: TextFieldAcc,
-    f_comment: TextFieldAcc,
-    f_year: IntFieldAcc,
-    f_track_no: IntFieldAcc,
-    f_disc_no: IntFieldAcc,
+    text_fields: [FieldAcc<String>; 6],
+    int_fields: [FieldAcc<i64>; 3],
 }
 
 impl Default for SelectionSummaryAcc {
@@ -369,15 +405,8 @@ impl Default for SelectionSummaryAcc {
             common_cover_hash: None,
             cover_hash_active: true,
             active_fields: ALL_FIELD_BITS,
-            f_title: TextFieldAcc::default(),
-            f_artist: TextFieldAcc::default(),
-            f_album: TextFieldAcc::default(),
-            f_album_artist: TextFieldAcc::default(),
-            f_genre: TextFieldAcc::default(),
-            f_comment: TextFieldAcc::default(),
-            f_year: IntFieldAcc::default(),
-            f_track_no: IntFieldAcc::default(),
-            f_disc_no: IntFieldAcc::default(),
+            text_fields: std::array::from_fn(|_| FieldAcc::default()),
+            int_fields: std::array::from_fn(|_| FieldAcc::default()),
         }
     }
 }
@@ -392,20 +421,59 @@ impl SelectionSummaryAcc {
         }
     }
 
+    #[inline]
+    fn observe_group_totals_fields(
+        count: &mut i64,
+        total_duration_ms: &mut i64,
+        covered_count: &mut i64,
+        containers: &mut Vec<(String, i64)>,
+        row: &rusqlite::Row<'_>,
+    ) -> rusqlite::Result<()> {
+        let container = col_opt_str(row, 0)?.unwrap_or("");
+        let g_count: i64 = row.get(1)?;
+        *count += g_count;
+        *total_duration_ms += row.get::<_, i64>(2)?;
+        *covered_count += row.get::<_, i64>(3)?;
+        if let Some((_, slot)) = containers.iter_mut().find(|(k, _)| k == container) {
+            *slot += g_count;
+        } else {
+            containers.push((container.to_owned(), g_count));
+        }
+        Ok(())
+    }
+
+    fn apply_mismatch_mask(&mut self, mask: u16) {
+        if (mask & (1 << 9)) != 0 {
+            self.common_cover_hash = Some(None);
+            self.cover_hash_active = false;
+        }
+        for (i, field) in self.text_fields.iter_mut().enumerate() {
+            if (mask & (1 << i)) != 0 {
+                *field = FieldAcc::Mixed;
+            }
+        }
+        for (i, field) in self.int_fields.iter_mut().enumerate() {
+            if (mask & (1 << (6 + i))) != 0 {
+                *field = FieldAcc::Mixed;
+            }
+        }
+    }
+
     fn observe_ref_batch(
         &mut self,
         conn: &Connection,
         worklist_id: Option<i64>,
         slice: &[i64],
     ) -> DbResult<usize> {
-        let bucket = selection_in_bucket(slice.len());
+        let bucket = slice
+            .len()
+            .next_power_of_two()
+            .clamp(4, SMALL_SELECTION_THRESHOLD);
         let mut stmt = conn.prepare_cached(small_ref_sql(worklist_id.is_some(), bucket))?;
-        let pad_id = slice[0];
-        let pad_len = bucket - slice.len();
         let id_iter = slice
             .iter()
             .copied()
-            .chain(std::iter::repeat_n(pad_id, pad_len));
+            .chain(std::iter::repeat_n(slice[0], bucket - slice.len()));
         let mut rows = if let Some(wl_id) = worklist_id {
             stmt.query(rusqlite::params_from_iter(
                 std::iter::once(wl_id).chain(id_iter),
@@ -419,25 +487,19 @@ impl SelectionSummaryAcc {
         while let Some(row) = rows.next()? {
             rows_read += 1;
             let id: i64 = row.get(0)?;
-            let duration_ms: i64 = row.get(1)?;
-            let container_str = col_opt_str(row, 2)?.unwrap_or("");
-            let has_cover = row.get::<_, i64>(3)? != 0;
-
             self.count += 1;
-            self.total_duration_ms += duration_ms;
-            self.add_container(container_str, 1);
+            self.total_duration_ms += row.get::<_, i64>(1)?;
+            self.add_container(col_opt_str(row, 2)?.unwrap_or(""), 1);
 
-            if has_cover {
+            if row.get::<_, i64>(3)? != 0 {
                 self.covered_count += 1;
-                if best_cover_pos > 0 {
-                    // Only search up to `best_cover_pos` since anything later cannot beat it.
-                    if let Some(pos) = slice[..best_cover_pos.min(slice.len())]
+                if best_cover_pos > 0
+                    && let Some(pos) = slice[..best_cover_pos.min(slice.len())]
                         .iter()
                         .position(|&x| x == id)
-                    {
-                        best_cover_pos = pos;
-                        self.sample_track_id = Some(id);
-                    }
+                {
+                    best_cover_pos = pos;
+                    self.sample_track_id = Some(id);
                 }
                 if self.cover_hash_active {
                     let hash_ref = col_opt_str(row, 4)?.filter(|h| !h.is_empty());
@@ -448,68 +510,32 @@ impl SelectionSummaryAcc {
                                 self.cover_hash_active = false;
                             }
                         }
-                        Some(Some(expected)) => {
-                            if hash_ref != Some(expected.as_str()) {
-                                self.common_cover_hash = Some(None);
-                                self.cover_hash_active = false;
-                            }
-                        }
-                        Some(None) => {
+                        Some(Some(expected)) if hash_ref == Some(expected.as_str()) => {}
+                        _ => {
+                            self.common_cover_hash = Some(None);
                             self.cover_hash_active = false;
                         }
                     }
                 }
             } else if self.cover_hash_active {
-                // At least one track lacks cover -> `cover_kind` cannot be `Same`.
                 self.common_cover_hash = Some(None);
                 self.cover_hash_active = false;
             }
 
             if self.active_fields != 0 {
-                if (self.active_fields & BIT_TITLE) != 0
-                    && self.f_title.observe_ref(col_opt_str(row, 5)?)
-                {
-                    self.active_fields &= !BIT_TITLE;
+                for (i, field) in self.text_fields.iter_mut().enumerate() {
+                    let bit = 1_u16 << i;
+                    if (self.active_fields & bit) != 0
+                        && field.observe_ref(col_opt_str(row, 5 + i)?)
+                    {
+                        self.active_fields &= !bit;
+                    }
                 }
-                if (self.active_fields & BIT_ARTIST) != 0
-                    && self.f_artist.observe_ref(col_opt_str(row, 6)?)
-                {
-                    self.active_fields &= !BIT_ARTIST;
-                }
-                if (self.active_fields & BIT_ALBUM) != 0
-                    && self.f_album.observe_ref(col_opt_str(row, 7)?)
-                {
-                    self.active_fields &= !BIT_ALBUM;
-                }
-                if (self.active_fields & BIT_ALBUM_ARTIST) != 0
-                    && self.f_album_artist.observe_ref(col_opt_str(row, 8)?)
-                {
-                    self.active_fields &= !BIT_ALBUM_ARTIST;
-                }
-                if (self.active_fields & BIT_GENRE) != 0
-                    && self.f_genre.observe_ref(col_opt_str(row, 9)?)
-                {
-                    self.active_fields &= !BIT_GENRE;
-                }
-                if (self.active_fields & BIT_COMMENT) != 0
-                    && self.f_comment.observe_ref(col_opt_str(row, 10)?)
-                {
-                    self.active_fields &= !BIT_COMMENT;
-                }
-                if (self.active_fields & BIT_YEAR) != 0
-                    && self.f_year.observe(col_opt_i64(row, 11)?)
-                {
-                    self.active_fields &= !BIT_YEAR;
-                }
-                if (self.active_fields & BIT_TRACK_NO) != 0
-                    && self.f_track_no.observe(col_opt_i64(row, 12)?)
-                {
-                    self.active_fields &= !BIT_TRACK_NO;
-                }
-                if (self.active_fields & BIT_DISC_NO) != 0
-                    && self.f_disc_no.observe(col_opt_i64(row, 13)?)
-                {
-                    self.active_fields &= !BIT_DISC_NO;
+                for (i, field) in self.int_fields.iter_mut().enumerate() {
+                    let bit = 1_u16 << (6 + i);
+                    if (self.active_fields & bit) != 0 && field.observe(col_opt_i64(row, 11 + i)?) {
+                        self.active_fields &= !bit;
+                    }
                 }
             }
         }
@@ -529,18 +555,13 @@ impl SelectionSummaryAcc {
         } else {
             SelectionCoverKind::Mixed
         };
-
         let mut shared_fields = BTreeMap::new();
-        shared_fields.insert("title".to_owned(), self.f_title.finish());
-        shared_fields.insert("artist".to_owned(), self.f_artist.finish());
-        shared_fields.insert("album".to_owned(), self.f_album.finish());
-        shared_fields.insert("albumArtist".to_owned(), self.f_album_artist.finish());
-        shared_fields.insert("genre".to_owned(), self.f_genre.finish());
-        shared_fields.insert("comment".to_owned(), self.f_comment.finish());
-        shared_fields.insert("year".to_owned(), self.f_year.finish());
-        shared_fields.insert("trackNo".to_owned(), self.f_track_no.finish());
-        shared_fields.insert("discNo".to_owned(), self.f_disc_no.finish());
-
+        for (name, field) in TEXT_FIELD_NAMES.into_iter().zip(self.text_fields) {
+            shared_fields.insert(name.to_owned(), field.finish());
+        }
+        for (name, field) in INT_FIELD_NAMES.into_iter().zip(self.int_fields) {
+            shared_fields.insert(name.to_owned(), field.finish());
+        }
         SelectionSummary {
             count: self.count,
             total_duration_ms: self.total_duration_ms,
@@ -576,11 +597,9 @@ pub(crate) fn summarize_selection_on_conn(
             )));
         }
     }
-
     if track_ids.is_empty() {
         return Ok(empty_selection_summary());
     }
-
     let unique = rv_core::dedup_ids(track_ids);
     if unique.len() <= SMALL_SELECTION_THRESHOLD {
         let mut acc = SelectionSummaryAcc::default();
@@ -592,10 +611,6 @@ pub(crate) fn summarize_selection_on_conn(
     }
 }
 
-fn selection_in_bucket(len: usize) -> usize {
-    len.next_power_of_two().clamp(4, SMALL_SELECTION_THRESHOLD)
-}
-
 fn summarize_large_grouped_pass(
     conn: &Connection,
     telemetry: &InvocationMetricsRegistry,
@@ -603,7 +618,6 @@ fn summarize_large_grouped_pass(
     unique: &[i64],
 ) -> DbResult<SelectionSummary> {
     let mut acc = SelectionSummaryAcc::default();
-    // Probe a tiny prefix first so Mixed fields (and sample_track_id) settle and every field leaves Unseen.
     let mut offset = 0_usize;
     let mut probe_len = 16_usize;
     while offset < unique.len() && acc.count == 0 {
@@ -615,149 +629,133 @@ fn summarize_large_grouped_pass(
 
     if offset < unique.len() {
         let remaining = &unique[offset..];
-        let ids_json = encode_i64_json_array(remaining);
-        if acc.active_fields == 0 && !acc.cover_hash_active {
-            let sql = if worklist_id.is_some() {
-                FAST4_JSON_WL_SQL
-            } else {
-                FAST4_JSON_NO_WL_SQL
-            };
-            let mut stmt = conn.prepare_cached(sql)?;
-            let mut rows = if let Some(wl_id) = worklist_id {
-                stmt.query((&ids_json, wl_id))?
-            } else {
-                stmt.query([&ids_json])?
-            };
-            while let Some(row) = rows.next()? {
-                let container = col_opt_str(row, 0)?.unwrap_or("");
-                let g_count: i64 = row.get(1)?;
-                let g_dur: i64 = row.get(2)?;
-                let g_cov: i64 = row.get(3)?;
-                acc.count += g_count;
-                acc.total_duration_ms += g_dur;
-                acc.covered_count += g_cov;
-                acc.add_container(container, g_count);
-            }
+        let range = contiguous_unique_range(remaining);
+        // When IDs form one contiguous interval `[lo, hi]`, avoid JSON serialization, `json_each`,
+        // and per-ID B-tree root-to-leaf probes via a single sequential range scan.
+        let ids_json = if range.is_none() {
+            let mut sorted = remaining.to_vec();
+            sorted.sort_unstable();
+            json_id_array(&sorted)
         } else {
-            let (c_flag, c_expected): (i64, &str) = if acc.cover_hash_active {
-                match &acc.common_cover_hash {
-                    Some(Some(expected)) => (1, expected.as_str()),
-                    _ => (0, ""),
-                }
-            } else {
-                (0, "")
-            };
-            let (t_flag, t_exp) = acc.f_title.seed_param();
-            let (ar_flag, ar_exp) = acc.f_artist.seed_param();
-            let (al_flag, al_exp) = acc.f_album.seed_param();
-            let (aa_flag, aa_exp) = acc.f_album_artist.seed_param();
-            let (g_flag, g_exp) = acc.f_genre.seed_param();
-            let (cm_flag, cm_exp) = acc.f_comment.seed_param();
-            let (y_flag, y_exp) = acc.f_year.seed_param();
-            let (tn_flag, tn_exp) = acc.f_track_no.seed_param();
-            let (dn_flag, dn_exp) = acc.f_disc_no.seed_param();
+            String::new()
+        };
 
-            let mut mismatch_mask = 0_u16;
-            let sql = if worklist_id.is_some() {
-                SHORT_CIRCUIT_EQ_JSON_WL_SQL
-            } else {
-                SHORT_CIRCUIT_EQ_JSON_NO_WL_SQL
-            };
-            let mut stmt = conn.prepare_cached(sql)?;
-            let mut rows = if let Some(wl_id) = worklist_id {
-                stmt.query(rusqlite::params![
-                    &ids_json, wl_id, c_flag, c_expected, t_flag, t_exp, ar_flag, ar_exp, al_flag,
-                    al_exp, aa_flag, aa_exp, g_flag, g_exp, cm_flag, cm_exp, y_flag, y_exp,
-                    tn_flag, tn_exp, dn_flag, dn_exp
-                ])?
-            } else {
-                stmt.query(rusqlite::params![
-                    &ids_json, c_flag, c_expected, t_flag, t_exp, ar_flag, ar_exp, al_flag, al_exp,
-                    aa_flag, aa_exp, g_flag, g_exp, cm_flag, cm_exp, y_flag, y_exp, tn_flag,
-                    tn_exp, dn_flag, dn_exp
-                ])?
-            };
-            while let Some(row) = rows.next()? {
-                let container = col_opt_str(row, 0)?.unwrap_or("");
-                let g_count: i64 = row.get(1)?;
-                let g_dur: i64 = row.get(2)?;
-                let g_cov: i64 = row.get(3)?;
-                acc.count += g_count;
-                acc.total_duration_ms += g_dur;
-                acc.covered_count += g_cov;
-                acc.add_container(container, g_count);
+        let needs_table_cols =
+            acc.cover_hash_active || (acc.active_fields & (BIT_COMMENT | BIT_DISC_NO)) != 0;
 
-                if c_flag != 0 && row.get::<_, i64>(4)? != 0 {
-                    mismatch_mask |= 1 << 9;
+        macro_rules! run_mismatch_pass {
+            ($sql_set:expr, $flags_bits:expr, [$($prefix:expr),* $(,)?]) => {{
+                let [r_wl, r_no, j_wl, j_no] = $sql_set;
+                let sql = match (range.is_some(), worklist_id.is_some()) {
+                    (true, true) => r_wl,
+                    (true, false) => r_no,
+                    (false, true) => j_wl,
+                    (false, false) => j_no,
+                };
+                let mut stmt = conn.prepare_cached(sql)?;
+                let mut rows = match (range, worklist_id) {
+                    (Some((lo, hi)), Some(wl_id)) => stmt.query(rusqlite::params![$($prefix,)* lo, hi, wl_id])?,
+                    (Some((lo, hi)), None) => stmt.query(rusqlite::params![$($prefix,)* lo, hi])?,
+                    (None, Some(wl_id)) => stmt.query(rusqlite::params![$($prefix,)* &ids_json, wl_id])?,
+                    (None, None) => stmt.query(rusqlite::params![$($prefix,)* &ids_json])?,
+                };
+                let mut mask = 0_u16;
+                while let Some(row) = rows.next()? {
+                    SelectionSummaryAcc::observe_group_totals_fields(
+                        &mut acc.count,
+                        &mut acc.total_duration_ms,
+                        &mut acc.covered_count,
+                        &mut acc.containers,
+                        row,
+                    )?;
+                    for (col_off, &(flag, bit)) in $flags_bits.iter().enumerate() {
+                        if flag != 0 && row.get::<_, i64>(4 + col_off)? != 0 {
+                            mask |= bit;
+                        }
+                    }
                 }
-                if t_flag != 0 && row.get::<_, i64>(5)? != 0 {
-                    mismatch_mask |= BIT_TITLE;
-                }
-                if ar_flag != 0 && row.get::<_, i64>(6)? != 0 {
-                    mismatch_mask |= BIT_ARTIST;
-                }
-                if al_flag != 0 && row.get::<_, i64>(7)? != 0 {
-                    mismatch_mask |= BIT_ALBUM;
-                }
-                if aa_flag != 0 && row.get::<_, i64>(8)? != 0 {
-                    mismatch_mask |= BIT_ALBUM_ARTIST;
-                }
-                if g_flag != 0 && row.get::<_, i64>(9)? != 0 {
-                    mismatch_mask |= BIT_GENRE;
-                }
-                if cm_flag != 0 && row.get::<_, i64>(10)? != 0 {
-                    mismatch_mask |= BIT_COMMENT;
-                }
-                if y_flag != 0 && row.get::<_, i64>(11)? != 0 {
-                    mismatch_mask |= BIT_YEAR;
-                }
-                if tn_flag != 0 && row.get::<_, i64>(12)? != 0 {
-                    mismatch_mask |= BIT_TRACK_NO;
-                }
-                if dn_flag != 0 && row.get::<_, i64>(13)? != 0 {
-                    mismatch_mask |= BIT_DISC_NO;
-                }
-            }
-
-            if (mismatch_mask & (1 << 9)) != 0 {
-                acc.common_cover_hash = Some(None);
-                acc.cover_hash_active = false;
-            }
-            if (mismatch_mask & BIT_TITLE) != 0 {
-                acc.f_title.mark_mixed();
-            }
-            if (mismatch_mask & BIT_ARTIST) != 0 {
-                acc.f_artist.mark_mixed();
-            }
-            if (mismatch_mask & BIT_ALBUM) != 0 {
-                acc.f_album.mark_mixed();
-            }
-            if (mismatch_mask & BIT_ALBUM_ARTIST) != 0 {
-                acc.f_album_artist.mark_mixed();
-            }
-            if (mismatch_mask & BIT_GENRE) != 0 {
-                acc.f_genre.mark_mixed();
-            }
-            if (mismatch_mask & BIT_COMMENT) != 0 {
-                acc.f_comment.mark_mixed();
-            }
-            if (mismatch_mask & BIT_YEAR) != 0 {
-                acc.f_year.mark_mixed();
-            }
-            if (mismatch_mask & BIT_TRACK_NO) != 0 {
-                acc.f_track_no.mark_mixed();
-            }
-            if (mismatch_mask & BIT_DISC_NO) != 0 {
-                acc.f_disc_no.mark_mixed();
-            }
+                drop(rows);
+                drop(stmt);
+                mask
+            }};
         }
 
+        let mask = if acc.active_fields == 0 && !acc.cover_hash_active {
+            run_mismatch_pass!(
+                [
+                    FAST4_RANGE_WL_SQL,
+                    FAST4_RANGE_NO_WL_SQL,
+                    FAST4_JSON_WL_SQL,
+                    FAST4_JSON_NO_WL_SQL,
+                ],
+                &[] as &[(i64, u16)],
+                []
+            )
+        } else if !needs_table_cols {
+            let t = [0, 1, 2, 3, 4].map(|i| acc.text_fields[i].seed_param());
+            let y = acc.int_fields[0].seed_param();
+            let tn = acc.int_fields[1].seed_param();
+            run_mismatch_pass!(
+                [
+                    COVER_FACET_RANGE_WL_SQL,
+                    COVER_FACET_RANGE_NO_WL_SQL,
+                    COVER_FACET_EQ_WL_SQL,
+                    COVER_FACET_EQ_NO_WL_SQL,
+                ],
+                [
+                    (t[0].0, 1_u16 << 0),
+                    (t[1].0, 1_u16 << 1),
+                    (t[2].0, 1_u16 << 2),
+                    (t[3].0, 1_u16 << 3),
+                    (t[4].0, 1_u16 << 4),
+                    (y.0, 1_u16 << 6),
+                    (tn.0, 1_u16 << 7),
+                ],
+                [
+                    t[0].0, t[0].1, t[1].0, t[1].1, t[2].0, t[2].1, t[3].0, t[3].1, t[4].0, t[4].1,
+                    y.0, y.1, tn.0, tn.1,
+                ]
+            )
+        } else {
+            let (c_flag, c_exp) = match (&acc.common_cover_hash, acc.cover_hash_active) {
+                (Some(Some(expected)), true) => (1_i64, expected.as_str()),
+                _ => (0_i64, ""),
+            };
+            let t = std::array::from_fn::<_, 6, _>(|i| acc.text_fields[i].seed_param());
+            let n = std::array::from_fn::<_, 3, _>(|i| acc.int_fields[i].seed_param());
+            run_mismatch_pass!(
+                [
+                    SHORT_CIRCUIT_RANGE_WL_SQL,
+                    SHORT_CIRCUIT_RANGE_NO_WL_SQL,
+                    SHORT_CIRCUIT_EQ_JSON_WL_SQL,
+                    SHORT_CIRCUIT_EQ_JSON_NO_WL_SQL,
+                ],
+                [
+                    (c_flag, 1_u16 << 9),
+                    (t[0].0, 1_u16 << 0),
+                    (t[1].0, 1_u16 << 1),
+                    (t[2].0, 1_u16 << 2),
+                    (t[3].0, 1_u16 << 3),
+                    (t[4].0, 1_u16 << 4),
+                    (t[5].0, 1_u16 << 5),
+                    (n[0].0, 1_u16 << 6),
+                    (n[1].0, 1_u16 << 7),
+                    (n[2].0, 1_u16 << 8),
+                ],
+                [
+                    c_flag, c_exp, t[0].0, t[0].1, t[1].0, t[1].1, t[2].0, t[2].1, t[3].0, t[3].1,
+                    t[4].0, t[4].1, t[5].0, t[5].1, n[0].0, n[0].1, n[1].0, n[1].1, n[2].0, n[2].1,
+                ]
+            )
+        };
+        acc.apply_mismatch_mask(mask);
+
         if acc.covered_count > 0 && acc.sample_track_id.is_none() {
-            acc.sample_track_id = find_first_covered_track_id(conn, worklist_id, &ids_json)?;
+            let ordered_json = json_id_array(remaining);
+            acc.sample_track_id = find_first_covered_track_id(conn, worklist_id, &ordered_json)?;
         }
     }
     telemetry.record_db_query(usize::try_from(acc.count).unwrap_or(usize::MAX));
-
     Ok(acc.finish())
 }
 
@@ -768,23 +766,17 @@ fn find_first_covered_track_id(
 ) -> DbResult<Option<i64>> {
     const WL_SQL: &str = r#"
         WITH "sel"("ord", "id") AS (SELECT "key", "value" FROM json_each(?1))
-        SELECT "t"."id"
-        FROM "sel"
-        CROSS JOIN "tracks" "t" ON "t"."id" = "sel"."id"
+        SELECT "t"."id" FROM "sel"
+        CROSS JOIN "tracks" "t" INDEXED BY "tracks_id_facet_cover" ON "t"."id" = "sel"."id"
         CROSS JOIN "worklist_tracks" "wt" ON "wt"."worklist_id" = ?2 AND "wt"."track_id" = "t"."id"
         WHERE "t"."has_cover" != 0
-        ORDER BY CAST("sel"."ord" AS INTEGER) ASC
-        LIMIT 1
-    "#;
+        ORDER BY CAST("sel"."ord" AS INTEGER) ASC LIMIT 1"#;
     const NO_WL_SQL: &str = r#"
         WITH "sel"("ord", "id") AS (SELECT "key", "value" FROM json_each(?1))
-        SELECT "t"."id"
-        FROM "sel"
-        CROSS JOIN "tracks" "t" ON "t"."id" = "sel"."id"
+        SELECT "t"."id" FROM "sel"
+        CROSS JOIN "tracks" "t" INDEXED BY "tracks_id_facet_cover" ON "t"."id" = "sel"."id"
         WHERE "t"."has_cover" != 0
-        ORDER BY CAST("sel"."ord" AS INTEGER) ASC
-        LIMIT 1
-    "#;
+        ORDER BY CAST("sel"."ord" AS INTEGER) ASC LIMIT 1"#;
     let mut stmt = conn.prepare_cached(if worklist_id.is_some() {
         WL_SQL
     } else {

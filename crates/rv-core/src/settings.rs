@@ -143,64 +143,34 @@ where
     Ok(Some(Option::<T>::deserialize(deserializer)?))
 }
 
-/// Patch accepted by `settings.set`. `None` means absent, `Some(None)` means JSON null.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase", default)]
-pub struct SettingsPatch {
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_optional_field"
-    )]
-    pub locale: Option<Option<Locale>>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_optional_field"
-    )]
-    pub theme: Option<Option<ThemePreference>>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_optional_field"
-    )]
-    pub color_theme: Option<Option<ColorThemeId>>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_optional_field"
-    )]
-    pub ui_font_size: Option<Option<UiFontSize>>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_optional_field"
-    )]
-    pub library: Option<Option<LibrarySettings>>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_optional_field"
-    )]
-    pub playback: Option<Option<PlaybackSettings>>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_optional_field"
-    )]
-    pub startup: Option<Option<StartupSettings>>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_optional_field"
-    )]
-    pub diagnostics: Option<Option<DiagnosticSettings>>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_optional_field"
-    )]
-    pub workspace: Option<Option<WorkspaceState>>,
+macro_rules! define_settings_patch {
+    ($($field:ident : $ty:ty),* $(,)?) => {
+        /// Patch accepted by `settings.set`. `None` means absent, `Some(None)` means JSON null.
+        #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+        #[serde(rename_all = "camelCase", default)]
+        pub struct SettingsPatch {
+            $(
+                #[serde(
+                    default,
+                    skip_serializing_if = "Option::is_none",
+                    deserialize_with = "deserialize_optional_field"
+                )]
+                pub $field: Option<Option<$ty>>,
+            )*
+        }
+    };
+}
+
+define_settings_patch! {
+    locale: Locale,
+    theme: ThemePreference,
+    color_theme: ColorThemeId,
+    ui_font_size: UiFontSize,
+    library: LibrarySettings,
+    playback: PlaybackSettings,
+    startup: StartupSettings,
+    diagnostics: DiagnosticSettings,
+    workspace: WorkspaceState,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

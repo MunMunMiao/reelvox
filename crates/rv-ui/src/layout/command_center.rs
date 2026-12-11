@@ -48,13 +48,7 @@ pub struct CommandCenter {
     _state_sub: Subscription,
 }
 
-impl std::fmt::Debug for CommandCenter {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("CommandCenter")
-            .finish_non_exhaustive()
-    }
-}
+crate::impl_debug_non_exhaustive!(CommandCenter);
 
 impl CommandCenter {
     pub fn new(state: Entity<WorkbenchState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -557,21 +551,18 @@ fn palette_entries(state: &WorkbenchState, tracks: &[TrackRow], cx: &App) -> Vec
     } else if !command_mode {
         commands.truncate(8);
     }
+    let to_entry = |(index, row): (usize, CommandRow)| Entry {
+        id: SharedString::from(format!("command-item-{index}")),
+        group: row.group,
+        label: row.label,
+        keywords: Some(row.search),
+        hint: row.hint,
+        icon: row.icon,
+        kind: row.kind,
+        disabled: row.disabled,
+    };
     if command_mode {
-        return commands
-            .into_iter()
-            .enumerate()
-            .map(|(index, row)| Entry {
-                id: SharedString::from(format!("command-item-{index}")),
-                group: row.group,
-                label: row.label,
-                keywords: Some(row.search),
-                hint: row.hint,
-                icon: row.icon,
-                kind: row.kind,
-                disabled: row.disabled,
-            })
-            .collect();
+        return commands.into_iter().enumerate().map(to_entry).collect();
     }
     let mut items = Vec::new();
     let group = state.t("shell.command.groupTracks");
@@ -639,18 +630,7 @@ fn palette_entries(state: &WorkbenchState, tracks: &[TrackRow], cx: &App) -> Vec
             });
         }
     }
-    for (index, row) in commands.into_iter().enumerate() {
-        items.push(Entry {
-            id: SharedString::from(format!("command-item-{index}")),
-            group: row.group,
-            label: row.label,
-            keywords: Some(row.search),
-            hint: row.hint,
-            icon: row.icon,
-            kind: row.kind,
-            disabled: row.disabled,
-        });
-    }
+    items.extend(commands.into_iter().enumerate().map(to_entry));
     items
 }
 
@@ -682,51 +662,23 @@ fn command_rows(state: &WorkbenchState, cx: &App) -> Vec<CommandRow> {
     };
     let worklists = state.t("shell.command.groupWorklistActions");
     let panels = state.t("shell.command.groupPanelsDialogs");
-    let themed = |theme_key: &str| {
-        let theme = state.t(theme_key);
-        let label = state.t_args("shell.command.themeOption", &[("theme", theme.as_str())]);
-        let english_theme = rv_i18n::t(rv_core::Locale::EnUs, theme_key);
-        let english = rv_i18n::t_args(
-            rv_core::Locale::EnUs,
-            "shell.command.themeOption",
-            &[("theme", english_theme)],
-        );
-        CommandRow {
-            search: format!("{label} {english}").to_lowercase(),
-            label,
-            group: panels.clone(),
-            hint: None,
-            icon: IconName::Sparkles,
-            kind: EntryKind::Menu(match theme_key {
-                "shell.theme.light" => MenuAction::ViewThemeLight,
-                "shell.theme.dark" => MenuAction::ViewThemeDark,
-                _ => MenuAction::ViewThemeSystem,
-            }),
-            disabled: false,
-        }
-    };
-    let playback = |mode_key: &str, action: MenuAction| {
-        let mode = state.t(mode_key);
-        let label = state.t_args(
-            "shell.command.playbackModeOption",
-            &[("mode", mode.as_str())],
-        );
-        let english_mode = rv_i18n::t(rv_core::Locale::EnUs, mode_key);
-        let english = rv_i18n::t_args(
-            rv_core::Locale::EnUs,
-            "shell.command.playbackModeOption",
-            &[("mode", english_mode)],
-        );
-        CommandRow {
-            search: format!("{label} {english}").to_lowercase(),
-            label,
-            group: panels.clone(),
-            hint: None,
-            icon: IconName::Play,
-            kind: EntryKind::Menu(action),
-            disabled: false,
-        }
-    };
+    let option_row =
+        |template_key: &str, var: &str, val_key: &str, icon: IconName, action: MenuAction| {
+            let value = state.t(val_key);
+            let label = state.t_args(template_key, &[(var, value.as_str())]);
+            let english_val = rv_i18n::t(rv_core::Locale::EnUs, val_key);
+            let english =
+                rv_i18n::t_args(rv_core::Locale::EnUs, template_key, &[(var, english_val)]);
+            CommandRow {
+                search: format!("{label} {english}").to_lowercase(),
+                label,
+                group: panels.clone(),
+                hint: None,
+                icon,
+                kind: EntryKind::Menu(action),
+                disabled: false,
+            }
+        };
     let registry = PluginRegistry::global(cx);
     let selected_len = state.selected_track_ids().len();
     let group_for = |category| match category {
@@ -787,74 +739,66 @@ fn command_rows(state: &WorkbenchState, cx: &App) -> Vec<CommandRow> {
     let (mut rows, panel_commands): (Vec<_>, Vec<_>) = launcher_rows
         .chain(command_plugin_rows)
         .partition(|row| row.group == worklists);
-    rows.extend([
-        plain(
+    for (key, icon, action) in [
+        (
             "shell.worklists.action.newList",
-            &worklists,
             IconName::Plus,
-            EntryKind::Menu(MenuAction::WorklistNew),
-            None,
+            MenuAction::WorklistNew,
         ),
-        plain(
+        (
             "shell.command.addFolder",
-            &worklists,
             IconName::FolderPlus,
-            EntryKind::Menu(MenuAction::ImportFolder),
-            None,
+            MenuAction::ImportFolder,
         ),
-        plain(
+        (
             "shell.command.addFiles",
-            &worklists,
             IconName::Music,
-            EntryKind::Menu(MenuAction::ImportFiles),
-            None,
+            MenuAction::ImportFiles,
         ),
-    ]);
+    ] {
+        rows.push(plain(key, &worklists, icon, EntryKind::Menu(action), None));
+    }
     rows.extend(panel_commands);
-    rows.extend([
-        plain(
+    for (key, icon, kind, hint) in [
+        (
             "shell.layout.editLayout",
-            &panels,
             IconName::Pencil,
             EntryKind::Menu(MenuAction::ViewToggleEditLayout),
             None,
         ),
-        plain(
+        (
             "shell.layout.welcomeWalkthrough",
-            &panels,
             IconName::Sparkles,
             EntryKind::Menu(MenuAction::HelpWelcomeWalkthrough),
             None,
         ),
-        plain(
+        (
             "shell.command.settingsGeneral",
-            &panels,
             IconName::Settings,
             EntryKind::Menu(MenuAction::SettingsGeneral),
             Some(shortcut(",")),
         ),
-        plain(
+        (
             "shell.command.settingsAppearance",
-            &panels,
             IconName::Sun,
             EntryKind::Settings(SettingsTab::Appearance),
             None,
         ),
-        plain(
+        (
             "shell.command.settingsPlayback",
-            &panels,
             IconName::Settings,
             EntryKind::Menu(MenuAction::SettingsPlayback),
             None,
         ),
-        plain(
+        (
             "shell.command.settingsAbout",
-            &panels,
             IconName::Info,
             EntryKind::Menu(MenuAction::SettingsAbout),
             None,
         ),
-    ]);
+    ] {
+        rows.push(plain(key, &panels, icon, kind, hint));
+    }
     let settings = state.t("settings.title");
     let english_settings = rv_i18n::t(rv_core::Locale::EnUs, "settings.title");
     for module in registry.settings_modules() {
@@ -881,16 +825,34 @@ fn command_rows(state: &WorkbenchState, cx: &App) -> Vec<CommandRow> {
             });
         }
     }
-    rows.extend([
-        themed("shell.theme.system"),
-        themed("shell.theme.light"),
-        themed("shell.theme.dark"),
-        playback("player.mode.sequential", MenuAction::PlaybackModeSequential),
-        playback("player.mode.repeatAll", MenuAction::PlaybackModeRepeatAll),
-        playback("player.mode.repeatOne", MenuAction::PlaybackModeRepeatOne),
-        playback("player.mode.random", MenuAction::PlaybackModeRandom),
-        playback("player.mode.shuffle", MenuAction::PlaybackModeShuffle),
-    ]);
+    for (val_key, action) in [
+        ("shell.theme.system", MenuAction::ViewThemeSystem),
+        ("shell.theme.light", MenuAction::ViewThemeLight),
+        ("shell.theme.dark", MenuAction::ViewThemeDark),
+    ] {
+        rows.push(option_row(
+            "shell.command.themeOption",
+            "theme",
+            val_key,
+            IconName::Sparkles,
+            action,
+        ));
+    }
+    for (val_key, action) in [
+        ("player.mode.sequential", MenuAction::PlaybackModeSequential),
+        ("player.mode.repeatAll", MenuAction::PlaybackModeRepeatAll),
+        ("player.mode.repeatOne", MenuAction::PlaybackModeRepeatOne),
+        ("player.mode.random", MenuAction::PlaybackModeRandom),
+        ("player.mode.shuffle", MenuAction::PlaybackModeShuffle),
+    ] {
+        rows.push(option_row(
+            "shell.command.playbackModeOption",
+            "mode",
+            val_key,
+            IconName::Play,
+            action,
+        ));
+    }
     let current = state.locale();
     for (locale, action) in [
         (rv_core::Locale::EnUs, MenuAction::ViewLocaleEnUS),

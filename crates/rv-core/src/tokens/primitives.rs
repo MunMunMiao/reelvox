@@ -8,20 +8,28 @@ pub(super) const fn rgb(r: u8, g: u8, b: u8) -> RgbaColor {
     RgbaColor::rgb(r, g, b)
 }
 
+pub(super) const fn hex(v: u32) -> RgbaColor {
+    rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
+}
+
 pub(super) const fn rgba(r: u8, g: u8, b: u8, a: f32) -> RgbaColor {
     RgbaColor::rgba(r, g, b, a)
 }
 
-pub(super) const WHITE: RgbaColor = rgb(0xff, 0xff, 0xff);
-pub(super) const BLACK: RgbaColor = rgb(0x00, 0x00, 0x00);
-pub(super) const VIEWER_BACKDROP: RgbaColor = rgb(0x08, 0x09, 0x0c);
-pub(super) const VIEWER_SURFACE: RgbaColor = rgb(0x12, 0x12, 0x16);
-pub(super) const VIEWER_CONTROL_HOVER: RgbaColor = rgb(0x26, 0x27, 0x30);
-pub(super) const VIEWER_CONTROL_ACTIVE: RgbaColor = rgb(0x34, 0x35, 0x42);
-const VIEWER_FG: RgbaColor = rgb(0xf5, 0xf5, 0xf7);
-const BRAND_TILE_BG: RgbaColor = rgb(0x1c, 0x1c, 0x20);
-const BRAND_TILE_BORDER: RgbaColor = rgb(0x30, 0x30, 0x38);
-const BRAND_TILE_HUB: RgbaColor = rgb(0xf0, 0x7d, 0x4f);
+const fn with_alpha(c: RgbaColor, a: f32) -> RgbaColor {
+    rgba(c.r, c.g, c.b, a)
+}
+
+pub(super) const WHITE: RgbaColor = hex(0xffffff);
+pub(super) const BLACK: RgbaColor = hex(0x000000);
+pub(super) const VIEWER_BACKDROP: RgbaColor = hex(0x08090c);
+pub(super) const VIEWER_SURFACE: RgbaColor = hex(0x121216);
+pub(super) const VIEWER_CONTROL_HOVER: RgbaColor = hex(0x262730);
+pub(super) const VIEWER_CONTROL_ACTIVE: RgbaColor = hex(0x343542);
+const VIEWER_FG: RgbaColor = hex(0xf5f5f7);
+const BRAND_TILE_BG: RgbaColor = hex(0x1c1c20);
+const BRAND_TILE_BORDER: RgbaColor = hex(0x303038);
+const BRAND_TILE_HUB: RgbaColor = hex(0xf07d4f);
 
 /// Integer-rounded channel interpolation `a * (den - num) / den + b * num / den`.
 pub(super) const fn mix_rgb(a: RgbaColor, b: RgbaColor, num: u16, den: u16) -> RgbaColor {
@@ -33,96 +41,30 @@ pub(super) const fn mix_rgb(a: RgbaColor, b: RgbaColor, num: u16, den: u16) -> R
     rgb(r, g, bl)
 }
 
-/// Neutral surface and ink ramp for a Light theme palette.
+/// Neutral surface and ink ramp shared by Light and Dark theme specifications.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct LightNeutralPrimitives {
+pub(super) struct NeutralPrimitives {
     pub(super) canvas: RgbaColor,
+    pub(super) card: RgbaColor,
     pub(super) chrome: RgbaColor,
+    pub(super) elev: RgbaColor,
     pub(super) row_alt: RgbaColor,
     pub(super) subtle: RgbaColor,
     pub(super) hover: RgbaColor,
+    pub(super) tab_active_bg: RgbaColor,
+    pub(super) tab_active_border: RgbaColor,
+    pub(super) tab_hover: RgbaColor,
+    pub(super) btn: RgbaColor,
     pub(super) btn_hover: RgbaColor,
     pub(super) btn_active: RgbaColor,
     pub(super) menu_hover: RgbaColor,
     pub(super) bubble: RgbaColor,
     pub(super) code: RgbaColor,
-    pub(super) border: RgbaColor,
-    pub(super) card_border: RgbaColor,
-    pub(super) border_strong: RgbaColor,
-    pub(super) input_border: RgbaColor,
-    pub(super) switch_track: RgbaColor,
-    pub(super) fg: RgbaColor,
-    pub(super) fg_2: RgbaColor,
-    pub(super) fg_3: RgbaColor,
-    pub(super) send_disabled_fg: RgbaColor,
-}
-
-impl LightNeutralPrimitives {
-    /// Derives secondary surface intermediates (`menu_hover`, `bubble`, `code`, `send_disabled_fg`)
-    /// directly from the primary Light ramp steps.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "const primitive builder maps the 15 tuned Light neutral ramp stops directly"
-    )]
-    pub(super) const fn from_ramp(
-        canvas: RgbaColor,
-        chrome: RgbaColor,
-        row_alt: RgbaColor,
-        subtle: RgbaColor,
-        hover: RgbaColor,
-        btn_hover: RgbaColor,
-        btn_active: RgbaColor,
-        border: RgbaColor,
-        card_border: RgbaColor,
-        border_strong: RgbaColor,
-        input_border: RgbaColor,
-        switch_track: RgbaColor,
-        fg: RgbaColor,
-        fg_2: RgbaColor,
-        fg_3: RgbaColor,
-    ) -> Self {
-        Self {
-            canvas,
-            chrome,
-            row_alt,
-            subtle,
-            hover,
-            btn_hover,
-            btn_active,
-            menu_hover: mix_rgb(subtle, hover, 1, 2),
-            bubble: mix_rgb(chrome, subtle, 2, 5),
-            code: mix_rgb(row_alt, chrome, 2, 3),
-            border,
-            card_border,
-            border_strong,
-            input_border,
-            switch_track,
-            fg,
-            fg_2,
-            fg_3,
-            send_disabled_fg: mix_rgb(switch_track, fg_3, 1, 10),
-        }
-    }
-}
-
-/// Neutral surface and ink ramp for a Dark theme palette.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct DarkNeutralPrimitives {
-    pub(super) canvas: RgbaColor,
+    pub(super) field: RgbaColor,
+    pub(super) inset: RgbaColor,
     pub(super) sidebar: RgbaColor,
-    pub(super) card: RgbaColor,
-    pub(super) row_alt: RgbaColor,
-    pub(super) chrome: RgbaColor,
-    pub(super) subtle: RgbaColor,
-    pub(super) elev: RgbaColor,
-    pub(super) bubble: RgbaColor,
-    pub(super) hover: RgbaColor,
-    pub(super) tab_hover: RgbaColor,
-    pub(super) btn: RgbaColor,
-    pub(super) menu_hover: RgbaColor,
-    pub(super) btn_hover: RgbaColor,
-    pub(super) btn_active: RgbaColor,
-    pub(super) tab_active_border: RgbaColor,
+    pub(super) slider_thumb: RgbaColor,
+    pub(super) slider_thumb_border: RgbaColor,
     pub(super) send_disabled_bg: RgbaColor,
     pub(super) send_disabled_fg: RgbaColor,
     pub(super) border: RgbaColor,
@@ -135,50 +77,112 @@ pub(super) struct DarkNeutralPrimitives {
     pub(super) fg_3: RgbaColor,
 }
 
-impl DarkNeutralPrimitives {
-    /// Derives secondary surface intermediates (`row_alt`, `bubble`, `tab_hover`, `menu_hover`,
-    /// `send_disabled_bg`, `send_disabled_fg`) directly from the primary Dark ramp steps.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "const primitive builder maps the 19 tuned Dark neutral ramp stops directly"
-    )]
-    pub(super) const fn from_ramp(
-        canvas: RgbaColor,
-        sidebar: RgbaColor,
-        card: RgbaColor,
-        chrome: RgbaColor,
-        subtle: RgbaColor,
-        elev: RgbaColor,
-        hover: RgbaColor,
-        btn: RgbaColor,
-        btn_hover: RgbaColor,
-        btn_active: RgbaColor,
-        tab_active_border: RgbaColor,
-        border: RgbaColor,
-        card_border: RgbaColor,
-        border_strong: RgbaColor,
-        input_border: RgbaColor,
-        switch_track: RgbaColor,
-        fg: RgbaColor,
-        fg_2: RgbaColor,
-        fg_3: RgbaColor,
-    ) -> Self {
+impl NeutralPrimitives {
+    /// Builds a Light neutral ramp from its 15 primary hex stops:
+    /// `[canvas, chrome, row_alt, subtle, hover, btn_hover, btn_active, border, card_border,
+    ///   border_strong, input_border, switch_track, fg, fg_2, fg_3]`.
+    pub(super) const fn light_ramp(s: [u32; 15]) -> Self {
+        let [canvas, chrome, row_alt, subtle, hover] =
+            [hex(s[0]), hex(s[1]), hex(s[2]), hex(s[3]), hex(s[4])];
+        let [btn_hover, btn_active, border, card_border, border_strong] =
+            [hex(s[5]), hex(s[6]), hex(s[7]), hex(s[8]), hex(s[9])];
+        let [input_border, switch_track, fg, fg_2, fg_3] =
+            [hex(s[10]), hex(s[11]), hex(s[12]), hex(s[13]), hex(s[14])];
         Self {
             canvas,
-            sidebar,
-            card,
-            row_alt: rgba(255, 255, 255, 0.018),
+            card: WHITE,
             chrome,
+            elev: WHITE,
+            row_alt,
             subtle,
-            elev,
-            bubble: mix_rgb(chrome, subtle, 4, 5),
             hover,
-            tab_hover: mix_rgb(elev, hover, 1, 2),
-            btn,
-            menu_hover: mix_rgb(btn, btn_hover, 1, 2),
+            tab_active_bg: WHITE,
+            tab_active_border: card_border,
+            tab_hover: hover,
+            btn: subtle,
             btn_hover,
             btn_active,
+            menu_hover: mix_rgb(subtle, hover, 1, 2),
+            bubble: mix_rgb(chrome, subtle, 2, 5),
+            code: mix_rgb(row_alt, chrome, 2, 3),
+            field: WHITE,
+            inset: row_alt,
+            sidebar: chrome,
+            slider_thumb: WHITE,
+            slider_thumb_border: input_border,
+            send_disabled_bg: subtle,
+            send_disabled_fg: mix_rgb(switch_track, fg_3, 1, 10),
+            border,
+            card_border,
+            border_strong,
+            input_border,
+            switch_track,
+            fg,
+            fg_2,
+            fg_3,
+        }
+    }
+
+    /// Builds a Dark neutral ramp from its 19 primary hex stops:
+    /// `[canvas, sidebar, card, chrome, subtle, elev, hover, btn, btn_hover, btn_active,
+    ///   tab_active_border, border, card_border, border_strong, input_border, switch_track,
+    ///   fg, fg_2, fg_3]`.
+    pub(super) const fn dark_ramp(s: [u32; 19]) -> Self {
+        let [canvas, sidebar, card, chrome, subtle, elev] = [
+            hex(s[0]),
+            hex(s[1]),
+            hex(s[2]),
+            hex(s[3]),
+            hex(s[4]),
+            hex(s[5]),
+        ];
+        let [hover, btn, btn_hover, btn_active, tab_active_border, border] = [
+            hex(s[6]),
+            hex(s[7]),
+            hex(s[8]),
+            hex(s[9]),
+            hex(s[10]),
+            hex(s[11]),
+        ];
+        let [
+            card_border,
+            border_strong,
+            input_border,
+            switch_track,
+            fg,
+            fg_2,
+            fg_3,
+        ] = [
+            hex(s[12]),
+            hex(s[13]),
+            hex(s[14]),
+            hex(s[15]),
+            hex(s[16]),
+            hex(s[17]),
+            hex(s[18]),
+        ];
+        Self {
+            canvas,
+            card,
+            chrome,
+            elev,
+            row_alt: rgba(255, 255, 255, 0.018),
+            subtle,
+            hover,
+            tab_active_bg: btn,
             tab_active_border,
+            tab_hover: mix_rgb(elev, hover, 1, 2),
+            btn,
+            btn_hover,
+            btn_active,
+            menu_hover: mix_rgb(btn, btn_hover, 1, 2),
+            bubble: mix_rgb(chrome, subtle, 4, 5),
+            code: sidebar,
+            field: subtle,
+            inset: chrome,
+            sidebar,
+            slider_thumb: fg,
+            slider_thumb_border: border_strong,
             send_disabled_bg: mix_rgb(btn, btn_hover, 9, 10),
             send_disabled_fg: mix_rgb(switch_track, fg_3, 1, 2),
             border,
@@ -207,9 +211,44 @@ pub(super) struct AccentPrimitives {
     pub(super) selection_alpha: f32,
 }
 
+impl AccentPrimitives {
+    pub(super) const fn light(accent: u32, fills: [u32; 3], alphas: [f32; 4]) -> Self {
+        Self {
+            accent: hex(accent),
+            accent_fg: WHITE,
+            fill: hex(fills[0]),
+            fill_hover: hex(fills[1]),
+            fill_active: hex(fills[2]),
+            sel_alpha: alphas[0],
+            play_alpha: alphas[1],
+            soft_alpha: alphas[2],
+            selection_alpha: alphas[3],
+        }
+    }
+
+    pub(super) const fn dark(
+        accent: u32,
+        accent_fg: u32,
+        fills: [u32; 3],
+        alphas: [f32; 4],
+    ) -> Self {
+        Self {
+            accent: hex(accent),
+            accent_fg: hex(accent_fg),
+            fill: hex(fills[0]),
+            fill_hover: hex(fills[1]),
+            fill_active: hex(fills[2]),
+            sel_alpha: alphas[0],
+            play_alpha: alphas[1],
+            soft_alpha: alphas[2],
+            selection_alpha: alphas[3],
+        }
+    }
+}
+
 /// Shared semantic status and classic meter ramps for Light and Dark modes.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct StatusPrimitives {
+struct StatusPrimitives {
     ok: RgbaColor,
     ok_bg: RgbaColor,
     warn: RgbaColor,
@@ -244,82 +283,82 @@ pub(super) struct StatusPrimitives {
 
 impl StatusPrimitives {
     const LIGHT: Self = Self {
-        ok: rgb(0x16, 0x65, 0x34),
+        ok: hex(0x166534),
         ok_bg: rgba(22, 101, 52, 0.09),
-        warn: rgb(0x8a, 0x50, 0x00),
+        warn: hex(0x8a5000),
         warn_bg: rgba(154, 91, 0, 0.10),
-        err: rgb(0xb4, 0x20, 0x20),
+        err: hex(0xb42020),
         err_bg: rgba(196, 43, 43, 0.09),
-        cue: rgb(0x6d, 0x28, 0xd9),
+        cue: hex(0x6d28d9),
         cue_bg: rgba(109, 40, 217, 0.09),
-        err_fill: rgb(0xc4, 0x2b, 0x2b),
-        err_fill_hover: rgb(0xae, 0x24, 0x24),
-        err_fill_active: rgb(0x98, 0x1e, 0x1e),
-        ok_fill: rgb(0x16, 0x65, 0x34),
-        ok_fill_hover: rgb(0x14, 0x53, 0x2d),
-        ok_fill_active: rgb(0x0f, 0x40, 0x22),
-        warn_fill: rgb(0x8a, 0x50, 0x00),
-        warn_fill_hover: rgb(0x75, 0x43, 0x00),
-        warn_fill_active: rgb(0x61, 0x37, 0x00),
-        cue_fill: rgb(0x6d, 0x28, 0xd9),
-        cue_fill_hover: rgb(0x5b, 0x21, 0xb6),
-        cue_fill_active: rgb(0x4c, 0x1d, 0x95),
+        err_fill: hex(0xc42b2b),
+        err_fill_hover: hex(0xae2424),
+        err_fill_active: hex(0x981e1e),
+        ok_fill: hex(0x166534),
+        ok_fill_hover: hex(0x14532d),
+        ok_fill_active: hex(0x0f4022),
+        warn_fill: hex(0x8a5000),
+        warn_fill_hover: hex(0x754300),
+        warn_fill_active: hex(0x613700),
+        cue_fill: hex(0x6d28d9),
+        cue_fill_hover: hex(0x5b21b6),
+        cue_fill_active: hex(0x4c1d95),
         classic_track: rgba(0, 0, 0, 0.07),
         classic_grid: rgba(0, 0, 0, 0.08),
         classic_axis: rgba(0, 0, 0, 0.16),
-        classic_label: rgb(0x5c, 0x5c, 0x5c),
-        classic_low: rgb(0x16, 0x65, 0x34),
-        classic_mid: rgb(0x15, 0x80, 0x3d),
-        classic_warn: rgb(0xb8, 0x74, 0x00),
-        classic_clip: rgb(0xc9, 0x3b, 0x3b),
-        classic_peak_cap: rgb(0x10, 0x10, 0x10),
+        classic_label: hex(0x5c5c5c),
+        classic_low: hex(0x166534),
+        classic_mid: hex(0x15803d),
+        classic_warn: hex(0xb87400),
+        classic_clip: hex(0xc93b3b),
+        classic_peak_cap: hex(0x101010),
         classic_series: [
-            rgb(0x16, 0x65, 0x34),
-            rgb(0x6d, 0x28, 0xd9),
-            rgb(0x25, 0x63, 0xeb),
-            rgb(0xb8, 0x74, 0x00),
-            rgb(0x0f, 0x76, 0x6e),
-            rgb(0xbe, 0x18, 0x5d),
+            hex(0x166534),
+            hex(0x6d28d9),
+            hex(0x2563eb),
+            hex(0xb87400),
+            hex(0x0f766e),
+            hex(0xbe185d),
         ],
     };
 
     const DARK: Self = Self {
-        ok: rgb(0x4a, 0xde, 0x80),
+        ok: hex(0x4ade80),
         ok_bg: rgba(74, 222, 128, 0.12),
-        warn: rgb(0xf5, 0xb0, 0x41),
+        warn: hex(0xf5b041),
         warn_bg: rgba(245, 176, 65, 0.14),
-        err: rgb(0xfc, 0xa5, 0xa5),
+        err: hex(0xfca5a5),
         err_bg: rgba(252, 165, 165, 0.14),
-        cue: rgb(0xc4, 0xb5, 0xfd),
+        cue: hex(0xc4b5fd),
         cue_bg: rgba(196, 181, 253, 0.14),
-        err_fill: rgb(0xb8, 0x29, 0x29),
-        err_fill_hover: rgb(0xc9, 0x33, 0x33),
-        err_fill_active: rgb(0x9e, 0x22, 0x22),
-        ok_fill: rgb(0x15, 0x80, 0x3d),
-        ok_fill_hover: rgb(0x16, 0x65, 0x34),
-        ok_fill_active: rgb(0x14, 0x53, 0x2d),
-        warn_fill: rgb(0x9a, 0x5b, 0x00),
-        warn_fill_hover: rgb(0x85, 0x4e, 0x00),
-        warn_fill_active: rgb(0x6f, 0x41, 0x00),
-        cue_fill: rgb(0x6d, 0x28, 0xd9),
-        cue_fill_hover: rgb(0x5b, 0x21, 0xb6),
-        cue_fill_active: rgb(0x4c, 0x1d, 0x95),
+        err_fill: hex(0xb82929),
+        err_fill_hover: hex(0xc93333),
+        err_fill_active: hex(0x9e2222),
+        ok_fill: hex(0x15803d),
+        ok_fill_hover: hex(0x166534),
+        ok_fill_active: hex(0x14532d),
+        warn_fill: hex(0x9a5b00),
+        warn_fill_hover: hex(0x854e00),
+        warn_fill_active: hex(0x6f4100),
+        cue_fill: hex(0x6d28d9),
+        cue_fill_hover: hex(0x5b21b6),
+        cue_fill_active: hex(0x4c1d95),
         classic_track: rgba(255, 255, 255, 0.075),
         classic_grid: rgba(255, 255, 255, 0.08),
         classic_axis: rgba(255, 255, 255, 0.16),
-        classic_label: rgb(0xa3, 0xa3, 0xa3),
-        classic_low: rgb(0x22, 0xc5, 0x5e),
-        classic_mid: rgb(0x4a, 0xde, 0x80),
-        classic_warn: rgb(0xed, 0xa2, 0x09),
-        classic_clip: rgb(0xeb, 0x7a, 0x7a),
-        classic_peak_cap: rgb(0xf2, 0xf2, 0xf2),
+        classic_label: hex(0xa3a3a3),
+        classic_low: hex(0x22c55e),
+        classic_mid: hex(0x4ade80),
+        classic_warn: hex(0xeda209),
+        classic_clip: hex(0xeb7a7a),
+        classic_peak_cap: hex(0xf2f2f2),
         classic_series: [
-            rgb(0x4a, 0xde, 0x80),
-            rgb(0xc0, 0x84, 0xfc),
-            rgb(0x60, 0xa5, 0xfa),
-            rgb(0xed, 0xa2, 0x09),
-            rgb(0x2d, 0xd4, 0xbf),
-            rgb(0xf4, 0x72, 0xb6),
+            hex(0x4ade80),
+            hex(0xc084fc),
+            hex(0x60a5fa),
+            hex(0xeda209),
+            hex(0x2dd4bf),
+            hex(0xf472b6),
         ],
     };
 }
@@ -327,151 +366,33 @@ impl StatusPrimitives {
 /// Complete Light and Dark primitive specification for one built-in theme.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ThemePaletteSpec {
-    pub(super) light_neutral: LightNeutralPrimitives,
+    pub(super) light_neutral: NeutralPrimitives,
     pub(super) light_accent: AccentPrimitives,
-    pub(super) dark_neutral: DarkNeutralPrimitives,
+    pub(super) dark_neutral: NeutralPrimitives,
     pub(super) dark_accent: AccentPrimitives,
 }
 
-pub(super) const fn build_light_tokens(
+const fn build_tokens(
     color_theme: ColorThemeId,
-    spec: &ThemePaletteSpec,
+    n: NeutralPrimitives,
+    a: AccentPrimitives,
+    is_dark: bool,
 ) -> ThemeTokens {
-    let n = spec.light_neutral;
-    let a = spec.light_accent;
-    let s = StatusPrimitives::LIGHT;
-    let card = WHITE;
-    ThemeTokens {
-        color_theme,
-        bg_canvas: n.canvas,
-        bg: card,
-        bg_chrome: n.chrome,
-        bg_elev: card,
-        bg_subtle: n.subtle,
-        bg_hover: n.hover,
-        bg_row_alt: n.row_alt,
-        bg_sel: rgba(a.accent.r, a.accent.g, a.accent.b, a.sel_alpha),
-        bg_play: rgba(a.accent.r, a.accent.g, a.accent.b, a.play_alpha),
-        tab_active_bg: card,
-        tab_active_border: n.card_border,
-        tab_hover_bg: n.hover,
-        border: n.border,
-        card_border: n.card_border,
-        border_strong: n.border_strong,
-        slider_thumb: card,
-        slider_thumb_border: n.input_border,
-        input_border: n.input_border,
-        switch_track: n.switch_track,
-        selection_bg: rgba(a.accent.r, a.accent.g, a.accent.b, a.selection_alpha),
-        fg: n.fg,
-        fg_2: n.fg_2,
-        fg_3: n.fg_3,
-        accent: a.accent,
-        accent_soft: rgba(a.accent.r, a.accent.g, a.accent.b, a.soft_alpha),
-        accent_fg: a.accent_fg,
-        accent_fill: a.fill,
-        accent_fill_hover: a.fill_hover,
-        accent_fill_active: a.fill_active,
-        accent_fill_fg: WHITE,
-        ok: s.ok,
-        ok_bg: s.ok_bg,
-        warn: s.warn,
-        warn_bg: s.warn_bg,
-        err: s.err,
-        err_bg: s.err_bg,
-        err_fg: WHITE,
-        cue: s.cue,
-        cue_bg: s.cue_bg,
-        err_fill: s.err_fill,
-        err_fill_hover: s.err_fill_hover,
-        err_fill_active: s.err_fill_active,
-        err_fill_fg: WHITE,
-        ok_fill: s.ok_fill,
-        ok_fill_hover: s.ok_fill_hover,
-        ok_fill_active: s.ok_fill_active,
-        ok_fill_fg: WHITE,
-        warn_fill: s.warn_fill,
-        warn_fill_hover: s.warn_fill_hover,
-        warn_fill_active: s.warn_fill_active,
-        warn_fill_fg: WHITE,
-        cue_fill: s.cue_fill,
-        cue_fill_hover: s.cue_fill_hover,
-        cue_fill_active: s.cue_fill_active,
-        cue_fill_fg: WHITE,
-        focus: a.accent,
-        sb_thumb: rgba(n.fg.r, n.fg.g, n.fg.b, 0.18),
-        sb_thumb_hover: rgba(n.fg.r, n.fg.g, n.fg.b, 0.32),
-        sb_thumb_active: rgba(n.fg.r, n.fg.g, n.fg.b, 0.48),
-        sb_track: rgba(0, 0, 0, 0.0),
-        send_disabled_bg: n.subtle,
-        send_disabled_fg: n.send_disabled_fg,
-        surface_bubble: n.bubble,
-        surface_code: n.code,
-        surface_field: card,
-        surface_inset: n.row_alt,
-        surface_sidebar: n.chrome,
-        surface_button: n.subtle,
-        surface_button_hover: n.btn_hover,
-        surface_button_active: n.btn_active,
-        surface_menu_hover: n.menu_hover,
-        scrim: rgba(n.fg.r, n.fg.g, n.fg.b, 0.22),
-        scrim_overlay: rgba(n.fg.r, n.fg.g, n.fg.b, 0.34),
-        ring_rim: rgba(0, 0, 0, 0.0),
-        ring_rim_elev: rgba(0, 0, 0, 0.0),
-        focus_halo: rgba(a.accent.r, a.accent.g, a.accent.b, 0.24),
-        shadow_contact: rgba(n.fg.r, n.fg.g, n.fg.b, 0.06),
-        shadow_ambient_sm: rgba(n.fg.r, n.fg.g, n.fg.b, 0.035),
-        shadow_ambient_md: rgba(n.fg.r, n.fg.g, n.fg.b, 0.095),
-        shadow_ambient_lg: rgba(n.fg.r, n.fg.g, n.fg.b, 0.14),
-        divider_subtle: rgba(n.fg.r, n.fg.g, n.fg.b, 0.08),
-        brand_tile_bg: BRAND_TILE_BG,
-        brand_tile_border: BRAND_TILE_BORDER,
-        brand_tile_hub: BRAND_TILE_HUB,
-        viewer_backdrop: VIEWER_BACKDROP,
-        viewer_surface: VIEWER_SURFACE,
-        viewer_control_hover: VIEWER_CONTROL_HOVER,
-        viewer_control_active: VIEWER_CONTROL_ACTIVE,
-        viewer_fg: VIEWER_FG,
-        viewer_shadow: BLACK,
-        meter_mono: MeterPaletteTokens {
-            bg: card,
-            track: n.border,
-            grid: n.border,
-            axis: n.border_strong,
-            label: n.fg_2,
-            level_low: n.fg_2,
-            level_mid: a.accent,
-            level_warn: s.warn,
-            level_clip: s.err,
-            rms_marker: n.fg,
-            peak_cap: a.accent,
-            series: [a.accent, n.fg_2, s.ok, s.cue, s.warn, s.err],
-        },
-        meter_classic: MeterPaletteTokens {
-            bg: card,
-            track: s.classic_track,
-            grid: s.classic_grid,
-            axis: s.classic_axis,
-            label: s.classic_label,
-            level_low: s.classic_low,
-            level_mid: s.classic_mid,
-            level_warn: s.classic_warn,
-            level_clip: s.classic_clip,
-            rms_marker: rgba(n.fg.r, n.fg.g, n.fg.b, 0.80),
-            peak_cap: s.classic_peak_cap,
-            series: s.classic_series,
-        },
-        meter_dark_scope: METER_DARK_SCOPE,
-    }
-}
-
-pub(super) const fn build_dark_tokens(
-    color_theme: ColorThemeId,
-    spec: &ThemePaletteSpec,
-) -> ThemeTokens {
-    let n = spec.dark_neutral;
-    let a = spec.dark_accent;
-    let s = StatusPrimitives::DARK;
+    let s = if is_dark {
+        StatusPrimitives::DARK
+    } else {
+        StatusPrimitives::LIGHT
+    };
+    let (sb_base, sb_a0, sb_a1) = if is_dark {
+        (WHITE, 0.20, 0.34)
+    } else {
+        (n.fg, 0.18, 0.32)
+    };
+    let (scrim_base, scrim_a, scrim_ov_a, sh_c, sh_sm, sh_md, sh_lg) = if is_dark {
+        (BLACK, 0.52, 0.42, 0.28, 0.18, 0.36, 0.50)
+    } else {
+        (n.fg, 0.22, 0.34, 0.06, 0.035, 0.095, 0.14)
+    };
     ThemeTokens {
         color_theme,
         bg_canvas: n.canvas,
@@ -481,24 +402,24 @@ pub(super) const fn build_dark_tokens(
         bg_subtle: n.subtle,
         bg_hover: n.hover,
         bg_row_alt: n.row_alt,
-        bg_sel: rgba(a.accent.r, a.accent.g, a.accent.b, a.sel_alpha),
-        bg_play: rgba(a.accent.r, a.accent.g, a.accent.b, a.play_alpha),
-        tab_active_bg: n.btn,
+        bg_sel: with_alpha(a.accent, a.sel_alpha),
+        bg_play: with_alpha(a.accent, a.play_alpha),
+        tab_active_bg: n.tab_active_bg,
         tab_active_border: n.tab_active_border,
         tab_hover_bg: n.tab_hover,
         border: n.border,
         card_border: n.card_border,
         border_strong: n.border_strong,
-        slider_thumb: n.fg,
-        slider_thumb_border: n.border_strong,
+        slider_thumb: n.slider_thumb,
+        slider_thumb_border: n.slider_thumb_border,
         input_border: n.input_border,
         switch_track: n.switch_track,
-        selection_bg: rgba(a.accent.r, a.accent.g, a.accent.b, a.selection_alpha),
+        selection_bg: with_alpha(a.accent, a.selection_alpha),
         fg: n.fg,
         fg_2: n.fg_2,
         fg_3: n.fg_3,
         accent: a.accent,
-        accent_soft: rgba(a.accent.r, a.accent.g, a.accent.b, a.soft_alpha),
+        accent_soft: with_alpha(a.accent, a.soft_alpha),
         accent_fg: a.accent_fg,
         accent_fill: a.fill,
         accent_fill_hover: a.fill_hover,
@@ -510,7 +431,7 @@ pub(super) const fn build_dark_tokens(
         warn_bg: s.warn_bg,
         err: s.err,
         err_bg: s.err_bg,
-        err_fg: n.card,
+        err_fg: if is_dark { n.card } else { WHITE },
         cue: s.cue,
         cue_bg: s.cue_bg,
         err_fill: s.err_fill,
@@ -530,31 +451,43 @@ pub(super) const fn build_dark_tokens(
         cue_fill_active: s.cue_fill_active,
         cue_fill_fg: WHITE,
         focus: a.accent,
-        sb_thumb: rgba(255, 255, 255, 0.20),
-        sb_thumb_hover: rgba(255, 255, 255, 0.34),
-        sb_thumb_active: rgba(255, 255, 255, 0.48),
+        sb_thumb: with_alpha(sb_base, sb_a0),
+        sb_thumb_hover: with_alpha(sb_base, sb_a1),
+        sb_thumb_active: with_alpha(sb_base, 0.48),
         sb_track: rgba(0, 0, 0, 0.0),
         send_disabled_bg: n.send_disabled_bg,
         send_disabled_fg: n.send_disabled_fg,
         surface_bubble: n.bubble,
-        surface_code: n.sidebar,
-        surface_field: n.subtle,
-        surface_inset: n.chrome,
+        surface_code: n.code,
+        surface_field: n.field,
+        surface_inset: n.inset,
         surface_sidebar: n.sidebar,
         surface_button: n.btn,
         surface_button_hover: n.btn_hover,
         surface_button_active: n.btn_active,
         surface_menu_hover: n.menu_hover,
-        scrim: rgba(0, 0, 0, 0.52),
-        scrim_overlay: rgba(0, 0, 0, 0.42),
-        ring_rim: rgba(255, 255, 255, 0.065),
-        ring_rim_elev: rgba(255, 255, 255, 0.10),
-        focus_halo: rgba(a.accent.r, a.accent.g, a.accent.b, 0.32),
-        shadow_contact: rgba(0, 0, 0, 0.28),
-        shadow_ambient_sm: rgba(0, 0, 0, 0.18),
-        shadow_ambient_md: rgba(0, 0, 0, 0.36),
-        shadow_ambient_lg: rgba(0, 0, 0, 0.50),
-        divider_subtle: rgba(255, 255, 255, 0.07),
+        scrim: with_alpha(scrim_base, scrim_a),
+        scrim_overlay: with_alpha(scrim_base, scrim_ov_a),
+        ring_rim: if is_dark {
+            rgba(255, 255, 255, 0.065)
+        } else {
+            rgba(0, 0, 0, 0.0)
+        },
+        ring_rim_elev: if is_dark {
+            rgba(255, 255, 255, 0.10)
+        } else {
+            rgba(0, 0, 0, 0.0)
+        },
+        focus_halo: with_alpha(a.accent, if is_dark { 0.32 } else { 0.24 }),
+        shadow_contact: with_alpha(scrim_base, sh_c),
+        shadow_ambient_sm: with_alpha(scrim_base, sh_sm),
+        shadow_ambient_md: with_alpha(scrim_base, sh_md),
+        shadow_ambient_lg: with_alpha(scrim_base, sh_lg),
+        divider_subtle: if is_dark {
+            rgba(255, 255, 255, 0.07)
+        } else {
+            with_alpha(n.fg, 0.08)
+        },
         brand_tile_bg: BRAND_TILE_BG,
         brand_tile_border: BRAND_TILE_BORDER,
         brand_tile_hub: BRAND_TILE_HUB,
@@ -588,10 +521,28 @@ pub(super) const fn build_dark_tokens(
             level_mid: s.classic_mid,
             level_warn: s.classic_warn,
             level_clip: s.classic_clip,
-            rms_marker: rgba(255, 255, 255, 0.88),
+            rms_marker: if is_dark {
+                rgba(255, 255, 255, 0.88)
+            } else {
+                with_alpha(n.fg, 0.80)
+            },
             peak_cap: s.classic_peak_cap,
             series: s.classic_series,
         },
         meter_dark_scope: METER_DARK_SCOPE,
     }
+}
+
+pub(super) const fn build_light_tokens(
+    color_theme: ColorThemeId,
+    spec: &ThemePaletteSpec,
+) -> ThemeTokens {
+    build_tokens(color_theme, spec.light_neutral, spec.light_accent, false)
+}
+
+pub(super) const fn build_dark_tokens(
+    color_theme: ColorThemeId,
+    spec: &ThemePaletteSpec,
+) -> ThemeTokens {
+    build_tokens(color_theme, spec.dark_neutral, spec.dark_accent, true)
 }

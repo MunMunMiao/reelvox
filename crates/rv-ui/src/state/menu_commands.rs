@@ -4,6 +4,101 @@ use rv_plugin_api::HostEvent;
 
 use super::*;
 
+enum MenuActionRoute {
+    Library,
+    Settings(SettingsTab),
+    Import(ImportDialogMode),
+    CommandCenter(CommandCenterMode),
+    PlaybackToggle,
+    PlaybackStop,
+    PlaybackPrev,
+    PlaybackNext,
+    PlaybackToggleMute,
+    PlaybackMode(PlaybackMode),
+    ViewToggleEditLayout,
+    ViewResetLayout,
+    HelpWelcomeWalkthrough,
+    Theme(ThemePreference),
+    Locale(rv_core::Locale),
+}
+
+fn classify_menu_action(action: rv_core::MenuAction) -> MenuActionRoute {
+    use MenuActionRoute as Route;
+    use rv_core::MenuAction::*;
+    match action {
+        WorklistNew
+        | WorklistRename
+        | WorklistDuplicate
+        | WorklistDelete
+        | WorklistRemoveSelected
+        | EditUndo
+        | ViewColumnReset
+        | ViewColumnToggleTitle
+        | ViewColumnToggleArtist
+        | ViewColumnToggleAlbum
+        | ViewColumnToggleAlbumArtist
+        | ViewColumnToggleGenre
+        | ViewColumnToggleTrackNo
+        | ViewColumnToggleDiscNo
+        | ViewColumnToggleYear
+        | ViewColumnToggleFormat
+        | ViewColumnToggleDuration
+        | ViewColumnToggleCover
+        | ViewColumnToggleSampleSpec
+        | ViewColumnToggleBitrate
+        | ViewColumnToggleSize
+        | ViewColumnTogglePath
+        | ViewColumnToggleAddedAt
+        | ViewFilterClear
+        | ViewFilterCoverAll
+        | ViewFilterCoverPresent
+        | ViewFilterCoverMissing
+        | ViewFilterFormatAll
+        | ViewFilterFormatFlac
+        | ViewFilterFormatMp3
+        | ViewFilterFormatM4a
+        | ViewFilterFormatAac
+        | ViewFilterFormatOpus
+        | ViewFilterFormatWav
+        | ViewFilterFormatOgg
+        | ViewFilterFormatAiff => Route::Library,
+        SettingsGeneral => Route::Settings(SettingsTab::General),
+        SettingsPlayback => Route::Settings(SettingsTab::Playback),
+        SettingsAbout => Route::Settings(SettingsTab::About),
+        ImportFolder => Route::Import(ImportDialogMode::Folder),
+        ImportFiles => Route::Import(ImportDialogMode::Files),
+        ImportCue => Route::Import(ImportDialogMode::Cue),
+        DialogCommandPalette => Route::CommandCenter(CommandCenterMode::Command),
+        LibraryFocusSearch => Route::CommandCenter(CommandCenterMode::Search),
+        PlaybackToggle => Route::PlaybackToggle,
+        PlaybackStop => Route::PlaybackStop,
+        PlaybackPrev => Route::PlaybackPrev,
+        PlaybackNext => Route::PlaybackNext,
+        PlaybackToggleMute => Route::PlaybackToggleMute,
+        PlaybackModeSequential => Route::PlaybackMode(PlaybackMode::Sequential),
+        PlaybackModeRepeatAll => Route::PlaybackMode(PlaybackMode::RepeatAll),
+        PlaybackModeRepeatOne => Route::PlaybackMode(PlaybackMode::RepeatOne),
+        PlaybackModeRandom => Route::PlaybackMode(PlaybackMode::Random),
+        PlaybackModeShuffle => Route::PlaybackMode(PlaybackMode::Shuffle),
+        ViewToggleEditLayout => Route::ViewToggleEditLayout,
+        ViewResetLayout => Route::ViewResetLayout,
+        HelpWelcomeWalkthrough => Route::HelpWelcomeWalkthrough,
+        ViewThemeSystem => Route::Theme(ThemePreference::System),
+        ViewThemeLight => Route::Theme(ThemePreference::Light),
+        ViewThemeDark => Route::Theme(ThemePreference::Dark),
+        ViewLocaleEnUS => Route::Locale(rv_core::Locale::EnUs),
+        ViewLocaleZhHans => Route::Locale(rv_core::Locale::ZhHans),
+        ViewLocaleZhHantHK => Route::Locale(rv_core::Locale::ZhHantHk),
+        ViewLocaleZhHantTW => Route::Locale(rv_core::Locale::ZhHantTw),
+        ViewLocaleJa => Route::Locale(rv_core::Locale::Ja),
+        ViewLocaleKo => Route::Locale(rv_core::Locale::Ko),
+        ViewLocaleAr => Route::Locale(rv_core::Locale::Ar),
+        ViewLocaleEs => Route::Locale(rv_core::Locale::Es),
+        ViewLocaleFr => Route::Locale(rv_core::Locale::Fr),
+        ViewLocaleRu => Route::Locale(rv_core::Locale::Ru),
+    }
+}
+
 impl WorkbenchState {
     /// Menu template inputs for the current workbench route, canvas, and settings.
     pub fn menu_state(&self) -> ApplicationMenuState<'_> {
@@ -22,73 +117,17 @@ impl WorkbenchState {
 
     /// Whether `action` is permitted in the active shell/canvas state.
     pub fn is_menu_action_enabled(&self, action: rv_core::MenuAction) -> bool {
-        use rv_core::MenuAction::*;
+        let route = classify_menu_action(action);
         if self.is_welcome_active() {
             return matches!(
-                action,
-                SettingsGeneral
-                    | SettingsPlayback
-                    | SettingsAbout
-                    | ViewThemeSystem
-                    | ViewThemeLight
-                    | ViewThemeDark
-                    | ViewLocaleEnUS
-                    | ViewLocaleZhHans
-                    | ViewLocaleZhHantHK
-                    | ViewLocaleZhHantTW
-                    | ViewLocaleJa
-                    | ViewLocaleKo
-                    | ViewLocaleAr
-                    | ViewLocaleEs
-                    | ViewLocaleFr
-                    | ViewLocaleRu
-                    | HelpWelcomeWalkthrough
+                route,
+                MenuActionRoute::Settings(_)
+                    | MenuActionRoute::Theme(_)
+                    | MenuActionRoute::Locale(_)
+                    | MenuActionRoute::HelpWelcomeWalkthrough
             );
         }
-        if !self.is_entry_mounted("library")
-            && matches!(
-                action,
-                WorklistNew
-                    | WorklistRename
-                    | WorklistDuplicate
-                    | WorklistDelete
-                    | WorklistRemoveSelected
-                    | EditUndo
-                    | ViewColumnReset
-                    | ViewColumnToggleTitle
-                    | ViewColumnToggleArtist
-                    | ViewColumnToggleAlbum
-                    | ViewColumnToggleAlbumArtist
-                    | ViewColumnToggleGenre
-                    | ViewColumnToggleTrackNo
-                    | ViewColumnToggleDiscNo
-                    | ViewColumnToggleYear
-                    | ViewColumnToggleFormat
-                    | ViewColumnToggleDuration
-                    | ViewColumnToggleCover
-                    | ViewColumnToggleSampleSpec
-                    | ViewColumnToggleBitrate
-                    | ViewColumnToggleSize
-                    | ViewColumnTogglePath
-                    | ViewColumnToggleAddedAt
-                    | ViewFilterClear
-                    | ViewFilterCoverAll
-                    | ViewFilterCoverPresent
-                    | ViewFilterCoverMissing
-                    | ViewFilterFormatAll
-                    | ViewFilterFormatFlac
-                    | ViewFilterFormatMp3
-                    | ViewFilterFormatM4a
-                    | ViewFilterFormatAac
-                    | ViewFilterFormatOpus
-                    | ViewFilterFormatWav
-                    | ViewFilterFormatOgg
-                    | ViewFilterFormatAiff
-            )
-        {
-            return false;
-        }
-        true
+        self.is_entry_mounted("library") || !matches!(route, MenuActionRoute::Library)
     }
 
     /// Apply a menu action.
@@ -96,80 +135,24 @@ impl WorkbenchState {
         if self.quit_guard_request_id.is_some() || !self.is_menu_action_enabled(action) {
             return;
         }
-        use rv_core::MenuAction::*;
-        match action {
-            SettingsGeneral => self.open_settings(SettingsTab::General, cx),
-            SettingsPlayback => self.open_settings(SettingsTab::Playback, cx),
-            SettingsAbout => self.open_settings(SettingsTab::About, cx),
-            ImportFolder => self.open_import_dialog(ImportDialogMode::Folder, cx),
-            ImportFiles => self.open_import_dialog(ImportDialogMode::Files, cx),
-            ImportCue => self.open_import_dialog(ImportDialogMode::Cue, cx),
-            WorklistNew
-            | WorklistRename
-            | WorklistDuplicate
-            | WorklistDelete
-            | WorklistRemoveSelected
-            | EditUndo
-            | ViewColumnReset
-            | ViewColumnToggleTitle
-            | ViewColumnToggleArtist
-            | ViewColumnToggleAlbum
-            | ViewColumnToggleAlbumArtist
-            | ViewColumnToggleGenre
-            | ViewColumnToggleTrackNo
-            | ViewColumnToggleDiscNo
-            | ViewColumnToggleYear
-            | ViewColumnToggleFormat
-            | ViewColumnToggleDuration
-            | ViewColumnToggleCover
-            | ViewColumnToggleSampleSpec
-            | ViewColumnToggleBitrate
-            | ViewColumnToggleSize
-            | ViewColumnTogglePath
-            | ViewColumnToggleAddedAt
-            | ViewFilterClear
-            | ViewFilterCoverAll
-            | ViewFilterCoverPresent
-            | ViewFilterCoverMissing
-            | ViewFilterFormatAll
-            | ViewFilterFormatFlac
-            | ViewFilterFormatMp3
-            | ViewFilterFormatM4a
-            | ViewFilterFormatAac
-            | ViewFilterFormatOpus
-            | ViewFilterFormatWav
-            | ViewFilterFormatOgg
-            | ViewFilterFormatAiff => {
-                self.plugin_services.emit(HostEvent::MenuAction(action), cx);
+        match classify_menu_action(action) {
+            MenuActionRoute::Library => {
+                self.plugin_services.emit(HostEvent::MenuAction(action), cx)
             }
-            DialogCommandPalette => self.open_command_center(CommandCenterMode::Command, cx),
-            LibraryFocusSearch => self.open_command_center(CommandCenterMode::Search, cx),
-            PlaybackToggle => self.toggle_play_pause(cx),
-            PlaybackStop => self.stop_playback(cx),
-            PlaybackPrev => self.play_previous(cx),
-            PlaybackNext => self.play_next(cx),
-            PlaybackToggleMute => self.toggle_mute(cx),
-            PlaybackModeSequential => self.set_playback_mode(PlaybackMode::Sequential, cx),
-            PlaybackModeRepeatAll => self.set_playback_mode(PlaybackMode::RepeatAll, cx),
-            PlaybackModeRepeatOne => self.set_playback_mode(PlaybackMode::RepeatOne, cx),
-            PlaybackModeRandom => self.set_playback_mode(PlaybackMode::Random, cx),
-            PlaybackModeShuffle => self.set_playback_mode(PlaybackMode::Shuffle, cx),
-            ViewToggleEditLayout => self.toggle_edit_layout(cx),
-            ViewResetLayout => self.reset_workspace_layout(cx),
-            HelpWelcomeWalkthrough => self.open_welcome_walkthrough(cx),
-            ViewThemeSystem => self.set_theme(ThemePreference::System, cx),
-            ViewThemeLight => self.set_theme(ThemePreference::Light, cx),
-            ViewThemeDark => self.set_theme(ThemePreference::Dark, cx),
-            ViewLocaleEnUS => self.set_locale(rv_core::Locale::EnUs, cx),
-            ViewLocaleZhHans => self.set_locale(rv_core::Locale::ZhHans, cx),
-            ViewLocaleZhHantHK => self.set_locale(rv_core::Locale::ZhHantHk, cx),
-            ViewLocaleZhHantTW => self.set_locale(rv_core::Locale::ZhHantTw, cx),
-            ViewLocaleJa => self.set_locale(rv_core::Locale::Ja, cx),
-            ViewLocaleKo => self.set_locale(rv_core::Locale::Ko, cx),
-            ViewLocaleAr => self.set_locale(rv_core::Locale::Ar, cx),
-            ViewLocaleEs => self.set_locale(rv_core::Locale::Es, cx),
-            ViewLocaleFr => self.set_locale(rv_core::Locale::Fr, cx),
-            ViewLocaleRu => self.set_locale(rv_core::Locale::Ru, cx),
+            MenuActionRoute::Settings(tab) => self.open_settings(tab, cx),
+            MenuActionRoute::Import(mode) => self.open_import_dialog(mode, cx),
+            MenuActionRoute::CommandCenter(mode) => self.open_command_center(mode, cx),
+            MenuActionRoute::PlaybackToggle => self.toggle_play_pause(cx),
+            MenuActionRoute::PlaybackStop => self.stop_playback(cx),
+            MenuActionRoute::PlaybackPrev => self.play_previous(cx),
+            MenuActionRoute::PlaybackNext => self.play_next(cx),
+            MenuActionRoute::PlaybackToggleMute => self.toggle_mute(cx),
+            MenuActionRoute::PlaybackMode(mode) => self.set_playback_mode(mode, cx),
+            MenuActionRoute::ViewToggleEditLayout => self.toggle_edit_layout(cx),
+            MenuActionRoute::ViewResetLayout => self.reset_workspace_layout(cx),
+            MenuActionRoute::HelpWelcomeWalkthrough => self.open_welcome_walkthrough(cx),
+            MenuActionRoute::Theme(pref) => self.set_theme(pref, cx),
+            MenuActionRoute::Locale(locale) => self.set_locale(locale, cx),
         }
     }
 

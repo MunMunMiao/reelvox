@@ -91,16 +91,32 @@ pub(crate) use rv_core::dedup_ids;
 
 /// A JSON array of `ids` for `json_each(?)`, which binds any number of ids as one parameter.
 pub(crate) fn json_id_array(ids: &[i64]) -> String {
-    let mut out = String::with_capacity(ids.len() * 8 + 2);
-    out.push('[');
-    for (index, id) in ids.iter().enumerate() {
-        if index > 0 {
-            out.push(',');
+    let mut buf: Vec<u8> = Vec::with_capacity(ids.len() * 7 + 2);
+    buf.push(b'[');
+    let mut tmp = [0_u8; 21];
+    for (idx, &id) in ids.iter().enumerate() {
+        if idx > 0 {
+            buf.push(b',');
         }
-        out.push_str(&id.to_string());
+        let negative = id < 0;
+        let mut mag = id.unsigned_abs();
+        let mut pos = tmp.len();
+        loop {
+            pos -= 1;
+            tmp[pos] = b'0' + (mag % 10) as u8;
+            mag /= 10;
+            if mag == 0 {
+                break;
+            }
+        }
+        if negative {
+            pos -= 1;
+            tmp[pos] = b'-';
+        }
+        buf.extend_from_slice(&tmp[pos..]);
     }
-    out.push(']');
-    out
+    buf.push(b']');
+    String::from_utf8(buf).expect("ASCII decimal JSON array")
 }
 
 pub(crate) fn worklist_track_ids_on_conn(

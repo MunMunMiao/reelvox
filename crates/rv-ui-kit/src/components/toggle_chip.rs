@@ -33,18 +33,11 @@ impl MonoToggleChip {
         self.active = selected;
         self
     }
-    pub fn size(mut self, size: MonoButtonSize) -> Self {
-        self.button = self.button.size(size);
-        self
-    }
-    pub fn icon(mut self, icon: IconName) -> Self {
-        self.button = self.button.icon(icon);
-        self
-    }
-    pub fn a11y_label(mut self, label: impl Into<SharedString>) -> Self {
-        self.button = self.button.a11y_label(label);
-        self
-    }
+    delegate_inner!(button;
+        size(size: MonoButtonSize);
+        icon(icon: IconName);
+        into a11y_label(label: SharedString);
+    );
     pub fn on_press(mut self, handler: impl Fn(&mut Window, &mut App) + 'static) -> Self {
         self.button = self.button.on_press(handler);
         self

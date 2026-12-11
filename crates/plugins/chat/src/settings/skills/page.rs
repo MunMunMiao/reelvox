@@ -16,11 +16,7 @@ pub struct SkillsPage {
     _inputs: [Subscription; 2],
 }
 
-impl std::fmt::Debug for SkillsPage {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.debug_struct("SkillsPage").finish_non_exhaustive()
-    }
-}
+debug_non_exhaustive!(SkillsPage);
 
 impl SkillsPage {
     pub(in crate::settings) fn new(
@@ -102,7 +98,7 @@ impl SettingsPageView for SkillsPage {
             self.skills.clear_error();
             self.skills.remove_armed = false;
             for input in [&self.skills.search, &self.skills.install_path] {
-                input.update(cx, |input, cx| input.set_value("", window, cx));
+                set_input_text(input, "", window, cx);
             }
         }
         cx.notify();

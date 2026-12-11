@@ -66,14 +66,7 @@ pub struct Disclosure {
     on_toggle: Option<ToggleHandler>,
 }
 
-impl std::fmt::Debug for Disclosure {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("Disclosure")
-            .field("id", &self.id)
-            .finish_non_exhaustive()
-    }
-}
+impl_debug_non_exhaustive!(Disclosure, id);
 
 impl Disclosure {
     pub fn new(
@@ -100,19 +93,18 @@ impl Disclosure {
         }
     }
 
-    pub fn open(mut self, open: bool) -> Self {
-        self.open = open;
-        self
-    }
-
-    pub fn disabled(mut self, disabled: bool) -> Self {
-        self.disabled = disabled;
-        self
-    }
-
-    pub fn chevron(mut self, chevron: DisclosureChevron) -> Self {
-        self.chevron = chevron;
-        self
+    builder_setters! {
+        open: bool;
+        disabled: bool;
+        chevron: DisclosureChevron;
+        opt_into aria_label: SharedString;
+        opt_into aria_description: SharedString;
+        /// Custom trigger body placed beside the directional chevron.
+        opt_el trigger_content;
+        /// Collapsible body rendered when `open` is `true`.
+        opt_el content;
+        /// Invoked with the requested next `open` state (`!self.open`).
+        opt_rc on_toggle: (bool, &mut Window, &mut App);
     }
 
     pub fn label(mut self, label: impl Into<SharedString>) -> Self {
@@ -124,31 +116,9 @@ impl Disclosure {
         self
     }
 
-    pub fn aria_label(mut self, label: impl Into<SharedString>) -> Self {
-        self.aria_label = Some(label.into());
-        self
-    }
-
-    pub fn aria_description(mut self, description: impl Into<SharedString>) -> Self {
-        self.aria_description = Some(description.into());
-        self
-    }
-
-    /// Custom trigger body placed beside the directional chevron.
-    pub fn trigger_content(mut self, content: impl IntoElement) -> Self {
-        self.trigger_content = Some(content.into_any_element());
-        self
-    }
-
     /// Refines styles on the trigger button itself.
     pub fn trigger_style(mut self, style: StyleRefinement) -> Self {
         self.trigger_style.refine(&style);
-        self
-    }
-
-    /// Collapsible body rendered when `open` is `true`.
-    pub fn content(mut self, content: impl IntoElement) -> Self {
-        self.content = Some(content.into_any_element());
         self
     }
 
@@ -161,19 +131,9 @@ impl Disclosure {
         self.content_fn = Some(Box::new(f));
         self
     }
-
-    /// Invoked with the requested next `open` state (`!self.open`).
-    pub fn on_toggle(mut self, on_toggle: impl Fn(bool, &mut Window, &mut App) + 'static) -> Self {
-        self.on_toggle = Some(Rc::new(on_toggle));
-        self
-    }
 }
 
-impl Styled for Disclosure {
-    fn style(&mut self) -> &mut StyleRefinement {
-        &mut self.style
-    }
-}
+impl_styled!(Disclosure);
 
 impl RenderOnce for Disclosure {
     fn render(mut self, window: &mut Window, cx: &mut App) -> impl IntoElement {
@@ -278,6 +238,11 @@ impl RenderOnce for Disclosure {
             .flex_col()
             .child(trigger);
 
+        let build_body = |window: &mut Window, cx: &mut App| {
+            content
+                .or_else(|| content_fn.map(|build| build(window, cx)))
+                .unwrap_or_else(|| div().into_any_element())
+        };
         if !cx.reduce_motion() {
             let sample = crate::motion::sample_presence(
                 (id.clone(), "reveal"),
@@ -288,18 +253,12 @@ impl RenderOnce for Disclosure {
                 cx,
             );
             if sample.should_render() {
-                let child = content
-                    .or_else(|| content_fn.map(|build| build(window, cx)))
-                    .unwrap_or_else(|| div().into_any_element());
                 collapsible = collapsible
-                    .content(child)
+                    .content(build_body(window, cx))
                     .reveal((id.clone(), "motion-reveal"), sample.progress);
             }
         } else if open {
-            let child = content
-                .or_else(|| content_fn.map(|build| build(window, cx)))
-                .unwrap_or_else(|| div().into_any_element());
-            collapsible = collapsible.content(child);
+            collapsible = collapsible.content(build_body(window, cx));
         }
 
         div()

@@ -9,8 +9,7 @@ use std::time::{Duration, Instant};
 
 use reqwest::header::{HeaderMap, HeaderValue};
 use rv_core::{
-    CreateProviderInput, ProviderKind, ProviderSummary, ProviderTestResult, RpcErrorCode,
-    UpdateProviderInput,
+    CreateProviderInput, ProviderKind, ProviderSummary, ProviderTestResult, UpdateProviderInput,
 };
 use rv_db::{LibraryDatabase, OptionalExtension};
 use rv_secrets::SecretStore;
@@ -21,6 +20,7 @@ use crate::error::{ServiceError, ServiceResult};
 use crate::url_policy::{UrlProblem, provider_base_url_problem};
 
 const SECRET_NAMESPACE: &str = "provider";
+const PROVIDER_SELECT: &str = r#"SELECT "id", "kind", "name", "base_url", "default_model", "visible_models", "options", "enabled", "is_default", "created_at" FROM "providers""#;
 
 macro_rules! map_provider_row {
     ($row:expr) => {{
@@ -87,26 +87,23 @@ impl ProvidersRepository {
     }
 
     pub fn list_providers(&self) -> ServiceResult<Vec<ProviderSummary>> {
-        let keyed = self.secrets.list_keys(SECRET_NAMESPACE)?;
-        let keyed: BTreeSet<String> = keyed.into_iter().collect();
+        let keyed: BTreeSet<String> = self
+            .secrets
+            .list_keys(SECRET_NAMESPACE)?
+            .into_iter()
+            .collect();
         let rows = self.db.with_conn(|conn| {
-            let mut stmt = conn.prepare_cached(
-                r#"SELECT "id", "kind", "name", "base_url", "default_model", "visible_models",
-                          "options", "enabled", "is_default", "created_at"
-                   FROM "providers" ORDER BY "id" ASC"#,
-            )?;
-            let rows = stmt
-                .query_map([], |row| map_provider_row!(row))
-                .map_err(rv_db::DatabaseError::from)?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(rv_db::DatabaseError::from)?;
-            Ok(rows)
+            let mut stmt =
+                conn.prepare_cached(&format!(r#"{PROVIDER_SELECT} ORDER BY "id" ASC"#))?;
+            Ok(stmt
+                .query_map([], |row| map_provider_row!(row))?
+                .collect::<Result<Vec<_>, _>>()?)
         })?;
         Ok(rows
             .into_iter()
             .map(|row| {
-                let id = row.id.to_string();
-                row.into_summary(keyed.contains(&id))
+                let has_key = keyed.contains(&row.id.to_string());
+                row.into_summary(has_key)
             })
             .collect())
     }
@@ -138,16 +135,14 @@ impl ProvidersRepository {
         let name = input.name.trim().to_owned();
         let model = input.default_model.trim().to_owned();
         if name.is_empty() || model.is_empty() {
-            return Err(ServiceError::new(
-                RpcErrorCode::InvalidArgument,
+            return Err(ServiceError::invalid_arg(
                 "Provider name and default model must be non-empty",
             ));
         }
         if self.name_taken(&name, None)? {
-            return Err(ServiceError::new(
-                RpcErrorCode::AlreadyExists,
-                format!("Provider \"{name}\" already exists"),
-            ));
+            return Err(ServiceError::already_exists(format!(
+                "Provider \"{name}\" already exists"
+            )));
         }
         let options = input.options.clone().unwrap_or_default();
         let allow_insecure =
@@ -158,9 +153,9 @@ impl ProvidersRepository {
             allow_insecure,
         )?;
         let count = self.db.with_conn(|conn| {
-            conn.prepare_cached(r#"SELECT COUNT("id") FROM "providers""#)?
-                .query_row([], |row| row.get::<_, i64>(0))
-                .map_err(rv_db::DatabaseError::from)
+            Ok(conn
+                .prepare_cached(r#"SELECT COUNT("id") FROM "providers""#)?
+                .query_row([], |row| row.get::<_, i64>(0))?)
         })?;
         let should_default = input.is_default == Some(true) || count == 0;
         let enabled = input.enabled.unwrap_or(true);
@@ -172,8 +167,7 @@ impl ProvidersRepository {
         if should_default {
             self.db.with_conn(|conn| {
                 conn.prepare_cached(r#"UPDATE "providers" SET "is_default" = 0"#)?
-                    .execute([])
-                    .map_err(rv_db::DatabaseError::from)?;
+                    .execute([])?;
                 Ok(())
             })?;
         }
@@ -193,8 +187,7 @@ impl ProvidersRepository {
                 i64::from(enabled),
                 i64::from(should_default),
                 &now,
-            ))
-            .map_err(rv_db::DatabaseError::from)?;
+            ))?;
             Ok(conn.last_insert_rowid())
         })?;
         if let Some(trimmed) = input
@@ -208,8 +201,7 @@ impl ProvidersRepository {
         {
             let _ = self.db.with_conn(|conn| {
                 conn.prepare_cached(r#"DELETE FROM "providers" WHERE "id" = ?1"#)?
-                    .execute([id])
-                    .map_err(rv_db::DatabaseError::from)?;
+                    .execute([id])?;
                 Ok(())
             });
             return Err(error.into());
@@ -232,16 +224,14 @@ impl ProvidersRepository {
             .unwrap_or(current.default_model.as_str())
             .to_owned();
         if next_name.is_empty() || next_model.is_empty() {
-            return Err(ServiceError::new(
-                RpcErrorCode::InvalidArgument,
+            return Err(ServiceError::invalid_arg(
                 "Provider name and default model must be non-empty",
             ));
         }
         if next_name != current.name && self.name_taken(&next_name, Some(input.id))? {
-            return Err(ServiceError::new(
-                RpcErrorCode::AlreadyExists,
-                format!("Provider \"{next_name}\" already exists"),
-            ));
+            return Err(ServiceError::already_exists(format!(
+                "Provider \"{next_name}\" already exists"
+            )));
         }
         let next_options = input.options.clone().unwrap_or(current.options.clone());
         let allow_insecure = next_options
@@ -277,8 +267,7 @@ impl ProvidersRepository {
                 serde_json::to_string(&visible).unwrap_or_else(|_| "[]".to_owned()),
                 i64::from(enabled),
                 input.id,
-            ))
-            .map_err(rv_db::DatabaseError::from)?;
+            ))?;
             Ok(())
         })?;
         self.get_provider(input.id)
@@ -287,21 +276,16 @@ impl ProvidersRepository {
     pub fn set_default_provider(&self, id: i64) -> ServiceResult<ProviderSummary> {
         let target = self.get_provider(id)?;
         if !target.enabled {
-            return Err(ServiceError::new(
-                RpcErrorCode::Conflict,
-                format!(
-                    "Disabled provider \"{}\" cannot be set as default",
-                    target.name
-                ),
-            ));
+            return Err(ServiceError::conflict(format!(
+                "Disabled provider \"{}\" cannot be set as default",
+                target.name
+            )));
         }
         self.db.with_conn(|conn| {
             conn.prepare_cached(r#"UPDATE "providers" SET "is_default" = 0"#)?
-                .execute([])
-                .map_err(rv_db::DatabaseError::from)?;
+                .execute([])?;
             conn.prepare_cached(r#"UPDATE "providers" SET "is_default" = 1 WHERE "id" = ?1"#)?
-                .execute([id])
-                .map_err(rv_db::DatabaseError::from)?;
+                .execute([id])?;
             Ok(())
         })?;
         self.get_provider(id)
@@ -311,31 +295,25 @@ impl ProvidersRepository {
         let target = self.get_provider(id)?;
         self.db.with_conn(|conn| {
             conn.prepare_cached(r#"DELETE FROM "providers" WHERE "id" = ?1"#)?
-                .execute([id])
-                .map_err(rv_db::DatabaseError::from)?;
+                .execute([id])?;
             Ok(())
         })?;
         self.secrets
             .delete_secret(SECRET_NAMESPACE, &id.to_string())?;
         if target.is_default {
-            let next = self.db.with_conn(|conn| {
-                conn.prepare_cached(
-                    r#"SELECT "id" FROM "providers" WHERE "enabled" = 1 ORDER BY "id" ASC LIMIT 1"#,
-                )?
-                .query_row([], |row| row.get::<_, i64>(0))
-                .optional()
-                .map_err(rv_db::DatabaseError::from)
-            })?;
-            if let Some(next_id) = next {
-                self.db.with_conn(|conn| {
-                    conn.prepare_cached(
-                        r#"UPDATE "providers" SET "is_default" = 1 WHERE "id" = ?1"#,
+            self.db.with_conn(|conn| {
+                let next = conn
+                    .prepare_cached(
+                        r#"SELECT "id" FROM "providers" WHERE "enabled" = 1 ORDER BY "id" ASC LIMIT 1"#,
                     )?
-                    .execute([next_id])
-                    .map_err(rv_db::DatabaseError::from)?;
-                    Ok(())
-                })?;
-            }
+                    .query_row([], |row| row.get::<_, i64>(0))
+                    .optional()?;
+                if let Some(next_id) = next {
+                    conn.prepare_cached(r#"UPDATE "providers" SET "is_default" = 1 WHERE "id" = ?1"#)?
+                        .execute([next_id])?;
+                }
+                Ok(())
+            })?;
         }
         Ok(())
     }
@@ -344,10 +322,7 @@ impl ProvidersRepository {
         self.get_provider(id)?;
         let trimmed = api_key.trim();
         if trimmed.is_empty() {
-            return Err(ServiceError::new(
-                RpcErrorCode::InvalidArgument,
-                "API key must be non-empty",
-            ));
+            return Err(ServiceError::invalid_arg("API key must be non-empty"));
         }
         self.secrets
             .set_secret(SECRET_NAMESPACE, &id.to_string(), trimmed)?;
@@ -426,21 +401,12 @@ impl ProvidersRepository {
 
     fn fetch_row(&self, id: i64) -> ServiceResult<ProviderRow> {
         let row = self.db.with_conn(|conn| {
-            let mut stmt = conn.prepare_cached(
-                r#"SELECT "id", "kind", "name", "base_url", "default_model", "visible_models",
-                          "options", "enabled", "is_default", "created_at"
-                   FROM "providers" WHERE "id" = ?1"#,
-            )?;
-            stmt.query_row([id], |row| map_provider_row!(row))
-                .optional()
-                .map_err(rv_db::DatabaseError::from)
+            Ok(conn
+                .prepare_cached(&format!(r#"{PROVIDER_SELECT} WHERE "id" = ?1"#))?
+                .query_row([id], |row| map_provider_row!(row))
+                .optional()?)
         })?;
-        row.ok_or_else(|| {
-            ServiceError::new(
-                RpcErrorCode::NotFound,
-                format!("Provider {id} was not found"),
-            )
-        })
+        row.ok_or_else(|| ServiceError::not_found(format!("Provider {id} was not found")))
     }
 
     fn name_taken(&self, name: &str, exclude: Option<i64>) -> ServiceResult<bool> {
@@ -520,18 +486,19 @@ pub fn validate_provider_base_url(
     allow_insecure_http: bool,
 ) -> ServiceResult<String> {
     let trimmed = raw_base_url.trim().trim_end_matches('/').to_owned();
-    let invalid = |message: String| ServiceError::new(RpcErrorCode::InvalidArgument, message);
     match provider_base_url_problem(kind, raw_base_url, allow_insecure_http) {
-        Some(UrlProblem::Required) => Err(invalid(
-            "OpenAI-compatible providers require a base URL".to_owned(),
+        Some(UrlProblem::Required) => Err(ServiceError::invalid_arg(
+            "OpenAI-compatible providers require a base URL",
         )),
-        Some(UrlProblem::Invalid) => Err(invalid(format!("Invalid provider base URL: {trimmed}"))),
+        Some(UrlProblem::Invalid) => Err(ServiceError::invalid_arg(format!(
+            "Invalid provider base URL: {trimmed}"
+        ))),
         Some(UrlProblem::Insecure) => {
             let host = Url::parse(&trimmed)
                 .ok()
                 .and_then(|parsed| parsed.host_str().map(str::to_owned))
                 .unwrap_or_default();
-            Err(invalid(format!(
+            Err(ServiceError::invalid_arg(format!(
                 "Insecure HTTP base URL rejected for non-loopback host \"{host}\""
             )))
         }
@@ -545,78 +512,65 @@ pub fn validate_provider_base_url(
 }
 
 pub fn build_models_probe_request(provider: &ProviderSummary, api_key: &str) -> ProbeRequest {
-    let configured = provider.base_url.trim().trim_end_matches('/').to_owned();
-    if provider.kind == ProviderKind::Anthropic {
-        let base = if configured.is_empty() {
-            "https://api.anthropic.com".to_owned()
+    let configured = provider.base_url.trim().trim_end_matches('/');
+    let base = |default: &str| {
+        if configured.is_empty() {
+            default.to_owned()
         } else {
-            configured
-        };
-        let url = if base.ends_with("/models") {
-            base
-        } else if base.ends_with("/v1") {
-            format!("{base}/models")
-        } else {
-            format!("{base}/v1/models")
-        };
-        return ProbeRequest {
-            url,
-            headers: vec![
-                ("x-api-key".to_owned(), api_key.to_owned()),
-                ("anthropic-version".to_owned(), "2023-06-01".to_owned()),
-            ],
-        };
-    }
-    if provider.kind == ProviderKind::Gemini {
-        let base = if configured.is_empty() {
-            "https://generativelanguage.googleapis.com".to_owned()
-        } else {
-            configured
-        };
-        let url = if base.ends_with("/models") {
-            base
-        } else if base.ends_with("/v1beta") || base.ends_with("/v1") {
-            format!("{base}/models")
-        } else {
-            format!("{base}/v1beta/models")
-        };
-        return ProbeRequest {
-            url,
-            headers: vec![("x-goog-api-key".to_owned(), api_key.to_owned())],
-        };
-    }
-    if provider.kind == ProviderKind::Ollama {
-        let base = if configured.is_empty() {
-            "http://127.0.0.1:11434".to_owned()
-        } else {
-            configured
-        };
-        let url = if base.ends_with("/api/tags") {
-            base
-        } else if base.ends_with("/api") {
-            format!("{base}/tags")
-        } else {
-            format!("{base}/api/tags")
-        };
-        return ProbeRequest {
-            url,
-            headers: bearer_headers(api_key),
-        };
-    }
-    let base = if configured.is_empty() {
-        "https://api.openai.com/v1".to_owned()
-    } else {
-        configured
+            configured.to_owned()
+        }
     };
-    let url = if base.ends_with("/models") {
-        base
-    } else {
-        format!("{base}/models")
+    let (url, headers) = match provider.kind {
+        ProviderKind::Anthropic => {
+            let b = base("https://api.anthropic.com");
+            let u = if b.ends_with("/models") {
+                b
+            } else if b.ends_with("/v1") {
+                format!("{b}/models")
+            } else {
+                format!("{b}/v1/models")
+            };
+            (
+                u,
+                vec![
+                    ("x-api-key".to_owned(), api_key.to_owned()),
+                    ("anthropic-version".to_owned(), "2023-06-01".to_owned()),
+                ],
+            )
+        }
+        ProviderKind::Gemini => {
+            let b = base("https://generativelanguage.googleapis.com");
+            let u = if b.ends_with("/models") {
+                b
+            } else if b.ends_with("/v1beta") || b.ends_with("/v1") {
+                format!("{b}/models")
+            } else {
+                format!("{b}/v1beta/models")
+            };
+            (u, vec![("x-goog-api-key".to_owned(), api_key.to_owned())])
+        }
+        ProviderKind::Ollama => {
+            let b = base("http://127.0.0.1:11434");
+            let u = if b.ends_with("/api/tags") {
+                b
+            } else if b.ends_with("/api") {
+                format!("{b}/tags")
+            } else {
+                format!("{b}/api/tags")
+            };
+            (u, bearer_headers(api_key))
+        }
+        ProviderKind::Openai | ProviderKind::OpenaiCompatible => {
+            let b = base("https://api.openai.com/v1");
+            let u = if b.ends_with("/models") {
+                b
+            } else {
+                format!("{b}/models")
+            };
+            (u, bearer_headers(api_key))
+        }
     };
-    ProbeRequest {
-        url,
-        headers: bearer_headers(api_key),
-    }
+    ProbeRequest { url, headers }
 }
 
 fn bearer_headers(api_key: &str) -> Vec<(String, String)> {
@@ -687,42 +641,31 @@ fn parse_model_ids(body: &str, default_model: &str) -> Vec<String> {
 
 fn classify_http_status(status: u16, body: &str, provider_name: &str) -> ServiceError {
     let snippet = rv_secrets::redact_sensitive_text(&body.chars().take(240).collect::<String>());
-    if status == 401 || status == 403 {
-        return ServiceError::new(
-            RpcErrorCode::AuthFailed,
-            format!("Authentication failed for \"{provider_name}\" ({status}): {snippet}"),
-        );
+    match status {
+        401 | 403 => ServiceError::auth_failed(format!(
+            "Authentication failed for \"{provider_name}\" ({status}): {snippet}"
+        )),
+        429 => ServiceError::rate_limited(format!(
+            "Rate limited by \"{provider_name}\" (429): {snippet}"
+        )),
+        500.. => ServiceError::provider_error(format!(
+            "Provider \"{provider_name}\" returned {status}: {snippet}"
+        )),
+        _ => ServiceError::provider_error(format!(
+            "Provider \"{provider_name}\" failed with status {status}: {snippet}"
+        )),
     }
-    if status == 429 {
-        return ServiceError::new(
-            RpcErrorCode::RateLimited,
-            format!("Rate limited by \"{provider_name}\" (429): {snippet}"),
-        );
-    }
-    if status >= 500 {
-        return ServiceError::new(
-            RpcErrorCode::ProviderError,
-            format!("Provider \"{provider_name}\" returned {status}: {snippet}"),
-        );
-    }
-    ServiceError::new(
-        RpcErrorCode::ProviderError,
-        format!("Provider \"{provider_name}\" failed with status {status}: {snippet}"),
-    )
 }
 
 fn classify_transport_error(error: &reqwest::Error, provider_name: &str) -> ServiceError {
-    let message = rv_secrets::redact_sensitive_text(&error.to_string());
     if error.is_timeout() {
-        return ServiceError::new(
-            RpcErrorCode::Timeout,
-            format!("Timed out connecting to \"{provider_name}\""),
-        );
+        ServiceError::timeout(format!("Timed out connecting to \"{provider_name}\""))
+    } else {
+        ServiceError::network_error(format!(
+            "Network error connecting to \"{provider_name}\": {}",
+            rv_secrets::redact_sensitive_text(&error.to_string())
+        ))
     }
-    ServiceError::new(
-        RpcErrorCode::NetworkError,
-        format!("Network error connecting to \"{provider_name}\": {message}"),
-    )
 }
 
 pub(crate) fn compat_api(options: &BTreeMap<String, Value>) -> &'static str {

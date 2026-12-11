@@ -67,14 +67,9 @@ impl StatusBadge {
         }
     }
 
-    pub fn dot(mut self, dot: bool) -> Self {
-        self.dot = dot;
-        self
-    }
-
-    pub fn mono(mut self, mono: bool) -> Self {
-        self.mono = mono;
-        self
+    builder_setters! {
+        dot: bool;
+        mono: bool;
     }
 }
 
@@ -142,14 +137,7 @@ pub struct MonoTagChip {
     style: StyleRefinement,
 }
 
-impl std::fmt::Debug for MonoTagChip {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("MonoTagChip")
-            .field("id", &self.id)
-            .finish_non_exhaustive()
-    }
-}
+impl_debug_non_exhaustive!(MonoTagChip, id);
 
 impl MonoTagChip {
     pub fn new(id: impl Into<ElementId>, label: impl Into<SharedString>, theme: MonoTheme) -> Self {
@@ -166,24 +154,11 @@ impl MonoTagChip {
         }
     }
 
-    pub fn variant(mut self, variant: BadgeVariant) -> Self {
-        self.variant = variant;
-        self
-    }
-
-    pub fn mono(mut self, mono: bool) -> Self {
-        self.mono = mono;
-        self
-    }
-
-    pub fn rounded_full(mut self, rounded_full: bool) -> Self {
-        self.rounded_full = rounded_full;
-        self
-    }
-
-    pub fn aria_label(mut self, label: impl Into<SharedString>) -> Self {
-        self.aria_label = Some(label.into());
-        self
+    builder_setters! {
+        variant: BadgeVariant;
+        mono: bool;
+        rounded_full: bool;
+        opt_into aria_label: SharedString;
     }
 
     pub fn on_close(
@@ -197,11 +172,7 @@ impl MonoTagChip {
     }
 }
 
-impl Styled for MonoTagChip {
-    fn style(&mut self) -> &mut StyleRefinement {
-        &mut self.style
-    }
-}
+impl_styled!(MonoTagChip);
 
 impl RenderOnce for MonoTagChip {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
@@ -283,13 +254,16 @@ pub enum AlertTone {
 impl AlertTone {
     /// Foreground, fill and border for this tone.
     fn palette(self, theme: &MonoTheme) -> (Hsla, Hsla, Hsla) {
-        match self {
-            Self::Ok => (theme.ok, theme.ok_bg, theme.ok.opacity(0.24)),
-            Self::Err => (theme.err, theme.err_bg, theme.err.opacity(0.24)),
-            Self::Warn => (theme.warn, theme.warn_bg, theme.warn.opacity(0.24)),
-            Self::Info => (theme.fg_2, theme.bg_subtle, theme.border),
-            Self::Cue => (theme.cue, theme.cue_bg, theme.cue.opacity(0.24)),
-        }
+        badge_palette(
+            match self {
+                Self::Ok => BadgeVariant::Ok,
+                Self::Err => BadgeVariant::Err,
+                Self::Warn => BadgeVariant::Warn,
+                Self::Info => BadgeVariant::Neutral,
+                Self::Cue => BadgeVariant::Cue,
+            },
+            theme,
+        )
     }
 }
 
@@ -333,14 +307,7 @@ pub struct AlertBanner {
     style: StyleRefinement,
 }
 
-impl std::fmt::Debug for AlertBanner {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("AlertBanner")
-            .field("id", &self.id)
-            .finish_non_exhaustive()
-    }
-}
+impl_debug_non_exhaustive!(AlertBanner, id);
 
 impl AlertBanner {
     pub fn new(
@@ -365,14 +332,10 @@ impl AlertBanner {
         }
     }
 
-    pub fn action(mut self, action: impl IntoElement) -> Self {
-        self.action = Some(action.into_any_element());
-        self
-    }
-
-    pub fn footer(mut self, footer: impl IntoElement) -> Self {
-        self.footer = Some(footer.into_any_element());
-        self
+    builder_setters! {
+        opt_el action;
+        opt_el footer;
+        borderless: bool;
     }
 
     /// Tighter padding for dialogs, popovers, settings rows and dock panes.
@@ -398,18 +361,9 @@ impl AlertBanner {
         self.dismiss = Some((id.into(), label.into(), Rc::new(on_dismiss)));
         self
     }
-
-    pub fn borderless(mut self, borderless: bool) -> Self {
-        self.borderless = borderless;
-        self
-    }
 }
 
-impl Styled for AlertBanner {
-    fn style(&mut self) -> &mut StyleRefinement {
-        &mut self.style
-    }
-}
+impl_styled!(AlertBanner);
 
 impl AlertBanner {
     fn dismiss_button(

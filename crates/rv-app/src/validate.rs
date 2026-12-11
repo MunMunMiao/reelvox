@@ -297,83 +297,141 @@ fn finite_nonnegative(name: &str, value: f64) -> Result<(), RpcErrorPayload> {
     }
 }
 
-pub(crate) fn worklist_id_params(params: &Value) -> Result<WorklistIdParams, RpcErrorPayload> {
-    require_object(params)?;
-    nonnullable_fields(params, &["worklistId"])?;
-    let parsed: WorklistIdParams = parse_flat_object(params)?;
-    optional_positive("worklistId", parsed.worklist_id)?;
-    Ok(parsed)
+macro_rules! flat_validators {
+    ($(
+        $fn_name:ident ( $ty:ty ) $(nested $([$($nn_n:literal),+])?)? $(nonnull [$($nn:literal),+])? {
+            $($check:tt)*
+        }
+    )*) => {
+        $(
+            pub(crate) fn $fn_name(params: &Value) -> Result<$ty, RpcErrorPayload> {
+                $(
+                    require_object(params)?;
+                    nonnullable_fields(params, &[$($nn),+])?;
+                )?
+                let parsed: $ty = flat_validators!(@parse params $(nested $([$($nn_n),+])?)?);
+                flat_validators!(@checks parsed; $($check)*);
+                Ok(parsed)
+            }
+        )*
+    };
+    (@parse $params:ident) => { parse_flat_object($params)? };
+    (@parse $params:ident nested $([$($nn_n:literal),+])?) => {{
+        require_object($params)?;
+        $(nonnullable_fields($params, &[$($nn_n),+])?;)?
+        parse($params)?
+    }};
+    (@checks $p:ident;) => {};
+    (@checks $p:ident; pos $field:ident : $name:literal; $($rest:tt)*) => {
+        positive($name, $p.$field)?;
+        flat_validators!(@checks $p; $($rest)*);
+    };
+    (@checks $p:ident; opt_pos $field:ident : $name:literal; $($rest:tt)*) => {
+        optional_positive($name, $p.$field)?;
+        flat_validators!(@checks $p; $($rest)*);
+    };
+    (@checks $p:ident; opt_nonneg $field:ident : $name:literal; $($rest:tt)*) => {
+        if let Some(v) = $p.$field { nonnegative($name, v)?; }
+        flat_validators!(@checks $p; $($rest)*);
+    };
+    (@checks $p:ident; non_empty $field:ident : $name:literal; $($rest:tt)*) => {
+        non_empty($name, &$p.$field)?;
+        flat_validators!(@checks $p; $($rest)*);
+    };
+    (@checks $p:ident; opt_non_empty $field:ident : $name:literal; $($rest:tt)*) => {
+        if let Some(v) = &$p.$field { non_empty($name, v)?; }
+        flat_validators!(@checks $p; $($rest)*);
+    };
+    (@checks $p:ident; ids $field:ident : $name:literal, $min:expr, $max:expr; $($rest:tt)*) => {
+        ids($name, &$p.$field, $min, $max)?;
+        flat_validators!(@checks $p; $($rest)*);
+    };
+    (@checks $p:ident; cover $field:ident; $($rest:tt)*) => {
+        cover(&$p.$field)?;
+        flat_validators!(@checks $p; $($rest)*);
+    };
+    (@checks $p:ident; opt_bounds $field:ident : $name:literal; $($rest:tt)*) => {
+        if let Some(v) = &$p.$field { window_bounds($name, v)?; }
+        flat_validators!(@checks $p; $($rest)*);
+    };
 }
 
-pub(crate) fn list_values(params: &Value) -> Result<ListValuesParams, RpcErrorPayload> {
-    require_object(params)?;
-    nonnullable_fields(params, &["worklistId"])?;
-    let parsed: ListValuesParams = parse_flat_object(params)?;
-    optional_positive("worklistId", parsed.worklist_id)?;
-    Ok(parsed)
-}
-
-pub(crate) fn track_ids(params: &Value) -> Result<TrackIdsParams, RpcErrorPayload> {
-    let parsed: TrackIdsParams = parse_flat_object(params)?;
-    ids("ids", &parsed.ids, 0, Some(500))?;
-    Ok(parsed)
-}
-
-pub(crate) fn track_id(params: &Value) -> Result<TrackIdParams, RpcErrorPayload> {
-    let parsed: TrackIdParams = parse_flat_object(params)?;
-    positive("id", parsed.id)?;
-    Ok(parsed)
-}
-
-pub(crate) fn track_worklists(params: &Value) -> Result<TrackWorklistsParams, RpcErrorPayload> {
-    let parsed: TrackWorklistsParams = parse_flat_object(params)?;
-    positive("trackId", parsed.track_id)?;
-    Ok(parsed)
-}
-
-pub(crate) fn path_params(params: &Value) -> Result<PathParams, RpcErrorPayload> {
-    let parsed: PathParams = parse_flat_object(params)?;
-    non_empty("path", &parsed.path)?;
-    Ok(parsed)
-}
-
-pub(crate) fn create_worklist(params: &Value) -> Result<CreateWorklistParams, RpcErrorPayload> {
-    require_object(params)?;
-    nonnullable_fields(params, &["insertAt"])?;
-    let parsed: CreateWorklistParams = parse_flat_object(params)?;
-    non_empty("name", &parsed.name)?;
-    if let Some(insert_at) = parsed.insert_at {
-        nonnegative("insertAt", insert_at)?;
+flat_validators! {
+    worklist_id_params(WorklistIdParams) nonnull ["worklistId"] { opt_pos worklist_id: "worklistId"; }
+    list_values(ListValuesParams) nonnull ["worklistId"] { opt_pos worklist_id: "worklistId"; }
+    track_ids(TrackIdsParams) { ids ids: "ids", 0, Some(500); }
+    track_id(TrackIdParams) { pos id: "id"; }
+    track_worklists(TrackWorklistsParams) { pos track_id: "trackId"; }
+    path_params(PathParams) { non_empty path: "path"; }
+    create_worklist(CreateWorklistParams) nonnull ["insertAt"] {
+        non_empty name: "name";
+        opt_nonneg insert_at: "insertAt";
     }
-    Ok(parsed)
-}
-
-pub(crate) fn rename_worklist(params: &Value) -> Result<RenameWorklistParams, RpcErrorPayload> {
-    let parsed: RenameWorklistParams = parse_flat_object(params)?;
-    positive("worklistId", parsed.worklist_id)?;
-    non_empty("name", &parsed.name)?;
-    Ok(parsed)
-}
-
-pub(crate) fn reorder_worklists(params: &Value) -> Result<ReorderWorklistsParams, RpcErrorPayload> {
-    let parsed: ReorderWorklistsParams = parse_flat_object(params)?;
-    ids("orderedIds", &parsed.ordered_ids, 1, None)?;
-    Ok(parsed)
-}
-
-pub(crate) fn duplicate_worklist(
-    params: &Value,
-) -> Result<DuplicateWorklistParams, RpcErrorPayload> {
-    let parsed: DuplicateWorklistParams = parse_flat_object(params)?;
-    positive("worklistId", parsed.worklist_id)?;
-    non_empty("name", &parsed.name)?;
-    Ok(parsed)
-}
-
-pub(crate) fn worklist_only(params: &Value) -> Result<WorklistIdOnlyParams, RpcErrorPayload> {
-    let parsed: WorklistIdOnlyParams = parse_flat_object(params)?;
-    positive("worklistId", parsed.worklist_id)?;
-    Ok(parsed)
+    rename_worklist(RenameWorklistParams) { pos worklist_id: "worklistId"; non_empty name: "name"; }
+    reorder_worklists(ReorderWorklistsParams) { ids ordered_ids: "orderedIds", 1, None; }
+    duplicate_worklist(DuplicateWorklistParams) { pos worklist_id: "worklistId"; non_empty name: "name"; }
+    worklist_only(WorklistIdOnlyParams) { pos worklist_id: "worklistId"; }
+    move_tracks(MoveTracksParams) {
+        pos from_worklist_id: "fromWorklistId";
+        pos to_worklist_id: "toWorklistId";
+        ids track_ids: "trackIds", 0, None;
+    }
+    reorder_tracks(ReorderTracksParams) {
+        pos worklist_id: "worklistId";
+        ids ordered_track_ids: "orderedTrackIds", 0, None;
+    }
+    batch_id(UndoBatchParams) { pos batch_id: "batchId"; }
+    transcode(TranscodeStartParams) nonnull ["destDir"] {
+        pos worklist_id: "worklistId";
+        ids track_ids: "trackIds", 1, None;
+        opt_non_empty dest_dir: "destDir";
+    }
+    quit_ack(QuitAckParams) { non_empty request_id: "requestId"; }
+    confirm_quit(ConfirmQuitParams) { non_empty request_id: "requestId"; }
+    window_id(WindowIdParams) { non_empty window_id: "windowId"; }
+    image_viewer(OpenImageViewerInput) nonnull ["subtitle", "locale"] { non_empty src: "src"; }
+    locate_track(LocateTrackParams) nonnull ["worklistId"] {
+        pos track_id: "trackId";
+        opt_pos worklist_id: "worklistId";
+    }
+    id_params(IdParams) { pos id: "id"; }
+    set_api_key(SetApiKeyParams) { pos id: "id"; non_empty api_key: "apiKey"; }
+    name_params(NameParams) { non_empty name: "name"; }
+    install_skill(InstallSkillParams) nonnull ["overwrite"] { non_empty source_path: "sourcePath"; }
+    set_skill_enabled(SetSkillEnabledParams) { non_empty name: "name"; }
+    conversations(ConversationsListParams) nonnull ["worklistId"] { opt_pos worklist_id: "worklistId"; }
+    rename_conversation(RenameConversationParams) {
+        pos conversation_id: "conversationId";
+        non_empty title: "title";
+    }
+    conversation_id(ConversationIdParams) { pos conversation_id: "conversationId"; }
+    set_mcp_secret(SetMcpSecretParams) nonnull ["token", "headers", "clientSecret"] { pos id: "id"; }
+    mcp_tools(McpToolsParams) nonnull ["id"] { opt_pos id: "id"; }
+    set_cover(SetCoverInput) nested ["source"] {
+        non_empty summary: "summary";
+        ids track_ids: "trackIds", 1, None;
+        cover cover;
+    }
+    open_tool_window(OpenToolWindowInput) nested ["bounds"] {
+        non_empty window_id: "windowId";
+        non_empty tab_id: "tabId";
+        non_empty title: "title";
+        opt_bounds bounds: "bounds";
+    }
+    create_provider(CreateProviderInput) nested ["baseUrl", "visibleModels", "options", "enabled", "isDefault", "apiKey"] {
+        non_empty name: "name";
+        non_empty default_model: "defaultModel";
+    }
+    update_provider(UpdateProviderInput) nested ["name", "baseUrl", "defaultModel", "visibleModels", "options", "enabled"] {
+        pos id: "id";
+        opt_non_empty name: "name";
+        opt_non_empty default_model: "defaultModel";
+    }
+    update_mcp(UpdateMcpServerInput) nested ["name", "url", "enabled", "toolPolicy", "authKind", "allowInsecureHttp"] {
+        pos id: "id";
+        opt_non_empty name: "name";
+        opt_non_empty url: "url";
+    }
 }
 
 pub(crate) fn add_paths(params: &Value) -> Result<AddPathsParams, RpcErrorPayload> {
@@ -400,21 +458,6 @@ pub(crate) fn worklist_tracks(
     Ok(parsed)
 }
 
-pub(crate) fn move_tracks(params: &Value) -> Result<MoveTracksParams, RpcErrorPayload> {
-    let parsed: MoveTracksParams = parse_flat_object(params)?;
-    positive("fromWorklistId", parsed.from_worklist_id)?;
-    positive("toWorklistId", parsed.to_worklist_id)?;
-    ids("trackIds", &parsed.track_ids, 0, None)?;
-    Ok(parsed)
-}
-
-pub(crate) fn reorder_tracks(params: &Value) -> Result<ReorderTracksParams, RpcErrorPayload> {
-    let parsed: ReorderTracksParams = parse_flat_object(params)?;
-    positive("worklistId", parsed.worklist_id)?;
-    ids("orderedTrackIds", &parsed.ordered_track_ids, 0, None)?;
-    Ok(parsed)
-}
-
 pub(crate) fn update_tags(params: &Value) -> Result<UpdateTagsInput, RpcErrorPayload> {
     require_object(params)?;
     nonnullable_fields(params, &["source"])?;
@@ -434,22 +477,6 @@ pub(crate) fn update_tags(params: &Value) -> Result<UpdateTagsInput, RpcErrorPay
             cover(value)?;
         }
     }
-    Ok(parsed)
-}
-
-pub(crate) fn set_cover(params: &Value) -> Result<SetCoverInput, RpcErrorPayload> {
-    require_object(params)?;
-    nonnullable_fields(params, &["source"])?;
-    let parsed: SetCoverInput = parse(params)?;
-    non_empty("summary", &parsed.summary)?;
-    ids("trackIds", &parsed.track_ids, 1, None)?;
-    cover(&parsed.cover)?;
-    Ok(parsed)
-}
-
-pub(crate) fn batch_id(params: &Value) -> Result<UndoBatchParams, RpcErrorPayload> {
-    let parsed: UndoBatchParams = parse_flat_object(params)?;
-    positive("batchId", parsed.batch_id)?;
     Ok(parsed)
 }
 
@@ -501,18 +528,6 @@ pub(crate) fn playable_track(params: &Value) -> Result<i64, RpcErrorPayload> {
     let parsed: Params = parse_flat_object(params)?;
     positive("trackId", parsed.track_id)?;
     Ok(parsed.track_id)
-}
-
-pub(crate) fn transcode(params: &Value) -> Result<TranscodeStartParams, RpcErrorPayload> {
-    require_object(params)?;
-    nonnullable_fields(params, &["destDir"])?;
-    let parsed: TranscodeStartParams = parse_flat_object(params)?;
-    positive("worklistId", parsed.worklist_id)?;
-    ids("trackIds", &parsed.track_ids, 1, None)?;
-    if let Some(dest) = &parsed.dest_dir {
-        non_empty("destDir", dest)?;
-    }
-    Ok(parsed)
 }
 
 pub(crate) fn settings_patch(params: &Value) -> Result<SettingsPatch, RpcErrorPayload> {
@@ -578,37 +593,6 @@ pub(crate) fn quit_active(params: &Value) -> Result<bool, RpcErrorPayload> {
         active: bool,
     }
     Ok(parse_flat_object::<Params>(params)?.active)
-}
-
-pub(crate) fn quit_ack(params: &Value) -> Result<QuitAckParams, RpcErrorPayload> {
-    let parsed: QuitAckParams = parse_flat_object(params)?;
-    non_empty("requestId", &parsed.request_id)?;
-    Ok(parsed)
-}
-
-pub(crate) fn confirm_quit(params: &Value) -> Result<ConfirmQuitParams, RpcErrorPayload> {
-    let parsed: ConfirmQuitParams = parse_flat_object(params)?;
-    non_empty("requestId", &parsed.request_id)?;
-    Ok(parsed)
-}
-
-pub(crate) fn open_tool_window(params: &Value) -> Result<OpenToolWindowInput, RpcErrorPayload> {
-    require_object(params)?;
-    nonnullable_fields(params, &["bounds"])?;
-    let parsed: OpenToolWindowInput = parse(params)?;
-    non_empty("windowId", &parsed.window_id)?;
-    non_empty("tabId", &parsed.tab_id)?;
-    non_empty("title", &parsed.title)?;
-    if let Some(value) = &parsed.bounds {
-        window_bounds("bounds", value)?;
-    }
-    Ok(parsed)
-}
-
-pub(crate) fn window_id(params: &Value) -> Result<WindowIdParams, RpcErrorPayload> {
-    let parsed: WindowIdParams = parse_flat_object(params)?;
-    non_empty("windowId", &parsed.window_id)?;
-    Ok(parsed)
 }
 
 pub(crate) fn sync_workspace(params: &Value) -> Result<SyncWorkspaceParams, RpcErrorPayload> {
@@ -903,6 +887,12 @@ fn opt_safe_val(
     }
 }
 
+macro_rules! push_map {
+    ($map:expr; $($k:literal => $v:expr),* $(,)?) => {
+        $($map.insert($k.to_owned(), $v);)*
+    };
+}
+
 fn push_track_row_checked(
     row: TrackRow,
     prefix: &str,
@@ -920,73 +910,38 @@ fn push_track_row_checked(
     let mtime = check_resp_range(row.mtime, -safe, safe, || {
         format!("{prefix}[{index}].mtime")
     })?;
-
-    map.insert("addedAt".to_owned(), Value::String(row.added_at));
-    map.insert("album".to_owned(), opt_str_val(row.album));
-    map.insert("albumArtist".to_owned(), opt_str_val(row.album_artist));
-    map.insert("artist".to_owned(), opt_str_val(row.artist));
-    map.insert(
-        "bitDepth".to_owned(),
-        opt_safe_val(row.bit_depth, prefix, index, "bitDepth")?,
-    );
-    map.insert(
-        "bitrate".to_owned(),
-        opt_safe_val(row.bitrate, prefix, index, "bitrate")?,
-    );
-    map.insert(
-        "channels".to_owned(),
-        opt_safe_val(row.channels, prefix, index, "channels")?,
-    );
-    map.insert("codec".to_owned(), Value::String(row.codec));
-    map.insert("container".to_owned(), Value::String(row.container));
-    map.insert("coverHash".to_owned(), opt_str_val(row.cover_hash));
-    map.insert(
-        "cueEndMs".to_owned(),
-        opt_safe_val(row.cue_end_ms, prefix, index, "cueEndMs")?,
-    );
-    map.insert("cuePath".to_owned(), opt_str_val(row.cue_path));
-    map.insert(
-        "cueStartMs".to_owned(),
-        opt_safe_val(row.cue_start_ms, prefix, index, "cueStartMs")?,
-    );
-    map.insert(
-        "cueTrackNo".to_owned(),
-        opt_safe_val(row.cue_track_no, prefix, index, "cueTrackNo")?,
-    );
-    map.insert(
-        "discNo".to_owned(),
-        opt_safe_val(row.disc_no, prefix, index, "discNo")?,
-    );
-    map.insert(
-        "discTotal".to_owned(),
-        opt_safe_val(row.disc_total, prefix, index, "discTotal")?,
-    );
-    map.insert("durationMs".to_owned(), duration_ms);
-    map.insert("genre".to_owned(), opt_str_val(row.genre));
-    map.insert("hasCover".to_owned(), Value::Bool(row.has_cover));
-    map.insert("id".to_owned(), id);
-    map.insert("missing".to_owned(), Value::Bool(row.missing));
-    map.insert("mtime".to_owned(), mtime);
-    map.insert("path".to_owned(), Value::String(row.path));
-    map.insert(
-        "sampleRate".to_owned(),
-        opt_safe_val(row.sample_rate, prefix, index, "sampleRate")?,
-    );
-    map.insert("scanError".to_owned(), Value::Bool(row.scan_error));
-    map.insert("sizeBytes".to_owned(), size_bytes);
-    map.insert("title".to_owned(), opt_str_val(row.title));
-    map.insert(
-        "trackNo".to_owned(),
-        opt_safe_val(row.track_no, prefix, index, "trackNo")?,
-    );
-    map.insert(
-        "trackTotal".to_owned(),
-        opt_safe_val(row.track_total, prefix, index, "trackTotal")?,
-    );
-    map.insert("writable".to_owned(), Value::Bool(row.writable));
-    map.insert(
-        "year".to_owned(),
-        opt_safe_val(row.year, prefix, index, "year")?,
+    push_map!(map;
+        "addedAt" => Value::String(row.added_at),
+        "album" => opt_str_val(row.album),
+        "albumArtist" => opt_str_val(row.album_artist),
+        "artist" => opt_str_val(row.artist),
+        "bitDepth" => opt_safe_val(row.bit_depth, prefix, index, "bitDepth")?,
+        "bitrate" => opt_safe_val(row.bitrate, prefix, index, "bitrate")?,
+        "channels" => opt_safe_val(row.channels, prefix, index, "channels")?,
+        "codec" => Value::String(row.codec),
+        "container" => Value::String(row.container),
+        "coverHash" => opt_str_val(row.cover_hash),
+        "cueEndMs" => opt_safe_val(row.cue_end_ms, prefix, index, "cueEndMs")?,
+        "cuePath" => opt_str_val(row.cue_path),
+        "cueStartMs" => opt_safe_val(row.cue_start_ms, prefix, index, "cueStartMs")?,
+        "cueTrackNo" => opt_safe_val(row.cue_track_no, prefix, index, "cueTrackNo")?,
+        "discNo" => opt_safe_val(row.disc_no, prefix, index, "discNo")?,
+        "discTotal" => opt_safe_val(row.disc_total, prefix, index, "discTotal")?,
+        "durationMs" => duration_ms,
+        "genre" => opt_str_val(row.genre),
+        "hasCover" => Value::Bool(row.has_cover),
+        "id" => id,
+        "missing" => Value::Bool(row.missing),
+        "mtime" => mtime,
+        "path" => Value::String(row.path),
+        "sampleRate" => opt_safe_val(row.sample_rate, prefix, index, "sampleRate")?,
+        "scanError" => Value::Bool(row.scan_error),
+        "sizeBytes" => size_bytes,
+        "title" => opt_str_val(row.title),
+        "trackNo" => opt_safe_val(row.track_no, prefix, index, "trackNo")?,
+        "trackTotal" => opt_safe_val(row.track_total, prefix, index, "trackTotal")?,
+        "writable" => Value::Bool(row.writable),
+        "year" => opt_safe_val(row.year, prefix, index, "year")?,
     );
     Ok(())
 }
@@ -997,15 +952,18 @@ pub(crate) fn library_page_into_checked_value(page: LibraryPage) -> Result<Value
     let total = check_resp_range(page.total, 0, MAX_SAFE_INTEGER, || {
         "library.query.total".to_owned()
     })?;
-    let mut rows = Vec::with_capacity(page.rows.len());
-    for (index, row) in page.rows.into_iter().enumerate() {
-        let mut map = serde_json::Map::new();
-        push_track_row_checked(row, "library.query.rows", index, &mut map)?;
-        rows.push(Value::Object(map));
-    }
+    let rows = page
+        .rows
+        .into_iter()
+        .enumerate()
+        .map(|(index, row)| {
+            let mut map = serde_json::Map::new();
+            push_track_row_checked(row, "library.query.rows", index, &mut map)?;
+            Ok(Value::Object(map))
+        })
+        .collect::<Result<Vec<_>, RpcErrorPayload>>()?;
     let mut out = serde_json::Map::new();
-    out.insert("rows".to_owned(), Value::Array(rows));
-    out.insert("total".to_owned(), total);
+    push_map!(&mut out; "rows" => Value::Array(rows), "total" => total);
     Ok(Value::Object(out))
 }
 
@@ -1014,32 +972,37 @@ pub(crate) fn library_page_into_checked_value(page: LibraryPage) -> Result<Value
 pub(crate) fn track_details_into_checked_value(
     details: Vec<TrackDetail>,
 ) -> Result<Value, RpcErrorPayload> {
-    let mut out = Vec::with_capacity(details.len());
-    for (index, detail) in details.into_iter().enumerate() {
-        let mut map = serde_json::Map::new();
-        push_track_row_checked(detail.row, "library.tracksGet", index, &mut map)?;
-        map.insert("albumId".to_owned(), opt_str_val(detail.album_id));
-        map.insert("albumKey".to_owned(), opt_str_val(detail.album_key));
-        map.insert("artistId".to_owned(), opt_str_val(detail.artist_id));
-        map.insert("artistKey".to_owned(), opt_str_val(detail.artist_key));
-        map.insert("comment".to_owned(), opt_str_val(detail.comment));
-        map.insert(
-            "scanErrorMessage".to_owned(),
-            opt_str_val(detail.scan_error_message),
-        );
-        let mut tags_map = serde_json::Map::new();
-        for (tag_key, values) in detail.tags {
-            tags_map.insert(
-                tag_key,
-                Value::Array(values.into_iter().map(Value::String).collect()),
+    details
+        .into_iter()
+        .enumerate()
+        .map(|(index, detail)| {
+            let mut map = serde_json::Map::new();
+            push_track_row_checked(detail.row, "library.tracksGet", index, &mut map)?;
+            let tags_map = detail
+                .tags
+                .into_iter()
+                .map(|(k, vals)| {
+                    (
+                        k,
+                        Value::Array(vals.into_iter().map(Value::String).collect()),
+                    )
+                })
+                .collect();
+            push_map!(&mut map;
+                "albumId" => opt_str_val(detail.album_id),
+                "albumKey" => opt_str_val(detail.album_key),
+                "artistId" => opt_str_val(detail.artist_id),
+                "artistKey" => opt_str_val(detail.artist_key),
+                "comment" => opt_str_val(detail.comment),
+                "scanErrorMessage" => opt_str_val(detail.scan_error_message),
+                "tags" => Value::Object(tags_map),
+                "trackKey" => Value::String(detail.track_key),
+                "updatedAt" => Value::String(detail.updated_at),
             );
-        }
-        map.insert("tags".to_owned(), Value::Object(tags_map));
-        map.insert("trackKey".to_owned(), Value::String(detail.track_key));
-        map.insert("updatedAt".to_owned(), Value::String(detail.updated_at));
-        out.push(Value::Object(map));
-    }
-    Ok(Value::Array(out))
+            Ok(Value::Object(map))
+        })
+        .collect::<Result<Vec<_>, RpcErrorPayload>>()
+        .map(Value::Array)
 }
 
 /// Validates integer bounds and encodes `SelectionSummary` directly by moving owned strings.
@@ -1053,15 +1016,16 @@ pub(crate) fn selection_summary_into_checked_value(
     let total_duration_ms = check_resp_range(summary.total_duration_ms, 0, safe, || {
         "worklists.selectionSummary.totalDurationMs".to_owned()
     })?;
-
-    let mut by_container = serde_json::Map::new();
-    for (container, value) in summary.by_container {
-        let checked = check_resp_range(value, 0, safe, || {
-            format!("worklists.selectionSummary.byContainer.{container}")
-        })?;
-        by_container.insert(container, checked);
-    }
-
+    let by_container = summary
+        .by_container
+        .into_iter()
+        .map(|(container, value)| {
+            let checked = check_resp_range(value, 0, safe, || {
+                format!("worklists.selectionSummary.byContainer.{container}")
+            })?;
+            Ok((container, checked))
+        })
+        .collect::<Result<serde_json::Map<_, _>, RpcErrorPayload>>()?;
     let sample_track_id = match summary.cover.sample_track_id {
         Some(id) => check_resp_range(id, 1, safe, || {
             "worklists.selectionSummary.cover.sampleTrackId".to_owned()
@@ -1074,139 +1038,39 @@ pub(crate) fn selection_summary_into_checked_value(
         SelectionCoverKind::None => "none",
     };
     let mut cover = serde_json::Map::new();
-    cover.insert("kind".to_owned(), Value::String(kind_str.to_owned()));
-    cover.insert(
-        "previewUrl".to_owned(),
-        opt_str_val(summary.cover.preview_url),
+    push_map!(&mut cover;
+        "kind" => Value::String(kind_str.to_owned()),
+        "previewUrl" => opt_str_val(summary.cover.preview_url),
+        "sampleTrackId" => sample_track_id,
     );
-    cover.insert("sampleTrackId".to_owned(), sample_track_id);
-
-    let mut shared_fields = serde_json::Map::new();
-    for (name, field) in summary.shared_fields {
-        let mut entry = serde_json::Map::new();
-        match field {
-            SelectionSharedField::Same { value } => {
-                entry.insert("type".to_owned(), Value::String("same".to_owned()));
-                entry.insert("value".to_owned(), Value::String(value));
+    let shared_fields = summary
+        .shared_fields
+        .into_iter()
+        .map(|(name, field)| {
+            let mut entry = serde_json::Map::new();
+            match field {
+                SelectionSharedField::Same { value } => {
+                    push_map!(&mut entry; "type" => Value::String("same".into()), "value" => Value::String(value));
+                }
+                SelectionSharedField::Empty => {
+                    entry.insert("type".to_owned(), Value::String("empty".into()));
+                }
+                SelectionSharedField::Mixed => {
+                    entry.insert("type".to_owned(), Value::String("mixed".into()));
+                }
             }
-            SelectionSharedField::Empty => {
-                entry.insert("type".to_owned(), Value::String("empty".to_owned()));
-            }
-            SelectionSharedField::Mixed => {
-                entry.insert("type".to_owned(), Value::String("mixed".to_owned()));
-            }
-        }
-        shared_fields.insert(name, Value::Object(entry));
-    }
-
+            (name, Value::Object(entry))
+        })
+        .collect();
     let mut out = serde_json::Map::new();
-    out.insert("byContainer".to_owned(), Value::Object(by_container));
-    out.insert("count".to_owned(), count);
-    out.insert("cover".to_owned(), Value::Object(cover));
-    out.insert("sharedFields".to_owned(), Value::Object(shared_fields));
-    out.insert("totalDurationMs".to_owned(), total_duration_ms);
+    push_map!(&mut out;
+        "byContainer" => Value::Object(by_container),
+        "count" => count,
+        "cover" => Value::Object(cover),
+        "sharedFields" => Value::Object(shared_fields),
+        "totalDurationMs" => total_duration_ms,
+    );
     Ok(Value::Object(out))
-}
-
-pub(crate) fn image_viewer(params: &Value) -> Result<OpenImageViewerInput, RpcErrorPayload> {
-    require_object(params)?;
-    nonnullable_fields(params, &["subtitle", "locale"])?;
-    let parsed: OpenImageViewerInput = parse_flat_object(params)?;
-    non_empty("src", &parsed.src)?;
-    Ok(parsed)
-}
-
-pub(crate) fn locate_track(params: &Value) -> Result<LocateTrackParams, RpcErrorPayload> {
-    require_object(params)?;
-    nonnullable_fields(params, &["worklistId"])?;
-    let parsed: LocateTrackParams = parse_flat_object(params)?;
-    positive("trackId", parsed.track_id)?;
-    optional_positive("worklistId", parsed.worklist_id)?;
-    Ok(parsed)
-}
-
-pub(crate) fn id_params(params: &Value) -> Result<IdParams, RpcErrorPayload> {
-    let parsed: IdParams = parse_flat_object(params)?;
-    positive("id", parsed.id)?;
-    Ok(parsed)
-}
-
-pub(crate) fn create_provider(params: &Value) -> Result<CreateProviderInput, RpcErrorPayload> {
-    require_object(params)?;
-    nonnullable_fields(
-        params,
-        &[
-            "baseUrl",
-            "visibleModels",
-            "options",
-            "enabled",
-            "isDefault",
-            "apiKey",
-        ],
-    )?;
-    let parsed: CreateProviderInput = parse(params)?;
-    non_empty("name", &parsed.name)?;
-    non_empty("defaultModel", &parsed.default_model)?;
-    Ok(parsed)
-}
-
-pub(crate) fn update_provider(params: &Value) -> Result<UpdateProviderInput, RpcErrorPayload> {
-    require_object(params)?;
-    nonnullable_fields(
-        params,
-        &[
-            "name",
-            "baseUrl",
-            "defaultModel",
-            "visibleModels",
-            "options",
-            "enabled",
-        ],
-    )?;
-    let parsed: UpdateProviderInput = parse(params)?;
-    positive("id", parsed.id)?;
-    if let Some(name) = &parsed.name {
-        non_empty("name", name)?;
-    }
-    if let Some(model) = &parsed.default_model {
-        non_empty("defaultModel", model)?;
-    }
-    Ok(parsed)
-}
-
-pub(crate) fn set_api_key(params: &Value) -> Result<SetApiKeyParams, RpcErrorPayload> {
-    let parsed: SetApiKeyParams = parse_flat_object(params)?;
-    positive("id", parsed.id)?;
-    non_empty("apiKey", &parsed.api_key)?;
-    Ok(parsed)
-}
-
-pub(crate) fn name_params(params: &Value) -> Result<NameParams, RpcErrorPayload> {
-    let parsed: NameParams = parse_flat_object(params)?;
-    non_empty("name", &parsed.name)?;
-    Ok(parsed)
-}
-
-pub(crate) fn install_skill(params: &Value) -> Result<InstallSkillParams, RpcErrorPayload> {
-    require_object(params)?;
-    nonnullable_fields(params, &["overwrite"])?;
-    let parsed: InstallSkillParams = parse_flat_object(params)?;
-    non_empty("sourcePath", &parsed.source_path)?;
-    Ok(parsed)
-}
-
-pub(crate) fn set_skill_enabled(params: &Value) -> Result<SetSkillEnabledParams, RpcErrorPayload> {
-    let parsed: SetSkillEnabledParams = parse_flat_object(params)?;
-    non_empty("name", &parsed.name)?;
-    Ok(parsed)
-}
-
-pub(crate) fn conversations(params: &Value) -> Result<ConversationsListParams, RpcErrorPayload> {
-    require_object(params)?;
-    nonnullable_fields(params, &["worklistId"])?;
-    let parsed: ConversationsListParams = parse_flat_object(params)?;
-    optional_positive("worklistId", parsed.worklist_id)?;
-    Ok(parsed)
 }
 
 pub(crate) fn create_conversation(
@@ -1222,21 +1086,6 @@ pub(crate) fn create_conversation(
     if let Some(Some(worklist_id)) = parsed.worklist_id {
         positive("worklistId", worklist_id)?;
     }
-    Ok(parsed)
-}
-
-pub(crate) fn rename_conversation(
-    params: &Value,
-) -> Result<RenameConversationParams, RpcErrorPayload> {
-    let parsed: RenameConversationParams = parse_flat_object(params)?;
-    positive("conversationId", parsed.conversation_id)?;
-    non_empty("title", &parsed.title)?;
-    Ok(parsed)
-}
-
-pub(crate) fn conversation_id(params: &Value) -> Result<ConversationIdParams, RpcErrorPayload> {
-    let parsed: ConversationIdParams = parse_flat_object(params)?;
-    positive("conversationId", parsed.conversation_id)?;
     Ok(parsed)
 }
 
@@ -1273,46 +1122,6 @@ pub(crate) fn create_mcp(params: &Value) -> Result<CreateMcpServerInput, RpcErro
     let parsed: CreateMcpServerInput = parse(params)?;
     non_empty("name", &parsed.name)?;
     non_empty("url", &parsed.url)?;
-    Ok(parsed)
-}
-
-pub(crate) fn update_mcp(params: &Value) -> Result<UpdateMcpServerInput, RpcErrorPayload> {
-    require_object(params)?;
-    nonnullable_fields(
-        params,
-        &[
-            "name",
-            "url",
-            "enabled",
-            "toolPolicy",
-            "authKind",
-            "allowInsecureHttp",
-        ],
-    )?;
-    let parsed: UpdateMcpServerInput = parse(params)?;
-    positive("id", parsed.id)?;
-    if let Some(name) = &parsed.name {
-        non_empty("name", name)?;
-    }
-    if let Some(url) = &parsed.url {
-        non_empty("url", url)?;
-    }
-    Ok(parsed)
-}
-
-pub(crate) fn set_mcp_secret(params: &Value) -> Result<SetMcpSecretParams, RpcErrorPayload> {
-    require_object(params)?;
-    nonnullable_fields(params, &["token", "headers", "clientSecret"])?;
-    let parsed: SetMcpSecretParams = parse_flat_object(params)?;
-    positive("id", parsed.id)?;
-    Ok(parsed)
-}
-
-pub(crate) fn mcp_tools(params: &Value) -> Result<McpToolsParams, RpcErrorPayload> {
-    require_object(params)?;
-    nonnullable_fields(params, &["id"])?;
-    let parsed: McpToolsParams = parse_flat_object(params)?;
-    optional_positive("id", parsed.id)?;
     Ok(parsed)
 }
 

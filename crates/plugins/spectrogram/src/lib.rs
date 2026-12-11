@@ -10,17 +10,14 @@ use gpui_kit::{
 };
 use rv_audio::{SpectrogramChannelMode, SpectrogramFreqScale, SpectrogramTimeAlign, WindowKind};
 use rv_core::{SpectrogramPaletteChoice, canonical_tracks_run_id, dedup_ids};
-use rv_plugin_api::realtime::spectrogram_palette_swatch;
+use rv_plugin_api::realtime::{SettingsRows, spectrogram_palette_swatch};
 use rv_plugin_api::tasks::spawn_blocking;
 use rv_plugin_api::{
     CommandContribution, EntryManifest, Invocation, LaunchPlan, LauncherContribution,
     MenuContribution, MenuGroup, MenuItemAction, PluginCategory, PluginEntry, PluginHost,
     PluginModule, SelectionScope, SimplePluginModule, SurfaceKind, encode_state,
 };
-use rv_ui_kit::components::{
-    BlockSettingsFooterAction, BlockSettingsOption, BlockSettingsPopover, BlockSettingsRow,
-    BlockSettingsSection, BlockSettingsSegment, ToastTone,
-};
+use rv_ui_kit::components::{BlockSettingsFooterAction, BlockSettingsSection, ToastTone};
 use rv_ui_kit::theme::MonoTheme;
 
 use crate::export::ExportTrackMeta;
@@ -440,32 +437,11 @@ impl SpectrogramView {
         let host = self.host.clone();
 
         #[cfg(any(test, feature = "test-support"))]
-        {
-            if let Some(sink) = crate::export_sink_for_test() {
-                spawn_blocking(
-                    &host,
-                    cx,
-                    move || -> Result<(), String> {
-                        let image = export::render_export_png_image(
-                            &tracks,
-                            &config,
-                            &viewport,
-                            wipe_pos,
-                            color_theme,
-                            light_theme,
-                            &header_title,
-                        );
-                        let bytes = export::encode_png_bytes(&image)?;
-                        sink(default_name, bytes);
-                        Ok(())
-                    },
-                    move |view, result, cx| view.export_finished(result, cx),
-                );
-                return;
-            }
-        }
+        let test_sink = crate::export_sink_for_test();
+        #[cfg(not(any(test, feature = "test-support")))]
+        let test_sink: Option<()> = None;
 
-        if !self.host.services().native_dialogs_enabled(cx) {
+        if test_sink.is_none() && !self.host.services().native_dialogs_enabled(cx) {
             return;
         }
         spawn_blocking(
@@ -482,6 +458,11 @@ impl SpectrogramView {
                     &header_title,
                 );
                 let bytes = export::encode_png_bytes(&image)?;
+                #[cfg(any(test, feature = "test-support"))]
+                if let Some(sink) = test_sink {
+                    sink(default_name, bytes);
+                    return Ok(());
+                }
                 let Some(path) = rfd::FileDialog::new()
                     .add_filter("PNG", &["png"])
                     .set_file_name(&default_name)
@@ -510,337 +491,171 @@ impl SpectrogramView {
         self.host.services().push_toast(message, tone, cx);
     }
 
-    fn config_sections(
-        &self,
-        theme: &MonoTheme,
-        cx: &mut Context<Self>,
-    ) -> Vec<BlockSettingsSection> {
-        let view = cx.entity().downgrade();
+    fn config_sections(&self, theme: &MonoTheme, cx: &Context<Self>) -> Vec<BlockSettingsSection> {
         let tab = self.tab_id.as_ref();
         let config = &self.config;
         let light_theme = !theme.is_dark;
+        let rows = SettingsRows::new(&self.host, cx);
+        let id = |group: &str| format!("spectrogram-{tab}-{group}");
+        let opt =
+            |group: &'static str| move |slug: &str| format!("spectrogram-{tab}-opt-{group}-{slug}");
 
-        // Section 1: Display
-        let palette_row = BlockSettingsRow::drill(
-            format!("spectrogram-{tab}-palette"),
-            "palette",
-            self.host.t("spectrogram.config.palette", cx),
-            self.host.t(palette_parts(config.palette).0, cx),
-            Some(spectrogram_palette_swatch(config.palette, light_theme)),
-            [
-                SpectrogramPaletteChoice::Spek,
-                SpectrogramPaletteChoice::Magma,
-                SpectrogramPaletteChoice::Viridis,
-                SpectrogramPaletteChoice::Inferno,
-                SpectrogramPaletteChoice::Mono,
-                SpectrogramPaletteChoice::DarkScope,
-            ]
-            .into_iter()
-            .map(|value| {
-                let (key, slug) = palette_parts(value);
-                let view = view.clone();
-                BlockSettingsOption::new(
-                    format!("spectrogram-{tab}-opt-palette-{slug}"),
-                    self.host.t(key, cx),
-                    config.palette == value,
-                    move |_, cx| {
-                        let _ = view.update(cx, |this, cx| {
-                            this.edit(cx, move |config| config.palette = value);
-                        });
-                    },
-                )
-                .swatch(Some(spectrogram_palette_swatch(value, light_theme)))
-            })
-            .collect(),
-        );
+        let display_section = rows
+            .section("spectrogram.config.sectionDisplay")
+            .row(rows.drill_swatched(
+                (id("palette"), "palette"),
+                "spectrogram.config.palette",
+                PALETTE_ENTRIES,
+                config.palette,
+                opt("palette"),
+                |c| spectrogram_palette_swatch(c, light_theme),
+                |v, c, cx| v.edit(cx, |cfg| cfg.palette = c),
+            ))
+            .row(rows.segmented_table(
+                id("scale"),
+                "spectrogram.config.freqScale",
+                SCALE_ENTRIES,
+                config.freq_scale,
+                opt("scale"),
+                |v, sc, cx| v.edit(cx, |cfg| cfg.freq_scale = sc),
+            ))
+            .row(rows.switch(
+                id("grid"),
+                "spectrogram.config.showGrid",
+                config.show_grid,
+                |v, checked, cx| v.edit(cx, |cfg| cfg.show_grid = checked),
+            ))
+            .row(rows.switch(
+                id("guides"),
+                "spectrogram.config.showCutoffGuides",
+                config.show_cutoff_guides,
+                |v, checked, cx| v.edit(cx, |cfg| cfg.show_cutoff_guides = checked),
+            ))
+            .row(rows.switch(
+                id("diag"),
+                "spectrogram.config.showDiagnostics",
+                config.show_diagnostics,
+                |v, checked, cx| v.edit(cx, |cfg| cfg.show_diagnostics = checked),
+            ));
 
-        let scale_row = segmented_row(
-            view.clone(),
-            format!("spectrogram-{tab}-scale"),
-            self.host.t("spectrogram.config.freqScale", cx),
-            &[
-                SpectrogramFreqScale::Linear,
-                SpectrogramFreqScale::Log,
-                SpectrogramFreqScale::Mel,
-            ],
-            config.freq_scale,
-            |value| {
-                let (key, slug) = scale_parts(value);
-                (
-                    format!("spectrogram-{tab}-opt-scale-{slug}"),
-                    self.host.t(key, cx),
-                )
-            },
-            |this, value, cx| this.edit(cx, move |config| config.freq_scale = value),
-        );
-
-        let grid_view = view.clone();
-        let grid_row = BlockSettingsRow::switch(
-            format!("spectrogram-{tab}-grid"),
-            self.host.t("spectrogram.config.showGrid", cx),
-            config.show_grid,
-            move |checked, _, cx| {
-                let _ = grid_view.update(cx, |this, cx| {
-                    this.edit(cx, move |config| config.show_grid = checked);
-                });
-            },
-        );
-
-        let guides_view = view.clone();
-        let guides_row = BlockSettingsRow::switch(
-            format!("spectrogram-{tab}-guides"),
-            self.host.t("spectrogram.config.showCutoffGuides", cx),
-            config.show_cutoff_guides,
-            move |checked, _, cx| {
-                let _ = guides_view.update(cx, |this, cx| {
-                    this.edit(cx, move |config| config.show_cutoff_guides = checked);
-                });
-            },
-        );
-
-        let diag_view = view.clone();
-        let diag_row = BlockSettingsRow::switch(
-            format!("spectrogram-{tab}-diag"),
-            self.host.t("spectrogram.config.showDiagnostics", cx),
-            config.show_diagnostics,
-            move |checked, _, cx| {
-                let _ = diag_view.update(cx, |this, cx| {
-                    this.edit(cx, move |config| config.show_diagnostics = checked);
-                });
-            },
-        );
-
-        let display_section =
-            BlockSettingsSection::titled(self.host.t("spectrogram.config.sectionDisplay", cx))
-                .row(palette_row)
-                .row(scale_row)
-                .row(grid_row)
-                .row(guides_row)
-                .row(diag_row);
-
-        // Section 2: Analysis
-        let floor_row = drill_row(
-            view.clone(),
-            format!("spectrogram-{tab}-floor"),
-            "floor",
-            self.host.t("spectrogram.config.floorDb", cx),
-            format!("{} dB", config.floor_db),
-            &[-90, -120, -140],
-            config.floor_db,
-            |value| {
-                (
-                    format!("spectrogram-{tab}-opt-floor-{value}"),
-                    format!("{value} dB"),
-                )
-            },
-            |this, value, cx| this.edit(cx, move |config| config.floor_db = value),
-        );
-
-        let ceiling_row = segmented_inline_row(
-            view.clone(),
-            format!("spectrogram-{tab}-ceiling"),
-            self.host.t("spectrogram.config.ceilingDb", cx),
-            &[0, -12],
-            config.ceiling_db,
-            |value| {
-                (
-                    format!("spectrogram-{tab}-opt-ceiling-{value}"),
-                    format!("{value} dB"),
-                )
-            },
-            |this, value, cx| this.edit(cx, move |config| config.ceiling_db = value),
-        );
-
-        let fft_row = segmented_inline_row(
-            view.clone(),
-            format!("spectrogram-{tab}-fft"),
-            self.host.t("spectrogram.config.fftSize", cx),
-            &[1024usize, 2048, 4096, 8192],
-            config.fft_size,
-            |value| {
-                (
-                    format!("spectrogram-{tab}-opt-fft-{value}"),
-                    value.to_string(),
-                )
-            },
-            |this, value, cx| this.edit(cx, move |config| config.fft_size = value),
-        );
-
-        let window_row = drill_row(
-            view.clone(),
-            format!("spectrogram-{tab}-window"),
-            "window",
-            self.host.t("spectrogram.config.window", cx),
-            self.host.t(window_parts(config.window).0, cx),
-            &[
-                WindowKind::Hann,
-                WindowKind::BlackmanHarris,
-                WindowKind::Hamming,
-            ],
-            config.window,
-            |value| {
-                let (key, slug) = window_parts(value);
-                (
-                    format!("spectrogram-{tab}-opt-window-{slug}"),
-                    self.host.t(key, cx),
-                )
-            },
-            |this, value, cx| this.edit(cx, move |config| config.window = value),
-        );
-
-        let channels_row = drill_row(
-            view.clone(),
-            format!("spectrogram-{tab}-channels"),
-            "channels",
-            self.host.t("spectrogram.config.channelMode", cx),
-            self.host.t(channel_parts(config.channel_mode).0, cx),
-            &[
-                SpectrogramChannelMode::Combined,
-                SpectrogramChannelMode::SplitChannels,
-                SpectrogramChannelMode::Left,
-                SpectrogramChannelMode::Right,
-                SpectrogramChannelMode::Mid,
-                SpectrogramChannelMode::Side,
-            ],
-            config.channel_mode,
-            |value| {
-                let (key, slug) = channel_parts(value);
-                (
-                    format!("spectrogram-{tab}-opt-channels-{slug}"),
-                    self.host.t(key, cx),
-                )
-            },
-            |this, value, cx| this.edit(cx, move |config| config.channel_mode = value),
-        );
-
-        let max_freq_row = drill_row(
-            view.clone(),
-            format!("spectrogram-{tab}-max-freq"),
-            "max-freq",
-            self.host.t("spectrogram.config.maxFreq", cx),
-            self.host.t(max_freq_parts(config.cap_24khz).0, cx),
-            &[false, true],
-            config.cap_24khz,
-            |value| {
-                let (key, slug) = max_freq_parts(value);
-                (
-                    format!("spectrogram-{tab}-opt-max-freq-{slug}"),
-                    self.host.t(key, cx),
-                )
-            },
-            |this, value, cx| this.edit(cx, move |config| config.cap_24khz = value),
-        );
-
-        let analysis_section =
-            BlockSettingsSection::titled(self.host.t("spectrogram.config.sectionAnalysis", cx))
-                .row(floor_row)
-                .row(ceiling_row)
-                .row(fft_row)
-                .row(window_row)
-                .row(channels_row)
-                .row(max_freq_row);
+        let analysis_section = rows
+            .section("spectrogram.config.sectionAnalysis")
+            .row(rows.drill(
+                (id("floor"), "floor"),
+                "spectrogram.config.floorDb",
+                &[-90, -120, -140],
+                config.floor_db,
+                |v| {
+                    (
+                        format!("spectrogram-{tab}-opt-floor-{v}"),
+                        format!("{v} dB"),
+                    )
+                },
+                |v, db, cx| v.edit(cx, |cfg| cfg.floor_db = db),
+            ))
+            .row(rows.segmented_inline(
+                id("ceiling"),
+                "spectrogram.config.ceilingDb",
+                &[0, -12],
+                config.ceiling_db,
+                |v| {
+                    (
+                        format!("spectrogram-{tab}-opt-ceiling-{v}"),
+                        format!("{v} dB"),
+                    )
+                },
+                |v, db, cx| v.edit(cx, |cfg| cfg.ceiling_db = db),
+            ))
+            .row(rows.segmented_inline(
+                id("fft"),
+                "spectrogram.config.fftSize",
+                &[1024usize, 2048, 4096, 8192],
+                config.fft_size,
+                |v| (format!("spectrogram-{tab}-opt-fft-{v}"), v.to_string()),
+                |v, n, cx| v.edit(cx, |cfg| cfg.fft_size = n),
+            ))
+            .row(rows.drill_table(
+                (id("window"), "window"),
+                "spectrogram.config.window",
+                WINDOW_ENTRIES,
+                config.window,
+                opt("window"),
+                |v, w, cx| v.edit(cx, |cfg| cfg.window = w),
+            ))
+            .row(rows.drill_table(
+                (id("channels"), "channels"),
+                "spectrogram.config.channelMode",
+                CHANNEL_ENTRIES,
+                config.channel_mode,
+                opt("channels"),
+                |v, m, cx| v.edit(cx, |cfg| cfg.channel_mode = m),
+            ))
+            .row(rows.drill_table(
+                (id("max-freq"), "max-freq"),
+                "spectrogram.config.maxFreq",
+                MAX_FREQ_ENTRIES,
+                config.cap_24khz,
+                opt("max-freq"),
+                |v, cap, cx| v.edit(cx, |cfg| cfg.cap_24khz = cap),
+            ));
 
         let mut sections = vec![display_section, analysis_section];
 
         // Section 3: Compare (only when 2+ tracks are mounted)
         if self.slots.len() >= 2 {
-            let layout_row = drill_row(
-                view.clone(),
-                format!("spectrogram-{tab}-compare-layout"),
-                "compare-layout",
-                self.host.t("spectrogram.config.compareLayout", cx),
-                self.host.t(layout_parts(config.compare_layout).0, cx),
-                &[
-                    CompareLayout::Stack,
-                    CompareLayout::SideBySide,
-                    CompareLayout::Wipe,
-                    CompareLayout::Diff,
-                ],
-                config.compare_layout,
-                |value| {
-                    let (key, slug) = layout_parts(value);
-                    (
-                        format!("spectrogram-{tab}-opt-compare-layout-{slug}"),
-                        self.host.t(key, cx),
-                    )
-                },
-                |this, value, cx| this.edit(cx, move |config| config.compare_layout = value),
-            );
-
-            let align_row = drill_row(
-                view.clone(),
-                format!("spectrogram-{tab}-time-align"),
-                "time-align",
-                self.host.t("spectrogram.config.timeAlign", cx),
-                self.host.t(align_parts(config.time_align).0, cx),
-                &[
-                    SpectrogramTimeAlign::Seconds,
-                    SpectrogramTimeAlign::Normalized,
-                ],
-                config.time_align,
-                |value| {
-                    let (key, slug) = align_parts(value);
-                    (
-                        format!("spectrogram-{tab}-opt-time-align-{slug}"),
-                        self.host.t(key, cx),
-                    )
-                },
-                |this, value, cx| this.edit(cx, move |config| config.time_align = value),
-            );
-
-            let mut compare_section =
-                BlockSettingsSection::titled(self.host.t("spectrogram.config.sectionCompare", cx))
-                    .row(layout_row)
-                    .row(align_row);
+            let mut compare_section = rows
+                .section("spectrogram.config.sectionCompare")
+                .row(rows.drill_table(
+                    (id("compare-layout"), "compare-layout"),
+                    "spectrogram.config.compareLayout",
+                    LAYOUT_ENTRIES,
+                    config.compare_layout,
+                    opt("compare-layout"),
+                    |v, l, cx| v.edit(cx, |cfg| cfg.compare_layout = l),
+                ))
+                .row(rows.drill_table(
+                    (id("time-align"), "time-align"),
+                    "spectrogram.config.timeAlign",
+                    ALIGN_ENTRIES,
+                    config.time_align,
+                    opt("time-align"),
+                    |v, a, cx| v.edit(cx, |cfg| cfg.time_align = a),
+                ));
 
             if self.slots.len() >= 3 {
                 let slot_indices: Vec<usize> = (0..self.slots.len()).collect();
-                let slot_label = |index: usize| -> String {
+                let slot_label = |index: usize, fallback: &str| {
                     self.slots.get(index).map_or_else(
-                        || format!("#{index}"),
+                        || fallback.to_owned(),
                         |slot| slot.display_title(&self.host, cx),
                     )
                 };
-                let current_a = self
-                    .slots
-                    .get(config.compare_a)
-                    .map_or_else(|| "A".to_owned(), |slot| slot.display_title(&self.host, cx));
-                let current_b = self
-                    .slots
-                    .get(config.compare_b)
-                    .map_or_else(|| "B".to_owned(), |slot| slot.display_title(&self.host, cx));
                 compare_section = compare_section
-                    .row(drill_row(
-                        view.clone(),
-                        format!("spectrogram-{tab}-compare-a"),
-                        "compare-a",
-                        self.host.t("spectrogram.config.compareA", cx),
-                        current_a,
+                    .row(rows.drill(
+                        (id("compare-a"), "compare-a"),
+                        "spectrogram.config.compareA",
                         &slot_indices,
                         config.compare_a,
-                        |index| {
+                        |i| {
                             (
-                                format!("spectrogram-{tab}-opt-compare-a-{index}"),
-                                slot_label(index),
+                                format!("spectrogram-{tab}-opt-compare-a-{i}"),
+                                slot_label(i, "A"),
                             )
                         },
-                        |this, value, cx| this.edit(cx, move |config| config.compare_a = value),
+                        |v, i, cx| v.edit(cx, |cfg| cfg.compare_a = i),
                     ))
-                    .row(drill_row(
-                        view,
-                        format!("spectrogram-{tab}-compare-b"),
-                        "compare-b",
-                        self.host.t("spectrogram.config.compareB", cx),
-                        current_b,
+                    .row(rows.drill(
+                        (id("compare-b"), "compare-b"),
+                        "spectrogram.config.compareB",
                         &slot_indices,
                         config.compare_b,
-                        |index| {
+                        |i| {
                             (
-                                format!("spectrogram-{tab}-opt-compare-b-{index}"),
-                                slot_label(index),
+                                format!("spectrogram-{tab}-opt-compare-b-{i}"),
+                                slot_label(i, "B"),
                             )
                         },
-                        |this, value, cx| this.edit(cx, move |config| config.compare_b = value),
+                        |v, i, cx| v.edit(cx, |cfg| cfg.compare_b = i),
                     ));
             }
 
@@ -852,56 +667,46 @@ impl SpectrogramView {
 
     pub(crate) fn config_popover(
         &self,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
         theme: &MonoTheme,
-        view: &WeakEntity<Self>,
+        _view: &WeakEntity<Self>,
     ) -> AnyElement {
-        let title = self.host.t("spectrogram.config.title", cx);
-        let reset_label = self.host.t("spectrogram.config.reset", cx);
-        let back_label = self.host.t("shell.blockSettings.back", cx);
-        let reset_view = view.clone();
-        let toggle_view = view.clone();
-        let export_view = view.clone();
+        let rows = SettingsRows::new(&self.host, cx);
         let ready = self.slots.iter().any(|slot| slot.data.is_some());
 
-        let mut popover = BlockSettingsPopover::new(
-            format!("spectrogram-{}-config", self.tab_id),
-            format!("spectrogram-{}-config-btn", self.tab_id),
-            title.clone(),
-            title,
-            *theme,
-        )
-        .open(self.config_open)
-        .back_label(back_label)
-        .reset(
-            format!("spectrogram-{}-reset", self.tab_id),
-            reset_label,
-            move |_, cx| {
-                let _ = reset_view.update(cx, |this, cx| this.reset_defaults(cx));
-            },
-        )
-        .footer_action(
-            BlockSettingsFooterAction::new(
-                format!("spectrogram-{}-export-png", self.tab_id),
-                IconName::Download,
-                self.host.t("spectrogram.header.exportPng", cx),
-                move |_, cx| {
-                    let _ = export_view.update(cx, |this, cx| {
+        let mut popover = rows
+            .popover(
+                (
+                    format!("spectrogram-{}-config", self.tab_id),
+                    format!("spectrogram-{}-config-btn", self.tab_id),
+                ),
+                ("spectrogram.config.title", "spectrogram.config.title"),
+                self.config_open,
+                *theme,
+                |this, open, cx| {
+                    this.config_open = open;
+                    cx.notify();
+                },
+            )
+            .reset(
+                format!("spectrogram-{}-reset", self.tab_id),
+                rows.t("spectrogram.config.reset"),
+                rows.action(|this, cx| this.reset_defaults(cx)),
+            )
+            .footer_action(
+                BlockSettingsFooterAction::new(
+                    format!("spectrogram-{}-export-png", self.tab_id),
+                    IconName::Download,
+                    rows.t("spectrogram.header.exportPng"),
+                    rows.action(|this, cx| {
                         if this.slots.iter().any(|slot| slot.data.is_some()) {
                             this.export_png(cx);
                             cx.notify();
                         }
-                    });
-                },
-            )
-            .disabled(!ready),
-        )
-        .on_open_change(move |open, _, cx| {
-            let _ = toggle_view.update(cx, |this, cx| {
-                this.config_open = open;
-                cx.notify();
-            });
-        });
+                    }),
+                )
+                .disabled(!ready),
+            );
 
         if self.config_open {
             popover = popover.sections(self.config_sections(theme, cx));
@@ -911,184 +716,145 @@ impl SpectrogramView {
     }
 }
 
-fn segmented_row<T, F>(
-    view: WeakEntity<SpectrogramView>,
-    id: String,
-    label: String,
-    choices: &[T],
-    current: T,
-    describe: impl Fn(T) -> (String, String),
-    on_select: F,
-) -> BlockSettingsRow
-where
-    T: Copy + PartialEq + 'static,
-    F: Fn(&mut SpectrogramView, T, &mut Context<SpectrogramView>) + 'static,
-{
-    segmented_row_inner(
-        view, id, label, choices, current, false, describe, on_select,
-    )
-}
-
-fn segmented_inline_row<T, F>(
-    view: WeakEntity<SpectrogramView>,
-    id: String,
-    label: String,
-    choices: &[T],
-    current: T,
-    describe: impl Fn(T) -> (String, String),
-    on_select: F,
-) -> BlockSettingsRow
-where
-    T: Copy + PartialEq + 'static,
-    F: Fn(&mut SpectrogramView, T, &mut Context<SpectrogramView>) + 'static,
-{
-    segmented_row_inner(view, id, label, choices, current, true, describe, on_select)
-}
-
-fn segmented_row_inner<T, F>(
-    view: WeakEntity<SpectrogramView>,
-    id: String,
-    label: String,
-    choices: &[T],
-    current: T,
-    inline: bool,
-    describe: impl Fn(T) -> (String, String),
-    on_select: F,
-) -> BlockSettingsRow
-where
-    T: Copy + PartialEq + 'static,
-    F: Fn(&mut SpectrogramView, T, &mut Context<SpectrogramView>) + 'static,
-{
-    let values: Vec<T> = choices.to_vec();
-    let selected_index = values.iter().position(|v| *v == current).unwrap_or(0);
-    let segments = values
-        .iter()
-        .copied()
-        .map(|value| {
-            let (seg_id, seg_label) = describe(value);
-            BlockSettingsSegment::new(seg_id, seg_label)
-        })
-        .collect();
-    let on_select = move |ix: usize, _: &mut Window, cx: &mut App| {
-        if let Some(&value) = values.get(ix) {
-            let _ = view.update(cx, |this, cx| on_select(this, value, cx));
-        }
-    };
-    if inline {
-        BlockSettingsRow::segmented_inline(id, label, segments, selected_index, on_select)
-    } else {
-        BlockSettingsRow::segmented(id, label, segments, selected_index, on_select)
-    }
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "drill helper mirrors exact stable ids and localized option descriptions"
-)]
-fn drill_row<T, F>(
-    view: WeakEntity<SpectrogramView>,
-    trigger_id: String,
-    subpage_key: &'static str,
-    label: String,
-    current_label: String,
-    choices: &[T],
-    current: T,
-    describe: impl Fn(T) -> (String, String),
-    on_select: F,
-) -> BlockSettingsRow
-where
-    T: Copy + PartialEq + 'static,
-    F: Fn(&mut SpectrogramView, T, &mut Context<SpectrogramView>) + 'static,
-{
-    let on_select = Rc::new(on_select);
-    let options = choices
-        .iter()
-        .copied()
-        .map(|value| {
-            let (opt_id, opt_label) = describe(value);
-            let view = view.clone();
-            let on_select = Rc::clone(&on_select);
-            BlockSettingsOption::new(opt_id, opt_label, value == current, move |_, cx| {
-                let _ = view.update(cx, |this, cx| on_select(this, value, cx));
-            })
-        })
-        .collect();
-    BlockSettingsRow::drill(trigger_id, subpage_key, label, current_label, None, options)
-}
-
-fn palette_parts(value: SpectrogramPaletteChoice) -> (&'static str, &'static str) {
-    match value {
-        SpectrogramPaletteChoice::Spek => ("spectrogram.config.palette.spek", "spek"),
-        SpectrogramPaletteChoice::Magma => ("spectrogram.config.palette.magma", "magma"),
-        SpectrogramPaletteChoice::Viridis => ("spectrogram.config.palette.viridis", "viridis"),
-        SpectrogramPaletteChoice::Inferno => ("spectrogram.config.palette.inferno", "inferno"),
-        SpectrogramPaletteChoice::Mono => ("spectrogram.config.palette.mono", "mono"),
-        SpectrogramPaletteChoice::DarkScope => {
-            ("spectrogram.config.palette.darkScope", "darkScope")
-        }
-    }
-}
-
-fn scale_parts(value: SpectrogramFreqScale) -> (&'static str, &'static str) {
-    match value {
-        SpectrogramFreqScale::Linear => ("spectrogram.config.freqScale.linear", "linear"),
-        SpectrogramFreqScale::Log => ("spectrogram.config.freqScale.log", "log"),
-        SpectrogramFreqScale::Mel => ("spectrogram.config.freqScale.mel", "mel"),
-    }
-}
-
-fn window_parts(value: WindowKind) -> (&'static str, &'static str) {
-    match value {
-        WindowKind::Hann => ("spectrogram.config.window.hann", "hann"),
-        WindowKind::BlackmanHarris => {
-            ("spectrogram.config.window.blackmanHarris", "blackmanHarris")
-        }
-        WindowKind::Hamming => ("spectrogram.config.window.hamming", "hamming"),
-    }
-}
-
-fn channel_parts(value: SpectrogramChannelMode) -> (&'static str, &'static str) {
-    match value {
-        SpectrogramChannelMode::Combined => ("spectrogram.config.channelMode.combined", "combined"),
-        SpectrogramChannelMode::SplitChannels => (
-            "spectrogram.config.channelMode.splitChannels",
-            "splitChannels",
-        ),
-        SpectrogramChannelMode::Left => ("spectrogram.config.channelMode.left", "left"),
-        SpectrogramChannelMode::Right => ("spectrogram.config.channelMode.right", "right"),
-        SpectrogramChannelMode::Mid => ("spectrogram.config.channelMode.mid", "mid"),
-        SpectrogramChannelMode::Side => ("spectrogram.config.channelMode.side", "side"),
-    }
-}
-
-fn max_freq_parts(value: bool) -> (&'static str, &'static str) {
-    if value {
-        ("spectrogram.config.maxFreq.cap24k", "cap24k")
-    } else {
-        ("spectrogram.config.maxFreq.auto", "auto")
-    }
-}
-
-fn layout_parts(value: CompareLayout) -> (&'static str, &'static str) {
-    match value {
-        CompareLayout::Stack => ("spectrogram.config.compareLayout.stack", "stack"),
-        CompareLayout::SideBySide => ("spectrogram.config.compareLayout.sideBySide", "sideBySide"),
-        CompareLayout::Wipe => ("spectrogram.config.compareLayout.wipe", "wipe"),
-        CompareLayout::Diff => ("spectrogram.config.compareLayout.diff", "diff"),
-    }
-}
-
-fn align_parts(value: SpectrogramTimeAlign) -> (&'static str, &'static str) {
-    match value {
-        SpectrogramTimeAlign::Seconds => ("spectrogram.config.timeAlign.seconds", "seconds"),
-        SpectrogramTimeAlign::Normalized => {
-            ("spectrogram.config.timeAlign.normalized", "normalized")
-        }
-    }
-}
+const PALETTE_ENTRIES: &[(SpectrogramPaletteChoice, &str, &str)] = &[
+    (
+        SpectrogramPaletteChoice::Spek,
+        "spek",
+        "spectrogram.config.palette.spek",
+    ),
+    (
+        SpectrogramPaletteChoice::Magma,
+        "magma",
+        "spectrogram.config.palette.magma",
+    ),
+    (
+        SpectrogramPaletteChoice::Viridis,
+        "viridis",
+        "spectrogram.config.palette.viridis",
+    ),
+    (
+        SpectrogramPaletteChoice::Inferno,
+        "inferno",
+        "spectrogram.config.palette.inferno",
+    ),
+    (
+        SpectrogramPaletteChoice::Mono,
+        "mono",
+        "spectrogram.config.palette.mono",
+    ),
+    (
+        SpectrogramPaletteChoice::DarkScope,
+        "darkScope",
+        "spectrogram.config.palette.darkScope",
+    ),
+];
+const SCALE_ENTRIES: &[(SpectrogramFreqScale, &str, &str)] = &[
+    (
+        SpectrogramFreqScale::Linear,
+        "linear",
+        "spectrogram.config.freqScale.linear",
+    ),
+    (
+        SpectrogramFreqScale::Log,
+        "log",
+        "spectrogram.config.freqScale.log",
+    ),
+    (
+        SpectrogramFreqScale::Mel,
+        "mel",
+        "spectrogram.config.freqScale.mel",
+    ),
+];
+const WINDOW_ENTRIES: &[(WindowKind, &str, &str)] = &[
+    (WindowKind::Hann, "hann", "spectrogram.config.window.hann"),
+    (
+        WindowKind::BlackmanHarris,
+        "blackmanHarris",
+        "spectrogram.config.window.blackmanHarris",
+    ),
+    (
+        WindowKind::Hamming,
+        "hamming",
+        "spectrogram.config.window.hamming",
+    ),
+];
+const CHANNEL_ENTRIES: &[(SpectrogramChannelMode, &str, &str)] = &[
+    (
+        SpectrogramChannelMode::Combined,
+        "combined",
+        "spectrogram.config.channelMode.combined",
+    ),
+    (
+        SpectrogramChannelMode::SplitChannels,
+        "splitChannels",
+        "spectrogram.config.channelMode.splitChannels",
+    ),
+    (
+        SpectrogramChannelMode::Left,
+        "left",
+        "spectrogram.config.channelMode.left",
+    ),
+    (
+        SpectrogramChannelMode::Right,
+        "right",
+        "spectrogram.config.channelMode.right",
+    ),
+    (
+        SpectrogramChannelMode::Mid,
+        "mid",
+        "spectrogram.config.channelMode.mid",
+    ),
+    (
+        SpectrogramChannelMode::Side,
+        "side",
+        "spectrogram.config.channelMode.side",
+    ),
+];
+const MAX_FREQ_ENTRIES: &[(bool, &str, &str)] = &[
+    (false, "auto", "spectrogram.config.maxFreq.auto"),
+    (true, "cap24k", "spectrogram.config.maxFreq.cap24k"),
+];
+const LAYOUT_ENTRIES: &[(CompareLayout, &str, &str)] = &[
+    (
+        CompareLayout::Stack,
+        "stack",
+        "spectrogram.config.compareLayout.stack",
+    ),
+    (
+        CompareLayout::SideBySide,
+        "sideBySide",
+        "spectrogram.config.compareLayout.sideBySide",
+    ),
+    (
+        CompareLayout::Wipe,
+        "wipe",
+        "spectrogram.config.compareLayout.wipe",
+    ),
+    (
+        CompareLayout::Diff,
+        "diff",
+        "spectrogram.config.compareLayout.diff",
+    ),
+];
+const ALIGN_ENTRIES: &[(SpectrogramTimeAlign, &str, &str)] = &[
+    (
+        SpectrogramTimeAlign::Seconds,
+        "seconds",
+        "spectrogram.config.timeAlign.seconds",
+    ),
+    (
+        SpectrogramTimeAlign::Normalized,
+        "normalized",
+        "spectrogram.config.timeAlign.normalized",
+    ),
+];
 
 fn layout_label(host: &PluginHost, value: CompareLayout, cx: &App) -> String {
-    host.t(layout_parts(value).0, cx)
+    let key = LAYOUT_ENTRIES
+        .iter()
+        .find(|(v, _, _)| *v == value)
+        .map_or("spectrogram.config.compareLayout.stack", |(_, _, k)| k);
+    host.t(key, cx)
 }
 
 #[cfg(test)]

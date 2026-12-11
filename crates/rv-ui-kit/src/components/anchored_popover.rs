@@ -6,26 +6,22 @@
 //! alignment in RTL, occludes underlying hitboxes, and supports both trigger-
 //! relative and custom-anchor-bounds overlay positioning.
 
-use super::focus_scope::FocusScope;
 use super::overlay_layer::{
-    BackgroundPopoverToken, ExtendBeyondWindow as _, OverlayLayerRegistry, beyond_window_area,
+    ExtendBeyondWindow as _, OverlayLayerRegistry, PopupOverlayState, apply_popup_surface_chrome,
+    attach_popup_key_handlers, beyond_window_area,
 };
 use crate::theme::MonoTheme;
 use crate::theme::metrics;
-use gpui_kit::base::actions::Cancel;
-use gpui_kit::base::input::Escape as InputEscape;
 use gpui_kit::base::{
-    Align, DeferredPopover, GlobalState, LogicalStyledExt, POPUP_PRIORITY, Placement, Positioner,
-    StyledExt as _, TestSupportExt,
+    Align, LogicalStyledExt, POPUP_PRIORITY, Placement, Positioner, StyledExt as _, TestSupportExt,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AbsoluteLength, AnimationExt, AnyElement, App, AvailableSpace, Bounds, ElementId, Empty,
     FocusHandle, IntoElement, KeyDownEvent, MouseButton, ParentElement, Pixels, RenderOnce, Role,
-    ScrollHandle, SharedString, StyleRefinement, Styled, WeakFocusHandle, Window, canvas, deferred,
-    div, point, px, size,
+    ScrollHandle, SharedString, StyleRefinement, Styled, Window, canvas, deferred, div, point, px,
+    size,
 };
-use rv_core::ElevationLevel;
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -58,11 +54,7 @@ type KeyCallback = Rc<dyn Fn(&KeyDownEvent, &mut Window, &mut App)>;
 
 struct AnchoredPopoverState {
     uncontrolled_open: bool,
-    scope: FocusScope,
-    origin: Option<WeakFocusHandle>,
-    was_open: bool,
-    deferred_token: Option<DeferredPopover>,
-    bg_token: Option<BackgroundPopoverToken>,
+    overlay: PopupOverlayState,
 }
 
 /// Shell popover positioned relative to a trigger element, an
@@ -105,14 +97,7 @@ pub struct AnchoredPopover {
     on_key_down: Option<KeyCallback>,
 }
 
-impl std::fmt::Debug for AnchoredPopover {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("AnchoredPopover")
-            .field("id", &self.id)
-            .finish_non_exhaustive()
-    }
-}
+impl_debug_non_exhaustive!(AnchoredPopover, id);
 
 impl AnchoredPopover {
     pub fn new(id: impl Into<ElementId>, theme: MonoTheme) -> Self {
@@ -174,37 +159,42 @@ impl AnchoredPopover {
             .close_on_outside_press(false)
     }
 
-    pub fn open(mut self, open: bool) -> Self {
-        self.open = Some(open);
-        self
-    }
-
-    pub fn default_open(mut self, open: bool) -> Self {
-        self.default_open = open;
-        self
-    }
-
-    pub fn trigger(mut self, trigger: impl IntoElement) -> Self {
-        self.trigger = Some(trigger.into_any_element());
-        self
-    }
-
-    pub fn trigger_style(mut self, style: StyleRefinement) -> Self {
-        self.trigger_style = style;
-        self
-    }
-
-    /// Overrides whether pressing the trigger wrapper toggles open state.
-    /// Defaults to `true` when uncontrolled and `false` when controlled via `.open(...)`.
-    pub fn toggle_on_trigger(mut self, toggle: bool) -> Self {
-        self.toggle_on_trigger = Some(toggle);
-        self
-    }
-
-    /// Anchors against an explicit rectangle in window coordinates.
-    pub fn anchor_bounds(mut self, bounds: Bounds<Pixels>) -> Self {
-        self.anchor_bounds = Some(bounds);
-        self
+    builder_setters! {
+        opt open: bool;
+        default_open: bool;
+        opt_el trigger;
+        trigger_style: StyleRefinement;
+        /// Overrides whether pressing the trigger wrapper toggles open state.
+        /// Defaults to `true` when uncontrolled and `false` when controlled via `.open(...)`.
+        opt toggle_on_trigger: bool;
+        /// Anchors against an explicit rectangle in window coordinates.
+        opt anchor_bounds: Bounds<Pixels>;
+        opt placement: Placement;
+        prefer_above: bool;
+        align: PopoverAlign;
+        into offset: AbsoluteLength;
+        into margin: AbsoluteLength;
+        opt max_height: Pixels;
+        match_trigger_width: bool;
+        scrollable: bool;
+        opt scroll_handle: ScrollHandle;
+        /// Paints the elevated popover surface (`bg_elev`, `border_strong`, `RADIUS_XL`, popover
+        /// elevation). Set `false` when passing an already-styled surface such as `mono_menu_surface`.
+        surface: bool;
+        into role: Option<Role>;
+        opt_into accessibility_label: SharedString;
+        opt focus_handle: FocusHandle;
+        opt initial_focus: FocusHandle;
+        /// Controls whether opening grabs focus (set `false` for inline editor autocomplete popovers).
+        auto_focus: bool;
+        opt trap_tab: bool;
+        restore_focus_on_close: bool;
+        close_on_escape: bool;
+        close_on_outside_press: bool;
+        ignore_anchor_outside_press: bool;
+        opt_rc on_open_change: (bool, &mut Window, &mut App);
+        opt_rc on_close: (&mut Window, &mut App);
+        opt_rc on_key_down: (&KeyDownEvent, &mut Window, &mut App);
     }
 
     /// Refines the measured trigger (or container) bounds before positioning.
@@ -213,21 +203,6 @@ impl AnchoredPopover {
         resolve: impl FnOnce(Bounds<Pixels>) -> Bounds<Pixels> + 'static,
     ) -> Self {
         self.resolve_anchor = Some(Box::new(resolve));
-        self
-    }
-
-    pub fn placement(mut self, placement: Placement) -> Self {
-        self.placement = Some(placement);
-        self
-    }
-
-    pub fn prefer_above(mut self, prefer_above: bool) -> Self {
-        self.prefer_above = prefer_above;
-        self
-    }
-
-    pub fn align(mut self, align: PopoverAlign) -> Self {
-        self.align = align;
         self
     }
 
@@ -241,119 +216,9 @@ impl AnchoredPopover {
         self
     }
 
-    pub fn offset(mut self, offset: impl Into<AbsoluteLength>) -> Self {
-        self.offset = offset.into();
-        self
-    }
-
-    pub fn margin(mut self, margin: impl Into<AbsoluteLength>) -> Self {
-        self.margin = margin.into();
-        self
-    }
-
-    pub fn max_height(mut self, max_height: Pixels) -> Self {
-        self.max_height = Some(max_height);
-        self
-    }
-
-    pub fn match_trigger_width(mut self, match_width: bool) -> Self {
-        self.match_trigger_width = match_width;
-        self
-    }
-
-    pub fn scrollable(mut self, scrollable: bool) -> Self {
-        self.scrollable = scrollable;
-        self
-    }
-
-    pub fn scroll_handle(mut self, handle: ScrollHandle) -> Self {
-        self.scroll_handle = Some(handle);
-        self
-    }
-
     /// Alias for [`Self::scroll_handle`] matching GPUI scrollable builder naming.
     pub fn track_scroll(mut self, handle: &ScrollHandle) -> Self {
         self.scroll_handle = Some(handle.clone());
-        self
-    }
-
-    /// Paints the elevated popover surface (`bg_elev`, `border_strong`, `RADIUS_XL`, popover
-    /// elevation).
-    /// Set `false` when passing an already-styled surface such as `mono_menu_surface`.
-    pub fn surface(mut self, surface: bool) -> Self {
-        self.surface = surface;
-        self
-    }
-
-    pub fn role(mut self, role: impl Into<Option<Role>>) -> Self {
-        self.role = role.into();
-        self
-    }
-
-    pub fn accessibility_label(mut self, label: impl Into<SharedString>) -> Self {
-        self.accessibility_label = Some(label.into());
-        self
-    }
-
-    pub fn focus_handle(mut self, handle: FocusHandle) -> Self {
-        self.focus_handle = Some(handle);
-        self
-    }
-
-    pub fn initial_focus(mut self, handle: FocusHandle) -> Self {
-        self.initial_focus = Some(handle);
-        self
-    }
-
-    /// Controls whether opening grabs focus (set `false` for inline editor autocomplete popovers).
-    pub fn auto_focus(mut self, auto_focus: bool) -> Self {
-        self.auto_focus = auto_focus;
-        self
-    }
-
-    pub fn trap_tab(mut self, trap_tab: bool) -> Self {
-        self.trap_tab = Some(trap_tab);
-        self
-    }
-
-    pub fn restore_focus_on_close(mut self, restore: bool) -> Self {
-        self.restore_focus_on_close = restore;
-        self
-    }
-
-    pub fn close_on_escape(mut self, allow: bool) -> Self {
-        self.close_on_escape = allow;
-        self
-    }
-
-    pub fn close_on_outside_press(mut self, allow: bool) -> Self {
-        self.close_on_outside_press = allow;
-        self
-    }
-
-    pub fn ignore_anchor_outside_press(mut self, ignore: bool) -> Self {
-        self.ignore_anchor_outside_press = ignore;
-        self
-    }
-
-    pub fn on_open_change(
-        mut self,
-        handler: impl Fn(bool, &mut Window, &mut App) + 'static,
-    ) -> Self {
-        self.on_open_change = Some(Rc::new(handler));
-        self
-    }
-
-    pub fn on_close(mut self, handler: impl Fn(&mut Window, &mut App) + 'static) -> Self {
-        self.on_close = Some(Rc::new(handler));
-        self
-    }
-
-    pub fn on_key_down(
-        mut self,
-        handler: impl Fn(&KeyDownEvent, &mut Window, &mut App) + 'static,
-    ) -> Self {
-        self.on_key_down = Some(Rc::new(handler));
         self
     }
 }
@@ -387,49 +252,27 @@ impl RenderOnce for AnchoredPopover {
             cx,
             |_, cx| AnchoredPopoverState {
                 uncontrolled_open: default_open,
-                scope: FocusScope::new(cx),
-                origin: None,
-                was_open: false,
-                deferred_token: None,
-                bg_token: None,
+                overlay: PopupOverlayState::new(cx),
             },
         );
 
         let (open, scope) = state.update(cx, |state, cx| {
             let open = controlled_open.unwrap_or(state.uncontrolled_open);
-            let scope = custom_focus
-                .clone()
-                .map(|root| FocusScope { root })
-                .unwrap_or_else(|| state.scope.clone());
-
-            if open && occluded {
-                state.deferred_token = None;
-                state.bg_token = None;
-                if controlled_open.is_none() {
-                    state.uncontrolled_open = false;
-                }
-                state.origin = None;
-                state.was_open = false;
-                return (false, scope);
+            if open && occluded && controlled_open.is_none() {
+                state.uncontrolled_open = false;
             }
-            if open {
-                if state.deferred_token.is_none() && cx.has_global::<GlobalState>() {
-                    state.deferred_token = Some(GlobalState::register_deferred_popover(cx));
-                }
-            } else {
-                state.deferred_token = None;
-                state.bg_token = None;
-            }
-
-            if open && !state.was_open && auto_focus {
-                state.origin = window.focused(cx).map(|h| h.downgrade());
-                let target = initial_focus.as_ref().unwrap_or(&scope.root);
-                target.focus(window, cx);
-            } else if !open && state.was_open && auto_focus && restore_focus_on_close {
-                scope.restore_focus(state.origin.take(), window, cx);
-            }
-            state.was_open = open;
-            (open, scope)
+            let scope = state.overlay.sync(
+                open,
+                occluded,
+                custom_focus.as_ref(),
+                initial_focus.as_ref(),
+                auto_focus,
+                restore_focus_on_close,
+                false,
+                window,
+                cx,
+            );
+            (open && !occluded, scope)
         });
 
         let trigger_bounds_cell: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::new(Cell::new(None));
@@ -491,10 +334,7 @@ impl RenderOnce for AnchoredPopover {
                         if controlled_open.is_none() {
                             state.uncontrolled_open = false;
                         }
-                        state.deferred_token = None;
-                        state.bg_token = None;
-                        state.was_open = false;
-                        state.origin.take()
+                        state.overlay.reset_closed()
                     })
                     .ok()
                     .flatten();
@@ -518,19 +358,14 @@ impl RenderOnce for AnchoredPopover {
 
         if !in_modal {
             let dismiss = dismiss.clone();
-            let weak_state = state.downgrade();
             let token = OverlayLayerRegistry::register_background_dismisser(
                 window,
                 Rc::new(move |window, cx| {
-                    let _ = weak_state.update(cx, |state, _| {
-                        state.deferred_token = None;
-                        state.bg_token = None;
-                    });
                     dismiss(false, window, cx);
                 }),
                 cx,
             );
-            state.update(cx, |state, _| state.bg_token = Some(token));
+            state.update(cx, |state, _| state.overlay.bg_token = Some(token));
         }
 
         let ignore_anchor_outside_press = self.ignore_anchor_outside_press;
@@ -633,14 +468,11 @@ impl RenderOnce for AnchoredPopover {
                     };
                     let max_viewport_w = (area_width - margin * 2.0).max(px(0.));
 
-                    let key_scope = scope.clone();
                     let escape_dismiss = Rc::clone(&dismiss);
-                    let action_dismiss = Rc::clone(&dismiss);
-                    let cancel_dismiss = Rc::clone(&dismiss);
                     let outside_dismiss = Rc::clone(&dismiss);
 
                     let panel_id = id.clone();
-                    let mut panel = div()
+                    let panel = div()
                         .id(id)
                         .test_support()
                         .when_some(role, |this, role| this.role(role))
@@ -659,64 +491,34 @@ impl RenderOnce for AnchoredPopover {
                                 .when_some(scroll_handle, |this, handle| this.track_scroll(&handle))
                         })
                         .when(surface_chrome, |this| {
-                            this.gap(metrics::SPACE_2)
-                                .p(metrics::SPACE_4)
-                                .bg(theme.bg_elev)
-                                .border_1()
-                                .border_color(theme.border_strong)
-                                .rounded(metrics::RADIUS_XL)
-                                .shadow(crate::elevation::elevation_shadows(
-                                    ElevationLevel::Popover,
-                                    &theme,
-                                ))
-                        })
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                            cx.stop_propagation();
-                        })
-                        .capture_key_down(move |event, window, cx| {
-                            if trap_tab {
-                                key_scope.trap_tab(&event.keystroke, window, cx);
-                            }
-                            if let Some(extra) = &on_key_down {
-                                extra(event, window, cx);
-                            }
-                            if close_on_escape
-                                && event.keystroke.key == "escape"
-                                && !OverlayLayerRegistry::has_open_dropdown_menu(window, cx)
+                            apply_popup_surface_chrome(this, &theme)
+                        });
+                    let mut panel = attach_popup_key_handlers(
+                        panel,
+                        scope,
+                        trap_tab,
+                        close_on_escape,
+                        true,
+                        true,
+                        on_key_down,
+                        Rc::new(move |window, cx| escape_dismiss(true, window, cx)),
+                    )
+                    .when(close_on_outside, |this| {
+                        let outside_trigger_cell = Rc::clone(&outside_trigger_cell);
+                        this.on_mouse_down_out(move |event, window, cx| {
+                            if OverlayLayerRegistry::has_open_dropdown_menu(window, cx)
+                                || (ignore_anchor_outside_press && anchor.contains(&event.position))
+                                || outside_trigger_cell
+                                    .get()
+                                    .is_some_and(|bounds| bounds.contains(&event.position))
                             {
-                                escape_dismiss(true, window, cx);
-                                cx.stop_propagation();
+                                return;
                             }
+                            outside_dismiss(false, window, cx);
                         })
-                        .on_action(move |_: &InputEscape, window, cx| {
-                            if close_on_escape {
-                                action_dismiss(true, window, cx);
-                                cx.stop_propagation();
-                            }
-                        })
-                        .on_action(move |_: &Cancel, window, cx| {
-                            if close_on_escape {
-                                cancel_dismiss(true, window, cx);
-                                cx.stop_propagation();
-                            }
-                        })
-                        .when(close_on_outside, |this| {
-                            let outside_trigger_cell = Rc::clone(&outside_trigger_cell);
-                            this.on_mouse_down_out(move |event, window, cx| {
-                                if OverlayLayerRegistry::has_open_dropdown_menu(window, cx)
-                                    || (ignore_anchor_outside_press
-                                        && anchor.contains(&event.position))
-                                    || outside_trigger_cell
-                                        .get()
-                                        .is_some_and(|bounds| bounds.contains(&event.position))
-                                {
-                                    return;
-                                }
-                                outside_dismiss(false, window, cx);
-                            })
-                        })
-                        .children(children)
-                        .refine_style(&surface_style);
+                    })
+                    .children(children)
+                    .refine_style(&surface_style);
 
                     if surface_chrome && max_height.is_some() && !scrollable {
                         panel = panel.overflow_hidden();

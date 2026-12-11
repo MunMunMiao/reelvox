@@ -1120,3 +1120,119 @@ fn solve_grid_dodge_nearest_resolves_wide_player_over_tall_blocks_without_deadlo
         assert_eq!(tall.rect().bottom(), GRID_ROWS);
     }
 }
+
+#[test]
+#[ignore = "benchmark: canvas solver hot paths"]
+fn bench_canvas_solver_hot_paths() {
+    use std::time::Instant;
+    let tabs = tabs_map(vec![
+        tab("t-player", "player", "live"),
+        tab("t-library", "library", "main"),
+        tab("t-lyrics", "lyrics.live", "live"),
+        tab("t-chat", "chat", "ai"),
+        tab("t-cover", "cover-viewer", "cover"),
+        tab("t-props", "properties", "props"),
+        tab("t-spec", "spectrum", "spec"),
+        tab("t-peak", "peak-meter", "peak"),
+    ]);
+    let items = vec![
+        block("library", "t-library", 0, 0, 24, 24),
+        block("chat", "t-chat", 24, 0, 12, 16),
+        block("lyrics", "t-lyrics", 36, 0, 12, 16),
+        block("cover", "t-cover", 24, 16, 12, 8),
+        block("props", "t-props", 36, 16, 12, 8),
+        block("spec", "t-spec", 0, 24, 16, 4),
+        block("peak", "t-peak", 16, 24, 16, 4),
+        block("player", "t-player", 0, 28, 48, 4),
+    ];
+    let narrow_stage = CanvasSizePx {
+        width: 960,
+        height: 600,
+    };
+    let wide_stage = CanvasSizePx {
+        width: 1280,
+        height: 720,
+    };
+    let bounded_fn = |plugin: &str, span: (u16, u16)| {
+        let (min_w, min_h) = spec_min_size(plugin, span);
+        ItemSizeBounds {
+            min_w,
+            min_h,
+            preferred_max_h: (plugin == "player").then_some(72),
+        }
+    };
+
+    let t0 = Instant::now();
+    for _ in 0..10_000 {
+        let layout = solve_stage_tracks_bounded(
+            &items,
+            &tabs,
+            CanvasResizeMode::FollowNoOverflow,
+            narrow_stage,
+            bounded_fn,
+        );
+        std::hint::black_box(layout);
+    }
+    let tracks_narrow_us = t0.elapsed().as_micros();
+
+    let t0 = Instant::now();
+    for _ in 0..10_000 {
+        let min = compute_min_stage_pixels(
+            &items,
+            &tabs,
+            CanvasResizeMode::FollowNoOverflow,
+            spec_min_size,
+        );
+        std::hint::black_box(min);
+    }
+    let min_stage_us = t0.elapsed().as_micros();
+
+    // Infeasible direct drop exercises the 96-candidate nearest search
+    let rest3 = vec![
+        block("player", "t-player", 0, 28, 48, 4),
+        block("library", "t-library", 0, 0, 32, 28),
+        block("lyrics", "t-lyrics", 32, 0, 16, 28),
+    ];
+    let desired = GridRect::new(0, 10, 48, 4);
+    let t0 = Instant::now();
+    for _ in 0..1_000 {
+        let solved = solve_grid_dodge_nearest(
+            &rest3,
+            &tabs,
+            "player",
+            desired,
+            CanvasResizeMode::FollowNoOverflow,
+            wide_stage,
+            spec_min_size,
+        );
+        std::hint::black_box(solved);
+    }
+    let dodge_nearest_3_us = t0.elapsed().as_micros();
+
+    let t0 = Instant::now();
+    for _ in 0..500 {
+        let solved = solve_grid_dodge_nearest(
+            &items,
+            &tabs,
+            "player",
+            GridRect::new(0, 12, 48, 4),
+            CanvasResizeMode::FollowNoOverflow,
+            wide_stage,
+            spec_min_size,
+        );
+        std::hint::black_box(solved);
+    }
+    let dodge_nearest_8_us = t0.elapsed().as_micros();
+
+    println!(
+        "\n=== CANVAS SOLVER BENCHMARK ===\n\
+         solve_stage_tracks_bounded_narrow_10k_us={tracks_narrow_us} ({:.2} us/call)\n\
+         compute_min_stage_pixels_10k_us={min_stage_us} ({:.2} us/call)\n\
+         solve_grid_dodge_nearest_3items_1k_us={dodge_nearest_3_us} ({:.2} us/call)\n\
+         solve_grid_dodge_nearest_8items_500_us={dodge_nearest_8_us} ({:.2} us/call)",
+        tracks_narrow_us as f64 / 10_000.0,
+        min_stage_us as f64 / 10_000.0,
+        dodge_nearest_3_us as f64 / 1_000.0,
+        dodge_nearest_8_us as f64 / 500.0,
+    );
+}

@@ -33,14 +33,7 @@ pub struct EmptyState {
     theme: MonoTheme,
 }
 
-impl std::fmt::Debug for EmptyState {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("EmptyState")
-            .field("id", &self.id)
-            .finish_non_exhaustive()
-    }
-}
+impl_debug_non_exhaustive!(EmptyState, id);
 
 impl EmptyState {
     pub fn new(
@@ -61,14 +54,9 @@ impl EmptyState {
         }
     }
 
-    pub fn action(mut self, action: impl IntoElement) -> Self {
-        self.action = Some(action.into_any_element());
-        self
-    }
-
-    pub fn density(mut self, density: EmptyDensity) -> Self {
-        self.density = density;
-        self
+    builder_setters! {
+        opt_el action;
+        density: EmptyDensity;
     }
 }
 

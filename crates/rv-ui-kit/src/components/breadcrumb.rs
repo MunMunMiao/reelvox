@@ -35,14 +35,7 @@ pub struct Crumb {
     on_click: Option<CrumbClick>,
 }
 
-impl std::fmt::Debug for Crumb {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("Crumb")
-            .field("id", &self.id)
-            .finish_non_exhaustive()
-    }
-}
+impl_debug_non_exhaustive!(Crumb, id);
 
 impl Crumb {
     pub fn new(id: impl Into<SharedString>, label: impl Into<SharedString>) -> Self {
@@ -54,16 +47,11 @@ impl Crumb {
         }
     }
 
-    /// Id of the inner text node (defaults to `breadcrumb-item`).
-    pub fn item_id(mut self, item_id: impl Into<SharedString>) -> Self {
-        self.item_id = Some(item_id.into());
-        self
-    }
-
-    /// Make the crumb a button that navigates back to this level.
-    pub fn on_click(mut self, on_click: impl Fn(&mut Window, &mut App) + 'static) -> Self {
-        self.on_click = Some(Rc::new(on_click));
-        self
+    builder_setters! {
+        /// Id of the inner text node (defaults to `breadcrumb-item`).
+        opt_into item_id: SharedString;
+        /// Make the crumb a button that navigates back to this level.
+        opt_rc on_click: (&mut Window, &mut App);
     }
 }
 
@@ -97,16 +85,11 @@ impl MonoBreadcrumb {
         }
     }
 
-    pub fn crumbs(mut self, crumbs: impl IntoIterator<Item = Crumb>) -> Self {
-        self.crumbs.extend(crumbs);
-        self
-    }
-
-    /// Force right-to-left separators even when the global layout direction is LTR
-    /// (for a window whose content follows another locale).
-    pub fn rtl(mut self, rtl: bool) -> Self {
-        self.rtl = rtl;
-        self
+    builder_setters! {
+        into_vec crumbs: Crumb;
+        /// Force right-to-left separators even when the global layout direction is LTR
+        /// (for a window whose content follows another locale).
+        rtl: bool;
     }
 }
 

@@ -640,12 +640,50 @@ pub async fn transcode_loaded_tracks_with_progress(
         });
     };
 
+    let handle_worker =
+        |res: Result<Result<(usize, TranscodeOutcome), TranscodeError>, tokio::task::JoinError>,
+         active_paths: &mut BTreeMap<usize, String>,
+         indexed_outcomes: &mut Vec<(usize, TranscodeOutcome)>,
+         completed: &mut usize,
+         failed: &mut usize,
+         skipped: &mut usize,
+         cancelled_error: &mut Option<TranscodeError>,
+         fatal_worker_error: &mut Option<TranscodeError>,
+         progress: &mut dyn FnMut(&TranscodeBatchUpdate)|
+         -> bool {
+            match res {
+                Ok(Ok(done)) => {
+                    active_paths.remove(&done.0);
+                    emit_done(
+                        done,
+                        indexed_outcomes,
+                        completed,
+                        failed,
+                        skipped,
+                        active_paths,
+                        progress,
+                    );
+                    true
+                }
+                Ok(Err(err)) => {
+                    batch_cancel.store(true, Ordering::Relaxed);
+                    cancelled_error.get_or_insert(err);
+                    false
+                }
+                Err(join_error) => {
+                    batch_cancel.store(true, Ordering::Relaxed);
+                    fatal_worker_error.get_or_insert_with(|| {
+                        TranscodeError::io(format!("Transcode worker failed: {join_error}"))
+                    });
+                    false
+                }
+            }
+        };
+
     for (index, track) in rows.into_iter().enumerate() {
         if batch_cancel.load(Ordering::Relaxed) {
-            batch_cancel.store(true, Ordering::Relaxed);
-            if cancelled_error.is_none() {
-                cancelled_error = Some(TranscodeError::cancelled("Batch transcode aborted"));
-            }
+            cancelled_error
+                .get_or_insert_with(|| TranscodeError::cancelled("Batch transcode aborted"));
             break;
         }
         if track.row.missing || !Path::new(&track.row.path).exists() {
@@ -668,36 +706,21 @@ pub async fn transcode_loaded_tracks_with_progress(
             continue;
         }
         while tasks.len() >= worker_limit {
-            match tasks.join_next().await.expect("transcode worker") {
-                Ok(Ok(done)) => {
-                    active_paths.remove(&done.0);
-                    emit_done(
-                        done,
-                        &mut indexed_outcomes,
-                        &mut completed,
-                        &mut failed,
-                        &mut skipped,
-                        &active_paths,
-                        &mut progress,
-                    );
-                    tokio::task::yield_now().await;
-                }
-                Ok(Err(err)) => {
-                    batch_cancel.store(true, Ordering::Relaxed);
-                    if cancelled_error.is_none() {
-                        cancelled_error = Some(err);
-                    }
-                    break;
-                }
-                Err(join_error) => {
-                    batch_cancel.store(true, Ordering::Relaxed);
-                    if fatal_worker_error.is_none() {
-                        fatal_worker_error = Some(TranscodeError::io(format!(
-                            "Transcode worker failed: {join_error}"
-                        )));
-                    }
-                    break;
-                }
+            let res = tasks.join_next().await.expect("transcode worker");
+            if handle_worker(
+                res,
+                &mut active_paths,
+                &mut indexed_outcomes,
+                &mut completed,
+                &mut failed,
+                &mut skipped,
+                &mut cancelled_error,
+                &mut fatal_worker_error,
+                &mut progress,
+            ) {
+                tokio::task::yield_now().await;
+            } else {
+                break;
             }
         }
         if cancelled_error.is_some()
@@ -744,34 +767,18 @@ pub async fn transcode_loaded_tracks_with_progress(
     // Drain in-flight workers without `tasks.abort_all()` so each active worker exits through
     // `ReapGuard::reap` (kill + wait) before its staging and reservation files are unlinked.
     while let Some(res) = tasks.join_next().await {
-        match res {
-            Ok(Ok(done)) => {
-                active_paths.remove(&done.0);
-                emit_done(
-                    done,
-                    &mut indexed_outcomes,
-                    &mut completed,
-                    &mut failed,
-                    &mut skipped,
-                    &active_paths,
-                    &mut progress,
-                );
-                tokio::task::yield_now().await;
-            }
-            Ok(Err(err)) => {
-                batch_cancel.store(true, Ordering::Relaxed);
-                if cancelled_error.is_none() {
-                    cancelled_error = Some(err);
-                }
-            }
-            Err(join_error) => {
-                batch_cancel.store(true, Ordering::Relaxed);
-                if fatal_worker_error.is_none() {
-                    fatal_worker_error = Some(TranscodeError::io(format!(
-                        "Transcode worker failed: {join_error}"
-                    )));
-                }
-            }
+        if handle_worker(
+            res,
+            &mut active_paths,
+            &mut indexed_outcomes,
+            &mut completed,
+            &mut failed,
+            &mut skipped,
+            &mut cancelled_error,
+            &mut fatal_worker_error,
+            &mut progress,
+        ) {
+            tokio::task::yield_now().await;
         }
     }
 
@@ -1143,35 +1150,14 @@ fn map_scope(error: ScopeError) -> TranscodeError {
     }
 }
 
-fn preset(
-    id: TranscodePresetId,
-    container: &str,
-    codec: &str,
-    extension: &str,
-    bitrate_kbps: Option<i64>,
-    variable_bitrate: bool,
-    lossless: bool,
-    carries_cover: bool,
-) -> TranscodePreset {
-    TranscodePreset {
-        id,
-        container: container.to_owned(),
-        codec: codec.to_owned(),
-        extension: extension.to_owned(),
-        bitrate_kbps,
-        variable_bitrate,
-        lossless,
-        carries_cover,
-    }
-}
-
 fn presets() -> &'static [TranscodePreset] {
+    use TranscodePresetId as Id;
     use std::sync::OnceLock;
     static PRESETS: OnceLock<Vec<TranscodePreset>> = OnceLock::new();
     PRESETS.get_or_init(|| {
-        vec![
-            preset(
-                TranscodePresetId::Mp3Cbr320,
+        [
+            (
+                Id::Mp3Cbr320,
                 "mp3",
                 "mp3",
                 "mp3",
@@ -1180,18 +1166,9 @@ fn presets() -> &'static [TranscodePreset] {
                 false,
                 true,
             ),
-            preset(
-                TranscodePresetId::Mp3Vbr0,
-                "mp3",
-                "mp3",
-                "mp3",
-                None,
-                true,
-                false,
-                true,
-            ),
-            preset(
-                TranscodePresetId::Aac256,
+            (Id::Mp3Vbr0, "mp3", "mp3", "mp3", None, true, false, true),
+            (
+                Id::Aac256,
                 "mp4",
                 "aac",
                 "m4a",
@@ -1200,28 +1177,10 @@ fn presets() -> &'static [TranscodePreset] {
                 false,
                 true,
             ),
-            preset(
-                TranscodePresetId::Alac,
-                "mp4",
-                "alac",
-                "m4a",
-                None,
-                true,
-                true,
-                true,
-            ),
-            preset(
-                TranscodePresetId::Flac,
-                "flac",
-                "flac",
-                "flac",
-                None,
-                true,
-                true,
-                true,
-            ),
-            preset(
-                TranscodePresetId::Opus160,
+            (Id::Alac, "mp4", "alac", "m4a", None, true, true, true),
+            (Id::Flac, "flac", "flac", "flac", None, true, true, true),
+            (
+                Id::Opus160,
                 "ogg",
                 "opus",
                 "opus",
@@ -1230,17 +1189,33 @@ fn presets() -> &'static [TranscodePreset] {
                 false,
                 false,
             ),
-            preset(
-                TranscodePresetId::Wav,
-                "wav",
-                "pcm",
-                "wav",
-                None,
-                false,
-                true,
-                false,
-            ),
+            (Id::Wav, "wav", "pcm", "wav", None, false, true, false),
         ]
+        .into_iter()
+        .map(
+            |(
+                id,
+                container,
+                codec,
+                extension,
+                bitrate_kbps,
+                variable_bitrate,
+                lossless,
+                carries_cover,
+            )| {
+                TranscodePreset {
+                    id,
+                    container: container.to_owned(),
+                    codec: codec.to_owned(),
+                    extension: extension.to_owned(),
+                    bitrate_kbps,
+                    variable_bitrate,
+                    lossless,
+                    carries_cover,
+                }
+            },
+        )
+        .collect()
     })
 }
 

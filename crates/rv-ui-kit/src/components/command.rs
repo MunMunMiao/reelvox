@@ -17,7 +17,6 @@ use gpui_kit::{
     AnyElement, App, DefiniteLength, ElementId, Entity, IntoElement, ParentElement, Rems,
     RenderOnce, SharedString, Styled, Window, div, px, rems,
 };
-use std::fmt;
 use std::rc::Rc;
 
 /// Matches upstream `CommandState::item_row`'s `.px_2()` / `.py_1p5()` rem padding so
@@ -36,16 +35,7 @@ pub struct MonoCommandItem {
     child: Option<RowRenderer>,
 }
 
-impl fmt::Debug for MonoCommandItem {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("MonoCommandItem")
-            .field("id", &self.id)
-            .field("label", &self.label)
-            .field("disabled", &self.disabled)
-            .finish_non_exhaustive()
-    }
-}
+impl_debug_non_exhaustive!(MonoCommandItem, id, label, disabled);
 
 impl MonoCommandItem {
     pub fn new(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Self {
@@ -58,17 +48,16 @@ impl MonoCommandItem {
         }
     }
 
+    builder_setters! {
+        disabled: bool;
+    }
+
     pub fn keywords<I, S>(mut self, keywords: I) -> Self
     where
         I: IntoIterator<Item = S>,
         S: Into<SharedString>,
     {
         self.keywords = keywords.into_iter().map(Into::into).collect();
-        self
-    }
-
-    pub fn disabled(mut self, disabled: bool) -> Self {
-        self.disabled = disabled;
         self
     }
 
@@ -136,13 +125,7 @@ impl Default for MonoCommandGroup {
     }
 }
 
-impl fmt::Debug for MonoCommandGroup {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("MonoCommandGroup")
-            .finish_non_exhaustive()
-    }
-}
+impl_debug_non_exhaustive!(MonoCommandGroup);
 
 impl MonoCommandGroup {
     pub fn new() -> Self {
@@ -151,10 +134,9 @@ impl MonoCommandGroup {
         }
     }
 
-    pub fn label(mut self, label: impl Into<SharedString>) -> Self {
-        self.inner = self.inner.label(label);
-        self
-    }
+    delegate_inner!(inner;
+        into label(label: SharedString);
+    );
 
     pub fn item(mut self, item: MonoCommandItem) -> Self {
         self.inner = self.inner.item(item.into_base());
@@ -175,12 +157,31 @@ pub struct MonoCommand {
     inner: Command,
 }
 
-impl fmt::Debug for MonoCommand {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("MonoCommand")
-            .finish_non_exhaustive()
-    }
+impl_debug_non_exhaustive!(MonoCommand);
+
+macro_rules! delegate_command_slots {
+    ($($name:ident),*) => {$(
+        pub fn $name<F, E>(mut self, f: F) -> Self
+        where
+            F: Fn(&CommandState, &mut Window, &mut App) -> E + 'static,
+            E: IntoElement,
+        {
+            self.inner = self.inner.$name(f);
+            self
+        }
+    )*};
+}
+
+macro_rules! delegate_command_callbacks {
+    ($($name:ident ( $($arg:ty),* )),* $(,)?) => {$(
+        pub fn $name<F>(mut self, callback: F) -> Self
+        where
+            F: Fn($($arg),*) + 'static,
+        {
+            self.inner = self.inner.$name(callback);
+            self
+        }
+    )*};
 }
 
 impl MonoCommand {
@@ -190,52 +191,19 @@ impl MonoCommand {
         }
     }
 
-    pub fn searchable(mut self, searchable: bool) -> Self {
-        self.inner = self.inner.searchable(searchable);
-        self
-    }
+    delegate_inner!(inner;
+        searchable(searchable: bool);
+        filterable(filterable: bool);
+        bordered(bordered: bool);
+        into max_h(height: DefiniteLength);
+    );
 
-    pub fn filterable(mut self, filterable: bool) -> Self {
-        self.inner = self.inner.filterable(filterable);
-        self
-    }
-
-    pub fn bordered(mut self, bordered: bool) -> Self {
-        self.inner = self.inner.bordered(bordered);
-        self
-    }
-
-    pub fn max_h(mut self, height: impl Into<DefiniteLength>) -> Self {
-        self.inner = self.inner.max_h(height);
-        self
-    }
-
-    pub fn empty<F, E>(mut self, f: F) -> Self
-    where
-        F: Fn(&CommandState, &mut Window, &mut App) -> E + 'static,
-        E: IntoElement,
-    {
-        self.inner = self.inner.empty(f);
-        self
-    }
-
-    pub fn header<F, E>(mut self, f: F) -> Self
-    where
-        F: Fn(&CommandState, &mut Window, &mut App) -> E + 'static,
-        E: IntoElement,
-    {
-        self.inner = self.inner.header(f);
-        self
-    }
-
-    pub fn footer<F, E>(mut self, f: F) -> Self
-    where
-        F: Fn(&CommandState, &mut Window, &mut App) -> E + 'static,
-        E: IntoElement,
-    {
-        self.inner = self.inner.footer(f);
-        self
-    }
+    delegate_command_slots!(empty, header, footer);
+    delegate_command_callbacks!(
+        on_confirm(IndexPath, &mut Window, &mut App),
+        on_select(IndexPath, &mut Window, &mut App),
+        on_cancel(&mut Window, &mut App),
+    );
 
     pub fn item(mut self, item: MonoCommandItem) -> Self {
         self.inner = self.inner.item(item.into_base());
@@ -244,30 +212,6 @@ impl MonoCommand {
 
     pub fn group(mut self, group: MonoCommandGroup) -> Self {
         self.inner = self.inner.group(group.inner);
-        self
-    }
-
-    pub fn on_confirm<F>(mut self, callback: F) -> Self
-    where
-        F: Fn(IndexPath, &mut Window, &mut App) + 'static,
-    {
-        self.inner = self.inner.on_confirm(callback);
-        self
-    }
-
-    pub fn on_select<F>(mut self, callback: F) -> Self
-    where
-        F: Fn(IndexPath, &mut Window, &mut App) + 'static,
-    {
-        self.inner = self.inner.on_select(callback);
-        self
-    }
-
-    pub fn on_cancel<F>(mut self, callback: F) -> Self
-    where
-        F: Fn(&mut Window, &mut App) + 'static,
-    {
-        self.inner = self.inner.on_cancel(callback);
         self
     }
 }

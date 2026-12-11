@@ -15,13 +15,7 @@ pub struct ProvidersPage {
     _inputs: Vec<Subscription>,
 }
 
-impl std::fmt::Debug for ProvidersPage {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("ProvidersPage")
-            .finish_non_exhaustive()
-    }
-}
+debug_non_exhaustive!(ProvidersPage);
 
 impl ProvidersPage {
     pub(in crate::settings) fn new(
@@ -149,12 +143,9 @@ impl SettingsPageView for ProvidersPage {
             self.providers.adding = false;
             self.providers.editing = false;
             for input in [&self.providers.add_key, &self.providers.key] {
-                input.update(cx, |input, cx| {
-                    input.set_value("", window, cx);
-                    input.set_masked(true, window, cx);
-                });
+                clear_masked_input(input, window, cx);
             }
-            set_text(&self.providers.model_filter, "", window, cx);
+            set_input_text(&self.providers.model_filter, "", window, cx);
         }
         cx.notify();
     }

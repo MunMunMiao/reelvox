@@ -148,399 +148,298 @@ fn role(role: MenuRole, label: &'static str) -> MenuTemplateEntry {
     MenuTemplateEntry::Role { role, label }
 }
 
+fn submenu(label: &'static str, items: Vec<MenuTemplateEntry>) -> MenuTemplateEntry {
+    MenuTemplateEntry::Submenu { label, items }
+}
+
+fn checkbox(
+    action: MenuAction,
+    label: &'static str,
+    checked: bool,
+    enabled: bool,
+) -> MenuTemplateEntry {
+    MenuTemplateEntry::Checkbox {
+        action,
+        label,
+        accelerator: None,
+        checked,
+        enabled,
+    }
+}
+
 pub fn build_application_menu_template(state: ApplicationMenuState<'_>) -> Vec<MenuTemplateEntry> {
+    use MenuAction as A;
+    use MenuRole as R;
+    use MenuTemplateEntry::Separator as Sep;
+
     let copy = menu_copy(state.locale);
     let is_mac = state.platform == SupportedPlatform::Darwin;
-    let workbench_enabled = !state.welcome_active;
-    let library_enabled = state.library_mounted && !state.welcome_active;
-    let listed: Vec<ColumnId> = state
-        .visible_columns
-        .map(<[ColumnId]>::to_vec)
-        .unwrap_or_else(|| CORE_COLUMN_IDS.to_vec());
+    let wb = !state.welcome_active;
+    let lib = state.library_mounted && wb;
     let mut seen = HashSet::new();
-    let unique_active: Vec<ColumnId> = listed
-        .into_iter()
-        .filter(|column| seen.insert(*column))
+    let unique_active: Vec<ColumnId> = state
+        .visible_columns
+        .unwrap_or(&CORE_COLUMN_IDS)
+        .iter()
+        .copied()
+        .filter(|col| seen.insert(*col))
         .collect();
 
-    let mut template = Vec::new();
+    let mut template = Vec::with_capacity(7);
     if is_mac {
-        template.push(MenuTemplateEntry::Submenu {
-            label: copy.app_name,
-            items: vec![
-                action(MenuAction::SettingsAbout, copy.about, None, true),
-                MenuTemplateEntry::Separator,
-                action(
-                    MenuAction::SettingsGeneral,
-                    copy.settings,
-                    Some("CmdOrCtrl+,"),
-                    true,
-                ),
-                action(
-                    MenuAction::SettingsPlayback,
-                    copy.playback_settings,
-                    None,
-                    true,
-                ),
-                MenuTemplateEntry::Separator,
-                role(MenuRole::Services, copy.services),
-                MenuTemplateEntry::Separator,
-                role(MenuRole::Hide, copy.hide),
-                role(MenuRole::HideOthers, copy.hide_others),
-                role(MenuRole::Unhide, copy.unhide),
-                MenuTemplateEntry::Separator,
-                role(MenuRole::Quit, copy.quit),
+        template.push(submenu(
+            copy.app_name,
+            vec![
+                action(A::SettingsAbout, copy.about, None, true),
+                Sep,
+                action(A::SettingsGeneral, copy.settings, Some("CmdOrCtrl+,"), true),
+                action(A::SettingsPlayback, copy.playback_settings, None, true),
+                Sep,
+                role(R::Services, copy.services),
+                Sep,
+                role(R::Hide, copy.hide),
+                role(R::HideOthers, copy.hide_others),
+                role(R::Unhide, copy.unhide),
+                Sep,
+                role(R::Quit, copy.quit),
             ],
-        });
+        ));
     }
 
     let mut file_items = vec![
+        action(A::ImportFolder, copy.add_folder, Some("CmdOrCtrl+O"), wb),
         action(
-            MenuAction::ImportFolder,
-            copy.add_folder,
-            Some("CmdOrCtrl+O"),
-            workbench_enabled,
-        ),
-        action(
-            MenuAction::ImportFiles,
+            A::ImportFiles,
             copy.add_files,
             Some("CmdOrCtrl+Shift+O"),
-            workbench_enabled,
+            wb,
         ),
-        action(MenuAction::ImportCue, copy.add_cue, None, workbench_enabled),
-        MenuTemplateEntry::Separator,
-        action(
-            MenuAction::WorklistNew,
-            copy.new_list,
-            Some("CmdOrCtrl+N"),
-            library_enabled,
-        ),
-        action(
-            MenuAction::WorklistRename,
-            copy.rename_list,
-            None,
-            library_enabled,
-        ),
-        action(
-            MenuAction::WorklistDuplicate,
-            copy.duplicate_list,
-            None,
-            library_enabled,
-        ),
-        action(
-            MenuAction::WorklistDelete,
-            copy.delete_list,
-            None,
-            library_enabled,
-        ),
-        MenuTemplateEntry::Separator,
+        action(A::ImportCue, copy.add_cue, None, wb),
+        Sep,
+        action(A::WorklistNew, copy.new_list, Some("CmdOrCtrl+N"), lib),
+        action(A::WorklistRename, copy.rename_list, None, lib),
+        action(A::WorklistDuplicate, copy.duplicate_list, None, lib),
+        action(A::WorklistDelete, copy.delete_list, None, lib),
+        Sep,
     ];
     if is_mac {
-        file_items.push(role(MenuRole::Close, copy.close_window));
+        file_items.push(role(R::Close, copy.close_window));
     } else {
         file_items.extend([
-            action(
-                MenuAction::SettingsGeneral,
-                copy.settings,
-                Some("CmdOrCtrl+,"),
-                true,
-            ),
-            action(
-                MenuAction::SettingsPlayback,
-                copy.playback_settings,
-                None,
-                true,
-            ),
-            MenuTemplateEntry::Separator,
-            role(MenuRole::Quit, copy.quit),
+            action(A::SettingsGeneral, copy.settings, Some("CmdOrCtrl+,"), true),
+            action(A::SettingsPlayback, copy.playback_settings, None, true),
+            Sep,
+            role(R::Quit, copy.quit),
         ]);
     }
-    template.push(MenuTemplateEntry::Submenu {
-        label: copy.file,
-        items: file_items,
-    });
+    template.push(submenu(copy.file, file_items));
 
-    template.push(MenuTemplateEntry::Submenu {
-        label: copy.edit,
-        items: vec![
-            role(MenuRole::Undo, copy.undo),
-            role(MenuRole::Redo, copy.redo),
-            MenuTemplateEntry::Separator,
-            role(MenuRole::Cut, copy.cut),
-            role(MenuRole::Copy, copy.copy),
-            role(MenuRole::Paste, copy.paste),
-            role(MenuRole::SelectAll, copy.select_all),
-            MenuTemplateEntry::Separator,
+    template.push(submenu(
+        copy.edit,
+        vec![
+            role(R::Undo, copy.undo),
+            role(R::Redo, copy.redo),
+            Sep,
+            role(R::Cut, copy.cut),
+            role(R::Copy, copy.copy),
+            role(R::Paste, copy.paste),
+            role(R::SelectAll, copy.select_all),
+            Sep,
             action(
-                MenuAction::EditUndo,
+                A::EditUndo,
                 copy.undo_tag_edit,
                 Some("CmdOrCtrl+Shift+Z"),
-                workbench_enabled,
+                wb,
             ),
+            action(A::WorklistRemoveSelected, copy.remove_selected, None, lib),
+            Sep,
             action(
-                MenuAction::WorklistRemoveSelected,
-                copy.remove_selected,
-                None,
-                library_enabled,
-            ),
-            MenuTemplateEntry::Separator,
-            action(
-                MenuAction::LibraryFocusSearch,
+                A::LibraryFocusSearch,
                 copy.find_in_library,
                 Some("CmdOrCtrl+F"),
-                workbench_enabled,
+                wb,
             ),
             action(
-                MenuAction::DialogCommandPalette,
+                A::DialogCommandPalette,
                 copy.command_palette,
                 Some("CmdOrCtrl+Shift+P"),
-                workbench_enabled,
+                wb,
             ),
         ],
-    });
-
-    template.push(MenuTemplateEntry::Submenu {
-        label: copy.playback,
-        items: vec![
-            action(
-                MenuAction::PlaybackToggle,
-                copy.play_pause,
-                None,
-                workbench_enabled,
-            ),
-            action(MenuAction::PlaybackStop, copy.stop, None, workbench_enabled),
-            action(
-                MenuAction::PlaybackPrev,
-                copy.prev_track,
-                None,
-                workbench_enabled,
-            ),
-            action(
-                MenuAction::PlaybackNext,
-                copy.next_track,
-                None,
-                workbench_enabled,
-            ),
-            MenuTemplateEntry::Separator,
-            MenuTemplateEntry::Submenu {
-                label: copy.playback_order,
-                items: vec![
-                    radio(
-                        MenuAction::PlaybackModeSequential,
-                        copy.mode_sequential,
-                        state.playback_mode == PlaybackMode::Sequential,
-                    ),
-                    radio(
-                        MenuAction::PlaybackModeRepeatAll,
-                        copy.mode_repeat_all,
-                        state.playback_mode == PlaybackMode::RepeatAll,
-                    ),
-                    radio(
-                        MenuAction::PlaybackModeRepeatOne,
-                        copy.mode_repeat_one,
-                        state.playback_mode == PlaybackMode::RepeatOne,
-                    ),
-                    radio(
-                        MenuAction::PlaybackModeRandom,
-                        copy.mode_random,
-                        state.playback_mode == PlaybackMode::Random,
-                    ),
-                    radio(
-                        MenuAction::PlaybackModeShuffle,
-                        copy.mode_shuffle,
-                        state.playback_mode == PlaybackMode::Shuffle,
-                    ),
-                ],
-            },
-            MenuTemplateEntry::Separator,
-            action(
-                MenuAction::PlaybackToggleMute,
-                copy.toggle_mute,
-                None,
-                workbench_enabled,
-            ),
-        ],
-    });
-
-    let mut format_items = vec![
-        action(
-            MenuAction::ViewFilterFormatAll,
-            copy.filter_all,
-            None,
-            library_enabled,
-        ),
-        MenuTemplateEntry::Separator,
-    ];
-    format_items.extend(
-        FORMAT_FILTER_MENU_ITEMS.map(|(label, id)| action(id, label, None, library_enabled)),
-    );
-    let mut column_items = Vec::new();
-    for (column, id) in COLUMN_MENU_ITEMS {
-        let checked = unique_active.contains(&column);
-        column_items.push(MenuTemplateEntry::Checkbox {
-            action: id,
-            label: copy.column_labels.get(column),
-            accelerator: None,
-            checked,
-            enabled: library_enabled && !(checked && unique_active.len() <= 1),
-        });
-    }
-    column_items.push(MenuTemplateEntry::Separator);
-    column_items.push(action(
-        MenuAction::ViewColumnReset,
-        copy.reset_columns,
-        None,
-        library_enabled,
     ));
 
+    template.push(submenu(
+        copy.playback,
+        vec![
+            action(A::PlaybackToggle, copy.play_pause, None, wb),
+            action(A::PlaybackStop, copy.stop, None, wb),
+            action(A::PlaybackPrev, copy.prev_track, None, wb),
+            action(A::PlaybackNext, copy.next_track, None, wb),
+            Sep,
+            submenu(
+                copy.playback_order,
+                [
+                    (
+                        A::PlaybackModeSequential,
+                        copy.mode_sequential,
+                        PlaybackMode::Sequential,
+                    ),
+                    (
+                        A::PlaybackModeRepeatAll,
+                        copy.mode_repeat_all,
+                        PlaybackMode::RepeatAll,
+                    ),
+                    (
+                        A::PlaybackModeRepeatOne,
+                        copy.mode_repeat_one,
+                        PlaybackMode::RepeatOne,
+                    ),
+                    (
+                        A::PlaybackModeRandom,
+                        copy.mode_random,
+                        PlaybackMode::Random,
+                    ),
+                    (
+                        A::PlaybackModeShuffle,
+                        copy.mode_shuffle,
+                        PlaybackMode::Shuffle,
+                    ),
+                ]
+                .map(|(act, lbl, mode)| radio(act, lbl, state.playback_mode == mode))
+                .into(),
+            ),
+            Sep,
+            action(A::PlaybackToggleMute, copy.toggle_mute, None, wb),
+        ],
+    ));
+
+    let mut format_items = vec![
+        action(A::ViewFilterFormatAll, copy.filter_all, None, lib),
+        Sep,
+    ];
+    format_items.extend(FORMAT_FILTER_MENU_ITEMS.map(|(label, id)| action(id, label, None, lib)));
+    let mut column_items: Vec<_> = COLUMN_MENU_ITEMS
+        .into_iter()
+        .map(|(column, id)| {
+            let checked = unique_active.contains(&column);
+            checkbox(
+                id,
+                copy.column_labels.get(column),
+                checked,
+                lib && !(checked && unique_active.len() <= 1),
+            )
+        })
+        .collect();
+    column_items.extend([
+        Sep,
+        action(A::ViewColumnReset, copy.reset_columns, None, lib),
+    ]);
+
     let mut view_items = vec![
-        MenuTemplateEntry::Checkbox {
-            action: MenuAction::ViewToggleEditLayout,
-            label: copy.edit_layout,
-            accelerator: None,
-            checked: state.editing_layout,
-            enabled: workbench_enabled,
-        },
-        MenuTemplateEntry::Submenu {
-            label: copy.filter,
-            items: vec![
-                MenuTemplateEntry::Submenu {
-                    label: copy.filter_format,
-                    items: format_items,
-                },
-                MenuTemplateEntry::Submenu {
-                    label: copy.filter_cover,
-                    items: vec![
+        checkbox(
+            A::ViewToggleEditLayout,
+            copy.edit_layout,
+            state.editing_layout,
+            wb,
+        ),
+        submenu(
+            copy.filter,
+            vec![
+                submenu(copy.filter_format, format_items),
+                submenu(
+                    copy.filter_cover,
+                    vec![
+                        action(A::ViewFilterCoverAll, copy.filter_all, None, lib),
                         action(
-                            MenuAction::ViewFilterCoverAll,
-                            copy.filter_all,
-                            None,
-                            library_enabled,
-                        ),
-                        action(
-                            MenuAction::ViewFilterCoverPresent,
+                            A::ViewFilterCoverPresent,
                             copy.filter_cover_present,
                             None,
-                            library_enabled,
+                            lib,
                         ),
                         action(
-                            MenuAction::ViewFilterCoverMissing,
+                            A::ViewFilterCoverMissing,
                             copy.filter_cover_missing,
                             None,
-                            library_enabled,
+                            lib,
                         ),
                     ],
-                },
-                MenuTemplateEntry::Separator,
-                action(
-                    MenuAction::ViewFilterClear,
-                    copy.clear_filters,
-                    None,
-                    library_enabled,
                 ),
+                Sep,
+                action(A::ViewFilterClear, copy.clear_filters, None, lib),
             ],
-        },
-        MenuTemplateEntry::Submenu {
-            label: copy.columns,
-            items: column_items,
-        },
-        action(
-            MenuAction::ViewResetLayout,
-            copy.reset_layout,
-            None,
-            workbench_enabled,
         ),
-        MenuTemplateEntry::Separator,
-        MenuTemplateEntry::Submenu {
-            label: copy.appearance,
-            items: vec![
-                radio(
-                    MenuAction::ViewThemeSystem,
+        submenu(copy.columns, column_items),
+        action(A::ViewResetLayout, copy.reset_layout, None, wb),
+        Sep,
+        submenu(
+            copy.appearance,
+            [
+                (
+                    A::ViewThemeSystem,
                     copy.theme_system,
-                    state.theme == ThemePreference::System,
+                    ThemePreference::System,
                 ),
-                radio(
-                    MenuAction::ViewThemeLight,
-                    copy.theme_light,
-                    state.theme == ThemePreference::Light,
-                ),
-                radio(
-                    MenuAction::ViewThemeDark,
-                    copy.theme_dark,
-                    state.theme == ThemePreference::Dark,
-                ),
-            ],
-        },
-        MenuTemplateEntry::Submenu {
-            label: copy.language,
-            items: SUPPORTED_LOCALES
+                (A::ViewThemeLight, copy.theme_light, ThemePreference::Light),
+                (A::ViewThemeDark, copy.theme_dark, ThemePreference::Dark),
+            ]
+            .map(|(act, lbl, theme)| radio(act, lbl, state.theme == theme))
+            .into(),
+        ),
+        submenu(
+            copy.language,
+            SUPPORTED_LOCALES
                 .into_iter()
                 .map(|locale| {
-                    let action_id = match locale {
-                        Locale::EnUs => MenuAction::ViewLocaleEnUS,
-                        Locale::ZhHans => MenuAction::ViewLocaleZhHans,
-                        Locale::ZhHantHk => MenuAction::ViewLocaleZhHantHK,
-                        Locale::ZhHantTw => MenuAction::ViewLocaleZhHantTW,
-                        Locale::Ja => MenuAction::ViewLocaleJa,
-                        Locale::Ko => MenuAction::ViewLocaleKo,
-                        Locale::Ar => MenuAction::ViewLocaleAr,
-                        Locale::Es => MenuAction::ViewLocaleEs,
-                        Locale::Fr => MenuAction::ViewLocaleFr,
-                        Locale::Ru => MenuAction::ViewLocaleRu,
+                    let act = match locale {
+                        Locale::EnUs => A::ViewLocaleEnUS,
+                        Locale::ZhHans => A::ViewLocaleZhHans,
+                        Locale::ZhHantHk => A::ViewLocaleZhHantHK,
+                        Locale::ZhHantTw => A::ViewLocaleZhHantTW,
+                        Locale::Ja => A::ViewLocaleJa,
+                        Locale::Ko => A::ViewLocaleKo,
+                        Locale::Ar => A::ViewLocaleAr,
+                        Locale::Es => A::ViewLocaleEs,
+                        Locale::Fr => A::ViewLocaleFr,
+                        Locale::Ru => A::ViewLocaleRu,
                     };
                     let label = LOCALE_DISPLAY_NAMES
                         .iter()
-                        .find(|(candidate, _)| *candidate == locale)
-                        .map(|(_, name)| *name)
+                        .find_map(|&(c, name)| (c == locale).then_some(name))
                         .unwrap_or(locale.display_name());
-                    radio(action_id, label, state.locale == locale)
+                    radio(act, label, state.locale == locale)
                 })
                 .collect(),
-        },
-        MenuTemplateEntry::Separator,
+        ),
+        Sep,
     ];
     if state.is_dev {
         view_items.extend([
-            role(MenuRole::Reload, copy.reload),
-            role(MenuRole::ToggleDevTools, copy.dev_tools),
-            MenuTemplateEntry::Separator,
+            role(R::Reload, copy.reload),
+            role(R::ToggleDevTools, copy.dev_tools),
+            Sep,
         ]);
     }
-    view_items.push(role(MenuRole::ToggleFullscreen, copy.toggle_fullscreen));
-    template.push(MenuTemplateEntry::Submenu {
-        label: copy.view,
-        items: view_items,
-    });
+    view_items.push(role(R::ToggleFullscreen, copy.toggle_fullscreen));
+    template.push(submenu(copy.view, view_items));
 
-    let mut window_items = vec![
-        role(MenuRole::Minimize, copy.minimize),
-        role(MenuRole::Zoom, copy.zoom),
-    ];
+    let mut window_items = vec![role(R::Minimize, copy.minimize), role(R::Zoom, copy.zoom)];
     if is_mac {
-        window_items.push(MenuTemplateEntry::Separator);
-        window_items.push(role(MenuRole::Front, copy.front));
+        window_items.extend([Sep, role(R::Front, copy.front)]);
     } else {
-        window_items.push(role(MenuRole::Close, copy.close_window));
+        window_items.push(role(R::Close, copy.close_window));
     }
-    template.push(MenuTemplateEntry::Submenu {
-        label: copy.window_menu,
-        items: window_items,
-    });
+    template.push(submenu(copy.window_menu, window_items));
 
     let mut help_items = vec![action(
-        MenuAction::HelpWelcomeWalkthrough,
+        A::HelpWelcomeWalkthrough,
         copy.welcome_walkthrough,
         None,
         true,
     )];
     if !is_mac {
-        help_items.push(MenuTemplateEntry::Separator);
-        help_items.push(action(MenuAction::SettingsAbout, copy.about, None, true));
+        help_items.extend([Sep, action(A::SettingsAbout, copy.about, None, true)]);
     }
-    template.push(MenuTemplateEntry::Submenu {
-        label: copy.help,
-        items: help_items,
-    });
+    template.push(submenu(copy.help, help_items));
     template
 }
 

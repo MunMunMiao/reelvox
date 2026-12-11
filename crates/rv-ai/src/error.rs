@@ -15,10 +15,39 @@ pub struct ServiceError {
     pub message: String,
 }
 
+macro_rules! error_ctors {
+    ($($name:ident => $code:ident),* $(,)?) => {
+        $(
+            pub(crate) fn $name(message: impl Into<String>) -> Self {
+                Self::new(RpcErrorCode::$code, message)
+            }
+        )*
+    };
+}
+
 impl ServiceError {
     pub fn new(code: RpcErrorCode, message: impl Into<String>) -> Self {
         let message = rv_secrets::redact_sensitive_text(&message.into());
         Self { code, message }
+    }
+
+    error_ctors! {
+        invalid_arg => InvalidArgument,
+        not_found => NotFound,
+        conflict => Conflict,
+        already_exists => AlreadyExists,
+        io => IoError,
+        skill_invalid => SkillInvalid,
+        mcp_oauth => McpOauthFailed,
+        mcp_auth_required => McpAuthRequired,
+        mcp_connect => McpConnectFailed,
+        provider_error => ProviderError,
+        auth_failed => AuthFailed,
+        rate_limited => RateLimited,
+        network_error => NetworkError,
+        timeout => Timeout,
+        cancelled => Cancelled,
+        internal => Internal,
     }
 
     pub fn code(&self) -> RpcErrorCode {

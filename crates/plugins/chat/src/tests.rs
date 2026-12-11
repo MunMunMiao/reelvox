@@ -771,3 +771,61 @@ async fn select_conversation_focuses_running_rebinds_new_or_opens_sibling(cx: &m
     until(cx, |_| host.closed_tabs.borrow().len() == 1);
     assert_eq!(*host.closed_tabs.borrow(), vec!["tab-new".to_owned()]);
 }
+
+#[test]
+fn cached_markdown_refs_fast_path_matches_full_parse_across_edge_cases() {
+    let cases = [
+        "",
+        "Plain assistant reply with **bold**, *italic*, headings, and unicode 音乐 العربية.",
+        "- item one\n- item two\n  continuation line\n> quoted text",
+        "    indented_code_block()",
+        "\ttab_indented_code()",
+        "```rust\nfn main() {}\n```",
+        "~~~\ncode\n~~~",
+        "See [docs](https://example.com) and [ref][1].\n\n[1]: https://example.org",
+        "Autolinks: <https://example.com> https://example.org www.example.net WWW.EXAMPLE.COM mail@example.com",
+        ">     quoted indented code",
+        "- item\n\n      list indented code",
+    ];
+    for case in cases {
+        let fast = crate::transcript_cache::cached_markdown_refs(case);
+        let full = crate::transcript_cache::parse_markdown_refs_uncached(case);
+        assert_eq!(fast.0, full.0, "code_offsets mismatch for: {case:?}");
+        assert_eq!(fast.1, full.1, "links mismatch for: {case:?}");
+        assert_eq!(fast.2, full.2, "code_blocks mismatch for: {case:?}");
+    }
+}
+
+#[test]
+#[ignore = "benchmark: measures streaming markdown_refs fast path vs uncached AST parse"]
+fn bench_streaming_markdown_refs() {
+    use std::time::Instant;
+    let paragraph = "I checked the selected albums and normalized the disc and track numbers. \
+        The classical recordings now group cleanly by conductor and orchestra, with lossless FLAC \
+        artwork preserved across all tracks. ";
+    let full_text = paragraph.repeat(12);
+    let prefixes: Vec<&str> = (1..=300)
+        .map(|i| &full_text[..(i * full_text.len() / 300)])
+        .collect();
+
+    let t0 = Instant::now();
+    let mut checksum = 0usize;
+    for &p in &prefixes {
+        let (o, l, b) = crate::transcript_cache::parse_markdown_refs_uncached(p);
+        checksum += o.len() + l.len() + b.len();
+    }
+    let full_us = t0.elapsed().as_micros();
+
+    let t1 = Instant::now();
+    for &p in &prefixes {
+        let (o, l, b) = crate::transcript_cache::cached_markdown_refs(p);
+        checksum += o.len() + l.len() + b.len();
+    }
+    let fast_us = t1.elapsed().as_micros();
+    assert_eq!(checksum, 0);
+    println!(
+        "\n=== CHAT STREAMING MARKDOWN REFS BENCHMARK ===\n\
+         300_token_prefixes_full_ast_us={full_us} fast_path_us={fast_us} speedup={:.1}x",
+        full_us as f64 / fast_us.max(1) as f64
+    );
+}

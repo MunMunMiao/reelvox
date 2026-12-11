@@ -7,12 +7,9 @@ use gpui_kit::{
 };
 use rv_ui_kit::theme::metrics;
 
-use crate::layout::InfoTier;
-use crate::metadata;
-use crate::volume;
 use crate::{
-    LayoutContext, PlayerView, render_cover_slot, render_error_alert, render_stopped_label,
-    render_transport_controls,
+    LayoutContext, PlayerView, fit_deck_info, render_centered_bottom_volume,
+    render_centered_transport, render_cover_slot, render_info_body,
 };
 
 /// Deck ceiling: the info and control columns never grow past this.
@@ -28,90 +25,53 @@ pub(crate) fn render_card(
     ctx: LayoutContext<'_>,
     cx: &mut Context<PlayerView>,
 ) -> impl IntoElement {
-    let LayoutContext {
-        pane_size,
-        plan,
-        display,
-        progress,
-        volume_slider,
-        mute_tooltip_suppressed,
-        volume_popover_open: _,
-        host,
-        app,
-        theme,
-        rem_size,
-    } = ctx;
-    let tight = plan.compact_buttons;
+    let tight = ctx.plan.compact_buttons;
     let pad = if tight {
         metrics::SPACE_8
-    } else if pane_size.height < PAD_WIDE_MIN_H {
+    } else if ctx.pane_size.height < PAD_WIDE_MIN_H {
         metrics::SPACE_12
     } else {
         metrics::SPACE_16
     };
-    let pad_px = pad.to_pixels(rem_size);
+    let pad_px = pad.to_pixels(ctx.rem_size);
     let transport_h = if tight {
         metrics::CONTROL_H_MD
     } else {
         metrics::CONTROL_H_LG
     }
-    .to_pixels(rem_size);
+    .to_pixels(ctx.rem_size);
     let volume_h = if tight {
         metrics::CONTROL_H_SM
     } else {
         metrics::CONTROL_H_MD
     }
-    .to_pixels(rem_size);
-    let progress_h =
-        (metrics::CONTROL_H_SM + metrics::SPACE_2 + metrics::LINE_HEIGHT_XS).to_pixels(rem_size);
+    .to_pixels(ctx.rem_size);
+    let progress_h = (metrics::CONTROL_H_SM + metrics::SPACE_2 + metrics::LINE_HEIGHT_XS)
+        .to_pixels(ctx.rem_size);
     let deck_gap = metrics::SPACE_6;
-    let deck_gap_px = deck_gap.to_pixels(rem_size);
-    let deck_h = progress_h + transport_h + volume_h + deck_gap_px * 2.0;
+    let deck_h = progress_h + transport_h + volume_h + deck_gap.to_pixels(ctx.rem_size) * 2.0;
     let root_gap = metrics::SPACE_6;
-    let root_gap_px = root_gap.to_pixels(rem_size);
-    let hero_h = pane_size.height - pad_px * 2.0 - deck_h - root_gap_px;
+    let hero_h = ctx.pane_size.height - pad_px * 2.0 - deck_h - root_gap.to_pixels(ctx.rem_size);
     let info_budget =
-        (hero_h - plan.cover_size.side_px() - metrics::SPACE_6.to_pixels(rem_size)).max(px(0.));
-    let info_w = (pane_size.width - pad_px * 2.0).min(DECK_MAX_W);
-    let specs_here = plan.info_tier == InfoTier::FullWithSpecs;
-    let ops_fit = info_w >= metadata::MIN_OP_ROW_WIDTH && metadata::has_operational_badges(display);
-    let badge_rows = if specs_here {
-        metadata::estimate_spec_badge_rows(display, plan.show_bitrate, info_w, rem_size)
-    } else {
-        usize::from(ops_fit)
-    };
-    let title_size = title_size(plan.cover_size.side_px(), tight);
-    let (tier, wrap) = metadata::fit_info(
-        plan.info_tier,
-        badge_rows,
+        (hero_h - ctx.plan.cover_size.side_px() - metrics::SPACE_6.to_pixels(ctx.rem_size))
+            .max(px(0.));
+    let info_w = (ctx.pane_size.width - pad_px * 2.0).min(DECK_MAX_W);
+    let title_size = title_size(ctx.plan.cover_size.side_px(), tight);
+    let info = fit_deck_info(
+        ctx.display,
+        &ctx.plan,
+        info_w,
         info_budget,
         title_size,
-        plan.max_wrap_lines,
-        rem_size,
+        false,
+        ctx.rem_size,
     );
-    let show_specs_here = tier == InfoTier::FullWithSpecs;
-    let show_op_inline = ops_fit && !show_specs_here;
 
-    let mut hero_info = div().w_full().min_w_0().max_w(DECK_MAX_W);
-    if display.has_error {
-        hero_info = hero_info.child(render_error_alert(display, app, theme));
-    } else if display.has_track {
-        hero_info = hero_info.child(metadata::render_track_info(
-            display,
-            tier,
-            title_size,
-            true,
-            wrap,
-            show_specs_here,
-            plan.show_bitrate,
-            show_op_inline,
-            host,
-            theme,
-            cx,
-        ));
-    } else {
-        hero_info = hero_info.child(render_stopped_label(display, true, theme, cx));
-    }
+    let hero_info = div()
+        .w_full()
+        .min_w_0()
+        .max_w(DECK_MAX_W)
+        .child(render_info_body(&ctx, info, title_size, true, cx));
 
     div()
         .id("player-card-layout")
@@ -123,7 +83,7 @@ pub(crate) fn render_card(
         .flex_col()
         .items_center()
         .gap(root_gap)
-        .bg(theme.bg)
+        .bg(ctx.theme.bg)
         .child(
             div()
                 .id("player-hero")
@@ -135,7 +95,12 @@ pub(crate) fn render_card(
                 .items_center()
                 .justify_center()
                 .gap(metrics::SPACE_6)
-                .child(render_cover_slot(display, plan.cover_size, host, theme))
+                .child(render_cover_slot(
+                    ctx.display,
+                    ctx.plan.cover_size,
+                    ctx.host,
+                    ctx.theme,
+                ))
                 .child(hero_info),
         )
         .child(
@@ -147,37 +112,9 @@ pub(crate) fn render_card(
                 .flex_col()
                 .items_center()
                 .gap(deck_gap)
-                .child(div().w_full().min_w_0().child(progress.clone()))
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .justify_center()
-                        .child(render_transport_controls(
-                            display,
-                            app,
-                            plan.compact_buttons,
-                            plan.show_mode_and_stop,
-                            theme,
-                            cx,
-                        )),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .justify_center()
-                        .child(volume::render_inline_volume(
-                            display,
-                            volume_slider,
-                            mute_tooltip_suppressed,
-                            None,
-                            Some(VOLUME_MAX_W),
-                            plan.compact_buttons,
-                            theme,
-                            cx,
-                        )),
-                ),
+                .child(div().w_full().min_w_0().child(ctx.progress.clone()))
+                .child(render_centered_transport(&ctx, cx))
+                .child(render_centered_bottom_volume(&ctx, VOLUME_MAX_W, tight, cx)),
         )
 }
 

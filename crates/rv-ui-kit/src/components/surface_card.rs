@@ -130,16 +130,7 @@ pub struct SurfaceCard {
     children: Vec<AnyElement>,
 }
 
-impl std::fmt::Debug for SurfaceCard {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("SurfaceCard")
-            .field("id", &self.id)
-            .field("variant", &self.variant)
-            .field("focused", &self.focused)
-            .finish_non_exhaustive()
-    }
-}
+impl_debug_non_exhaustive!(SurfaceCard, id, variant, focused);
 
 impl SurfaceCard {
     /// A card in `variant` with a stable default id; pass [`Self::id`] to override it.
@@ -214,60 +205,26 @@ impl SurfaceCard {
         self
     }
 
-    /// Attaches a focus handle; `.test_support()` is registered before `.track_focus()`.
-    pub fn track_focus(mut self, focus: &FocusHandle) -> Self {
-        self.focus = Some(focus.clone());
-        self
-    }
-
-    /// Accessible name for the card.
-    pub fn aria_label(mut self, label: impl Into<SharedString>) -> Self {
-        self.aria_label = Some(label.into());
-        self
-    }
-
-    /// AccessKit role for the card (defaults to the base element's role).
-    pub fn role(mut self, role: Role) -> Self {
-        self.role = Some(role);
-        self
-    }
-
-    /// Replaces the variant border colour (selection, merge target, editing).
-    pub fn border_override(mut self, border: Hsla) -> Self {
-        self.border_override = Some(border);
-        self
-    }
-
-    /// Composer only: animates the resting shadow to the focused shadow.
-    pub fn focused(mut self, focused: bool) -> Self {
-        self.focused = focused;
-        self
-    }
-
-    /// Fades and lifts the card in once on mount (skipped under reduced motion).
-    pub fn animated_enter(mut self, animated: bool) -> Self {
-        self.animated_enter = animated;
-        self
-    }
-
-    /// Changes the enter-animation key so a remount restarts the fade.
-    pub fn enter_epoch(mut self, epoch: u64) -> Self {
-        self.enter_epoch = epoch;
-        self
+    builder_setters! {
+        /// Attaches a focus handle; `.test_support()` is registered before `.track_focus()`.
+        opt_ref_clone track_focus -> focus: FocusHandle;
+        /// Accessible name for the card.
+        opt_into aria_label: SharedString;
+        /// AccessKit role for the card (defaults to the base element's role).
+        opt role: Role;
+        /// Replaces the variant border colour (selection, merge target, editing).
+        opt border_override: Hsla;
+        /// Composer only: animates the resting shadow to the focused shadow.
+        focused: bool;
+        /// Fades and lifts the card in once on mount (skipped under reduced motion).
+        animated_enter: bool;
+        /// Changes the enter-animation key so a remount restarts the fade.
+        enter_epoch: u64;
     }
 }
 
-impl Styled for SurfaceCard {
-    fn style(&mut self) -> &mut StyleRefinement {
-        &mut self.style
-    }
-}
-
-impl ParentElement for SurfaceCard {
-    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
-        self.children.extend(elements);
-    }
-}
+impl_styled!(SurfaceCard);
+impl_parent_element!(SurfaceCard);
 
 impl InteractiveElement for SurfaceCard {
     fn interactivity(&mut self) -> &mut Interactivity {
@@ -329,12 +286,14 @@ impl RenderOnce for SurfaceCard {
         }
         let card = base.refine_style(&style).children(children);
 
-        if observed || focus.is_some() {
-            let card = card
-                .test_support()
-                .when_some(focus, |el, handle| el.track_focus(&handle));
-            if animated_enter && motion::should_animate(cx) {
-                card.with_animation(
+        fn finish_enter<E: Styled + IntoElement + 'static>(
+            el: E,
+            id: ElementId,
+            enter_epoch: u64,
+            animate: bool,
+        ) -> AnyElement {
+            if animate {
+                el.with_animation(
                     (id, SharedString::from(format!("enter-{enter_epoch}"))),
                     motion::enter_animation(motion::dur_snap(), EASE_SNAP),
                     |card, delta| {
@@ -344,20 +303,17 @@ impl RenderOnce for SurfaceCard {
                 )
                 .into_any_element()
             } else {
-                card.into_any_element()
+                el.into_any_element()
             }
-        } else if animated_enter && motion::should_animate(cx) {
-            card.with_animation(
-                (id, SharedString::from(format!("enter-{enter_epoch}"))),
-                motion::enter_animation(motion::dur_snap(), EASE_SNAP),
-                |card, delta| {
-                    card.opacity(delta)
-                        .mt(metrics::MOTION_SLIDE_SM * (1.0 - delta))
-                },
-            )
-            .into_any_element()
+        }
+        let animate = animated_enter && motion::should_animate(cx);
+        if observed || focus.is_some() {
+            let card = card
+                .test_support()
+                .when_some(focus, |el, handle| el.track_focus(&handle));
+            finish_enter(card, id, enter_epoch, animate)
         } else {
-            card.into_any_element()
+            finish_enter(card, id, enter_epoch, animate)
         }
     }
 }

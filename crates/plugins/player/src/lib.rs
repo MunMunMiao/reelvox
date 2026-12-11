@@ -23,10 +23,10 @@ use gpui_kit::base::{
 use gpui_kit::component::button::ButtonRounded;
 use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::{
-    AnyView, App, AppContext as _, Bounds, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Pixels, Render, RenderImage, SharedString, Size,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div,
-    prelude::FluentBuilder as _, px, size,
+    AnyElement, AnyView, App, AppContext as _, Bounds, Context, Div, Entity,
+    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Rems, Render, RenderImage,
+    SharedString, Size, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
+    div, prelude::FluentBuilder as _, px, size,
 };
 use rv_app::{AppService, PlaybackUiSnapshot};
 use rv_audio::PlayerStatus;
@@ -863,6 +863,174 @@ pub(crate) fn render_transport_controls(
                     .disabled(stop_disabled),
             )
         })
+}
+
+/// Dedicated bottom volume row ceiling for compact square/split decks.
+pub(crate) const BOTTOM_VOLUME_MAX_W: Pixels = px(200.);
+/// Space reserved for the header-end popover trigger (`CONTROL_H_MD + SPACE_8`).
+pub(crate) const POPOVER_TRIGGER_W: Pixels = px(36.);
+/// The stacked progress times row paints two physical pixels taller than `LINE_HEIGHT_XS`.
+const STACKED_TIMES_EXTRA_H: Pixels = px(2.);
+
+pub(crate) struct DeckBudget {
+    pub(crate) gaps: Rems,
+    pub(crate) bottom_volume: bool,
+    pub(crate) header_budget: Pixels,
+}
+
+pub(crate) struct FittedDeckInfo {
+    pub(crate) tier: layout::InfoTier,
+    pub(crate) wrap: usize,
+    pub(crate) show_specs_here: bool,
+    pub(crate) show_op_inline: bool,
+}
+
+pub(crate) fn compute_deck_budget(
+    height: Pixels,
+    pad: Rems,
+    plan: &layout::LayoutPlan,
+    rem_size: Pixels,
+) -> DeckBudget {
+    let pad_px = pad.to_pixels(rem_size);
+    let progress_h = if plan.progress_stacked {
+        (metrics::CONTROL_H_SM + metrics::SPACE_2 + metrics::LINE_HEIGHT_XS).to_pixels(rem_size)
+            + STACKED_TIMES_EXTRA_H
+    } else {
+        metrics::CONTROL_H_SM.to_pixels(rem_size)
+    };
+    let transport_h = if plan.compact_buttons {
+        metrics::CONTROL_H_MD
+    } else {
+        metrics::CONTROL_H_LG
+    }
+    .to_pixels(rem_size);
+    let bottom_volume = plan.volume_placement == layout::VolumePlacement::BottomInline;
+    let volume_h = if bottom_volume {
+        metrics::CONTROL_H_SM.to_pixels(rem_size)
+    } else {
+        px(0.)
+    };
+    let gaps = if plan.progress_stacked {
+        metrics::SPACE_6
+    } else {
+        metrics::SPACE_4
+    };
+    let rows = if bottom_volume { 4.0 } else { 3.0 };
+    let header_budget = height
+        - pad_px * 2.0
+        - progress_h
+        - transport_h
+        - volume_h
+        - gaps.to_pixels(rem_size) * (rows - 1.0);
+    DeckBudget {
+        gaps,
+        bottom_volume,
+        header_budget,
+    }
+}
+
+pub(crate) fn fit_deck_info(
+    display: &PlayerDisplay,
+    plan: &layout::LayoutPlan,
+    info_w: Pixels,
+    header_budget: Pixels,
+    title_size: Rems,
+    check_ops_header: bool,
+    rem_size: Pixels,
+) -> FittedDeckInfo {
+    let min_ops_header = metadata::title_line_height(title_size, rem_size)
+        + metrics::SPACE_2.to_pixels(rem_size)
+        + metrics::CONTROL_H_XS.to_pixels(rem_size);
+    let ops_fit = info_w >= metadata::MIN_OP_ROW_WIDTH
+        && metadata::has_operational_badges(display)
+        && (!check_ops_header || header_budget >= min_ops_header);
+    let specs_planned = plan.info_tier == layout::InfoTier::FullWithSpecs;
+    let badge_rows = if specs_planned {
+        metadata::estimate_spec_badge_rows(display, plan.show_bitrate, info_w, rem_size)
+    } else {
+        usize::from(ops_fit)
+    };
+    let (tier, wrap) = metadata::fit_info(
+        plan.info_tier,
+        badge_rows,
+        header_budget,
+        title_size,
+        plan.max_wrap_lines,
+        rem_size,
+    );
+    let show_specs_here = tier == layout::InfoTier::FullWithSpecs;
+    FittedDeckInfo {
+        tier,
+        wrap,
+        show_specs_here,
+        show_op_inline: ops_fit && !show_specs_here,
+    }
+}
+
+pub(crate) fn render_info_body(
+    ctx: &LayoutContext<'_>,
+    info: FittedDeckInfo,
+    title_size: Rems,
+    centered: bool,
+    cx: &mut Context<PlayerView>,
+) -> AnyElement {
+    if ctx.display.has_error {
+        render_error_alert(ctx.display, ctx.app, ctx.theme).into_any_element()
+    } else if ctx.display.has_track {
+        metadata::render_track_info(
+            ctx.display,
+            info.tier,
+            title_size,
+            centered,
+            info.wrap,
+            info.show_specs_here,
+            ctx.plan.show_bitrate,
+            info.show_op_inline,
+            ctx.host,
+            ctx.theme,
+            cx,
+        )
+        .into_any_element()
+    } else {
+        render_stopped_label(ctx.display, centered, ctx.theme, cx).into_any_element()
+    }
+}
+
+pub(crate) fn render_centered_transport(ctx: &LayoutContext<'_>, cx: &App) -> Div {
+    div()
+        .w_full()
+        .flex()
+        .justify_center()
+        .child(render_transport_controls(
+            ctx.display,
+            ctx.app,
+            ctx.plan.compact_buttons,
+            ctx.plan.show_mode_and_stop,
+            ctx.theme,
+            cx,
+        ))
+}
+
+pub(crate) fn render_centered_bottom_volume(
+    ctx: &LayoutContext<'_>,
+    max_w: Pixels,
+    compact_mute: bool,
+    cx: &mut Context<PlayerView>,
+) -> Div {
+    div()
+        .w_full()
+        .flex()
+        .justify_center()
+        .child(volume::render_inline_volume(
+            ctx.display,
+            ctx.volume_slider,
+            ctx.mute_tooltip_suppressed,
+            None,
+            Some(max_w),
+            compact_mute,
+            ctx.theme,
+            cx,
+        ))
 }
 
 pub(crate) fn render_mode_button(

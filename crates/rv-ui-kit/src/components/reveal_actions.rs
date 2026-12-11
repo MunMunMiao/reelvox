@@ -33,16 +33,7 @@ pub struct RevealActions {
     children: Vec<AnyElement>,
 }
 
-impl std::fmt::Debug for RevealActions {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("RevealActions")
-            .field("id", &self.id)
-            .field("hovered", &self.hovered)
-            .field("immediate", &self.immediate)
-            .finish_non_exhaustive()
-    }
-}
+impl_debug_non_exhaustive!(RevealActions, id, hovered, immediate);
 
 impl RevealActions {
     /// `hovered` tracks the pointer over the owning row or message.
@@ -57,36 +48,18 @@ impl RevealActions {
         }
     }
 
-    /// Overrides the pointer-hover state after construction.
-    pub fn hovered(mut self, hovered: bool) -> Self {
-        self.hovered = hovered;
-        self
-    }
-
-    /// Reveals instantly for keyboard focus or an active copied state.
-    pub fn immediate(mut self, immediate: bool) -> Self {
-        self.immediate = immediate;
-        self
-    }
-
-    /// Tracks a focus handle so keyboard focus reveals the bar without the hover dwell.
-    pub fn track_focus(mut self, focus: &FocusHandle) -> Self {
-        self.focus = Some(focus.clone());
-        self
+    builder_setters! {
+        /// Overrides the pointer-hover state after construction.
+        hovered: bool;
+        /// Reveals instantly for keyboard focus or an active copied state.
+        immediate: bool;
+        /// Tracks a focus handle so keyboard focus reveals the bar without the hover dwell.
+        opt_ref_clone track_focus -> focus: FocusHandle;
     }
 }
 
-impl Styled for RevealActions {
-    fn style(&mut self) -> &mut StyleRefinement {
-        &mut self.style
-    }
-}
-
-impl ParentElement for RevealActions {
-    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
-        self.children.extend(elements);
-    }
-}
+impl_styled!(RevealActions);
+impl_parent_element!(RevealActions);
 
 impl RenderOnce for RevealActions {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {

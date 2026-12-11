@@ -201,6 +201,28 @@ impl SmoothedGain {
         self.set_target(db_to_linear_f32(gain_db));
     }
 
+    #[inline]
+    fn step_frame_gain(&mut self) -> f32 {
+        if self.frames_left > 0 {
+            self.current += self.step;
+            self.frames_left -= 1;
+            if self.frames_left == 0 {
+                self.current = self.target;
+                self.step = 0.0;
+            }
+        }
+        self.current
+    }
+
+    #[inline]
+    fn scale_sample(sample: f32, gain: f32) -> f32 {
+        flush_denormal_f32(if sample.is_finite() {
+            sample * gain
+        } else {
+            0.0
+        })
+    }
+
     /// Scales `samples` in place with zero heap allocations. Fast-bypasses unity gain.
     pub fn process_in_place(&mut self, samples: &mut [f32], channels: usize) {
         let channels = channels.max(1);
@@ -214,34 +236,14 @@ impl SmoothedGain {
                 return;
             }
             for sample in samples {
-                let s = if sample.is_finite() {
-                    *sample * gain
-                } else {
-                    0.0
-                };
-                *sample = flush_denormal_f32(s);
+                *sample = Self::scale_sample(*sample, gain);
             }
             return;
         }
         for frame in samples.chunks_exact_mut(channels) {
-            let gain = if self.frames_left > 0 {
-                self.current += self.step;
-                self.frames_left -= 1;
-                if self.frames_left == 0 {
-                    self.current = self.target;
-                    self.step = 0.0;
-                }
-                self.current
-            } else {
-                self.current
-            };
+            let gain = self.step_frame_gain();
             for sample in frame {
-                let s = if sample.is_finite() {
-                    *sample * gain
-                } else {
-                    0.0
-                };
-                *sample = flush_denormal_f32(s);
+                *sample = Self::scale_sample(*sample, gain);
             }
         }
     }
@@ -253,8 +255,7 @@ impl SmoothedGain {
         if len == 0 {
             return;
         }
-        let dst = &mut dst[..len];
-        let src = &src[..len];
+        let (dst, src) = (&mut dst[..len], &src[..len]);
         if self.is_unity() {
             dst.copy_from_slice(src);
             return;
@@ -266,8 +267,7 @@ impl SmoothedGain {
                 return;
             }
             for (d, &s) in dst.iter_mut().zip(src) {
-                let scaled = if s.is_finite() { s * gain } else { 0.0 };
-                *d = flush_denormal_f32(scaled);
+                *d = Self::scale_sample(s, gain);
             }
             return;
         }
@@ -275,20 +275,9 @@ impl SmoothedGain {
             .chunks_exact_mut(channels)
             .zip(src.chunks_exact(channels))
         {
-            let gain = if self.frames_left > 0 {
-                self.current += self.step;
-                self.frames_left -= 1;
-                if self.frames_left == 0 {
-                    self.current = self.target;
-                    self.step = 0.0;
-                }
-                self.current
-            } else {
-                self.current
-            };
+            let gain = self.step_frame_gain();
             for (d, &s) in dst_frame.iter_mut().zip(src_frame) {
-                let scaled = if s.is_finite() { s * gain } else { 0.0 };
-                *d = flush_denormal_f32(scaled);
+                *d = Self::scale_sample(s, gain);
             }
         }
     }
@@ -312,46 +301,20 @@ pub(crate) fn db_to_linear_f32(gain_db: f64) -> f32 {
     }
 }
 
-/// 4-lane unrolled sum of squares of finite interleaved PCM samples.
 #[inline]
 pub(crate) fn compute_pcm_sum_squares(samples: &[f32]) -> f64 {
     let (chunks, remainder) = samples.as_chunks::<4>();
-    let mut acc0 = 0.0f64;
-    let mut acc1 = 0.0f64;
-    let mut acc2 = 0.0f64;
-    let mut acc3 = 0.0f64;
+    let mut acc = [0.0f64; 4];
     for chunk in chunks {
-        let s0 = if chunk[0].is_finite() {
-            f64::from(chunk[0])
-        } else {
-            0.0
-        };
-        let s1 = if chunk[1].is_finite() {
-            f64::from(chunk[1])
-        } else {
-            0.0
-        };
-        let s2 = if chunk[2].is_finite() {
-            f64::from(chunk[2])
-        } else {
-            0.0
-        };
-        let s3 = if chunk[3].is_finite() {
-            f64::from(chunk[3])
-        } else {
-            0.0
-        };
-        acc0 = s0.mul_add(s0, acc0);
-        acc1 = s1.mul_add(s1, acc1);
-        acc2 = s2.mul_add(s2, acc2);
-        acc3 = s3.mul_add(s3, acc3);
-    }
-    let mut sum_squares = (acc0 + acc1) + (acc2 + acc3);
-    for &sample in remainder {
-        if sample.is_finite() {
-            let value = f64::from(sample);
-            sum_squares = value.mul_add(value, sum_squares);
+        for i in 0..4 {
+            let s = sanitize_input_f64(chunk[i]);
+            acc[i] = s.mul_add(s, acc[i]);
         }
+    }
+    let mut sum_squares = (acc[0] + acc[1]) + (acc[2] + acc[3]);
+    for &sample in remainder {
+        let s = sanitize_input_f64(sample);
+        sum_squares = s.mul_add(s, sum_squares);
     }
     sum_squares
 }
@@ -378,47 +341,27 @@ pub(crate) fn finalize_block_and_rms(
     if gain.is_none() && !limit_peaks {
         return compute_pcm_rms(samples);
     }
-    let scale = gain.unwrap_or(1.0);
-    let has_gain = gain.is_some();
+    let (scale, has_gain) = (gain.unwrap_or(1.0), gain.is_some());
+    let transform = |sample: f32| {
+        let s = if has_gain { sample * scale } else { sample };
+        if limit_peaks { s.clamp(-1.0, 1.0) } else { s }
+    };
     let (chunks, remainder) = samples.as_chunks_mut::<4>();
-    let mut acc0 = 0.0f64;
-    let mut acc1 = 0.0f64;
-    let mut acc2 = 0.0f64;
-    let mut acc3 = 0.0f64;
-    #[inline(always)]
-    fn transform(sample: f32, scale: f32, has_gain: bool, limit_peaks: bool) -> f32 {
-        let mut s = if has_gain { sample * scale } else { sample };
-        if limit_peaks {
-            s = s.clamp(-1.0, 1.0);
-        }
-        s
-    }
+    let mut acc = [0.0f64; 4];
     for chunk in chunks {
-        let s0 = transform(chunk[0], scale, has_gain, limit_peaks);
-        let s1 = transform(chunk[1], scale, has_gain, limit_peaks);
-        let s2 = transform(chunk[2], scale, has_gain, limit_peaks);
-        let s3 = transform(chunk[3], scale, has_gain, limit_peaks);
-        chunk[0] = s0;
-        chunk[1] = s1;
-        chunk[2] = s2;
-        chunk[3] = s3;
-        let v0 = if s0.is_finite() { f64::from(s0) } else { 0.0 };
-        let v1 = if s1.is_finite() { f64::from(s1) } else { 0.0 };
-        let v2 = if s2.is_finite() { f64::from(s2) } else { 0.0 };
-        let v3 = if s3.is_finite() { f64::from(s3) } else { 0.0 };
-        acc0 = v0.mul_add(v0, acc0);
-        acc1 = v1.mul_add(v1, acc1);
-        acc2 = v2.mul_add(v2, acc2);
-        acc3 = v3.mul_add(v3, acc3);
-    }
-    let mut sum_squares = (acc0 + acc1) + (acc2 + acc3);
-    for sample in remainder {
-        let s = transform(*sample, scale, has_gain, limit_peaks);
-        *sample = s;
-        if s.is_finite() {
-            let v = f64::from(s);
-            sum_squares = v.mul_add(v, sum_squares);
+        for i in 0..4 {
+            let s = transform(chunk[i]);
+            chunk[i] = s;
+            let v = sanitize_input_f64(s);
+            acc[i] = v.mul_add(v, acc[i]);
         }
+    }
+    let mut sum_squares = (acc[0] + acc[1]) + (acc[2] + acc[3]);
+    for sample in remainder {
+        let s = transform(*sample);
+        *sample = s;
+        let v = sanitize_input_f64(s);
+        sum_squares = v.mul_add(v, sum_squares);
     }
     (sum_squares / samples.len() as f64).sqrt()
 }
@@ -876,169 +819,57 @@ impl BiquadEqBank {
 
     #[inline(always)]
     fn process_stereo_tile(stages: &mut [BiquadStage], tile: &mut [[f64; 2]]) {
-        // Software-pipelined 4-stage and 2-stage fused TDF-II loops:
-        // - Reorders `b1 * x + z2` ahead of `(-a1) * y` to cut loop-carried recurrence
-        //   latency from 3 sequential FMAs (12 cycles) down to 2 FMAs (8 cycles);
-        // - Fuses 4 independent stage recurrences x 2 stereo channels = 8 parallel FMA
-        //   chains in registers, saturating hardware SIMD FMA execution units.
-        let mut stage_slice = stages;
-        while stage_slice.len() >= 4 {
-            let (quad, rest) = stage_slice.split_at_mut(4);
-            stage_slice = rest;
-            let (s01, s23) = quad.split_at_mut(2);
-            let (s0, s1) = s01.split_at_mut(1);
-            let (s2, s3) = s23.split_at_mut(1);
-            let c0 = s0[0].coeffs;
-            let c1 = s1[0].coeffs;
-            let c2 = s2[0].coeffs;
-            let c3 = s3[0].coeffs;
-            let (z0_1, z0_2) = s0[0].state.slices_mut();
-            let (z1_1, z1_2) = s1[0].state.slices_mut();
-            let (z2_1, z2_2) = s2[0].state.slices_mut();
-            let (z3_1, z3_2) = s3[0].state.slices_mut();
-
-            let (mut a1_l, mut a2_l, mut a1_r, mut a2_r) = (z0_1[0], z0_2[0], z0_1[1], z0_2[1]);
-            let (mut b1_l, mut b2_l, mut b1_r, mut b2_r) = (z1_1[0], z1_2[0], z1_1[1], z1_2[1]);
-            let (mut d1_l, mut d2_l, mut d1_r, mut d2_r) = (z2_1[0], z2_2[0], z2_1[1], z2_2[1]);
-            let (mut e1_l, mut e2_l, mut e1_r, mut e2_r) = (z3_1[0], z3_2[0], z3_1[1], z3_2[1]);
-
-            for frame in tile.iter_mut() {
-                let x0_l = frame[0];
-                let x0_r = frame[1];
-                let y0_l = c0.b0.mul_add(x0_l, a1_l);
-                let y0_r = c0.b0.mul_add(x0_r, a1_r);
-                let p0_1l = c0.b1.mul_add(x0_l, a2_l);
-                let p0_1r = c0.b1.mul_add(x0_r, a2_r);
-                a1_l = (-c0.a1).mul_add(y0_l, p0_1l);
-                a1_r = (-c0.a1).mul_add(y0_r, p0_1r);
-                a2_l = (-c0.a2).mul_add(y0_l, c0.b2 * x0_l);
-                a2_r = (-c0.a2).mul_add(y0_r, c0.b2 * x0_r);
-
-                let y1_l = c1.b0.mul_add(y0_l, b1_l);
-                let y1_r = c1.b0.mul_add(y0_r, b1_r);
-                let p1_1l = c1.b1.mul_add(y0_l, b2_l);
-                let p1_1r = c1.b1.mul_add(y0_r, b2_r);
-                b1_l = (-c1.a1).mul_add(y1_l, p1_1l);
-                b1_r = (-c1.a1).mul_add(y1_r, p1_1r);
-                b2_l = (-c1.a2).mul_add(y1_l, c1.b2 * y0_l);
-                b2_r = (-c1.a2).mul_add(y1_r, c1.b2 * y0_r);
-
-                let y2_l = c2.b0.mul_add(y1_l, d1_l);
-                let y2_r = c2.b0.mul_add(y1_r, d1_r);
-                let p2_1l = c2.b1.mul_add(y1_l, d2_l);
-                let p2_1r = c2.b1.mul_add(y1_r, d2_r);
-                d1_l = (-c2.a1).mul_add(y2_l, p2_1l);
-                d1_r = (-c2.a1).mul_add(y2_r, p2_1r);
-                d2_l = (-c2.a2).mul_add(y2_l, c2.b2 * y1_l);
-                d2_r = (-c2.a2).mul_add(y2_r, c2.b2 * y1_r);
-
-                let y3_l = c3.b0.mul_add(y2_l, e1_l);
-                let y3_r = c3.b0.mul_add(y2_r, e1_r);
-                let p3_1l = c3.b1.mul_add(y2_l, e2_l);
-                let p3_1r = c3.b1.mul_add(y2_r, e2_r);
-                e1_l = (-c3.a1).mul_add(y3_l, p3_1l);
-                e1_r = (-c3.a1).mul_add(y3_r, p3_1r);
-                e2_l = (-c3.a2).mul_add(y3_l, c3.b2 * y2_l);
-                e2_r = (-c3.a2).mul_add(y3_r, c3.b2 * y2_r);
-
-                frame[0] = y3_l;
-                frame[1] = y3_r;
-            }
-
-            z0_1[0] = sanitize_state(a1_l);
-            z0_2[0] = sanitize_state(a2_l);
-            z0_1[1] = sanitize_state(a1_r);
-            z0_2[1] = sanitize_state(a2_r);
-
-            z1_1[0] = sanitize_state(b1_l);
-            z1_2[0] = sanitize_state(b2_l);
-            z1_1[1] = sanitize_state(b1_r);
-            z1_2[1] = sanitize_state(b2_r);
-
-            z2_1[0] = sanitize_state(d1_l);
-            z2_2[0] = sanitize_state(d2_l);
-            z2_1[1] = sanitize_state(d1_r);
-            z2_2[1] = sanitize_state(d2_r);
-
-            z3_1[0] = sanitize_state(e1_l);
-            z3_2[0] = sanitize_state(e2_l);
-            z3_1[1] = sanitize_state(e1_r);
-            z3_2[1] = sanitize_state(e2_r);
+        macro_rules! run_stages {
+            ($slice:expr, $($idx:tt),+) => {{
+                let mut coeffs = [BiquadCoeffs::UNITY; 4];
+                let mut s1_l = [0.0f64; 4];
+                let mut s2_l = [0.0f64; 4];
+                let mut s1_r = [0.0f64; 4];
+                let mut s2_r = [0.0f64; 4];
+                $(
+                    coeffs[$idx] = $slice[$idx].coeffs;
+                    let (z1, z2) = $slice[$idx].state.slices_mut();
+                    (s1_l[$idx], s2_l[$idx], s1_r[$idx], s2_r[$idx]) = (z1[0], z2[0], z1[1], z2[1]);
+                )+
+                for frame in tile.iter_mut() {
+                    let (mut xl, mut xr) = (frame[0], frame[1]);
+                    $(
+                        let c = coeffs[$idx];
+                        let yl = c.b0.mul_add(xl, s1_l[$idx]);
+                        let yr = c.b0.mul_add(xr, s1_r[$idx]);
+                        let pl = c.b1.mul_add(xl, s2_l[$idx]);
+                        let pr = c.b1.mul_add(xr, s2_r[$idx]);
+                        s1_l[$idx] = (-c.a1).mul_add(yl, pl);
+                        s1_r[$idx] = (-c.a1).mul_add(yr, pr);
+                        s2_l[$idx] = (-c.a2).mul_add(yl, c.b2 * xl);
+                        s2_r[$idx] = (-c.a2).mul_add(yr, c.b2 * xr);
+                        xl = yl;
+                        xr = yr;
+                    )+
+                    *frame = [xl, xr];
+                }
+                $(
+                    let (z1, z2) = $slice[$idx].state.slices_mut();
+                    z1[0] = sanitize_state(s1_l[$idx]);
+                    z2[0] = sanitize_state(s2_l[$idx]);
+                    z1[1] = sanitize_state(s1_r[$idx]);
+                    z2[1] = sanitize_state(s2_r[$idx]);
+                )+
+            }};
         }
-
-        while stage_slice.len() >= 2 {
-            let (pair, rest) = stage_slice.split_at_mut(2);
-            stage_slice = rest;
-            let (s0, s1) = pair.split_at_mut(1);
-            let c0 = s0[0].coeffs;
-            let c1 = s1[0].coeffs;
-            let (z0_1, z0_2) = s0[0].state.slices_mut();
-            let (z1_1, z1_2) = s1[0].state.slices_mut();
-
-            let (mut a1_l, mut a2_l, mut a1_r, mut a2_r) = (z0_1[0], z0_2[0], z0_1[1], z0_2[1]);
-            let (mut b1_l, mut b2_l, mut b1_r, mut b2_r) = (z1_1[0], z1_2[0], z1_1[1], z1_2[1]);
-
-            for frame in tile.iter_mut() {
-                let x0_l = frame[0];
-                let x0_r = frame[1];
-                let y0_l = c0.b0.mul_add(x0_l, a1_l);
-                let y0_r = c0.b0.mul_add(x0_r, a1_r);
-                let p0_1l = c0.b1.mul_add(x0_l, a2_l);
-                let p0_1r = c0.b1.mul_add(x0_r, a2_r);
-                a1_l = (-c0.a1).mul_add(y0_l, p0_1l);
-                a1_r = (-c0.a1).mul_add(y0_r, p0_1r);
-                a2_l = (-c0.a2).mul_add(y0_l, c0.b2 * x0_l);
-                a2_r = (-c0.a2).mul_add(y0_r, c0.b2 * x0_r);
-
-                let y1_l = c1.b0.mul_add(y0_l, b1_l);
-                let y1_r = c1.b0.mul_add(y0_r, b1_r);
-                let p1_1l = c1.b1.mul_add(y0_l, b2_l);
-                let p1_1r = c1.b1.mul_add(y0_r, b2_r);
-                b1_l = (-c1.a1).mul_add(y1_l, p1_1l);
-                b1_r = (-c1.a1).mul_add(y1_r, p1_1r);
-                b2_l = (-c1.a2).mul_add(y1_l, c1.b2 * y0_l);
-                b2_r = (-c1.a2).mul_add(y1_r, c1.b2 * y0_r);
-
-                frame[0] = y1_l;
-                frame[1] = y1_r;
-            }
-
-            z0_1[0] = sanitize_state(a1_l);
-            z0_2[0] = sanitize_state(a2_l);
-            z0_1[1] = sanitize_state(a1_r);
-            z0_2[1] = sanitize_state(a2_r);
-
-            z1_1[0] = sanitize_state(b1_l);
-            z1_2[0] = sanitize_state(b2_l);
-            z1_1[1] = sanitize_state(b1_r);
-            z1_2[1] = sanitize_state(b2_r);
+        let mut rest = stages;
+        while rest.len() >= 4 {
+            let (quad, tail) = rest.split_at_mut(4);
+            run_stages!(quad, 0, 1, 2, 3);
+            rest = tail;
         }
-
-        for stage in stage_slice {
-            let c = stage.coeffs;
-            let (z1, z2) = stage.state.slices_mut();
-            let mut z1_l = z1[0];
-            let mut z2_l = z2[0];
-            let mut z1_r = z1[1];
-            let mut z2_r = z2[1];
-            for frame in tile.iter_mut() {
-                let x_l = frame[0];
-                let x_r = frame[1];
-                let y_l = c.b0.mul_add(x_l, z1_l);
-                let y_r = c.b0.mul_add(x_r, z1_r);
-                let p1_l = c.b1.mul_add(x_l, z2_l);
-                let p1_r = c.b1.mul_add(x_r, z2_r);
-                z1_l = (-c.a1).mul_add(y_l, p1_l);
-                z1_r = (-c.a1).mul_add(y_r, p1_r);
-                z2_l = (-c.a2).mul_add(y_l, c.b2 * x_l);
-                z2_r = (-c.a2).mul_add(y_r, c.b2 * x_r);
-                frame[0] = y_l;
-                frame[1] = y_r;
-            }
-            z1[0] = sanitize_state(z1_l);
-            z2[0] = sanitize_state(z2_l);
-            z1[1] = sanitize_state(z1_r);
-            z2[1] = sanitize_state(z2_r);
+        while rest.len() >= 2 {
+            let (pair, tail) = rest.split_at_mut(2);
+            run_stages!(pair, 0, 1);
+            rest = tail;
+        }
+        if !rest.is_empty() {
+            run_stages!(rest, 0);
         }
     }
 
@@ -1048,28 +879,14 @@ impl BiquadEqBank {
             return;
         }
         let mut tile = [[0.0f64; 2]; STEREO_TILE_FRAMES];
-        let (full_tiles, tail_frames) = frames.as_chunks_mut::<STEREO_TILE_FRAMES>();
-        for chunk in full_tiles {
-            for (dst, src) in tile.iter_mut().zip(chunk.iter()) {
-                dst[0] = sanitize_input_f64(src[0]);
-                dst[1] = sanitize_input_f64(src[1]);
-            }
-            Self::process_stereo_tile(&mut self.stages, &mut tile);
-            for (dst, src) in chunk.iter_mut().zip(tile.iter()) {
-                dst[0] = sanitize_output_f32(src[0]);
-                dst[1] = sanitize_output_f32(src[1]);
-            }
-        }
-        if !tail_frames.is_empty() {
-            let n = tail_frames.len();
-            for (dst, src) in tile[..n].iter_mut().zip(tail_frames.iter()) {
-                dst[0] = sanitize_input_f64(src[0]);
-                dst[1] = sanitize_input_f64(src[1]);
+        for chunk in frames.chunks_mut(STEREO_TILE_FRAMES) {
+            let n = chunk.len();
+            for (dst, src) in tile[..n].iter_mut().zip(chunk.iter()) {
+                *dst = [sanitize_input_f64(src[0]), sanitize_input_f64(src[1])];
             }
             Self::process_stereo_tile(&mut self.stages, &mut tile[..n]);
-            for (dst, src) in tail_frames.iter_mut().zip(tile[..n].iter()) {
-                dst[0] = sanitize_output_f32(src[0]);
-                dst[1] = sanitize_output_f32(src[1]);
+            for (dst, src) in chunk.iter_mut().zip(tile[..n].iter()) {
+                *dst = [sanitize_output_f32(src[0]), sanitize_output_f32(src[1])];
             }
         }
     }

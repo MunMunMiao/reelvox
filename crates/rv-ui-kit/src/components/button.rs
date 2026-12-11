@@ -152,14 +152,7 @@ pub struct MonoButton {
     on_press: Option<PressHandler>,
 }
 
-impl std::fmt::Debug for MonoButton {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("MonoButton")
-            .field("id", &self.id)
-            .finish_non_exhaustive()
-    }
-}
+impl_debug_non_exhaustive!(MonoButton, id);
 
 impl MonoButton {
     /// Labelled button. Defaults: [`MonoButtonVariant::Secondary`], [`MonoButtonSize::Sm`].
@@ -201,19 +194,28 @@ impl MonoButton {
         }
     }
 
-    pub fn variant(mut self, variant: MonoButtonVariant) -> Self {
-        self.variant = variant;
-        self
+    builder_setters! {
+        variant: MonoButtonVariant;
+        size: MonoButtonSize;
+        /// Glyph size when the size's default (`Icon::xsmall`/`small`/medium) does not fit,
+        /// such as the composer's 14 px send arrow.
+        opt icon_size: Pixels;
+        /// Accessible name when it should say more than the visible label
+        /// (for example "Remove /Music" for a "Remove" button).
+        opt_into a11y_label: SharedString;
+        /// Whether an icon-only button shows its label as a tooltip (default `true`).
+        tooltip: bool;
+        /// Add the keyboard focus ring to a [`Self::bare`] foundation.
+        flag focus_ring;
+        /// Activation handler wired to both pointer clicks and a direct `AXPress`
+        /// (`Action::Click`), so an occluding overlay never swallows the accessibility press.
+        /// Headless flavour only; the styled flavour takes `Button::on_click`.
+        opt_rc on_press: (&mut Window, &mut App);
     }
 
     /// A controlled toggle chip with a stable border in both states.
     pub fn active_toggle(self, active: bool) -> super::MonoToggleChip {
         super::MonoToggleChip::from_button(self, active)
-    }
-
-    pub fn size(mut self, size: MonoButtonSize) -> Self {
-        self.size = size;
-        self
     }
 
     /// Leading icon before the label, or the glyph of an icon-only button.
@@ -225,13 +227,6 @@ impl MonoButton {
         self
     }
 
-    /// Glyph size when the size's default (`Icon::xsmall`/`small`/medium) does not fit,
-    /// such as the composer's 14 px send arrow.
-    pub fn icon_size(mut self, size: Pixels) -> Self {
-        self.icon_size = Some(size);
-        self
-    }
-
     fn glyph(size: MonoButtonSize, icon_size: Option<Pixels>, icon: IconName) -> Icon {
         match icon_size {
             Some(pixels) => Icon::new(icon).size(pixels),
@@ -239,37 +234,10 @@ impl MonoButton {
         }
     }
 
-    /// Accessible name when it should say more than the visible label
-    /// (for example "Remove /Music" for a "Remove" button).
-    pub fn a11y_label(mut self, label: impl Into<SharedString>) -> Self {
-        self.a11y_label = Some(label.into());
-        self
-    }
-
-    /// Whether an icon-only button shows its label as a tooltip (default `true`).
-    pub fn tooltip(mut self, tooltip: bool) -> Self {
-        self.tooltip = tooltip;
-        self
-    }
-
     /// Paint nothing inside the frame; the caller appends the content. The label still
     /// names the button for assistive technology.
     pub fn custom_content(mut self) -> Self {
         self.content = Content::Custom;
-        self
-    }
-
-    /// Add the keyboard focus ring to a [`Self::bare`] foundation.
-    pub fn focus_ring(mut self) -> Self {
-        self.focus_ring = true;
-        self
-    }
-
-    /// Activation handler wired to both pointer clicks and a direct `AXPress`
-    /// (`Action::Click`), so an occluding overlay never swallows the accessibility press.
-    /// Headless flavour only; the styled flavour takes `Button::on_click`.
-    pub fn on_press(mut self, on_press: impl Fn(&mut Window, &mut App) + 'static) -> Self {
-        self.on_press = Some(Rc::new(on_press));
         self
     }
 
@@ -475,15 +443,7 @@ pub struct BuiltButton {
     loading: bool,
 }
 
-impl std::fmt::Debug for BuiltButton {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("BuiltButton")
-            .field("disabled", &self.disabled)
-            .field("loading", &self.loading)
-            .finish_non_exhaustive()
-    }
-}
+impl_debug_non_exhaustive!(BuiltButton, disabled, loading);
 
 impl BuiltButton {
     fn new(inner: Button) -> Self {
@@ -494,34 +454,26 @@ impl BuiltButton {
         }
     }
 
-    pub fn role(mut self, role: impl Into<RoleOverride>) -> Self {
-        self.inner = self.inner.role(role);
-        self
-    }
-
-    pub fn outline(mut self) -> Self {
-        self.inner = self.inner.outline();
-        self
-    }
-
-    pub fn rounded(mut self, rounded: impl Into<ButtonRounded>) -> Self {
-        self.inner = self.inner.rounded(rounded);
-        self
-    }
-
-    pub fn label(mut self, label: impl Into<SharedString>) -> Self {
-        self.inner = self.inner.label(label);
-        self
-    }
-
-    pub fn accessibility_id(mut self, id: impl Into<SharedString>) -> Self {
-        self.inner = self.inner.accessibility_id(id);
-        self
-    }
-
-    pub fn accessibility_label(mut self, label: impl Into<SharedString>) -> Self {
-        self.inner = self.inner.accessibility_label(label);
-        self
+    delegate_inner! { inner;
+        role(role: impl Into<RoleOverride>);
+        outline();
+        rounded(rounded: impl Into<ButtonRounded>);
+        label(label: impl Into<SharedString>);
+        accessibility_id(id: impl Into<SharedString>);
+        accessibility_label(label: impl Into<SharedString>);
+        tooltip(tooltip: impl Into<SharedString>);
+        tooltip_placement(placement: Placement);
+        tooltip_show_delay(delay: Duration);
+        tooltip_with_action(tooltip: impl Into<SharedString>, action: &dyn Action, context: Option<&str>);
+        compact();
+        on_click(handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static);
+        on_hover(handler: impl Fn(&bool, &mut Window, &mut App) + 'static);
+        track_focus(focus_handle: &FocusHandle);
+        aria_expanded(expanded: bool);
+        tab_index(tab_index: isize);
+        tab_stop(tab_stop: bool);
+        dropdown_caret(dropdown_caret: bool);
+        toggled(toggled: bool);
     }
 
     pub fn icon(mut self, icon: impl Into<Icon>) -> Self {
@@ -529,82 +481,9 @@ impl BuiltButton {
         self
     }
 
-    pub fn tooltip(mut self, tooltip: impl Into<SharedString>) -> Self {
-        self.inner = self.inner.tooltip(tooltip);
-        self
-    }
-
-    pub fn tooltip_placement(mut self, placement: Placement) -> Self {
-        self.inner = self.inner.tooltip_placement(placement);
-        self
-    }
-
-    pub fn tooltip_show_delay(mut self, delay: Duration) -> Self {
-        self.inner = self.inner.tooltip_show_delay(delay);
-        self
-    }
-
-    pub fn tooltip_with_action(
-        mut self,
-        tooltip: impl Into<SharedString>,
-        action: &dyn Action,
-        context: Option<&str>,
-    ) -> Self {
-        self.inner = self.inner.tooltip_with_action(tooltip, action, context);
-        self
-    }
-
     pub fn loading(mut self, loading: bool) -> Self {
         self.loading = loading;
         self.inner = self.inner.loading(loading);
-        self
-    }
-
-    pub fn compact(mut self) -> Self {
-        self.inner = self.inner.compact();
-        self
-    }
-
-    pub fn on_click(
-        mut self,
-        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    ) -> Self {
-        self.inner = self.inner.on_click(handler);
-        self
-    }
-
-    pub fn on_hover(mut self, handler: impl Fn(&bool, &mut Window, &mut App) + 'static) -> Self {
-        self.inner = self.inner.on_hover(handler);
-        self
-    }
-
-    pub fn track_focus(mut self, focus_handle: &FocusHandle) -> Self {
-        self.inner = self.inner.track_focus(focus_handle);
-        self
-    }
-
-    pub fn aria_expanded(mut self, expanded: bool) -> Self {
-        self.inner = self.inner.aria_expanded(expanded);
-        self
-    }
-
-    pub fn tab_index(mut self, tab_index: isize) -> Self {
-        self.inner = self.inner.tab_index(tab_index);
-        self
-    }
-
-    pub fn tab_stop(mut self, tab_stop: bool) -> Self {
-        self.inner = self.inner.tab_stop(tab_stop);
-        self
-    }
-
-    pub fn dropdown_caret(mut self, dropdown_caret: bool) -> Self {
-        self.inner = self.inner.dropdown_caret(dropdown_caret);
-        self
-    }
-
-    pub fn toggled(mut self, toggled: bool) -> Self {
-        self.inner = self.inner.toggled(toggled);
         self
     }
 }

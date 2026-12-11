@@ -239,21 +239,7 @@ impl TsCheckpoint {
             };
             if let [UserContent::Text(text)] = content.as_slice() {
                 compacted_messages.push((
-                    StoredMessage {
-                        role: "user".to_owned(),
-                        content: Value::String(text.text.clone()),
-                        id: None,
-                        name: None,
-                        tool_call_id: None,
-                        tool_calls: None,
-                        thinking: None,
-                        block_order: None,
-                        error: None,
-                        mid_conversation_change: None,
-                        metadata: None,
-                        structured_output: None,
-                        created_at: None,
-                    },
+                    StoredMessage::new("user", Value::String(text.text.clone())),
                     None,
                 ));
                 continue;
@@ -430,6 +416,27 @@ fn ts_source_rows<'a>(
     }
 }
 
+struct Sha256Writer(Sha256);
+
+impl Sha256Writer {
+    #[inline]
+    fn push_str(&mut self, s: &str) {
+        self.0.update(s.as_bytes());
+    }
+    #[inline]
+    fn push(&mut self, ch: char) {
+        let mut buf = [0u8; 4];
+        self.0.update(ch.encode_utf8(&mut buf).as_bytes());
+    }
+}
+
+impl std::fmt::Write for Sha256Writer {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.0.update(s.as_bytes());
+        Ok(())
+    }
+}
+
 fn ts_history_hash(messages: &[StoredMessage]) -> Option<String> {
     let mut value = serde_json::to_value(messages).ok()?;
     for message in value.as_array_mut()? {
@@ -447,20 +454,18 @@ fn ts_history_hash(messages: &[StoredMessage]) -> Option<String> {
             );
         }
     }
-    let mut serialized = String::new();
-    stable_js_json(&value, &mut serialized)?;
-    Some(rv_core::hash::to_hex(&Sha256::digest(serialized)))
+    let mut writer = Sha256Writer(Sha256::new());
+    stable_js_json(&value, &mut writer)?;
+    Some(rv_core::hash::to_hex(&writer.0.finalize()))
 }
 
 fn js_array_index(key: &str) -> u32 {
     let bytes = key.as_bytes();
-    if bytes.is_empty() || bytes.len() > 10 {
-        return u32::MAX;
-    }
-    if bytes.len() > 1 && bytes[0] == b'0' {
-        return u32::MAX;
-    }
-    if !bytes.iter().all(|b| b.is_ascii_digit()) {
+    if bytes.is_empty()
+        || bytes.len() > 10
+        || (bytes.len() > 1 && bytes[0] == b'0')
+        || !bytes.iter().all(|b| b.is_ascii_digit())
+    {
         return u32::MAX;
     }
     key.parse::<u32>()
@@ -469,7 +474,7 @@ fn js_array_index(key: &str) -> u32 {
         .unwrap_or(u32::MAX)
 }
 
-fn push_json_escaped_str(output: &mut String, s: &str) -> Option<()> {
+fn push_json_escaped_str(output: &mut Sha256Writer, s: &str) -> Option<()> {
     if !s
         .as_bytes()
         .iter()
@@ -485,7 +490,7 @@ fn push_json_escaped_str(output: &mut String, s: &str) -> Option<()> {
 }
 
 // TanStack's stableJson sorts object keys before JSON.stringify applies JavaScript key ordering.
-fn stable_js_json(value: &Value, output: &mut String) -> Option<()> {
+fn stable_js_json(value: &Value, output: &mut Sha256Writer) -> Option<()> {
     match value {
         Value::Object(fields) => {
             let mut sorted: Vec<(u32, &str, &Value)> = fields
@@ -493,9 +498,13 @@ fn stable_js_json(value: &Value, output: &mut String) -> Option<()> {
                 .map(|(k, v)| (js_array_index(k), k.as_str(), v))
                 .collect();
             sorted.sort_unstable_by(|(idx_a, a, _), (idx_b, b, _)| {
-                idx_a
-                    .cmp(idx_b)
-                    .then_with(|| a.encode_utf16().cmp(b.encode_utf16()))
+                idx_a.cmp(idx_b).then_with(|| {
+                    if a.is_ascii() && b.is_ascii() {
+                        a.as_bytes().cmp(b.as_bytes())
+                    } else {
+                        a.encode_utf16().cmp(b.encode_utf16())
+                    }
+                })
             });
             output.push('{');
             for (index, (_, key, value)) in sorted.into_iter().enumerate() {
@@ -730,28 +739,32 @@ pub(crate) fn stored_group_count(messages: &[StoredMessage]) -> usize {
     group_stored(messages).len()
 }
 
-fn group_stored(messages: &[StoredMessage]) -> Vec<std::ops::Range<usize>> {
+fn group_turns<T>(
+    items: &[T],
+    is_assistant_call: impl Fn(&T) -> bool,
+    is_tool_result: impl Fn(&T) -> bool,
+) -> Vec<std::ops::Range<usize>> {
     let mut groups = Vec::new();
     let mut index = 0;
-    while index < messages.len() {
-        let calls = messages[index]
-            .tool_calls
-            .as_ref()
-            .is_some_and(|calls| !calls.is_empty());
-        if messages[index].role == "assistant" && calls {
-            let start = index;
-            index += 1;
-            while index < messages.len() && messages[index].role == "tool" {
+    while index < items.len() {
+        let start = index;
+        index += 1;
+        if is_assistant_call(&items[start]) {
+            while index < items.len() && is_tool_result(&items[index]) {
                 index += 1;
             }
-            groups.push(start..index);
-        } else {
-            let start = index;
-            index += 1;
-            groups.push(start..index);
         }
+        groups.push(start..index);
     }
     groups
+}
+
+fn group_stored(messages: &[StoredMessage]) -> Vec<std::ops::Range<usize>> {
+    group_turns(
+        messages,
+        |m| m.role == "assistant" && m.tool_calls.as_ref().is_some_and(|c| !c.is_empty()),
+        |m| m.role == "tool",
+    )
 }
 
 /// Returns true if a tool output carries active skill instructions or UTF-8
@@ -969,40 +982,31 @@ fn sample_track_summaries(rows: &[Value], max_items: usize) -> String {
     out
 }
 
-fn clear_stored_tool_results(
+fn rewrite_stored_tool_results(
     messages: &[StoredMessage],
     keep: usize,
+    rewrite: impl Fn(Option<&str>, &str) -> Option<String>,
 ) -> Option<Vec<StoredMessage>> {
-    let prunable_indexes: Vec<usize> = messages
+    let prunable: Vec<usize> = messages
         .iter()
         .enumerate()
-        .filter(|(_, message)| {
-            message.role == "tool"
-                && !is_protected_skill_tool(
-                    message.name.as_deref(),
-                    message_text_cow(message).as_ref(),
-                )
+        .filter(|(_, m)| {
+            m.role == "tool" && !is_protected_skill_tool(m.name.as_deref(), &message_text_cow(m))
         })
-        .map(|(index, _)| index)
+        .map(|(i, _)| i)
         .collect();
-    if prunable_indexes.len() <= keep {
+    if prunable.len() <= keep {
         return None;
     }
-    let to_prune: BTreeSet<usize> = prunable_indexes[..prunable_indexes.len() - keep]
-        .iter()
-        .copied()
-        .collect();
+    let eligible: BTreeSet<usize> = prunable[..prunable.len() - keep].iter().copied().collect();
     let mut changed = false;
     let next = messages
         .iter()
         .enumerate()
         .map(|(index, message)| {
-            if to_prune.contains(&index) {
+            if eligible.contains(&index) {
                 let text = message_text_cow(message);
-                let replacement =
-                    compact_edit_batch_receipt(message.name.as_deref(), text.as_ref())
-                        .unwrap_or_else(|| TOOL_STUB.to_owned());
-                if text.as_ref() != replacement {
+                if let Some(replacement) = rewrite(message.name.as_deref(), &text) {
                     changed = true;
                     return stub_stored_with(message, &replacement);
                 }
@@ -1013,45 +1017,24 @@ fn clear_stored_tool_results(
     changed.then_some(next)
 }
 
+fn clear_stored_tool_results(
+    messages: &[StoredMessage],
+    keep: usize,
+) -> Option<Vec<StoredMessage>> {
+    rewrite_stored_tool_results(messages, keep, |name, text| {
+        let replacement =
+            compact_edit_batch_receipt(name, text).unwrap_or_else(|| TOOL_STUB.to_owned());
+        (text != replacement).then_some(replacement)
+    })
+}
+
 fn compact_bulky_stored_tool_results(
     messages: &[StoredMessage],
     keep_full: usize,
 ) -> Option<Vec<StoredMessage>> {
-    let candidates: Vec<usize> = messages
-        .iter()
-        .enumerate()
-        .filter(|(_, m)| {
-            m.role == "tool"
-                && !is_protected_skill_tool(m.name.as_deref(), message_text_cow(m).as_ref())
-        })
-        .map(|(idx, _)| idx)
-        .collect();
-    if candidates.len() <= keep_full {
-        return None;
-    }
-    let eligible: BTreeSet<usize> = candidates[..candidates.len() - keep_full]
-        .iter()
-        .copied()
-        .collect();
-    let mut changed = false;
-    let next = messages
-        .iter()
-        .enumerate()
-        .map(|(index, message)| {
-            if eligible.contains(&index) {
-                let text = message_text_cow(message);
-                if let Some(digest) =
-                    summarize_bulky_library_json(message.name.as_deref(), text.as_ref())
-                    && digest.len() < text.len()
-                {
-                    changed = true;
-                    return stub_stored_with(message, &digest);
-                }
-            }
-            message.clone()
-        })
-        .collect();
-    changed.then_some(next)
+    rewrite_stored_tool_results(messages, keep_full, |name, text| {
+        summarize_bulky_library_json(name, text).filter(|digest| digest.len() < text.len())
+    })
 }
 
 fn stub_stored_with(message: &StoredMessage, replacement: &str) -> StoredMessage {
@@ -1826,16 +1809,8 @@ fn summary_message_with_body(body: String) -> StoredMessage {
         role: "user".to_owned(),
         content: Value::String(body),
         id: Some(Uuid::new_v4().to_string()),
-        name: None,
-        tool_call_id: None,
-        tool_calls: None,
-        thinking: None,
-        block_order: None,
-        error: None,
-        mid_conversation_change: None,
-        metadata: None,
-        structured_output: None,
         created_at: Some(rv_core::now_iso()),
+        ..StoredMessage::default()
     }
 }
 
@@ -1856,8 +1831,7 @@ async fn summarize_text(source: &str, summarizer: &Summarizer) -> ServiceResult<
         .map_err(crate::agent::classify_prompt_error)?
         .output();
     if summary.trim().is_empty() {
-        return Err(ServiceError::new(
-            rv_core::RpcErrorCode::ProviderError,
+        return Err(ServiceError::provider_error(
             "Compaction summarizer returned an empty summary",
         ));
     }
@@ -1981,23 +1955,11 @@ fn tool_result_text_cow(items: &[ToolResultContent]) -> Cow<'_, str> {
 }
 
 fn group_rig(messages: &[Arc<Message>]) -> Vec<std::ops::Range<usize>> {
-    let mut groups = Vec::new();
-    let mut index = 0;
-    while index < messages.len() {
-        if assistant_has_calls(&messages[index]) {
-            let start = index;
-            index += 1;
-            while index < messages.len() && is_tool_result_turn(&messages[index]) {
-                index += 1;
-            }
-            groups.push(start..index);
-        } else {
-            let start = index;
-            index += 1;
-            groups.push(start..index);
-        }
-    }
-    groups
+    group_turns(
+        messages,
+        |m| assistant_has_calls(m),
+        |m| is_tool_result_turn(m),
+    )
 }
 
 fn assistant_has_calls(message: &Message) -> bool {
@@ -2036,31 +1998,73 @@ fn pinned_tail(
     usize::from(assistant_has_calls(&history[last.start]))
 }
 
+fn prunable_rig_tool_locs(history: &[Arc<Message>]) -> Vec<(usize, usize)> {
+    let mut locs = Vec::new();
+    for (index, message) in history.iter().enumerate() {
+        if let Message::User { content } = message.as_ref() {
+            for (part, item) in content.iter().enumerate() {
+                if let UserContent::ToolResult(result) = item
+                    && !is_protected_skill_tool(
+                        Some(result.name.as_str()),
+                        &tool_result_text_cow(&result.content),
+                    )
+                {
+                    locs.push((index, part));
+                }
+            }
+        }
+    }
+    locs
+}
+
+fn rewrite_rig_tool_results(
+    history: &[Arc<Message>],
+    locs: Vec<(usize, usize)>,
+    limit: usize,
+    rewrite: impl Fn(&str, &str) -> Option<String>,
+) -> Option<Vec<Arc<Message>>> {
+    if limit == 0 {
+        return None;
+    }
+    let mut next = history.to_vec();
+    let mut changed = false;
+    for (index, part) in locs.into_iter().take(limit) {
+        let Message::User { content } = next[index].as_ref() else {
+            continue;
+        };
+        let Some(UserContent::ToolResult(result)) = content.get(part) else {
+            continue;
+        };
+        let rendered = tool_result_text_cow(&result.content);
+        let Some(replacement) = rewrite(result.name.as_str(), &rendered) else {
+            continue;
+        };
+        let mut updated = content.clone();
+        updated[part] = UserContent::ToolResult(ToolResult {
+            call: result.call.clone(),
+            name: result.name.clone(),
+            content: vec![ToolResultContent::text(replacement)],
+            is_error: result.is_error,
+        });
+        next[index] = Arc::new(Message::User { content: updated });
+        changed = true;
+    }
+    changed.then_some(next)
+}
+
 fn clear_rig_tool_results(
     history: &[Arc<Message>],
     prompt: &Message,
     keep: usize,
 ) -> Option<Vec<Arc<Message>>> {
-    let mut locs = Vec::new();
-    for (index, message) in history.iter().enumerate() {
-        if let Message::User { content } = message.as_ref() {
-            for (part, item) in content.iter().enumerate() {
-                if let UserContent::ToolResult(result) = item {
-                    let rendered = tool_result_text_cow(&result.content);
-                    if !is_protected_skill_tool(Some(result.name.as_str()), rendered.as_ref()) {
-                        locs.push((index, part));
-                    }
-                }
-            }
-        }
-    }
+    let locs = prunable_rig_tool_locs(history);
     let prompt_results = match prompt {
         Message::User { content } => content
             .iter()
             .filter(|part| match part {
                 UserContent::ToolResult(result) => !is_protected_skill_tool(
                     Some(result.name.as_str()),
-                    tool_result_text_cow(&result.content).as_ref(),
+                    &tool_result_text_cow(&result.content),
                 ),
                 _ => false,
             })
@@ -2071,104 +2075,26 @@ fn clear_rig_tool_results(
     if total <= keep {
         return None;
     }
-    let clear_count = total - keep;
-    let clear_in_history = clear_count.min(locs.len());
-    if clear_in_history == 0 {
-        return None;
-    }
-    let mut next = history.to_vec();
-    let mut changed = false;
-    for (index, part) in locs.into_iter().take(clear_in_history) {
-        let Some(updated) = stub_rig_message(&next[index], part) else {
-            continue;
-        };
-        changed = true;
-        next[index] = Arc::new(updated);
-    }
-    changed.then_some(next)
+    let clear_in_history = (total - keep).min(locs.len());
+    rewrite_rig_tool_results(history, locs, clear_in_history, |name, rendered| {
+        let next_text = compact_edit_batch_receipt(Some(name), rendered)
+            .unwrap_or_else(|| TOOL_STUB.to_owned());
+        (rendered != next_text).then_some(next_text)
+    })
 }
 
 fn compact_bulky_rig_tool_results(
     history: &[Arc<Message>],
     keep_full: usize,
 ) -> Option<Vec<Arc<Message>>> {
-    let mut locs = Vec::new();
-    for (index, message) in history.iter().enumerate() {
-        if let Message::User { content } = message.as_ref() {
-            for (part, item) in content.iter().enumerate() {
-                if let UserContent::ToolResult(result) = item {
-                    let rendered = tool_result_text_cow(&result.content);
-                    if !is_protected_skill_tool(Some(result.name.as_str()), rendered.as_ref()) {
-                        locs.push((index, part));
-                    }
-                }
-            }
-        }
-    }
+    let locs = prunable_rig_tool_locs(history);
     if locs.len() <= keep_full {
         return None;
     }
     let eligible_len = locs.len() - keep_full;
-    let mut next = history.to_vec();
-    let mut changed = false;
-    for (index, part) in locs.into_iter().take(eligible_len) {
-        let Message::User { content } = next[index].as_ref() else {
-            continue;
-        };
-        let UserContent::ToolResult(result) = &content[part] else {
-            continue;
-        };
-        let rendered = tool_result_text_cow(&result.content);
-        let Some(digest) =
-            summarize_bulky_library_json(Some(result.name.as_str()), rendered.as_ref())
-        else {
-            continue;
-        };
-        if digest.len() >= rendered.len() {
-            continue;
-        }
-        let mut updated_content = content.clone();
-        updated_content[part] = UserContent::ToolResult(ToolResult {
-            call: result.call.clone(),
-            name: result.name.clone(),
-            content: vec![ToolResultContent::text(digest)],
-            is_error: result.is_error,
-        });
-        next[index] = Arc::new(Message::User {
-            content: updated_content,
-        });
-        changed = true;
-    }
-    changed.then_some(next)
-}
-
-fn stub_rig_message(message: &Message, part: usize) -> Option<Message> {
-    let Message::User { content } = message else {
-        return None;
-    };
-    let UserContent::ToolResult(result) = content.get(part)? else {
-        return None;
-    };
-    let replacement = {
-        let rendered = tool_result_text_cow(&result.content);
-        let next_text = compact_edit_batch_receipt(Some(result.name.as_str()), rendered.as_ref())
-            .unwrap_or_else(|| TOOL_STUB.to_owned());
-        if rendered.as_ref() == next_text {
-            return None;
-        }
-        next_text
-    };
-    let mut content = content.clone();
-    let UserContent::ToolResult(result) = &content[part] else {
-        return None;
-    };
-    content[part] = UserContent::ToolResult(ToolResult {
-        call: result.call.clone(),
-        name: result.name.clone(),
-        content: vec![ToolResultContent::text(replacement)],
-        is_error: result.is_error,
-    });
-    Some(Message::User { content })
+    rewrite_rig_tool_results(history, locs, eligible_len, |name, rendered| {
+        summarize_bulky_library_json(Some(name), rendered).filter(|d| d.len() < rendered.len())
+    })
 }
 
 async fn summarize_rig(

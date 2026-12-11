@@ -105,14 +105,7 @@ pub struct MonoSubmenu {
     items: Vec<MonoMenuEntry>,
 }
 
-impl std::fmt::Debug for MonoSubmenu {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("MonoSubmenu")
-            .field("label", &self.label)
-            .finish_non_exhaustive()
-    }
-}
+impl_debug_non_exhaustive!(MonoSubmenu, label);
 
 impl MonoSubmenu {
     /// Creates a submenu whose trigger row and accessible menu name use `label`.
@@ -130,39 +123,14 @@ impl MonoSubmenu {
         }
     }
 
-    pub fn icon(mut self, icon: impl Into<Option<IconName>>) -> Self {
-        self.icon = icon.into();
-        self
-    }
-
-    pub fn disabled(mut self, disabled: bool) -> Self {
-        self.disabled = disabled;
-        self
-    }
-
-    pub fn min_w(mut self, min_w: Pixels) -> Self {
-        self.min_w = min_w;
-        self
-    }
-
-    pub fn max_w(mut self, max_w: Pixels) -> Self {
-        self.max_w = Some(max_w);
-        self
-    }
-
-    pub fn max_h(mut self, max_h: Pixels) -> Self {
-        self.max_h = max_h;
-        self
-    }
-
-    pub fn scrollable(mut self, scrollable: bool) -> Self {
-        self.scrollable = scrollable;
-        self
-    }
-
-    pub fn check_side(mut self, side: Side) -> Self {
-        self.check_side = side;
-        self
+    builder_setters! {
+        into icon: Option<IconName>;
+        disabled: bool;
+        min_w: Pixels;
+        opt max_w: Pixels;
+        max_h: Pixels;
+        scrollable: bool;
+        check_side: Side;
     }
 
     pub fn item(mut self, entry: impl Into<MonoMenuEntry>) -> Self {
@@ -224,14 +192,7 @@ pub struct MonoMenu {
     on_dismiss: Option<DismissCallback>,
 }
 
-impl std::fmt::Debug for MonoMenu {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("MonoMenu")
-            .field("id", &self.id)
-            .finish_non_exhaustive()
-    }
-}
+impl_debug_non_exhaustive!(MonoMenu, id);
 
 impl MonoMenu {
     pub fn new(id: impl Into<ElementId>, theme: MonoTheme) -> Self {
@@ -277,68 +238,27 @@ impl MonoMenu {
         self
     }
 
-    /// Monotonically increasing open-session token. Changing it rebuilds the
-    /// underlying [`PopupMenu`] so fresh opens never inherit stale selection or
-    /// submenu state.
-    pub fn session(mut self, session: u64) -> Self {
-        self.session = Some(session);
-        self
+    builder_setters! {
+        /// Monotonically increasing open-session token. Changing it rebuilds the
+        /// underlying [`PopupMenu`] so fresh opens never inherit stale selection or
+        /// submenu state.
+        opt session: u64;
+        opt min_w: Pixels;
+        opt max_w: Pixels;
+        opt max_h: Pixels;
+        scrollable: bool;
+        check_side: Side;
+        opt_into accessibility_label: SharedString;
+        opt action_context: FocusHandle;
+        auto_focus: bool;
+        restore_focus_on_dismiss: bool;
+        opt_rc on_dismiss: (&mut Window, &mut App);
     }
 
     /// Sets a fixed width (`min_w` and `max_w`) for the menu surface.
     pub fn w(mut self, width: Pixels) -> Self {
         self.min_w = Some(width);
         self.max_w = Some(width);
-        self
-    }
-
-    pub fn min_w(mut self, min_w: Pixels) -> Self {
-        self.min_w = Some(min_w);
-        self
-    }
-
-    pub fn max_w(mut self, max_w: Pixels) -> Self {
-        self.max_w = Some(max_w);
-        self
-    }
-
-    pub fn max_h(mut self, max_h: Pixels) -> Self {
-        self.max_h = Some(max_h);
-        self
-    }
-
-    pub fn scrollable(mut self, scrollable: bool) -> Self {
-        self.scrollable = scrollable;
-        self
-    }
-
-    pub fn check_side(mut self, side: Side) -> Self {
-        self.check_side = side;
-        self
-    }
-
-    pub fn accessibility_label(mut self, label: impl Into<SharedString>) -> Self {
-        self.accessibility_label = Some(label.into());
-        self
-    }
-
-    pub fn action_context(mut self, handle: FocusHandle) -> Self {
-        self.action_context = Some(handle);
-        self
-    }
-
-    pub fn auto_focus(mut self, auto_focus: bool) -> Self {
-        self.auto_focus = auto_focus;
-        self
-    }
-
-    pub fn restore_focus_on_dismiss(mut self, restore: bool) -> Self {
-        self.restore_focus_on_dismiss = restore;
-        self
-    }
-
-    pub fn on_dismiss(mut self, handler: impl Fn(&mut Window, &mut App) + 'static) -> Self {
-        self.on_dismiss = Some(Rc::new(handler));
         self
     }
 

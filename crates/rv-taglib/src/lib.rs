@@ -14,7 +14,7 @@ use std::ptr;
 
 mod executor;
 
-pub use executor::{TaglibCallOptions, TaglibExecutor, TaglibPriority};
+pub use executor::{TaglibCallOptions, TaglibExecutor, TaglibPriority, in_process_taglib_executor};
 
 const PICTURES_NONE: c_int = 0;
 const PICTURES_INSPECT: c_int = 1;

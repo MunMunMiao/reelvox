@@ -95,19 +95,11 @@ pub(super) fn provider_detail(
             .compact()
             .into_any_element(),
         ),
-        Some(Err(error)) => body.push(
-            AlertBanner::new("provider-test-result", AlertTone::Err, error, "", *theme)
-                .compact()
-                .into_any_element(),
-        ),
+        Some(Err(error)) => body.push(err_banner("provider-test-result", error, theme)),
         None => {}
     }
     if let Some(error) = error {
-        body.push(
-            AlertBanner::new("provider-detail-error", AlertTone::Err, error, "", *theme)
-                .compact()
-                .into_any_element(),
-        );
+        body.push(err_banner("provider-detail-error", error, theme));
     }
     if editing {
         body.push(edit_form(view, provider, theme, text, state, cx));
@@ -263,15 +255,15 @@ fn begin_edit(
         view.providers.dialect = stored_dialect(&provider);
         view.providers.allow_insecure = allow_flag(&provider);
         view.providers.edit_visible = provider.visible_models.clone();
-        set_text(&view.providers.edit_name, &provider.name, window, cx);
-        set_text(&view.providers.edit_url, &provider.base_url, window, cx);
-        set_text(
+        set_input_text(&view.providers.edit_name, &provider.name, window, cx);
+        set_input_text(&view.providers.edit_url, &provider.base_url, window, cx);
+        set_input_text(
             &view.providers.edit_model,
             &provider.default_model,
             window,
             cx,
         );
-        set_text(&view.providers.custom_model, "", window, cx);
+        set_input_text(&view.providers.custom_model, "", window, cx);
     }
     cx.notify();
 }
@@ -376,7 +368,7 @@ fn edit_form(
                 .children(visible.iter().enumerate().map(|(index, model_id)| {
                     let model_id = model_id.clone();
                     let remove_label = format!("{} {model_id}", text("providers.delete"));
-                    let is_default = text_of(&model, cx) == model_id;
+                    let is_default = input_text(&model, cx) == model_id;
                     let chip = MonoTagChip::new(
                         format!("provider-edit-visible-{index}"),
                         model_id.clone(),
@@ -447,11 +439,13 @@ fn add_custom_model(
     window: &mut Window,
     cx: &mut Context<ProvidersPage>,
 ) {
-    let model = text_of(&view.providers.custom_model, cx).trim().to_owned();
+    let model = input_text(&view.providers.custom_model, cx)
+        .trim()
+        .to_owned();
     if !model.is_empty() && !view.providers.edit_visible.contains(&model) {
         view.providers.edit_visible.push(model);
     }
-    set_text(&view.providers.custom_model, "", window, cx);
+    set_input_text(&view.providers.custom_model, "", window, cx);
     view.providers.error = None;
     cx.notify();
 }
@@ -553,7 +547,7 @@ fn key_section(
                                             Ok(_) => {
                                                 this.providers.error = None;
                                                 this.providers.clear_key_armed = false;
-                                                set_text(&this.providers.key, "", window, cx);
+                                                set_input_text(&this.providers.key, "", window, cx);
                                             }
                                             Err(error) => {
                                                 this.providers.error =
@@ -587,7 +581,7 @@ fn models_section(
     cx: &mut Context<ProvidersPage>,
 ) -> AnyElement {
     let id = provider.id;
-    let filter = text_of(&view.providers.model_filter, cx).to_lowercase();
+    let filter = input_text(&view.providers.model_filter, cx).to_lowercase();
     let mut models = Vec::new();
     let mut push = |name: &str| {
         if !name.is_empty() && !models.iter().any(|item: &String| item == name) {

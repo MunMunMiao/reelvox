@@ -6,39 +6,30 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use encoding_rs::{BIG5, GB18030, SHIFT_JIS};
-use regex::Regex;
 use rv_core::is_ecmascript_whitespace;
 use rv_db::NewTrack;
 use rv_taglib::{TaglibErrorKind, TaglibExecutor, TaglibPriority};
-use std::sync::LazyLock;
 
 use crate::probe::probe_audio_file;
 use crate::support::{
-    JS_REGEX_WHITESPACE, canonicalize, ordinary_path, path_to_string, positive_i32,
-    read_regular_file, require_regular_file, year_in_text,
+    canonicalize, ordinary_path, path_to_string, positive_i32, read_regular_file,
+    require_regular_file, year_in_text,
 };
 
-static LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&format!(
-        r"^([A-Za-z]+)(?:[{JS_REGEX_WHITESPACE}]+([^\r\n\u{{2028}}\u{{2029}}]*))?$"
-    ))
-    .expect("cue line")
-});
-static TRACK_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&format!(
-        r"^([0-9]+)[{JS_REGEX_WHITESPACE}]+([A-Za-z0-9/]+)$"
-    ))
-    .expect("cue track")
-});
-static INDEX_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&format!(
-        r"^([0-9]+)[{JS_REGEX_WHITESPACE}]+([^{JS_REGEX_WHITESPACE}]+)$"
-    ))
-    .expect("cue index")
-});
-static TRACK_NUM_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^([0-9]+)").expect("cue track number"));
-static DRIVE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z]:").expect("drive"));
+fn is_windows_drive_prefix(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
+fn split_ascii_digits_and_ws(s: &str) -> Option<(&str, &str)> {
+    let digits_end = s.bytes().take_while(u8::is_ascii_digit).count();
+    if digits_end == 0 {
+        return None;
+    }
+    let after = &s[digits_end..];
+    let rest = after.trim_start_matches(is_ecmascript_whitespace);
+    (rest.len() < after.len() && !rest.is_empty()).then_some((&s[..digits_end], rest))
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CueErrorCode {
     PathEscape,
@@ -306,7 +297,7 @@ pub fn resolve_safe_backing_path(
             "Empty CUE FILE reference",
         ));
     }
-    if cleaned.starts_with('/') || DRIVE_RE.is_match(cleaned) || cleaned.contains('\\') {
+    if cleaned.starts_with('/') || is_windows_drive_prefix(cleaned) || cleaned.contains('\\') {
         return Err(CueError::new(
             CueErrorCode::PathEscape,
             format!("Disallowed absolute or Windows-style CUE FILE path: {raw_file_ref}"),
@@ -385,28 +376,26 @@ pub(crate) async fn parse_cue_sheet_with_cache(
         .parent()
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
     let decoded = decode_cue_buffer(&raw_bytes)?;
-    let normalized = split_logical_lines(&decoded.text);
+    let body = decoded
+        .text
+        .strip_prefix('\u{feff}')
+        .unwrap_or(&decoded.text);
 
-    let mut album = None;
-    let mut album_artist = None;
-    let mut genre = None;
-    let mut date = None;
-    let mut comment = None;
+    let (mut album, mut album_artist, mut genre, mut date, mut comment) =
+        (None, None, None, None, None);
     let mut current_file_ref: Option<String> = None;
     let mut current_track: Option<ParsedRawTrack> = None;
     let mut raw_tracks = Vec::new();
 
-    for line in &normalized {
+    for line in body.split('\n').map(|s| s.strip_suffix('\r').unwrap_or(s)) {
         let Some((keyword, rest)) =
             parse_keywords_and_rest(line.trim_matches(is_ecmascript_whitespace))
         else {
             continue;
         };
         if keyword == "FILE" {
-            if let Some(track) = current_track.take() {
-                raw_tracks.push(track);
-            }
-            current_file_ref = Some(parse_file_directive(&rest)?);
+            raw_tracks.extend(current_track.take());
+            current_file_ref = Some(parse_file_directive(rest)?);
             continue;
         }
         if keyword == "TRACK" {
@@ -416,10 +405,10 @@ pub(crate) async fn parse_cue_sheet_with_cache(
                     "TRACK encountered before FILE directive in CUE sheet",
                 ));
             };
-            if let Some(track) = current_track.take() {
-                raw_tracks.push(track);
-            }
-            let Some(captures) = TRACK_RE.captures(rest.trim_matches(is_ecmascript_whitespace))
+            raw_tracks.extend(current_track.take());
+            let Some((num_s, mode_s)) =
+                split_ascii_digits_and_ws(rest.trim_matches(is_ecmascript_whitespace))
+                    .filter(|(_, m)| m.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'/'))
             else {
                 return Err(CueError::new(
                     CueErrorCode::Parse,
@@ -429,14 +418,8 @@ pub(crate) async fn parse_cue_sheet_with_cache(
                     ),
                 ));
             };
-            let track_no =
-                parse_decimal_int(captures.get(1).map(|value| value.as_str()).unwrap_or(""));
-            let mode = captures
-                .get(2)
-                .map(|value| value.as_str())
-                .unwrap_or("")
-                .to_ascii_uppercase();
-            if mode != "AUDIO" || track_no <= 0 {
+            let track_no = parse_decimal_int(num_s);
+            if !mode_s.eq_ignore_ascii_case("AUDIO") || track_no <= 0 {
                 current_track = None;
                 continue;
             }
@@ -450,48 +433,47 @@ pub(crate) async fn parse_cue_sheet_with_cache(
             });
             continue;
         }
-        if current_track.is_none() {
-            if keyword == "TITLE" {
-                album = Some(unquote_cue_token(&rest));
-            } else if keyword == "PERFORMER" {
-                album_artist = Some(unquote_cue_token(&rest));
-            } else if keyword == "REM"
-                && let Some((rem_key, rem_rest)) =
-                    parse_keywords_and_rest(rest.trim_matches(is_ecmascript_whitespace))
-            {
-                if rem_key == "GENRE" {
-                    genre = Some(unquote_cue_token(&rem_rest));
-                } else if rem_key == "DATE" {
-                    date = Some(unquote_cue_token(&rem_rest));
-                } else if rem_key == "COMMENT" {
-                    comment = Some(unquote_cue_token(&rem_rest));
+        if let Some(track) = current_track.as_mut() {
+            match keyword.as_str() {
+                "TITLE" => track.title = Some(unquote_cue_token(rest)),
+                "PERFORMER" => track.track_performer = Some(unquote_cue_token(rest)),
+                "ISRC" => track.isrc = Some(unquote_cue_token(rest)),
+                "INDEX" => {
+                    let Some((idx_s, ts_s)) =
+                        split_ascii_digits_and_ws(rest.trim_matches(is_ecmascript_whitespace))
+                            .filter(|(_, ts)| !ts.chars().any(is_ecmascript_whitespace))
+                    else {
+                        return Err(CueError::new(
+                            CueErrorCode::Parse,
+                            format!(
+                                "Malformed INDEX line: {}",
+                                line.trim_matches(is_ecmascript_whitespace)
+                            ),
+                        ));
+                    };
+                    if parse_decimal_int(idx_s) == 1 {
+                        track.index01_ms = Some(parse_cue_timestamp_ms(ts_s)?);
+                    }
                 }
+                _ => {}
             }
-        } else if let Some(track) = current_track.as_mut() {
-            if keyword == "TITLE" {
-                track.title = Some(unquote_cue_token(&rest));
-            } else if keyword == "PERFORMER" {
-                track.track_performer = Some(unquote_cue_token(&rest));
-            } else if keyword == "ISRC" {
-                track.isrc = Some(unquote_cue_token(&rest));
-            } else if keyword == "INDEX" {
-                let Some(captures) = INDEX_RE.captures(rest.trim_matches(is_ecmascript_whitespace))
-                else {
-                    return Err(CueError::new(
-                        CueErrorCode::Parse,
-                        format!(
-                            "Malformed INDEX line: {}",
-                            line.trim_matches(is_ecmascript_whitespace)
-                        ),
-                    ));
-                };
-                let index_num =
-                    parse_decimal_int(captures.get(1).map(|value| value.as_str()).unwrap_or(""));
-                if index_num == 1 {
-                    track.index01_ms = Some(parse_cue_timestamp_ms(
-                        captures.get(2).map(|value| value.as_str()).unwrap_or(""),
-                    )?);
+        } else {
+            match keyword.as_str() {
+                "TITLE" => album = Some(unquote_cue_token(rest)),
+                "PERFORMER" => album_artist = Some(unquote_cue_token(rest)),
+                "REM" => {
+                    if let Some((rem_key, rem_rest)) =
+                        parse_keywords_and_rest(rest.trim_matches(is_ecmascript_whitespace))
+                    {
+                        match rem_key.as_str() {
+                            "GENRE" => genre = Some(unquote_cue_token(rem_rest)),
+                            "DATE" => date = Some(unquote_cue_token(rem_rest)),
+                            "COMMENT" => comment = Some(unquote_cue_token(rem_rest)),
+                            _ => {}
+                        }
+                    }
                 }
+                _ => {}
             }
         }
     }
@@ -710,12 +692,16 @@ pub fn rewrite_cue_text(
     track_no: i64,
     patch: &CueTrackPatch,
 ) -> Result<String, CueError> {
-    validate_patch_value("title", patch.title.as_ref())?;
-    validate_patch_value("artist", patch.artist.as_ref())?;
-    validate_patch_value("album", patch.album.as_ref())?;
-    validate_patch_value("albumArtist", patch.album_artist.as_ref())?;
-    validate_patch_value("genre", patch.genre.as_ref())?;
-    validate_patch_value("year", patch.year.as_ref())?;
+    for (name, field) in [
+        ("title", &patch.title),
+        ("artist", &patch.artist),
+        ("album", &patch.album),
+        ("albumArtist", &patch.album_artist),
+        ("genre", &patch.genre),
+        ("year", &patch.year),
+    ] {
+        validate_patch_value(name, field.as_ref())?;
+    }
 
     let has_bom = text.starts_with('\u{feff}');
     let body_text = text.strip_prefix('\u{feff}').unwrap_or(text);
@@ -772,11 +758,13 @@ pub fn rewrite_cue_text(
             continue;
         };
         if keyword == "TRACK" {
-            let parsed_num = TRACK_NUM_RE
-                .captures(rest.trim_matches(is_ecmascript_whitespace))
-                .and_then(|captures| captures.get(1))
-                .map(|value| parse_decimal_int(value.as_str()))
-                .unwrap_or(i64::MIN);
+            let trimmed_rest = rest.trim_matches(is_ecmascript_whitespace);
+            let digits_end = trimmed_rest.bytes().take_while(u8::is_ascii_digit).count();
+            let parsed_num = if digits_end > 0 {
+                parse_decimal_int(&trimmed_rest[..digits_end])
+            } else {
+                i64::MIN
+            };
             if target_track_start.is_some() {
                 target_track_end = index;
                 break;
@@ -833,83 +821,79 @@ pub fn rewrite_cue_text(
 
     let mut deleted = vec![false; lines.len()];
     let mut insertions = Vec::new();
-    apply_cue_line_patch(
-        &mut lines,
-        &mut deleted,
-        header_rem_genre_idx,
-        patch.genre.as_ref(),
-        &format!("{header_indent}REM GENRE "),
-        true,
-        first_defined(
-            header_end,
-            &[
-                header_rem_date_idx,
-                header_last_rem_idx.map(|value| value + 1),
-                header_performer_idx,
-                header_title_idx,
-                header_file_idx,
-            ],
+    let patch_specs: [(Option<usize>, Option<&CueFieldPatch>, String, bool, usize); 6] = [
+        (
+            header_rem_genre_idx,
+            patch.genre.as_ref(),
+            format!("{header_indent}REM GENRE "),
+            true,
+            first_defined(
+                header_end,
+                &[
+                    header_rem_date_idx,
+                    header_last_rem_idx.map(|v| v + 1),
+                    header_performer_idx,
+                    header_title_idx,
+                    header_file_idx,
+                ],
+            ),
         ),
-        &mut insertions,
-    );
-    apply_cue_line_patch(
-        &mut lines,
-        &mut deleted,
-        header_rem_date_idx,
-        patch.year.as_ref(),
-        &format!("{header_indent}REM DATE "),
-        false,
-        first_defined(
-            header_end,
-            &[
-                header_last_rem_idx.map(|value| value + 1),
-                header_performer_idx,
-                header_title_idx,
-                header_file_idx,
-            ],
+        (
+            header_rem_date_idx,
+            patch.year.as_ref(),
+            format!("{header_indent}REM DATE "),
+            false,
+            first_defined(
+                header_end,
+                &[
+                    header_last_rem_idx.map(|v| v + 1),
+                    header_performer_idx,
+                    header_title_idx,
+                    header_file_idx,
+                ],
+            ),
         ),
-        &mut insertions,
-    );
-    apply_cue_line_patch(
-        &mut lines,
-        &mut deleted,
-        header_performer_idx,
-        patch.album_artist.as_ref(),
-        &format!("{header_indent}PERFORMER "),
-        true,
-        first_defined(header_end, &[header_title_idx, header_file_idx]),
-        &mut insertions,
-    );
-    apply_cue_line_patch(
-        &mut lines,
-        &mut deleted,
-        header_title_idx,
-        patch.album.as_ref(),
-        &format!("{header_indent}TITLE "),
-        true,
-        first_defined(header_end, &[header_file_idx]),
-        &mut insertions,
-    );
-    apply_cue_line_patch(
-        &mut lines,
-        &mut deleted,
-        track_title_idx,
-        patch.title.as_ref(),
-        &format!("{prop_indent}TITLE "),
-        true,
-        first_defined(target_track_end, &[track_performer_idx, first_index_idx]),
-        &mut insertions,
-    );
-    apply_cue_line_patch(
-        &mut lines,
-        &mut deleted,
-        track_performer_idx,
-        patch.artist.as_ref(),
-        &format!("{prop_indent}PERFORMER "),
-        true,
-        first_defined(target_track_end, &[first_index_idx]),
-        &mut insertions,
-    );
+        (
+            header_performer_idx,
+            patch.album_artist.as_ref(),
+            format!("{header_indent}PERFORMER "),
+            true,
+            first_defined(header_end, &[header_title_idx, header_file_idx]),
+        ),
+        (
+            header_title_idx,
+            patch.album.as_ref(),
+            format!("{header_indent}TITLE "),
+            true,
+            first_defined(header_end, &[header_file_idx]),
+        ),
+        (
+            track_title_idx,
+            patch.title.as_ref(),
+            format!("{prop_indent}TITLE "),
+            true,
+            first_defined(target_track_end, &[track_performer_idx, first_index_idx]),
+        ),
+        (
+            track_performer_idx,
+            patch.artist.as_ref(),
+            format!("{prop_indent}PERFORMER "),
+            true,
+            first_defined(target_track_end, &[first_index_idx]),
+        ),
+    ];
+    for (existing_idx, field_patch, prefix, quoted, insert_pos) in patch_specs {
+        apply_cue_line_patch(
+            &mut lines,
+            &mut deleted,
+            existing_idx,
+            field_patch,
+            &prefix,
+            quoted,
+            insert_pos,
+            &mut insertions,
+        );
+    }
 
     let mut out_lines = Vec::new();
     for index in 0..lines.len() {
@@ -1039,26 +1023,6 @@ fn score_decoded_cjk_text(text: &str, encoding: &str) -> i64 {
     score
 }
 
-fn split_logical_lines(text: &str) -> Vec<String> {
-    let body = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let mut lines = Vec::new();
-    let mut current = String::new();
-    let mut chars = body.chars().peekable();
-    while let Some(ch) = chars.next() {
-        let crlf = ch == '\r' && chars.peek() == Some(&'\n');
-        if ch == '\n' || crlf {
-            if crlf {
-                chars.next();
-            }
-            lines.push(std::mem::take(&mut current));
-        } else {
-            current.push(ch);
-        }
-    }
-    lines.push(current);
-    lines
-}
-
 fn split_raw_lines(body_text: &str) -> Vec<RawCueLine> {
     let mut result = Vec::new();
     let mut start = 0;
@@ -1092,19 +1056,26 @@ fn split_raw_lines(body_text: &str) -> Vec<RawCueLine> {
     result
 }
 
-fn parse_keywords_and_rest(trimmed: &str) -> Option<(String, String)> {
-    let captures = LINE_RE.captures(trimmed)?;
-    let keyword = captures.get(1)?.as_str().to_ascii_uppercase();
-    let rest = captures
-        .get(2)
-        .map(|value| {
-            value
-                .as_str()
-                .trim_matches(is_ecmascript_whitespace)
-                .to_owned()
-        })
-        .unwrap_or_default();
-    Some((keyword, rest))
+fn parse_keywords_and_rest(trimmed: &str) -> Option<(String, &str)> {
+    let kw_end = trimmed.bytes().take_while(u8::is_ascii_alphabetic).count();
+    if kw_end == 0 {
+        return None;
+    }
+    let after = &trimmed[kw_end..];
+    let rest = if after.is_empty() {
+        ""
+    } else {
+        let skipped = after.trim_start_matches(is_ecmascript_whitespace);
+        if skipped.len() == after.len()
+            || skipped
+                .chars()
+                .any(|c| matches!(c, '\r' | '\n' | '\u{2028}' | '\u{2029}'))
+        {
+            return None;
+        }
+        skipped.trim_matches(is_ecmascript_whitespace)
+    };
+    Some((trimmed[..kw_end].to_ascii_uppercase(), rest))
 }
 
 fn parse_file_directive(rest: &str) -> Result<String, CueError> {

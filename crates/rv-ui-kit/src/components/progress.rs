@@ -9,7 +9,7 @@ use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::{Sizable as _, Size};
 use gpui_kit::{
-    App, ElementId, Hsla, IntoElement, RenderOnce, SharedString, StyleRefinement, Styled, Window,
+    App, ElementId, Hsla, IntoElement, RenderOnce, SharedString, StyleRefinement, Window,
 };
 
 /// Progress track height.
@@ -57,24 +57,11 @@ impl MonoProgress {
         self
     }
 
-    pub fn loading(mut self, loading: bool) -> Self {
-        self.loading = loading;
-        self
-    }
-
-    pub fn size(mut self, size: MonoProgressSize) -> Self {
-        self.size = size;
-        self
-    }
-
-    pub fn color(mut self, color: Hsla) -> Self {
-        self.color = Some(color);
-        self
-    }
-
-    pub fn accessibility_label(mut self, label: impl Into<SharedString>) -> Self {
-        self.label = Some(label.into());
-        self
+    builder_setters! {
+        loading: bool;
+        size: MonoProgressSize;
+        opt color: Hsla;
+        opt_into_as accessibility_label -> label: SharedString;
     }
 
     fn into_upstream(self) -> Progress {
@@ -94,11 +81,7 @@ impl MonoProgress {
     }
 }
 
-impl Styled for MonoProgress {
-    fn style(&mut self) -> &mut StyleRefinement {
-        &mut self.style
-    }
-}
+impl_styled!(MonoProgress);
 
 impl RenderOnce for MonoProgress {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {

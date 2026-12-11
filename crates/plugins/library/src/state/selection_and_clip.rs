@@ -337,86 +337,29 @@ impl LibraryState {
     }
 
     pub fn undo_playlist(&mut self, cx: &mut Context<Self>) {
-        let Some(worklist_id) = self.active_worklist_id else {
-            return;
-        };
-        if self.order_commits_in_flight.contains(&worklist_id) {
-            return;
-        }
-        let Some(entry) = self
-            .playlist_undo
-            .last()
-            .is_some_and(|e| e.worklist_id == worklist_id)
-            .then(|| self.playlist_undo.pop())
-            .flatten()
-        else {
-            return;
-        };
-        self.order_commits_in_flight.insert(worklist_id);
-        let snapshot = entry.order;
-        let params = ReorderWorklistParams {
-            worklist_id,
-            reorder: WorklistReorder::Restore {
-                snapshot: snapshot.clone(),
-            },
-        };
-        let app = self.app.clone();
-        let task = cx.background_spawn(async move {
-            app.library_session()
-                .reorder_tracks_checked_blocking(&params)
-        });
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let _ = this.update(cx, |state, cx| {
-                state.order_commits_in_flight.remove(&worklist_id);
-                match result {
-                    Ok(outcome) => {
-                        state.playlist_redo.push(PlaylistUndoEntry {
-                            worklist_id,
-                            order: outcome.result.previous_order,
-                        });
-                        trim_history(&mut state.playlist_redo);
-                        let switched = if state.active_worklist_id == Some(worklist_id) {
-                            switch_query_to_worklist_position(state)
-                        } else {
-                            false
-                        };
-                        let locale = state.host.services().locale(cx);
-                        state.host.services().push_toast(
-                            t(locale, "library.table.undoneOrder").to_owned(),
-                            ToastTone::Ok,
-                            cx,
-                        );
-                        state.finish_background_write(outcome.revision, switched, cx);
-                    }
-                    Err(err) => {
-                        state.playlist_undo.push(PlaylistUndoEntry {
-                            worklist_id,
-                            order: snapshot,
-                        });
-                        state
-                            .host
-                            .services()
-                            .push_toast(err.message, ToastTone::Err, cx);
-                    }
-                }
-            });
-        })
-        .detach();
+        self.restore_playlist_history(true, cx);
     }
 
     pub fn redo_playlist(&mut self, cx: &mut Context<Self>) {
+        self.restore_playlist_history(false, cx);
+    }
+
+    fn restore_playlist_history(&mut self, is_undo: bool, cx: &mut Context<Self>) {
         let Some(worklist_id) = self.active_worklist_id else {
             return;
         };
         if self.order_commits_in_flight.contains(&worklist_id) {
             return;
         }
-        let Some(entry) = self
-            .playlist_redo
+        let source = if is_undo {
+            &mut self.playlist_undo
+        } else {
+            &mut self.playlist_redo
+        };
+        let Some(entry) = source
             .last()
             .is_some_and(|e| e.worklist_id == worklist_id)
-            .then(|| self.playlist_redo.pop())
+            .then(|| source.pop())
             .flatten()
         else {
             return;
@@ -434,17 +377,27 @@ impl LibraryState {
             app.library_session()
                 .reorder_tracks_checked_blocking(&params)
         });
+        let toast_key = if is_undo {
+            "library.table.undoneOrder"
+        } else {
+            "library.table.redoneOrder"
+        };
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |state, cx| {
                 state.order_commits_in_flight.remove(&worklist_id);
                 match result {
                     Ok(outcome) => {
-                        state.playlist_undo.push(PlaylistUndoEntry {
+                        let target = if is_undo {
+                            &mut state.playlist_redo
+                        } else {
+                            &mut state.playlist_undo
+                        };
+                        target.push(PlaylistUndoEntry {
                             worklist_id,
                             order: outcome.result.previous_order,
                         });
-                        trim_history(&mut state.playlist_undo);
+                        trim_history(target);
                         let switched = if state.active_worklist_id == Some(worklist_id) {
                             switch_query_to_worklist_position(state)
                         } else {
@@ -452,14 +405,19 @@ impl LibraryState {
                         };
                         let locale = state.host.services().locale(cx);
                         state.host.services().push_toast(
-                            t(locale, "library.table.redoneOrder").to_owned(),
+                            t(locale, toast_key).to_owned(),
                             ToastTone::Ok,
                             cx,
                         );
                         state.finish_background_write(outcome.revision, switched, cx);
                     }
                     Err(err) => {
-                        state.playlist_redo.push(PlaylistUndoEntry {
+                        let source = if is_undo {
+                            &mut state.playlist_undo
+                        } else {
+                            &mut state.playlist_redo
+                        };
+                        source.push(PlaylistUndoEntry {
                             worklist_id,
                             order: snapshot,
                         });

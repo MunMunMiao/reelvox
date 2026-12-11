@@ -423,6 +423,19 @@ pub struct CoverCache {
     inner: Arc<CoverCacheInner>,
 }
 
+struct CoverCommit<'a> {
+    key: CoverKey,
+    dir: &'a Path,
+    epoch: u64,
+    version: String,
+    mime: String,
+    payload: CoverPayload,
+    stamp: DiskEntryStamp,
+    preserve_disk_file: bool,
+    in_flight: Option<(Option<&'a str>, &'a Arc<InFlightOp>)>,
+    cached: bool,
+}
+
 impl CoverCache {
     pub fn new(cache_dir: impl AsRef<Path>) -> Self {
         Self::with_taglib(
@@ -668,6 +681,47 @@ impl CoverCache {
         }))
     }
 
+    fn commit_entry(&self, c: CoverCommit<'_>) -> SharedCachedCover {
+        let (inserted, shared, evicted) = {
+            let mut state = self.lock_state();
+            if let Some((hash_key, op)) = c.in_flight {
+                state.finish_in_flight(c.key, hash_key, op);
+            }
+            if state.epoch == c.epoch {
+                let (shared, evicted) = state.insert_and_collect_evictions(
+                    &self.inner.dir,
+                    c.key,
+                    c.version.clone(),
+                    c.mime.clone(),
+                    c.payload,
+                    c.stamp,
+                    c.preserve_disk_file,
+                );
+                (true, shared, evicted)
+            } else {
+                (false, c.payload.into_arc(), Vec::new())
+            }
+        };
+        if let Some((_, op)) = c.in_flight {
+            op.finish(InFlightOutcome::Ready(Some((
+                c.version.clone(),
+                c.mime.clone(),
+                Arc::clone(&shared),
+            ))));
+        }
+        if inserted {
+            self.unlink_evicted(evicted);
+        } else if !c.preserve_disk_file {
+            let _ = fs::remove_dir_all(c.dir);
+        }
+        SharedCachedCover {
+            version: c.version,
+            mime: c.mime,
+            bytes: shared,
+            cached: c.cached,
+        }
+    }
+
     fn resolve_cover_inner(
         &self,
         track_id: i64,
@@ -808,28 +862,18 @@ impl CoverCache {
                         let stamp = write_cover_entry(
                             &dir, &meta_path, &bin_path, &version, &mime, &bytes,
                         )?;
-                        let (inserted, evicted) = {
-                            let mut state = self.lock_state();
-                            if state.epoch == wait_epoch {
-                                let (_, evicted) = state.insert_and_collect_evictions(
-                                    &self.inner.dir,
-                                    key,
-                                    version.clone(),
-                                    mime.clone(),
-                                    CoverPayload::Shared(Arc::clone(&bytes)),
-                                    stamp,
-                                    preserve_disk_file,
-                                );
-                                (true, evicted)
-                            } else {
-                                (false, Vec::new())
-                            }
-                        };
-                        if inserted {
-                            self.unlink_evicted(evicted);
-                        } else if !preserve_disk_file {
-                            let _ = fs::remove_dir_all(&dir);
-                        }
+                        let _ = self.commit_entry(CoverCommit {
+                            key,
+                            dir: &dir,
+                            epoch: wait_epoch,
+                            version: version.clone(),
+                            mime: mime.clone(),
+                            payload: CoverPayload::Shared(Arc::clone(&bytes)),
+                            stamp,
+                            preserve_disk_file,
+                            in_flight: None,
+                            cached: true,
+                        });
                     }
                     self.record_deduped();
                     self.record_hit();
@@ -873,37 +917,21 @@ impl CoverCache {
                             meta_modified: None,
                             bin_len: hit.bytes.len() as u64,
                         });
-                    let (shared, evicted) = {
-                        let mut state = self.lock_state();
-                        state.finish_in_flight(key, owned_hash_key.as_deref(), &op);
-                        if state.epoch == epoch {
-                            state.insert_and_collect_evictions(
-                                &self.inner.dir,
-                                key,
-                                hit.version.clone(),
-                                hit.mime.clone(),
-                                CoverPayload::Owned(hit.bytes),
-                                fresh_stamp,
-                                preserve_disk_file,
-                            )
-                        } else {
-                            (Arc::from(hit.bytes), Vec::new())
-                        }
-                    };
                     guard.completed = true;
-                    op.finish(InFlightOutcome::Ready(Some((
-                        hit.version.clone(),
-                        hit.mime.clone(),
-                        Arc::clone(&shared),
-                    ))));
-                    self.record_hit();
-                    self.unlink_evicted(evicted);
-                    return Ok(Some(SharedCachedCover {
+                    let res = self.commit_entry(CoverCommit {
+                        key,
+                        dir: &dir,
+                        epoch,
                         version: hit.version,
                         mime: hit.mime,
-                        bytes: shared,
+                        payload: CoverPayload::Owned(hit.bytes),
+                        stamp: fresh_stamp,
+                        preserve_disk_file: true,
+                        in_flight: Some((owned_hash_key.as_deref(), &op)),
                         cached: true,
-                    }));
+                    });
+                    self.record_hit();
+                    return Ok(Some(res));
                 }
 
                 // Step 3: If another track already loaded the exact same BLAKE3 cover hash in memory,
@@ -919,43 +947,22 @@ impl CoverCache {
                         &mime,
                         &shared_bytes,
                     )?;
-                    let (inserted, shared, evicted) = {
-                        let mut state = self.lock_state();
-                        state.finish_in_flight(key, owned_hash_key.as_deref(), &op);
-                        if state.epoch == epoch {
-                            let (shared, evicted) = state.insert_and_collect_evictions(
-                                &self.inner.dir,
-                                key,
-                                version.clone(),
-                                mime.clone(),
-                                CoverPayload::Shared(Arc::clone(&shared_bytes)),
-                                stamp,
-                                preserve_disk_file,
-                            );
-                            (true, shared, evicted)
-                        } else {
-                            (false, shared_bytes, Vec::new())
-                        }
-                    };
                     guard.completed = true;
-                    op.finish(InFlightOutcome::Ready(Some((
-                        version.clone(),
-                        mime.clone(),
-                        Arc::clone(&shared),
-                    ))));
-                    self.record_deduped();
-                    self.record_hit();
-                    if inserted {
-                        self.unlink_evicted(evicted);
-                    } else if !preserve_disk_file {
-                        let _ = fs::remove_dir_all(&dir);
-                    }
-                    return Ok(Some(SharedCachedCover {
+                    let res = self.commit_entry(CoverCommit {
+                        key,
+                        dir: &dir,
+                        epoch,
                         version,
                         mime,
-                        bytes: shared,
+                        payload: CoverPayload::Shared(shared_bytes),
+                        stamp,
+                        preserve_disk_file,
+                        in_flight: Some((owned_hash_key.as_deref(), &op)),
                         cached: true,
-                    }));
+                    });
+                    self.record_deduped();
+                    self.record_hit();
+                    return Ok(Some(res));
                 }
 
                 // Step 4: Full TagLib extraction + atomic disk write (100% OUTSIDE any mutex!).
@@ -968,10 +975,8 @@ impl CoverCache {
                 );
                 match extracted {
                     Err(err) => {
-                        {
-                            let mut state = self.lock_state();
-                            state.finish_in_flight(key, owned_hash_key.as_deref(), &op);
-                        }
+                        self.lock_state()
+                            .finish_in_flight(key, owned_hash_key.as_deref(), &op);
                         guard.completed = true;
                         op.finish(InFlightOutcome::Failed(err.to_string()));
                         self.record_miss();
@@ -989,46 +994,21 @@ impl CoverCache {
                         Ok(None)
                     }
                     Ok(Some(extracted)) => {
-                        let version = extracted.version;
-                        let mime = extracted.mime;
-                        let raw_bytes = extracted.bytes;
-                        let stamp = extracted.stamp;
-                        let (inserted, shared, evicted) = {
-                            let mut state = self.lock_state();
-                            state.finish_in_flight(key, owned_hash_key.as_deref(), &op);
-                            if state.epoch == epoch {
-                                let (shared, evicted) = state.insert_and_collect_evictions(
-                                    &self.inner.dir,
-                                    key,
-                                    version.clone(),
-                                    mime.clone(),
-                                    CoverPayload::Owned(raw_bytes),
-                                    stamp,
-                                    preserve_disk_file,
-                                );
-                                (true, shared, evicted)
-                            } else {
-                                (false, Arc::from(raw_bytes), Vec::new())
-                            }
-                        };
                         guard.completed = true;
-                        op.finish(InFlightOutcome::Ready(Some((
-                            version.clone(),
-                            mime.clone(),
-                            Arc::clone(&shared),
-                        ))));
-                        self.record_miss();
-                        if inserted {
-                            self.unlink_evicted(evicted);
-                        } else if !preserve_disk_file {
-                            let _ = fs::remove_dir_all(&dir);
-                        }
-                        Ok(Some(SharedCachedCover {
-                            version,
-                            mime,
-                            bytes: shared,
+                        let res = self.commit_entry(CoverCommit {
+                            key,
+                            dir: &dir,
+                            epoch,
+                            version: extracted.version,
+                            mime: extracted.mime,
+                            payload: CoverPayload::Owned(extracted.bytes),
+                            stamp: extracted.stamp,
+                            preserve_disk_file,
+                            in_flight: Some((owned_hash_key.as_deref(), &op)),
                             cached: false,
-                        }))
+                        });
+                        self.record_miss();
+                        Ok(Some(res))
                     }
                 }
             }
@@ -1279,11 +1259,12 @@ fn read_cache_hit(
 }
 
 fn atomic_replace(tmp: &Path, final_path: &Path, bytes: &[u8]) -> Result<(), AudioCacheError> {
+    // Disposable cover cache: write temp + rename atomically without per-file F_FULLFSYNC
+    // stalls; `read_cache_hit` validates JSON + exact `size_bytes` and re-extracts on any miss.
     {
         let mut file = File::create(tmp)?;
         file.write_all(bytes)?;
         file.flush()?;
-        file.sync_data()?;
     }
     if let Err(err) = fs::rename(tmp, final_path) {
         let _ = fs::remove_file(tmp);

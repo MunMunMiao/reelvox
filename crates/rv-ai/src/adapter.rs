@@ -8,7 +8,7 @@ use rig::completion::{Effort, GenerationOptions, OnUnsupported, Reasoning};
 use rig::providers::{anthropic, gemini, ollama, openai};
 use rig::tool::DynamicTool;
 use rv_core::{
-    ProviderKind, ProviderSummary, ReasoningEffort, RpcErrorCode, clamp_reasoning_effort,
+    ProviderKind, ProviderSummary, ReasoningEffort, clamp_reasoning_effort,
     resolve_default_reasoning_effort, resolve_supported_reasoning_efforts,
 };
 use serde_json::{Value, json};
@@ -138,10 +138,7 @@ fn to_rig_effort(effort: ReasoningEffort) -> Effort {
 pub fn require_model(model: &str) -> ServiceResult<String> {
     let model = model.trim().to_owned();
     if model.is_empty() {
-        return Err(ServiceError::new(
-            RpcErrorCode::InvalidArgument,
-            "Model name must be non-empty",
-        ));
+        return Err(ServiceError::invalid_arg("Model name must be non-empty"));
     }
     Ok(model)
 }
@@ -268,14 +265,12 @@ pub fn build_agent(
 
 fn validate_catalog(kind: ProviderKind, model: &str) -> ServiceResult<()> {
     match kind {
-        ProviderKind::Anthropic if !is_known_anthropic_model(model) => Err(ServiceError::new(
-            RpcErrorCode::InvalidArgument,
-            format!(
+        ProviderKind::Anthropic if !is_known_anthropic_model(model) => {
+            Err(ServiceError::invalid_arg(format!(
                 "Model \"{model}\" is not in Anthropic supported models catalog; use openai-compatible for custom proxies"
-            ),
-        )),
-        ProviderKind::Gemini if !is_known_gemini_model(model) => Err(ServiceError::new(
-            RpcErrorCode::InvalidArgument,
+            )))
+        }
+        ProviderKind::Gemini if !is_known_gemini_model(model) => Err(ServiceError::invalid_arg(
             format!("Model \"{model}\" is not in Gemini supported models catalog"),
         )),
         _ => Ok(()),

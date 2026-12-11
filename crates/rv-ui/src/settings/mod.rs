@@ -83,13 +83,7 @@ pub struct SettingsDialogView {
     _subs: Vec<Subscription>,
 }
 
-impl std::fmt::Debug for SettingsDialogView {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("SettingsDialogView")
-            .finish_non_exhaustive()
-    }
-}
+crate::impl_debug_non_exhaustive!(SettingsDialogView);
 
 impl SettingsDialogView {
     /// Build the dialog, its inputs, and the bridges back to the workbench.

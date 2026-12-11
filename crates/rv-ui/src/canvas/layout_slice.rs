@@ -170,16 +170,7 @@ pub struct CanvasLayoutSlice {
     _springboard_sub: Subscription,
 }
 
-impl std::fmt::Debug for CanvasLayoutSlice {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("CanvasLayoutSlice")
-            .field("live_stage_px", &self.live_stage_px)
-            .field("resize_mode", &self.resize_mode)
-            .field("active", &self.active)
-            .finish_non_exhaustive()
-    }
-}
+crate::impl_debug_non_exhaustive!(CanvasLayoutSlice, live_stage_px, resize_mode, active);
 
 impl CanvasLayoutSlice {
     pub(crate) fn from_workspace(

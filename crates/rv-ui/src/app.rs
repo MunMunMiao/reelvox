@@ -103,13 +103,7 @@ pub struct AppRootView {
     _close_watch: Subscription,
 }
 
-impl std::fmt::Debug for AppRootView {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("AppRootView")
-            .finish_non_exhaustive()
-    }
-}
+crate::impl_debug_non_exhaustive!(AppRootView);
 
 impl AppRootView {
     pub fn new(state: Entity<WorkbenchState>, window: &mut Window, cx: &mut Context<Self>) -> Self {

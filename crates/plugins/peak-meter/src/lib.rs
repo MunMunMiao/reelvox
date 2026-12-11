@@ -7,11 +7,9 @@
 use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::{AnyView, App, AppContext as _, Pixels, SharedString, Window, px, size};
-use rv_plugin_api::{
-    EntryManifest, LaunchPlan, LauncherContribution, PluginCategory, PluginEntry, PluginHost,
-    PluginModule, SelectionScope, SimplePluginModule, SurfaceKind, encode_state,
-};
+use gpui_kit::{Pixels, Size, px, size};
+use rv_plugin_api::PluginModule;
+use rv_plugin_api::realtime::{AnalyzerPluginSpec, realtime_analyzer_module};
 
 mod render;
 mod state;
@@ -20,63 +18,22 @@ mod view;
 pub use state::{MeterBarStyle, MeterOrientation, PeakMeterState};
 pub use view::PeakMeterView;
 
-const ID: &str = "peak-meter";
-const LIVE_RUN_ID: &str = "live";
-const MIN_WIDTH: Pixels = px(120.);
-const MIN_HEIGHT: Pixels = px(96.);
-
-#[derive(Debug)]
-struct PeakMeterEntry(EntryManifest);
+const MIN_SIZE: Size<Pixels> = size(px(120.), px(96.));
 
 /// Create the built-in peak-meter plugin module.
 pub fn module() -> Rc<dyn PluginModule> {
-    SimplePluginModule::new(
-        ID,
-        "peakMeter.name",
-        vec![Rc::new(PeakMeterEntry(EntryManifest {
-            id: ID,
-            module_id: ID,
+    realtime_analyzer_module::<PeakMeterView, PeakMeterState>(
+        AnalyzerPluginSpec {
+            id: "peak-meter",
             name_key: "peakMeter.name",
             icon: IconName::ChartNoAxesColumn,
-            category: PluginCategory::Analyze,
-            selection: SelectionScope::Any,
-            launcher: Some(LauncherContribution {
-                run_id: LIVE_RUN_ID,
-                command_label_key: "peakMeter.command.open",
-                keywords: &["peak", "meter", "vu", "db", "level", "clip"],
-            }),
-            surface: SurfaceKind::CanvasBlock {
-                default_span: (12, 8),
-            },
-            min_size: size(MIN_WIDTH, MIN_HEIGHT),
-            menu_items: vec![],
-            commands: vec![],
-        }))],
+            command_label_key: "peakMeter.command.open",
+            keywords: &["peak", "meter", "vu", "db", "level", "clip"],
+            default_span: (12, 8),
+            min_size: MIN_SIZE,
+        },
+        PeakMeterView::new,
     )
-}
-
-impl PluginEntry for PeakMeterEntry {
-    fn manifest(&self) -> &EntryManifest {
-        &self.0
-    }
-
-    fn create_view(
-        &self,
-        tab_id: SharedString,
-        host: PluginHost,
-        _: &mut Window,
-        cx: &mut App,
-    ) -> AnyView {
-        cx.new(|cx| PeakMeterView::new(tab_id, host, cx)).into()
-    }
-
-    fn plan_default(&self, _host: &PluginHost, _cx: &mut App) -> Option<LaunchPlan> {
-        Some(LaunchPlan {
-            run_id: LIVE_RUN_ID.to_owned(),
-            state: encode_state(&PeakMeterState::default()),
-            title: None,
-        })
-    }
 }
 
 /// Test hooks for the shared `rv-ui` plugin integration tests.
@@ -89,7 +46,7 @@ pub mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rv_plugin_api::{decode_state, encode_state};
+    use rv_plugin_api::{PluginCategory, SelectionScope, SurfaceKind, decode_state, encode_state};
 
     #[test]
     fn manifest_is_an_autonomous_analyzer_without_row_menu_or_settings() {

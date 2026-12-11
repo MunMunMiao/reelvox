@@ -106,33 +106,22 @@ impl SettingsService {
 
             self.handle.with_transaction(|tx| {
                 let mut changed = Vec::new();
-                if let Some(Some(value)) = patch.locale.as_ref() {
-                    persist(tx, telemetry, SettingsKey::Locale, value, &mut changed)?;
+                macro_rules! save_opt {
+                    ($field:expr, $key:expr) => {
+                        if let Some(Some(value)) = $field.as_ref() {
+                            persist(tx, telemetry, $key, value, &mut changed)?;
+                        }
+                    };
                 }
-                if let Some(Some(value)) = patch.theme.as_ref() {
-                    persist(tx, telemetry, SettingsKey::Theme, value, &mut changed)?;
-                }
-                if let Some(Some(value)) = patch.color_theme.as_ref() {
-                    persist(tx, telemetry, SettingsKey::ColorTheme, value, &mut changed)?;
-                }
-                if let Some(Some(value)) = patch.ui_font_size.as_ref() {
-                    persist(tx, telemetry, SettingsKey::UiFontSize, value, &mut changed)?;
-                }
-                if let Some(Some(value)) = patch.library.as_ref() {
-                    persist(tx, telemetry, SettingsKey::Library, value, &mut changed)?;
-                }
-                if let Some(Some(value)) = patch.playback.as_ref() {
-                    persist(tx, telemetry, SettingsKey::Playback, value, &mut changed)?;
-                }
-                if let Some(Some(value)) = patch.startup.as_ref() {
-                    persist(tx, telemetry, SettingsKey::Startup, value, &mut changed)?;
-                }
-                if let Some(Some(value)) = patch.diagnostics.as_ref() {
-                    persist(tx, telemetry, SettingsKey::Diagnostics, value, &mut changed)?;
-                }
-                if let Some(Some(value)) = patch.workspace.as_ref() {
-                    persist(tx, telemetry, SettingsKey::Workspace, value, &mut changed)?;
-                }
+                save_opt!(patch.locale, SettingsKey::Locale);
+                save_opt!(patch.theme, SettingsKey::Theme);
+                save_opt!(patch.color_theme, SettingsKey::ColorTheme);
+                save_opt!(patch.ui_font_size, SettingsKey::UiFontSize);
+                save_opt!(patch.library, SettingsKey::Library);
+                save_opt!(patch.playback, SettingsKey::Playback);
+                save_opt!(patch.startup, SettingsKey::Startup);
+                save_opt!(patch.diagnostics, SettingsKey::Diagnostics);
+                save_opt!(patch.workspace, SettingsKey::Workspace);
                 let (settings, raw_workspace) =
                     load_settings_inner(tx, telemetry, parse_workspace)?;
                 Ok((

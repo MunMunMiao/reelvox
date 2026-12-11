@@ -11,8 +11,8 @@ use crate::layout::{LayoutPlan, PlayerArchetype, VolumeMode};
 use crate::metadata;
 use crate::volume;
 use crate::{
-    LayoutContext, PlayerView, render_cover_slot, render_error_alert, render_stopped_label,
-    render_transport_controls,
+    LayoutContext, PlayerView, render_centered_transport, render_cover_slot, render_error_alert,
+    render_stopped_label, render_transport_controls,
 };
 
 /// Tiered two-row left zone widths (`W < 540`, `< 720`, `< 960`, otherwise).
@@ -61,20 +61,7 @@ pub(crate) fn render_bar(
 }
 
 fn render_two_row_center(ctx: LayoutContext<'_>, cx: &mut Context<PlayerView>) -> impl IntoElement {
-    let LayoutContext {
-        pane_size,
-        plan,
-        display,
-        progress,
-        volume_slider,
-        mute_tooltip_suppressed,
-        volume_popover_open,
-        host,
-        app,
-        theme,
-        rem_size,
-    } = ctx;
-    let width = pane_size.width;
+    let width = ctx.pane_size.width;
     let pad_x = if width < PAD_MIN_W {
         metrics::SPACE_10
     } else {
@@ -89,28 +76,27 @@ fn render_two_row_center(ctx: LayoutContext<'_>, cx: &mut Context<PlayerView>) -
     } else {
         LEFT_W_FULL
     };
-    let cover = plan.cover_size;
-    let effective_left_w = plan.bar_wing_width.unwrap_or(left_w);
+    let cover = ctx.plan.cover_size;
+    let effective_left_w = ctx.plan.bar_wing_width.unwrap_or(left_w);
     let info_w =
-        (effective_left_w - cover.side_px() - metrics::SPACE_8.to_pixels(rem_size)).max(px(0.));
+        (effective_left_w - cover.side_px() - metrics::SPACE_8.to_pixels(ctx.rem_size)).max(px(0.));
     // Operational badges live in the info column even when the spec pills moved to the
     // right zone: the long localized transcoding label would otherwise push the trailing
     // volume control past the pane edge in RU/FR/ES.
     let show_ops =
-        info_w >= metadata::MIN_OP_ROW_WIDTH && metadata::has_operational_badges(display);
+        info_w >= metadata::MIN_OP_ROW_WIDTH && metadata::has_operational_badges(ctx.display);
     let title_size = metrics::FONT_SIZE_MD;
-    let info_budget = pane_size.height - metrics::SPACE_6.to_pixels(rem_size) * 2.0;
+    let info_budget = ctx.pane_size.height - metrics::SPACE_6.to_pixels(ctx.rem_size) * 2.0;
     let (tier, wrap) = metadata::fit_info(
-        plan.info_tier,
+        ctx.plan.info_tier,
         usize::from(show_ops),
         info_budget,
         title_size,
-        plan.max_wrap_lines,
-        rem_size,
+        ctx.plan.max_wrap_lines,
+        ctx.rem_size,
     );
-
-    let center_gap = two_row_center_gap(pane_size.height, plan.compact_buttons, rem_size);
-
+    let center_gap =
+        two_row_center_gap(ctx.pane_size.height, ctx.plan.compact_buttons, ctx.rem_size);
     let bar = div()
         .id("player-bar-layout")
         .test_support()
@@ -121,37 +107,31 @@ fn render_two_row_center(ctx: LayoutContext<'_>, cx: &mut Context<PlayerView>) -
         .flex_row_dir(cx)
         .items_center()
         .gap(metrics::SPACE_12)
-        .bg(theme.bg);
+        .bg(ctx.theme.bg);
 
     if let (true, Some(center_w), Some(wing_w)) = (
-        plan.symmetric_bar,
-        plan.bar_center_width,
-        plan.bar_wing_width,
+        ctx.plan.symmetric_bar,
+        ctx.plan.bar_center_width,
+        ctx.plan.bar_wing_width,
     ) {
-        let mut left = div()
-            .id("player-left")
-            .test_support()
-            .flex_1()
-            .min_w_0()
-            .flex_row_dir(cx)
-            .items_center()
-            .justify_flex_start()
-            .gap(metrics::SPACE_8)
-            .child(render_cover_slot(display, cover, host, theme));
-        left = attach_left_body(
-            left,
-            display,
+        let left = attach_left_body(
+            div()
+                .id("player-left")
+                .test_support()
+                .flex_1()
+                .min_w_0()
+                .flex_row_dir(cx)
+                .items_center()
+                .justify_flex_start()
+                .gap(metrics::SPACE_8)
+                .child(render_cover_slot(ctx.display, cover, ctx.host, ctx.theme)),
+            &ctx,
             tier,
             title_size,
             wrap,
-            plan.show_bitrate,
             show_ops,
-            host,
-            app,
-            theme,
             cx,
         );
-
         let center = div()
             .id("player-center")
             .test_support()
@@ -161,18 +141,10 @@ fn render_two_row_center(ctx: LayoutContext<'_>, cx: &mut Context<PlayerView>) -
             .flex_col()
             .justify_center()
             .gap(center_gap)
-            .child(two_row_transport(
-                display,
-                app,
-                plan.compact_buttons,
-                plan.show_mode_and_stop,
-                theme,
-                cx,
-            ))
-            .child(div().w_full().min_w_0().child(progress.clone()));
-
+            .child(render_centered_transport(&ctx, cx))
+            .child(div().w_full().min_w_0().child(ctx.progress.clone()));
         let (show_specs, show_bitrate) =
-            symmetric_spec_visibility(&plan, display, wing_w, rem_size);
+            symmetric_spec_visibility(&ctx.plan, ctx.display, wing_w, ctx.rem_size);
         let mut right = div()
             .id("player-right")
             .test_support()
@@ -184,26 +156,16 @@ fn render_two_row_center(ctx: LayoutContext<'_>, cx: &mut Context<PlayerView>) -
             .gap(metrics::SPACE_8);
         if show_specs {
             right = right.child(metadata::render_spec_badges(
-                display,
+                ctx.display,
                 show_bitrate,
                 false,
                 false,
                 false,
-                theme,
+                ctx.theme,
                 cx,
             ));
         }
-        right = right.child(div().flex_shrink_0().child(volume_control(
-            plan.volume_mode,
-            display,
-            volume_slider,
-            volume_popover_open,
-            mute_tooltip_suppressed,
-            plan.inline_volume_width,
-            plan.compact_buttons,
-            theme,
-            cx,
-        )));
+        right = right.child(div().flex_shrink_0().child(volume_control(&ctx, cx)));
         bar.child(left).child(center).child(right)
     } else {
         // Narrow two-row bar (`420..720`): the right zone has no spec badges, so a
@@ -214,28 +176,23 @@ fn render_two_row_center(ctx: LayoutContext<'_>, cx: &mut Context<PlayerView>) -
         } else {
             CENTER_MIN_W
         };
-        let mut left = div()
-            .id("player-left")
-            .test_support()
-            .w(left_w)
-            .max_w(left_w)
-            .min_w(left_min)
-            .flex_shrink(1.0)
-            .flex_row_dir(cx)
-            .items_center()
-            .gap(metrics::SPACE_8)
-            .child(render_cover_slot(display, cover, host, theme));
-        left = attach_left_body(
-            left,
-            display,
+        let left = attach_left_body(
+            div()
+                .id("player-left")
+                .test_support()
+                .w(left_w)
+                .max_w(left_w)
+                .min_w(left_min)
+                .flex_shrink(1.0)
+                .flex_row_dir(cx)
+                .items_center()
+                .gap(metrics::SPACE_8)
+                .child(render_cover_slot(ctx.display, cover, ctx.host, ctx.theme)),
+            &ctx,
             tier,
             title_size,
             wrap,
-            plan.show_bitrate,
             show_ops,
-            host,
-            app,
-            theme,
             cx,
         );
         let center = div()
@@ -248,15 +205,8 @@ fn render_two_row_center(ctx: LayoutContext<'_>, cx: &mut Context<PlayerView>) -
             .flex_col()
             .justify_center()
             .gap(center_gap)
-            .child(two_row_transport(
-                display,
-                app,
-                plan.compact_buttons,
-                plan.show_mode_and_stop,
-                theme,
-                cx,
-            ))
-            .child(div().w_full().min_w_0().child(progress.clone()));
+            .child(render_centered_transport(&ctx, cx))
+            .child(div().w_full().min_w_0().child(ctx.progress.clone()));
         let center_slot = div()
             .min_w_0()
             .flex_1()
@@ -272,17 +222,7 @@ fn render_two_row_center(ctx: LayoutContext<'_>, cx: &mut Context<PlayerView>) -
             .flex_row_dir(cx)
             .items_center()
             .gap(metrics::SPACE_8)
-            .child(volume_control(
-                plan.volume_mode,
-                display,
-                volume_slider,
-                volume_popover_open,
-                mute_tooltip_suppressed,
-                plan.inline_volume_width,
-                plan.compact_buttons,
-                theme,
-                cx,
-            ));
+            .child(volume_control(&ctx, cx));
         bar.child(left).child(center_slot).child(right)
     }
 }
@@ -291,20 +231,7 @@ fn render_slim_single_row(
     ctx: LayoutContext<'_>,
     cx: &mut Context<PlayerView>,
 ) -> impl IntoElement {
-    let LayoutContext {
-        pane_size,
-        plan,
-        display,
-        progress,
-        volume_slider,
-        mute_tooltip_suppressed,
-        volume_popover_open,
-        host,
-        app,
-        theme,
-        rem_size,
-    } = ctx;
-    let width = pane_size.width;
+    let width = ctx.pane_size.width;
     let pad_x = if width < PAD_MIN_W {
         metrics::SPACE_10
     } else {
@@ -317,19 +244,19 @@ fn render_slim_single_row(
     } else {
         SLIM_LEFT_W_WIDE
     };
-    let cover = plan.cover_size;
-    let info_w = left_max_w - cover.side_px() - metrics::SPACE_8.to_pixels(rem_size);
+    let cover = ctx.plan.cover_size;
+    let info_w = left_max_w - cover.side_px() - metrics::SPACE_8.to_pixels(ctx.rem_size);
     let show_ops =
-        info_w >= metadata::MIN_OP_ROW_WIDTH && metadata::has_operational_badges(display);
+        info_w >= metadata::MIN_OP_ROW_WIDTH && metadata::has_operational_badges(ctx.display);
     let title_size = metrics::FONT_SIZE_SM;
-    let info_budget = pane_size.height - metrics::SPACE_4.to_pixels(rem_size) * 2.0;
+    let info_budget = ctx.pane_size.height - metrics::SPACE_4.to_pixels(ctx.rem_size) * 2.0;
     let (tier, wrap) = metadata::fit_info(
-        plan.info_tier,
+        ctx.plan.info_tier,
         usize::from(show_ops),
         info_budget,
         title_size,
-        plan.max_wrap_lines,
-        rem_size,
+        ctx.plan.max_wrap_lines,
+        ctx.rem_size,
     );
 
     let mut left = div()
@@ -349,36 +276,15 @@ fn render_slim_single_row(
     } else {
         left.min_w_0().max_w(left_max_w).flex_shrink(1.0)
     };
-    left = left.child(render_cover_slot(display, cover, host, theme));
-    if display.has_error {
-        left = left.child(
-            div()
-                .min_w_0()
-                .flex_1()
-                .child(render_error_alert(display, app, theme)),
-        );
-    } else if display.has_track {
-        left = left.child(metadata::render_track_info(
-            display,
-            tier,
-            title_size,
-            false,
-            wrap,
-            false,
-            plan.show_bitrate,
-            show_ops,
-            host,
-            theme,
-            cx,
-        ));
-    } else {
-        left = left.child(
-            div()
-                .min_w_0()
-                .flex_1()
-                .child(render_stopped_label(display, false, theme, cx)),
-        );
-    }
+    let left = attach_left_body(
+        left.child(render_cover_slot(ctx.display, cover, ctx.host, ctx.theme)),
+        &ctx,
+        tier,
+        title_size,
+        wrap,
+        show_ops,
+        cx,
+    );
 
     let center = div()
         .id("player-center")
@@ -389,14 +295,14 @@ fn render_slim_single_row(
         .items_center()
         .gap(metrics::SPACE_6)
         .child(render_transport_controls(
-            display,
-            app,
-            plan.compact_buttons,
-            plan.show_mode_and_stop,
-            theme,
+            ctx.display,
+            ctx.app,
+            ctx.plan.compact_buttons,
+            ctx.plan.show_mode_and_stop,
+            ctx.theme,
             cx,
         ))
-        .child(div().min_w_0().flex_1().child(progress.clone()));
+        .child(div().min_w_0().flex_1().child(ctx.progress.clone()));
 
     let right = div()
         .id("player-right")
@@ -404,17 +310,7 @@ fn render_slim_single_row(
         .flex_shrink_0()
         .flex_row_dir(cx)
         .items_center()
-        .child(volume_control(
-            plan.volume_mode,
-            display,
-            volume_slider,
-            volume_popover_open,
-            mute_tooltip_suppressed,
-            plan.inline_volume_width,
-            plan.compact_buttons,
-            theme,
-            cx,
-        ));
+        .child(volume_control(&ctx, cx));
 
     div()
         .id("player-bar-layout")
@@ -426,7 +322,7 @@ fn render_slim_single_row(
         .flex_row_dir(cx)
         .items_center()
         .gap(metrics::SPACE_10)
-        .bg(theme.bg)
+        .bg(ctx.theme.bg)
         .child(left)
         .child(center)
         .child(right)
@@ -454,28 +350,6 @@ fn two_row_center_gap(pane_height: Pixels, compact_buttons: bool, rem_size: Pixe
     }
 }
 
-fn two_row_transport(
-    display: &crate::PlayerDisplay,
-    app: &std::sync::Arc<rv_app::AppService>,
-    compact_buttons: bool,
-    show_mode_and_stop: bool,
-    theme: rv_ui_kit::theme::MonoTheme,
-    cx: &mut Context<PlayerView>,
-) -> impl IntoElement {
-    div()
-        .w_full()
-        .flex()
-        .justify_center()
-        .child(render_transport_controls(
-            display,
-            app,
-            compact_buttons,
-            show_mode_and_stop,
-            theme,
-            cx,
-        ))
-}
-
 /// Drops bitrate, then every spec pill, when this track's badges exceed the wing
 /// left beside the volume control. The wing width stays `flex_1` either way, so the
 /// center does not move when a badge is removed.
@@ -485,9 +359,6 @@ fn symmetric_spec_visibility(
     wing_w: Pixels,
     rem_size: Pixels,
 ) -> (bool, bool) {
-    // `MonoButtonSize::Sm` (non-compact mute) is `CONTROL_H_MD`; `MonoButtonSize::Xs` is
-    // `CONTROL_H_SM`. This mirrors `layout::symmetric_bar_budget` and gates against the
-    // actual track's rendered badge labels.
     let mute_btn_w = if plan.compact_buttons {
         metrics::CONTROL_H_SM
     } else {
@@ -522,91 +393,65 @@ fn symmetric_spec_visibility(
     (show_specs, show_bitrate)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the left column body is shared by the symmetric and narrow two-row bars"
-)]
-fn attach_left_body<E>(
+fn attach_left_body<E: ParentElement>(
     left: E,
-    display: &crate::PlayerDisplay,
+    ctx: &LayoutContext<'_>,
     tier: crate::layout::InfoTier,
     title_size: Rems,
     wrap: usize,
-    show_bitrate: bool,
     show_ops: bool,
-    host: &rv_plugin_api::PluginHost,
-    app: &std::sync::Arc<rv_app::AppService>,
-    theme: rv_ui_kit::theme::MonoTheme,
     cx: &mut Context<PlayerView>,
-) -> E
-where
-    E: ParentElement,
-{
-    if display.has_error {
-        left.child(
-            div()
-                .min_w_0()
-                .flex_1()
-                .child(render_error_alert(display, app, theme)),
-        )
-    } else if display.has_track {
+) -> E {
+    if ctx.display.has_error {
+        left.child(div().min_w_0().flex_1().child(render_error_alert(
+            ctx.display,
+            ctx.app,
+            ctx.theme,
+        )))
+    } else if ctx.display.has_track {
         left.child(metadata::render_track_info(
-            display,
+            ctx.display,
             tier,
             title_size,
             false,
             wrap,
             false,
-            show_bitrate,
+            ctx.plan.show_bitrate,
             show_ops,
-            host,
-            theme,
+            ctx.host,
+            ctx.theme,
             cx,
         ))
     } else {
-        left.child(
-            div()
-                .min_w_0()
-                .flex_1()
-                .child(render_stopped_label(display, false, theme, cx)),
-        )
+        left.child(div().min_w_0().flex_1().child(render_stopped_label(
+            ctx.display,
+            false,
+            ctx.theme,
+            cx,
+        )))
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "one shared volume dispatch for both bar stages"
-)]
-fn volume_control(
-    mode: VolumeMode,
-    display: &crate::PlayerDisplay,
-    volume_slider: &gpui_kit::Entity<gpui_kit::component::slider::SliderState>,
-    popover_open: bool,
-    mute_tooltip_suppressed: bool,
-    inline_width: Option<Pixels>,
-    compact: bool,
-    theme: rv_ui_kit::theme::MonoTheme,
-    cx: &mut Context<PlayerView>,
-) -> gpui_kit::AnyElement {
-    match mode {
+fn volume_control(ctx: &LayoutContext<'_>, cx: &mut Context<PlayerView>) -> gpui_kit::AnyElement {
+    match ctx.plan.volume_mode {
         VolumeMode::Inline => volume::render_inline_volume(
-            display,
-            volume_slider,
-            mute_tooltip_suppressed,
-            inline_width,
+            ctx.display,
+            ctx.volume_slider,
+            ctx.mute_tooltip_suppressed,
+            ctx.plan.inline_volume_width,
             None,
-            compact,
-            theme,
+            ctx.plan.compact_buttons,
+            ctx.theme,
             cx,
         )
         .into_any_element(),
         VolumeMode::Popover => volume::render_popover_volume(
-            display,
-            volume_slider,
-            popover_open,
-            mute_tooltip_suppressed,
-            compact,
-            theme,
+            ctx.display,
+            ctx.volume_slider,
+            ctx.volume_popover_open,
+            ctx.mute_tooltip_suppressed,
+            ctx.plan.compact_buttons,
+            ctx.theme,
             cx,
         )
         .into_any_element(),

@@ -326,16 +326,20 @@ pub(super) fn render_row_context_menu(
         .cloned()
         .collect();
 
-    {
-        let mut add_submenu = MonoSubmenu::new(t(locale, "library.contextMenu.copyToWorklist"))
-            .icon(IconName::ListPlus)
+    let worklist_submenu = |label_key: &str,
+                            icon: IconName,
+                            empty_id: &'static str,
+                            item_prefix: &'static str,
+                            toast_key: &'static str,
+                            move_from: Option<i64>| {
+        let mut sub = MonoSubmenu::new(t(locale, label_key))
+            .icon(icon)
             .min_w(px(SUBMENU_WIDTH_PX))
             .max_h(px(SUBMENU_MAX_H_PX));
-
         if other_worklists.is_empty() {
-            add_submenu = add_submenu.item(
+            sub = sub.item(
                 MonoPopupMenuItem::new(
-                    "ctx-add-worklist-empty",
+                    empty_id,
                     t(locale, "library.contextMenu.noOtherWorklists"),
                     theme,
                 )
@@ -343,116 +347,87 @@ pub(super) fn render_row_context_menu(
             );
         } else {
             for wl in &other_worklists {
-                let wl_id = wl.id;
-                let wl_name = wl.name.clone();
-                let toast = t_args(
-                    locale,
-                    "library.contextMenu.copiedToWorklist",
-                    &[("name", wl_name.as_str())],
-                );
-                let s_add = state.clone();
-                let ids_add = target_ids.clone();
-                add_submenu = add_submenu.item(
-                    MonoPopupMenuItem::new(format!("ctx-add-worklist-{wl_id}"), wl_name, theme)
-                        .on_click(move |_, _, cx| {
-                            s_add.update(cx, |s, cx| {
-                                s.add_tracks_to_worklist_with_toast(
-                                    wl_id,
-                                    ids_add.clone(),
-                                    Some(toast.clone()),
-                                    cx,
-                                );
-                            });
-                        }),
+                let target_id = wl.id;
+                let toast = t_args(locale, toast_key, &[("name", wl.name.as_str())]);
+                let s_op = state.clone();
+                let ids_op = target_ids.clone();
+                sub = sub.item(
+                    MonoPopupMenuItem::new(
+                        format!("{item_prefix}-{target_id}"),
+                        wl.name.clone(),
+                        theme,
+                    )
+                    .on_click(move |_, _, cx| {
+                        s_op.update(cx, |s, cx| match move_from {
+                            Some(from_id) => s.move_tracks_between_worklists_with_toast(
+                                from_id,
+                                target_id,
+                                ids_op.clone(),
+                                Some(toast.clone()),
+                                cx,
+                            ),
+                            None => s.add_tracks_to_worklist_with_toast(
+                                target_id,
+                                ids_op.clone(),
+                                Some(toast.clone()),
+                                cx,
+                            ),
+                        });
+                    }),
                 );
             }
         }
-        let s_new = state.clone();
-        let ids_new = target_ids.clone();
-        add_submenu = add_submenu.separator().item(
-            MonoPopupMenuItem::new(
-                "ctx-add-wl-new",
-                t(locale, "shell.worklists.action.newList"),
-                theme,
-            )
-            .icon(IconName::Plus)
-            .on_click(move |_, _, cx| {
-                s_new.update(cx, |s, cx| {
-                    s.add_tracks_to_new_worklist(ids_new.clone(), false, cx);
-                });
-            }),
-        );
-        primary = primary.submenu(add_submenu);
-    }
+        sub
+    };
+
+    let s_new = state.clone();
+    let ids_new = target_ids.clone();
+    let add_submenu = worklist_submenu(
+        "library.contextMenu.copyToWorklist",
+        IconName::ListPlus,
+        "ctx-add-worklist-empty",
+        "ctx-add-worklist",
+        "library.contextMenu.copiedToWorklist",
+        None,
+    )
+    .separator()
+    .item(
+        MonoPopupMenuItem::new(
+            "ctx-add-wl-new",
+            t(locale, "shell.worklists.action.newList"),
+            theme,
+        )
+        .icon(IconName::Plus)
+        .on_click(move |_, _, cx| {
+            s_new.update(cx, |s, cx| {
+                s.add_tracks_to_new_worklist(ids_new.clone(), false, cx);
+            });
+        }),
+    );
+    primary = primary.submenu(add_submenu);
 
     if let Some(from_id) = active_worklist_id {
-        let mut move_submenu = MonoSubmenu::new(t(locale, "library.contextMenu.moveToWorklist"))
-            .icon(IconName::ArrowRight)
-            .min_w(px(SUBMENU_WIDTH_PX))
-            .max_h(px(SUBMENU_MAX_H_PX));
-
-        if other_worklists.is_empty() {
-            move_submenu = move_submenu.item(
-                MonoPopupMenuItem::new(
-                    "ctx-move-worklist-empty",
-                    t(locale, "library.contextMenu.noOtherWorklists"),
-                    theme,
-                )
-                .disabled(true),
-            );
-        } else {
-            for wl in &other_worklists {
-                let to_id = wl.id;
-                let wl_name = wl.name.clone();
-                let toast = t_args(
-                    locale,
-                    "library.contextMenu.movedToWorklist",
-                    &[("name", wl_name.as_str())],
-                );
-                let s_mv = state.clone();
-                let ids_mv = target_ids.clone();
-                move_submenu = move_submenu.item(
-                    MonoPopupMenuItem::new(format!("ctx-move-worklist-{to_id}"), wl_name, theme)
-                        .on_click(move |_, _, cx| {
-                            s_mv.update(cx, |s, cx| {
-                                s.move_tracks_between_worklists_with_toast(
-                                    from_id,
-                                    to_id,
-                                    ids_mv.clone(),
-                                    Some(toast.clone()),
-                                    cx,
-                                );
-                            });
-                        }),
-                );
-            }
-        }
-        primary = primary.submenu(move_submenu);
+        primary = primary.submenu(worklist_submenu(
+            "library.contextMenu.moveToWorklist",
+            IconName::ArrowRight,
+            "ctx-move-worklist-empty",
+            "ctx-move-worklist",
+            "library.contextMenu.movedToWorklist",
+            Some(from_id),
+        ));
     }
 
-    if can_undo_pl || can_redo_pl {
-        primary = primary.separator();
-        if can_undo_pl {
-            let s_undo = state.clone();
-            primary = primary.item(
-                MonoPopupMenuItem::new("ctx-row-undo-playlist", copy.undo, theme)
-                    .icon(IconName::Undo2)
-                    .on_click(move |_, _, cx| {
-                        s_undo.update(cx, LibraryState::undo_playlist);
-                    }),
-            );
-        }
-        if can_redo_pl {
-            let s_redo = state.clone();
-            primary = primary.item(
-                MonoPopupMenuItem::new("ctx-row-redo-playlist", copy.redo, theme)
-                    .icon(IconName::Redo2)
-                    .on_click(move |_, _, cx| {
-                        s_redo.update(cx, LibraryState::redo_playlist);
-                    }),
-            );
-        }
-    }
+    primary = append_playlist_undo_redo(
+        primary,
+        &state,
+        can_undo_pl,
+        can_redo_pl,
+        "ctx-row-undo-playlist",
+        "ctx-row-redo-playlist",
+        copy.undo,
+        copy.redo,
+        theme,
+    );
 
     primary = primary.separator();
 
@@ -491,6 +466,40 @@ pub(super) fn render_row_context_menu(
     );
 
     Some(primary.into_any_element())
+}
+
+#[expect(clippy::too_many_arguments, reason = "shared undo/redo menu rows")]
+fn append_playlist_undo_redo(
+    mut menu: MonoMenu,
+    state: &gpui_kit::Entity<LibraryState>,
+    can_undo: bool,
+    can_redo: bool,
+    undo_id: &'static str,
+    redo_id: &'static str,
+    undo_label: &'static str,
+    redo_label: &'static str,
+    theme: rv_ui_kit::theme::MonoTheme,
+) -> MonoMenu {
+    if can_undo || can_redo {
+        menu = menu.separator();
+        if can_undo {
+            let s_undo = state.clone();
+            menu = menu.item(
+                MonoPopupMenuItem::new(undo_id, undo_label, theme)
+                    .icon(IconName::Undo2)
+                    .on_click(move |_, _, cx| s_undo.update(cx, LibraryState::undo_playlist)),
+            );
+        }
+        if can_redo {
+            let s_redo = state.clone();
+            menu = menu.item(
+                MonoPopupMenuItem::new(redo_id, redo_label, theme)
+                    .icon(IconName::Redo2)
+                    .on_click(move |_, _, cx| s_redo.update(cx, LibraryState::redo_playlist)),
+            );
+        }
+    }
+    menu
 }
 
 pub(super) fn render_canvas_context_menu(
@@ -561,29 +570,17 @@ pub(super) fn render_canvas_context_menu(
             }),
     );
 
-    if can_undo_pl || can_redo_pl {
-        surface = surface.separator();
-        if can_undo_pl {
-            let s_undo = state.clone();
-            surface = surface.item(
-                MonoPopupMenuItem::new("ctx-canvas-undo-playlist", copy.undo, theme)
-                    .icon(IconName::Undo2)
-                    .on_click(move |_, _, cx| {
-                        s_undo.update(cx, LibraryState::undo_playlist);
-                    }),
-            );
-        }
-        if can_redo_pl {
-            let s_redo = state;
-            surface = surface.item(
-                MonoPopupMenuItem::new("ctx-canvas-redo-playlist", copy.redo, theme)
-                    .icon(IconName::Redo2)
-                    .on_click(move |_, _, cx| {
-                        s_redo.update(cx, LibraryState::redo_playlist);
-                    }),
-            );
-        }
-    }
+    surface = append_playlist_undo_redo(
+        surface,
+        &state,
+        can_undo_pl,
+        can_redo_pl,
+        "ctx-canvas-undo-playlist",
+        "ctx-canvas-redo-playlist",
+        copy.undo,
+        copy.redo,
+        theme,
+    );
 
     Some(surface.into_any_element())
 }

@@ -60,9 +60,8 @@ impl NavTab {
         }
     }
 
-    pub fn icon(mut self, icon: IconName) -> Self {
-        self.icon = Some(icon);
-        self
+    builder_setters! {
+        opt icon: IconName;
     }
 }
 
@@ -88,14 +87,7 @@ pub struct NavTabs {
     theme: MonoTheme,
 }
 
-impl std::fmt::Debug for NavTabs {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("NavTabs")
-            .field("id", &self.id)
-            .finish_non_exhaustive()
-    }
-}
+impl_debug_non_exhaustive!(NavTabs, id);
 
 impl NavTabs {
     pub fn new(id: impl Into<ElementId>, label: impl Into<SharedString>, theme: MonoTheme) -> Self {
@@ -108,6 +100,13 @@ impl NavTabs {
             refine_list: None,
             theme,
         }
+    }
+
+    builder_setters! {
+        /// Index of the selected tab, counting tabs only (headings excluded).
+        opt_as selected_index -> selected: usize;
+        /// Called with the tab index on click, Enter/Space, and arrow-key navigation.
+        opt_rc on_select: (usize, &mut Window, &mut App);
     }
 
     /// Non-interactive heading before the following tabs.
@@ -123,18 +122,6 @@ impl NavTabs {
 
     pub fn tabs(mut self, tabs: impl IntoIterator<Item = NavTab>) -> Self {
         self.entries.extend(tabs.into_iter().map(NavEntry::Tab));
-        self
-    }
-
-    /// Index of the selected tab, counting tabs only (headings excluded).
-    pub fn selected_index(mut self, index: usize) -> Self {
-        self.selected = Some(index);
-        self
-    }
-
-    /// Called with the tab index on click, Enter/Space, and arrow-key navigation.
-    pub fn on_select(mut self, handler: impl Fn(usize, &mut Window, &mut App) + 'static) -> Self {
-        self.on_select = Some(Rc::new(handler));
         self
     }
 

@@ -230,13 +230,7 @@ pub struct WorkbenchState {
     bridges_started: bool,
 }
 
-impl std::fmt::Debug for WorkbenchState {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("WorkbenchState")
-            .finish_non_exhaustive()
-    }
-}
+crate::impl_debug_non_exhaustive!(WorkbenchState);
 
 const MAIN_SENDER: &str = "main";
 

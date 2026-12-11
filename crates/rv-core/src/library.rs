@@ -4,482 +4,9 @@ use crate::ids::{
     AttentionReason, FileFailureCode, LibraryView, ListField, MissingField, SearchColumn, SortDir,
     SortField,
 };
+use crate::wire::wire_structs;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SortSpec {
-    pub field: SortField,
-    pub dir: SortDir,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct LibraryFilters {
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    pub format: Option<String>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    pub formats: Option<Vec<String>>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    pub codec: Option<String>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    pub path_prefix: Option<String>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    pub has_cover: Option<bool>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    pub min_bitrate: Option<f64>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    pub max_bitrate: Option<f64>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    pub min_year: Option<i64>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    pub max_year: Option<i64>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    pub missing_fields: Option<Vec<MissingField>>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    pub missing_tags: Option<Vec<String>>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    pub attention: Option<Vec<AttentionReason>>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct LibraryQuery {
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    pub worklist_id: Option<i64>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    pub text: Option<String>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    pub search_fields: Option<Vec<SearchColumn>>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    pub view: Option<LibraryView>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    pub sort: Option<SortSpec>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    pub then_by: Option<Vec<SortSpec>>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    pub filters: Option<LibraryFilters>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    pub offset: Option<i64>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    pub limit: Option<i64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TrackRow {
-    pub id: i64,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub title: Option<String>,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub artist: Option<String>,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub album: Option<String>,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub album_artist: Option<String>,
-    pub codec: String,
-    pub container: String,
-    pub duration_ms: i64,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub bitrate: Option<i64>,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub sample_rate: Option<i64>,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub bit_depth: Option<i64>,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub channels: Option<i64>,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub genre: Option<String>,
-    pub has_cover: bool,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub cover_hash: Option<String>,
-    pub missing: bool,
-    pub scan_error: bool,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub year: Option<i64>,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub track_no: Option<i64>,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub track_total: Option<i64>,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub disc_no: Option<i64>,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub disc_total: Option<i64>,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub cue_path: Option<String>,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub cue_track_no: Option<i64>,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub cue_start_ms: Option<i64>,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub cue_end_ms: Option<i64>,
-    pub size_bytes: i64,
-    pub mtime: i64,
-    pub added_at: String,
-    pub writable: bool,
-    pub path: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TrackDetail {
-    #[serde(flatten)]
-    pub row: TrackRow,
-    pub track_key: String,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub artist_key: Option<String>,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub artist_id: Option<String>,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub album_key: Option<String>,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub album_id: Option<String>,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub comment: Option<String>,
-    pub tags: BTreeMap<String, Vec<String>>,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub scan_error_message: Option<String>,
-    pub updated_at: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LibraryPage {
-    pub rows: Vec<TrackRow>,
-    pub total: i64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ViewCounts {
-    pub all: i64,
-    pub needs_attention: i64,
-    pub recently_added: i64,
-    pub missing: i64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ValueCount {
-    pub value: String,
-    pub count: i64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MissingCounts {
-    pub title: i64,
-    pub artist: i64,
-    pub album: i64,
-    pub album_artist: i64,
-    pub genre: i64,
-    pub year: i64,
-    pub track_no: i64,
-    pub cover: i64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Overview {
-    pub total_tracks: i64,
-    pub by_format: Vec<ValueCount>,
-    pub missing: MissingCounts,
-    pub total_duration_ms: i64,
-    pub total_size: i64,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub last_scan_at: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AlbumGroup {
-    pub key: String,
-    pub title: String,
-    pub artist: String,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub year: Option<i64>,
-    pub track_count: i64,
-    pub duration_ms: i64,
-    pub added_at: String,
-    pub has_cover: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ArtistGroup {
-    pub key: String,
-    pub name: String,
-    pub variants: Vec<ValueCount>,
-    pub album_count: i64,
-    pub track_count: i64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LibraryRootRow {
-    pub id: i64,
-    pub path: String,
-    pub added_at: String,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub last_scan_at: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WorklistSummary {
-    pub id: i64,
-    pub name: String,
-    pub position: i64,
-    pub is_default: bool,
-    pub track_count: i64,
-    pub created_at: String,
-    pub updated_at: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FileFailure {
-    pub path: String,
-    pub code: FileFailureCode,
-    pub message: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ScanReport {
-    pub total_files: i64,
-    pub added: i64,
-    pub updated: i64,
-    pub skipped: i64,
-    pub failed: i64,
-    pub marked_missing: i64,
-    pub cancelled: bool,
-    pub failures: Vec<FileFailure>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WorklistIdParams {
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    pub worklist_id: Option<i64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ListValuesParams {
-    pub field: ListField,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    pub worklist_id: Option<i64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TrackIdsParams {
-    pub ids: Vec<i64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TrackIdParams {
-    pub id: i64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TrackWorklistsParams {
-    pub track_id: i64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TrackWorklistsResult {
-    pub worklist_ids: Vec<i64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PathParams {
-    pub path: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RemovedCount {
-    pub removed_count: i64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CreateWorklistParams {
-    pub name: String,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    pub insert_at: Option<i64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RenameWorklistParams {
-    pub worklist_id: i64,
-    pub name: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ReorderWorklistsParams {
-    pub ordered_ids: Vec<i64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DuplicateWorklistParams {
-    pub worklist_id: i64,
-    pub name: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WorklistIdOnlyParams {
-    pub worklist_id: i64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AddPathsParams {
-    pub worklist_id: i64,
-    pub paths: Vec<String>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    pub full: Option<bool>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WorklistTracksParams {
-    pub worklist_id: i64,
-    pub track_ids: Vec<i64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MoveTracksParams {
-    pub from_worklist_id: i64,
-    pub to_worklist_id: i64,
-    pub track_ids: Vec<i64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ReorderTracksParams {
-    pub worklist_id: i64,
-    pub ordered_track_ids: Vec<i64>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CountResult {
-    pub count: i64,
-}
-
-/// How many of a set of tracks one worklist holds (`AppService::worklist_membership_counts`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WorklistMembershipCount {
-    pub worklist_id: i64,
-    pub track_count: i64,
-}
 
 /// Whether a paste keeps the tracks in their source worklist.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -488,44 +15,6 @@ pub enum PasteMode {
     Copy,
     /// Also removes the pasted tracks from `source_worklist_id` when it differs from the target.
     Cut,
-}
-
-/// One transactional paste of clipboard tracks into a worklist.
-///
-/// Tracks already in the target stay where they are; the others are inserted, in clipboard
-/// order, directly after `insert_after_track_id` (or at the end when the anchor is absent or
-/// not a member). Either everything happens or nothing does.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PasteTracksParams {
-    pub target_worklist_id: i64,
-    pub source_worklist_id: i64,
-    pub mode: PasteMode,
-    pub track_ids: Vec<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub insert_after_track_id: Option<i64>,
-    /// `None`: the anchor is looked up in the target's manual order. `Some`: the target's
-    /// members as the table shows them (a subset when filtered, in display order, possibly
-    /// sorted by another column). The anchor is looked up there, and the shown members plus
-    /// the inserted tracks are dealt into the slots they occupy, as
-    /// [`WorklistReorder::Visible`] would; hidden members keep their slots. Non-members in
-    /// the list are ignored. Nothing is reordered when no track is inserted.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub view_order: Option<Vec<i64>>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PasteTracksResult {
-    pub target_worklist_id: i64,
-    /// Tracks that became members of the target, in clipboard order.
-    pub inserted_track_ids: Vec<i64>,
-    /// Memberships a cut removed from the source worklist (0 for a copy).
-    pub removed_from_source: i64,
-    /// The target's manual order before the paste, usable as an undo snapshot.
-    pub previous_order: Vec<i64>,
-    /// The target's manual order after the paste.
-    pub order: Vec<i64>,
 }
 
 /// How a checked reorder derives the new manual order from the live one.
@@ -548,21 +37,135 @@ pub enum WorklistReorder {
     Restore { snapshot: Vec<i64> },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ReorderWorklistParams {
-    pub worklist_id: i64,
-    pub reorder: WorklistReorder,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WorklistOrderResult {
-    pub worklist_id: i64,
-    /// The manual order the reorder was applied to, read inside its transaction.
-    pub previous_order: Vec<i64>,
-    /// The manual order after the reorder.
-    pub order: Vec<i64>,
-    /// Members whose stored position was rewritten.
-    pub repositioned_track_ids: Vec<i64>,
+wire_structs! {
+    #[derive(Copy)]
+    plain eq pub struct SortSpec { field: SortField, dir: SortDir }
+    #[derive(Default)]
+    camel pub struct LibraryFilters {
+        @opt format: String, @opt formats: Vec<String>, @opt codec: String,
+        @opt path_prefix: String, @opt has_cover: bool, @opt min_bitrate: f64,
+        @opt max_bitrate: f64, @opt min_year: i64, @opt max_year: i64,
+        @opt missing_fields: Vec<MissingField>, @opt missing_tags: Vec<String>,
+        @opt attention: Vec<AttentionReason>,
+    }
+    #[derive(Default)]
+    camel pub struct LibraryQuery {
+        @opt worklist_id: i64, @opt text: String, @opt search_fields: Vec<SearchColumn>,
+        @opt view: LibraryView, @opt sort: SortSpec, @opt then_by: Vec<SortSpec>,
+        @opt filters: LibraryFilters, @opt offset: i64, @opt limit: i64,
+    }
+    camel eq pub struct TrackRow {
+        id: i64, @null title: String, @null artist: String, @null album: String,
+        @null album_artist: String, codec: String, container: String, duration_ms: i64,
+        @null bitrate: i64, @null sample_rate: i64, @null bit_depth: i64, @null channels: i64,
+        @null genre: String, has_cover: bool, @null cover_hash: String, missing: bool,
+        scan_error: bool, @null year: i64, @null track_no: i64, @null track_total: i64,
+        @null disc_no: i64, @null disc_total: i64, @null cue_path: String, @null cue_track_no: i64,
+        @null cue_start_ms: i64, @null cue_end_ms: i64, size_bytes: i64, mtime: i64,
+        added_at: String, writable: bool, path: String,
+    }
+    camel eq pub struct TrackDetail {
+        #[serde(flatten)] row: TrackRow, track_key: String, @null artist_key: String,
+        @null artist_id: String, @null album_key: String, @null album_id: String,
+        @null comment: String, tags: BTreeMap<String, Vec<String>>,
+        @null scan_error_message: String, updated_at: String,
+    }
+    camel eq pub struct LibraryPage { rows: Vec<TrackRow>, total: i64 }
+    #[derive(Copy)]
+    camel eq pub struct ViewCounts {
+        all: i64, needs_attention: i64, recently_added: i64, missing: i64,
+    }
+    plain eq pub struct ValueCount { value: String, count: i64 }
+    #[derive(Copy)]
+    camel eq pub struct MissingCounts {
+        title: i64, artist: i64, album: i64, album_artist: i64,
+        genre: i64, year: i64, track_no: i64, cover: i64,
+    }
+    camel eq pub struct Overview {
+        total_tracks: i64, by_format: Vec<ValueCount>, missing: MissingCounts,
+        total_duration_ms: i64, total_size: i64, @null last_scan_at: String,
+    }
+    camel eq pub struct AlbumGroup {
+        key: String, title: String, artist: String, @null year: i64,
+        track_count: i64, duration_ms: i64, added_at: String, has_cover: bool,
+    }
+    camel eq pub struct ArtistGroup {
+        key: String, name: String, variants: Vec<ValueCount>, album_count: i64, track_count: i64,
+    }
+    camel eq pub struct LibraryRootRow {
+        id: i64, path: String, added_at: String, @null last_scan_at: String,
+    }
+    camel eq pub struct WorklistSummary {
+        id: i64, name: String, position: i64, is_default: bool, track_count: i64,
+        created_at: String, updated_at: String,
+    }
+    plain eq pub struct FileFailure { path: String, code: FileFailureCode, message: String }
+    camel eq pub struct ScanReport {
+        total_files: i64, added: i64, updated: i64, skipped: i64, failed: i64,
+        marked_missing: i64, cancelled: bool, failures: Vec<FileFailure>,
+    }
+    camel eq pub struct WorklistIdParams { @opt worklist_id: i64 }
+    camel eq pub struct ListValuesParams { field: ListField, @opt worklist_id: i64 }
+    plain eq pub struct TrackIdsParams { ids: Vec<i64> }
+    plain eq pub struct TrackIdParams { id: i64 }
+    camel eq pub struct TrackWorklistsParams { track_id: i64 }
+    camel eq pub struct TrackWorklistsResult { worklist_ids: Vec<i64> }
+    plain eq pub struct PathParams { path: String }
+    #[derive(Copy)]
+    camel eq pub struct RemovedCount { removed_count: i64 }
+    camel eq pub struct CreateWorklistParams { name: String, @opt insert_at: i64 }
+    camel eq pub struct RenameWorklistParams { worklist_id: i64, name: String }
+    camel eq pub struct ReorderWorklistsParams { ordered_ids: Vec<i64> }
+    camel eq pub struct DuplicateWorklistParams { worklist_id: i64, name: String }
+    camel eq pub struct WorklistIdOnlyParams { worklist_id: i64 }
+    camel eq pub struct AddPathsParams { worklist_id: i64, paths: Vec<String>, @opt full: bool }
+    camel eq pub struct WorklistTracksParams { worklist_id: i64, track_ids: Vec<i64> }
+    camel eq pub struct MoveTracksParams {
+        from_worklist_id: i64, to_worklist_id: i64, track_ids: Vec<i64>,
+    }
+    camel eq pub struct ReorderTracksParams { worklist_id: i64, ordered_track_ids: Vec<i64> }
+    #[derive(Copy)]
+    plain eq pub struct CountResult { count: i64 }
+    /// How many of a set of tracks one worklist holds (`AppService::worklist_membership_counts`).
+    #[derive(Copy)]
+    camel eq pub struct WorklistMembershipCount { worklist_id: i64, track_count: i64 }
+    /// One transactional paste of clipboard tracks into a worklist.
+    ///
+    /// Tracks already in the target stay where they are; the others are inserted, in clipboard
+    /// order, directly after `insert_after_track_id` (or at the end when the anchor is absent or
+    /// not a member). Either everything happens or nothing does.
+    camel eq pub struct PasteTracksParams {
+        target_worklist_id: i64,
+        source_worklist_id: i64,
+        mode: PasteMode,
+        track_ids: Vec<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        insert_after_track_id: Option<i64>,
+        /// `None`: the anchor is looked up in the target's manual order. `Some`: the target's
+        /// members as the table shows them (a subset when filtered, in display order, possibly
+        /// sorted by another column).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        view_order: Option<Vec<i64>>,
+    }
+    camel eq pub struct PasteTracksResult {
+        target_worklist_id: i64,
+        /// Tracks that became members of the target, in clipboard order.
+        inserted_track_ids: Vec<i64>,
+        /// Memberships a cut removed from the source worklist (0 for a copy).
+        removed_from_source: i64,
+        /// The target's manual order before the paste, usable as an undo snapshot.
+        previous_order: Vec<i64>,
+        /// The target's manual order after the paste.
+        order: Vec<i64>,
+    }
+    camel eq pub struct ReorderWorklistParams { worklist_id: i64, reorder: WorklistReorder }
+    camel eq pub struct WorklistOrderResult {
+        worklist_id: i64,
+        /// The manual order the reorder was applied to, read inside its transaction.
+        previous_order: Vec<i64>,
+        /// The manual order after the reorder.
+        order: Vec<i64>,
+        /// Members whose stored position was rewritten.
+        repositioned_track_ids: Vec<i64>,
+    }
 }

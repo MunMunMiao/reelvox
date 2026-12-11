@@ -9,82 +9,97 @@ use gpui_kit::component::input::{Copy, Cut, Paste, Redo, SelectAll, Undo};
 use gpui_kit::{Action, App, Entity, Global, KeyBinding, MenuItem, SharedString, Window};
 use serde::Deserialize;
 
+macro_rules! each_menu_action {
+    ($macro:ident) => {
+        $macro! {
+            SettingsGeneral,
+            SettingsPlayback,
+            SettingsAbout,
+            ImportFolder,
+            ImportFiles,
+            ImportCue,
+            WorklistNew,
+            WorklistRename,
+            WorklistDuplicate,
+            WorklistDelete,
+            WorklistRemoveSelected,
+            EditUndo,
+            DialogCommandPalette,
+            LibraryFocusSearch,
+            PlaybackToggle,
+            PlaybackStop,
+            PlaybackPrev,
+            PlaybackNext,
+            PlaybackToggleMute,
+            PlaybackModeSequential,
+            PlaybackModeRepeatAll,
+            PlaybackModeRepeatOne,
+            PlaybackModeRandom,
+            PlaybackModeShuffle,
+            ViewToggleEditLayout,
+            ViewResetLayout,
+            ViewColumnReset,
+            ViewColumnToggleTitle,
+            ViewColumnToggleArtist,
+            ViewColumnToggleAlbum,
+            ViewColumnToggleAlbumArtist,
+            ViewColumnToggleGenre,
+            ViewColumnToggleTrackNo,
+            ViewColumnToggleDiscNo,
+            ViewColumnToggleYear,
+            ViewColumnToggleFormat,
+            ViewColumnToggleDuration,
+            ViewColumnToggleCover,
+            ViewColumnToggleSampleSpec,
+            ViewColumnToggleBitrate,
+            ViewColumnToggleSize,
+            ViewColumnTogglePath,
+            ViewColumnToggleAddedAt,
+            ViewFilterClear,
+            ViewFilterCoverAll,
+            ViewFilterCoverPresent,
+            ViewFilterCoverMissing,
+            ViewFilterFormatAll,
+            ViewFilterFormatFlac,
+            ViewFilterFormatMp3,
+            ViewFilterFormatM4a,
+            ViewFilterFormatAac,
+            ViewFilterFormatOpus,
+            ViewFilterFormatWav,
+            ViewFilterFormatOgg,
+            ViewFilterFormatAiff,
+            ViewThemeSystem,
+            ViewThemeLight,
+            ViewThemeDark,
+            ViewLocaleEnUS,
+            ViewLocaleZhHans,
+            ViewLocaleZhHantHK,
+            ViewLocaleZhHantTW,
+            ViewLocaleJa,
+            ViewLocaleKo,
+            ViewLocaleAr,
+            ViewLocaleEs,
+            ViewLocaleFr,
+            ViewLocaleRu,
+            HelpWelcomeWalkthrough
+        }
+    };
+}
+
+macro_rules! declare_menu_actions {
+    ($($name:ident),*) => {
+        gpui_kit::actions!(rv_ui, [$($name),*]);
+    };
+}
+
+each_menu_action!(declare_menu_actions);
+
 gpui_kit::actions!(
     rv_ui,
     [
-        SettingsGeneral,
-        SettingsPlayback,
-        SettingsAbout,
-        ImportFolder,
-        ImportFiles,
-        ImportCue,
-        WorklistNew,
-        WorklistRename,
-        WorklistDuplicate,
-        WorklistDelete,
-        WorklistRemoveSelected,
-        EditUndo,
-        DialogCommandPalette,
-        LibraryFocusSearch,
-        PlaybackToggle,
         SpacebarPlaybackToggle,
-        PlaybackStop,
-        PlaybackPrev,
-        PlaybackNext,
         MenuPlaybackPrev,
         MenuPlaybackNext,
-        PlaybackToggleMute,
-        PlaybackModeSequential,
-        PlaybackModeRepeatAll,
-        PlaybackModeRepeatOne,
-        PlaybackModeRandom,
-        PlaybackModeShuffle,
-        ViewToggleEditLayout,
-        ViewResetLayout,
-        ViewColumnReset,
-        ViewColumnToggleTitle,
-        ViewColumnToggleArtist,
-        ViewColumnToggleAlbum,
-        ViewColumnToggleAlbumArtist,
-        ViewColumnToggleGenre,
-        ViewColumnToggleTrackNo,
-        ViewColumnToggleDiscNo,
-        ViewColumnToggleYear,
-        ViewColumnToggleFormat,
-        ViewColumnToggleDuration,
-        ViewColumnToggleCover,
-        ViewColumnToggleSampleSpec,
-        ViewColumnToggleBitrate,
-        ViewColumnToggleSize,
-        ViewColumnTogglePath,
-        ViewColumnToggleAddedAt,
-        ViewFilterClear,
-        ViewFilterCoverAll,
-        ViewFilterCoverPresent,
-        ViewFilterCoverMissing,
-        ViewFilterFormatAll,
-        ViewFilterFormatFlac,
-        ViewFilterFormatMp3,
-        ViewFilterFormatM4a,
-        ViewFilterFormatAac,
-        ViewFilterFormatOpus,
-        ViewFilterFormatWav,
-        ViewFilterFormatOgg,
-        ViewFilterFormatAiff,
-        ViewThemeSystem,
-        ViewThemeLight,
-        ViewThemeDark,
-        ViewLocaleEnUS,
-        ViewLocaleZhHans,
-        ViewLocaleZhHantHK,
-        ViewLocaleZhHantTW,
-        ViewLocaleJa,
-        ViewLocaleKo,
-        ViewLocaleAr,
-        ViewLocaleEs,
-        ViewLocaleFr,
-        ViewLocaleRu,
-        HelpWelcomeWalkthrough,
         QuitApp,
         CloseWindow,
         ToggleTheme,
@@ -295,46 +310,52 @@ pub fn bind_global_keys(cx: &mut App) {
             None,
         ),
     ]);
-    cx.bind_keys([
-        KeyBinding::new("cmd-,", SettingsGeneral, None),
-        KeyBinding::new("ctrl-,", SettingsGeneral, None),
-        KeyBinding::new("cmd-o", ImportFolder, None),
-        KeyBinding::new("ctrl-o", ImportFolder, None),
-        KeyBinding::new("cmd-shift-o", ImportFiles, None),
-        KeyBinding::new("ctrl-shift-o", ImportFiles, None),
-        KeyBinding::new("cmd-n", WorklistNew, None),
-        KeyBinding::new("ctrl-n", WorklistNew, None),
-        KeyBinding::new("cmd-shift-z", EditUndo, None),
-        KeyBinding::new("ctrl-shift-z", EditUndo, None),
-        KeyBinding::new("cmd-f", LibraryFocusSearch, None),
-        KeyBinding::new("ctrl-f", LibraryFocusSearch, None),
-        KeyBinding::new("cmd-k", LibraryFocusSearch, None),
-        KeyBinding::new("ctrl-k", LibraryFocusSearch, None),
-        KeyBinding::new("cmd-shift-p", DialogCommandPalette, None),
-        KeyBinding::new("ctrl-shift-p", DialogCommandPalette, None),
+    let mut bindings: Vec<KeyBinding> = Vec::with_capacity(48);
+    macro_rules! bind_both {
+        ($cmd:expr, $ctrl:expr, $action:expr, $ctx:expr) => {
+            bindings.push(KeyBinding::new($cmd, $action, $ctx));
+            bindings.push(KeyBinding::new($ctrl, $action, $ctx));
+        };
+    }
+    bind_both!("cmd-,", "ctrl-,", SettingsGeneral, None);
+    bind_both!("cmd-o", "ctrl-o", ImportFolder, None);
+    bind_both!("cmd-shift-o", "ctrl-shift-o", ImportFiles, None);
+    bind_both!("cmd-n", "ctrl-n", WorklistNew, None);
+    bind_both!("cmd-shift-z", "ctrl-shift-z", EditUndo, None);
+    bind_both!("cmd-f", "ctrl-f", LibraryFocusSearch, None);
+    bind_both!("cmd-k", "ctrl-k", LibraryFocusSearch, None);
+    bind_both!("cmd-shift-p", "ctrl-shift-p", DialogCommandPalette, None);
+    bind_both!("ctrl-cmd-f", "f11", ToggleFullscreen, None);
+    bind_both!(
+        "cmd-left",
+        "ctrl-left",
+        PlaybackPrev,
+        Some("!Input && !Textarea")
+    );
+    bind_both!(
+        "cmd-right",
+        "ctrl-right",
+        PlaybackNext,
+        Some("!Input && !Textarea")
+    );
+    bind_both!("cmd-alt-i", "ctrl-shift-i", ToggleDevTools, None);
+    bind_both!("cmd-q", "ctrl-q", QuitApp, None);
+    bind_both!("cmd-w", "ctrl-w", CloseWindow, None);
+    bind_both!("cmd-w", "ctrl-w", CloseWindow, Some("ToolWindow"));
+    // GPUI resolves Root traversal and textarea indentation before raw key events.
+    bind_both!("tab", "shift-tab", gpui_kit::NoAction, Some("FocusTrap"));
+    bind_both!(
+        "tab",
+        "shift-tab",
+        gpui_kit::NoAction,
+        Some("FocusTrap > Input")
+    );
+    bindings.extend([
         KeyBinding::new("cmd-h", HideApp, None),
         KeyBinding::new("cmd-alt-h", HideOthers, None),
         KeyBinding::new("cmd-m", MinimizeWindow, None),
-        KeyBinding::new("ctrl-cmd-f", ToggleFullscreen, None),
-        KeyBinding::new("f11", ToggleFullscreen, None),
-        KeyBinding::new("cmd-left", PlaybackPrev, Some("!Input && !Textarea")),
-        KeyBinding::new("ctrl-left", PlaybackPrev, Some("!Input && !Textarea")),
-        KeyBinding::new("cmd-right", PlaybackNext, Some("!Input && !Textarea")),
-        KeyBinding::new("ctrl-right", PlaybackNext, Some("!Input && !Textarea")),
-        KeyBinding::new("cmd-alt-i", ToggleDevTools, None),
-        KeyBinding::new("ctrl-shift-i", ToggleDevTools, None),
-        KeyBinding::new("cmd-q", QuitApp, None),
-        KeyBinding::new("ctrl-q", QuitApp, None),
-        KeyBinding::new("cmd-w", CloseWindow, None),
-        KeyBinding::new("ctrl-w", CloseWindow, None),
-        KeyBinding::new("cmd-w", CloseWindow, Some("ToolWindow")),
-        KeyBinding::new("ctrl-w", CloseWindow, Some("ToolWindow")),
-        // GPUI resolves Root traversal and textarea indentation before raw key events.
-        KeyBinding::new("tab", gpui_kit::NoAction, Some("FocusTrap")),
-        KeyBinding::new("shift-tab", gpui_kit::NoAction, Some("FocusTrap")),
-        KeyBinding::new("tab", gpui_kit::NoAction, Some("FocusTrap > Input")),
-        KeyBinding::new("shift-tab", gpui_kit::NoAction, Some("FocusTrap > Input")),
     ]);
+    cx.bind_keys(bindings);
     let platform = rv_core::current_platform();
     let bindings: Vec<_> = PluginRegistry::global(cx)
         .commands()
@@ -430,83 +451,6 @@ fn dispatch_editor_action(action: impl Action + 'static, cx: &mut App) {
             });
         }
     });
-}
-
-macro_rules! each_menu_action {
-    ($macro:ident) => {
-        $macro! {
-            SettingsGeneral,
-            SettingsPlayback,
-            SettingsAbout,
-            ImportFolder,
-            ImportFiles,
-            ImportCue,
-            WorklistNew,
-            WorklistRename,
-            WorklistDuplicate,
-            WorklistDelete,
-            WorklistRemoveSelected,
-            EditUndo,
-            DialogCommandPalette,
-            LibraryFocusSearch,
-            PlaybackToggle,
-            PlaybackStop,
-            PlaybackPrev,
-            PlaybackNext,
-            PlaybackToggleMute,
-            PlaybackModeSequential,
-            PlaybackModeRepeatAll,
-            PlaybackModeRepeatOne,
-            PlaybackModeRandom,
-            PlaybackModeShuffle,
-            ViewToggleEditLayout,
-            ViewResetLayout,
-            ViewColumnReset,
-            ViewColumnToggleTitle,
-            ViewColumnToggleArtist,
-            ViewColumnToggleAlbum,
-            ViewColumnToggleAlbumArtist,
-            ViewColumnToggleGenre,
-            ViewColumnToggleTrackNo,
-            ViewColumnToggleDiscNo,
-            ViewColumnToggleYear,
-            ViewColumnToggleFormat,
-            ViewColumnToggleDuration,
-            ViewColumnToggleCover,
-            ViewColumnToggleSampleSpec,
-            ViewColumnToggleBitrate,
-            ViewColumnToggleSize,
-            ViewColumnTogglePath,
-            ViewColumnToggleAddedAt,
-            ViewFilterClear,
-            ViewFilterCoverAll,
-            ViewFilterCoverPresent,
-            ViewFilterCoverMissing,
-            ViewFilterFormatAll,
-            ViewFilterFormatFlac,
-            ViewFilterFormatMp3,
-            ViewFilterFormatM4a,
-            ViewFilterFormatAac,
-            ViewFilterFormatOpus,
-            ViewFilterFormatWav,
-            ViewFilterFormatOgg,
-            ViewFilterFormatAiff,
-            ViewThemeSystem,
-            ViewThemeLight,
-            ViewThemeDark,
-            ViewLocaleEnUS,
-            ViewLocaleZhHans,
-            ViewLocaleZhHantHK,
-            ViewLocaleZhHantTW,
-            ViewLocaleJa,
-            ViewLocaleKo,
-            ViewLocaleAr,
-            ViewLocaleEs,
-            ViewLocaleFr,
-            ViewLocaleRu,
-            HelpWelcomeWalkthrough
-        }
-    };
 }
 
 fn register_menu_handlers(cx: &mut App) {

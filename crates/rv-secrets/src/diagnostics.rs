@@ -88,50 +88,123 @@ pub fn redact_sensitive_text(input: &str) -> String {
     redact_plain_text(input)
 }
 
-fn redact_plain_text(input: &str) -> String {
-    let without_auth = AUTH_SCHEME_RE.replace_all(input, "${1}[REDACTED]");
-    let without_bearers = BEARER_RE.replace_all(&without_auth, "Bearer [REDACTED]");
-    let without_keys = KEY_RE.replace_all(&without_bearers, "[REDACTED_KEY]");
-    let without_headers = HEADER_RE.replace_all(&without_keys, "${1}${2}[REDACTED]");
-    let mut without_query = String::new();
-    let mut copied_through = 0;
-    for captures in QUERY_RE.captures_iter(&without_headers) {
-        let parameter = captures.get(0).expect("query match");
-        if parameter.start() < copied_through {
-            continue;
-        }
-        let key = decode_query_key(&captures[1]);
-        if sensitive_key(&key)
-            || [
-                "code",
-                "signature",
-                "sig",
-                "x-amz-signature",
-                "x-amz-credential",
-                "x-amz-security-token",
-            ]
-            .iter()
-            .any(|candidate| key.eq_ignore_ascii_case(candidate))
+fn contains_ascii_icase(haystack: &str, needle_lower: &[u8]) -> bool {
+    let bytes = haystack.as_bytes();
+    let Some((&first, rest)) = needle_lower.split_first() else {
+        return true;
+    };
+    let upper = first.to_ascii_uppercase();
+    let Some(limit) = bytes.len().checked_sub(needle_lower.len()) else {
+        return false;
+    };
+    let mut i = 0;
+    while i <= limit {
+        let b = bytes[i];
+        if (b == first || b == upper) && bytes[i + 1..i + 1 + rest.len()].eq_ignore_ascii_case(rest)
         {
-            let value = &without_headers[parameter.end()..];
-            let len = value
-                .find(|ch: char| {
-                    ch.is_whitespace() || matches!(ch, '&' | '#' | '"' | '\'' | '<' | '>')
-                })
-                .unwrap_or(value.len());
-            if len > 0 {
-                without_query.push_str(&without_headers[copied_through..parameter.end()]);
-                without_query.push_str(REDACTED);
-                copied_through = parameter.end() + len;
-            }
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn redact_plain_text(input: &str) -> String {
+    use std::borrow::Cow;
+    let bytes = input.as_bytes();
+    let mut has_colon = false;
+    let mut has_eq = false;
+    let mut has_at = false;
+    let mut has_qmark_amp_hash = false;
+    for &b in bytes {
+        match b {
+            b':' => has_colon = true,
+            b'=' => has_eq = true,
+            b'@' => has_at = true,
+            b'?' | b'&' | b'#' => has_qmark_amp_hash = true,
+            _ => {}
         }
     }
-    without_query.push_str(&without_headers[copied_through..]);
-    let without_credentials = URL_CREDENTIALS_RE.replace_all(&without_query, "${1}[REDACTED]@");
-    let without_cookies = COOKIE_RE.replace_all(&without_credentials, "${1}[REDACTED]");
-    VAULT_RE
-        .replace_all(&without_cookies, REDACTED)
-        .into_owned()
+    let has_kv = has_colon || has_eq;
+    let has_bearer = contains_ascii_icase(input, b"bearer");
+    let has_key_prefix = input.contains("sk-") || input.contains("AIza");
+    if !has_kv && !has_bearer && !has_key_prefix {
+        return input.to_owned();
+    }
+
+    let apply_re = |cond: bool, cur: &mut Cow<'_, str>, re: &Regex, rep: &str| {
+        if cond && let Cow::Owned(replaced) = re.replace_all(cur, rep) {
+            *cur = Cow::Owned(replaced);
+        }
+    };
+    let mut cur: Cow<'_, str> = Cow::Borrowed(input);
+    apply_re(
+        has_kv && contains_ascii_icase(&cur, b"authorization"),
+        &mut cur,
+        &AUTH_SCHEME_RE,
+        "${1}[REDACTED]",
+    );
+    apply_re(has_bearer, &mut cur, &BEARER_RE, "Bearer [REDACTED]");
+    apply_re(has_key_prefix, &mut cur, &KEY_RE, "[REDACTED_KEY]");
+    apply_re(has_kv, &mut cur, &HEADER_RE, "${1}${2}[REDACTED]");
+    if has_eq && has_qmark_amp_hash {
+        let mut without_query = String::new();
+        let mut copied_through = 0;
+        for captures in QUERY_RE.captures_iter(&cur) {
+            let parameter = captures.get(0).expect("query match");
+            if parameter.start() < copied_through {
+                continue;
+            }
+            let key = decode_query_key(&captures[1]);
+            if sensitive_key(&key)
+                || [
+                    "code",
+                    "signature",
+                    "sig",
+                    "x-amz-signature",
+                    "x-amz-credential",
+                    "x-amz-security-token",
+                ]
+                .iter()
+                .any(|candidate| key.eq_ignore_ascii_case(candidate))
+            {
+                let value = &cur[parameter.end()..];
+                let len = value
+                    .find(|ch: char| {
+                        ch.is_whitespace() || matches!(ch, '&' | '#' | '"' | '\'' | '<' | '>')
+                    })
+                    .unwrap_or(value.len());
+                if len > 0 {
+                    without_query.push_str(&cur[copied_through..parameter.end()]);
+                    without_query.push_str(REDACTED);
+                    copied_through = parameter.end() + len;
+                }
+            }
+        }
+        if copied_through > 0 {
+            without_query.push_str(&cur[copied_through..]);
+            cur = Cow::Owned(without_query);
+        }
+    }
+    apply_re(
+        has_colon && has_at && cur.contains("://"),
+        &mut cur,
+        &URL_CREDENTIALS_RE,
+        "${1}[REDACTED]@",
+    );
+    apply_re(
+        has_colon && (contains_ascii_icase(&cur, b"cookie") || !cur.is_ascii()),
+        &mut cur,
+        &COOKIE_RE,
+        "${1}[REDACTED]",
+    );
+    apply_re(
+        has_colon && (cur.contains("v1:") || cur.contains("v2:")),
+        &mut cur,
+        &VAULT_RE,
+        REDACTED,
+    );
+    cur.into_owned()
 }
 
 fn decode_query_key(key: &str) -> String {
@@ -1324,5 +1397,87 @@ mod tests {
         REMOVE_LOG_HOOK.with(|hook| hook.set(Some(missing)));
         assert_eq!(logger.try_prune_logs(now).unwrap(), 0);
         assert!(stale.exists());
+    }
+
+    #[test]
+    fn redact_plain_text_handles_unicode_case_folded_cookie() {
+        let input = "Coo\u{212a}ie: session=secret_token_123";
+        assert_eq!(redact_sensitive_text(input), "Coo\u{212a}ie: [REDACTED]");
+    }
+
+    #[test]
+    #[ignore = "benchmark: measures log line redaction throughput vs unguarded regex cascade"]
+    fn bench_redact_log_lines_10k() {
+        use std::time::Instant;
+        fn redact_plain_unguarded(input: &str) -> String {
+            let a = AUTH_SCHEME_RE.replace_all(input, "${1}[REDACTED]");
+            let b = BEARER_RE.replace_all(&a, "Bearer [REDACTED]");
+            let c = KEY_RE.replace_all(&b, "[REDACTED_KEY]");
+            let d = HEADER_RE.replace_all(&c, "${1}${2}[REDACTED]");
+            let mut e = String::new();
+            let mut copied = 0;
+            for cap in QUERY_RE.captures_iter(&d) {
+                let p = cap.get(0).expect("query match");
+                if p.start() < copied {
+                    continue;
+                }
+                let key = decode_query_key(&cap[1]);
+                if sensitive_key(&key)
+                    || [
+                        "code",
+                        "signature",
+                        "sig",
+                        "x-amz-signature",
+                        "x-amz-credential",
+                        "x-amz-security-token",
+                    ]
+                    .iter()
+                    .any(|cand| key.eq_ignore_ascii_case(cand))
+                {
+                    let val = &d[p.end()..];
+                    let len = val
+                        .find(|ch: char| {
+                            ch.is_whitespace() || matches!(ch, '&' | '#' | '"' | '\'' | '<' | '>')
+                        })
+                        .unwrap_or(val.len());
+                    if len > 0 {
+                        e.push_str(&d[copied..p.end()]);
+                        e.push_str(REDACTED);
+                        copied = p.end() + len;
+                    }
+                }
+            }
+            e.push_str(&d[copied..]);
+            let f = URL_CREDENTIALS_RE.replace_all(&e, "${1}[REDACTED]@");
+            let g = COOKIE_RE.replace_all(&f, "${1}[REDACTED]");
+            VAULT_RE.replace_all(&g, REDACTED).into_owned()
+        }
+
+        let lines: Vec<String> = (0..10_000)
+            .map(|i| match i % 20 {
+                0 => format!("GET https://api.example.com/v1?api_key=secret_{i}&ok=1"),
+                1 => format!("Authorization: Bearer tok_{i}_abcdefghijkl"),
+                2 => format!("Track {i}: loaded /music/Artist/Album/track_{i:04}.flac in 1.2ms"),
+                _ => format!("Playback frame {i} rendered cleanly at 48000Hz stereo"),
+            })
+            .collect();
+        let corpus = lines.join("\n");
+        let t0 = Instant::now();
+        let expected: String = lines
+            .iter()
+            .map(|l| redact_plain_unguarded(l))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let ref_us = t0.elapsed().as_micros();
+
+        let t1 = Instant::now();
+        let out = redact_log_lines(&corpus);
+        let fast_us = t1.elapsed().as_micros();
+        assert_eq!(out, expected);
+        println!(
+            "\n=== RV-SECRETS REDACT BENCHMARK ===\n\
+             redact_10k_lines_ref_us={ref_us} fast_us={fast_us} speedup={:.2}x",
+            ref_us as f64 / fast_us.max(1) as f64
+        );
     }
 }

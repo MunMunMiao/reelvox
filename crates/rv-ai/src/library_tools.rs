@@ -76,14 +76,7 @@ pub struct LibraryToolsDeps {
     pub on_edit: Arc<dyn Fn(EditReceipt) + Send + Sync>,
 }
 
-impl std::fmt::Debug for LibraryToolsDeps {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("LibraryToolsDeps")
-            .field("default_worklist_id", &self.default_worklist_id)
-            .finish_non_exhaustive()
-    }
-}
+crate::impl_debug_non_exhaustive!(LibraryToolsDeps, default_worklist_id);
 
 pub fn create_library_tools(deps: LibraryToolsDeps) -> Vec<DynamicTool> {
     build_library_tools(deps, false)
@@ -810,60 +803,50 @@ fn opt_i64_json(value: Option<i64>) -> Value {
     }
 }
 
+macro_rules! project_fields {
+    ($map:expr, $proj:expr; $($key:literal => $val:expr),* $(,)?) => {
+        $(maybe_insert($map, $proj, $key, || $val);)*
+    };
+}
+
 fn push_track_row_projected(
     row: TrackRow,
     projection: Option<&HashSet<String>>,
     map: &mut Map<String, Value>,
 ) {
-    maybe_insert(map, projection, "addedAt", || Value::String(row.added_at));
-    maybe_insert(map, projection, "album", || opt_str_json(row.album));
-    maybe_insert(map, projection, "albumArtist", || {
-        opt_str_json(row.album_artist)
-    });
-    maybe_insert(map, projection, "artist", || opt_str_json(row.artist));
-    maybe_insert(map, projection, "bitDepth", || opt_i64_json(row.bit_depth));
-    maybe_insert(map, projection, "bitrate", || opt_i64_json(row.bitrate));
-    maybe_insert(map, projection, "channels", || opt_i64_json(row.channels));
-    maybe_insert(map, projection, "codec", || Value::String(row.codec));
-    maybe_insert(map, projection, "container", || {
-        Value::String(row.container)
-    });
-    maybe_insert(map, projection, "coverHash", || {
-        opt_str_json(row.cover_hash)
-    });
-    maybe_insert(map, projection, "cueEndMs", || opt_i64_json(row.cue_end_ms));
-    maybe_insert(map, projection, "cuePath", || opt_str_json(row.cue_path));
-    maybe_insert(map, projection, "cueStartMs", || {
-        opt_i64_json(row.cue_start_ms)
-    });
-    maybe_insert(map, projection, "cueTrackNo", || {
-        opt_i64_json(row.cue_track_no)
-    });
-    maybe_insert(map, projection, "discNo", || opt_i64_json(row.disc_no));
-    maybe_insert(map, projection, "discTotal", || {
-        opt_i64_json(row.disc_total)
-    });
-    maybe_insert(map, projection, "durationMs", || {
-        Value::from(row.duration_ms)
-    });
-    maybe_insert(map, projection, "genre", || opt_str_json(row.genre));
-    maybe_insert(map, projection, "hasCover", || Value::Bool(row.has_cover));
-    maybe_insert(map, projection, "id", || Value::from(row.id));
-    maybe_insert(map, projection, "missing", || Value::Bool(row.missing));
-    maybe_insert(map, projection, "mtime", || Value::from(row.mtime));
-    maybe_insert(map, projection, "path", || Value::String(row.path));
-    maybe_insert(map, projection, "sampleRate", || {
-        opt_i64_json(row.sample_rate)
-    });
-    maybe_insert(map, projection, "scanError", || Value::Bool(row.scan_error));
-    maybe_insert(map, projection, "sizeBytes", || Value::from(row.size_bytes));
-    maybe_insert(map, projection, "title", || opt_str_json(row.title));
-    maybe_insert(map, projection, "trackNo", || opt_i64_json(row.track_no));
-    maybe_insert(map, projection, "trackTotal", || {
-        opt_i64_json(row.track_total)
-    });
-    maybe_insert(map, projection, "writable", || Value::Bool(row.writable));
-    maybe_insert(map, projection, "year", || opt_i64_json(row.year));
+    project_fields!(map, projection;
+        "addedAt" => Value::String(row.added_at),
+        "album" => opt_str_json(row.album),
+        "albumArtist" => opt_str_json(row.album_artist),
+        "artist" => opt_str_json(row.artist),
+        "bitDepth" => opt_i64_json(row.bit_depth),
+        "bitrate" => opt_i64_json(row.bitrate),
+        "channels" => opt_i64_json(row.channels),
+        "codec" => Value::String(row.codec),
+        "container" => Value::String(row.container),
+        "coverHash" => opt_str_json(row.cover_hash),
+        "cueEndMs" => opt_i64_json(row.cue_end_ms),
+        "cuePath" => opt_str_json(row.cue_path),
+        "cueStartMs" => opt_i64_json(row.cue_start_ms),
+        "cueTrackNo" => opt_i64_json(row.cue_track_no),
+        "discNo" => opt_i64_json(row.disc_no),
+        "discTotal" => opt_i64_json(row.disc_total),
+        "durationMs" => Value::from(row.duration_ms),
+        "genre" => opt_str_json(row.genre),
+        "hasCover" => Value::Bool(row.has_cover),
+        "id" => Value::from(row.id),
+        "missing" => Value::Bool(row.missing),
+        "mtime" => Value::from(row.mtime),
+        "path" => Value::String(row.path),
+        "sampleRate" => opt_i64_json(row.sample_rate),
+        "scanError" => Value::Bool(row.scan_error),
+        "sizeBytes" => Value::from(row.size_bytes),
+        "title" => opt_str_json(row.title),
+        "trackNo" => opt_i64_json(row.track_no),
+        "trackTotal" => opt_i64_json(row.track_total),
+        "writable" => Value::Bool(row.writable),
+        "year" => opt_i64_json(row.year),
+    );
 }
 
 fn track_row_into_projected_value(row: TrackRow, projection: Option<&HashSet<String>>) -> Value {
@@ -878,40 +861,23 @@ fn track_detail_into_projected_value(
 ) -> Value {
     let mut map = Map::new();
     push_track_row_projected(detail.row, projection, &mut map);
-    maybe_insert(&mut map, projection, "albumId", || {
-        opt_str_json(detail.album_id)
-    });
-    maybe_insert(&mut map, projection, "albumKey", || {
-        opt_str_json(detail.album_key)
-    });
-    maybe_insert(&mut map, projection, "artistId", || {
-        opt_str_json(detail.artist_id)
-    });
-    maybe_insert(&mut map, projection, "artistKey", || {
-        opt_str_json(detail.artist_key)
-    });
-    maybe_insert(&mut map, projection, "comment", || {
-        opt_str_json(detail.comment)
-    });
-    maybe_insert(&mut map, projection, "scanErrorMessage", || {
-        opt_str_json(detail.scan_error_message)
-    });
-    maybe_insert(&mut map, projection, "tags", || {
-        let mut tags_map = Map::new();
-        for (key, vals) in detail.tags {
-            tags_map.insert(
-                key,
-                Value::Array(vals.into_iter().map(Value::String).collect()),
-            );
-        }
-        Value::Object(tags_map)
-    });
-    maybe_insert(&mut map, projection, "trackKey", || {
-        Value::String(detail.track_key)
-    });
-    maybe_insert(&mut map, projection, "updatedAt", || {
-        Value::String(detail.updated_at)
-    });
+    project_fields!(&mut map, projection;
+        "albumId" => opt_str_json(detail.album_id),
+        "albumKey" => opt_str_json(detail.album_key),
+        "artistId" => opt_str_json(detail.artist_id),
+        "artistKey" => opt_str_json(detail.artist_key),
+        "comment" => opt_str_json(detail.comment),
+        "scanErrorMessage" => opt_str_json(detail.scan_error_message),
+        "tags" => Value::Object(
+            detail
+                .tags
+                .into_iter()
+                .map(|(k, vals)| (k, Value::Array(vals.into_iter().map(Value::String).collect())))
+                .collect(),
+        ),
+        "trackKey" => Value::String(detail.track_key),
+        "updatedAt" => Value::String(detail.updated_at),
+    );
     Value::Object(map)
 }
 
@@ -1037,8 +1003,12 @@ fn cap_track_details(
         let mut value = track_detail_into_projected_value(detail, projection);
         let sep = usize::from(!out.is_empty());
         let mut item_bytes = serialized_json_bytes(&value) + sep;
-        if !out.is_empty() && used_bytes + item_bytes > row_budget {
-            // Strip raw tags map on trailing items first before dropping tracks.
+        let limit = if out.is_empty() {
+            MAX_TOOL_PAYLOAD_BYTES
+        } else {
+            row_budget
+        };
+        if used_bytes + item_bytes > limit {
             if let Some(obj) = value.as_object_mut()
                 && obj.contains_key("tags")
             {
@@ -1046,19 +1016,11 @@ fn cap_track_details(
                 obj.insert("tagsOmittedForContextBudget".to_owned(), json!(true));
                 item_bytes = serialized_json_bytes(&value) + sep;
             }
-            if used_bytes + item_bytes > row_budget {
+            if !out.is_empty() && used_bytes + item_bytes > row_budget {
                 capped = true;
                 omitted_ids.push(track_id);
                 continue;
             }
-        } else if out.is_empty()
-            && used_bytes + item_bytes > MAX_TOOL_PAYLOAD_BYTES
-            && let Some(obj) = value.as_object_mut()
-            && obj.contains_key("tags")
-        {
-            obj.insert("tags".to_owned(), json!({}));
-            obj.insert("tagsOmittedForContextBudget".to_owned(), json!(true));
-            item_bytes = serialized_json_bytes(&value) + sep;
         }
         used_bytes += item_bytes;
         out.push(value);
@@ -1316,6 +1278,12 @@ fn finish_library_query(
     Ok(query)
 }
 
+fn parse_query_error(error: serde_json::Error) -> ToolExecutionError {
+    ToolExecutionError::invalid_args(format!(
+        "Invalid search_tracks query ({error}); valid views=[\"all\",\"needs_attention\",\"recently_added\",\"missing\"], sort.dir=[\"asc\",\"desc\"]"
+    ))
+}
+
 pub fn to_library_query(
     raw: &Value,
     worklist_override: Option<i64>,
@@ -1329,12 +1297,10 @@ pub fn to_library_query(
                 || f.get("maxYear").is_some_and(Value::is_f64)
         });
     if !needs_norm {
-        let query = LibraryQuery::deserialize(raw).map_err(|error| {
-            ToolExecutionError::invalid_args(format!(
-                "Invalid search_tracks query ({error}); valid views=[\"all\",\"needs_attention\",\"recently_added\",\"missing\"], sort.dir=[\"asc\",\"desc\"]"
-            ))
-        })?;
-        return finish_library_query(query, worklist_override);
+        return finish_library_query(
+            LibraryQuery::deserialize(raw).map_err(parse_query_error)?,
+            worklist_override,
+        );
     }
     to_library_query_owned(raw.clone(), worklist_override)
 }
@@ -1343,8 +1309,7 @@ fn to_library_query_owned(
     mut raw: Value,
     worklist_override: Option<i64>,
 ) -> Result<LibraryQuery, ToolExecutionError> {
-    let worklist = validate_library_query_shape(&raw)?;
-    if let Some(worklist) = worklist {
+    if let Some(worklist) = validate_library_query_shape(&raw)? {
         raw["worklistId"] = json!(worklist);
     }
     for field in ["limit", "offset"] {
@@ -1355,12 +1320,10 @@ fn to_library_query_owned(
             normalize_integer_field(filters, field)?;
         }
     }
-    let query: LibraryQuery = serde_json::from_value(raw).map_err(|error| {
-        ToolExecutionError::invalid_args(format!(
-            "Invalid search_tracks query ({error}); valid views=[\"all\",\"needs_attention\",\"recently_added\",\"missing\"], sort.dir=[\"asc\",\"desc\"]"
-        ))
-    })?;
-    finish_library_query(query, worklist_override)
+    finish_library_query(
+        serde_json::from_value(raw).map_err(parse_query_error)?,
+        worklist_override,
+    )
 }
 
 const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
@@ -1562,88 +1525,51 @@ fn string_enum(values: &[&str]) -> Value {
     json!({ "type": "string", "enum": values })
 }
 
-fn field_action_schema() -> &'static Value {
-    static SCHEMA: OnceLock<Value> = OnceLock::new();
-    SCHEMA.get_or_init(|| {
-        json!({
-            "oneOf": [
-                {
-                    "type": "object",
-                    "properties": { "kind": { "const": "keep" } },
-                    "required": ["kind"],
-                    "additionalProperties": false
-                },
-                {
-                    "type": "object",
-                    "properties": { "kind": { "const": "clear" } },
-                    "required": ["kind"],
-                    "additionalProperties": false
-                },
-                {
-                    "type": "object",
-                    "properties": {
-                        "kind": { "const": "set" },
-                        "values": { "type": "array", "items": { "type": "string" } }
-                    },
-                    "required": ["kind", "values"],
-                    "additionalProperties": false
-                }
-            ]
-        })
-    })
+fn kind_obj(kind: &str, extra_prop: Option<(&str, Value)>) -> Value {
+    let mut props = Map::new();
+    props.insert("kind".into(), json!({ "const": kind }));
+    let mut required = vec![json!("kind")];
+    if let Some((key, schema)) = extra_prop {
+        props.insert(key.into(), schema);
+        required.push(json!(key));
+    }
+    json!({ "type": "object", "properties": props, "required": required, "additionalProperties": false })
 }
 
-fn cover_edit_schema() -> &'static Value {
-    static SCHEMA: OnceLock<Value> = OnceLock::new();
-    SCHEMA.get_or_init(|| {
-        let mut schema = rpc_cover_edit_schema();
-        schema["oneOf"][2]["properties"]["mime"] = json!({"type":"string"});
-        schema
-    })
+macro_rules! cached_schema {
+    ($name:ident, $init:expr) => {
+        fn $name() -> &'static Value {
+            static SCHEMA: OnceLock<Value> = OnceLock::new();
+            SCHEMA.get_or_init(|| $init)
+        }
+    };
 }
+
+cached_schema!(
+    field_action_schema,
+    json!({
+        "oneOf": [
+            kind_obj("keep", None),
+            kind_obj("clear", None),
+            kind_obj("set", Some(("values", json!({ "type": "array", "items": { "type": "string" } })))),
+        ]
+    })
+);
+
+cached_schema!(cover_edit_schema, {
+    let mut schema = rpc_cover_edit_schema();
+    schema["oneOf"][2]["properties"]["mime"] = json!({"type":"string"});
+    schema
+});
 
 fn rpc_cover_edit_schema() -> Value {
     json!({
         "oneOf": [
-            {
-                "type": "object",
-                "properties": { "kind": { "const": "keep" } },
-                "required": ["kind"],
-                "additionalProperties": false
-            },
-            {
-                "type": "object",
-                "properties": { "kind": { "const": "clear" } },
-                "required": ["kind"],
-                "additionalProperties": false
-            },
-            {
-                "type": "object",
-                "properties": {
-                    "kind": { "const": "set_base64" },
-                    "base64": { "type": "string", "minLength": 1 }
-                },
-                "required": ["kind", "base64"],
-                "additionalProperties": false
-            },
-            {
-                "type": "object",
-                "properties": {
-                    "kind": { "const": "set_file" },
-                    "path": { "type": "string", "minLength": 1 }
-                },
-                "required": ["kind", "path"],
-                "additionalProperties": false
-            },
-            {
-                "type": "object",
-                "properties": {
-                    "kind": { "const": "copy_from_track" },
-                    "sourceTrackId": { "type": "integer", "exclusiveMinimum": 0 }
-                },
-                "required": ["kind", "sourceTrackId"],
-                "additionalProperties": false
-            }
+            kind_obj("keep", None),
+            kind_obj("clear", None),
+            kind_obj("set_base64", Some(("base64", json!({ "type": "string", "minLength": 1 })))),
+            kind_obj("set_file", Some(("path", json!({ "type": "string", "minLength": 1 })))),
+            kind_obj("copy_from_track", Some(("sourceTrackId", json!({ "type": "integer", "exclusiveMinimum": 0 })))),
         ]
     })
 }
@@ -1676,57 +1602,39 @@ fn filters_schema() -> Value {
             "maxBitrate": { "type": "number", "minimum": 0 },
             "minYear": { "type": "integer" },
             "maxYear": { "type": "integer" },
-            "missingFields": {
-                "type": "array",
-                "items": string_enum(&[
-                    "title", "artist", "album", "album_artist", "genre", "year", "track_no", "cover",
-                ])
-            },
+            "missingFields": { "type": "array", "items": string_enum(&["title", "artist", "album", "album_artist", "genre", "year", "track_no", "cover"]) },
             "missingTags": { "type": "array", "items": { "type": "string" } },
-            "attention": {
-                "type": "array",
-                "items": string_enum(&[
-                    "missing_file", "unreadable", "no_cover", "no_title", "no_artist", "no_album",
-                ])
-            }
+            "attention": { "type": "array", "items": string_enum(&["missing_file", "unreadable", "no_cover", "no_title", "no_artist", "no_album"]) }
         },
         "additionalProperties": false
     })
 }
 
-fn library_query_schema() -> &'static Value {
-    static SCHEMA: OnceLock<Value> = OnceLock::new();
-    SCHEMA.get_or_init(|| {
-        json!({
-            "type": "object",
-            "properties": {
-                "worklistId": { "type": "integer", "exclusiveMinimum": 0 },
-                "text": { "type": "string" },
-                "searchFields": {
-                    "type": "array",
-                    "items": string_enum(&["title", "artist", "album", "album_artist", "genre", "path"])
-                },
-                "view": string_enum(&["all", "needs_attention", "recently_added", "missing"]),
-                "sort": sort_schema(),
-                "thenBy": { "type": "array", "maxItems": 3, "items": sort_schema() },
-                "filters": filters_schema(),
-                "fields": { "type": "array", "items": { "type": "string", "minLength": 1 } },
-                "offset": { "type": "integer", "minimum": 0 },
-                "limit": { "type": "integer", "minimum": 1, "maximum": 500 }
-            },
-            "additionalProperties": false
-        })
+cached_schema!(
+    library_query_schema,
+    json!({
+        "type": "object",
+        "properties": {
+            "worklistId": { "type": "integer", "exclusiveMinimum": 0 },
+            "text": { "type": "string" },
+            "searchFields": { "type": "array", "items": string_enum(&["title", "artist", "album", "album_artist", "genre", "path"]) },
+            "view": string_enum(&["all", "needs_attention", "recently_added", "missing"]),
+            "sort": sort_schema(),
+            "thenBy": { "type": "array", "maxItems": 3, "items": sort_schema() },
+            "filters": filters_schema(),
+            "fields": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+            "offset": { "type": "integer", "minimum": 0 },
+            "limit": { "type": "integer", "minimum": 1, "maximum": 500 }
+        },
+        "additionalProperties": false
     })
-}
+);
 
-fn update_tags_schema() -> &'static Value {
-    static SCHEMA: OnceLock<Value> = OnceLock::new();
-    SCHEMA.get_or_init(|| {
-        let mut schema = tag_write_schema(cover_edit_schema().clone());
-        schema["properties"]["worklistId"] = json!({"type":"integer","exclusiveMinimum":0});
-        schema
-    })
-}
+cached_schema!(update_tags_schema, {
+    let mut schema = tag_write_schema(cover_edit_schema().clone());
+    schema["properties"]["worklistId"] = json!({"type":"integer","exclusiveMinimum":0});
+    schema
+});
 
 fn tag_write_schema(cover_schema: Value) -> Value {
     json!({
@@ -1734,16 +1642,12 @@ fn tag_write_schema(cover_schema: Value) -> Value {
         "properties": {
             "summary": { "type": "string", "minLength": 1 },
             "edits": {
-                "type": "array",
-                "minItems": 1,
+                "type": "array", "minItems": 1,
                 "items": {
                     "type": "object",
                     "properties": {
                         "trackId": { "type": "integer", "exclusiveMinimum": 0 },
-                        "fields": {
-                            "type": "object",
-                            "additionalProperties": field_action_schema()
-                        },
+                        "fields": { "type": "object", "additionalProperties": field_action_schema() },
                         "cover": cover_schema
                     },
                     "required": ["trackId", "fields"],
@@ -1761,11 +1665,7 @@ fn set_cover_schema(cover_schema: Value) -> Value {
         "type": "object",
         "properties": {
             "summary": { "type": "string", "minLength": 1 },
-            "trackIds": {
-                "type": "array",
-                "minItems": 1,
-                "items": { "type": "integer", "exclusiveMinimum": 0 }
-            },
+            "trackIds": { "type": "array", "minItems": 1, "items": { "type": "integer", "exclusiveMinimum": 0 } },
             "cover": cover_schema
         },
         "required": ["summary", "trackIds", "cover"],

@@ -47,6 +47,10 @@ use super::provider_helpers::{
     format_provider_error, key_badge_key, kind_label, model_count_label, model_suggestions,
     pick_api_dialect, reasoning_preview, supports_api_dialect, validate_base_url_input,
 };
+use crate::settings::{
+    clear_masked_input, debug_non_exhaustive, err_banner, input_field, input_text,
+    master_detail_workbench, set_input_text, sync_input_placeholders,
+};
 use rv_plugin_api::settings::{
     EntityRow, entity_id_suffix, retry_banner, segmented_tabs_control, settings_empty_state,
     settings_entity_row, settings_loading_row,
@@ -105,13 +109,7 @@ enum ProviderProbe {
     FetchModels,
 }
 
-impl std::fmt::Debug for ProviderPane {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("ProviderPane")
-            .finish_non_exhaustive()
-    }
-}
+debug_non_exhaustive!(ProviderPane);
 
 impl ProviderPane {
     pub(super) fn new(
@@ -119,13 +117,6 @@ impl ProviderPane {
         window: &mut Window,
         cx: &mut Context<ProvidersPage>,
     ) -> Self {
-        let field = |placeholder, masked, window: &mut Window, cx: &mut Context<ProvidersPage>| {
-            cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder(placeholder)
-                    .masked(masked)
-            })
-        };
         let kind = ProviderKind::Openai;
         let text = |key| t(locale, key);
         Self {
@@ -154,16 +145,16 @@ impl ProviderPane {
             discovered: Vec::new(),
             fetched_empty: false,
             edit_visible: Vec::new(),
-            add_name: field(text("providers.form.name.placeholder"), false, window, cx),
-            add_url: field(base_url_placeholder(kind, locale), false, window, cx),
-            add_model: field(text("providers.form.model.placeholder"), false, window, cx),
-            add_key: field(text("providers.form.key.placeholderAdd"), true, window, cx),
-            edit_name: field(text("providers.form.name.placeholder"), false, window, cx),
-            edit_url: field(base_url_placeholder(kind, locale), false, window, cx),
-            edit_model: field(text("providers.form.model.placeholder"), false, window, cx),
-            custom_model: field(text("providers.models.addPlaceholder"), false, window, cx),
-            key: field(text("providers.form.key.placeholderEdit"), true, window, cx),
-            model_filter: field(text("providers.models.sectionTitle"), false, window, cx),
+            add_name: input_field(text("providers.form.name.placeholder"), false, window, cx),
+            add_url: input_field(base_url_placeholder(kind, locale), false, window, cx),
+            add_model: input_field(text("providers.form.model.placeholder"), false, window, cx),
+            add_key: input_field(text("providers.form.key.placeholderAdd"), true, window, cx),
+            edit_name: input_field(text("providers.form.name.placeholder"), false, window, cx),
+            edit_url: input_field(base_url_placeholder(kind, locale), false, window, cx),
+            edit_model: input_field(text("providers.form.model.placeholder"), false, window, cx),
+            custom_model: input_field(text("providers.models.addPlaceholder"), false, window, cx),
+            key: input_field(text("providers.form.key.placeholderEdit"), true, window, cx),
+            model_filter: input_field(text("providers.models.sectionTitle"), false, window, cx),
             placeholders_for: (locale, kind),
         }
     }
@@ -214,29 +205,23 @@ impl ProviderPane {
         self.placeholders_for = (locale, self.kind);
         let endpoint = base_url_placeholder(self.kind, locale);
         let text = |key| t(locale, key);
-        for (input, prompt) in [
-            (&self.add_name, text("providers.form.name.placeholder")),
-            (&self.add_url, endpoint),
-            (&self.add_model, text("providers.form.model.placeholder")),
-            (&self.add_key, text("providers.form.key.placeholderAdd")),
-            (&self.edit_name, text("providers.form.name.placeholder")),
-            (&self.edit_url, endpoint),
-            (&self.edit_model, text("providers.form.model.placeholder")),
-            (&self.custom_model, text("providers.models.addPlaceholder")),
-            (&self.key, text("providers.form.key.placeholderEdit")),
-            (&self.model_filter, text("providers.models.sectionTitle")),
-        ] {
-            input.update(cx, |state, cx| state.set_placeholder(prompt, window, cx));
-        }
+        sync_input_placeholders(
+            [
+                (&self.add_name, text("providers.form.name.placeholder")),
+                (&self.add_url, endpoint),
+                (&self.add_model, text("providers.form.model.placeholder")),
+                (&self.add_key, text("providers.form.key.placeholderAdd")),
+                (&self.edit_name, text("providers.form.name.placeholder")),
+                (&self.edit_url, endpoint),
+                (&self.edit_model, text("providers.form.model.placeholder")),
+                (&self.custom_model, text("providers.models.addPlaceholder")),
+                (&self.key, text("providers.form.key.placeholderEdit")),
+                (&self.model_filter, text("providers.models.sectionTitle")),
+            ],
+            window,
+            cx,
+        );
     }
-}
-
-fn text_of(input: &Entity<InputState>, cx: &App) -> String {
-    input.read(cx).value().to_string()
-}
-
-fn set_text(input: &Entity<InputState>, value: &str, window: &mut Window, cx: &mut App) {
-    input.update(cx, |input, cx| input.set_value(value, window, cx));
 }
 
 fn provider_error(view: &ProvidersPage, error: &RpcErrorPayload, cx: &App) -> String {
@@ -291,15 +276,16 @@ pub(super) fn begin_add(
     view.providers.dialect = ApiDialect::ChatCompletions;
     view.providers.allow_insecure = false;
     view.providers.make_default = false;
-    set_text(&view.providers.add_name, "", window, cx);
-    set_text(&view.providers.add_url, "", window, cx);
-    set_text(&view.providers.add_model, "", window, cx);
-    set_text(&view.providers.model_filter, "", window, cx);
+    for input in [
+        &view.providers.add_name,
+        &view.providers.add_url,
+        &view.providers.add_model,
+        &view.providers.model_filter,
+    ] {
+        set_input_text(input, "", window, cx);
+    }
     for input in [&view.providers.add_key, &view.providers.key] {
-        input.update(cx, |input, cx| {
-            input.set_value("", window, cx);
-            input.set_masked(true, window, cx);
-        });
+        clear_masked_input(input, window, cx);
     }
 }
 
@@ -311,10 +297,10 @@ pub(super) fn apply_preset(
 ) {
     begin_add(view, window, cx);
     view.providers.kind = preset.kind;
-    set_text(&view.providers.add_name, preset.name, window, cx);
-    set_text(&view.providers.add_url, preset.base_url, window, cx);
-    set_text(&view.providers.add_model, preset.default_model, window, cx);
-    set_text(&view.providers.add_key, "", window, cx);
+    set_input_text(&view.providers.add_name, preset.name, window, cx);
+    set_input_text(&view.providers.add_url, preset.base_url, window, cx);
+    set_input_text(&view.providers.add_model, preset.default_model, window, cx);
+    set_input_text(&view.providers.add_key, "", window, cx);
 }
 
 fn select_provider(
@@ -327,12 +313,9 @@ fn select_provider(
     let changed = view.providers.selected != Some(id);
     if changed || view.providers.adding {
         view.providers.reset_view();
-        set_text(&view.providers.model_filter, "", window, cx);
-        set_text(&view.providers.add_key, "", window, cx);
-        view.providers.key.update(cx, |input, cx| {
-            input.set_value("", window, cx);
-            input.set_masked(true, window, cx);
-        });
+        set_input_text(&view.providers.model_filter, "", window, cx);
+        set_input_text(&view.providers.add_key, "", window, cx);
+        clear_masked_input(&view.providers.key, window, cx);
     }
     view.providers.adding = false;
     view.providers.editing = false;
@@ -359,19 +342,17 @@ pub(super) fn render(
     let locale = state.services().locale(cx);
     let text = move |key: &str| rv_i18n::t(locale, key).to_owned();
     let detail = view.providers.adding || view.providers.selected.is_some();
-    div()
-        .id("providers-workbench")
-        .flex_row_dir(cx)
-        .flex_1()
-        .min_h(px(0.))
-        .when(!narrow || !detail, |body| {
-            body.child(list_pane(view, &theme, &text, cx, narrow || !detail))
-        })
-        .when(detail, |body| {
-            body.child(detail_pane(view, &theme, &text, &state, cx))
-        })
-        .test_support()
-        .into_any_element()
+    let list_el =
+        (!narrow || !detail).then(|| list_pane(view, &theme, &text, cx, narrow || !detail));
+    let detail_el = detail.then(|| detail_pane(view, &theme, &text, &state, cx));
+    master_detail_workbench(
+        "providers-workbench",
+        narrow,
+        detail,
+        |_| list_el.expect("list pane"),
+        || detail_el.expect("detail pane"),
+        cx,
+    )
 }
 
 fn list_pane(
@@ -720,7 +701,7 @@ fn suggestion_chips(
             .size(MonoButtonSize::Xs)
             .build(theme, cx)
             .on_click(cx.listener(move |view, _event, window, cx| {
-                set_text(&target, &model, window, cx);
+                set_input_text(&target, &model, window, cx);
                 if view.providers.adding {
                     view.providers.add_errors[2] = None;
                 }
@@ -875,16 +856,11 @@ fn add_form(
                     cx.notify();
                 })),
         )
-        .children(error.as_ref().map(|error| {
-            AlertBanner::new(
-                "provider-add-error",
-                AlertTone::Err,
-                error.clone(),
-                "",
-                *theme,
-            )
-            .compact()
-        }))
+        .children(
+            error
+                .as_ref()
+                .map(|error| err_banner("provider-add-error", error.clone(), theme)),
+        )
         .child(
             div()
                 .flex_row_dir(cx)
@@ -912,10 +888,7 @@ fn add_form(
                         .on_click(cx.listener(|this, _event, window, cx| {
                             this.providers.adding = false;
                             this.providers.reset_view();
-                            set_text(&this.providers.add_key, "", window, cx);
-                            this.providers
-                                .add_key
-                                .update(cx, |input, cx| input.set_masked(true, window, cx));
+                            clear_masked_input(&this.providers.add_key, window, cx);
                             this.navigation.focus.focus(window, cx);
                             cx.notify();
                         })),
@@ -938,7 +911,7 @@ fn field_error(id: &'static str, error: &Option<String>, theme: &MonoTheme) -> O
 }
 
 pub(super) fn validate_add_url(view: &mut ProvidersPage, cx: &Context<ProvidersPage>) {
-    let raw = text_of(&view.providers.add_url, cx);
+    let raw = input_text(&view.providers.add_url, cx);
     view.providers.add_errors[1] = validate_base_url_input(
         view.providers.kind,
         &raw,

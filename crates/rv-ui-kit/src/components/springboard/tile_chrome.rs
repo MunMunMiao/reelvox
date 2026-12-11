@@ -88,6 +88,62 @@ fn render_body(view: Option<AnyView>, theme: &MonoTheme) -> AnyElement {
     }
 }
 
+fn attach_item_drag<E: InteractiveElement>(el: E, ctx: &TileChromeCtx<'_>, item_id: &str) -> E {
+    let state_drag = ctx.state.clone();
+    let drag_item = item_id.to_owned();
+    el.on_mouse_down(MouseButton::Left, move |ev, _, cx| {
+        cx.stop_propagation();
+        state_drag.update(cx, |state, cx| {
+            state.start_item_drag(&drag_item, ev.position, cx);
+        });
+    })
+    .on_mouse_up(MouseButton::Left, finish_handler(ctx.state, ctx.on_event))
+}
+
+fn edit_shield(
+    ctx: &TileChromeCtx<'_>,
+    shield_id: SharedString,
+    item_id: &str,
+) -> gpui_kit::base::ObservedElement<gpui_kit::Stateful<gpui_kit::Div>> {
+    attach_item_drag(
+        div()
+            .id(shield_id)
+            .test_support()
+            .absolute()
+            .inset_0()
+            .bg(ctx.theme.bg_canvas.opacity(EDIT_SHIELD_TINT))
+            .occlude()
+            .cursor_grab(),
+        ctx,
+        item_id,
+    )
+}
+
+fn span_badge(ctx: &TileChromeCtx<'_>, id: &str) -> AnyElement {
+    StatusBadge::new(
+        SharedString::from(format!("canvas-span-{id}")),
+        span_label(ctx.item),
+        BadgeVariant::Neutral,
+        *ctx.theme,
+    )
+    .into_any_element()
+}
+
+fn edit_icon_button(
+    id: SharedString,
+    icon: IconName,
+    label: SharedString,
+    theme: &MonoTheme,
+    on_press: impl Fn(&mut Window, &mut App) + 'static,
+) -> gpui_kit::base::Button {
+    MonoButton::icon_only(id, icon, label)
+        .variant(MonoButtonVariant::Ghost)
+        .size(MonoButtonSize::Xs)
+        .on_press(on_press)
+        .build_base(theme)
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+}
+
 /// Renders the body plus (in Edit Mode) the unified grab overlay and arrange pills.
 pub(crate) fn render_tile_contents(ctx: &TileChromeCtx<'_>, cx: &App) -> AnyElement {
     let body = render_body(ctx.body_view.clone(), ctx.theme);
@@ -107,72 +163,44 @@ pub(crate) fn render_tile_contents(ctx: &TileChromeCtx<'_>, cx: &App) -> AnyElem
     let drag_label = (ctx.copy.block_drag)(title.as_ref());
     let remove_label = (ctx.copy.block_remove)(title.as_ref());
 
-    let state_drag = ctx.state.clone();
-    let drag_item = id.clone();
     let remove_tab = tab_id.clone();
     let on_event = ctx.on_event.clone();
 
     let rtl = LayoutDirection::global(cx).is_rtl();
-    let actions = {
-        let base = div()
-            .id(SharedString::from(format!("canvas-edit-actions-{id}")))
-            .absolute()
-            .top(metrics::SPACE_6);
-        let positioned = if rtl {
-            base.left(metrics::SPACE_6)
-        } else {
-            base.right(metrics::SPACE_6)
-        };
-        positioned
-            .flex_row_dir(cx)
-            .items_center()
-            .gap_1()
-            .child(
-                StatusBadge::new(
-                    SharedString::from(format!("canvas-span-{id}")),
-                    span_label(ctx.item),
-                    BadgeVariant::Neutral,
-                    *ctx.theme,
-                )
-                .into_any_element(),
-            )
-            .child(
-                MonoButton::icon_only(
-                    SharedString::from(format!("canvas-remove-{id}")),
-                    IconName::X,
-                    remove_label,
-                )
-                .variant(MonoButtonVariant::Ghost)
-                .size(MonoButtonSize::Xs)
-                .on_press(move |window, cx| {
-                    on_event(
-                        SpringboardEvent::RequestRemoveTab(remove_tab.clone()),
-                        window,
-                        cx,
-                    );
-                })
-                .build_base(ctx.theme)
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
-            )
-    };
-
-    let shield = div()
-        .id(SharedString::from(format!("canvas-body-shield-{id}")))
-        .test_support()
+    let base = div()
+        .id(SharedString::from(format!("canvas-edit-actions-{id}")))
         .absolute()
-        .inset_0()
-        .bg(ctx.theme.bg_canvas.opacity(EDIT_SHIELD_TINT))
-        .occlude()
-        .cursor_grab()
-        .on_mouse_down(MouseButton::Left, move |ev, _, cx| {
-            cx.stop_propagation();
-            state_drag.update(cx, |state, cx| {
-                state.start_item_drag(&drag_item, ev.position, cx);
-            });
-        })
-        .on_mouse_up(MouseButton::Left, finish_handler(ctx.state, ctx.on_event))
-        .child(floating_title(ctx, id, title.clone(), drag_label, cx))
-        .child(actions);
+        .top(metrics::SPACE_6);
+    let actions = (if rtl {
+        base.left(metrics::SPACE_6)
+    } else {
+        base.right(metrics::SPACE_6)
+    })
+    .flex_row_dir(cx)
+    .items_center()
+    .gap_1()
+    .child(span_badge(ctx, id))
+    .child(edit_icon_button(
+        SharedString::from(format!("canvas-remove-{id}")),
+        IconName::X,
+        remove_label,
+        ctx.theme,
+        move |window, cx| {
+            on_event(
+                SpringboardEvent::RequestRemoveTab(remove_tab.clone()),
+                window,
+                cx,
+            );
+        },
+    ));
+
+    let shield = edit_shield(
+        ctx,
+        SharedString::from(format!("canvas-body-shield-{id}")),
+        id,
+    )
+    .child(floating_title(ctx, id, title.clone(), drag_label, cx))
+    .child(actions);
 
     div()
         .size_full()
@@ -188,8 +216,6 @@ fn floating_title(
     drag_label: SharedString,
     cx: &App,
 ) -> AnyElement {
-    let state_drag = ctx.state.clone();
-    let drag_item = id.to_owned();
     let rtl = LayoutDirection::global(cx).is_rtl();
     let base = div()
         .id(SharedString::from(format!("canvas-drag-{id}")))
@@ -201,37 +227,34 @@ fn floating_title(
     } else {
         base.left(metrics::SPACE_6)
     };
-    positioned
-        .flex_row_dir(cx)
-        .items_center()
-        .gap_1()
-        .px(metrics::SPACE_8)
-        .py(metrics::SPACE_2)
-        .rounded(metrics::RADIUS_FULL)
-        .bg(ctx.theme.bg_elev.opacity(EDIT_PILL_ALPHA))
-        .cursor_grab()
-        .aria_label(drag_label)
-        .on_mouse_down(MouseButton::Left, move |ev, _, cx| {
-            cx.stop_propagation();
-            state_drag.update(cx, |state, cx| {
-                state.start_item_drag(&drag_item, ev.position, cx);
-            });
-        })
-        .on_mouse_up(MouseButton::Left, finish_handler(ctx.state, ctx.on_event))
-        .child(
-            Icon::new(IconName::GripVertical)
-                .size(metrics::ICON_SIZE_SM)
-                .text_color(ctx.theme.fg_3),
-        )
-        .child(
-            div()
-                .max_w(TITLE_PILL_MAX_W)
-                .truncate()
-                .text_size(metrics::FONT_SIZE_XS)
-                .text_color(ctx.theme.fg)
-                .child(title),
-        )
-        .into_any_element()
+    attach_item_drag(
+        positioned
+            .flex_row_dir(cx)
+            .items_center()
+            .gap_1()
+            .px(metrics::SPACE_8)
+            .py(metrics::SPACE_2)
+            .rounded(metrics::RADIUS_FULL)
+            .bg(ctx.theme.bg_elev.opacity(EDIT_PILL_ALPHA))
+            .cursor_grab()
+            .aria_label(drag_label),
+        ctx,
+        id,
+    )
+    .child(
+        Icon::new(IconName::GripVertical)
+            .size(metrics::ICON_SIZE_SM)
+            .text_color(ctx.theme.fg_3),
+    )
+    .child(
+        div()
+            .max_w(TITLE_PILL_MAX_W)
+            .truncate()
+            .text_size(metrics::FONT_SIZE_XS)
+            .text_color(ctx.theme.fg)
+            .child(title),
+    )
+    .into_any_element()
 }
 
 /// Renders a group's constant-height tab strip plus its body and Edit Mode shield.
@@ -285,12 +308,10 @@ pub(crate) fn render_group_contents(
     if ctx.editing {
         let title = tab_title(ctx, active_tab_id);
         let drag_label = (ctx.copy.block_drag)(title.as_ref());
-        let state_drag = ctx.state.clone();
-        let drag_item = id.clone();
         let ungroup_id = id.clone();
         let on_event = ctx.on_event.clone();
         header = header
-            .child(
+            .child(attach_item_drag(
                 div()
                     .id(SharedString::from(format!("canvas-drag-{id}")))
                     .test_support()
@@ -298,46 +319,24 @@ pub(crate) fn render_group_contents(
                     .min_w(GROUP_EMPTY_DRAG_MIN_W)
                     .h_full()
                     .cursor_grab()
-                    .aria_label(drag_label)
-                    .on_mouse_down(MouseButton::Left, move |ev, _, cx| {
-                        cx.stop_propagation();
-                        state_drag.update(cx, |state, cx| {
-                            state.start_item_drag(&drag_item, ev.position, cx);
-                        });
-                    })
-                    .on_mouse_up(MouseButton::Left, finish_handler(ctx.state, ctx.on_event)),
-            )
-            .child(
-                StatusBadge::new(
-                    SharedString::from(format!("canvas-span-{id}")),
-                    span_label(ctx.item),
-                    BadgeVariant::Neutral,
-                    *ctx.theme,
-                )
-                .into_any_element(),
-            )
-            .child(
-                MonoButton::icon_only(
-                    SharedString::from(format!("canvas-ungroup-{id}")),
-                    IconName::Ungroup,
-                    ctx.copy.group_ungroup.clone(),
-                )
-                .variant(MonoButtonVariant::Ghost)
-                .size(MonoButtonSize::Xs)
-                .on_press({
-                    let on_event = on_event.clone();
-                    let group_id = ungroup_id.clone();
-                    move |window, cx| {
-                        on_event(
-                            SpringboardEvent::RequestUngroup(group_id.clone()),
-                            window,
-                            cx,
-                        );
-                    }
-                })
-                .build_base(ctx.theme)
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
-            );
+                    .aria_label(drag_label),
+                ctx,
+                id,
+            ))
+            .child(span_badge(ctx, id))
+            .child(edit_icon_button(
+                SharedString::from(format!("canvas-ungroup-{id}")),
+                IconName::Ungroup,
+                ctx.copy.group_ungroup.clone(),
+                ctx.theme,
+                move |window, cx| {
+                    on_event(
+                        SpringboardEvent::RequestUngroup(ungroup_id.clone()),
+                        window,
+                        cx,
+                    );
+                },
+            ));
     } else {
         header = header.child(div().flex_1());
     }
@@ -351,25 +350,11 @@ pub(crate) fn render_group_contents(
         .overflow_hidden()
         .child(div().size_full().overflow_hidden().child(body));
     if ctx.editing {
-        let state_drag = ctx.state.clone();
-        let drag_item = id.clone();
-        body_layer = body_layer.child(
-            div()
-                .id(SharedString::from(format!("canvas-group-shield-{id}")))
-                .test_support()
-                .absolute()
-                .inset_0()
-                .bg(ctx.theme.bg_canvas.opacity(EDIT_SHIELD_TINT))
-                .occlude()
-                .cursor_grab()
-                .on_mouse_down(MouseButton::Left, move |ev, _, cx| {
-                    cx.stop_propagation();
-                    state_drag.update(cx, |state, cx| {
-                        state.start_item_drag(&drag_item, ev.position, cx);
-                    });
-                })
-                .on_mouse_up(MouseButton::Left, finish_handler(ctx.state, ctx.on_event)),
-        );
+        body_layer = body_layer.child(edit_shield(
+            ctx,
+            SharedString::from(format!("canvas-group-shield-{id}")),
+            id,
+        ));
     }
 
     div()
@@ -442,22 +427,19 @@ fn render_chip(
     if ctx.editing {
         let on_event = ctx.on_event.clone();
         let close_tab = tab_id.to_owned();
-        let close_btn = MonoButton::icon_only(
+        let close_btn = edit_icon_button(
             SharedString::from(format!("canvas-tab-{tab_id}-close")),
             IconName::X,
             ctx.copy.group_close_tab.clone(),
-        )
-        .variant(MonoButtonVariant::Ghost)
-        .size(MonoButtonSize::Xs)
-        .on_press(move |window, cx| {
-            on_event(
-                SpringboardEvent::RequestRemoveTab(close_tab.clone()),
-                window,
-                cx,
-            );
-        })
-        .build_base(ctx.theme)
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+            ctx.theme,
+            move |window, cx| {
+                on_event(
+                    SpringboardEvent::RequestRemoveTab(close_tab.clone()),
+                    window,
+                    cx,
+                );
+            },
+        );
         chip = chip.child(strip_tab_overlay_close(
             hover_group,
             is_active,
@@ -499,60 +481,45 @@ pub(crate) fn render_resize_handles(
                 .test_support()
                 .absolute();
             handle = match dir {
-                ResizeDir::N => handle
-                    .top_0()
-                    .left(RESIZE_INSET)
-                    .right(RESIZE_INSET)
-                    .h(EDGE_HANDLE_THICKNESS)
-                    .cursor_row_resize(),
-                ResizeDir::S => handle
-                    .bottom_0()
-                    .left(RESIZE_INSET)
-                    .right(RESIZE_INSET)
-                    .h(EDGE_HANDLE_THICKNESS)
-                    .cursor_row_resize(),
-                ResizeDir::E => handle
-                    .right_0()
-                    .top(RESIZE_INSET)
-                    .bottom(RESIZE_INSET)
-                    .w(EDGE_HANDLE_THICKNESS)
-                    .cursor_col_resize(),
-                ResizeDir::W => handle
-                    .left_0()
-                    .top(RESIZE_INSET)
-                    .bottom(RESIZE_INSET)
-                    .w(EDGE_HANDLE_THICKNESS)
-                    .cursor_col_resize(),
-                ResizeDir::Nw => handle
-                    .top_0()
-                    .left_0()
-                    .w(CORNER_HANDLE_SIZE)
-                    .h(CORNER_HANDLE_SIZE)
-                    .cursor_nwse_resize(),
-                ResizeDir::Se => handle
-                    .bottom_0()
-                    .right_0()
-                    .w(CORNER_HANDLE_SIZE)
-                    .h(CORNER_HANDLE_SIZE)
-                    .cursor_nwse_resize()
-                    .child(
-                        div()
-                            .size_full()
-                            .rounded_tl(metrics::RADIUS_SM)
-                            .bg(theme.accent.opacity(0.35)),
-                    ),
-                ResizeDir::Ne => handle
-                    .top_0()
-                    .right_0()
-                    .w(CORNER_HANDLE_SIZE)
-                    .h(CORNER_HANDLE_SIZE)
-                    .cursor_nesw_resize(),
-                ResizeDir::Sw => handle
-                    .bottom_0()
-                    .left_0()
-                    .w(CORNER_HANDLE_SIZE)
-                    .h(CORNER_HANDLE_SIZE)
-                    .cursor_nesw_resize(),
+                ResizeDir::N | ResizeDir::S => {
+                    let h = handle
+                        .left(RESIZE_INSET)
+                        .right(RESIZE_INSET)
+                        .h(EDGE_HANDLE_THICKNESS)
+                        .cursor_row_resize();
+                    if dir == ResizeDir::N {
+                        h.top_0()
+                    } else {
+                        h.bottom_0()
+                    }
+                }
+                ResizeDir::E | ResizeDir::W => {
+                    let h = handle
+                        .top(RESIZE_INSET)
+                        .bottom(RESIZE_INSET)
+                        .w(EDGE_HANDLE_THICKNESS)
+                        .cursor_col_resize();
+                    if dir == ResizeDir::E {
+                        h.right_0()
+                    } else {
+                        h.left_0()
+                    }
+                }
+                ResizeDir::Nw | ResizeDir::Se | ResizeDir::Ne | ResizeDir::Sw => {
+                    let h = handle.w(CORNER_HANDLE_SIZE).h(CORNER_HANDLE_SIZE);
+                    match dir {
+                        ResizeDir::Nw => h.top_0().left_0().cursor_nwse_resize(),
+                        ResizeDir::Ne => h.top_0().right_0().cursor_nesw_resize(),
+                        ResizeDir::Sw => h.bottom_0().left_0().cursor_nesw_resize(),
+                        ResizeDir::Se => h.bottom_0().right_0().cursor_nwse_resize().child(
+                            div()
+                                .size_full()
+                                .rounded_tl(metrics::RADIUS_SM)
+                                .bg(theme.accent.opacity(0.35)),
+                        ),
+                        _ => unreachable!(),
+                    }
+                }
             };
             handle
                 .on_mouse_down(MouseButton::Left, move |ev, _, cx| {

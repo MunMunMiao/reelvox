@@ -178,6 +178,41 @@ impl LibraryState {
         }
     }
 
+    fn reset_active_worklist_view(&mut self, next: Option<i64>, cx: &mut Context<Self>) {
+        self.active_worklist_id = next;
+        self.query.worklist_id = next;
+        self.query.offset = None;
+        self.clear_selection_internal(cx);
+        self.tracks_page = None;
+        self.track_row_ids.clear();
+        self.track_row_index.clear();
+        self.sync_tab_state(cx);
+    }
+
+    fn spawn_worklist_write<T: Send + 'static>(
+        &mut self,
+        cx: &mut Context<Self>,
+        work: impl FnOnce(&rv_app::AppService) -> Result<T, RpcErrorPayload> + Send + 'static,
+        on_ok: impl FnOnce(&mut Self, T, u64, &mut Context<Self>) + 'static,
+        on_err: impl FnOnce(&mut Self, RpcErrorPayload, &mut Context<Self>) + 'static,
+    ) {
+        let app = self.app.clone();
+        let task = cx.background_spawn(async move { with_worklists(&app, work(&app)) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |state, cx| match result {
+                Ok((value, worklists, rev)) => {
+                    if let Some(worklists) = worklists {
+                        state.worklists = worklists;
+                    }
+                    on_ok(state, value, rev, cx);
+                }
+                Err(err) => on_err(state, err, cx),
+            });
+        })
+        .detach();
+    }
+
     pub fn create_worklist(
         &mut self,
         name: Option<String>,
@@ -191,33 +226,16 @@ impl LibraryState {
             name: resolved_name,
             insert_at,
         };
-        let app = self.app.clone();
-        let task =
-            cx.background_spawn(async move { with_worklists(&app, app.create_worklist(&params)) });
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let _ = this.update(cx, |state, cx| match result {
-                Ok((created, worklists, rev)) => {
-                    state.worklist_error = None;
-                    if let Some(worklists) = worklists {
-                        state.worklists = worklists;
-                    }
-                    state.active_worklist_id = Some(created.id);
-                    state.query.worklist_id = Some(created.id);
-                    state.query.offset = None;
-                    state.clear_selection_internal(cx);
-                    state.tracks_page = None;
-                    state.track_row_ids.clear();
-                    state.track_row_index.clear();
-                    state.sync_tab_state(cx);
-                    state.finish_background_write(rev, true, cx);
-                }
-                Err(err) => {
-                    state.show_worklist_error(err.code, cx);
-                }
-            });
-        })
-        .detach();
+        self.spawn_worklist_write(
+            cx,
+            move |app| app.create_worklist(&params),
+            |state, created, rev, cx| {
+                state.worklist_error = None;
+                state.reset_active_worklist_view(Some(created.id), cx);
+                state.finish_background_write(rev, true, cx);
+            },
+            |state, err, cx| state.show_worklist_error(err.code, cx),
+        );
     }
 
     pub fn start_rename_worklist(&mut self, id: i64, cx: &mut Context<Self>) {
@@ -268,25 +286,15 @@ impl LibraryState {
             worklist_id,
             name: trimmed,
         };
-        let app = self.app.clone();
-        let task =
-            cx.background_spawn(async move { with_worklists(&app, app.rename_worklist(&params)) });
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let _ = this.update(cx, |state, cx| match result {
-                Ok((_, worklists, rev)) => {
-                    state.worklist_error = None;
-                    if let Some(worklists) = worklists {
-                        state.worklists = worklists;
-                    }
-                    state.finish_background_write(rev, false, cx);
-                }
-                Err(err) => {
-                    state.show_worklist_error(err.code, cx);
-                }
-            });
-        })
-        .detach();
+        self.spawn_worklist_write(
+            cx,
+            move |app| app.rename_worklist(&params),
+            |state, _, rev, cx| {
+                state.worklist_error = None;
+                state.finish_background_write(rev, false, cx);
+            },
+            |state, err, cx| state.show_worklist_error(err.code, cx),
+        );
     }
 
     pub fn open_worklist_actions_menu(
@@ -342,33 +350,16 @@ impl LibraryState {
             worklist_id: id,
             name,
         };
-        let app = self.app.clone();
-        let task = cx
-            .background_spawn(async move { with_worklists(&app, app.duplicate_worklist(&params)) });
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let _ = this.update(cx, |state, cx| match result {
-                Ok((created, worklists, rev)) => {
-                    state.worklist_error = None;
-                    if let Some(worklists) = worklists {
-                        state.worklists = worklists;
-                    }
-                    state.active_worklist_id = Some(created.id);
-                    state.query.worklist_id = Some(created.id);
-                    state.query.offset = None;
-                    state.clear_selection_internal(cx);
-                    state.tracks_page = None;
-                    state.track_row_ids.clear();
-                    state.track_row_index.clear();
-                    state.sync_tab_state(cx);
-                    state.finish_background_write(rev, true, cx);
-                }
-                Err(err) => {
-                    state.show_worklist_error(err.code, cx);
-                }
-            });
-        })
-        .detach();
+        self.spawn_worklist_write(
+            cx,
+            move |app| app.duplicate_worklist(&params),
+            |state, created, rev, cx| {
+                state.worklist_error = None;
+                state.reset_active_worklist_view(Some(created.id), cx);
+                state.finish_background_write(rev, true, cx);
+            },
+            |state, err, cx| state.show_worklist_error(err.code, cx),
+        );
     }
 
     pub fn request_clear_worklist(&mut self, id: i64, cx: &mut Context<Self>) {
@@ -385,32 +376,22 @@ impl LibraryState {
         self.clear_confirm_worklist_id = None;
         self.worklist_error = None;
         let params = WorklistIdOnlyParams { worklist_id: id };
-        let app = self.app.clone();
-        let task =
-            cx.background_spawn(async move { with_worklists(&app, app.clear_worklist(&params)) });
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let _ = this.update(cx, |state, cx| match result {
-                Ok((_, worklists, rev)) => {
-                    state.worklist_error = None;
-                    if let Some(worklists) = worklists {
-                        state.worklists = worklists;
-                    }
-                    let cleared_active = state.active_worklist_id == Some(id);
-                    if cleared_active {
-                        state.clear_selection_internal(cx);
-                        state.tracks_page = None;
-                        state.track_row_ids.clear();
-                        state.track_row_index.clear();
-                    }
-                    state.finish_background_write(rev, cleared_active, cx);
+        self.spawn_worklist_write(
+            cx,
+            move |app| app.clear_worklist(&params),
+            move |state, _, rev, cx| {
+                state.worklist_error = None;
+                let cleared_active = state.active_worklist_id == Some(id);
+                if cleared_active {
+                    state.clear_selection_internal(cx);
+                    state.tracks_page = None;
+                    state.track_row_ids.clear();
+                    state.track_row_index.clear();
                 }
-                Err(err) => {
-                    state.show_worklist_error(err.code, cx);
-                }
-            });
-        })
-        .detach();
+                state.finish_background_write(rev, cleared_active, cx);
+            },
+            |state, err, cx| state.show_worklist_error(err.code, cx),
+        );
         cx.notify();
     }
 
@@ -446,41 +427,22 @@ impl LibraryState {
 
         self.worklist_error = None;
         let params = WorklistIdOnlyParams { worklist_id: id };
-        let app = self.app.clone();
-        let task =
-            cx.background_spawn(async move { with_worklists(&app, app.delete_worklist(&params)) });
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let _ = this.update(cx, |state, cx| match result {
-                Ok((_, worklists, rev)) => {
-                    state.worklist_error = None;
-                    if let Some(worklists) = worklists {
-                        state.worklists = worklists;
-                    }
-                    let was_active = state.active_worklist_id == Some(id);
-                    let mut force_reload = false;
-                    if was_active {
-                        let next = fallback_id
-                            .filter(|fid| state.is_valid_worklist_id(*fid))
-                            .or_else(|| state.worklists.first().map(|w| w.id));
-                        state.active_worklist_id = next;
-                        state.query.worklist_id = next;
-                        state.query.offset = None;
-                        state.clear_selection_internal(cx);
-                        state.tracks_page = None;
-                        state.track_row_ids.clear();
-                        state.track_row_index.clear();
-                        state.sync_tab_state(cx);
-                        force_reload = true;
-                    }
-                    state.finish_background_write(rev, force_reload, cx);
+        self.spawn_worklist_write(
+            cx,
+            move |app| app.delete_worklist(&params),
+            move |state, _, rev, cx| {
+                state.worklist_error = None;
+                let was_active = state.active_worklist_id == Some(id);
+                if was_active {
+                    let next = fallback_id
+                        .filter(|fid| state.is_valid_worklist_id(*fid))
+                        .or_else(|| state.worklists.first().map(|w| w.id));
+                    state.reset_active_worklist_view(next, cx);
                 }
-                Err(err) => {
-                    state.show_worklist_error(err.code, cx);
-                }
-            });
-        })
-        .detach();
+                state.finish_background_write(rev, was_active, cx);
+            },
+            |state, err, cx| state.show_worklist_error(err.code, cx),
+        );
     }
 
     pub fn reorder_worklists(&mut self, ordered_ids: Vec<i64>, cx: &mut Context<Self>) {
@@ -536,31 +498,23 @@ impl LibraryState {
             worklist_id,
             track_ids,
         };
-        let app = self.app.clone();
-        let task =
-            cx.background_spawn(async move { with_worklists(&app, app.add_tracks(&params)) });
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let _ = this.update(cx, |state, cx| match result {
-                Ok((_, worklists, rev)) => {
-                    if let Some(worklists) = worklists {
-                        state.worklists = worklists;
-                    }
-                    if let Some(msg) = toast {
-                        state.host.services().push_toast(msg, ToastTone::Ok, cx);
-                    }
-                    let force = state.active_worklist_id == Some(worklist_id);
-                    state.finish_background_write(rev, force, cx);
+        self.spawn_worklist_write(
+            cx,
+            move |app| app.add_tracks(&params),
+            move |state, _, rev, cx| {
+                if let Some(msg) = toast {
+                    state.host.services().push_toast(msg, ToastTone::Ok, cx);
                 }
-                Err(err) => {
-                    state
-                        .host
-                        .services()
-                        .push_toast(err.message, ToastTone::Err, cx);
-                }
-            });
-        })
-        .detach();
+                let force = state.active_worklist_id == Some(worklist_id);
+                state.finish_background_write(rev, force, cx);
+            },
+            |state, err, cx| {
+                state
+                    .host
+                    .services()
+                    .push_toast(err.message, ToastTone::Err, cx)
+            },
+        );
     }
 
     pub fn add_tracks_to_new_worklist(
@@ -570,51 +524,35 @@ impl LibraryState {
         cx: &mut Context<Self>,
     ) {
         let name = self.next_worklist_name(cx);
-        let app = self.app.clone();
-        let task = cx.background_spawn(async move {
-            let created = app.create_worklist(&CreateWorklistParams {
-                name,
-                insert_at: None,
-            })?;
-            if !track_ids.is_empty() {
-                app.add_tracks(&WorklistTracksParams {
-                    worklist_id: created.id,
-                    track_ids,
+        self.spawn_worklist_write(
+            cx,
+            move |app| {
+                let created = app.create_worklist(&CreateWorklistParams {
+                    name,
+                    insert_at: None,
                 })?;
-            }
-            let worklists = app.list_worklists().ok();
-            let rev = app.library_session().current_write_revision();
-            Ok::<_, RpcErrorPayload>((created, worklists, rev))
-        });
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let _ = this.update(cx, |state, cx| match result {
-                Ok((created, worklists, rev)) => {
-                    state.worklist_error = None;
-                    if let Some(worklists) = worklists {
-                        state.worklists = worklists;
-                    }
-                    if switch_to {
-                        state.active_worklist_id = Some(created.id);
-                        state.query.worklist_id = Some(created.id);
-                        state.query.offset = None;
-                        state.clear_selection_internal(cx);
-                        state.tracks_page = None;
-                        state.track_row_ids.clear();
-                        state.track_row_index.clear();
-                        state.sync_tab_state(cx);
-                    }
-                    state.finish_background_write(rev, switch_to, cx);
+                if !track_ids.is_empty() {
+                    app.add_tracks(&WorklistTracksParams {
+                        worklist_id: created.id,
+                        track_ids,
+                    })?;
                 }
-                Err(err) => {
-                    state
-                        .host
-                        .services()
-                        .push_toast(err.message, ToastTone::Err, cx);
+                Ok(created)
+            },
+            move |state, created, rev, cx| {
+                state.worklist_error = None;
+                if switch_to {
+                    state.reset_active_worklist_view(Some(created.id), cx);
                 }
-            });
-        })
-        .detach();
+                state.finish_background_write(rev, switch_to, cx);
+            },
+            |state, err, cx| {
+                state
+                    .host
+                    .services()
+                    .push_toast(err.message, ToastTone::Err, cx)
+            },
+        );
     }
 
     pub fn move_tracks_between_worklists_with_toast(
@@ -633,34 +571,26 @@ impl LibraryState {
             to_worklist_id,
             track_ids,
         };
-        let app = self.app.clone();
-        let task =
-            cx.background_spawn(async move { with_worklists(&app, app.move_tracks(&params)) });
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let _ = this.update(cx, |state, cx| match result {
-                Ok((_, worklists, rev)) => {
-                    if let Some(worklists) = worklists {
-                        state.worklists = worklists;
-                    }
-                    if let Some(msg) = toast {
-                        state.host.services().push_toast(msg, ToastTone::Ok, cx);
-                    }
-                    let force = matches!(
-                        state.active_worklist_id,
-                        Some(active) if active == from_worklist_id || active == to_worklist_id
-                    );
-                    state.finish_background_write(rev, force, cx);
+        self.spawn_worklist_write(
+            cx,
+            move |app| app.move_tracks(&params),
+            move |state, _, rev, cx| {
+                if let Some(msg) = toast {
+                    state.host.services().push_toast(msg, ToastTone::Ok, cx);
                 }
-                Err(err) => {
-                    state
-                        .host
-                        .services()
-                        .push_toast(err.message, ToastTone::Err, cx);
-                }
-            });
-        })
-        .detach();
+                let force = matches!(
+                    state.active_worklist_id,
+                    Some(active) if active == from_worklist_id || active == to_worklist_id
+                );
+                state.finish_background_write(rev, force, cx);
+            },
+            |state, err, cx| {
+                state
+                    .host
+                    .services()
+                    .push_toast(err.message, ToastTone::Err, cx)
+            },
+        );
     }
 
     pub fn remove_tracks_from_active_worklist(
@@ -680,34 +610,26 @@ impl LibraryState {
             track_ids,
         };
         let locale = self.host.services().locale(cx);
-        let app = self.app.clone();
-        let task =
-            cx.background_spawn(async move { with_worklists(&app, app.remove_tracks(&params)) });
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let _ = this.update(cx, |state, cx| match result {
-                Ok((_, worklists, rev)) => {
-                    if let Some(worklists) = worklists {
-                        state.worklists = worklists;
-                    }
-                    state.host.services().push_toast(
-                        t(locale, "library.bulk.removedFromList").to_owned(),
-                        ToastTone::Ok,
-                        cx,
-                    );
-                    let force = state.active_worklist_id == Some(worklist_id);
-                    state.finish_background_write(rev, force, cx);
-                }
-                Err(_) => {
-                    state.host.services().push_toast(
-                        t(locale, "shell.worklists.error.generic").to_owned(),
-                        ToastTone::Err,
-                        cx,
-                    );
-                }
-            });
-        })
-        .detach();
+        self.spawn_worklist_write(
+            cx,
+            move |app| app.remove_tracks(&params),
+            move |state, _, rev, cx| {
+                state.host.services().push_toast(
+                    t(locale, "library.bulk.removedFromList").to_owned(),
+                    ToastTone::Ok,
+                    cx,
+                );
+                let force = state.active_worklist_id == Some(worklist_id);
+                state.finish_background_write(rev, force, cx);
+            },
+            move |state, _, cx| {
+                state.host.services().push_toast(
+                    t(locale, "shell.worklists.error.generic").to_owned(),
+                    ToastTone::Err,
+                    cx,
+                );
+            },
+        );
     }
 
     fn show_worklist_error(&mut self, code: RpcErrorCode, cx: &mut Context<Self>) {

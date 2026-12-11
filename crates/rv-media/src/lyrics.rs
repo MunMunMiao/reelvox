@@ -243,18 +243,46 @@ pub struct SaveLyricsResult {
 
 // --- LRC engine ---------------------------------------------------------------------------
 
+struct LrcLines<'a>(&'a str);
+
+impl<'a> Iterator for LrcLines<'a> {
+    type Item = &'a str;
+
+    #[inline]
+    fn next(&mut self) -> Option<&'a str> {
+        if self.0.is_empty() {
+            return None;
+        }
+        let bytes = self.0.as_bytes();
+        if let Some(pos) = bytes.iter().position(|&b| b == b'\n' || b == b'\r') {
+            let line = &self.0[..pos];
+            let next = if bytes[pos] == b'\r' && bytes.get(pos + 1) == Some(&b'\n') {
+                pos + 2
+            } else {
+                pos + 1
+            };
+            self.0 = &self.0[next..];
+            Some(line)
+        } else {
+            Some(std::mem::take(&mut self.0))
+        }
+    }
+}
+
 /// Parses LRC text into a document. Timed lines are stably sorted; untimed lines follow and
 /// keep their original order.
 pub fn parse_lyrics(raw: &str) -> LrcDocument {
-    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
     let mut meta_tags = Vec::new();
     let mut offset_ms = 0_i64;
-    let mut timed = Vec::new();
+    let mut timed: Vec<LrcLine> = Vec::new();
     let mut untimed = Vec::new();
+    let mut timestamps = Vec::new();
+    let mut prev_ts = i64::MIN;
+    let mut is_sorted = true;
 
-    for line in normalized.lines() {
+    for line in LrcLines(raw) {
         let mut rest = line;
-        let mut timestamps = Vec::new();
+        timestamps.clear();
         let mut saw_tag = false;
         while let Some(after_open) = rest.strip_prefix('[') {
             let Some(close) = after_open.find(']') else {
@@ -267,50 +295,75 @@ pub fn parse_lyrics(raw: &str) -> LrcDocument {
                 rest = &after_open[close + 1..];
                 continue;
             }
-            let Some((key, value)) = content.split_once(':') else {
+            let Some((raw_key, value)) = content.split_once(':') else {
                 break;
             };
-            let key = key.trim().to_ascii_lowercase();
+            let key = raw_key.trim();
             // Only alphabetic headers (`ti`, `ar`, `offset`, …) are metadata; a numeric key
             // such as `[1:2.3456]` is malformed lyrics text, not a header to drop.
-            if !key
-                .chars()
-                .next()
-                .is_some_and(|ch| ch.is_ascii_alphabetic())
-            {
+            if !key.bytes().next().is_some_and(|b| b.is_ascii_alphabetic()) {
                 break;
             }
             saw_tag = true;
-            if key == "offset" {
+            if key.eq_ignore_ascii_case("offset") {
                 if let Ok(parsed) = value.trim().parse::<i64>() {
                     offset_ms = parsed.clamp(MIN_LRC_OFFSET_MS, MAX_LRC_OFFSET_MS);
                 }
             } else {
-                meta_tags.push((key, value.to_owned()));
+                meta_tags.push((key.to_ascii_lowercase(), value.to_owned()));
             }
             rest = &after_open[close + 1..];
         }
 
         let text = strip_word_timestamps(rest);
-        if timestamps.is_empty() {
-            if text.is_empty() && saw_tag {
-                continue;
+        match timestamps.as_slice() {
+            [] => {
+                if text.is_empty() && saw_tag {
+                    continue;
+                }
+                untimed.push(LrcLine {
+                    time_ms: None,
+                    text,
+                });
             }
-            untimed.push(LrcLine {
-                time_ms: None,
-                text,
-            });
-        } else {
-            for time_ms in timestamps {
+            &[time_ms] => {
+                if time_ms < prev_ts {
+                    is_sorted = false;
+                }
+                prev_ts = time_ms;
                 timed.push(LrcLine {
                     time_ms: Some(time_ms),
-                    text: text.clone(),
+                    text,
                 });
+            }
+            slice => {
+                if let Some((&last, init)) = slice.split_last() {
+                    for &time_ms in init {
+                        if time_ms < prev_ts {
+                            is_sorted = false;
+                        }
+                        prev_ts = time_ms;
+                        timed.push(LrcLine {
+                            time_ms: Some(time_ms),
+                            text: text.clone(),
+                        });
+                    }
+                    if last < prev_ts {
+                        is_sorted = false;
+                    }
+                    prev_ts = last;
+                    timed.push(LrcLine {
+                        time_ms: Some(last),
+                        text,
+                    });
+                }
             }
         }
     }
 
-    timed.sort_by_key(|line| line.time_ms.unwrap_or(i64::MAX));
+    if !is_sorted {
+        timed.sort_by_key(|line| line.time_ms.unwrap_or(i64::MAX));
+    }
     timed.extend(untimed);
     LrcDocument {
         meta_tags,
@@ -365,40 +418,70 @@ fn parse_timestamp_tag(content: &str) -> Option<i64> {
 
 /// Removes inline enhanced-LRC word timestamps (`<00:12.34>`) so sentences stay readable.
 fn strip_word_timestamps(text: &str) -> String {
-    if !text.contains('<') {
+    if !text.as_bytes().contains(&b'<') {
         return text.to_owned();
     }
     let mut out = String::with_capacity(text.len());
-    let mut index = 0;
-    while index < text.len() {
-        let rest = &text[index..];
-        if let Some(after_open) = rest.strip_prefix('<')
-            && let Some(close) = after_open.find('>')
+    let mut rest = text;
+    while let Some(open) = rest.find('<') {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        if let Some(close) = after_open.find('>')
             && parse_timestamp_tag(&after_open[..close]).is_some()
         {
-            index += 1 + close + 1;
+            rest = &after_open[close + 1..];
             continue;
         }
-        let Some(ch) = rest.chars().next() else {
-            break;
-        };
-        out.push(ch);
-        index += ch.len_utf8();
+        out.push('<');
+        rest = after_open;
     }
+    out.push_str(rest);
     out
 }
 
 /// True when the text has at least one parseable `[mm:ss]` timestamp.
 pub fn has_valid_timestamps(raw: &str) -> bool {
-    parse_lyrics(raw)
-        .lines
-        .iter()
-        .any(|line| line.time_ms.is_some())
+    if !raw.as_bytes().contains(&b'[') {
+        return false;
+    }
+    for mut rest in LrcLines(raw) {
+        while let Some(after_open) = rest.strip_prefix('[') {
+            let Some(close) = after_open.find(']') else {
+                break;
+            };
+            let content = &after_open[..close];
+            if parse_timestamp_tag(content).is_some() {
+                return true;
+            }
+            let Some((key, _)) = content.split_once(':') else {
+                break;
+            };
+            if !key
+                .trim()
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_alphabetic())
+            {
+                break;
+            }
+            rest = &after_open[close + 1..];
+        }
+    }
+    false
 }
 
 /// Serializes a document back to LRC. Millisecond precision is kept when `ms % 10 != 0`.
 pub fn format_lrc(doc: &LrcDocument) -> String {
-    let mut out = String::new();
+    use std::fmt::Write as _;
+
+    let cap = doc
+        .meta_tags
+        .iter()
+        .map(|(k, v)| k.len() + v.len() + 4)
+        .sum::<usize>()
+        + doc.lines.iter().map(|l| l.text.len() + 12).sum::<usize>()
+        + 24;
+    let mut out = String::with_capacity(cap);
     for (key, value) in &doc.meta_tags {
         out.push('[');
         out.push_str(key);
@@ -407,7 +490,7 @@ pub fn format_lrc(doc: &LrcDocument) -> String {
         out.push_str("]\n");
     }
     if doc.offset_ms != 0 {
-        out.push_str(&format!("[offset:{:+}]\n", doc.offset_ms));
+        let _ = writeln!(out, "[offset:{:+}]", doc.offset_ms);
     }
     for line in &doc.lines {
         if let Some(time_ms) = line.time_ms {
@@ -420,14 +503,36 @@ pub fn format_lrc(doc: &LrcDocument) -> String {
 }
 
 fn push_lrc_timestamp(out: &mut String, time_ms: i64) {
+    use std::fmt::Write as _;
+
     let time_ms = time_ms.max(0);
     let minutes = time_ms / 60_000;
-    let seconds = (time_ms / 1_000) % 60;
-    let millis = time_ms % 1_000;
-    if millis % 10 == 0 {
-        out.push_str(&format!("[{minutes:02}:{seconds:02}.{:02}]", millis / 10));
+    let seconds = ((time_ms / 1_000) % 60) as u8;
+    let millis = (time_ms % 1_000) as u16;
+    if minutes < 100 {
+        let m = minutes as u8;
+        let d = |v: u8| char::from(b'0' + v);
+        out.push('[');
+        out.push(d(m / 10));
+        out.push(d(m % 10));
+        out.push(':');
+        out.push(d(seconds / 10));
+        out.push(d(seconds % 10));
+        out.push('.');
+        if millis.is_multiple_of(10) {
+            let cs = (millis / 10) as u8;
+            out.push(d(cs / 10));
+            out.push(d(cs % 10));
+        } else {
+            out.push(d((millis / 100) as u8));
+            out.push(d(((millis / 10) % 10) as u8));
+            out.push(d((millis % 10) as u8));
+        }
+        out.push(']');
+    } else if millis.is_multiple_of(10) {
+        let _ = write!(out, "[{minutes:02}:{seconds:02}.{:02}]", millis / 10);
     } else {
-        out.push_str(&format!("[{minutes:02}:{seconds:02}.{millis:03}]"));
+        let _ = write!(out, "[{minutes:02}:{seconds:02}.{millis:03}]");
     }
 }
 
@@ -917,92 +1022,43 @@ fn embedded_fields_for(
     raw_text: &str,
     is_empty: bool,
 ) -> BTreeMap<String, FieldAction> {
-    fn set(fields: &mut BTreeMap<String, FieldAction>, key: &str, value: String) {
-        fields.insert(
-            key.to_owned(),
-            FieldAction::Set {
-                values: vec![value],
-            },
-        );
-    }
-    fn clear(fields: &mut BTreeMap<String, FieldAction>, key: &str) {
+    let mut fields = BTreeMap::new();
+    let clear_keys: &[&str] = match family {
+        FormatFamily::VorbisApe => &[
+            "LYRICS",
+            "UNSYNCEDLYRICS",
+            "UNSYNCHRONISEDLYRICS",
+            "SYNCEDLYRICS",
+        ],
+        FormatFamily::Id3v2 | FormatFamily::Asf | FormatFamily::Mp4 => {
+            &["SYNCEDLYRICS", "LYRICS", "UNSYNCEDLYRICS"]
+        }
+    };
+    for &key in clear_keys {
         fields.insert(key.to_owned(), FieldAction::Clear);
     }
-
-    let mut fields = BTreeMap::new();
     if is_empty {
-        match family {
-            FormatFamily::Id3v2 | FormatFamily::Asf => {
-                clear(&mut fields, "SYNCEDLYRICS");
-                clear(&mut fields, "LYRICS");
-                clear(&mut fields, "UNSYNCEDLYRICS");
-            }
-            FormatFamily::VorbisApe => {
-                clear(&mut fields, "LYRICS");
-                clear(&mut fields, "UNSYNCEDLYRICS");
-                clear(&mut fields, "UNSYNCHRONISEDLYRICS");
-                clear(&mut fields, "SYNCEDLYRICS");
-            }
-            FormatFamily::Mp4 => {
-                clear(&mut fields, "SYNCEDLYRICS");
-                clear(&mut fields, "LYRICS");
-                clear(&mut fields, "UNSYNCEDLYRICS");
-            }
-        }
         return fields;
     }
-
-    match kind {
-        LyricsKind::Synced => match family {
-            FormatFamily::Id3v2 => {
-                set(&mut fields, "SYNCEDLYRICS", sync_value(family, raw_text));
-                clear(&mut fields, "LYRICS");
-                clear(&mut fields, "UNSYNCEDLYRICS");
-            }
-            FormatFamily::Asf => {
-                set(&mut fields, "SYNCEDLYRICS", sync_value(family, raw_text));
-                clear(&mut fields, "LYRICS");
-                clear(&mut fields, "UNSYNCEDLYRICS");
-            }
-            FormatFamily::VorbisApe => {
-                set(&mut fields, "LYRICS", raw_text.to_owned());
-                clear(&mut fields, "UNSYNCEDLYRICS");
-                clear(&mut fields, "UNSYNCHRONISEDLYRICS");
-                clear(&mut fields, "SYNCEDLYRICS");
-            }
-            FormatFamily::Mp4 => {
-                set(&mut fields, "SYNCEDLYRICS", raw_text.to_owned());
-                clear(&mut fields, "LYRICS");
-                clear(&mut fields, "UNSYNCEDLYRICS");
-            }
-        },
-        LyricsKind::Unsynced => {
-            let plain = plain_unsynced_value(raw_text);
-            match family {
-                FormatFamily::Id3v2 => {
-                    set(&mut fields, "LYRICS", plain);
-                    clear(&mut fields, "SYNCEDLYRICS");
-                    clear(&mut fields, "UNSYNCEDLYRICS");
-                }
-                FormatFamily::Asf => {
-                    set(&mut fields, "LYRICS", plain);
-                    clear(&mut fields, "SYNCEDLYRICS");
-                    clear(&mut fields, "UNSYNCEDLYRICS");
-                }
-                FormatFamily::VorbisApe => {
-                    set(&mut fields, "UNSYNCEDLYRICS", plain);
-                    clear(&mut fields, "LYRICS");
-                    clear(&mut fields, "SYNCEDLYRICS");
-                    clear(&mut fields, "UNSYNCHRONISEDLYRICS");
-                }
-                FormatFamily::Mp4 => {
-                    set(&mut fields, "LYRICS", plain);
-                    clear(&mut fields, "SYNCEDLYRICS");
-                    clear(&mut fields, "UNSYNCEDLYRICS");
-                }
-            }
+    let (target_key, value) = match (kind, family) {
+        (LyricsKind::Synced, FormatFamily::Id3v2 | FormatFamily::Asf) => {
+            ("SYNCEDLYRICS", sync_value(family, raw_text))
         }
-    }
+        (LyricsKind::Synced, FormatFamily::VorbisApe) => ("LYRICS", raw_text.to_owned()),
+        (LyricsKind::Synced, FormatFamily::Mp4) => ("SYNCEDLYRICS", raw_text.to_owned()),
+        (LyricsKind::Unsynced, FormatFamily::VorbisApe) => {
+            ("UNSYNCEDLYRICS", plain_unsynced_value(raw_text))
+        }
+        (LyricsKind::Unsynced, FormatFamily::Id3v2 | FormatFamily::Asf | FormatFamily::Mp4) => {
+            ("LYRICS", plain_unsynced_value(raw_text))
+        }
+    };
+    fields.insert(
+        target_key.to_owned(),
+        FieldAction::Set {
+            values: vec![value],
+        },
+    );
     fields
 }
 
@@ -2352,5 +2408,78 @@ mod tests {
 
         let loaded = load_track_lyrics(&db, track_id).await.unwrap();
         assert_eq!(loaded.title.as_deref(), Some("Snapshot Title"));
+    }
+
+    #[test]
+    fn has_valid_timestamps_matches_parse_lyrics_across_edge_cases() {
+        let cases = [
+            "",
+            "\n\r\n\r",
+            "plain line\r\nsecond line\rthird",
+            "[ti:Song]\n[ar:Artist]\n[offset:+500]\njust untimed",
+            "[ti:Song][00:01.23]inline header then ts",
+            "[1:2.3456]bad fraction",
+            "[00:01]short",
+            "[00:01:50]colon fraction",
+            "[bad]not a tag\r[01:02.345]cr line",
+            "[00:01.00]<00:01.20>enhanced <00:01.50>word <not-ts>text",
+        ];
+        for raw in cases {
+            let doc = parse_lyrics(raw);
+            let expected = doc.lines.iter().any(|l| l.time_ms.is_some());
+            assert_eq!(has_valid_timestamps(raw), expected, "case={raw:?}");
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_lrc_parse_detect_and_format() {
+        use std::fmt::Write as _;
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let mut synced =
+            String::from("[ti:Benchmark Song]\n[ar:Benchmark Artist]\n[offset:+250]\n");
+        for i in 0..200 {
+            let m = (i * 2) / 60;
+            let s = (i * 2) % 60;
+            let _ = writeln!(
+                synced,
+                "[{m:02}:{s:02}.{:02}]Lyric line {i} with some words",
+                (i * 7) % 100
+            );
+        }
+        let mut unsynced = String::from("[ti:Plain Song]\n[ar:Artist]\n");
+        for i in 0..200 {
+            let _ = writeln!(
+                unsynced,
+                "Unsynced lyric line number {i} without any timestamps"
+            );
+        }
+        let doc = parse_lyrics(&synced);
+
+        let iters = 2_000;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            black_box(parse_lyrics(black_box(&synced)));
+        }
+        let parse_us = t0.elapsed().as_micros();
+
+        let t1 = Instant::now();
+        for _ in 0..iters {
+            black_box(has_valid_timestamps(black_box(&synced)));
+            black_box(has_valid_timestamps(black_box(&unsynced)));
+        }
+        let detect_us = t1.elapsed().as_micros();
+
+        let t2 = Instant::now();
+        for _ in 0..iters {
+            black_box(format_lrc(black_box(&doc)));
+        }
+        let format_us = t2.elapsed().as_micros();
+
+        eprintln!(
+            "=== LRC BENCH ({iters}x200 lines) === parse_us={parse_us} detect_us={detect_us} format_us={format_us}"
+        );
     }
 }

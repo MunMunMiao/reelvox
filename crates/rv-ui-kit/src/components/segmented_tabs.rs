@@ -28,14 +28,7 @@ pub struct MonoSegmentedTab {
     disabled: bool,
 }
 
-impl std::fmt::Debug for MonoSegmentedTab {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("MonoSegmentedTab")
-            .field("id", &self.id)
-            .finish_non_exhaustive()
-    }
-}
+impl_debug_non_exhaustive!(MonoSegmentedTab, id);
 
 impl MonoSegmentedTab {
     pub fn new(label: impl Into<SharedString>) -> Self {
@@ -48,44 +41,22 @@ impl MonoSegmentedTab {
         }
     }
 
-    pub fn id(mut self, id: impl Into<ElementId>) -> Self {
-        self.id = Some(id.into());
-        self
-    }
-
-    pub fn aria_label(mut self, label: impl Into<SharedString>) -> Self {
-        self.aria_label = Some(label.into());
-        self
-    }
-
-    pub fn icon(mut self, icon: impl Into<Icon>) -> Self {
-        self.icon = Some(icon.into());
-        self
-    }
-
-    pub fn disabled(mut self, disabled: bool) -> Self {
-        self.disabled = disabled;
-        self
+    builder_setters! {
+        opt_into id: ElementId;
+        opt_into aria_label: SharedString;
+        opt_into icon: Icon;
+        disabled: bool;
     }
 }
 
-impl From<&'static str> for MonoSegmentedTab {
-    fn from(label: &'static str) -> Self {
-        Self::new(label)
-    }
+macro_rules! impl_tab_from {
+    ($($ty:ty),*) => {$(
+        impl From<$ty> for MonoSegmentedTab {
+            fn from(label: $ty) -> Self { Self::new(label) }
+        }
+    )*};
 }
-
-impl From<String> for MonoSegmentedTab {
-    fn from(label: String) -> Self {
-        Self::new(label)
-    }
-}
-
-impl From<SharedString> for MonoSegmentedTab {
-    fn from(label: SharedString) -> Self {
-        Self::new(label)
-    }
-}
+impl_tab_from!(&'static str, String, SharedString);
 
 /// Compact segmented control with Base Tabs' roving keyboard navigation.
 #[derive(IntoElement)]
@@ -101,14 +72,7 @@ pub struct MonoSegmentedTabs {
     on_select: Option<SelectCallback>,
 }
 
-impl std::fmt::Debug for MonoSegmentedTabs {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("MonoSegmentedTabs")
-            .field("id", &self.id)
-            .finish_non_exhaustive()
-    }
-}
+impl_debug_non_exhaustive!(MonoSegmentedTabs, id);
 
 impl MonoSegmentedTabs {
     pub fn new(id: impl Into<ElementId>, theme: MonoTheme) -> Self {
@@ -125,49 +89,20 @@ impl MonoSegmentedTabs {
         }
     }
 
-    pub fn accessibility_label(mut self, label: impl Into<SharedString>) -> Self {
-        self.aria_label = Some(label.into());
-        self
-    }
-
-    pub fn selected_index(mut self, index: usize) -> Self {
-        self.selected_index = Some(index);
-        self
-    }
-
-    pub fn size(mut self, size: MonoButtonSize) -> Self {
-        self.size = size;
-        self
-    }
-
-    /// Stretches the bar to 100% of its parent and distributes equal widths across every tab
-    /// with ellipsis truncation as an overflow safety belt.
-    pub fn fill_width(mut self, fill_width: bool) -> Self {
-        self.fill_width = fill_width;
-        self
-    }
-
-    pub fn tab(mut self, tab: impl Into<MonoSegmentedTab>) -> Self {
-        self.tabs.push(tab.into());
-        self
-    }
-
-    pub fn tabs(mut self, tabs: impl IntoIterator<Item = impl Into<MonoSegmentedTab>>) -> Self {
-        self.tabs.extend(tabs.into_iter().map(Into::into));
-        self
-    }
-
-    pub fn on_select(mut self, handler: impl Fn(usize, &mut Window, &mut App) + 'static) -> Self {
-        self.on_select = Some(Rc::new(handler));
-        self
+    builder_setters! {
+        opt_into_as accessibility_label -> aria_label: SharedString;
+        opt selected_index: usize;
+        size: MonoButtonSize;
+        /// Stretches the bar to 100% of its parent and distributes equal widths across every tab
+        /// with ellipsis truncation as an overflow safety belt.
+        fill_width: bool;
+        push_into tab -> tabs: MonoSegmentedTab;
+        into_vec tabs: MonoSegmentedTab;
+        opt_rc on_select: (usize, &mut Window, &mut App);
     }
 }
 
-impl Styled for MonoSegmentedTabs {
-    fn style(&mut self) -> &mut StyleRefinement {
-        &mut self.style
-    }
-}
+impl_styled!(MonoSegmentedTabs);
 
 impl RenderOnce for MonoSegmentedTabs {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {

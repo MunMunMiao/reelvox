@@ -32,13 +32,7 @@ pub struct WelcomeWalkthroughView {
     _sub: gpui_kit::Subscription,
 }
 
-impl std::fmt::Debug for WelcomeWalkthroughView {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("WelcomeWalkthroughView")
-            .finish_non_exhaustive()
-    }
-}
+crate::impl_debug_non_exhaustive!(WelcomeWalkthroughView);
 
 impl WelcomeWalkthroughView {
     pub fn new(state: Entity<WorkbenchState>, cx: &mut Context<Self>) -> Self {

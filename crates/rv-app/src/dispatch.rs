@@ -44,6 +44,44 @@ fn as_count(value: usize) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
 }
 
+macro_rules! forward_rpc {
+    // No-arg sync: `pub fn foo(&self) -> Result<Ret, RpcErrorPayload>`
+    ($($(#[$meta:meta])* fn $name:ident() -> $ret:ty => $svc:ident.$call:ident();)*) => {$(
+        $(#[$meta])*
+        pub fn $name(&self) -> Result<$ret, RpcErrorPayload> {
+            rpc(self.$svc().$call())
+        }
+    )*};
+}
+
+macro_rules! forward_rpc_ok {
+    ($($(#[$meta:meta])* fn $name:ident($param:ident: $pty:ty) => |$self_:ident| $body:expr;)*) => {$(
+        $(#[$meta])*
+        pub fn $name(&self, $param: $pty) -> Result<OkResult, RpcErrorPayload> {
+            let $self_ = self;
+            $body?;
+            Ok(OkResult::OK)
+        }
+    )*};
+}
+
+macro_rules! forward_rpc_mapped {
+    ($($(#[$meta:meta])* fn $name:ident($($arg:ident: $ty:ty),*) -> $ret:ty => |$self_:ident| $body:expr;)*) => {$(
+        $(#[$meta])*
+        pub fn $name(&self $(, $arg: $ty)*) -> Result<$ret, RpcErrorPayload> {
+            let $self_ = self;
+            rpc($body)
+        }
+    )*};
+    (async $($(#[$meta:meta])* fn $name:ident($($arg:ident: $ty:ty),*) -> $ret:ty => |$self_:ident| $body:expr;)*) => {$(
+        $(#[$meta])*
+        pub async fn $name(&self $(, $arg: $ty)*) -> Result<$ret, RpcErrorPayload> {
+            let $self_ = self;
+            $body.await.map_err(map_domain_error_to_rpc)
+        }
+    )*};
+}
+
 impl AppService {
     pub fn query_tracks(&self, query: &LibraryQuery) -> Result<LibraryPage, RpcErrorPayload> {
         validate::validate_library_query_values(query)?;
@@ -60,11 +98,9 @@ impl AppService {
     pub fn view_counts(&self, params: &WorklistIdParams) -> Result<ViewCounts, RpcErrorPayload> {
         rpc(self.repo().view_counts(params.worklist_id))
     }
-
     pub fn overview(&self, params: &WorklistIdParams) -> Result<Overview, RpcErrorPayload> {
         rpc(self.repo().overview(params.worklist_id))
     }
-
     pub fn list_field_values(
         &self,
         params: &ListValuesParams,
@@ -73,21 +109,18 @@ impl AppService {
             .repo()
             .list_field_values(params.field, params.worklist_id))
     }
-
     pub fn list_albums(
         &self,
         params: &WorklistIdParams,
     ) -> Result<Vec<rv_core::AlbumGroup>, RpcErrorPayload> {
         rpc(self.repo().list_albums(params.worklist_id))
     }
-
     pub fn list_artists(
         &self,
         params: &WorklistIdParams,
     ) -> Result<Vec<rv_core::ArtistGroup>, RpcErrorPayload> {
         rpc(self.repo().list_artists(params.worklist_id))
     }
-
     pub fn get_tracks(&self, params: &TrackIdsParams) -> Result<Vec<TrackDetail>, RpcErrorPayload> {
         rpc(self.repo().get_tracks(&params.ids))
     }
@@ -132,8 +165,13 @@ impl AppService {
         })
     }
 
-    pub fn list_roots(&self) -> Result<Vec<rv_core::LibraryRootRow>, RpcErrorPayload> {
-        rpc(self.repo().list_library_roots())
+    forward_rpc! {
+        fn list_roots() -> Vec<rv_core::LibraryRootRow> => repo.list_library_roots();
+        fn list_worklists() -> Vec<WorklistSummary> => repo.list_worklists();
+        fn providers_list() -> Vec<ProviderSummary> => providers.list_providers();
+        fn skills_list() -> Vec<SkillSummary> => skills.list();
+        fn mcp_list() -> Vec<McpServerSummary> => mcp.list_servers();
+        fn mcp_statuses() -> Vec<McpServerStatus> => mcp.statuses();
     }
 
     pub fn remove_root(&self, params: &PathParams) -> Result<RemovedCount, RpcErrorPayload> {
@@ -144,36 +182,49 @@ impl AppService {
         })
     }
 
-    pub fn list_worklists(&self) -> Result<Vec<WorklistSummary>, RpcErrorPayload> {
-        rpc(self.repo().list_worklists())
+    fn worklist_op<T>(
+        &self,
+        res: rv_db::DbResult<T>,
+        reason: rv_core::LibraryChangeReason,
+        ids: Vec<i64>,
+    ) -> Result<T, RpcErrorPayload> {
+        let out = rpc(res)?;
+        self.library_changed(reason, ids);
+        Ok(out)
     }
 
     pub fn create_worklist(
         &self,
         params: &CreateWorklistParams,
     ) -> Result<WorklistSummary, RpcErrorPayload> {
-        let created = rpc(self.repo().create_worklist(&params.name, params.insert_at))?;
-        self.library_changed(rv_core::LibraryChangeReason::Worklists, Vec::new());
-        Ok(created)
+        self.worklist_op(
+            self.repo().create_worklist(&params.name, params.insert_at),
+            rv_core::LibraryChangeReason::Worklists,
+            Vec::new(),
+        )
     }
 
     pub fn rename_worklist(
         &self,
         params: &RenameWorklistParams,
     ) -> Result<WorklistSummary, RpcErrorPayload> {
-        let renamed = rpc(self
-            .repo()
-            .rename_worklist(params.worklist_id, &params.name))?;
-        self.library_changed(rv_core::LibraryChangeReason::Worklists, Vec::new());
-        Ok(renamed)
+        self.worklist_op(
+            self.repo()
+                .rename_worklist(params.worklist_id, &params.name),
+            rv_core::LibraryChangeReason::Worklists,
+            Vec::new(),
+        )
     }
 
     pub fn reorder_worklists(
         &self,
         params: &ReorderWorklistsParams,
     ) -> Result<Vec<WorklistSummary>, RpcErrorPayload> {
-        rpc(self.repo().reorder_worklists(&params.ordered_ids))?;
-        self.library_changed(rv_core::LibraryChangeReason::Worklists, Vec::new());
+        self.worklist_op(
+            self.repo().reorder_worklists(&params.ordered_ids),
+            rv_core::LibraryChangeReason::Worklists,
+            Vec::new(),
+        )?;
         self.list_worklists()
     }
 
@@ -181,19 +232,23 @@ impl AppService {
         &self,
         params: &DuplicateWorklistParams,
     ) -> Result<WorklistSummary, RpcErrorPayload> {
-        let duplicated = rpc(self
-            .repo()
-            .duplicate_worklist(params.worklist_id, &params.name))?;
-        self.library_changed(rv_core::LibraryChangeReason::Worklists, Vec::new());
-        Ok(duplicated)
+        self.worklist_op(
+            self.repo()
+                .duplicate_worklist(params.worklist_id, &params.name),
+            rv_core::LibraryChangeReason::Worklists,
+            Vec::new(),
+        )
     }
 
     pub fn clear_worklist(
         &self,
         params: &WorklistIdOnlyParams,
     ) -> Result<OkResult, RpcErrorPayload> {
-        rpc(self.repo().clear_worklist(params.worklist_id))?;
-        self.library_changed(rv_core::LibraryChangeReason::Worklists, Vec::new());
+        self.worklist_op(
+            self.repo().clear_worklist(params.worklist_id),
+            rv_core::LibraryChangeReason::Worklists,
+            Vec::new(),
+        )?;
         Ok(OkResult::OK)
     }
 
@@ -201,8 +256,11 @@ impl AppService {
         &self,
         params: &WorklistIdOnlyParams,
     ) -> Result<OkResult, RpcErrorPayload> {
-        rpc(self.repo().delete_worklist(params.worklist_id))?;
-        self.library_changed(rv_core::LibraryChangeReason::Worklists, Vec::new());
+        self.worklist_op(
+            self.repo().delete_worklist(params.worklist_id),
+            rv_core::LibraryChangeReason::Worklists,
+            Vec::new(),
+        )?;
         Ok(OkResult::OK)
     }
 
@@ -227,28 +285,27 @@ impl AppService {
         &self,
         params: &WorklistTracksParams,
     ) -> Result<CountResult, RpcErrorPayload> {
-        let count = rpc(self
-            .repo()
-            .add_tracks_to_worklist(params.worklist_id, &params.track_ids))?;
-        self.library_changed(
+        let count = self.worklist_op(
+            self.repo()
+                .add_tracks_to_worklist(params.worklist_id, &params.track_ids),
             rv_core::LibraryChangeReason::Worklists,
             params.track_ids.clone(),
-        );
+        )?;
         Ok(CountResult {
             count: as_count(count),
         })
     }
 
     pub fn move_tracks(&self, params: &MoveTracksParams) -> Result<CountResult, RpcErrorPayload> {
-        let count = rpc(self.repo().move_tracks_between_worklists(
-            params.from_worklist_id,
-            params.to_worklist_id,
-            &params.track_ids,
-        ))?;
-        self.library_changed(
+        let count = self.worklist_op(
+            self.repo().move_tracks_between_worklists(
+                params.from_worklist_id,
+                params.to_worklist_id,
+                &params.track_ids,
+            ),
             rv_core::LibraryChangeReason::Worklists,
             params.track_ids.clone(),
-        );
+        )?;
         Ok(CountResult {
             count: as_count(count),
         })
@@ -258,13 +315,12 @@ impl AppService {
         &self,
         params: &WorklistTracksParams,
     ) -> Result<CountResult, RpcErrorPayload> {
-        let count = rpc(self
-            .repo()
-            .remove_tracks_from_worklist(params.worklist_id, &params.track_ids))?;
-        self.library_changed(
+        let count = self.worklist_op(
+            self.repo()
+                .remove_tracks_from_worklist(params.worklist_id, &params.track_ids),
             rv_core::LibraryChangeReason::Remove,
             params.track_ids.clone(),
-        );
+        )?;
         Ok(CountResult {
             count: as_count(count),
         })
@@ -274,13 +330,12 @@ impl AppService {
         &self,
         params: &ReorderTracksParams,
     ) -> Result<OkResult, RpcErrorPayload> {
-        rpc(self
-            .repo()
-            .reorder_worklist_tracks(params.worklist_id, &params.ordered_track_ids))?;
-        self.library_changed(
+        self.worklist_op(
+            self.repo()
+                .reorder_worklist_tracks(params.worklist_id, &params.ordered_track_ids),
             rv_core::LibraryChangeReason::Worklists,
             params.ordered_track_ids.clone(),
-        );
+        )?;
         Ok(OkResult::OK)
     }
 
@@ -289,6 +344,42 @@ impl AppService {
         input: UpdateTagsInput,
     ) -> Result<ApplyEditsResult, RpcErrorPayload> {
         self.apply_tag_edits(input, MediaOperation::Edit).await
+    }
+
+    async fn run_edit_mutation<T, Fut>(
+        &self,
+        operation: MediaOperation,
+        total: i64,
+        reason: rv_core::LibraryChangeReason,
+        work: impl FnOnce(std::sync::Arc<dyn Fn(usize, usize) + Send + Sync>) -> Fut,
+        outcomes: impl FnOnce(&T) -> (i64, i64, i64),
+        changed_ids: fn(&T) -> &[i64],
+    ) -> Result<T, RpcErrorPayload>
+    where
+        Fut: std::future::Future<Output = Result<T, rv_media::EditError>>,
+    {
+        let result = match self
+            .media_operations()
+            .observe_mutation(operation, total, work, outcomes)
+            .await
+        {
+            Ok(result) => result,
+            Err(error) => {
+                if let Some(ids) = error.partial.as_ref().map(|p| match p {
+                    PartialEditCommit::Apply {
+                        updated_track_ids, ..
+                    } => updated_track_ids,
+                    PartialEditCommit::Undo {
+                        restored_track_ids, ..
+                    } => restored_track_ids,
+                }) {
+                    self.library_changed(reason, ids.clone());
+                }
+                return Err(map_domain_error_to_rpc(error));
+            }
+        };
+        self.library_changed(reason, changed_ids(&result).to_vec());
+        Ok(result)
     }
 
     async fn apply_tag_edits(
@@ -304,35 +395,15 @@ impl AppService {
             data_dir: self.data_dir().to_path_buf(),
             edits: input.edits,
         };
-        let result = match self
-            .media_operations()
-            .observe_mutation(
-                operation,
-                total,
-                |progress| apply_track_edits_with_progress(self.db(), &request, Some(progress)),
-                |result| edit_outcomes(total, result),
-            )
-            .await
-        {
-            Ok(result) => result,
-            Err(error) => {
-                if let Some(PartialEditCommit::Apply {
-                    updated_track_ids, ..
-                }) = &error.partial
-                {
-                    self.library_changed(
-                        rv_core::LibraryChangeReason::Edit,
-                        updated_track_ids.clone(),
-                    );
-                }
-                return Err(map_domain_error_to_rpc(error));
-            }
-        };
-        self.library_changed(
+        self.run_edit_mutation(
+            operation,
+            total,
             rv_core::LibraryChangeReason::Edit,
-            result.updated_track_ids.clone(),
-        );
-        Ok(result)
+            |progress| apply_track_edits_with_progress(self.db(), &request, Some(progress)),
+            |result| edit_outcomes(total, result),
+            |result| &result.updated_track_ids,
+        )
+        .await
     }
 
     pub async fn set_cover(
@@ -363,43 +434,23 @@ impl AppService {
         &self,
         params: &UndoBatchParams,
     ) -> Result<UndoBatchResult, RpcErrorPayload> {
-        let result = match self
-            .media_operations()
-            .observe_mutation(
-                MediaOperation::Undo,
-                0,
-                |progress| {
-                    undo_edit_batch_with_progress(
-                        self.db(),
-                        params.batch_id,
-                        self.data_dir(),
-                        Some(progress),
-                        self.taglib_executor(),
-                    )
-                },
-                undo_outcomes,
-            )
-            .await
-        {
-            Ok(result) => result,
-            Err(error) => {
-                if let Some(PartialEditCommit::Undo {
-                    restored_track_ids, ..
-                }) = &error.partial
-                {
-                    self.library_changed(
-                        rv_core::LibraryChangeReason::Undo,
-                        restored_track_ids.clone(),
-                    );
-                }
-                return Err(map_domain_error_to_rpc(error));
-            }
-        };
-        self.library_changed(
+        self.run_edit_mutation(
+            MediaOperation::Undo,
+            0,
             rv_core::LibraryChangeReason::Undo,
-            result.restored_track_ids.clone(),
-        );
-        Ok(result)
+            |progress| {
+                undo_edit_batch_with_progress(
+                    self.db(),
+                    params.batch_id,
+                    self.data_dir(),
+                    Some(progress),
+                    self.taglib_executor(),
+                )
+            },
+            undo_outcomes,
+            |result| &result.restored_track_ids,
+        )
+        .await
     }
 
     pub fn batch_diff(&self, params: &UndoBatchParams) -> Result<EditBatchDiff, RpcErrorPayload> {
@@ -422,43 +473,23 @@ impl AppService {
     ) -> Result<ApplyEditsResult, RpcErrorPayload> {
         validate::validate_batch_rules(&request.rules)?;
         let total = as_count(request.track_ids.len());
-        let result = match self
-            .media_operations()
-            .observe_mutation(
-                MediaOperation::BatchEdit,
-                total,
-                |progress| {
-                    apply_batch_edit_with_progress(
-                        self.db(),
-                        self.data_dir(),
-                        request,
-                        Some(progress),
-                        self.taglib_executor(),
-                    )
-                },
-                |result| edit_outcomes(total, result),
-            )
-            .await
-        {
-            Ok(result) => result,
-            Err(error) => {
-                if let Some(PartialEditCommit::Apply {
-                    updated_track_ids, ..
-                }) = &error.partial
-                {
-                    self.library_changed(
-                        rv_core::LibraryChangeReason::Edit,
-                        updated_track_ids.clone(),
-                    );
-                }
-                return Err(map_domain_error_to_rpc(error));
-            }
-        };
-        self.library_changed(
+        self.run_edit_mutation(
+            MediaOperation::BatchEdit,
+            total,
             rv_core::LibraryChangeReason::Edit,
-            result.updated_track_ids.clone(),
-        );
-        Ok(result)
+            |progress| {
+                apply_batch_edit_with_progress(
+                    self.db(),
+                    self.data_dir(),
+                    request,
+                    Some(progress),
+                    self.taglib_executor(),
+                )
+            },
+            |result| edit_outcomes(total, result),
+            |result| &result.updated_track_ids,
+        )
+        .await
     }
 
     pub fn transcode_presets_list(&self) -> Vec<TranscodePreset> {
@@ -498,18 +529,24 @@ impl AppService {
     /// Startup snapshot paired with `has_ws`: `true` iff SQLite holds a `"workspace"` row that
     /// parses cleanly as [`WorkspaceState`] and passes [`WorkspaceState::validate`].
     pub fn initial_settings(&self) -> Result<(SettingsSnapshot, bool), RpcErrorPayload> {
-        let revision = self.lock_settings();
+        let mut state = self.lock_settings();
+        let db_rev = self.db().data_revision();
+        if let Some((cached_db_rev, snapshot, has_ws)) = &state.cached
+            && *cached_db_rev == db_rev
+            && snapshot.revision == state.revision
+        {
+            return Ok((snapshot.clone(), *has_ws));
+        }
         let (mut settings, raw_workspace) = rpc(self.settings_service().get_with_raw_workspace())?;
         let parsed = Self::try_parse_workspace_setting(raw_workspace.as_deref());
         let has_ws = parsed.is_some();
         settings.workspace = parsed.unwrap_or_default();
-        Ok((
-            SettingsSnapshot {
-                settings,
-                revision: *revision,
-            },
-            has_ws,
-        ))
+        let snapshot = SettingsSnapshot {
+            settings,
+            revision: state.revision,
+        };
+        state.cached = Some((db_rev, snapshot.clone(), has_ws));
+        Ok((snapshot, has_ws))
     }
 
     /// The stored settings and the revision of the last write they include.
@@ -546,10 +583,6 @@ impl AppService {
             .and_then(|raw| validate::parse_workspace(&raw).ok())
     }
 
-    pub(crate) fn parse_workspace_setting(raw: Option<&str>) -> WorkspaceState {
-        Self::try_parse_workspace_setting(raw).unwrap_or_default()
-    }
-
     pub fn reset_settings(
         &self,
         params: &SettingsResetParams,
@@ -571,21 +604,31 @@ impl AppService {
         })
     }
 
+    forward_rpc_ok! {
+        fn log_frontend(entry: &FrontendLogEntry) => |s| s.logger_mut_write(entry);
+        fn open_tool_window(params: &OpenToolWindowInput) => |s| s.shell_hooks().open_tool_window(params);
+        fn close_tool_window(params: &WindowIdParams) => |s| s.shell_hooks().close_tool_window(&params.window_id);
+        fn providers_delete(params: &IdParams) => |s| rpc(s.providers().delete_provider(params.id));
+        fn providers_set_api_key(params: &SetApiKeyParams) => |s| rpc(s.providers().set_api_key(params.id, &params.api_key));
+        fn providers_clear_api_key(params: &IdParams) => |s| rpc(s.providers().clear_api_key(params.id));
+        fn skills_remove(params: &NameParams) => |s| rpc(s.skills().remove(&params.name));
+        fn mcp_set_secret(params: &SetMcpSecretParams) => |s| rpc(s.mcp().set_secret(
+            params.id,
+            params.secret.token.as_deref(),
+            params.secret.headers.as_ref(),
+            params.secret.client_secret.as_deref(),
+        ));
+    }
+
     pub fn reveal_data_dir(&self) -> Result<OkResult, RpcErrorPayload> {
         std::fs::create_dir_all(self.data_dir()).map_err(map_domain_error_to_rpc)?;
         self.shell_hooks().reveal_in_file_manager(self.data_dir())?;
         Ok(OkResult::OK)
     }
 
-    pub fn log_frontend(&self, entry: &FrontendLogEntry) -> Result<OkResult, RpcErrorPayload> {
-        self.logger_mut_write(entry)?;
-        Ok(OkResult::OK)
-    }
-
     pub fn logs_status(&self) -> Result<rv_core::LogsStatus, RpcErrorPayload> {
         self.logger().prune_logs_now();
-        let settings = self.get_settings()?;
-        Ok(self.logger().get_status(&settings))
+        Ok(self.logger().get_status(&self.get_settings()?))
     }
 
     pub fn reveal_logs_dir(&self) -> Result<OkResult, RpcErrorPayload> {
@@ -613,19 +656,6 @@ impl AppService {
             now: None,
         })
         .map_err(map_domain_error_to_rpc)
-    }
-
-    pub fn open_tool_window(
-        &self,
-        params: &OpenToolWindowInput,
-    ) -> Result<OkResult, RpcErrorPayload> {
-        self.shell_hooks().open_tool_window(params)?;
-        Ok(OkResult::OK)
-    }
-
-    pub fn close_tool_window(&self, params: &WindowIdParams) -> Result<OkResult, RpcErrorPayload> {
-        self.shell_hooks().close_tool_window(&params.window_id)?;
-        Ok(OkResult::OK)
     }
 
     pub fn sync_workspace(
@@ -663,155 +693,39 @@ impl AppService {
         Ok(OkResult::OK)
     }
 
-    pub fn providers_list(&self) -> Result<Vec<ProviderSummary>, RpcErrorPayload> {
-        rpc(self.providers().list_providers())
+    forward_rpc_mapped! {
+        fn providers_create(input: CreateProviderInput) -> ProviderSummary => |s| s.providers().create_provider(input);
+        fn providers_update(input: UpdateProviderInput) -> ProviderSummary => |s| s.providers().update_provider(input);
+        fn providers_set_default(params: &IdParams) -> ProviderSummary => |s| s.providers().set_default_provider(params.id);
+        fn skills_get(params: &NameParams) -> SkillDetail => |s| s.skills().get(&params.name);
+        /// The built-in skill as shipped, even when a user skill with the same name overrides it.
+        fn skills_get_builtin(params: &NameParams) -> SkillDetail => |s| s.skills().get_builtin(&params.name);
+        fn skills_install(params: &InstallSkillParams) -> SkillSummary => |s| s.skills().install(&params.source_path, params.overwrite.unwrap_or(false));
+        fn skills_set_enabled(params: &SetSkillEnabledParams) -> SkillSummary => |s| s.skills().set_enabled(&params.name, params.enabled);
+        fn agent_conversations_list(params: &ConversationsListParams) -> Vec<ConversationSummary> => |s| s.persistence().list_conversations(params.worklist_id);
+        fn agent_conversation_create(input: CreateConversationInput) -> ConversationSummary => |s| s.persistence().create_conversation(input);
+        fn agent_conversation_rename(params: &RenameConversationParams) -> ConversationSummary => |s| s.persistence().rename_conversation(params.conversation_id, &params.title);
+        /// One conversation's summary (its provider, model and worklist scope).
+        fn agent_conversation(params: &ConversationIdParams) -> ConversationSummary => |s| s.persistence().get_conversation(params.conversation_id);
+        /// A value the chat UI keeps beside its conversations (e.g. a context-meter checkpoint),
+        /// under its own `namespace`.
+        fn agent_ui_meta(namespace: &str, key: &str) -> Option<Value> => |s| s.persistence().meta_get(namespace, key);
+        fn set_agent_ui_meta(namespace: &str, key: &str, value: &Value) -> () => |s| s.persistence().meta_set(namespace, key, value);
+        fn delete_agent_ui_meta(namespace: &str, key: &str) -> () => |s| s.persistence().meta_delete(namespace, key);
+        fn agent_messages_list(params: &MessagesListParams) -> rv_core::AgentMessagesPage => |s| s.persistence().list_messages(params.conversation_id, params.before_id, params.limit);
+        fn mcp_create(input: CreateMcpServerInput) -> McpServerSummary => |s| s.mcp().create_server(input);
+        fn mcp_update(input: UpdateMcpServerInput) -> McpServerSummary => |s| s.mcp().update_server(input);
+        fn mcp_tools(params: &McpToolsParams) -> Vec<McpToolInfo> => |s| s.mcp().list_tools(params.id);
     }
 
-    pub fn providers_create(
-        &self,
-        input: CreateProviderInput,
-    ) -> Result<ProviderSummary, RpcErrorPayload> {
-        rpc(self.providers().create_provider(input))
-    }
-
-    pub fn providers_update(
-        &self,
-        input: UpdateProviderInput,
-    ) -> Result<ProviderSummary, RpcErrorPayload> {
-        rpc(self.providers().update_provider(input))
-    }
-
-    pub fn providers_delete(&self, params: &IdParams) -> Result<OkResult, RpcErrorPayload> {
-        rpc(self.providers().delete_provider(params.id))?;
-        Ok(OkResult::OK)
-    }
-
-    pub fn providers_set_default(
-        &self,
-        params: &IdParams,
-    ) -> Result<ProviderSummary, RpcErrorPayload> {
-        rpc(self.providers().set_default_provider(params.id))
-    }
-
-    pub fn providers_set_api_key(
-        &self,
-        params: &SetApiKeyParams,
-    ) -> Result<OkResult, RpcErrorPayload> {
-        rpc(self.providers().set_api_key(params.id, &params.api_key))?;
-        Ok(OkResult::OK)
-    }
-
-    pub fn providers_clear_api_key(&self, params: &IdParams) -> Result<OkResult, RpcErrorPayload> {
-        rpc(self.providers().clear_api_key(params.id))?;
-        Ok(OkResult::OK)
-    }
-
-    pub async fn providers_test_connection(
-        &self,
-        params: &IdParams,
-    ) -> Result<ProviderTestResult, RpcErrorPayload> {
-        self.providers()
-            .test_connection(params.id)
-            .await
-            .map_err(map_domain_error_to_rpc)
-    }
-
-    pub async fn providers_list_models(
-        &self,
-        params: &IdParams,
-    ) -> Result<Vec<String>, RpcErrorPayload> {
-        self.providers()
-            .list_models(params.id, std::time::Duration::from_secs(10))
-            .await
-            .map_err(map_domain_error_to_rpc)
-    }
-
-    pub fn skills_list(&self) -> Result<Vec<SkillSummary>, RpcErrorPayload> {
-        rpc(self.skills().list())
-    }
-
-    pub fn skills_get(&self, params: &NameParams) -> Result<SkillDetail, RpcErrorPayload> {
-        rpc(self.skills().get(&params.name))
-    }
-
-    /// The built-in skill as shipped, even when a user skill with the same name overrides it.
-    pub fn skills_get_builtin(&self, params: &NameParams) -> Result<SkillDetail, RpcErrorPayload> {
-        rpc(self.skills().get_builtin(&params.name))
-    }
-
-    pub fn skills_install(
-        &self,
-        params: &InstallSkillParams,
-    ) -> Result<SkillSummary, RpcErrorPayload> {
-        rpc(self
-            .skills()
-            .install(&params.source_path, params.overwrite.unwrap_or(false)))
-    }
-
-    pub fn skills_remove(&self, params: &NameParams) -> Result<OkResult, RpcErrorPayload> {
-        rpc(self.skills().remove(&params.name))?;
-        Ok(OkResult::OK)
-    }
-
-    pub fn skills_set_enabled(
-        &self,
-        params: &SetSkillEnabledParams,
-    ) -> Result<SkillSummary, RpcErrorPayload> {
-        rpc(self.skills().set_enabled(&params.name, params.enabled))
-    }
-
-    pub fn agent_conversations_list(
-        &self,
-        params: &ConversationsListParams,
-    ) -> Result<Vec<ConversationSummary>, RpcErrorPayload> {
-        rpc(self.persistence().list_conversations(params.worklist_id))
-    }
-
-    pub fn agent_conversation_create(
-        &self,
-        input: CreateConversationInput,
-    ) -> Result<ConversationSummary, RpcErrorPayload> {
-        rpc(self.persistence().create_conversation(input))
-    }
-
-    pub fn agent_conversation_rename(
-        &self,
-        params: &RenameConversationParams,
-    ) -> Result<ConversationSummary, RpcErrorPayload> {
-        rpc(self
-            .persistence()
-            .rename_conversation(params.conversation_id, &params.title))
-    }
-
-    /// One conversation's summary (its provider, model and worklist scope).
-    pub fn agent_conversation(
-        &self,
-        params: &ConversationIdParams,
-    ) -> Result<ConversationSummary, RpcErrorPayload> {
-        rpc(self.persistence().get_conversation(params.conversation_id))
-    }
-
-    /// A value the chat UI keeps beside its conversations (e.g. a context-meter checkpoint),
-    /// under its own `namespace`.
-    pub fn agent_ui_meta(
-        &self,
-        namespace: &str,
-        key: &str,
-    ) -> Result<Option<Value>, RpcErrorPayload> {
-        rpc(self.persistence().meta_get(namespace, key))
-    }
-
-    pub fn set_agent_ui_meta(
-        &self,
-        namespace: &str,
-        key: &str,
-        value: &Value,
-    ) -> Result<(), RpcErrorPayload> {
-        rpc(self.persistence().meta_set(namespace, key, value))
-    }
-
-    pub fn delete_agent_ui_meta(&self, namespace: &str, key: &str) -> Result<(), RpcErrorPayload> {
-        rpc(self.persistence().meta_delete(namespace, key))
+    forward_rpc_mapped! {
+        async
+        fn providers_test_connection(params: &IdParams) -> ProviderTestResult => |s| s.providers().test_connection(params.id);
+        fn providers_list_models(params: &IdParams) -> Vec<String> => |s| s.providers().list_models(params.id, std::time::Duration::from_secs(10));
+        fn agent_compact(params: &ConversationIdParams) -> rv_core::AgentCompactResult => |s| s.agent().compact_conversation(params.conversation_id);
+        fn mcp_connect(params: &IdParams) -> McpServerStatus => |s| s.mcp().connect(params.id);
+        fn mcp_disconnect(params: &IdParams) -> McpServerStatus => |s| s.mcp().disconnect(params.id);
+        fn mcp_oauth_start(params: &IdParams) -> McpServerStatus => |s| s.mcp().oauth_start(params.id);
     }
 
     pub fn agent_conversation_delete(
@@ -824,55 +738,13 @@ impl AppService {
             .delete_conversation(params.conversation_id))?;
         Ok(OkResult::OK)
     }
-
-    pub fn agent_messages_list(
-        &self,
-        params: &MessagesListParams,
-    ) -> Result<rv_core::AgentMessagesPage, RpcErrorPayload> {
-        rpc(self.persistence().list_messages(
-            params.conversation_id,
-            params.before_id,
-            params.limit,
-        ))
-    }
-
-    pub async fn agent_compact(
-        &self,
-        params: &ConversationIdParams,
-    ) -> Result<rv_core::AgentCompactResult, RpcErrorPayload> {
-        self.agent()
-            .compact_conversation(params.conversation_id)
-            .await
-            .map_err(map_domain_error_to_rpc)
-    }
-
     pub fn agent_status(&self) -> rv_core::AgentRunStatus {
         self.agent().get_status()
     }
-
     pub fn agent_cancel(&self, params: &ConversationIdParams) -> OkResult {
         self.cancel_conversation_streams(params.conversation_id);
         OkResult::OK
     }
-
-    pub fn mcp_list(&self) -> Result<Vec<McpServerSummary>, RpcErrorPayload> {
-        rpc(self.mcp().list_servers())
-    }
-
-    pub fn mcp_create(
-        &self,
-        input: CreateMcpServerInput,
-    ) -> Result<McpServerSummary, RpcErrorPayload> {
-        rpc(self.mcp().create_server(input))
-    }
-
-    pub fn mcp_update(
-        &self,
-        input: UpdateMcpServerInput,
-    ) -> Result<McpServerSummary, RpcErrorPayload> {
-        rpc(self.mcp().update_server(input))
-    }
-
     pub async fn mcp_delete(&self, params: &IdParams) -> Result<OkResult, RpcErrorPayload> {
         self.mcp()
             .delete_server(params.id)
@@ -880,52 +752,6 @@ impl AppService {
             .map_err(map_domain_error_to_rpc)?;
         Ok(OkResult::OK)
     }
-
-    pub fn mcp_set_secret(&self, params: &SetMcpSecretParams) -> Result<OkResult, RpcErrorPayload> {
-        rpc(self.mcp().set_secret(
-            params.id,
-            params.secret.token.as_deref(),
-            params.secret.headers.as_ref(),
-            params.secret.client_secret.as_deref(),
-        ))?;
-        Ok(OkResult::OK)
-    }
-
-    pub async fn mcp_connect(&self, params: &IdParams) -> Result<McpServerStatus, RpcErrorPayload> {
-        self.mcp()
-            .connect(params.id)
-            .await
-            .map_err(map_domain_error_to_rpc)
-    }
-
-    pub async fn mcp_disconnect(
-        &self,
-        params: &IdParams,
-    ) -> Result<McpServerStatus, RpcErrorPayload> {
-        self.mcp()
-            .disconnect(params.id)
-            .await
-            .map_err(map_domain_error_to_rpc)
-    }
-
-    pub fn mcp_statuses(&self) -> Result<Vec<McpServerStatus>, RpcErrorPayload> {
-        rpc(self.mcp().statuses())
-    }
-
-    pub fn mcp_tools(&self, params: &McpToolsParams) -> Result<Vec<McpToolInfo>, RpcErrorPayload> {
-        rpc(self.mcp().list_tools(params.id))
-    }
-
-    pub async fn mcp_oauth_start(
-        &self,
-        params: &IdParams,
-    ) -> Result<McpServerStatus, RpcErrorPayload> {
-        self.mcp()
-            .oauth_start(params.id)
-            .await
-            .map_err(map_domain_error_to_rpc)
-    }
-
     pub fn mcp_oauth_cancel(&self, params: &IdParams) -> OkResult {
         self.mcp().oauth_cancel(params.id);
         OkResult::OK
@@ -975,120 +801,87 @@ impl AppService {
     // inlining all 16 RPC futures into this state machine overflows the
     // default 2 MiB test thread.
     async fn dispatch_known(&self, method: &str, params: Value) -> Result<Value, RpcErrorPayload> {
-        match method {
-            "library.query" => {
+        macro_rules! arm {
+            (empty_blocking $handler:ident) => {{
+                validate::empty(&params)?;
+                self.json_blocking(|app| app.$handler()).await
+            }};
+            (blocking_ref $val:ident => $handler:ident) => {{
+                let parsed = validate::$val(&params)?;
+                self.json_blocking(move |app| app.$handler(&parsed)).await
+            }};
+            (blocking_val $val:ident => $handler:ident) => {{
+                let parsed = validate::$val(&params)?;
+                self.json_blocking(move |app| app.$handler(parsed)).await
+            }};
+            (async_ref $val:ident => $handler:ident) => {{
+                let parsed = validate::$val(&params)?;
+                json_of(&Box::pin(self.$handler(&parsed)).await?)
+            }};
+            (async_val $val:ident => $handler:ident) => {{
+                let parsed = validate::$val(&params)?;
+                json_of(&Box::pin(self.$handler(parsed)).await?)
+            }};
+            (sync_ref $val:ident => $handler:ident) => {
+                json_of(&self.$handler(&validate::$val(&params)?)?)
+            };
+            (sync_ok $val:ident => $handler:ident) => {
+                json_of(&self.$handler(&validate::$val(&params)?))
+            };
+            (custom $body:block) => {
+                $body
+            };
+        }
+        macro_rules! route {
+            ($($name:literal => $kind:ident ($($spec:tt)*)),* $(,)?) => {
+                match method {
+                    $($name => arm!($kind $($spec)*),)*
+                    _ => Err(invalid_argument(format!("Unknown RPC method: {method}"))),
+                }
+            };
+        }
+
+        route! {
+            "library.query" => custom ({
                 let query = validate::library_query(&params)?;
                 validate::library_page_into_checked_value(
                     Box::pin(self.run_blocking(move |app| app.query_tracks(&query))).await?,
                 )
-            }
-            "library.counts" => {
-                let parsed = validate::worklist_id_params(&params)?;
-                self.json_blocking(move |app| app.view_counts(&parsed))
-                    .await
-            }
-            "library.overview" => {
-                let parsed = validate::worklist_id_params(&params)?;
-                self.json_blocking(move |app| app.overview(&parsed)).await
-            }
-            "library.listValues" => {
-                let parsed = validate::list_values(&params)?;
-                self.json_blocking(move |app| app.list_field_values(&parsed))
-                    .await
-            }
-            "library.listAlbums" => {
-                let parsed = validate::worklist_id_params(&params)?;
-                self.json_blocking(move |app| app.list_albums(&parsed))
-                    .await
-            }
-            "library.listArtists" => {
-                let parsed = validate::worklist_id_params(&params)?;
-                self.json_blocking(move |app| app.list_artists(&parsed))
-                    .await
-            }
-            "library.tracksGet" => {
+            }),
+            "library.counts" => blocking_ref (worklist_id_params => view_counts),
+            "library.overview" => blocking_ref (worklist_id_params => overview),
+            "library.listValues" => blocking_ref (list_values => list_field_values),
+            "library.listAlbums" => blocking_ref (worklist_id_params => list_albums),
+            "library.listArtists" => blocking_ref (worklist_id_params => list_artists),
+            "library.tracksGet" => custom ({
                 let parsed = validate::track_ids(&params)?;
                 validate::track_details_into_checked_value(
                     Box::pin(self.run_blocking(move |app| app.get_tracks(&parsed))).await?,
                 )
-            }
-            "library.trackReveal" => {
-                let parsed = validate::track_id(&params)?;
-                self.json_blocking(move |app| app.reveal_track(&parsed))
-                    .await
-            }
-            "library.trackWorklists" => {
-                let parsed = validate::track_worklists(&params)?;
-                self.json_blocking(move |app| app.track_worklists(&parsed))
-                    .await
-            }
-            "library.rootsList" => {
-                validate::empty(&params)?;
-                self.json_blocking(|app| app.list_roots()).await
-            }
-            "library.rootRemove" => {
-                let parsed = validate::path_params(&params)?;
-                self.json_blocking(move |app| app.remove_root(&parsed))
-                    .await
-            }
-            "worklists.list" => {
-                validate::empty(&params)?;
-                self.json_blocking(|app| app.list_worklists()).await
-            }
-            "worklists.create" => {
-                let parsed = validate::create_worklist(&params)?;
-                self.json_blocking(move |app| app.create_worklist(&parsed))
-                    .await
-            }
-            "worklists.rename" => {
-                let parsed = validate::rename_worklist(&params)?;
-                self.json_blocking(move |app| app.rename_worklist(&parsed))
-                    .await
-            }
-            "worklists.reorder" => {
-                let parsed = validate::reorder_worklists(&params)?;
-                self.json_blocking(move |app| app.reorder_worklists(&parsed))
-                    .await
-            }
-            "worklists.duplicate" => {
-                let parsed = validate::duplicate_worklist(&params)?;
-                self.json_blocking(move |app| app.duplicate_worklist(&parsed))
-                    .await
-            }
-            "worklists.clear" => {
-                let parsed = validate::worklist_only(&params)?;
-                self.json_blocking(move |app| app.clear_worklist(&parsed))
-                    .await
-            }
-            "worklists.delete" => {
-                let parsed = validate::worklist_only(&params)?;
-                self.json_blocking(move |app| app.delete_worklist(&parsed))
-                    .await
-            }
-            "worklists.addPaths" => {
-                let parsed = validate::add_paths(&params)?;
-                json_of(&Box::pin(self.add_paths(&parsed)).await?)
-            }
-            "worklists.addTracks" => {
+            }),
+            "library.trackReveal" => blocking_ref (track_id => reveal_track),
+            "library.trackWorklists" => blocking_ref (track_worklists => track_worklists),
+            "library.rootsList" => empty_blocking (list_roots),
+            "library.rootRemove" => blocking_ref (path_params => remove_root),
+            "worklists.list" => empty_blocking (list_worklists),
+            "worklists.create" => blocking_ref (create_worklist => create_worklist),
+            "worklists.rename" => blocking_ref (rename_worklist => rename_worklist),
+            "worklists.reorder" => blocking_ref (reorder_worklists => reorder_worklists),
+            "worklists.duplicate" => blocking_ref (duplicate_worklist => duplicate_worklist),
+            "worklists.clear" => blocking_ref (worklist_only => clear_worklist),
+            "worklists.delete" => blocking_ref (worklist_only => delete_worklist),
+            "worklists.addPaths" => async_ref (add_paths => add_paths),
+            "worklists.addTracks" => custom ({
                 let parsed = validate::worklist_tracks(&params, 0)?;
                 self.json_blocking(move |app| app.add_tracks(&parsed)).await
-            }
-            "worklists.moveTracks" => {
-                let parsed = validate::move_tracks(&params)?;
-                self.json_blocking(move |app| app.move_tracks(&parsed))
-                    .await
-            }
-            "worklists.removeTracks" => {
+            }),
+            "worklists.moveTracks" => blocking_ref (move_tracks => move_tracks),
+            "worklists.removeTracks" => custom ({
                 let parsed = validate::worklist_tracks(&params, 0)?;
-                self.json_blocking(move |app| app.remove_tracks(&parsed))
-                    .await
-            }
-            "worklists.reorderTracks" => {
-                let parsed = validate::reorder_tracks(&params)?;
-                self.json_blocking(move |app| app.reorder_tracks(&parsed))
-                    .await
-            }
-            "worklists.selectionSummary" => {
+                self.json_blocking(move |app| app.remove_tracks(&parsed)).await
+            }),
+            "worklists.reorderTracks" => blocking_ref (reorder_tracks => reorder_tracks),
+            "worklists.selectionSummary" => custom ({
                 let parsed = validate::worklist_tracks(&params, 0)?;
                 validate::selection_summary_into_checked_value(
                     Box::pin(self.run_blocking(move |app| {
@@ -1096,275 +889,96 @@ impl AppService {
                     }))
                     .await?,
                 )
-            }
-            "edit.updateTags" => {
-                let parsed = validate::update_tags(&params)?;
-                json_of(&Box::pin(self.update_tags(parsed)).await?)
-            }
-            "edit.setCover" => {
-                let parsed = validate::set_cover(&params)?;
-                json_of(&Box::pin(self.set_cover(parsed)).await?)
-            }
-            "edit.undoBatch" => {
-                let parsed = validate::batch_id(&params)?;
-                json_of(&Box::pin(self.undo_batch(&parsed)).await?)
-            }
-            "edit.batchDiff" => {
-                let parsed = validate::batch_id(&params)?;
-                self.json_blocking(move |app| app.batch_diff(&parsed)).await
-            }
-            "edit.batchPreview" => {
-                let parsed = validate::batch_request(&params)?;
-                json_of(&Box::pin(self.batch_preview(&parsed)).await?)
-            }
-            "edit.batchApply" => {
-                let parsed = validate::batch_request(&params)?;
-                json_of(&Box::pin(self.batch_apply(&parsed)).await?)
-            }
+            }),
+            "edit.updateTags" => async_val (update_tags => update_tags),
+            "edit.setCover" => async_val (set_cover => set_cover),
+            "edit.undoBatch" => async_ref (batch_id => undo_batch),
+            "edit.batchDiff" => blocking_ref (batch_id => batch_diff),
+            "edit.batchPreview" => async_ref (batch_request => batch_preview),
+            "edit.batchApply" => async_ref (batch_request => batch_apply),
             // File probes, cache directory walks and cover extraction block as well.
-            "playback.playableInfo" => {
-                let track_id = validate::playable_track(&params)?;
-                self.json_blocking(move |app| app.playable_info(track_id))
-                    .await
-            }
-            "playback.cacheStatus" => {
-                validate::empty(&params)?;
-                self.json_blocking(|app| app.playback_cache_status()).await
-            }
-            "playback.cacheClear" => {
-                validate::empty(&params)?;
-                self.json_blocking(|app| app.playback_cache_clear()).await
-            }
-            "media.resolveCover" => {
-                let track_id = validate::playable_track(&params)?;
-                self.json_blocking(move |app| app.resolve_cover(track_id))
-                    .await
-            }
-            "media.resolveAudio" => {
-                let track_id = validate::playable_track(&params)?;
-                self.json_blocking(move |app| app.resolve_audio(track_id))
-                    .await
-            }
-            "transcode.presetsList" => {
+            "playback.playableInfo" => blocking_val (playable_track => playable_info),
+            "playback.cacheStatus" => empty_blocking (playback_cache_status),
+            "playback.cacheClear" => empty_blocking (playback_cache_clear),
+            "media.resolveCover" => blocking_val (playable_track => resolve_cover),
+            "media.resolveAudio" => blocking_val (playable_track => resolve_audio),
+            "transcode.presetsList" => custom ({
                 validate::empty(&params)?;
                 json_of(&self.transcode_presets_list())
-            }
-            "transcode.start" => {
-                let parsed = validate::transcode(&params)?;
-                json_of(&Box::pin(self.transcode_start(&parsed)).await?)
-            }
-            "settings.get" => {
-                validate::empty(&params)?;
-                self.json_blocking(|app| app.settings_snapshot()).await
-            }
-            "settings.set" => {
-                let patch = validate::settings_patch(&params)?;
-                self.json_blocking(move |app| app.set_settings(patch)).await
-            }
-            "settings.reset" => {
-                let parsed = validate::settings_reset(&params)?;
-                self.json_blocking(move |app| app.reset_settings(&parsed))
-                    .await
-            }
+            }),
+            "transcode.start" => async_ref (transcode => transcode_start),
+            "settings.get" => empty_blocking (settings_snapshot),
+            "settings.set" => blocking_val (settings_patch => set_settings),
+            "settings.reset" => blocking_ref (settings_reset => reset_settings),
             // Tool versions (an FFmpeg probe on first use), log files, the diagnostics zip
             // and the file manager all block: run them on the blocking pool.
-            "app.info" => {
+            "app.info" => custom ({
                 validate::empty(&params)?;
                 self.json_blocking(|app| Ok(app.app_info())).await
-            }
-            "app.revealDataDir" => {
-                validate::empty(&params)?;
-                self.json_blocking(|app| app.reveal_data_dir()).await
-            }
-            "app.logFrontend" => {
-                let entry = validate::frontend_log(&params)?;
-                self.json_blocking(move |app| app.log_frontend(&entry))
-                    .await
-            }
-            "app.logsStatus" => {
-                validate::empty(&params)?;
-                self.json_blocking(|app| app.logs_status()).await
-            }
-            "app.revealLogsDir" => {
-                validate::empty(&params)?;
-                self.json_blocking(|app| app.reveal_logs_dir()).await
-            }
-            "app.exportDiagnostics" => {
-                validate::empty(&params)?;
-                self.json_blocking(|app| app.export_diagnostics()).await
-            }
-            "app.setQuitGuard" => json_of(&self.set_quit_guard(validate::quit_active(&params)?)),
-            "app.quitAck" => {
+            }),
+            "app.revealDataDir" => empty_blocking (reveal_data_dir),
+            "app.logFrontend" => blocking_ref (frontend_log => log_frontend),
+            "app.logsStatus" => empty_blocking (logs_status),
+            "app.revealLogsDir" => empty_blocking (reveal_logs_dir),
+            "app.exportDiagnostics" => empty_blocking (export_diagnostics),
+            "app.setQuitGuard" => custom ({
+                json_of(&self.set_quit_guard(validate::quit_active(&params)?))
+            }),
+            "app.quitAck" => custom ({
                 let parsed = validate::quit_ack(&params)?;
                 self.quit_ack(&parsed.request_id);
                 json_of(&OkResult::OK)
-            }
-            "app.confirmQuit" => {
+            }),
+            "app.confirmQuit" => custom ({
                 let parsed = validate::confirm_quit(&params)?;
                 self.confirm_quit(&parsed.request_id, parsed.allow);
                 json_of(&OkResult::OK)
-            }
-            "windows.openToolWindow" => {
-                json_of(&self.open_tool_window(&validate::open_tool_window(&params)?)?)
-            }
-            "windows.closeToolWindow" => {
-                json_of(&self.close_tool_window(&validate::window_id(&params)?)?)
-            }
-            "windows.syncWorkspace" => {
-                json_of(&self.sync_workspace(&validate::sync_workspace(&params)?)?)
-            }
-            "windows.openImageViewer" => {
-                json_of(&self.open_image_viewer(&validate::image_viewer(&params)?)?)
-            }
-            "windows.closeImageViewer" => {
+            }),
+            "windows.openToolWindow" => sync_ref (open_tool_window => open_tool_window),
+            "windows.closeToolWindow" => sync_ref (window_id => close_tool_window),
+            "windows.syncWorkspace" => sync_ref (sync_workspace => sync_workspace),
+            "windows.openImageViewer" => sync_ref (image_viewer => open_image_viewer),
+            "windows.closeImageViewer" => custom ({
                 validate::empty(&params)?;
                 json_of(&self.close_image_viewer()?)
-            }
-            "windows.locateTrack" => {
-                json_of(&self.locate_track(&validate::locate_track(&params)?)?)
-            }
-            "providers.list" => {
-                validate::empty(&params)?;
-                self.json_blocking(|app| app.providers_list()).await
-            }
-            "providers.create" => {
-                let input = validate::create_provider(&params)?;
-                self.json_blocking(move |app| app.providers_create(input))
-                    .await
-            }
-            "providers.update" => {
-                let input = validate::update_provider(&params)?;
-                self.json_blocking(move |app| app.providers_update(input))
-                    .await
-            }
-            "providers.delete" => {
-                let parsed = validate::id_params(&params)?;
-                self.json_blocking(move |app| app.providers_delete(&parsed))
-                    .await
-            }
-            "providers.setDefault" => {
-                let parsed = validate::id_params(&params)?;
-                self.json_blocking(move |app| app.providers_set_default(&parsed))
-                    .await
-            }
-            "providers.setApiKey" => {
-                let parsed = validate::set_api_key(&params)?;
-                self.json_blocking(move |app| app.providers_set_api_key(&parsed))
-                    .await
-            }
-            "providers.clearApiKey" => {
-                let parsed = validate::id_params(&params)?;
-                self.json_blocking(move |app| app.providers_clear_api_key(&parsed))
-                    .await
-            }
-            "providers.testConnection" => {
-                let parsed = validate::id_params(&params)?;
-                json_of(&Box::pin(self.providers_test_connection(&parsed)).await?)
-            }
-            "providers.listModels" => {
-                let parsed = validate::id_params(&params)?;
-                json_of(&Box::pin(self.providers_list_models(&parsed)).await?)
-            }
-            "skills.list" => {
-                validate::empty(&params)?;
-                self.json_blocking(|app| app.skills_list()).await
-            }
-            "skills.get" => {
-                let parsed = validate::name_params(&params)?;
-                self.json_blocking(move |app| app.skills_get(&parsed)).await
-            }
-            "skills.install" => {
-                let parsed = validate::install_skill(&params)?;
-                self.json_blocking(move |app| app.skills_install(&parsed))
-                    .await
-            }
-            "skills.remove" => {
-                let parsed = validate::name_params(&params)?;
-                self.json_blocking(move |app| app.skills_remove(&parsed))
-                    .await
-            }
-            "skills.setEnabled" => {
-                let parsed = validate::set_skill_enabled(&params)?;
-                self.json_blocking(move |app| app.skills_set_enabled(&parsed))
-                    .await
-            }
-            "agent.conversationsList" => {
-                let parsed = validate::conversations(&params)?;
-                self.json_blocking(move |app| app.agent_conversations_list(&parsed))
-                    .await
-            }
-            "agent.conversationCreate" => {
-                let input = validate::create_conversation(&params)?;
-                self.json_blocking(move |app| app.agent_conversation_create(input))
-                    .await
-            }
-            "agent.conversationRename" => {
-                let parsed = validate::rename_conversation(&params)?;
-                self.json_blocking(move |app| app.agent_conversation_rename(&parsed))
-                    .await
-            }
-            "agent.conversationDelete" => {
-                let parsed = validate::conversation_id(&params)?;
-                self.json_blocking(move |app| app.agent_conversation_delete(&parsed))
-                    .await
-            }
-            "agent.messagesList" => {
-                let parsed = validate::messages_list(&params)?;
-                self.json_blocking(move |app| app.agent_messages_list(&parsed))
-                    .await
-            }
-            "agent.compact" => {
-                let parsed = validate::conversation_id(&params)?;
-                json_of(&Box::pin(self.agent_compact(&parsed)).await?)
-            }
-            "agent.status" => {
+            }),
+            "windows.locateTrack" => sync_ref (locate_track => locate_track),
+            "providers.list" => empty_blocking (providers_list),
+            "providers.create" => blocking_val (create_provider => providers_create),
+            "providers.update" => blocking_val (update_provider => providers_update),
+            "providers.delete" => blocking_ref (id_params => providers_delete),
+            "providers.setDefault" => blocking_ref (id_params => providers_set_default),
+            "providers.setApiKey" => blocking_ref (set_api_key => providers_set_api_key),
+            "providers.clearApiKey" => blocking_ref (id_params => providers_clear_api_key),
+            "providers.testConnection" => async_ref (id_params => providers_test_connection),
+            "providers.listModels" => async_ref (id_params => providers_list_models),
+            "skills.list" => empty_blocking (skills_list),
+            "skills.get" => blocking_ref (name_params => skills_get),
+            "skills.install" => blocking_ref (install_skill => skills_install),
+            "skills.remove" => blocking_ref (name_params => skills_remove),
+            "skills.setEnabled" => blocking_ref (set_skill_enabled => skills_set_enabled),
+            "agent.conversationsList" => blocking_ref (conversations => agent_conversations_list),
+            "agent.conversationCreate" => blocking_val (create_conversation => agent_conversation_create),
+            "agent.conversationRename" => blocking_ref (rename_conversation => agent_conversation_rename),
+            "agent.conversationDelete" => blocking_ref (conversation_id => agent_conversation_delete),
+            "agent.messagesList" => blocking_ref (messages_list => agent_messages_list),
+            "agent.compact" => async_ref (conversation_id => agent_compact),
+            "agent.status" => custom ({
                 validate::empty(&params)?;
                 json_of(&self.agent_status())
-            }
-            "agent.cancel" => json_of(&self.agent_cancel(&validate::conversation_id(&params)?)),
-            "mcp.list" => {
-                validate::empty(&params)?;
-                self.json_blocking(|app| app.mcp_list()).await
-            }
-            "mcp.create" => {
-                let input = validate::create_mcp(&params)?;
-                self.json_blocking(move |app| app.mcp_create(input)).await
-            }
-            "mcp.update" => {
-                let input = validate::update_mcp(&params)?;
-                self.json_blocking(move |app| app.mcp_update(input)).await
-            }
-            "mcp.delete" => {
-                let parsed = validate::id_params(&params)?;
-                json_of(&Box::pin(self.mcp_delete(&parsed)).await?)
-            }
-            "mcp.setSecret" => {
-                let parsed = validate::set_mcp_secret(&params)?;
-                self.json_blocking(move |app| app.mcp_set_secret(&parsed))
-                    .await
-            }
-            "mcp.connect" => {
-                let parsed = validate::id_params(&params)?;
-                json_of(&Box::pin(self.mcp_connect(&parsed)).await?)
-            }
-            "mcp.disconnect" => {
-                let parsed = validate::id_params(&params)?;
-                json_of(&Box::pin(self.mcp_disconnect(&parsed)).await?)
-            }
-            "mcp.statuses" => {
-                validate::empty(&params)?;
-                self.json_blocking(|app| app.mcp_statuses()).await
-            }
-            "mcp.tools" => {
-                let parsed = validate::mcp_tools(&params)?;
-                self.json_blocking(move |app| app.mcp_tools(&parsed)).await
-            }
-            "mcp.oauthStart" => {
-                let parsed = validate::id_params(&params)?;
-                json_of(&Box::pin(self.mcp_oauth_start(&parsed)).await?)
-            }
-            "mcp.oauthCancel" => json_of(&self.mcp_oauth_cancel(&validate::id_params(&params)?)),
-            _ => Err(invalid_argument(format!("Unknown RPC method: {method}"))),
+            }),
+            "agent.cancel" => sync_ok (conversation_id => agent_cancel),
+            "mcp.list" => empty_blocking (mcp_list),
+            "mcp.create" => blocking_val (create_mcp => mcp_create),
+            "mcp.update" => blocking_val (update_mcp => mcp_update),
+            "mcp.delete" => async_ref (id_params => mcp_delete),
+            "mcp.setSecret" => blocking_ref (set_mcp_secret => mcp_set_secret),
+            "mcp.connect" => async_ref (id_params => mcp_connect),
+            "mcp.disconnect" => async_ref (id_params => mcp_disconnect),
+            "mcp.statuses" => empty_blocking (mcp_statuses),
+            "mcp.tools" => blocking_ref (mcp_tools => mcp_tools),
+            "mcp.oauthStart" => async_ref (id_params => mcp_oauth_start),
+            "mcp.oauthCancel" => sync_ok (id_params => mcp_oauth_cancel),
         }
     }
 }

@@ -50,9 +50,8 @@ impl SectionHeader {
         }
     }
 
-    pub fn highlighted(mut self, highlighted: bool) -> Self {
-        self.highlighted = highlighted;
-        self
+    builder_setters! {
+        highlighted: bool;
     }
 }
 
@@ -90,14 +89,7 @@ pub struct FieldRow {
     theme: MonoTheme,
 }
 
-impl std::fmt::Debug for FieldRow {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("FieldRow")
-            .field("id", &self.id)
-            .finish_non_exhaustive()
-    }
-}
+impl_debug_non_exhaustive!(FieldRow, id);
 
 impl FieldRow {
     pub fn new(
@@ -115,20 +107,11 @@ impl FieldRow {
         }
     }
 
-    pub fn hint(mut self, hint: Option<SharedString>) -> Self {
-        self.hint = hint;
-        self
-    }
-
-    /// Paint the search-jump highlight.
-    pub fn highlighted(mut self, highlighted: bool) -> Self {
-        self.highlighted = highlighted;
-        self
-    }
-
-    pub fn control(mut self, control: impl IntoElement) -> Self {
-        self.control = Some(control.into_any_element());
-        self
+    builder_setters! {
+        hint: Option<SharedString>;
+        /// Paint the search-jump highlight.
+        highlighted: bool;
+        opt_el control;
     }
 }
 
@@ -214,9 +197,8 @@ impl FieldLabel {
         }
     }
 
-    pub fn id(mut self, id: impl Into<ElementId>) -> Self {
-        self.id = Some(id.into());
-        self
+    builder_setters! {
+        opt_into id: ElementId;
     }
 }
 
@@ -249,14 +231,7 @@ pub struct Panel {
     children: Vec<AnyElement>,
 }
 
-impl std::fmt::Debug for Panel {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("Panel")
-            .field("id", &self.id)
-            .finish_non_exhaustive()
-    }
-}
+impl_debug_non_exhaustive!(Panel, id);
 
 impl Panel {
     pub fn new(theme: MonoTheme) -> Self {
@@ -269,30 +244,16 @@ impl Panel {
         }
     }
 
-    /// Observable id (the panel becomes a test-addressable element).
-    pub fn id(mut self, id: impl Into<ElementId>) -> Self {
-        self.id = Some(id.into());
-        self
-    }
-
-    /// Accessible name summarizing the panel; requires [`Self::id`].
-    pub fn aria_label(mut self, label: impl Into<SharedString>) -> Self {
-        self.aria_label = Some(label.into());
-        self
+    builder_setters! {
+        /// Observable id (the panel becomes a test-addressable element).
+        opt_into id: ElementId;
+        /// Accessible name summarizing the panel; requires [`Self::id`].
+        opt_into aria_label: SharedString;
     }
 }
 
-impl ParentElement for Panel {
-    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
-        self.children.extend(elements);
-    }
-}
-
-impl Styled for Panel {
-    fn style(&mut self) -> &mut StyleRefinement {
-        &mut self.style
-    }
-}
+impl_parent_element!(Panel);
+impl_styled!(Panel);
 
 impl RenderOnce for Panel {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {

@@ -20,59 +20,61 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
-const EN_US_JSON: &str = include_str!(concat!(env!("OUT_DIR"), "/messages/en-US.json"));
-const ZH_HANS_JSON: &str = include_str!(concat!(env!("OUT_DIR"), "/messages/zh-Hans.json"));
-const ZH_HANT_HK_JSON: &str = include_str!(concat!(env!("OUT_DIR"), "/messages/zh-Hant-HK.json"));
-const ZH_HANT_TW_JSON: &str = include_str!(concat!(env!("OUT_DIR"), "/messages/zh-Hant-TW.json"));
-const JA_JSON: &str = include_str!(concat!(env!("OUT_DIR"), "/messages/ja.json"));
-const KO_JSON: &str = include_str!(concat!(env!("OUT_DIR"), "/messages/ko.json"));
-const AR_JSON: &str = include_str!(concat!(env!("OUT_DIR"), "/messages/ar.json"));
-const ES_JSON: &str = include_str!(concat!(env!("OUT_DIR"), "/messages/es.json"));
-const FR_JSON: &str = include_str!(concat!(env!("OUT_DIR"), "/messages/fr.json"));
-const RU_JSON: &str = include_str!(concat!(env!("OUT_DIR"), "/messages/ru.json"));
+const LOCALE_JSONS: [&str; 10] = [
+    include_str!(concat!(env!("OUT_DIR"), "/messages/en-US.json")),
+    include_str!(concat!(env!("OUT_DIR"), "/messages/zh-Hans.json")),
+    include_str!(concat!(env!("OUT_DIR"), "/messages/zh-Hant-HK.json")),
+    include_str!(concat!(env!("OUT_DIR"), "/messages/zh-Hant-TW.json")),
+    include_str!(concat!(env!("OUT_DIR"), "/messages/ja.json")),
+    include_str!(concat!(env!("OUT_DIR"), "/messages/ko.json")),
+    include_str!(concat!(env!("OUT_DIR"), "/messages/ar.json")),
+    include_str!(concat!(env!("OUT_DIR"), "/messages/es.json")),
+    include_str!(concat!(env!("OUT_DIR"), "/messages/fr.json")),
+    include_str!(concat!(env!("OUT_DIR"), "/messages/ru.json")),
+];
+
+fn locale_idx(locale: Locale) -> usize {
+    match locale {
+        Locale::EnUs => 0,
+        Locale::ZhHans => 1,
+        Locale::ZhHantHk => 2,
+        Locale::ZhHantTw => 3,
+        Locale::Ja => 4,
+        Locale::Ko => 5,
+        Locale::Ar => 6,
+        Locale::Es => 7,
+        Locale::Fr => 8,
+        Locale::Ru => 9,
+    }
+}
 
 fn locale_json(locale: Locale) -> &'static str {
-    match locale {
-        Locale::EnUs => EN_US_JSON,
-        Locale::ZhHans => ZH_HANS_JSON,
-        Locale::ZhHantHk => ZH_HANT_HK_JSON,
-        Locale::ZhHantTw => ZH_HANT_TW_JSON,
-        Locale::Ja => JA_JSON,
-        Locale::Ko => KO_JSON,
-        Locale::Ar => AR_JSON,
-        Locale::Es => ES_JSON,
-        Locale::Fr => FR_JSON,
-        Locale::Ru => RU_JSON,
-    }
+    LOCALE_JSONS[locale_idx(locale)]
 }
 
 fn parse_catalog(json: &str) -> HashMap<String, String> {
     let value: Value = serde_json::from_str(json).expect("embedded catalog is valid JSON");
-    let object = value.as_object().expect("catalog is an object");
-    object
+    value
+        .as_object()
+        .expect("catalog is an object")
         .iter()
-        .filter_map(|(key, item)| {
-            if key == "$schema" {
-                return None;
-            }
-            item.as_str().map(|text| (key.clone(), text.to_owned()))
+        .filter_map(|(k, v)| {
+            (k != "$schema")
+                .then(|| v.as_str().map(|s| (k.clone(), s.to_owned())))
+                .flatten()
         })
         .collect()
 }
 
-fn catalogs() -> &'static HashMap<Locale, HashMap<String, String>> {
-    static CATALOGS: LazyLock<HashMap<Locale, HashMap<String, String>>> = LazyLock::new(|| {
-        SUPPORTED_LOCALES
-            .into_iter()
-            .map(|locale| (locale, parse_catalog(locale_json(locale))))
-            .collect()
-    });
+fn catalogs() -> &'static [HashMap<String, String>; 10] {
+    static CATALOGS: LazyLock<[HashMap<String, String>; 10]> =
+        LazyLock::new(|| std::array::from_fn(|i| parse_catalog(locale_json(SUPPORTED_LOCALES[i]))));
     &CATALOGS
 }
 
 /// Exact catalog lookup. Missing keys are `None` so tests can prove every locale is complete.
 pub fn lookup_raw(locale: Locale, key: &str) -> Option<&'static str> {
-    catalogs().get(&locale)?.get(key).map(String::as_str)
+    catalogs()[locale_idx(locale)].get(key).map(String::as_str)
 }
 
 /// Translate `key`, falling back to `en-US` and finally returning `key` itself.
@@ -126,7 +128,7 @@ mod tests {
 
     #[test]
     fn every_english_key_exists_in_every_locale() {
-        let english = catalogs().get(&Locale::EnUs).expect("en-US");
+        let english = &catalogs()[locale_idx(Locale::EnUs)];
         assert_eq!(english.len(), 1370, "message count");
         for locale in SUPPORTED_LOCALES {
             for key in english.keys() {
@@ -134,7 +136,7 @@ mod tests {
                     lookup_raw(locale, key).unwrap_or_else(|| panic!("{locale} missing {key}"));
                 assert!(!value.is_empty(), "{locale} {key} is empty");
             }
-            let foreign = catalogs().get(&locale).expect("locale");
+            let foreign = &catalogs()[locale_idx(locale)];
             assert_eq!(foreign.len(), english.len(), "{locale} key count");
         }
     }

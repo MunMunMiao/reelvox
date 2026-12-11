@@ -172,27 +172,14 @@ impl MarqueeText {
         }
     }
 
-    /// Pause the scroll while keeping the measured layout. Defaults to `true`.
-    pub fn active(mut self, active: bool) -> Self {
-        self.active = active;
-        self
-    }
-
-    pub fn font_weight(mut self, weight: FontWeight) -> Self {
-        self.font_weight = weight;
-        self
-    }
-
-    /// Center the text while it fits.
-    pub fn centered(mut self, centered: bool) -> Self {
-        self.centered = centered;
-        self
-    }
-
-    /// Scroll right-to-left, mirroring the fade edges.
-    pub fn rtl(mut self, rtl: bool) -> Self {
-        self.rtl = rtl;
-        self
+    builder_setters! {
+        /// Pause the scroll while keeping the measured layout. Defaults to `true`.
+        active: bool;
+        font_weight: FontWeight;
+        /// Center the text while it fits.
+        centered: bool;
+        /// Scroll right-to-left, mirroring the fade edges.
+        rtl: bool;
     }
 
     fn static_line(&self, line_height: Pixels) -> impl IntoElement + Styled {

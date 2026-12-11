@@ -118,14 +118,7 @@ pub struct MonoMenuRow {
     on_hover: Option<MenuHoverHandler>,
 }
 
-impl std::fmt::Debug for MonoMenuRow {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("MonoMenuRow")
-            .field("id", &self.id)
-            .finish_non_exhaustive()
-    }
-}
+impl_debug_non_exhaustive!(MonoMenuRow, id);
 
 impl MonoMenuRow {
     pub fn new(id: impl Into<ElementId>, label: impl Into<SharedString>, theme: MonoTheme) -> Self {
@@ -155,70 +148,24 @@ impl MonoMenuRow {
         }
     }
 
-    pub fn role(mut self, role: Role) -> Self {
-        self.role = role;
-        self
-    }
-
-    pub fn icon(mut self, icon: impl Into<Option<IconName>>) -> Self {
-        self.icon = icon.into();
-        self
-    }
-
-    pub fn checked(mut self, checked: impl Into<Option<bool>>) -> Self {
-        self.checked = checked.into();
-        self
-    }
-
-    /// Reserves a 12px leading check-indicator column even when unchecked.
-    pub fn reserve_check_slot(mut self, reserve: bool) -> Self {
-        self.reserve_check_slot = reserve;
-        self
-    }
-
-    pub fn selected(mut self, selected: bool) -> Self {
-        self.selected = selected;
-        self
-    }
-
-    pub fn disabled(mut self, disabled: bool) -> Self {
-        self.disabled = disabled;
-        self
-    }
-
-    pub fn destructive(mut self, destructive: bool) -> Self {
-        self.destructive = destructive;
-        self
-    }
-
-    pub fn label_color(mut self, color: Hsla) -> Self {
-        self.label_color = Some(color);
-        self
-    }
-
-    pub fn label_mono(mut self, mono: bool) -> Self {
-        self.label_mono = mono;
-        self
-    }
-
-    pub fn aria_label(mut self, label: impl Into<SharedString>) -> Self {
-        self.aria_label = Some(label.into());
-        self
-    }
-
-    pub fn aria_expanded(mut self, expanded: bool) -> Self {
-        self.aria_expanded = Some(expanded);
-        self
-    }
-
-    pub fn aria_active_descendant(mut self, active: bool) -> Self {
-        self.aria_active_descendant = active;
-        self
-    }
-
-    pub fn tab_stop(mut self, tab_stop: bool) -> Self {
-        self.tab_stop = tab_stop;
-        self
+    builder_setters! {
+        role: Role;
+        into icon: Option<IconName>;
+        into checked: Option<bool>;
+        /// Reserves a 12px leading check-indicator column even when unchecked.
+        reserve_check_slot: bool;
+        selected: bool;
+        disabled: bool;
+        destructive: bool;
+        opt label_color: Hsla;
+        label_mono: bool;
+        opt_into aria_label: SharedString;
+        opt aria_expanded: bool;
+        aria_active_descendant: bool;
+        tab_stop: bool;
+        opt_el trailing;
+        opt_rc on_click: (&ClickEvent, &mut Window, &mut App);
+        opt_rc on_hover: (&bool, &mut Window, &mut App);
     }
 
     pub fn focus_handle(mut self, focus: &FocusHandle) -> Self {
@@ -228,24 +175,6 @@ impl MonoMenuRow {
 
     pub fn scroll_into_view(mut self, scroll: &ScrollHandle) -> Self {
         self.scroll_handle = Some(scroll.clone());
-        self
-    }
-
-    pub fn trailing(mut self, trailing: impl IntoElement) -> Self {
-        self.trailing = Some(trailing.into_any_element());
-        self
-    }
-
-    pub fn on_click(
-        mut self,
-        on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    ) -> Self {
-        self.on_click = Some(Rc::new(on_click));
-        self
-    }
-
-    pub fn on_hover(mut self, on_hover: impl Fn(&bool, &mut Window, &mut App) + 'static) -> Self {
-        self.on_hover = Some(Rc::new(on_hover));
         self
     }
 }
@@ -412,14 +341,7 @@ pub struct ScrollMenuRow {
     scroll: ScrollHandle,
 }
 
-impl std::fmt::Debug for ScrollMenuRow {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("ScrollMenuRow")
-            .field("id", &self.id)
-            .finish_non_exhaustive()
-    }
-}
+impl_debug_non_exhaustive!(ScrollMenuRow, id);
 
 impl RenderOnce for ScrollMenuRow {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
@@ -561,14 +483,7 @@ pub struct MonoPopupMenuItem {
     on_click: Option<MenuClickHandler>,
 }
 
-impl std::fmt::Debug for MonoPopupMenuItem {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("MonoPopupMenuItem")
-            .field("id", &self.id)
-            .finish_non_exhaustive()
-    }
-}
+impl_debug_non_exhaustive!(MonoPopupMenuItem, id);
 
 impl MonoPopupMenuItem {
     pub fn new(id: impl Into<ElementId>, label: impl Into<SharedString>, theme: MonoTheme) -> Self {
@@ -589,62 +504,19 @@ impl MonoPopupMenuItem {
         }
     }
 
-    pub fn aria_label(mut self, label: impl Into<SharedString>) -> Self {
-        self.aria_label = Some(label.into());
-        self
-    }
-
-    pub fn subtitle(mut self, subtitle: impl Into<SharedString>) -> Self {
-        self.subtitle = Some(subtitle.into());
-        self
-    }
-
-    pub fn icon(mut self, icon: impl Into<Option<IconName>>) -> Self {
-        self.icon = icon.into();
-        self
-    }
-
-    pub fn checked(mut self, checked: impl Into<Option<bool>>) -> Self {
-        self.checked = checked.into();
-        self
-    }
-
-    pub fn disabled(mut self, disabled: bool) -> Self {
-        self.disabled = disabled;
-        self
-    }
-
-    pub fn destructive(mut self, destructive: bool) -> Self {
-        self.destructive = destructive;
-        self
-    }
-
-    pub fn mono(mut self, mono: bool) -> Self {
-        self.mono = mono;
-        self
-    }
-
-    /// Trailing element rendered at the logical end of a single-line menu row
-    /// (for example a count badge, status indicator, or drill-in chevron).
-    pub fn trailing(
-        mut self,
-        builder: impl Fn(&mut Window, &mut App) -> AnyElement + 'static,
-    ) -> Self {
-        self.trailing = Some(Rc::new(builder));
-        self
-    }
-
-    pub fn action(mut self, action: Box<dyn Action>) -> Self {
-        self.action = Some(action);
-        self
-    }
-
-    pub fn on_click(
-        mut self,
-        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    ) -> Self {
-        self.on_click = Some(Rc::new(handler));
-        self
+    builder_setters! {
+        opt_into aria_label: SharedString;
+        opt_into subtitle: SharedString;
+        into icon: Option<IconName>;
+        into checked: Option<bool>;
+        disabled: bool;
+        destructive: bool;
+        mono: bool;
+        /// Trailing element rendered at the logical end of a single-line menu row
+        /// (for example a count badge, status indicator, or drill-in chevron).
+        opt_rc trailing: (&mut Window, &mut App) -> AnyElement;
+        opt action: Box<dyn Action>;
+        opt_rc on_click: (&ClickEvent, &mut Window, &mut App);
     }
 
     pub fn into_item(self) -> PopupMenuItem {

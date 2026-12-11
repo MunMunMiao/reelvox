@@ -356,73 +356,59 @@ pub(super) fn render_rows(
         ),
     ];
     if let Probe::Ready(info) = &view.about.info {
-        versions.push(version_row(
-            "about-app-version",
-            text("settings.about.version"),
-            info.app_version.clone(),
-            &theme,
-            cx,
-        ));
-        versions.push(version_row(
-            "about-rust-version",
-            "Rust".to_owned(),
-            info.rust_version.clone(),
-            &theme,
-            cx,
-        ));
-        versions.push(version_row(
-            "about-gpui-kit-version",
-            "GPUI Kit".to_owned(),
-            info.gpui_kit_version.clone(),
-            &theme,
-            cx,
-        ));
-        versions.push(version_row(
-            "about-rig-version",
-            "rig".to_owned(),
-            info.rig_version.clone(),
-            &theme,
-            cx,
-        ));
-        versions.push(version_row(
-            "about-taglib-version",
-            text("settings.about.taglib"),
-            info.taglib_version.clone(),
-            &theme,
-            cx,
-        ));
-        versions.push(version_row(
-            "about-sqlite-version",
-            "SQLite".to_owned(),
-            info.sqlite_version.clone(),
-            &theme,
-            cx,
-        ));
-        versions.push(version_row(
-            "about-ffmpeg-version",
-            text("settings.about.ffmpeg"),
-            info.ffmpeg_version
-                .clone()
-                .unwrap_or_else(|| not_bundled.clone()),
-            &theme,
-            cx,
-        ));
-        versions.push(version_row(
-            "about-ffprobe-version",
-            text("settings.about.ffprobe"),
-            info.ffprobe_version
-                .clone()
-                .unwrap_or_else(|| not_bundled.clone()),
-            &theme,
-            cx,
-        ));
-        versions.push(version_row(
-            "about-platform",
-            text("settings.about.platform"),
-            format!("{} ({})", info.platform, info.arch),
-            &theme,
-            cx,
-        ));
+        for (id, label, value) in [
+            (
+                "about-app-version",
+                text("settings.about.version"),
+                info.app_version.clone(),
+            ),
+            (
+                "about-rust-version",
+                "Rust".to_owned(),
+                info.rust_version.clone(),
+            ),
+            (
+                "about-gpui-kit-version",
+                "GPUI Kit".to_owned(),
+                info.gpui_kit_version.clone(),
+            ),
+            (
+                "about-rig-version",
+                "rig".to_owned(),
+                info.rig_version.clone(),
+            ),
+            (
+                "about-taglib-version",
+                text("settings.about.taglib"),
+                info.taglib_version.clone(),
+            ),
+            (
+                "about-sqlite-version",
+                "SQLite".to_owned(),
+                info.sqlite_version.clone(),
+            ),
+            (
+                "about-ffmpeg-version",
+                text("settings.about.ffmpeg"),
+                info.ffmpeg_version
+                    .clone()
+                    .unwrap_or_else(|| not_bundled.clone()),
+            ),
+            (
+                "about-ffprobe-version",
+                text("settings.about.ffprobe"),
+                info.ffprobe_version
+                    .clone()
+                    .unwrap_or_else(|| not_bundled.clone()),
+            ),
+            (
+                "about-platform",
+                text("settings.about.platform"),
+                format!("{} ({})", info.platform, info.arch),
+            ),
+        ] {
+            versions.push(version_row(id, label, value, &theme, cx));
+        }
     } else if let Probe::Failed(detail) = &view.about.info {
         versions.push(
             retry_banner(
@@ -745,17 +731,43 @@ fn probe_notice(id: &'static str, message: String, theme: &MonoTheme) -> AnyElem
         .into_any_element()
 }
 
-fn note_export(
+fn apply_export_result(
     view: &mut SettingsDialogView,
     state: &Entity<WorkbenchState>,
-    message: String,
+    result: Option<Result<rv_core::DiagnosticsExport, String>>,
     cx: &mut Context<SettingsDialogView>,
 ) {
-    view.about.export_status = Some(Ok(message.clone()));
-    state.update(cx, |state, cx| state.push_toast(message, ToastTone::Ok, cx));
+    match result {
+        None => view.about.export_status = None,
+        Some(Ok(exported)) => {
+            #[cfg(test)]
+            {
+                view.about.exported_path = Some(exported.path.clone().into());
+            }
+            let message = state.read(cx).t_args(
+                "settings.about.diagnostics.exportSuccess",
+                &[
+                    ("file", exported.path.as_str()),
+                    ("count", &exported.log_file_count.to_string()),
+                ],
+            );
+            view.about.export_status = Some(Ok(message.clone()));
+            state.update(cx, |state, cx| state.push_toast(message, ToastTone::Ok, cx));
+        }
+        Some(Err(error)) => {
+            view.about.export_status = Some(Err(state
+                .read(cx)
+                .t("settings.about.diagnostics.exportError")));
+            state.update(cx, |state, cx| state.push_toast(error, ToastTone::Err, cx));
+        }
+    }
 }
 
-pub(super) fn export_default(view: &mut SettingsDialogView, cx: &mut Context<SettingsDialogView>) {
+fn spawn_export(
+    view: &mut SettingsDialogView,
+    cx: &mut Context<SettingsDialogView>,
+    pick_dir: bool,
+) {
     if view.about.exporting {
         return;
     }
@@ -765,9 +777,11 @@ pub(super) fn export_default(view: &mut SettingsDialogView, cx: &mut Context<Set
     view.about.export_status = Some(Ok(state.read(cx).t("settings.about.diagnostics.exporting")));
     let app = Arc::clone(state.read(cx).app());
     #[cfg(test)]
-    let export_gate = view.about.export_gate.take();
-    #[cfg(test)]
-    let export_done = view.about.export_done.take();
+    let (export_gate, export_done) = if pick_dir {
+        (None, None)
+    } else {
+        (view.about.export_gate.take(), view.about.export_done.take())
+    };
     view.spawn_service(
         cx,
         async move {
@@ -775,15 +789,29 @@ pub(super) fn export_default(view: &mut SettingsDialogView, cx: &mut Context<Set
             if let Some(gate) = export_gate {
                 let _ = gate.await;
             }
-            tokio::task::spawn_blocking(move || {
-                app.export_diagnostics().map_err(|error| error.to_string())
-            })
-            .await
-            .unwrap_or_else(|error| Err(error.to_string()))
+            let dir = if pick_dir {
+                Some(
+                    rfd::AsyncFileDialog::new()
+                        .pick_folder()
+                        .await?
+                        .path()
+                        .to_path_buf(),
+                )
+            } else {
+                None
+            };
+            Some(
+                tokio::task::spawn_blocking(move || match dir {
+                    Some(dir) => app.export_diagnostics_to(&dir).map_err(|e| e.message),
+                    None => app.export_diagnostics().map_err(|e| e.to_string()),
+                })
+                .await
+                .unwrap_or_else(|error| Err(error.to_string())),
+            )
         },
         move |view, result, cx| {
             #[cfg(test)]
-            let succeeded = result.is_ok();
+            let succeeded = matches!(result, Some(Ok(_)));
             if !view.session_open || view.session_generation != session || view.tab_epoch != tab {
                 #[cfg(test)]
                 if let Some(done) = export_done {
@@ -792,23 +820,7 @@ pub(super) fn export_default(view: &mut SettingsDialogView, cx: &mut Context<Set
                 return;
             }
             view.about.exporting = false;
-            match result {
-                Ok(exported) => {
-                    #[cfg(test)]
-                    {
-                        view.about.exported_path = Some(exported.path.clone().into());
-                    }
-                    let message = state.read(cx).t_args(
-                        "settings.about.diagnostics.exportSuccess",
-                        &[
-                            ("file", exported.path.as_str()),
-                            ("count", &exported.log_file_count.to_string()),
-                        ],
-                    );
-                    note_export(view, &state, message, cx);
-                }
-                Err(error) => note_export_failure(view, &state, error.to_string(), cx),
-            }
+            apply_export_result(view, &state, result, cx);
             cx.notify();
             #[cfg(test)]
             if let Some(done) = export_done {
@@ -819,66 +831,10 @@ pub(super) fn export_default(view: &mut SettingsDialogView, cx: &mut Context<Set
     cx.notify();
 }
 
-pub(super) fn export_chosen(view: &mut SettingsDialogView, cx: &mut Context<SettingsDialogView>) {
-    if view.about.exporting {
-        return;
-    }
-    let state = view.state.clone();
-    let (session, tab) = (view.session_generation, view.tab_epoch);
-    view.about.exporting = true;
-    view.about.export_status = Some(Ok(state.read(cx).t("settings.about.diagnostics.exporting")));
-    let app = Arc::clone(state.read(cx).app());
-    view.spawn_service(
-        cx,
-        async move {
-            let handle = rfd::AsyncFileDialog::new().pick_folder().await?;
-            let dir = handle.path().to_path_buf();
-            Some(
-                tokio::task::spawn_blocking(move || {
-                    app.export_diagnostics_to(&dir)
-                        .map_err(|error| error.message)
-                })
-                .await
-                .unwrap_or_else(|error| Err(error.to_string())),
-            )
-        },
-        move |view, result, cx| {
-            if !view.session_open || view.session_generation != session || view.tab_epoch != tab {
-                return;
-            }
-            view.about.exporting = false;
-            match result {
-                None => view.about.export_status = None,
-                Some(Ok(exported)) => {
-                    #[cfg(test)]
-                    {
-                        view.about.exported_path = Some(exported.path.clone().into());
-                    }
-                    let message = state.read(cx).t_args(
-                        "settings.about.diagnostics.exportSuccess",
-                        &[
-                            ("file", exported.path.as_str()),
-                            ("count", &exported.log_file_count.to_string()),
-                        ],
-                    );
-                    note_export(view, &state, message, cx);
-                }
-                Some(Err(error)) => note_export_failure(view, &state, error, cx),
-            }
-            cx.notify();
-        },
-    );
-    cx.notify();
+pub(super) fn export_default(view: &mut SettingsDialogView, cx: &mut Context<SettingsDialogView>) {
+    spawn_export(view, cx, false);
 }
 
-fn note_export_failure(
-    view: &mut SettingsDialogView,
-    state: &Entity<WorkbenchState>,
-    error: String,
-    cx: &mut Context<SettingsDialogView>,
-) {
-    view.about.export_status = Some(Err(state
-        .read(cx)
-        .t("settings.about.diagnostics.exportError")));
-    state.update(cx, |state, cx| state.push_toast(error, ToastTone::Err, cx));
+pub(super) fn export_chosen(view: &mut SettingsDialogView, cx: &mut Context<SettingsDialogView>) {
+    spawn_export(view, cx, true);
 }

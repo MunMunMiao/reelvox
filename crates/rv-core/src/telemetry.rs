@@ -84,217 +84,93 @@ impl MetricCategory {
     }
 }
 
-/// Pre-indexed built-in operations for O(1) zero-lock array lookup on hot paths.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(usize)]
-pub enum MetricOp {
-    DbQueryTracks = 0,
-    DbUpsertTracks,
-    DbGetTracks,
-    DbMarkMissingPaths,
-    DbUnmarkMissingPaths,
-    DbMarkMissingInRoot,
-    DbRemoveTracks,
-    DbManagedTrackPaths,
-    DbViewCounts,
-    DbOverview,
-    DbListFieldValues,
-    DbListAlbums,
-    DbAlbumTracks,
-    DbListArtists,
-    DbListWorklists,
-    DbListTrackWorklistIds,
-    DbCreateWorklist,
-    DbRenameWorklist,
-    DbReorderWorklists,
-    DbDuplicateWorklist,
-    DbClearWorklist,
-    DbDeleteWorklist,
-    DbAddTracksToWorklist,
-    DbMoveTracksBetweenWorklists,
-    DbRemoveTracksFromWorklist,
-    DbReorderWorklistTracks,
-    DbListLibraryRoots,
-    DbUpsertLibraryRoot,
-    DbUpdateRootLastScan,
-    DbRemoveLibraryRoot,
-    DbGetSetting,
-    DbSetSetting,
-    DbDeleteSetting,
-    SettingsGet,
-    SettingsSet,
-    SettingsReset,
-    SelectionSummary,
-    WorklistSelectionSummary,
-    MediaScan,
-    MediaImport,
-    MediaTranscode,
-    MediaEdit,
-    MediaCover,
-    MediaBatchEdit,
-    MediaUndo,
-    ServiceScanRoot,
-    ServiceStartAgentStream,
-    ServicePlayableInfo,
-    ServiceResolveCover,
-    ServiceResolveAudio,
-    ServicePlaybackCacheStatus,
-    ServicePlaybackCacheClear,
-    DbWorklistTrackIds,
-    DbQueryTrackIds,
-    DbWorklistMembershipCounts,
-    DbPasteWorklistTracks,
-    DbApplyWorklistOrder,
+macro_rules! define_metric_ops {
+    ($( $variant:ident => ($name:literal, $cat:ident) ),* $(,)?) => {
+        /// Pre-indexed built-in operations for O(1) zero-lock array lookup on hot paths.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        #[repr(usize)]
+        pub enum MetricOp {
+            $( $variant, )*
+        }
+
+        impl MetricOp {
+            pub const COUNT: usize = [ $( Self::$variant, )* ].len();
+
+            pub const ALL: [Self; Self::COUNT] = [ $( Self::$variant, )* ];
+
+            pub const fn name(self) -> &'static str {
+                match self {
+                    $( Self::$variant => $name, )*
+                }
+            }
+
+            pub const fn category(self) -> MetricCategory {
+                match self {
+                    $( Self::$variant => MetricCategory::$cat, )*
+                }
+            }
+        }
+    };
 }
 
-impl MetricOp {
-    pub const COUNT: usize = 57;
-
-    pub const ALL: [Self; Self::COUNT] = [
-        Self::DbQueryTracks,
-        Self::DbUpsertTracks,
-        Self::DbGetTracks,
-        Self::DbMarkMissingPaths,
-        Self::DbUnmarkMissingPaths,
-        Self::DbMarkMissingInRoot,
-        Self::DbRemoveTracks,
-        Self::DbManagedTrackPaths,
-        Self::DbViewCounts,
-        Self::DbOverview,
-        Self::DbListFieldValues,
-        Self::DbListAlbums,
-        Self::DbAlbumTracks,
-        Self::DbListArtists,
-        Self::DbListWorklists,
-        Self::DbListTrackWorklistIds,
-        Self::DbCreateWorklist,
-        Self::DbRenameWorklist,
-        Self::DbReorderWorklists,
-        Self::DbDuplicateWorklist,
-        Self::DbClearWorklist,
-        Self::DbDeleteWorklist,
-        Self::DbAddTracksToWorklist,
-        Self::DbMoveTracksBetweenWorklists,
-        Self::DbRemoveTracksFromWorklist,
-        Self::DbReorderWorklistTracks,
-        Self::DbListLibraryRoots,
-        Self::DbUpsertLibraryRoot,
-        Self::DbUpdateRootLastScan,
-        Self::DbRemoveLibraryRoot,
-        Self::DbGetSetting,
-        Self::DbSetSetting,
-        Self::DbDeleteSetting,
-        Self::SettingsGet,
-        Self::SettingsSet,
-        Self::SettingsReset,
-        Self::SelectionSummary,
-        Self::WorklistSelectionSummary,
-        Self::MediaScan,
-        Self::MediaImport,
-        Self::MediaTranscode,
-        Self::MediaEdit,
-        Self::MediaCover,
-        Self::MediaBatchEdit,
-        Self::MediaUndo,
-        Self::ServiceScanRoot,
-        Self::ServiceStartAgentStream,
-        Self::ServicePlayableInfo,
-        Self::ServiceResolveCover,
-        Self::ServiceResolveAudio,
-        Self::ServicePlaybackCacheStatus,
-        Self::ServicePlaybackCacheClear,
-        Self::DbWorklistTrackIds,
-        Self::DbQueryTrackIds,
-        Self::DbWorklistMembershipCounts,
-        Self::DbPasteWorklistTracks,
-        Self::DbApplyWorklistOrder,
-    ];
-
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::DbQueryTracks => "db.query_tracks",
-            Self::DbUpsertTracks => "db.upsert_tracks",
-            Self::DbGetTracks => "db.get_tracks",
-            Self::DbMarkMissingPaths => "db.mark_missing_paths",
-            Self::DbUnmarkMissingPaths => "db.unmark_missing_paths",
-            Self::DbMarkMissingInRoot => "db.mark_missing_in_root",
-            Self::DbRemoveTracks => "db.remove_tracks",
-            Self::DbManagedTrackPaths => "db.managed_track_paths",
-            Self::DbViewCounts => "db.view_counts",
-            Self::DbOverview => "db.overview",
-            Self::DbListFieldValues => "db.list_field_values",
-            Self::DbListAlbums => "db.list_albums",
-            Self::DbAlbumTracks => "db.album_tracks",
-            Self::DbListArtists => "db.list_artists",
-            Self::DbListWorklists => "db.list_worklists",
-            Self::DbListTrackWorklistIds => "db.list_track_worklist_ids",
-            Self::DbCreateWorklist => "db.create_worklist",
-            Self::DbRenameWorklist => "db.rename_worklist",
-            Self::DbReorderWorklists => "db.reorder_worklists",
-            Self::DbDuplicateWorklist => "db.duplicate_worklist",
-            Self::DbClearWorklist => "db.clear_worklist",
-            Self::DbDeleteWorklist => "db.delete_worklist",
-            Self::DbAddTracksToWorklist => "db.add_tracks_to_worklist",
-            Self::DbMoveTracksBetweenWorklists => "db.move_tracks_between_worklists",
-            Self::DbRemoveTracksFromWorklist => "db.remove_tracks_from_worklist",
-            Self::DbReorderWorklistTracks => "db.reorder_worklist_tracks",
-            Self::DbListLibraryRoots => "db.list_library_roots",
-            Self::DbUpsertLibraryRoot => "db.upsert_library_root",
-            Self::DbUpdateRootLastScan => "db.update_root_last_scan",
-            Self::DbRemoveLibraryRoot => "db.remove_library_root",
-            Self::DbGetSetting => "db.get_setting",
-            Self::DbSetSetting => "db.set_setting",
-            Self::DbDeleteSetting => "db.delete_setting",
-            Self::SettingsGet => "db.settings_get",
-            Self::SettingsSet => "db.settings_set",
-            Self::SettingsReset => "db.settings_reset",
-            Self::SelectionSummary => "selection.summary",
-            Self::WorklistSelectionSummary => "selection.worklist_summary",
-            Self::MediaScan => "media_op.scan",
-            Self::MediaImport => "media_op.import",
-            Self::MediaTranscode => "media_op.transcode",
-            Self::MediaEdit => "media_op.edit",
-            Self::MediaCover => "media_op.cover",
-            Self::MediaBatchEdit => "media_op.batch_edit",
-            Self::MediaUndo => "media_op.undo",
-            Self::ServiceScanRoot => "service.scan_root",
-            Self::ServiceStartAgentStream => "service.start_agent_stream",
-            Self::ServicePlayableInfo => "service.playable_info",
-            Self::ServiceResolveCover => "service.resolve_cover",
-            Self::ServiceResolveAudio => "service.resolve_audio",
-            Self::ServicePlaybackCacheStatus => "service.playback_cache_status",
-            Self::ServicePlaybackCacheClear => "service.playback_cache_clear",
-            Self::DbWorklistTrackIds => "db.worklist_track_ids",
-            Self::DbQueryTrackIds => "db.query_track_ids",
-            Self::DbWorklistMembershipCounts => "db.worklist_membership_counts",
-            Self::DbPasteWorklistTracks => "db.paste_worklist_tracks",
-            Self::DbApplyWorklistOrder => "db.apply_worklist_order",
-        }
-    }
-
-    pub const fn category(self) -> MetricCategory {
-        match self {
-            Self::SettingsGet | Self::SettingsSet | Self::SettingsReset => {
-                MetricCategory::DbSettings
-            }
-            Self::SelectionSummary | Self::WorklistSelectionSummary => MetricCategory::Selection,
-            Self::MediaScan
-            | Self::MediaImport
-            | Self::MediaTranscode
-            | Self::MediaEdit
-            | Self::MediaCover
-            | Self::MediaBatchEdit
-            | Self::MediaUndo => MetricCategory::Media,
-            Self::ServiceScanRoot
-            | Self::ServiceStartAgentStream
-            | Self::ServicePlayableInfo
-            | Self::ServiceResolveCover
-            | Self::ServiceResolveAudio
-            | Self::ServicePlaybackCacheStatus
-            | Self::ServicePlaybackCacheClear => MetricCategory::Service,
-            _ => MetricCategory::DbRepo,
-        }
-    }
+define_metric_ops! {
+    DbQueryTracks => ("db.query_tracks", DbRepo),
+    DbUpsertTracks => ("db.upsert_tracks", DbRepo),
+    DbGetTracks => ("db.get_tracks", DbRepo),
+    DbMarkMissingPaths => ("db.mark_missing_paths", DbRepo),
+    DbUnmarkMissingPaths => ("db.unmark_missing_paths", DbRepo),
+    DbMarkMissingInRoot => ("db.mark_missing_in_root", DbRepo),
+    DbRemoveTracks => ("db.remove_tracks", DbRepo),
+    DbManagedTrackPaths => ("db.managed_track_paths", DbRepo),
+    DbViewCounts => ("db.view_counts", DbRepo),
+    DbOverview => ("db.overview", DbRepo),
+    DbListFieldValues => ("db.list_field_values", DbRepo),
+    DbListAlbums => ("db.list_albums", DbRepo),
+    DbAlbumTracks => ("db.album_tracks", DbRepo),
+    DbListArtists => ("db.list_artists", DbRepo),
+    DbListWorklists => ("db.list_worklists", DbRepo),
+    DbListTrackWorklistIds => ("db.list_track_worklist_ids", DbRepo),
+    DbCreateWorklist => ("db.create_worklist", DbRepo),
+    DbRenameWorklist => ("db.rename_worklist", DbRepo),
+    DbReorderWorklists => ("db.reorder_worklists", DbRepo),
+    DbDuplicateWorklist => ("db.duplicate_worklist", DbRepo),
+    DbClearWorklist => ("db.clear_worklist", DbRepo),
+    DbDeleteWorklist => ("db.delete_worklist", DbRepo),
+    DbAddTracksToWorklist => ("db.add_tracks_to_worklist", DbRepo),
+    DbMoveTracksBetweenWorklists => ("db.move_tracks_between_worklists", DbRepo),
+    DbRemoveTracksFromWorklist => ("db.remove_tracks_from_worklist", DbRepo),
+    DbReorderWorklistTracks => ("db.reorder_worklist_tracks", DbRepo),
+    DbListLibraryRoots => ("db.list_library_roots", DbRepo),
+    DbUpsertLibraryRoot => ("db.upsert_library_root", DbRepo),
+    DbUpdateRootLastScan => ("db.update_root_last_scan", DbRepo),
+    DbRemoveLibraryRoot => ("db.remove_library_root", DbRepo),
+    DbGetSetting => ("db.get_setting", DbRepo),
+    DbSetSetting => ("db.set_setting", DbRepo),
+    DbDeleteSetting => ("db.delete_setting", DbRepo),
+    SettingsGet => ("db.settings_get", DbSettings),
+    SettingsSet => ("db.settings_set", DbSettings),
+    SettingsReset => ("db.settings_reset", DbSettings),
+    SelectionSummary => ("selection.summary", Selection),
+    WorklistSelectionSummary => ("selection.worklist_summary", Selection),
+    MediaScan => ("media_op.scan", Media),
+    MediaImport => ("media_op.import", Media),
+    MediaTranscode => ("media_op.transcode", Media),
+    MediaEdit => ("media_op.edit", Media),
+    MediaCover => ("media_op.cover", Media),
+    MediaBatchEdit => ("media_op.batch_edit", Media),
+    MediaUndo => ("media_op.undo", Media),
+    ServiceScanRoot => ("service.scan_root", Service),
+    ServiceStartAgentStream => ("service.start_agent_stream", Service),
+    ServicePlayableInfo => ("service.playable_info", Service),
+    ServiceResolveCover => ("service.resolve_cover", Service),
+    ServiceResolveAudio => ("service.resolve_audio", Service),
+    ServicePlaybackCacheStatus => ("service.playback_cache_status", Service),
+    ServicePlaybackCacheClear => ("service.playback_cache_clear", Service),
+    DbWorklistTrackIds => ("db.worklist_track_ids", DbRepo),
+    DbQueryTrackIds => ("db.query_track_ids", DbRepo),
+    DbWorklistMembershipCounts => ("db.worklist_membership_counts", DbRepo),
+    DbPasteWorklistTracks => ("db.paste_worklist_tracks", DbRepo),
+    DbApplyWorklistOrder => ("db.apply_worklist_order", DbRepo),
 }
 
 /// Point-in-time snapshot of one operation's latency & call counters.
@@ -590,66 +466,26 @@ fn estimate_percentile_us(
     max_us
 }
 
-#[derive(Default)]
-struct SqliteGauges {
-    query_count: AtomicU64,
-    write_count: AtomicU64,
-    transaction_count: AtomicU64,
-    rows_read: AtomicU64,
-    rows_written: AtomicU64,
-    lock_acquisitions: AtomicU64,
-    lock_wait_total_us: AtomicU64,
-    lock_wait_max_us: AtomicU64,
-}
-
-impl SqliteGauges {
-    fn reset(&self) {
-        self.query_count.store(0, Ordering::Relaxed);
-        self.write_count.store(0, Ordering::Relaxed);
-        self.transaction_count.store(0, Ordering::Relaxed);
-        self.rows_read.store(0, Ordering::Relaxed);
-        self.rows_written.store(0, Ordering::Relaxed);
-        self.lock_acquisitions.store(0, Ordering::Relaxed);
-        self.lock_wait_total_us.store(0, Ordering::Relaxed);
-        self.lock_wait_max_us.store(0, Ordering::Relaxed);
-    }
-
-    fn snapshot(&self) -> SqliteTelemetrySnapshot {
-        SqliteTelemetrySnapshot {
-            query_count: self.query_count.load(Ordering::Relaxed),
-            write_count: self.write_count.load(Ordering::Relaxed),
-            transaction_count: self.transaction_count.load(Ordering::Relaxed),
-            rows_read: self.rows_read.load(Ordering::Relaxed),
-            rows_written: self.rows_written.load(Ordering::Relaxed),
-            lock_acquisitions: self.lock_acquisitions.load(Ordering::Relaxed),
-            lock_wait_total_us: self.lock_wait_total_us.load(Ordering::Relaxed),
-            lock_wait_max_us: self.lock_wait_max_us.load(Ordering::Relaxed),
+macro_rules! atomic_gauges {
+    ($name:ident => $snap:ident { $($field:ident),+ $(,)? }) => {
+        #[derive(Default)]
+        struct $name { $($field: AtomicU64,)+ }
+        impl $name {
+            fn reset(&self) { $(self.$field.store(0, Ordering::Relaxed);)+ }
+            fn snapshot(&self) -> $snap {
+                $snap { $($field: self.$field.load(Ordering::Relaxed),)+ }
+            }
         }
-    }
+    };
 }
 
-#[derive(Default)]
-struct EventBridgeGauges {
-    emitted_count: AtomicU64,
-    coalesced_count: AtomicU64,
-    batch_flushes: AtomicU64,
-}
-
-impl EventBridgeGauges {
-    fn reset(&self) {
-        self.emitted_count.store(0, Ordering::Relaxed);
-        self.coalesced_count.store(0, Ordering::Relaxed);
-        self.batch_flushes.store(0, Ordering::Relaxed);
-    }
-
-    fn snapshot(&self) -> EventBridgeTelemetrySnapshot {
-        EventBridgeTelemetrySnapshot {
-            emitted_count: self.emitted_count.load(Ordering::Relaxed),
-            coalesced_count: self.coalesced_count.load(Ordering::Relaxed),
-            batch_flushes: self.batch_flushes.load(Ordering::Relaxed),
-        }
-    }
-}
+atomic_gauges!(SqliteGauges => SqliteTelemetrySnapshot {
+    query_count, write_count, transaction_count, rows_read, rows_written,
+    lock_acquisitions, lock_wait_total_us, lock_wait_max_us,
+});
+atomic_gauges!(EventBridgeGauges => EventBridgeTelemetrySnapshot {
+    emitted_count, coalesced_count, batch_flushes,
+});
 
 /// Shared lock-free / low-contention metrics registry across `rv-db` and `rv-app`.
 pub struct InvocationMetricsRegistry {
@@ -904,36 +740,24 @@ impl InvocationMetricsRegistry {
     /// Capture an atomic-consistent point-in-time snapshot of all recorded metrics.
     pub fn snapshot(&self) -> TelemetrySnapshot {
         let mut operations = BTreeMap::new();
-        let mut total_invocations = 0_u64;
-        let mut total_errors = 0_u64;
-        let mut total_slow_calls = 0_u64;
-
-        for slot in &*self.static_slots {
+        let (mut total_invocations, mut total_errors, mut total_slow_calls) = (0_u64, 0_u64, 0_u64);
+        let mut collect = |slot: &OperationSlot| {
             if let Some(snap) = slot.snapshot() {
                 total_invocations = total_invocations.saturating_add(snap.call_count);
                 total_errors = total_errors.saturating_add(snap.error_count);
                 total_slow_calls = total_slow_calls.saturating_add(snap.slow_count);
                 operations.insert(snap.operation.clone(), snap);
             }
+        };
+        for slot in &*self.static_slots {
+            collect(slot);
         }
-
         if let Ok(dynamic) = self.dynamic_slots.read() {
             for slot in dynamic.values() {
-                if let Some(snap) = slot.snapshot() {
-                    total_invocations = total_invocations.saturating_add(snap.call_count);
-                    total_errors = total_errors.saturating_add(snap.error_count);
-                    total_slow_calls = total_slow_calls.saturating_add(snap.slow_count);
-                    operations.insert(snap.operation.clone(), snap);
-                }
+                collect(slot);
             }
         }
-
-        if let Some(snap) = self.overflow_slot.snapshot() {
-            total_invocations = total_invocations.saturating_add(snap.call_count);
-            total_errors = total_errors.saturating_add(snap.error_count);
-            total_slow_calls = total_slow_calls.saturating_add(snap.slow_count);
-            operations.insert(snap.operation.clone(), snap);
-        }
+        collect(&self.overflow_slot);
 
         TelemetrySnapshot {
             slow_call_threshold_us: self.slow_call_threshold_us.load(Ordering::Relaxed),

@@ -4,7 +4,6 @@
 use std::{cell::RefCell, rc::Rc};
 use std::{
     collections::{HashMap, HashSet},
-    fmt,
     time::{Duration, Instant},
 };
 
@@ -58,15 +57,7 @@ pub(crate) struct RegisteredTask {
     keep_alive: Option<KeepAliveId>,
 }
 
-impl fmt::Debug for RegisteredTask {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("RegisteredTask")
-            .field("tab_id", &self.tab_id)
-            .field("keep_alive", &self.keep_alive)
-            .finish_non_exhaustive()
-    }
-}
+crate::impl_debug_non_exhaustive!(RegisteredTask, tab_id, keep_alive);
 
 impl RegisteredTask {
     pub(crate) fn cancel(self) {

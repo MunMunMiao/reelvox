@@ -130,28 +130,15 @@ where
         }
     }
 
-    /// Overrides the trigger element id (defaults to the [`Select`]'s own identity).
-    pub fn id(mut self, id: impl Into<ElementId>) -> Self {
-        self.id = Some(id.into());
-        self
-    }
-
-    /// Matches the recessed field control heights (24 / 28 / 32 px).
-    pub fn size(mut self, size: MonoInputSize) -> Self {
-        self.size = size;
-        self
-    }
-
-    /// Accessible name announced by assistive technology.
-    pub fn accessibility_label(mut self, label: impl Into<SharedString>) -> Self {
-        self.accessibility_label = Some(label.into());
-        self
-    }
-
-    /// Disables pointer and keyboard selection.
-    pub fn disabled(mut self, disabled: bool) -> Self {
-        self.disabled = disabled;
-        self
+    builder_setters! {
+        /// Overrides the trigger element id (defaults to the [`Select`]'s own identity).
+        opt_into id: ElementId;
+        /// Matches the recessed field control heights (24 / 28 / 32 px).
+        size: MonoInputSize;
+        /// Accessible name announced by assistive technology.
+        opt_into accessibility_label: SharedString;
+        /// Disables pointer and keyboard selection.
+        disabled: bool;
     }
 }
 

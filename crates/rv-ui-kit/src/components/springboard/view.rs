@@ -98,34 +98,17 @@ impl Springboard {
         }
     }
 
-    /// Scroll handle used when `scaling_mode == CanvasResizeMode::FixedScroll`.
-    pub fn scroll_handle(mut self, handle: ScrollHandle) -> Self {
-        self.scroll_handle = Some(handle);
-        self
-    }
-
-    /// Optional empty-state overlay shown inside `canvas-stage-surface` when `items` is empty.
-    pub fn empty_state(mut self, element: impl IntoElement) -> Self {
-        self.empty_state = Some(element.into_any_element());
-        self
-    }
-
-    /// Mounted plugin bodies keyed by tab id.
-    pub fn mounted_views(mut self, views: HashMap<String, AnyView>) -> Self {
-        self.mounted_views = views;
-        self
-    }
-
-    /// Focus handles for tile/group roots.
-    pub fn card_focuses(mut self, focuses: HashMap<String, FocusHandle>) -> Self {
-        self.card_focuses = focuses;
-        self
-    }
-
-    /// Focus handles for group tab chips.
-    pub fn tab_focuses(mut self, focuses: HashMap<String, FocusHandle>) -> Self {
-        self.tab_focuses = focuses;
-        self
+    builder_setters! {
+        /// Scroll handle used when `scaling_mode == CanvasResizeMode::FixedScroll`.
+        opt scroll_handle: ScrollHandle;
+        /// Optional empty-state overlay shown inside `canvas-stage-surface` when `items` is empty.
+        opt_el empty_state;
+        /// Mounted plugin bodies keyed by tab id.
+        mounted_views: HashMap<String, AnyView>;
+        /// Focus handles for tile/group roots.
+        card_focuses: HashMap<String, FocusHandle>;
+        /// Focus handles for group tab chips.
+        tab_focuses: HashMap<String, FocusHandle>;
     }
 
     fn chrome_ctx<'a>(
@@ -326,6 +309,27 @@ fn render_springboard(
     let mut visual_rects: HashMap<String, VisualRect> = HashMap::new();
     let mut resting: Vec<AnyElement> = Vec::new();
 
+    let sample_rect = |id: &str, target: VisualRect, window: &mut Window, cx: &mut App| {
+        let mut s = |axis: &'static str, value: f32| {
+            motion::sample_spring(
+                (
+                    SharedString::from(format!("sb-{axis}-{viewport_epoch}-{id}")),
+                    axis,
+                ),
+                value,
+                spring,
+                window,
+                cx,
+            )
+        };
+        VisualRect {
+            x: s("x", target.x),
+            y: s("y", target.y),
+            w: s("w", target.w),
+            h: s("h", target.h),
+        }
+    };
+
     for item in &live_items {
         if lifted_id.as_deref() == Some(item.id())
             || (tear_tab.is_some() && preview_id.as_deref() == Some(item.id()))
@@ -334,48 +338,7 @@ fn render_springboard(
         }
         let target = visual_rect_for(&track_layout, rtl, stage_w, item.rect());
         let id = item.id().to_owned();
-        let sampled = VisualRect {
-            x: motion::sample_spring(
-                (
-                    SharedString::from(format!("sb-x-{viewport_epoch}-{id}")),
-                    "x",
-                ),
-                target.x,
-                spring,
-                window,
-                cx,
-            ),
-            y: motion::sample_spring(
-                (
-                    SharedString::from(format!("sb-y-{viewport_epoch}-{id}")),
-                    "y",
-                ),
-                target.y,
-                spring,
-                window,
-                cx,
-            ),
-            w: motion::sample_spring(
-                (
-                    SharedString::from(format!("sb-w-{viewport_epoch}-{id}")),
-                    "w",
-                ),
-                target.w,
-                spring,
-                window,
-                cx,
-            ),
-            h: motion::sample_spring(
-                (
-                    SharedString::from(format!("sb-h-{viewport_epoch}-{id}")),
-                    "h",
-                ),
-                target.h,
-                spring,
-                window,
-                cx,
-            ),
-        };
+        let sampled = sample_rect(&id, target, window, cx);
         visual_rects.insert(id.clone(), sampled);
         state.update(cx, |state, _| state.record_visual_rect(id.clone(), sampled));
         let body_view = springboard.mounted_views.get(item.active_tab_id()).cloned();
@@ -402,18 +365,7 @@ fn render_springboard(
             .or_else(|| preview_id.clone())
             .or_else(|| tear_tab.clone())
             .unwrap_or_default();
-        for (axis, value) in [("x", rect.x), ("y", rect.y), ("w", rect.w), ("h", rect.h)] {
-            let _ = motion::sample_spring(
-                (
-                    SharedString::from(format!("sb-{axis}-{viewport_epoch}-{id}")),
-                    SharedString::from(axis),
-                ),
-                value,
-                spring,
-                window,
-                cx,
-            );
-        }
+        let _ = sample_rect(&id, rect, window, cx);
     }
 
     let mut surface = div()

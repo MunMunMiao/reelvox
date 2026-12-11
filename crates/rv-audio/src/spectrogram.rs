@@ -15,7 +15,10 @@ use std::time::{Duration, Instant};
 use rodio::Source;
 use serde::{Deserialize, Serialize};
 
-use crate::analysis::{ChannelMode, FftPlan, build_window, channel_labels, linear_to_dbfs};
+use crate::analysis::{
+    ChannelMode, FftPlan, build_rfft_twiddles, build_window, channel_labels, fast_log2_f32,
+    linear_to_dbfs,
+};
 use crate::decoder::{
     AudioDecodeError, AudioDecodeErrorCode, DecodeCancelToken, DecodeOptions, stream_audio_pcm,
 };
@@ -950,6 +953,7 @@ impl Progress {
     }
 }
 
+#[cfg(test)]
 fn quantize_db(db: f32) -> i16 {
     let db = if db.is_finite() { db } else { DB_FLOOR };
     (db.clamp(DB_FLOOR, 0.0) * 100.0).round() as i16
@@ -957,13 +961,15 @@ fn quantize_db(db: f32) -> i16 {
 
 #[inline]
 fn power_to_quantized_db(re: f32, im: f32, scale_sq: f32) -> i16 {
+    const HUNDRED_DB_PER_LOG2: f32 = 1000.0 * std::f32::consts::LOG10_2;
     let power = (re * re + im * im) * scale_sq;
-    let db = if power > 1.0e-32 {
-        (10.0 * power.log10()).max(DB_FLOOR)
-    } else {
-        DB_FLOOR
-    };
-    quantize_db(db)
+    if !power.is_finite() || power <= 1.0e-16 {
+        return -16_000;
+    }
+    if power >= 1.0 {
+        return 0;
+    }
+    ((HUNDRED_DB_PER_LOG2 * fast_log2_f32(power)).round() as i16).clamp(-16_000, 0)
 }
 
 /// One streaming STFT pass: rolling windows -> quantised columns -> stats.
@@ -1033,19 +1039,11 @@ impl Accumulator {
         let half_n = fft_size / 2;
         let fft_half = has_odd_channel.then(|| FftPlan::new(half_n));
         let rfft_twiddles = if has_odd_channel {
-            (0..half_n)
-                .map(|k| {
-                    let angle = -std::f64::consts::TAU * k as f64 / fft_size as f64;
-                    (angle.cos() as f32, angle.sin() as f32)
-                })
-                .collect()
+            build_rfft_twiddles(fft_size)
         } else {
             Vec::new()
         };
-        let mut grids = Vec::with_capacity(analyzed);
-        for _ in 0..analyzed {
-            grids.push(Vec::new());
-        }
+        let grids = vec![Vec::new(); analyzed];
         let (mid_grid, side_grid) = if analyzed >= 2 {
             (Some(Vec::new()), Some(Vec::new()))
         } else {
@@ -1097,18 +1095,35 @@ impl Accumulator {
             return;
         }
 
-        let mut peak_abs = self.peak_abs;
-        let mut sum_sq = self.sum_sq;
-        let mut clipped = self.clipped;
-        for &sample in &samples[..sample_end] {
+        const CLIP_THRESHOLD: f32 = 1.0 - 1.0e-6;
+        let (chunks, rem) = samples[..sample_end].as_chunks::<4>();
+        let (mut p0, mut p1, mut p2, mut p3) = (self.peak_abs, 0.0f32, 0.0f32, 0.0f32);
+        let (mut s0, mut s1, mut s2, mut s3) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        let (mut c0, mut c1, mut c2, mut c3) = (0u64, 0u64, 0u64, 0u64);
+        for &[x0, x1, x2, x3] in chunks {
+            let (a0, a1, a2, a3) = (x0.abs(), x1.abs(), x2.abs(), x3.abs());
+            p0 = p0.max(a0);
+            p1 = p1.max(a1);
+            p2 = p2.max(a2);
+            p3 = p3.max(a3);
+            let (d0, d1, d2, d3) = (f64::from(x0), f64::from(x1), f64::from(x2), f64::from(x3));
+            s0 += d0 * d0;
+            s1 += d1 * d1;
+            s2 += d2 * d2;
+            s3 += d3 * d3;
+            c0 += u64::from(a0 >= CLIP_THRESHOLD);
+            c1 += u64::from(a1 >= CLIP_THRESHOLD);
+            c2 += u64::from(a2 >= CLIP_THRESHOLD);
+            c3 += u64::from(a3 >= CLIP_THRESHOLD);
+        }
+        let mut peak_abs = p0.max(p1).max(p2.max(p3));
+        let mut sum_sq = self.sum_sq + (s0 + s1) + (s2 + s3);
+        let mut clipped = self.clipped + (c0 + c1) + (c2 + c3);
+        for &sample in rem {
             let magnitude = sample.abs();
-            if magnitude > peak_abs {
-                peak_abs = magnitude;
-            }
+            peak_abs = peak_abs.max(magnitude);
             sum_sq += f64::from(sample) * f64::from(sample);
-            if magnitude >= 1.0 - 1.0e-6 {
-                clipped += 1;
-            }
+            clipped += u64::from(magnitude >= CLIP_THRESHOLD);
         }
         self.peak_abs = peak_abs;
         self.sum_sq = sum_sq;
@@ -1163,64 +1178,40 @@ impl Accumulator {
         first_part: usize,
         second_part: usize,
     ) {
-        if self.analyzed == 1 && stride == 1 {
-            let ring = &mut self.rings[0];
-            ring[write_start..write_start + first_part]
-                .copy_from_slice(&samples[start_frame..start_frame + first_part]);
-            if second_part > 0 {
-                let s2 = start_frame + first_part;
-                ring[..second_part].copy_from_slice(&samples[s2..s2 + second_part]);
+        let mut write_seg = |src_frame: usize, dst_off: usize, count: usize| {
+            if count == 0 {
+                return;
             }
-            return;
-        }
-        if self.analyzed == 2 && stride == 2 {
-            let (left_head, right_tail) = self.rings.split_at_mut(1);
-            let left = &mut left_head[0];
-            let right = &mut right_tail[0];
-            let base1 = start_frame * 2;
-            for (i, &[l, r]) in samples[base1..base1 + first_part * 2]
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .enumerate()
-            {
-                left[write_start + i] = l;
-                right[write_start + i] = r;
-            }
-            if second_part > 0 {
-                let base2 = (start_frame + first_part) * 2;
-                for (i, &[l, r]) in samples[base2..base2 + second_part * 2]
+            if self.analyzed == 1 && stride == 1 {
+                self.rings[0][dst_off..dst_off + count]
+                    .copy_from_slice(&samples[src_frame..src_frame + count]);
+            } else if self.analyzed == 2 && stride == 2 {
+                let (head, tail) = self.rings.split_at_mut(1);
+                let (left, right) = (&mut head[0], &mut tail[0]);
+                let base = src_frame * 2;
+                for (i, &[l, r]) in samples[base..base + count * 2]
                     .as_chunks::<2>()
                     .0
                     .iter()
                     .enumerate()
                 {
-                    left[i] = l;
-                    right[i] = r;
+                    left[dst_off + i] = l;
+                    right[dst_off + i] = r;
+                }
+            } else {
+                let base = src_frame * stride;
+                for (i, frame) in samples[base..base + count * stride]
+                    .chunks_exact(stride)
+                    .enumerate()
+                {
+                    for (ch, ring) in self.rings.iter_mut().enumerate() {
+                        ring[dst_off + i] = frame[ch];
+                    }
                 }
             }
-            return;
-        }
-        let base1 = start_frame * stride;
-        for (i, frame) in samples[base1..base1 + first_part * stride]
-            .chunks_exact(stride)
-            .enumerate()
-        {
-            for (ch, ring) in self.rings.iter_mut().enumerate() {
-                ring[write_start + i] = frame[ch];
-            }
-        }
-        if second_part > 0 {
-            let base2 = (start_frame + first_part) * stride;
-            for (i, frame) in samples[base2..base2 + second_part * stride]
-                .chunks_exact(stride)
-                .enumerate()
-            {
-                for (ch, ring) in self.rings.iter_mut().enumerate() {
-                    ring[i] = frame[ch];
-                }
-            }
-        }
+        };
+        write_seg(start_frame, write_start, first_part);
+        write_seg(start_frame + first_part, 0, second_part);
     }
 
     /// Computes one column for every lane and merges 2:1 when the adaptive ceiling is reached.
@@ -1256,44 +1247,44 @@ impl Accumulator {
                 grid_a.reserve(bins);
                 grid_b.reserve(bins);
 
-                if pair_idx == 0 {
-                    let mid_grid = self.mid_grid.as_mut();
-                    let side_grid = self.side_grid.as_mut();
-                    if let (Some(mid), Some(side)) = (mid_grid, side_grid) {
-                        mid.reserve(bins);
-                        side.reserve(bins);
-                        for k in 0..=half {
-                            let m = (n - k) & mask;
-                            let (zr_k, zi_k) = (self.re[k], self.im[k]);
-                            let (zr_m, zi_m) = (self.re[m], self.im[m]);
-                            let a_re = 0.5 * (zr_k + zr_m);
-                            let a_im = 0.5 * (zi_k - zi_m);
-                            let b_re = 0.5 * (zi_k + zi_m);
-                            let b_im = -0.5 * (zr_k - zr_m);
-                            grid_a.push(power_to_quantized_db(a_re, a_im, scale_sq));
-                            grid_b.push(power_to_quantized_db(b_re, b_im, scale_sq));
-                            let mid_re = 0.5 * (a_re + b_re);
-                            let mid_im = 0.5 * (a_im + b_im);
-                            let side_re = 0.5 * (a_re - b_re);
-                            let side_im = 0.5 * (a_im - b_im);
-                            mid.push(power_to_quantized_db(mid_re, mid_im, scale_sq));
-                            side.push(power_to_quantized_db(side_re, side_im, scale_sq));
+                let pair_scale_sq = 0.25 * scale_sq;
+                let ms_scale_sq = 0.0625 * scale_sq;
+                let mut ms = if pair_idx == 0 {
+                    self.mid_grid.as_mut().zip(self.side_grid.as_mut())
+                } else {
+                    None
+                };
+                if let Some((mid, side)) = ms.as_mut() {
+                    mid.reserve(bins);
+                    side.reserve(bins);
+                }
+                let push_real_bin =
+                    |a: f32,
+                     b: f32,
+                     ga: &mut Vec<i16>,
+                     gb: &mut Vec<i16>,
+                     ms: &mut Option<(&mut Vec<i16>, &mut Vec<i16>)>| {
+                        ga.push(power_to_quantized_db(a, 0.0, scale_sq));
+                        gb.push(power_to_quantized_db(b, 0.0, scale_sq));
+                        if let Some((mid, side)) = ms.as_mut() {
+                            mid.push(power_to_quantized_db(a + b, 0.0, pair_scale_sq));
+                            side.push(power_to_quantized_db(a - b, 0.0, pair_scale_sq));
                         }
-                        continue;
+                    };
+                push_real_bin(self.re[0], self.im[0], grid_a, grid_b, &mut ms);
+                for k in 1..half {
+                    let m = n - k;
+                    let (zr_k, zi_k, zr_m, zi_m) = (self.re[k], self.im[k], self.re[m], self.im[m]);
+                    let (a_re, a_im, b_re, b_im) =
+                        (zr_k + zr_m, zi_k - zi_m, zi_k + zi_m, zr_m - zr_k);
+                    grid_a.push(power_to_quantized_db(a_re, a_im, pair_scale_sq));
+                    grid_b.push(power_to_quantized_db(b_re, b_im, pair_scale_sq));
+                    if let Some((mid, side)) = ms.as_mut() {
+                        mid.push(power_to_quantized_db(a_re + b_re, a_im + b_im, ms_scale_sq));
+                        side.push(power_to_quantized_db(a_re - b_re, a_im - b_im, ms_scale_sq));
                     }
                 }
-
-                for k in 0..=half {
-                    let m = (n - k) & mask;
-                    let (zr_k, zi_k) = (self.re[k], self.im[k]);
-                    let (zr_m, zi_m) = (self.re[m], self.im[m]);
-                    let a_re = 0.5 * (zr_k + zr_m);
-                    let a_im = 0.5 * (zi_k - zi_m);
-                    let b_re = 0.5 * (zi_k + zi_m);
-                    let b_im = -0.5 * (zr_k - zr_m);
-                    grid_a.push(power_to_quantized_db(a_re, a_im, scale_sq));
-                    grid_b.push(power_to_quantized_db(b_re, b_im, scale_sq));
-                }
+                push_real_bin(self.re[half], self.im[half], grid_a, grid_b, &mut ms);
             }
         }
 
@@ -1564,14 +1555,24 @@ impl Accumulator {
         if voiced.is_empty() {
             return None;
         }
+        const TILE: usize = 32;
+        let voiced_len = voiced.len();
         let mut envelope = vec![i16::MIN; bins];
-        let mut values = Vec::with_capacity(voiced.len());
-        let p95_index = (voiced.len() * 95 / 100).min(voiced.len() - 1);
-        for (bin, slot) in envelope.iter_mut().enumerate() {
-            values.clear();
-            values.extend(voiced.iter().map(|column| grid[column * bins + bin]));
-            let (_, &mut p95, _) = values.select_nth_unstable(p95_index);
-            *slot = p95;
+        let mut tile_buf = vec![0i16; TILE * voiced_len];
+        let p95_index = (voiced_len * 95 / 100).min(voiced_len - 1);
+        for bin_base in (0..bins).step_by(TILE) {
+            let tile_bins = (bins - bin_base).min(TILE);
+            for (v_idx, &column) in voiced.iter().enumerate() {
+                let row = &grid[column * bins + bin_base..column * bins + bin_base + tile_bins];
+                for (t, &val) in row.iter().enumerate() {
+                    tile_buf[t * voiced_len + v_idx] = val;
+                }
+            }
+            for t in 0..tile_bins {
+                let slice = &mut tile_buf[t * voiced_len..(t + 1) * voiced_len];
+                let (_, &mut p95, _) = slice.select_nth_unstable(p95_index);
+                envelope[bin_base + t] = p95;
+            }
         }
         let max_envelope = envelope.iter().copied().max().unwrap_or(i16::MIN);
         if max_envelope <= -8_500 {
@@ -2694,5 +2695,101 @@ mod tests {
         let mut im_buf = buf.clone();
         FftPlan::new(0).transform(&mut buf, &mut im_buf);
         FftPlan::new(3).transform(&mut buf, &mut im_buf);
+    }
+
+    #[test]
+    #[ignore = "benchmark: spectrogram and realtime analysis hot paths"]
+    fn bench_audio_analysis_and_spectrogram() {
+        use crate::analysis::{
+            FalloffSpeed, FreqScale, OscilloscopeAnalyzer, SpectrumAnalyzer, SpectrumConfig,
+            SpectrumPeakMode, SpectrumSlope, TrailLevel, TriggerMode,
+        };
+        // 1. SpectrumAnalyzer (2048 FFT, 64 bands, stereo, 2000 frames)
+        let stereo_block: Vec<Vec<f32>> = (0..2)
+            .map(|ch| {
+                (0..8192)
+                    .map(|i| ((i as f32 * (0.041 + ch as f32 * 0.017)).sin()) * 0.5)
+                    .collect()
+            })
+            .collect();
+        let mut spec = SpectrumAnalyzer::new(2048);
+        let cfg2048 = SpectrumConfig {
+            fft_size: 2048,
+            bands: 64,
+            window: WindowKind::Hann,
+            scale: FreqScale::Log,
+            floor_db: -90.0,
+            slope: SpectrumSlope::Pink3,
+            smoothing: FalloffSpeed::Medium,
+            peak_mode: SpectrumPeakMode::Decay,
+        };
+        spec.update(&stereo_block, 48_000, true, 1.0 / 60.0, cfg2048);
+        let t0 = Instant::now();
+        for _ in 0..2_000 {
+            spec.update(&stereo_block, 48_000, true, 1.0 / 60.0, cfg2048);
+            std::hint::black_box(spec.series());
+        }
+        let spec2048_us = t0.elapsed().as_micros();
+
+        let cfg8192 = SpectrumConfig {
+            fft_size: 8192,
+            bands: 128,
+            ..cfg2048
+        };
+        spec.update(&stereo_block, 48_000, true, 1.0 / 60.0, cfg8192);
+        let t0 = Instant::now();
+        for _ in 0..500 {
+            spec.update(&stereo_block, 48_000, true, 1.0 / 60.0, cfg8192);
+            std::hint::black_box(spec.series());
+        }
+        let spec8192_us = t0.elapsed().as_micros();
+
+        // 2. OscilloscopeAnalyzer (stereo, 512 pts, Heavy trail, 10000 frames)
+        let mut scope = OscilloscopeAnalyzer::new();
+        let t0 = Instant::now();
+        for _ in 0..10_000 {
+            scope.update(
+                &stereo_block,
+                48_000,
+                20,
+                TriggerMode::Rising,
+                TrailLevel::Heavy,
+                512,
+                true,
+                1.0 / 60.0,
+            );
+            std::hint::black_box(scope.trails());
+        }
+        let scope_us = t0.elapsed().as_micros();
+
+        // 3. Offline Spectrogram STFT (3-minute 44.1kHz stereo PCM, FFT 2048 & 4096, 1024 cols)
+        let frames = 44_100 * 180;
+        let mut pcm = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let t = i as f32 * 0.015;
+            pcm.push(t.sin() * 0.4);
+            pcm.push((t * 1.5).cos() * 0.4);
+        }
+        let t0 = Instant::now();
+        let data2048 = compute_spectrogram_from_pcm(&pcm, 44_100, 2, 2048, WindowKind::Hann, 1024);
+        let stft2048_us = t0.elapsed().as_micros();
+        std::hint::black_box(&data2048);
+
+        let t0 = Instant::now();
+        let data4096 = compute_spectrogram_from_pcm(&pcm, 44_100, 2, 4096, WindowKind::Hann, 1024);
+        let stft4096_us = t0.elapsed().as_micros();
+        std::hint::black_box(&data4096);
+
+        println!(
+            "\n=== AUDIO ANALYSIS & SPECTROGRAM BENCHMARK ===\n\
+             spectrum_2048_64b_2000frames_us={spec2048_us} ({:.1} us/frame)\n\
+             spectrum_8192_128b_500frames_us={spec8192_us} ({:.1} us/frame)\n\
+             oscilloscope_heavy_10k_frames_us={scope_us} ({:.1} us/frame)\n\
+             spectrogram_3min_stereo_fft2048_1024c_us={stft2048_us}\n\
+             spectrogram_3min_stereo_fft4096_1024c_us={stft4096_us}",
+            spec2048_us as f64 / 2000.0,
+            spec8192_us as f64 / 500.0,
+            scope_us as f64 / 10000.0,
+        );
     }
 }

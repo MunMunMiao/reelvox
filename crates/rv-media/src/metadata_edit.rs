@@ -1,6 +1,6 @@
 //! In-place tag and cover edits with per-path write locks and atomic undo restores.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -107,36 +107,29 @@ impl EditError {
         }
     }
 
-    pub fn invalid_input(message: impl Into<String>) -> Self {
-        Self::new(EditErrorCode::InvalidInput, message)
+    pub fn invalid_input(m: impl Into<String>) -> Self {
+        Self::new(EditErrorCode::InvalidInput, m)
     }
-
-    pub fn not_found(message: impl Into<String>) -> Self {
-        Self::new(EditErrorCode::NotFound, message)
+    pub fn not_found(m: impl Into<String>) -> Self {
+        Self::new(EditErrorCode::NotFound, m)
     }
-
-    pub fn permission(message: impl Into<String>) -> Self {
-        Self::new(EditErrorCode::Permission, message)
+    pub fn permission(m: impl Into<String>) -> Self {
+        Self::new(EditErrorCode::Permission, m)
     }
-
-    pub fn io(message: impl Into<String>) -> Self {
-        Self::new(EditErrorCode::Io, message)
+    pub fn io(m: impl Into<String>) -> Self {
+        Self::new(EditErrorCode::Io, m)
     }
-
-    pub fn corrupt(message: impl Into<String>) -> Self {
-        Self::new(EditErrorCode::Corrupt, message)
+    pub fn corrupt(m: impl Into<String>) -> Self {
+        Self::new(EditErrorCode::Corrupt, m)
     }
-
-    pub fn timeout(message: impl Into<String>) -> Self {
-        Self::new(EditErrorCode::Timeout, message)
+    pub fn timeout(m: impl Into<String>) -> Self {
+        Self::new(EditErrorCode::Timeout, m)
     }
-
-    pub fn unsupported(message: impl Into<String>) -> Self {
-        Self::new(EditErrorCode::Unsupported, message)
+    pub fn unsupported(m: impl Into<String>) -> Self {
+        Self::new(EditErrorCode::Unsupported, m)
     }
-
-    pub fn already_undone(message: impl Into<String>) -> Self {
-        Self::new(EditErrorCode::AlreadyUndone, message)
+    pub fn already_undone(m: impl Into<String>) -> Self {
+        Self::new(EditErrorCode::AlreadyUndone, m)
     }
 
     pub fn to_rpc_code(&self) -> rv_core::RpcErrorCode {
@@ -535,8 +528,10 @@ pub async fn apply_track_edits_with_progress(
     let mut renamed_cue_sheets = Vec::new();
     let mut loop_error = None;
 
-    for (index, &(plan, detail)) in validated.iter().enumerate() {
-        let step = if let Some(cue_path) = &detail.row.cue_path
+    let mut idx = 0usize;
+    while idx < validated.len() {
+        let (plan, detail) = validated[idx];
+        if let Some(cue_path) = &detail.row.cue_path
             && detail.row.cue_track_no.is_some()
         {
             let step = apply_cue_edit(
@@ -547,47 +542,124 @@ pub async fn apply_track_edits_with_progress(
                 Arc::clone(&taglib),
             )
             .await;
-            if step.is_ok() {
-                renamed_cue_sheets.push(PathBuf::from(cue_path));
+            if let Err(error) = step {
+                loop_error = Some(error);
+                break;
             }
-            step
-        } else {
-            match resolve_cover_cached(&repo, &mut cover_cache, plan.cover.as_ref(), &taglib).await
+            renamed_cue_sheets.push(PathBuf::from(cue_path));
+            updated_track_ids.push(detail.row.id);
+            idx += 1;
+            if let Some(report) = &on_progress {
+                report(idx, validated.len());
+            }
+            continue;
+        }
+
+        // Batch maximal contiguous runs of distinct-path audio files with no intra-run
+        // CopyFromTrack mutation dependency so TagLib reads/writes execute in parallel.
+        let mut run_end = idx;
+        let (mut run_paths, mut mutated_ids, mut copy_sources) =
+            (HashSet::new(), HashSet::new(), HashSet::new());
+        while run_end < validated.len() {
+            let (p, d) = validated[run_end];
+            let copy_src = match &p.cover {
+                Some(CoverEdit::CopyFromTrack { source_track_id }) => Some(*source_track_id),
+                _ => None,
+            };
+            let mutates = p
+                .cover
+                .as_ref()
+                .is_some_and(|c| !matches!(c, CoverEdit::Keep));
+            if (d.row.cue_path.is_some() && d.row.cue_track_no.is_some())
+                || !run_paths.insert(parallel_path_key(&d.row.path))
+                || copy_src.is_some_and(|src| mutated_ids.contains(&src))
+                || (mutates && copy_sources.contains(&d.row.id))
             {
-                Ok(resolved_cover) => {
-                    let res = apply_file_edit(
-                        &undo_covers,
-                        &mut recorded,
-                        &mut unsaved_warnings,
-                        &mut refreshed_rows,
-                        plan,
-                        detail,
-                        resolved_cover,
-                        &taglib,
-                    )
-                    .await;
-                    if res.is_ok() && resolved_cover.is_some() {
-                        cover_cache.retain(|(cached, _)| {
-                            !matches!(
-                                cached,
-                                CoverEdit::CopyFromTrack { source_track_id }
-                                    if *source_track_id == detail.row.id
-                            )
+                break;
+            }
+            if let Some(src) = copy_src {
+                copy_sources.insert(src);
+            }
+            if mutates {
+                mutated_ids.insert(d.row.id);
+            }
+            run_end += 1;
+        }
+
+        let mut run_jobs = Vec::with_capacity(run_end - idx);
+        let mut resolve_err = None;
+        for &(p, d) in &validated[idx..run_end] {
+            match resolve_cover_cached(&repo, &mut cover_cache, p.cover.as_ref(), &taglib).await {
+                Ok(resolved) => run_jobs.push((p.clone(), d.clone(), resolved.cloned())),
+                Err(error) => {
+                    resolve_err = Some(error);
+                    break;
+                }
+            }
+        }
+
+        let outcomes = if !run_jobs.is_empty() {
+            let (undo_bg, taglib_bg, progress_cb) = (
+                Arc::clone(&undo_covers),
+                Arc::clone(&taglib),
+                on_progress.clone(),
+            );
+            let (total_all, base_done) = (validated.len(), idx);
+            edit_off_thread(move || {
+                let workers = parallel_io_workers(run_jobs.len());
+                Ok(run_parallel_indexed(
+                    workers,
+                    run_jobs,
+                    |(plan, detail, resolved_cover)| {
+                        apply_file_edit_sync(
+                            &undo_bg,
+                            &plan,
+                            &detail,
+                            resolved_cover.as_ref(),
+                            &taglib_bg,
+                        )
+                    },
+                    |done| {
+                        if let Some(report) = &progress_cb {
+                            report(base_done + done, total_all);
+                        }
+                    },
+                ))
+            })
+            .await?
+        } else {
+            Vec::new()
+        };
+
+        let mut failed_in_run = None;
+        for (offset, res) in outcomes.into_iter().enumerate() {
+            let Some(res) = res else {
+                continue;
+            };
+            let track_id = validated[idx + offset].1.row.id;
+            match res {
+                Ok(applied) => {
+                    if applied.replaced_cover {
+                        cover_cache.retain(|(c, _)| {
+                            !matches!(c, CoverEdit::CopyFromTrack { source_track_id } if *source_track_id == track_id)
                         });
                     }
-                    res
+                    if let Some(warn) = applied.unsaved_warning {
+                        unsaved_warnings.push(warn);
+                    }
+                    refreshed_rows.push(applied.refreshed_row);
+                    recorded.push(applied.recorded);
+                    updated_track_ids.push(track_id);
                 }
-                Err(error) => Err(error),
+                Err(error) if failed_in_run.is_none() => failed_in_run = Some(error),
+                Err(_) => {}
             }
-        };
-        if let Err(error) = step {
+        }
+        if let Some(error) = failed_in_run.or(resolve_err) {
             loop_error = Some(error);
             break;
         }
-        updated_track_ids.push(detail.row.id);
-        if let Some(report) = &on_progress {
-            report(index + 1, validated.len());
-        }
+        idx = run_end;
     }
     // Make the atomic CUE replacements durable before the database records them (audio
     // files are edited in place, which creates no directory entry).
@@ -887,9 +959,11 @@ async fn resolve_cover_cached<'a>(
 /// Undo backups of the artwork an edit replaces, written once per distinct image per edit
 /// batch: an album whose tracks share a cover gets one backup file, which every track's undo
 /// item references. Batches never share files, so undoing one batch cannot remove another's.
+/// Reference-counted so parallel writers can safely share a backup and release on failure
+/// without deleting a file another track still references.
 struct UndoCoverFiles {
     dir: PathBuf,
-    by_hash: std::sync::Mutex<HashMap<String, String>>,
+    by_hash: std::sync::Mutex<HashMap<String, (String, usize)>>,
 }
 
 impl UndoCoverFiles {
@@ -900,15 +974,16 @@ impl UndoCoverFiles {
         })
     }
 
-    /// The backup file for `bytes`, and whether this call created it. Blocking I/O.
-    fn backup(&self, bytes: &[u8]) -> Result<(String, bool), EditError> {
+    /// Acquires a reference-counted backup file for `bytes`. Blocking I/O.
+    fn backup(&self, bytes: &[u8]) -> Result<String, EditError> {
         let hash = cover_hash(bytes);
         let mut by_hash = self
             .by_hash
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        if let Some(existing) = by_hash.get(&hash) {
-            return Ok((existing.clone(), false));
+        if let Some((existing, refs)) = by_hash.get_mut(&hash) {
+            *refs += 1;
+            return Ok(existing.clone());
         }
         let path = self.dir.join(format!("undo-{}.bin", Uuid::new_v4()));
         fs::write(&path, bytes)
@@ -916,18 +991,38 @@ impl UndoCoverFiles {
         #[cfg(test)]
         crate::support::test_counters::undo_cover_written(&self.dir);
         let path = path_to_string(&path);
-        by_hash.insert(hash, path.clone());
-        Ok((path, true))
+        by_hash.insert(hash, (path.clone(), 1));
+        Ok(path)
     }
 
-    /// Removes a backup this item created when the item's write failed; a backup an earlier
-    /// item also references stays.
-    fn discard(&self, path: &str) {
-        self.by_hash
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .retain(|_, existing| existing != path);
-        let _ = fs::remove_file(path);
+    /// Releases one item's reference to `path`, deleting the file only when no active or
+    /// committed item in this batch still references it.
+    fn release(&self, path: &str) {
+        let remove_from_disk = {
+            let mut by_hash = self
+                .by_hash
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let mut dead_key = None;
+            for (hash, (existing, refs)) in by_hash.iter_mut() {
+                if existing == path {
+                    *refs = refs.saturating_sub(1);
+                    if *refs == 0 {
+                        dead_key = Some(hash.clone());
+                    }
+                    break;
+                }
+            }
+            if let Some(key) = dead_key {
+                by_hash.remove(&key);
+                true
+            } else {
+                false
+            }
+        };
+        if remove_from_disk {
+            let _ = fs::remove_file(path);
+        }
     }
 }
 
@@ -997,22 +1092,17 @@ pub fn get_edit_batch_diff(
     for row in items {
         let before = parse_snapshot(&row.before)?;
         let after = parse_snapshot(&row.after)?;
-        let cover_changed = match (&before, &after) {
-            (
-                TrackSnapshot::File {
-                    had_cover: before_cover,
-                    before_pictures,
-                    ..
-                },
-                TrackSnapshot::File {
-                    had_cover: after_cover,
-                    ..
-                },
-            ) => {
-                before_cover != after_cover
-                    || row.before_cover_file.is_some()
-                    || before_pictures.is_some()
-            }
+        let cover_changed = match &before {
+            TrackSnapshot::File {
+                had_cover,
+                before_pictures,
+                ..
+            } => snapshot_cover_changed(
+                *had_cover,
+                row.before_cover_file.as_deref(),
+                before_pictures.as_deref(),
+                &after,
+            ),
             _ => false,
         };
         let path = match &before {
@@ -1115,7 +1205,155 @@ async fn undo_edit_batch_inner(
     let mut all_refreshed_rows = Vec::with_capacity(items.len());
     let mut replaced_paths = Vec::with_capacity(items.len());
     let mut loop_error = None;
-    for (index, row) in items.iter().enumerate() {
+    let cover_read_cache = Arc::new(std::sync::Mutex::new(HashMap::<String, Arc<Vec<u8>>>::new()));
+    let mut idx = 0usize;
+    while idx < items.len() {
+        // Parse consecutive distinct-path pure-file snapshots without sidecars, then run the
+        // blocking filesystem precheck off the Tokio worker pool before parallel restore.
+        let mut candidates = Vec::new();
+        let mut run_paths = HashSet::new();
+        for row in &items[idx..] {
+            let Ok(before) = parse_snapshot(&row.before) else {
+                break;
+            };
+            let TrackSnapshot::File {
+                ref path,
+                ref sidecar_lrc,
+                ..
+            } = before
+            else {
+                break;
+            };
+            let Ok(after) = parse_snapshot(&row.after) else {
+                break;
+            };
+            if sidecar_lrc.is_some() || !run_paths.insert(parallel_path_key(path)) {
+                break;
+            }
+            candidates.push((
+                row.track_id,
+                before,
+                after,
+                row.before_cover_file.clone(),
+                details_by_id.get(&row.track_id).cloned(),
+            ));
+        }
+
+        let parsed_run = if candidates.len() >= 2 {
+            edit_off_thread(move || {
+                let valid_len = candidates
+                    .iter()
+                    .take_while(|(_, before, after, before_cover_file, _)| {
+                        let TrackSnapshot::File {
+                            path,
+                            had_cover,
+                            before_pictures,
+                            ..
+                        } = before
+                        else {
+                            return false;
+                        };
+                        undo_file_precheck(
+                            path,
+                            *had_cover,
+                            before_pictures.as_deref(),
+                            before_cover_file.as_deref(),
+                            after,
+                        )
+                    })
+                    .count();
+                candidates.truncate(valid_len);
+                Ok(candidates)
+            })
+            .await?
+        } else {
+            Vec::new()
+        };
+
+        if parsed_run.len() >= 2 {
+            let run_len = parsed_run.len();
+            let (taglib_bg, cache_bg, progress_cb) = (
+                Arc::clone(&taglib),
+                Arc::clone(&cover_read_cache),
+                on_progress.clone(),
+            );
+            let (total_all, base_done) = (items.len(), idx);
+            let outcomes = edit_off_thread(move || {
+                let workers = parallel_io_workers(run_len);
+                Ok(run_parallel_indexed(
+                    workers,
+                    parsed_run,
+                    |(track_id, before, after, before_cover_file, detail)| {
+                        let TrackSnapshot::File {
+                            path,
+                            properties,
+                            had_cover,
+                            cover_mime,
+                            before_pictures,
+                            ..
+                        } = before
+                        else {
+                            unreachable!("filtered to TrackSnapshot::File");
+                        };
+                        let refreshed = restore_file_snapshot_sync(
+                            FileRestore {
+                                path: &path,
+                                properties: &properties,
+                                had_cover,
+                                cover_mime: cover_mime.as_deref(),
+                                before_pictures: before_pictures.as_deref(),
+                                before_cover_file: before_cover_file.as_deref(),
+                                after: &after,
+                            },
+                            detail.as_ref(),
+                            &taglib_bg,
+                            Some(&cache_bg),
+                        )?;
+                        Ok((
+                            track_id,
+                            path,
+                            before_cover_file,
+                            before_pictures,
+                            refreshed,
+                        ))
+                    },
+                    |done| {
+                        if let Some(report) = &progress_cb {
+                            report(base_done + done, total_all);
+                        }
+                    },
+                ))
+            })
+            .await?;
+
+            let mut failed_in_run = None;
+            for res in outcomes.into_iter().flatten() {
+                match res {
+                    Ok((track_id, path, before_cover_file, before_pictures, refreshed)) => {
+                        if let Some(row) = refreshed {
+                            all_refreshed_rows.push(row);
+                        }
+                        collect_retired_covers(
+                            &mut retired_cover_files,
+                            before_cover_file.as_deref(),
+                            before_pictures.as_deref(),
+                        );
+                        replaced_paths.push(PathBuf::from(path));
+                        restored_track_ids.push(track_id);
+                    }
+                    Err(error) if failed_in_run.is_none() => failed_in_run = Some(error),
+                    Err(_) => {}
+                }
+            }
+            if let Some(error) = failed_in_run {
+                loop_error = Some(error);
+                break;
+            }
+            idx += run_len;
+            continue;
+        }
+
+        let row = &items[idx];
         let step = async {
             let before = parse_snapshot(&row.before)?;
             let after = parse_snapshot(&row.after)?;
@@ -1134,7 +1372,6 @@ async fn undo_edit_batch_inner(
                     )
                     .await?;
                     replaced_paths.push(PathBuf::from(cue_path));
-                    restored_track_ids.push(row.track_id);
                 }
                 TrackSnapshot::File {
                     path,
@@ -1159,29 +1396,25 @@ async fn undo_edit_batch_inner(
                         Arc::clone(&taglib),
                     )
                     .await?;
-                    if let Some(cover_file) = &row.before_cover_file {
-                        retired_cover_files.insert(cover_file.clone());
-                    }
-                    if let Some(pics) = &before_pictures {
-                        for pic in pics {
-                            retired_cover_files.insert(pic.file.clone());
-                        }
-                    }
+                    collect_retired_covers(
+                        &mut retired_cover_files,
+                        row.before_cover_file.as_deref(),
+                        before_pictures.as_deref(),
+                    );
                     if let Some(sidecar) = &sidecar_lrc {
                         restore_sidecar(&sidecar.path, sidecar.raw_base64.as_deref()).await?;
                         replaced_paths.push(PathBuf::from(&sidecar.path));
                     }
                     replaced_paths.push(PathBuf::from(path));
-                    restored_track_ids.push(row.track_id);
                 }
                 TrackSnapshot::SidecarLrc {
                     path, raw_base64, ..
                 } => {
                     restore_sidecar(&path, raw_base64.as_deref()).await?;
                     replaced_paths.push(PathBuf::from(path));
-                    restored_track_ids.push(row.track_id);
                 }
             }
+            restored_track_ids.push(row.track_id);
             Ok::<(), EditError>(())
         }
         .await;
@@ -1189,8 +1422,9 @@ async fn undo_edit_batch_inner(
             loop_error = Some(error);
             break;
         }
+        idx += 1;
         if let Some(report) = &on_progress {
-            report(index + 1, items.len());
+            report(idx, items.len());
         }
     }
     // Every restore is an atomic rename; make them durable before the database records them.
@@ -1368,37 +1602,35 @@ fn renamed_cue_sheet(mut staged: CueSheet, cue_path: &Path) -> Result<CueSheet, 
     Ok(staged)
 }
 
-async fn apply_cue_edit(
-    recorded: &mut Vec<RecordedItem>,
-    refreshed_rows: &mut Vec<NewTrack>,
-    plan: &TrackEditPlan,
-    detail: &TrackDetail,
+async fn stage_and_publish_cue(
+    cue_path: &str,
+    tmp_prefix: &str,
+    bytes: Vec<u8>,
+    allow_missing_target: bool,
+    wrap_all_as_io: bool,
+    err_prefix: &str,
     taglib: Arc<dyn TaglibExecutor>,
-) -> Result<(), EditError> {
-    let cue_path = detail.row.cue_path.clone().unwrap_or_default();
-    let cue_track_no = detail.row.cue_track_no.unwrap_or(0);
-    let patch = build_cue_patch(&plan.fields);
-    let (before_bytes, next_text, tmp_guard) = {
-        let cue_path = cue_path.clone();
-        edit_off_thread(move || {
-            let before_bytes = read_regular_file(Path::new(&cue_path)).map_err(|error| {
-                EditError::io(format!("Failed to read CUE ({cue_path}): {error}"))
-            })?;
-            let decoded = decode_cue_buffer(&before_bytes).map_err(map_cue_error)?;
-            let next_text =
-                rewrite_cue_text(&decoded.text, cue_track_no, &patch).map_err(map_cue_error)?;
-            let tmp_guard = TempFileGuard::new(Path::new(&cue_path).with_file_name(format!(
-                ".rv-edit-cue-{}-{}.cue",
-                std::process::id(),
-                Uuid::new_v4()
-            )));
-            fs::write(&tmp_guard.path, next_text.as_bytes()).map_err(|error| {
-                EditError::io(format!("Failed atomic CUE write ({cue_path}): {error}"))
-            })?;
-            Ok((before_bytes, next_text, tmp_guard))
-        })
-        .await?
+) -> Result<CueSheet, EditError> {
+    let wrap = |error: EditError| {
+        if wrap_all_as_io || error.code == EditErrorCode::Io {
+            EditError::io(format!("{err_prefix} ({cue_path}): {}", error.message))
+        } else {
+            error
+        }
     };
+    let cue_owned = cue_path.to_owned();
+    let prefix_owned = tmp_prefix.to_owned();
+    let tmp_guard = edit_off_thread(move || {
+        let tmp_guard = TempFileGuard::new(Path::new(&cue_owned).with_file_name(format!(
+            "{prefix_owned}-{}-{}.cue",
+            std::process::id(),
+            Uuid::new_v4()
+        )));
+        fs::write(&tmp_guard.path, &bytes).map_err(|e| EditError::io(e.to_string()))?;
+        Ok(tmp_guard)
+    })
+    .await
+    .map_err(wrap)?;
     let staged_sheet = match parse_cue_sheet_with_taglib(&tmp_guard.path, taglib)
         .await
         .map_err(map_cue_error)
@@ -1410,48 +1642,59 @@ async fn apply_cue_edit(
                 Ok(())
             })
             .await;
-            return Err(if error.code == EditErrorCode::Io {
-                EditError::io(format!(
-                    "Failed atomic CUE write ({cue_path}): {}",
-                    error.message
-                ))
-            } else {
-                error
-            });
+            return Err(wrap(error));
         }
     };
-    let final_sheet = {
-        let cue_path_for_publish = cue_path.clone();
-        let publish = edit_off_thread(move || {
-            let mut tmp_guard = tmp_guard;
-            sync_regular_file(&tmp_guard.path).map_err(|error| EditError::io(error.to_string()))?;
-            fs::set_permissions(
-                &tmp_guard.path,
-                fs::metadata(&cue_path_for_publish)
-                    .map_err(|error| EditError::io(error.to_string()))?
-                    .permissions(),
-            )
-            .map_err(|error| EditError::io(error.to_string()))?;
-            fs::rename(&tmp_guard.path, &cue_path_for_publish)
-                .map_err(|error| EditError::io(error.to_string()))?;
-            tmp_guard.disarm();
-            renamed_cue_sheet(staged_sheet, Path::new(&cue_path_for_publish)).map_err(map_cue_error)
+    let cue_owned = cue_path.to_owned();
+    edit_off_thread(move || {
+        let mut tmp_guard = tmp_guard;
+        sync_regular_file(&tmp_guard.path).map_err(|e| EditError::io(e.to_string()))?;
+        match fs::metadata(&cue_owned) {
+            Ok(meta) => fs::set_permissions(&tmp_guard.path, meta.permissions())
+                .map_err(|e| EditError::io(e.to_string()))?,
+            Err(e) if allow_missing_target && e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(EditError::io(e.to_string())),
+        }
+        fs::rename(&tmp_guard.path, &cue_owned).map_err(|e| EditError::io(e.to_string()))?;
+        tmp_guard.disarm();
+        renamed_cue_sheet(staged_sheet, Path::new(&cue_owned)).map_err(map_cue_error)
+    })
+    .await
+    .map_err(wrap)
+}
+
+async fn apply_cue_edit(
+    recorded: &mut Vec<RecordedItem>,
+    refreshed_rows: &mut Vec<NewTrack>,
+    plan: &TrackEditPlan,
+    detail: &TrackDetail,
+    taglib: Arc<dyn TaglibExecutor>,
+) -> Result<(), EditError> {
+    let cue_path = detail.row.cue_path.clone().unwrap_or_default();
+    let cue_track_no = detail.row.cue_track_no.unwrap_or(0);
+    let patch = build_cue_patch(&plan.fields);
+    let (before_bytes, next_text) = {
+        let cue_path = cue_path.clone();
+        edit_off_thread(move || {
+            let before_bytes = read_regular_file(Path::new(&cue_path))
+                .map_err(|e| EditError::io(format!("Failed to read CUE ({cue_path}): {e}")))?;
+            let decoded = decode_cue_buffer(&before_bytes).map_err(map_cue_error)?;
+            let next_text =
+                rewrite_cue_text(&decoded.text, cue_track_no, &patch).map_err(map_cue_error)?;
+            Ok((before_bytes, next_text))
         })
-        .await;
-        match publish {
-            Ok(sheet) => sheet,
-            Err(error) => {
-                return Err(if error.code == EditErrorCode::Io {
-                    EditError::io(format!(
-                        "Failed atomic CUE write ({cue_path}): {}",
-                        error.message
-                    ))
-                } else {
-                    error
-                });
-            }
-        }
+        .await?
     };
+    let final_sheet = stage_and_publish_cue(
+        &cue_path,
+        ".rv-edit-cue",
+        next_text.as_bytes().to_vec(),
+        false,
+        false,
+        "Failed atomic CUE write",
+        taglib,
+    )
+    .await?;
     let refreshed = cue_sheet_to_new_tracks(&final_sheet);
     let after_props = refreshed
         .iter()
@@ -1461,83 +1704,142 @@ async fn apply_cue_edit(
     refreshed_rows.extend(refreshed);
     recorded.push(RecordedItem {
         track_id: detail.row.id,
-        before: serde_json::to_string(&TrackSnapshot::Cue {
+        before: snapshot_json(&TrackSnapshot::Cue {
             cue_path: cue_path.clone(),
             cue_track_no,
             raw_base64: STANDARD.encode(&before_bytes),
             properties: detail.tags.clone(),
-        })
-        .map_err(|error| EditError::io(error.to_string()))?,
-        after: serde_json::to_string(&TrackSnapshot::Cue {
+        })?,
+        after: snapshot_json(&TrackSnapshot::Cue {
             cue_path,
             cue_track_no,
             raw_base64: STANDARD.encode(next_text.as_bytes()),
             properties: after_props,
-        })
-        .map_err(|error| EditError::io(error.to_string()))?,
+        })?,
         before_cover_file: None,
         backup_cover_files: Vec::new(),
     });
     Ok(())
 }
 
-async fn apply_file_edit(
-    undo_covers: &Arc<UndoCoverFiles>,
-    recorded: &mut Vec<RecordedItem>,
-    unsaved_warnings: &mut Vec<UnsavedWarning>,
-    refreshed_rows: &mut Vec<NewTrack>,
+struct AppliedFileItem {
+    recorded: RecordedItem,
+    unsaved_warning: Option<UnsavedWarning>,
+    refreshed_row: NewTrack,
+    replaced_cover: bool,
+}
+
+fn parallel_path_key(path: &str) -> String {
+    if cfg!(any(windows, target_os = "macos")) {
+        path.to_lowercase()
+    } else {
+        path.to_owned()
+    }
+}
+
+fn parallel_io_workers(item_count: usize) -> usize {
+    let cpus = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(4);
+    item_count.min(cpus.clamp(2, 12))
+}
+
+fn run_parallel_indexed<T: Send, R: Send>(
+    workers: usize,
+    items: Vec<T>,
+    f: impl Fn(T) -> Result<R, EditError> + Sync,
+    on_done: impl Fn(usize) + Sync,
+) -> Vec<Option<Result<R, EditError>>> {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let len = items.len();
+    if workers <= 1 || len <= 1 {
+        let mut out = Vec::with_capacity(len);
+        for (i, item) in items.into_iter().enumerate() {
+            let res = f(item);
+            let ok = res.is_ok();
+            out.push(Some(res));
+            if ok {
+                on_done(i + 1);
+            } else {
+                break;
+            }
+        }
+        return out;
+    }
+    let queue = Mutex::new(items.into_iter().enumerate());
+    let results = Mutex::new(
+        (0..len)
+            .map(|_| None)
+            .collect::<Vec<Option<Result<R, EditError>>>>(),
+    );
+    let aborted = AtomicBool::new(false);
+    let progress_mu = Mutex::new(0usize);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    if aborted.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let next = queue.lock().unwrap_or_else(|p| p.into_inner()).next();
+                    let Some((i, item)) = next else {
+                        break;
+                    };
+                    let res = f(item);
+                    let ok = res.is_ok();
+                    if !ok {
+                        aborted.store(true, Ordering::Release);
+                    }
+                    results.lock().unwrap_or_else(|p| p.into_inner())[i] = Some(res);
+                    if ok {
+                        let mut done = progress_mu.lock().unwrap_or_else(|p| p.into_inner());
+                        *done += 1;
+                        on_done(*done);
+                    }
+                }
+            });
+        }
+    });
+    results.into_inner().unwrap_or_else(|p| p.into_inner())
+}
+
+fn apply_file_edit_sync(
+    undo_covers: &UndoCoverFiles,
     plan: &TrackEditPlan,
     detail: &TrackDetail,
     resolved_cover: Option<&SharedPictures>,
     taglib: &Arc<dyn TaglibExecutor>,
-) -> Result<(), EditError> {
+) -> Result<AppliedFileItem, EditError> {
     let path = PathBuf::from(&detail.row.path);
-    let (before_meta, id3v2_version, before_pictures, created_files) = {
-        let (path, undo_covers) = (path.clone(), Arc::clone(undo_covers));
-        let replaces_cover = resolved_cover.is_some();
-        let taglib = Arc::clone(taglib);
-        edit_off_thread(move || {
-            let before_meta = taglib.read_metadata(&path).map_err(map_taglib_error)?;
-            let id3v2_version = detect_id3v2_major_version(&path);
-            let mut refs = Vec::new();
-            let mut created_files = Vec::new();
-            if replaces_cover {
-                for picture in before_meta
-                    .pictures
-                    .iter()
-                    .filter(|picture| !picture.data.is_empty())
-                {
-                    match undo_covers.backup(&picture.data) {
-                        Ok((file, created)) => {
-                            if created {
-                                created_files.push(file.clone());
-                            }
-                            refs.push(PictureBackupRef {
-                                file,
-                                mime_type: picture.mime_type.clone(),
-                                description: picture.description.clone(),
-                                picture_type: picture.picture_type.clone(),
-                            });
-                        }
-                        Err(error) => {
-                            for file in &created_files {
-                                undo_covers.discard(file);
-                            }
-                            return Err(error);
-                        }
+    let before_meta = taglib.read_metadata(&path).map_err(map_taglib_error)?;
+    let id3v2_version = detect_id3v2_major_version(&path);
+    let mut refs = Vec::new();
+    let mut acquired_files = Vec::new();
+    if resolved_cover.is_some() {
+        for picture in before_meta.pictures.iter().filter(|p| !p.data.is_empty()) {
+            match undo_covers.backup(&picture.data) {
+                Ok(file) => {
+                    acquired_files.push(file.clone());
+                    refs.push(PictureBackupRef {
+                        file,
+                        mime_type: picture.mime_type.clone(),
+                        description: picture.description.clone(),
+                        picture_type: picture.picture_type.clone(),
+                    });
+                }
+                Err(error) => {
+                    for file in &acquired_files {
+                        undo_covers.release(file);
                     }
+                    return Err(error);
                 }
             }
-            let before_pictures = (!refs.is_empty()).then_some(refs);
-            Ok((before_meta, id3v2_version, before_pictures, created_files))
-        })
-        .await?
-    };
+        }
+    }
+    let before_pictures = (!refs.is_empty()).then_some(refs);
     let next_properties = compute_next_properties(&before_meta.properties, &plan.fields);
-    let before_primary = before_meta
-        .pictures
-        .iter()
-        .find(|picture| !picture.data.is_empty());
+    let before_primary = before_meta.pictures.iter().find(|p| !p.data.is_empty());
     let before_cover_file = before_pictures
         .as_ref()
         .and_then(|pics| pics.first())
@@ -1545,81 +1847,95 @@ async fn apply_file_edit(
     let backup_cover_files = before_pictures
         .as_ref()
         .map(|pics| {
-            let unique: BTreeSet<&str> = pics.iter().map(|pic| pic.file.as_str()).collect();
-            unique.into_iter().map(str::to_owned).collect::<Vec<_>>()
+            pics.iter()
+                .map(|p| p.file.as_str())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    let outcome = write_file_in_place(
+    let outcome = match write_file_in_place_sync(
         &path,
         &next_properties,
-        resolved_cover.cloned(),
+        resolved_cover.map(|c| c.as_ref()),
         id3v2_version,
-        Arc::clone(taglib),
-    )
-    .await;
-    let outcome = match outcome {
+        taglib,
+    ) {
         Ok(outcome) => outcome,
         Err(error) => {
-            if !created_files.is_empty() {
-                let undo_covers = Arc::clone(undo_covers);
-                let _ = edit_off_thread(move || {
-                    for file in &created_files {
-                        undo_covers.discard(file);
-                    }
-                    Ok(())
-                })
-                .await;
+            for file in &acquired_files {
+                undo_covers.release(file);
             }
             return Err(error);
         }
     };
-    if !outcome.unsaved_fields.is_empty() {
-        unsaved_warnings.push(UnsavedWarning {
-            track_id: detail.row.id,
-            fields: outcome.unsaved_fields,
-        });
-    }
-    let before_had_cover = !before_meta.pictures.is_empty();
-    let before_mime = before_primary.map(|picture| picture.mime_type.clone());
-    let before_props = before_meta.properties;
-    let after_had_cover = !outcome.after_meta.pictures.is_empty();
-    let after_mime = outcome
-        .after_meta
-        .pictures
-        .first()
-        .map(|picture| picture.mime_type.clone());
-    refreshed_rows.push(build_updated_track_row(
+    let unsaved_warning = (!outcome.unsaved_fields.is_empty()).then_some(UnsavedWarning {
+        track_id: detail.row.id,
+        fields: outcome.unsaved_fields,
+    });
+    let refreshed_row = build_updated_track_row(
         detail,
         &path,
         &outcome.after_meta,
         outcome.file_size,
         outcome.mtime,
-    ));
-    let after_props = outcome.after_meta.properties;
-    recorded.push(RecordedItem {
+    );
+    let recorded = RecordedItem {
         track_id: detail.row.id,
-        before: serde_json::to_string(&TrackSnapshot::File {
+        before: snapshot_json(&TrackSnapshot::File {
             path: detail.row.path.clone(),
-            properties: before_props,
-            had_cover: before_had_cover,
-            cover_mime: before_mime,
+            properties: before_meta.properties,
+            had_cover: !before_meta.pictures.is_empty(),
+            cover_mime: before_primary.map(|p| p.mime_type.clone()),
             before_pictures,
             sidecar_lrc: None,
-        })
-        .map_err(|error| EditError::io(error.to_string()))?,
-        after: serde_json::to_string(&TrackSnapshot::File {
+        })?,
+        after: snapshot_json(&TrackSnapshot::File {
             path: detail.row.path.clone(),
-            properties: after_props,
-            had_cover: after_had_cover,
-            cover_mime: after_mime,
+            properties: outcome.after_meta.properties,
+            had_cover: !outcome.after_meta.pictures.is_empty(),
+            cover_mime: outcome
+                .after_meta
+                .pictures
+                .first()
+                .map(|p| p.mime_type.clone()),
             before_pictures: None,
             sidecar_lrc: None,
-        })
-        .map_err(|error| EditError::io(error.to_string()))?,
+        })?,
         before_cover_file,
         backup_cover_files,
-    });
-    Ok(())
+    };
+    Ok(AppliedFileItem {
+        recorded,
+        unsaved_warning,
+        refreshed_row,
+        replaced_cover: resolved_cover.is_some(),
+    })
+}
+
+fn write_file_in_place_sync(
+    target: &Path,
+    properties: &BTreeMap<String, Vec<String>>,
+    pictures: Option<&[TaglibPictureInput]>,
+    id3v2_version: i32,
+    taglib: &Arc<dyn TaglibExecutor>,
+) -> Result<WriteOutcome, EditError> {
+    fs::symlink_metadata(target).map_err(|error| EditError::io(error.to_string()))?;
+    target
+        .metadata()
+        .and_then(require_regular_file)
+        .map_err(|error| EditError::io(error.to_string()))?;
+    let (unsaved, after_meta) = taglib
+        .write_metadata_and_read(target, Some(properties), pictures, Some(id3v2_version))
+        .map_err(map_taglib_error)?;
+    let stat = fs::metadata(target).map_err(|error| EditError::io(error.to_string()))?;
+    Ok(WriteOutcome {
+        after_meta,
+        unsaved_fields: unsaved.unsaved_fields,
+        file_size: i64::try_from(stat.len()).unwrap_or(i64::MAX),
+        mtime: mtime_unix_secs(&stat),
+    })
 }
 
 struct WriteOutcome {
@@ -1650,47 +1966,28 @@ async fn write_file_in_place(
     let target = target_path.to_path_buf();
     let properties = properties.clone();
     tokio::task::spawn_blocking(move || {
-        fs::symlink_metadata(&target).map_err(|error| EditError::io(error.to_string()))?;
-        target
-            .metadata()
-            .and_then(require_regular_file)
-            .map_err(|error| EditError::io(error.to_string()))?;
-        let (unsaved, after_meta) = taglib
-            .write_metadata_and_read(
-                &target,
-                Some(&properties),
-                pictures.as_deref(),
-                Some(id3v2_version),
-            )
-            .map_err(map_taglib_error)?;
-        let stat = fs::metadata(&target).map_err(|error| EditError::io(error.to_string()))?;
-        Ok(WriteOutcome {
-            after_meta,
-            unsaved_fields: unsaved.unsaved_fields,
-            file_size: i64::try_from(stat.len()).unwrap_or(i64::MAX),
-            mtime: mtime_unix_secs(&stat),
-        })
+        write_file_in_place_sync(
+            &target,
+            &properties,
+            pictures.as_deref(),
+            id3v2_version,
+            &taglib,
+        )
     })
     .await
     .map_err(|error| EditError::io(error.to_string()))?
 }
 
-async fn restore_file_atomically_and_verify(
-    target_path: &Path,
+fn restore_file_atomically_and_verify_sync(
+    target: &Path,
     properties: &BTreeMap<String, Vec<String>>,
     pictures: Option<&[TaglibPictureInput]>,
     id3v2_version: i32,
-    taglib: Arc<dyn TaglibExecutor>,
+    taglib: &Arc<dyn TaglibExecutor>,
 ) -> Result<WriteOutcome, EditError> {
-    let target = target_path.to_path_buf();
-    let properties = properties.clone();
-    let pictures = pictures.map(<[TaglibPictureInput]>::to_vec);
-    // The whole atomic restore (stat, full-file copy, tag write, verification read, fsync,
-    // permission restore, rename, and final stat) runs inside one blocking task owning
-    // `TempFileGuard` so a Tokio worker never blocks and an error never publishes unverified data.
-    let result = tokio::task::spawn_blocking(move || {
+    let inner = (|| {
         let stat =
-            fs::symlink_metadata(&target).map_err(|error| EditError::io(error.to_string()))?;
+            fs::symlink_metadata(target).map_err(|error| EditError::io(error.to_string()))?;
         #[cfg(unix)]
         let mode_bits = {
             use std::os::unix::fs::PermissionsExt;
@@ -1698,7 +1995,7 @@ async fn restore_file_atomically_and_verify(
         };
         #[cfg(not(unix))]
         let _ = stat;
-        let ext = dotted_extension(&target);
+        let ext = dotted_extension(target);
         let mut tmp_guard = TempFileGuard::new(target.with_file_name(format!(
             ".rv-edit-{}-{}{ext}",
             std::process::id(),
@@ -1707,7 +2004,7 @@ async fn restore_file_atomically_and_verify(
         target
             .metadata()
             .and_then(require_regular_file)
-            .and_then(|_| fs::copy(&target, &tmp_guard.path))
+            .and_then(|_| fs::copy(target, &tmp_guard.path))
             .map_err(|error| EditError::io(error.to_string()))?;
         #[cfg(unix)]
         {
@@ -1721,8 +2018,8 @@ async fn restore_file_atomically_and_verify(
         let (unsaved, after_meta) = taglib
             .write_metadata_and_read(
                 &tmp_guard.path,
-                Some(&properties),
-                pictures.as_deref(),
+                Some(properties),
+                pictures,
                 Some(id3v2_version),
             )
             .map_err(map_taglib_error)?;
@@ -1739,27 +2036,49 @@ async fn restore_file_atomically_and_verify(
             fs::set_permissions(&tmp_guard.path, fs::Permissions::from_mode(mode_bits))
                 .map_err(|error| EditError::io(error.to_string()))?;
         }
-        fs::rename(&tmp_guard.path, &target).map_err(|error| EditError::io(error.to_string()))?;
+        fs::rename(&tmp_guard.path, target).map_err(|error| EditError::io(error.to_string()))?;
         tmp_guard.disarm();
-        let after_stat = fs::metadata(&target).map_err(|error| EditError::io(error.to_string()))?;
+        let after_stat = fs::metadata(target).map_err(|error| EditError::io(error.to_string()))?;
         Ok::<_, EditError>(WriteOutcome {
             after_meta,
             unsaved_fields: unsaved.unsaved_fields,
             file_size: i64::try_from(after_stat.len()).unwrap_or(i64::MAX),
             mtime: mtime_unix_secs(&after_stat),
         })
-    })
-    .await
-    .map_err(|error| EditError::io(error.to_string()))
-    .and_then(|inner| inner);
-    result.map_err(|mut error| {
+    })();
+    inner.map_err(|mut error| {
         error.message = format!(
             "Failed atomic metadata write for {}: {}",
-            path_to_string(target_path),
+            path_to_string(target),
             error.message
         );
         error
     })
+}
+
+#[cfg(all(test, unix))]
+async fn restore_file_atomically_and_verify(
+    target_path: &Path,
+    properties: &BTreeMap<String, Vec<String>>,
+    pictures: Option<&[TaglibPictureInput]>,
+    id3v2_version: i32,
+    taglib: Arc<dyn TaglibExecutor>,
+) -> Result<WriteOutcome, EditError> {
+    let target = target_path.to_path_buf();
+    let properties = properties.clone();
+    let pictures = pictures.map(<[TaglibPictureInput]>::to_vec);
+    tokio::task::spawn_blocking(move || {
+        restore_file_atomically_and_verify_sync(
+            &target,
+            &properties,
+            pictures.as_deref(),
+            id3v2_version,
+            &taglib,
+        )
+    })
+    .await
+    .map_err(|error| EditError::io(error.to_string()))
+    .and_then(|inner| inner)
 }
 
 async fn resolve_target_cover(
@@ -1948,35 +2267,23 @@ fn build_updated_track_row(
     mtime: i64,
 ) -> NewTrack {
     let props = &meta.properties;
-    let first_pic = meta
-        .pictures
-        .iter()
-        .find(|picture| !picture.data.is_empty());
+    let first = |k: &str| props.get(k).and_then(|v| v.first()).cloned();
+    let joined = |k: &str| {
+        props
+            .get(k)
+            .map(|v| {
+                v.iter()
+                    .filter(|s| !s.is_empty())
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            })
+            .filter(|s| !s.is_empty())
+    };
+    let first_pic = meta.pictures.iter().find(|p| !p.data.is_empty());
     let (track_no, track_total) =
         parse_int_pair(props, "TRACKNUMBER", &["TRACKTOTAL", "TOTALTRACKS"]);
     let (disc_no, disc_total) = parse_int_pair(props, "DISCNUMBER", &["DISCTOTAL", "TOTALDISCS"]);
-    let artist = props
-        .get("ARTIST")
-        .map(|values| {
-            values
-                .iter()
-                .filter(|value| !value.is_empty())
-                .cloned()
-                .collect::<Vec<_>>()
-                .join("; ")
-        })
-        .filter(|value| !value.is_empty());
-    let genre = props
-        .get("GENRE")
-        .map(|values| {
-            values
-                .iter()
-                .filter(|value| !value.is_empty())
-                .cloned()
-                .collect::<Vec<_>>()
-                .join("; ")
-        })
-        .filter(|value| !value.is_empty());
     NewTrack {
         path: path_to_string(target_path),
         track_key: existing.track_key.clone(),
@@ -1993,31 +2300,19 @@ fn build_updated_track_row(
         sample_rate: (meta.sample_rate > 0).then_some(i64::from(meta.sample_rate)),
         channels: (meta.channels > 0).then_some(i64::from(meta.channels)),
         bit_depth: (meta.bits_per_sample > 0).then_some(i64::from(meta.bits_per_sample)),
-        title: props
-            .get("TITLE")
-            .and_then(|values| values.first())
-            .cloned(),
-        artist,
-        album: props
-            .get("ALBUM")
-            .and_then(|values| values.first())
-            .cloned(),
-        album_artist: props
-            .get("ALBUMARTIST")
-            .and_then(|values| values.first())
-            .cloned(),
-        genre,
+        title: first("TITLE"),
+        artist: joined("ARTIST"),
+        album: first("ALBUM"),
+        album_artist: first("ALBUMARTIST"),
+        genre: joined("GENRE"),
         year: parse_year_prop(props),
         track_no,
         track_total,
         disc_no,
         disc_total,
-        comment: props
-            .get("COMMENT")
-            .and_then(|values| values.first())
-            .cloned(),
+        comment: first("COMMENT"),
         has_cover: !meta.pictures.is_empty(),
-        cover_hash: first_pic.map(|picture| cover_hash(&picture.data)),
+        cover_hash: first_pic.map(|p| cover_hash(&p.data)),
         tags: props.clone(),
         writable: existing.row.writable,
         scan_error: None,
@@ -2104,19 +2399,17 @@ fn load_items(
     };
     Ok(handle.with_conn(|conn| {
         let mut statement = conn.prepare_cached(sql)?;
-        let rows = statement.query_map([batch_id], |row| {
-            Ok(EditItemRow {
-                track_id: row.get(2)?,
-                before: row.get(3)?,
-                after: row.get(4)?,
-                before_cover_file: row.get(5)?,
-            })
-        })?;
-        let mut items = Vec::new();
-        for row in rows {
-            items.push(row?);
-        }
-        Ok(items)
+        let rows = statement
+            .query_map([batch_id], |row| {
+                Ok(EditItemRow {
+                    track_id: row.get(2)?,
+                    before: row.get(3)?,
+                    after: row.get(4)?,
+                    before_cover_file: row.get(5)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
     })?)
 }
 
@@ -2134,6 +2427,36 @@ pub(crate) fn edited_title(
             .cloned()
     };
     first(after).or_else(|| first(before))
+}
+
+fn snapshot_json(snapshot: &TrackSnapshot) -> Result<String, EditError> {
+    serde_json::to_string(snapshot).map_err(|e| EditError::io(e.to_string()))
+}
+
+fn snapshot_cover_changed(
+    had_cover: bool,
+    before_cover_file: Option<&str>,
+    before_pictures: Option<&[PictureBackupRef]>,
+    after: &TrackSnapshot,
+) -> bool {
+    matches!(
+        after,
+        TrackSnapshot::File { had_cover: after_cover, .. }
+            if had_cover != *after_cover || before_cover_file.is_some() || before_pictures.is_some()
+    )
+}
+
+fn collect_retired_covers(
+    retired: &mut BTreeSet<String>,
+    before_cover_file: Option<&str>,
+    before_pictures: Option<&[PictureBackupRef]>,
+) {
+    if let Some(file) = before_cover_file {
+        retired.insert(file.to_owned());
+    }
+    if let Some(pics) = before_pictures {
+        retired.extend(pics.iter().map(|p| p.file.clone()));
+    }
 }
 
 fn parse_snapshot(raw: &str) -> Result<TrackSnapshot, EditError> {
@@ -2200,66 +2523,18 @@ async fn restore_cue_bytes(
     let bytes = STANDARD
         .decode(raw_base64)
         .map_err(|error| EditError::io(format!("Invalid CUE snapshot: {error}")))?;
-    let tmp_guard = {
-        let cue_path = cue_path.to_owned();
-        edit_off_thread(move || {
-            let tmp_guard = TempFileGuard::new(Path::new(&cue_path).with_file_name(format!(
-                ".rv-undo-cue-{}-{}.cue",
-                std::process::id(),
-                Uuid::new_v4()
-            )));
-            fs::write(&tmp_guard.path, &bytes).map_err(|error| {
-                EditError::io(format!("Failed restoring CUE sheet ({cue_path}): {error}"))
-            })?;
-            Ok(tmp_guard)
-        })
-        .await?
-    };
-    let staged_sheet = match parse_cue_sheet_with_taglib(&tmp_guard.path, taglib)
-        .await
-        .map_err(map_cue_error)
-    {
-        Ok(sheet) => sheet,
-        Err(error) => {
-            let _ = edit_off_thread(move || {
-                drop(tmp_guard);
-                Ok(())
-            })
-            .await;
-            return Err(EditError::io(format!(
-                "Failed restoring CUE sheet ({cue_path}): {}",
-                error.message
-            )));
-        }
-    };
-    let cue_path_owned = cue_path.to_owned();
-    let result = edit_off_thread(move || {
-        let mut tmp_guard = tmp_guard;
-        sync_regular_file(&tmp_guard.path).map_err(|error| EditError::io(error.to_string()))?;
-        match fs::metadata(&cue_path_owned) {
-            Ok(metadata) => fs::set_permissions(&tmp_guard.path, metadata.permissions())
-                .map_err(|error| EditError::io(error.to_string()))?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(EditError::io(error.to_string())),
-        }
-        fs::rename(&tmp_guard.path, &cue_path_owned)
-            .map_err(|error| EditError::io(error.to_string()))?;
-        tmp_guard.disarm();
-        let sheet = renamed_cue_sheet(staged_sheet, Path::new(&cue_path_owned))
-            .map_err(|error| EditError::io(error.to_string()))?;
-        Ok::<_, EditError>(cue_sheet_to_new_tracks(&sheet))
-    })
-    .await;
-    match result {
-        Ok(rows) => {
-            refreshed_rows.extend(rows);
-            Ok(())
-        }
-        Err(error) => Err(EditError::io(format!(
-            "Failed restoring CUE sheet ({cue_path}): {}",
-            error.message
-        ))),
-    }
+    let sheet = stage_and_publish_cue(
+        cue_path,
+        ".rv-undo-cue",
+        bytes,
+        true,
+        true,
+        "Failed restoring CUE sheet",
+        taglib,
+    )
+    .await?;
+    refreshed_rows.extend(cue_sheet_to_new_tracks(&sheet));
+    Ok(())
 }
 
 struct FileRestore<'a> {
@@ -2272,107 +2547,177 @@ struct FileRestore<'a> {
     after: &'a TrackSnapshot,
 }
 
+fn undo_file_precheck(
+    path: &str,
+    had_cover: bool,
+    before_pictures: Option<&[PictureBackupRef]>,
+    before_cover_file: Option<&str>,
+    after: &TrackSnapshot,
+) -> bool {
+    let target = Path::new(path);
+    if fs::symlink_metadata(target).is_err() || !fs::metadata(target).is_ok_and(|m| m.is_file()) {
+        return false;
+    }
+    if !snapshot_cover_changed(had_cover, before_cover_file, before_pictures, after) {
+        return true;
+    }
+    if let Some(refs) = before_pictures
+        && !refs.is_empty()
+    {
+        return refs
+            .iter()
+            .all(|r| fs::metadata(&r.file).is_ok_and(|m| m.is_file()));
+    }
+    if let Some(file) = before_cover_file {
+        return fs::metadata(file).is_ok_and(|m| m.is_file());
+    }
+    !had_cover
+}
+
+fn read_cached_cover_bytes(
+    file: &str,
+    target_path: &str,
+    missing_err: bool,
+    cache: Option<&std::sync::Mutex<HashMap<String, Arc<Vec<u8>>>>>,
+) -> Result<Vec<u8>, EditError> {
+    if let Some(cache) = cache
+        && let Some(bytes) = cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(file)
+            .cloned()
+    {
+        return Ok((*bytes).clone());
+    }
+    let bytes = read_regular_file(Path::new(file)).map_err(|error| {
+        if missing_err && error.kind() == std::io::ErrorKind::NotFound {
+            EditError::io(format!("Missing undo cover backup for {target_path}"))
+        } else {
+            EditError::io(error.to_string())
+        }
+    })?;
+    if let Some(cache) = cache {
+        cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(file.to_owned(), Arc::new(bytes.clone()));
+    }
+    Ok(bytes)
+}
+
+fn restore_file_snapshot_sync(
+    restore: FileRestore<'_>,
+    detail: Option<&TrackDetail>,
+    taglib: &Arc<dyn TaglibExecutor>,
+    cover_cache: Option<&std::sync::Mutex<HashMap<String, Arc<Vec<u8>>>>>,
+) -> Result<Option<NewTrack>, EditError> {
+    let cover_changed = snapshot_cover_changed(
+        restore.had_cover,
+        restore.before_cover_file,
+        restore.before_pictures,
+        restore.after,
+    );
+    let id3v2_version = detect_id3v2_major_version(Path::new(restore.path));
+    let pictures = if !cover_changed {
+        None
+    } else if let Some(refs) = restore.before_pictures
+        && !refs.is_empty()
+    {
+        let mut restored = Vec::with_capacity(refs.len());
+        for pic_ref in refs {
+            let bytes = read_cached_cover_bytes(&pic_ref.file, restore.path, true, cover_cache)?;
+            let mime = if !pic_ref.mime_type.is_empty() {
+                pic_ref.mime_type.clone()
+            } else {
+                detect_image_mime(&bytes).unwrap_or("image/png").to_owned()
+            };
+            let picture_type = if !pic_ref.picture_type.is_empty() {
+                pic_ref.picture_type.clone()
+            } else {
+                "Front Cover".to_owned()
+            };
+            restored.push(TaglibPictureInput {
+                data: bytes,
+                mime_type: Some(mime),
+                description: Some(pic_ref.description.clone()),
+                picture_type: Some(picture_type),
+            });
+        }
+        Some(restored)
+    } else if let Some(cover_file) = restore.before_cover_file
+        && Path::new(cover_file).exists()
+    {
+        let bytes = read_cached_cover_bytes(cover_file, restore.path, false, cover_cache)?;
+        let mime = restore
+            .cover_mime
+            .or_else(|| detect_image_mime(&bytes))
+            .unwrap_or("image/png")
+            .to_owned();
+        Some(vec![TaglibPictureInput {
+            data: bytes,
+            mime_type: Some(mime),
+            description: Some(String::new()),
+            picture_type: Some("Front Cover".to_owned()),
+        }])
+    } else if restore.had_cover {
+        return Err(EditError::io(format!(
+            "Missing undo cover backup for {}",
+            restore.path
+        )));
+    } else {
+        Some(Vec::new())
+    };
+    let outcome = restore_file_atomically_and_verify_sync(
+        Path::new(restore.path),
+        restore.properties,
+        pictures.as_deref(),
+        id3v2_version,
+        taglib,
+    )?;
+    Ok(detail.map(|detail| {
+        build_updated_track_row(
+            detail,
+            &ordinary_path(PathBuf::from(restore.path)),
+            &outcome.after_meta,
+            outcome.file_size,
+            outcome.mtime,
+        )
+    }))
+}
+
 async fn restore_file_snapshot(
     restore: FileRestore<'_>,
     detail: Option<&TrackDetail>,
     refreshed_rows: &mut Vec<NewTrack>,
     taglib: Arc<dyn TaglibExecutor>,
 ) -> Result<(), EditError> {
-    let cover_changed = match restore.after {
-        TrackSnapshot::File {
-            had_cover: after_cover,
-            ..
-        } => {
-            restore.had_cover != *after_cover
-                || restore.before_cover_file.is_some()
-                || restore.before_pictures.is_some()
-        }
-        _ => false,
-    };
-    let (id3v2_version, pictures) = {
-        let path = restore.path.to_owned();
-        let before_pictures = restore.before_pictures.map(<[PictureBackupRef]>::to_vec);
-        let before_cover_file = restore.before_cover_file.map(str::to_owned);
-        let cover_mime = restore.cover_mime.map(str::to_owned);
-        let had_cover = restore.had_cover;
-        edit_off_thread(move || {
-            let id3v2_version = detect_id3v2_major_version(Path::new(&path));
-            if !cover_changed {
-                return Ok((id3v2_version, None));
-            }
-            let pictures = if let Some(refs) = before_pictures
-                && !refs.is_empty()
-            {
-                let mut restored = Vec::with_capacity(refs.len());
-                for pic_ref in refs {
-                    let bytes = read_regular_file(Path::new(&pic_ref.file)).map_err(|error| {
-                        if error.kind() == std::io::ErrorKind::NotFound {
-                            EditError::io(format!("Missing undo cover backup for {path}"))
-                        } else {
-                            EditError::io(error.to_string())
-                        }
-                    })?;
-                    let mime = if !pic_ref.mime_type.is_empty() {
-                        pic_ref.mime_type
-                    } else {
-                        detect_image_mime(&bytes)
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| "image/png".to_owned())
-                    };
-                    let picture_type = if !pic_ref.picture_type.is_empty() {
-                        pic_ref.picture_type
-                    } else {
-                        "Front Cover".to_owned()
-                    };
-                    restored.push(TaglibPictureInput {
-                        data: bytes,
-                        mime_type: Some(mime),
-                        description: Some(pic_ref.description),
-                        picture_type: Some(picture_type),
-                    });
-                }
-                restored
-            } else if let Some(cover_file) = before_cover_file
-                && Path::new(&cover_file).exists()
-            {
-                let bytes = read_regular_file(Path::new(&cover_file))
-                    .map_err(|error| EditError::io(error.to_string()))?;
-                let mime = cover_mime
-                    .or_else(|| detect_image_mime(&bytes).map(str::to_owned))
-                    .unwrap_or_else(|| "image/png".to_owned());
-                vec![TaglibPictureInput {
-                    data: bytes,
-                    mime_type: Some(mime),
-                    description: Some(String::new()),
-                    picture_type: Some("Front Cover".to_owned()),
-                }]
-            } else if had_cover {
-                return Err(EditError::io(format!(
-                    "Missing undo cover backup for {path}"
-                )));
-            } else {
-                Vec::new()
-            };
-            Ok((id3v2_version, Some(pictures)))
-        })
-        .await?
-    };
-    let outcome = restore_file_atomically_and_verify(
-        Path::new(restore.path),
-        restore.properties,
-        pictures.as_deref(),
-        id3v2_version,
-        taglib,
-    )
+    let path = restore.path.to_owned();
+    let properties = restore.properties.clone();
+    let had_cover = restore.had_cover;
+    let cover_mime = restore.cover_mime.map(str::to_owned);
+    let before_pictures = restore.before_pictures.map(<[PictureBackupRef]>::to_vec);
+    let before_cover_file = restore.before_cover_file.map(str::to_owned);
+    let after = restore.after.clone();
+    let detail = detail.cloned();
+    let refreshed = edit_off_thread(move || {
+        restore_file_snapshot_sync(
+            FileRestore {
+                path: &path,
+                properties: &properties,
+                had_cover,
+                cover_mime: cover_mime.as_deref(),
+                before_pictures: before_pictures.as_deref(),
+                before_cover_file: before_cover_file.as_deref(),
+                after: &after,
+            },
+            detail.as_ref(),
+            &taglib,
+            None,
+        )
+    })
     .await?;
-    if let Some(detail) = detail {
-        refreshed_rows.push(build_updated_track_row(
-            detail,
-            &ordinary_path(PathBuf::from(restore.path)),
-            &outcome.after_meta,
-            outcome.file_size,
-            outcome.mtime,
-        ));
+    if let Some(row) = refreshed {
+        refreshed_rows.push(row);
     }
     Ok(())
 }
@@ -2396,19 +2741,9 @@ async fn restore_sidecar(path: &str, raw_base64: Option<&str>) -> Result<(), Edi
 }
 
 fn find_last_slice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return None;
-    }
-    let mut index = haystack.len() - needle.len();
-    loop {
-        if &haystack[index..index + needle.len()] == needle {
-            return Some(index);
-        }
-        if index == 0 {
-            return None;
-        }
-        index -= 1;
-    }
+    (!needle.is_empty())
+        .then(|| haystack.windows(needle.len()).rposition(|w| w == needle))
+        .flatten()
 }
 
 #[cfg(all(test, unix))]
@@ -2561,4 +2896,27 @@ fn metadata_reads_reject_fifo_audio_and_covers_without_blocking() {
         .recv_timeout(std::time::Duration::from_secs(30))
         .expect("metadata reads must not block on a FIFO");
     reader.join().unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn undo_cover_files_keeps_shared_backup_until_all_holders_release() {
+    let dir = tempfile::tempdir().unwrap();
+    let covers = UndoCoverFiles::new(dir.path().to_path_buf());
+    let image = b"\x89PNG\r\n\x1a\nshared-album-cover-bytes";
+    let first = covers.backup(image).unwrap();
+    let second = covers.backup(image).unwrap();
+    assert_eq!(first, second, "identical cover bytes share one backup file");
+    assert!(Path::new(&first).exists());
+
+    // First holder fails and releases: backup MUST survive because second holder still references it.
+    covers.release(&first);
+    assert!(
+        Path::new(&second).exists(),
+        "shared undo backup must survive when one concurrent writer fails"
+    );
+
+    // Second holder also releases: backup is now unreferenced and deleted cleanly.
+    covers.release(&second);
+    assert!(!Path::new(&second).exists());
 }

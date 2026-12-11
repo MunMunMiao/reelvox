@@ -49,13 +49,7 @@ pub struct ImageViewerWindow {
     _activation: Option<Subscription>,
 }
 
-impl std::fmt::Debug for ImageViewerWindow {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("ImageViewerWindow")
-            .finish_non_exhaustive()
-    }
-}
+crate::impl_debug_non_exhaustive!(ImageViewerWindow);
 
 impl ImageViewerWindow {
     pub fn new(state: Entity<WorkbenchState>, window: &mut Window, cx: &mut Context<Self>) -> Self {

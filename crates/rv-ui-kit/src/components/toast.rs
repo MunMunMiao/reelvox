@@ -61,15 +61,7 @@ pub struct ToastAction {
     pub on_press: Rc<dyn Fn(&mut Window, &mut App)>,
 }
 
-impl fmt::Debug for ToastAction {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("ToastAction")
-            .field("label", &self.label)
-            .field("disabled", &self.disabled)
-            .finish_non_exhaustive()
-    }
-}
+impl_debug_non_exhaustive!(ToastAction, label, disabled);
 
 type DismissHandler = Rc<dyn Fn(u64, &mut Window, &mut App)>;
 

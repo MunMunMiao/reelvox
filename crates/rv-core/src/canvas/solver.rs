@@ -9,12 +9,10 @@ const MIN_CELL_PX: i32 = 4;
 const MAX_DODGE_PASSES: usize = 16;
 const MAX_DODGE_ATTEMPTS: usize = 12;
 const BAND_EPSILON: f64 = 1e-6;
-/// Bounded radius of the local `(col, row)` neighborhood explored by [`solve_grid_dodge_nearest`].
 const NEAREST_DODGE_RADIUS: i32 = 6;
-/// Coarse grid stride guaranteeing full coverage for wide tiles in [`CanvasResizeMode::FollowNoOverflow`].
 const NEAREST_DODGE_STRIDE: i32 = 4;
-/// Maximum number of nearest-first candidates evaluated before giving up.
 const MAX_NEAREST_CANDIDATES: usize = 96;
+const STACK_AXIS_LEN: usize = 65;
 
 pub(crate) const fn bounds_for_mode(resize_mode: CanvasResizeMode) -> (u16, u16) {
     match resize_mode {
@@ -24,26 +22,26 @@ pub(crate) const fn bounds_for_mode(resize_mode: CanvasResizeMode) -> (u16, u16)
 }
 
 fn stage_cell_metrics_f64(stage_px: CanvasSizePx) -> (f64, f64) {
-    let cell_w = (f64::from(stage_px.width - H_CHROME_PX) / f64::from(GRID_COLS))
-        .max(f64::from(MIN_CELL_PX));
-    let cell_h = (f64::from(stage_px.height - V_CHROME_PX) / f64::from(GRID_ROWS))
-        .max(f64::from(MIN_CELL_PX));
-    (cell_w, cell_h)
+    (
+        (f64::from(stage_px.width - H_CHROME_PX) / f64::from(GRID_COLS))
+            .max(f64::from(MIN_CELL_PX)),
+        (f64::from(stage_px.height - V_CHROME_PX) / f64::from(GRID_ROWS))
+            .max(f64::from(MIN_CELL_PX)),
+    )
 }
 
 pub fn stage_cell_metrics(stage_px: CanvasSizePx) -> (f32, f32) {
-    let (cell_w, cell_h) = stage_cell_metrics_f64(stage_px);
-    (cell_w as f32, cell_h as f32)
+    let (w, h) = stage_cell_metrics_f64(stage_px);
+    (w as f32, h as f32)
 }
 
 pub fn rect_pixel_bounds(rect: GridRect, stage_px: CanvasSizePx) -> (f32, f32, f32, f32) {
-    let (cell_w, cell_h) = stage_cell_metrics_f64(stage_px);
-    let gap = f64::from(GRID_GAP_PX);
-    let pad = f64::from(STAGE_PADDING_PX);
-    let x = pad + f64::from(rect.col) * (cell_w + gap);
-    let y = pad + f64::from(rect.row) * (cell_h + gap);
-    let w = f64::from(rect.col_span) * cell_w + f64::from(rect.col_span.saturating_sub(1)) * gap;
-    let h = f64::from(rect.row_span) * cell_h + f64::from(rect.row_span.saturating_sub(1)) * gap;
+    let (cw, ch) = stage_cell_metrics_f64(stage_px);
+    let (gap, pad) = (f64::from(GRID_GAP_PX), f64::from(STAGE_PADDING_PX));
+    let x = pad + f64::from(rect.col) * (cw + gap);
+    let y = pad + f64::from(rect.row) * (ch + gap);
+    let w = f64::from(rect.col_span) * cw + f64::from(rect.col_span.saturating_sub(1)) * gap;
+    let h = f64::from(rect.row_span) * ch + f64::from(rect.row_span.saturating_sub(1)) * gap;
     (x as f32, y as f32, w as f32, h as f32)
 }
 
@@ -52,71 +50,104 @@ fn min_cells_for_px(min_px: i32, cell_px: f64) -> u16 {
         return 1;
     }
     let gap = f64::from(GRID_GAP_PX);
-    // Subtract 1e-9 in f64 so exact cell multiples (even up to 96 cols) do not round up from float drift.
+    // Subtract 1e-9 in f64 so exact cell multiples do not round up from float drift.
     let cells = ((f64::from(min_px) + gap) / (cell_px + gap) - 1e-9).ceil();
-    (cells.clamp(1.0, f64::from(u16::MAX))) as u16
+    cells.clamp(1.0, f64::from(u16::MAX)) as u16
 }
 
-fn item_min_size_px<F>(
+#[inline]
+fn req_cells_i64(min_px: i32, span: u16) -> i64 {
+    let span = i64::from(span.max(1));
+    (i64::from(min_px) - (span - 1) * i64::from(GRID_GAP_PX)).max(i64::from(MIN_CELL_PX) * span)
+}
+
+/// Per-item pixel size policy consumed by [`solve_stage_tracks_bounded`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ItemSizeBounds {
+    pub min_w: i32,
+    pub min_h: i32,
+    pub preferred_max_h: Option<i32>,
+}
+
+#[inline]
+fn item_size_bounds<F: Fn(&str, (u16, u16)) -> ItemSizeBounds>(
     item: &CanvasItem,
     tabs: &BTreeMap<String, TabRecord>,
     span: (u16, u16),
-    min_size_fn: &F,
-) -> (i32, i32)
-where
-    F: Fn(&str, (u16, u16)) -> (i32, i32),
-{
+    bounds_fn: &F,
+) -> ItemSizeBounds {
     match item {
-        CanvasItem::Block { tab_id, .. } => tabs
-            .get(tab_id)
-            .map(|tab| min_size_fn(&tab.plugin, span))
-            .unwrap_or((0, 0)),
+        CanvasItem::Block { tab_id, .. } => tabs.get(tab_id).map_or(
+            ItemSizeBounds {
+                min_w: 0,
+                min_h: 0,
+                preferred_max_h: None,
+            },
+            |tab| bounds_fn(&tab.plugin, span),
+        ),
         CanvasItem::Group { tab_ids, .. } => {
-            let mut max_w = 0;
-            let mut max_h = 0;
-            let mut any = false;
+            let (mut max_w, mut max_h, mut any, mut all_capped) = (0, 0, false, true);
+            let mut max_cap: Option<i32> = None;
             for tab_id in tab_ids {
-                if let Some(tab) = tabs.get(tab_id) {
-                    let (w, h) = min_size_fn(&tab.plugin, span);
-                    max_w = max_w.max(w);
-                    max_h = max_h.max(h);
-                    any = true;
+                let Some(tab) = tabs.get(tab_id) else {
+                    all_capped = false;
+                    continue;
+                };
+                let b = bounds_fn(&tab.plugin, span);
+                max_w = max_w.max(b.min_w);
+                max_h = max_h.max(b.min_h);
+                any = true;
+                match b.preferred_max_h {
+                    Some(c) => max_cap = Some(max_cap.map_or(c, |cur| cur.max(c))),
+                    None => all_capped = false,
                 }
             }
-            if any {
-                (max_w, max_h.saturating_add(GROUP_HEADER_HEIGHT_PX))
-            } else {
-                (0, GROUP_HEADER_HEIGHT_PX)
+            ItemSizeBounds {
+                min_w: if any { max_w } else { 0 },
+                min_h: if any {
+                    max_h.saturating_add(GROUP_HEADER_HEIGHT_PX)
+                } else {
+                    GROUP_HEADER_HEIGHT_PX
+                },
+                preferred_max_h: (any && all_capped)
+                    .then(|| max_cap.map(|c| c.saturating_add(GROUP_HEADER_HEIGHT_PX)))
+                    .flatten(),
             }
         }
     }
 }
 
-fn min_span_for_item<F>(
+#[inline]
+fn item_min_size_px<F: Fn(&str, (u16, u16)) -> (i32, i32)>(
+    item: &CanvasItem,
+    tabs: &BTreeMap<String, TabRecord>,
+    span: (u16, u16),
+    min_size_fn: &F,
+) -> (i32, i32) {
+    let b = item_size_bounds(item, tabs, span, &|plugin, s| {
+        let (min_w, min_h) = min_size_fn(plugin, s);
+        ItemSizeBounds {
+            min_w,
+            min_h,
+            preferred_max_h: None,
+        }
+    });
+    (b.min_w, b.min_h)
+}
+
+fn min_span_for_item<F: Fn(&str, (u16, u16)) -> (i32, i32)>(
     item: &CanvasItem,
     tabs: &BTreeMap<String, TabRecord>,
     span: (u16, u16),
     stage_px: CanvasSizePx,
     min_size_fn: &F,
-) -> (u16, u16)
-where
-    F: Fn(&str, (u16, u16)) -> (i32, i32),
-{
-    let (cell_w, cell_h) = stage_cell_metrics_f64(stage_px);
-    let (min_w, min_h) = item_min_size_px(item, tabs, span, min_size_fn);
-    (
-        min_cells_for_px(min_w, cell_w),
-        min_cells_for_px(min_h, cell_h),
-    )
+) -> (u16, u16) {
+    let (cw, ch) = stage_cell_metrics_f64(stage_px);
+    let (mw, mh) = item_min_size_px(item, tabs, span, min_size_fn);
+    (min_cells_for_px(mw, cw), min_cells_for_px(mh, ch))
 }
 
 /// Exact per-track pixel geometry for a canvas stage.
-///
-/// When the stage is large enough for uniform cells to satisfy every item's minimum
-/// pixel size, tracks are strictly uniform (identical to [`rect_pixel_bounds`]). When
-/// shrunk below that threshold in [`CanvasResizeMode::FollowNoOverflow`], tight items
-/// hold at their exact minimum pixel floor while elastic siblings absorb the remaining
-/// shrinkage down to [`compute_min_stage_pixels`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct StageTrackLayout {
     stage_px: CanvasSizePx,
@@ -136,11 +167,9 @@ impl StageTrackLayout {
 
     /// Resolves pixel `(x, y, width, height)` for `rect` inside this stage layout.
     pub fn rect_pixel_bounds(&self, rect: GridRect) -> (f32, f32, f32, f32) {
-        let right = usize::from(rect.right());
-        let bottom = usize::from(rect.bottom());
+        let (right, bottom) = (usize::from(rect.right()), usize::from(rect.bottom()));
         if self.col_prefix.len() > right && self.row_prefix.len() > bottom {
-            let pad = f64::from(STAGE_PADDING_PX);
-            let gap = f64::from(GRID_GAP_PX);
+            let (pad, gap) = (f64::from(STAGE_PADDING_PX), f64::from(GRID_GAP_PX));
             let x0 = pad + self.col_prefix[usize::from(rect.col)] + f64::from(rect.col) * gap;
             let x1 = pad + self.col_prefix[right] + f64::from(rect.right().saturating_sub(1)) * gap;
             let y0 = pad + self.row_prefix[usize::from(rect.row)] + f64::from(rect.row) * gap;
@@ -159,40 +188,34 @@ impl StageTrackLayout {
         pointer_px: (f32, f32),
     ) -> Option<String> {
         let (px, py) = pointer_px;
-        for item in items {
+        if !px.is_finite() || !py.is_finite() {
+            return None;
+        }
+        items.iter().find_map(|item| {
             if item.id() == active_id {
-                continue;
+                return None;
             }
             let (x, y, w, h) = self.rect_pixel_bounds(item.rect());
-            let core_x0 = x + w * 0.25;
-            let core_x1 = x + w * 0.75;
-            let core_y0 = y + h * 0.25;
-            let core_y1 = y + h * 0.75;
-            if px >= core_x0 && px <= core_x1 && py >= core_y0 && py <= core_y1 {
-                return Some(item.id().to_owned());
-            }
-        }
-        None
+            (px >= x + w * 0.25 && px <= x + w * 0.75 && py >= y + h * 0.25 && py <= y + h * 0.75)
+                .then(|| item.id().to_owned())
+        })
     }
 
     /// Maps a stage-relative pixel coordinate to its `(col, row)` index.
     pub fn cell_at_point(&self, pointer_px: (f32, f32)) -> (i32, i32) {
-        let (px, py) = pointer_px;
-        let col = if self.col_prefix.len() > 1 {
-            axis_index_at_px(&self.col_prefix, px)
-        } else {
-            let (cell_w, _) = stage_cell_metrics_f64(self.stage_px);
-            let step = (cell_w + f64::from(GRID_GAP_PX)).max(1.0);
-            ((f64::from(px) - f64::from(STAGE_PADDING_PX)) / step).floor() as i32
+        let (cw, ch) = stage_cell_metrics_f64(self.stage_px);
+        let resolve = |prefix: &[f64], coord: f32, cell: f64| {
+            if prefix.len() > 1 {
+                axis_index_at_px(prefix, coord)
+            } else {
+                let step = (cell + f64::from(GRID_GAP_PX)).max(1.0);
+                ((f64::from(coord) - f64::from(STAGE_PADDING_PX)) / step).floor() as i32
+            }
         };
-        let row = if self.row_prefix.len() > 1 {
-            axis_index_at_px(&self.row_prefix, py)
-        } else {
-            let (_, cell_h) = stage_cell_metrics_f64(self.stage_px);
-            let step = (cell_h + f64::from(GRID_GAP_PX)).max(1.0);
-            ((f64::from(py) - f64::from(STAGE_PADDING_PX)) / step).floor() as i32
-        };
-        (col, row)
+        (
+            resolve(&self.col_prefix, pointer_px.0, cw),
+            resolve(&self.row_prefix, pointer_px.1, ch),
+        )
     }
 }
 
@@ -201,183 +224,166 @@ fn axis_index_at_px(prefix: &[f64], coord_px: f32) -> i32 {
     if n == 0 {
         return 0;
     }
-    let pad = f64::from(STAGE_PADDING_PX);
-    let gap = f64::from(GRID_GAP_PX);
-    let target = f64::from(coord_px);
+    let (pad, gap, target) = (
+        f64::from(STAGE_PADDING_PX),
+        f64::from(GRID_GAP_PX),
+        f64::from(coord_px),
+    );
     if target < pad {
         return -1;
     }
     for k in 0..n {
-        let end_px = pad + prefix[k + 1] + (k as f64) * gap + gap * 0.5;
-        if target < end_px {
+        if target < pad + prefix[k + 1] + (k as f64) * gap + gap * 0.5 {
             return k as i32;
         }
     }
     n as i32
 }
 
-fn axis_min_cells_i64(n: usize, constraints: &[(usize, usize, i64)]) -> i64 {
-    let mut p = vec![0i64; n + 1];
+fn axis_min_cells_i64(n: usize, constraints: &mut [(usize, usize, i64)]) -> i64 {
+    constraints.sort_unstable_by_key(|c| c.1);
+    let mut stack = [0i64; STACK_AXIS_LEN];
+    let mut heap = Vec::new();
+    let p: &mut [i64] = if n < STACK_AXIS_LEN {
+        &mut stack[..=n]
+    } else {
+        heap.resize(n + 1, 0);
+        &mut heap
+    };
+    let mut ci = 0;
     for end in 1..=n {
         let mut best = p[end - 1] + i64::from(MIN_CELL_PX);
-        for &(start, c_end, req) in constraints {
-            if c_end == end {
-                best = best.max(p[start] + req);
-            }
+        while ci < constraints.len() && constraints[ci].1 < end {
+            ci += 1;
+        }
+        while ci < constraints.len() && constraints[ci].1 == end {
+            best = best.max(p[constraints[ci].0] + constraints[ci].2);
+            ci += 1;
         }
         p[end] = best;
     }
     p[n]
 }
 
-fn forward_axis_dp(n: usize, base_cell: f64, constraints: &[(usize, usize, f64)]) -> Vec<f64> {
-    let mut p = vec![0.0f64; n + 1];
+fn forward_axis_dp_sorted(
+    n: usize,
+    base_cell: f64,
+    by_end: &[(usize, usize, f64)],
+    p: &mut [f64],
+) -> f64 {
+    p[0] = 0.0;
+    let mut ci = 0;
     for end in 1..=n {
         let mut best = p[end - 1] + base_cell;
-        for &(start, c_end, req) in constraints {
-            if c_end == end {
-                best = best.max(p[start] + req);
-            }
+        while ci < by_end.len() && by_end[ci].1 < end {
+            ci += 1;
+        }
+        while ci < by_end.len() && by_end[ci].1 == end {
+            best = best.max(p[by_end[ci].0] + by_end[ci].2);
+            ci += 1;
         }
         p[end] = best;
     }
-    p
+    p[n]
 }
 
-fn backward_axis_dp(
+fn backward_axis_dp_sorted(
     n: usize,
     base_cell: f64,
     total: f64,
-    constraints: &[(usize, usize, f64)],
-) -> Vec<f64> {
-    let mut q = vec![total; n + 1];
+    by_start: &[(usize, usize, f64)],
+    q: &mut [f64],
+) {
+    q[n] = total;
+    let mut ci = by_start.len();
     for start in (0..n).rev() {
         let mut best = q[start + 1] - base_cell;
-        for &(c_start, end, req) in constraints {
-            if c_start == start {
-                best = best.min(q[end] - req);
-            }
+        while ci > 0 && by_start[ci - 1].0 > start {
+            ci -= 1;
+        }
+        while ci > 0 && by_start[ci - 1].0 == start {
+            ci -= 1;
+            best = best.min(q[by_start[ci].1] - by_start[ci].2);
         }
         q[start] = best;
     }
-    q
 }
 
-fn solve_axis_prefix(n: usize, avail: f64, constraints: &[(usize, usize, f64)]) -> Vec<f64> {
+fn forward_axis_total(n: usize, base_cell: f64, constraints: &mut [(usize, usize, f64)]) -> f64 {
+    constraints.sort_unstable_by_key(|c| c.1);
+    let mut stack = [0.0f64; STACK_AXIS_LEN];
+    let mut heap = Vec::new();
+    let p: &mut [f64] = if n < STACK_AXIS_LEN {
+        &mut stack[..=n]
+    } else {
+        heap.resize(n + 1, 0.0);
+        &mut heap
+    };
+    forward_axis_dp_sorted(n, base_cell, constraints, p)
+}
+
+fn solve_axis_prefix_into(
+    n: usize,
+    avail: f64,
+    constraints: &mut [(usize, usize, f64)],
+    out: &mut [f64],
+) -> f64 {
+    constraints.sort_unstable_by_key(|c| c.1);
     let min_cell = f64::from(MIN_CELL_PX);
-    let p_min = forward_axis_dp(n, min_cell, constraints);
-    let target = avail.max(p_min[n]);
+    let mut p_stack = [0.0f64; STACK_AXIS_LEN];
+    let mut q_stack = [0.0f64; STACK_AXIS_LEN];
+    let mut p_heap = Vec::new();
+    let mut q_heap = Vec::new();
+    let (p, q): (&mut [f64], &mut [f64]) = if n < STACK_AXIS_LEN {
+        (&mut p_stack[..=n], &mut q_stack[..=n])
+    } else {
+        p_heap.resize(n + 1, 0.0);
+        q_heap.resize(n + 1, 0.0);
+        (&mut p_heap, &mut q_heap)
+    };
+
+    let p_min_n = forward_axis_dp_sorted(n, min_cell, constraints, p);
+    let target = avail.max(p_min_n);
     let uniform = (target / n as f64).max(min_cell);
-    let p_uniform = forward_axis_dp(n, uniform, constraints);
-    if p_uniform[n] <= target + 1e-6 {
-        return (0..=n).map(|k| k as f64 * uniform).collect();
+    if forward_axis_dp_sorted(n, uniform, constraints, p) <= target + 1e-6 {
+        for (k, slot) in out[..=n].iter_mut().enumerate() {
+            *slot = k as f64 * uniform;
+        }
+        return p_min_n;
     }
 
-    let mut lo = min_cell;
-    let mut hi = uniform;
-    for _ in 0..52 {
+    let (mut lo, mut hi) = (min_cell, uniform);
+    for _ in 0..40 {
+        if hi - lo <= 1e-9 {
+            break;
+        }
         let mid = 0.5 * (lo + hi);
-        if forward_axis_dp(n, mid, constraints)[n] <= target {
+        if forward_axis_dp_sorted(n, mid, constraints, p) <= target {
             lo = mid;
         } else {
             hi = mid;
         }
     }
 
-    let p = forward_axis_dp(n, lo, constraints);
-    let q = backward_axis_dp(n, lo, target, constraints);
-    let mut prefix = vec![0.0f64; n + 1];
-    prefix[n] = target;
+    forward_axis_dp_sorted(n, lo, constraints, p);
+    constraints.sort_unstable_by_key(|c| c.0);
+    backward_axis_dp_sorted(n, lo, target, constraints, q);
+    out[0] = 0.0;
+    out[n] = target;
     for k in 1..n {
-        prefix[k] = 0.5 * (p[k] + q[k]);
+        out[k] = 0.5 * (p[k] + q[k]);
     }
-    prefix
-}
-
-/// Per-item pixel size policy consumed by [`solve_stage_tracks_bounded`].
-///
-/// `preferred_max_h` is a comfort ceiling: the item never *requires* it, but when every
-/// item in a horizontal band shares one, the band is capped and its surplus height is
-/// donated to elastic (uncapped) bands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ItemSizeBounds {
-    pub min_w: i32,
-    pub min_h: i32,
-    pub preferred_max_h: Option<i32>,
-}
-
-fn item_size_bounds<F>(
-    item: &CanvasItem,
-    tabs: &BTreeMap<String, TabRecord>,
-    span: (u16, u16),
-    bounds_fn: &F,
-) -> ItemSizeBounds
-where
-    F: Fn(&str, (u16, u16)) -> ItemSizeBounds,
-{
-    match item {
-        CanvasItem::Block { tab_id, .. } => tabs.get(tab_id).map_or(
-            ItemSizeBounds {
-                min_w: 0,
-                min_h: 0,
-                preferred_max_h: None,
-            },
-            |tab| bounds_fn(&tab.plugin, span),
-        ),
-        CanvasItem::Group { tab_ids, .. } => {
-            let mut max_w = 0;
-            let mut max_h = 0;
-            let mut max_cap: Option<i32> = None;
-            let mut any = false;
-            let mut all_capped = true;
-            for tab_id in tab_ids {
-                let Some(tab) = tabs.get(tab_id) else {
-                    all_capped = false;
-                    continue;
-                };
-                let bounds = bounds_fn(&tab.plugin, span);
-                max_w = max_w.max(bounds.min_w);
-                max_h = max_h.max(bounds.min_h);
-                any = true;
-                match bounds.preferred_max_h {
-                    Some(cap) => {
-                        max_cap = Some(max_cap.map_or(cap, |current: i32| current.max(cap)));
-                    }
-                    None => all_capped = false,
-                }
-            }
-            if any {
-                ItemSizeBounds {
-                    min_w: max_w,
-                    min_h: max_h.saturating_add(GROUP_HEADER_HEIGHT_PX),
-                    preferred_max_h: if all_capped {
-                        max_cap.map(|cap| cap.saturating_add(GROUP_HEADER_HEIGHT_PX))
-                    } else {
-                        None
-                    },
-                }
-            } else {
-                ItemSizeBounds {
-                    min_w: 0,
-                    min_h: GROUP_HEADER_HEIGHT_PX,
-                    preferred_max_h: None,
-                }
-            }
-        }
-    }
+    p_min_n
 }
 
 /// Computes exact per-track pixel coordinates for `items` inside `stage_px`.
-pub fn solve_stage_tracks<F>(
+pub fn solve_stage_tracks<F: Fn(&str, (u16, u16)) -> (i32, i32)>(
     items: &[CanvasItem],
     tabs: &BTreeMap<String, TabRecord>,
     resize_mode: CanvasResizeMode,
     stage_px: CanvasSizePx,
     min_size_fn: F,
-) -> StageTrackLayout
-where
-    F: Fn(&str, (u16, u16)) -> (i32, i32),
-{
+) -> StageTrackLayout {
     solve_stage_tracks_bounded(items, tabs, resize_mode, stage_px, |plugin, span| {
         let (min_w, min_h) = min_size_fn(plugin, span);
         ItemSizeBounds {
@@ -389,85 +395,62 @@ where
 }
 
 /// Computes exact per-track pixel coordinates, honoring each item's comfort height ceiling.
-///
-/// The horizontal axis is identical to `solve_axis_prefix`. On the vertical axis the
-/// grid is partitioned into contiguous bands at rows no item crosses; when at least one
-/// band is fully comfort-capped and at least one band is elastic, capped bands give up
-/// their surplus height and elastic bands absorb it proportionally by row count.
-pub fn solve_stage_tracks_bounded<F>(
+pub fn solve_stage_tracks_bounded<F: Fn(&str, (u16, u16)) -> ItemSizeBounds>(
     items: &[CanvasItem],
     tabs: &BTreeMap<String, TabRecord>,
     resize_mode: CanvasResizeMode,
     stage_px: CanvasSizePx,
     bounds_fn: F,
-) -> StageTrackLayout
-where
-    F: Fn(&str, (u16, u16)) -> ItemSizeBounds,
-{
+) -> StageTrackLayout {
     if items.is_empty() || resize_mode == CanvasResizeMode::FixedScroll {
         return StageTrackLayout::uniform(stage_px);
     }
 
-    let cols = usize::from(GRID_COLS);
-    let rows = usize::from(GRID_ROWS);
-    let mut x_constraints = Vec::with_capacity(items.len());
-    let mut y_constraints = Vec::with_capacity(items.len());
+    let (cols, rows) = (usize::from(GRID_COLS), usize::from(GRID_ROWS));
+    let mut x_c = Vec::with_capacity(items.len());
+    let mut y_c = Vec::with_capacity(items.len());
     let mut band_items = Vec::with_capacity(items.len());
     for item in items {
         let rect = item.rect();
         if !rect.fits_in(GRID_COLS, GRID_ROWS) {
             continue;
         }
-        let col_span = i64::from(rect.col_span.max(1));
-        let row_span = i64::from(rect.row_span.max(1));
-        let bounds = item_size_bounds(item, tabs, rect.span(), &bounds_fn);
-        let req_w = (i64::from(bounds.min_w) - (col_span - 1) * i64::from(GRID_GAP_PX))
-            .max(i64::from(MIN_CELL_PX) * col_span) as f64;
-        let req_h = (i64::from(bounds.min_h) - (row_span - 1) * i64::from(GRID_GAP_PX))
-            .max(i64::from(MIN_CELL_PX) * row_span) as f64;
-        x_constraints.push((usize::from(rect.col), usize::from(rect.right()), req_w));
-        y_constraints.push((usize::from(rect.row), usize::from(rect.bottom()), req_h));
+        let b = item_size_bounds(item, tabs, rect.span(), &bounds_fn);
+        x_c.push((
+            usize::from(rect.col),
+            usize::from(rect.right()),
+            req_cells_i64(b.min_w, rect.col_span) as f64,
+        ));
+        y_c.push((
+            usize::from(rect.row),
+            usize::from(rect.bottom()),
+            req_cells_i64(b.min_h, rect.row_span) as f64,
+        ));
         band_items.push((
             usize::from(rect.row),
             usize::from(rect.bottom()),
-            bounds.preferred_max_h,
+            b.preferred_max_h,
         ));
     }
 
-    let avail_w = f64::from(stage_px.width - H_CHROME_PX);
-    let avail_h = f64::from(stage_px.height - V_CHROME_PX);
+    let mut col_prefix = vec![0.0f64; cols + 1];
+    solve_axis_prefix_into(
+        cols,
+        f64::from(stage_px.width - H_CHROME_PX),
+        &mut x_c,
+        &mut col_prefix,
+    );
+    let row_prefix = solve_row_prefix_bounded(
+        rows,
+        f64::from(stage_px.height - V_CHROME_PX),
+        &band_items,
+        &mut y_c,
+    );
     StageTrackLayout {
         stage_px,
-        col_prefix: solve_axis_prefix(cols, avail_w, &x_constraints),
-        row_prefix: solve_row_prefix_bounded(rows, avail_h, &band_items, &y_constraints),
+        col_prefix,
+        row_prefix,
     }
-}
-
-/// Contiguous row bands `[start, end)` cut at every row no item strictly crosses.
-fn row_bands(items: &[(usize, usize, Option<i32>)], rows: usize) -> Vec<(usize, usize)> {
-    let mut bands = Vec::new();
-    let mut start = 0;
-    for boundary in 1..rows {
-        let crossed = items
-            .iter()
-            .any(|(row, bottom, _)| *row < boundary && boundary < *bottom);
-        if !crossed {
-            bands.push((start, boundary));
-            start = boundary;
-        }
-    }
-    bands.push((start, rows));
-    bands
-}
-
-fn band_min_cells(band: (usize, usize), constraints: &[(usize, usize, f64)]) -> f64 {
-    let (start, end) = band;
-    let shifted: Vec<(usize, usize, f64)> = constraints
-        .iter()
-        .filter(|(s, e, _)| *s >= start && *e <= end)
-        .map(|(s, e, req)| (s - start, e - start, *req))
-        .collect();
-    forward_axis_dp(end - start, f64::from(MIN_CELL_PX), &shifted)[end - start]
 }
 
 struct RowBand {
@@ -482,40 +465,68 @@ fn solve_row_prefix_bounded(
     rows: usize,
     avail: f64,
     items: &[(usize, usize, Option<i32>)],
-    constraints: &[(usize, usize, f64)],
+    constraints: &mut [(usize, usize, f64)],
 ) -> Vec<f64> {
-    let base = solve_axis_prefix(rows, avail, constraints);
-    let bands = row_bands(items, rows);
-    if bands.len() < 2 {
+    let mut base = vec![0.0f64; rows + 1];
+    let min_total = solve_axis_prefix_into(rows, avail, constraints, &mut base);
+
+    // Fast path: if no item declares a comfort ceiling, row bands cannot change anything.
+    if !items.iter().any(|(_, _, cap)| cap.is_some()) {
+        return base;
+    }
+
+    let mut cut_mask = 0u64;
+    for &(row, bottom, _) in items {
+        if row + 1 < bottom {
+            for b in (row + 1)..bottom {
+                cut_mask |= 1u64 << b;
+            }
+        }
+    }
+    let mut bands = [(0usize, 0usize); STACK_AXIS_LEN];
+    let mut band_count = 0usize;
+    let mut start = 0;
+    for boundary in 1..rows {
+        if (cut_mask & (1u64 << boundary)) == 0 {
+            bands[band_count] = (start, boundary);
+            band_count += 1;
+            start = boundary;
+        }
+    }
+    bands[band_count] = (start, rows);
+    band_count += 1;
+    if band_count < 2 {
         return base;
     }
 
     let gap = f64::from(GRID_GAP_PX);
-    let mut row_bands: Vec<RowBand> = Vec::with_capacity(bands.len());
-    let mut has_capped = false;
-    let mut has_elastic = false;
-    for band in bands {
-        let (start, end) = band;
-        let caps: Vec<Option<i32>> = items
-            .iter()
-            .filter(|(row, bottom, _)| *row >= start && *bottom <= end)
-            .map(|(_, _, cap)| *cap)
-            .collect();
-        // A band is capped only when it holds at least one item and every item in it
-        // declares a comfort ceiling; an empty band is elastic.
-        let capped = !caps.is_empty() && caps.iter().all(Option::is_some);
-        let band_rows = end - start;
-        let internal_gaps = band_rows.saturating_sub(1) as f64 * gap;
+    let mut row_bands: Vec<RowBand> = Vec::with_capacity(band_count);
+    let mut shifted = Vec::with_capacity(constraints.len());
+    let (mut has_capped, mut has_elastic) = (false, false);
+    for &(start, end) in &bands[..band_count] {
+        let (mut count, mut all_capped, mut max_cap) = (0usize, true, f64::NEG_INFINITY);
+        for &(row, bottom, cap) in items {
+            if row >= start && bottom <= end {
+                count += 1;
+                match cap {
+                    Some(c) => max_cap = max_cap.max(f64::from(c)),
+                    None => all_capped = false,
+                }
+            }
+        }
+        let capped = count > 0 && all_capped;
+        let internal_gaps = (end - start).saturating_sub(1) as f64 * gap;
         let cap_cells = if capped {
             has_capped = true;
-            let min_cells = band_min_cells(band, constraints);
-            let cap_total = caps
-                .iter()
-                .filter_map(|cap| *cap)
-                .map(f64::from)
-                .fold(f64::NEG_INFINITY, f64::max)
-                .max(min_cells + internal_gaps);
-            (cap_total - internal_gaps).max(min_cells)
+            shifted.clear();
+            shifted.extend(
+                constraints
+                    .iter()
+                    .filter(|&&(s, e, _)| s >= start && e <= end)
+                    .map(|&(s, e, req)| (s - start, e - start, req)),
+            );
+            let min_cells = forward_axis_total(end - start, f64::from(MIN_CELL_PX), &mut shifted);
+            (max_cap.max(min_cells + internal_gaps) - internal_gaps).max(min_cells)
         } else {
             has_elastic = true;
             f64::INFINITY
@@ -528,7 +539,6 @@ fn solve_row_prefix_bounded(
             base_h: base[end] - base[start],
         });
     }
-
     if !has_capped || !has_elastic {
         return base;
     }
@@ -546,35 +556,36 @@ fn solve_row_prefix_bounded(
 
     let elastic_rows: usize = row_bands
         .iter()
-        .filter(|band| !band.capped)
-        .map(|band| band.end - band.start)
+        .filter(|b| !b.capped)
+        .map(|b| b.end - b.start)
         .sum();
     if elastic_rows == 0 {
         return base;
     }
     for band in &mut row_bands {
         if !band.capped {
-            let share = (band.end - band.start) as f64 / elastic_rows as f64;
-            band.base_h += surplus * share;
+            band.base_h += surplus * ((band.end - band.start) as f64 / elastic_rows as f64);
         }
     }
 
     let mut prefix = vec![0.0f64; rows + 1];
+    let mut sub_buf = [0.0f64; STACK_AXIS_LEN];
     for band in &row_bands {
         let band_rows = band.end - band.start;
-        let shifted: Vec<(usize, usize, f64)> = constraints
-            .iter()
-            .filter(|(s, e, _)| *s >= band.start && *e <= band.end)
-            .map(|(s, e, req)| (s - band.start, e - band.start, *req))
-            .collect();
-        let sub = solve_axis_prefix(band_rows, band.base_h, &shifted);
+        shifted.clear();
+        shifted.extend(
+            constraints
+                .iter()
+                .filter(|&&(s, e, _)| s >= band.start && e <= band.end)
+                .map(|&(s, e, req)| (s - band.start, e - band.start, req)),
+        );
+        solve_axis_prefix_into(band_rows, band.base_h, &mut shifted, &mut sub_buf);
         let offset = prefix[band.start];
-        for (index, value) in sub.iter().enumerate() {
-            prefix[band.start + index] = offset + value;
+        for i in 0..=band_rows {
+            prefix[band.start + i] = offset + sub_buf[i];
         }
     }
 
-    let min_total = forward_axis_dp(rows, f64::from(MIN_CELL_PX), constraints)[rows];
     let target = avail.max(min_total);
     if (prefix[rows] - target).abs() > BAND_EPSILON {
         return base;
@@ -583,19 +594,12 @@ fn solve_row_prefix_bounded(
 }
 
 /// Computes the exact minimum stage pixel dimensions required to host `items` without overflow.
-///
-/// Uses an exact 1D DAG longest path across the `48` column and `32` row grid boundaries so a
-/// thin strip (such as a `4`-row bottom player bar) holds its own pixel floor without inflating
-/// unrelated rows or columns proportionally.
-pub fn compute_min_stage_pixels<F>(
+pub fn compute_min_stage_pixels<F: Fn(&str, (u16, u16)) -> (i32, i32)>(
     items: &[CanvasItem],
     tabs: &BTreeMap<String, TabRecord>,
     resize_mode: CanvasResizeMode,
     min_size_fn: F,
-) -> CanvasSizePx
-where
-    F: Fn(&str, (u16, u16)) -> (i32, i32),
-{
+) -> CanvasSizePx {
     if items.is_empty() || resize_mode == CanvasResizeMode::FixedScroll {
         return CanvasSizePx {
             width: MIN_STAGE_WIDTH,
@@ -603,47 +607,60 @@ where
         };
     }
 
-    let mut x_constraints = Vec::with_capacity(items.len());
-    let mut y_constraints = Vec::with_capacity(items.len());
+    const STACK_ITEMS: usize = 32;
+    let mut x_stack = [(0usize, 0usize, 0i64); STACK_ITEMS];
+    let mut y_stack = [(0usize, 0usize, 0i64); STACK_ITEMS];
+    let mut x_heap = Vec::new();
+    let mut y_heap = Vec::new();
+    let use_stack = items.len() <= STACK_ITEMS;
+    let mut count = 0usize;
     for item in items {
         let rect = item.rect();
         if !rect.fits_in(GRID_COLS, GRID_ROWS) {
             continue;
         }
-        let col_span = i64::from(rect.col_span.max(1));
-        let row_span = i64::from(rect.row_span.max(1));
         let (min_w, min_h) = item_min_size_px(item, tabs, rect.span(), &min_size_fn);
-        let req_w = (i64::from(min_w) - (col_span - 1) * i64::from(GRID_GAP_PX))
-            .max(i64::from(MIN_CELL_PX) * col_span);
-        let req_h = (i64::from(min_h) - (row_span - 1) * i64::from(GRID_GAP_PX))
-            .max(i64::from(MIN_CELL_PX) * row_span);
-        x_constraints.push((usize::from(rect.col), usize::from(rect.right()), req_w));
-        y_constraints.push((usize::from(rect.row), usize::from(rect.bottom()), req_h));
+        let xc = (
+            usize::from(rect.col),
+            usize::from(rect.right()),
+            req_cells_i64(min_w, rect.col_span),
+        );
+        let yc = (
+            usize::from(rect.row),
+            usize::from(rect.bottom()),
+            req_cells_i64(min_h, rect.row_span),
+        );
+        if use_stack {
+            x_stack[count] = xc;
+            y_stack[count] = yc;
+            count += 1;
+        } else {
+            x_heap.push(xc);
+            y_heap.push(yc);
+        }
     }
-
-    let min_cells_w = axis_min_cells_i64(usize::from(GRID_COLS), &x_constraints);
-    let min_cells_h = axis_min_cells_i64(usize::from(GRID_ROWS), &y_constraints);
-
+    let (xs, ys) = if use_stack {
+        (&mut x_stack[..count], &mut y_stack[..count])
+    } else {
+        (x_heap.as_mut_slice(), y_heap.as_mut_slice())
+    };
     CanvasSizePx {
-        width: (min_cells_w as i32)
+        width: (axis_min_cells_i64(usize::from(GRID_COLS), xs) as i32)
             .saturating_add(H_CHROME_PX)
             .max(MIN_STAGE_WIDTH),
-        height: (min_cells_h as i32)
+        height: (axis_min_cells_i64(usize::from(GRID_ROWS), ys) as i32)
             .saturating_add(V_CHROME_PX)
             .max(MIN_STAGE_HEIGHT),
     }
 }
 
-fn layout_fits<F>(
+fn layout_fits<F: Fn(&str, (u16, u16)) -> (i32, i32)>(
     items: &[CanvasItem],
     tabs: &BTreeMap<String, TabRecord>,
     resize_mode: CanvasResizeMode,
     live_stage_px: CanvasSizePx,
     min_size_fn: &F,
-) -> bool
-where
-    F: Fn(&str, (u16, u16)) -> (i32, i32),
-{
+) -> bool {
     let (max_cols, max_rows) = bounds_for_mode(resize_mode);
     for (i, a) in items.iter().enumerate() {
         let rect = a.rect();
@@ -651,16 +668,13 @@ where
             return false;
         }
         if resize_mode == CanvasResizeMode::FixedScroll {
-            let (min_c, min_r) =
-                min_span_for_item(a, tabs, rect.span(), live_stage_px, min_size_fn);
-            if rect.col_span < min_c || rect.row_span < min_r {
+            let (mc, mr) = min_span_for_item(a, tabs, rect.span(), live_stage_px, min_size_fn);
+            if rect.col_span < mc || rect.row_span < mr {
                 return false;
             }
         }
-        for b in items.iter().skip(i + 1) {
-            if rect.overlaps(b.rect()) {
-                return false;
-            }
+        if items.iter().skip(i + 1).any(|b| rect.overlaps(b.rect())) {
+            return false;
         }
     }
     if resize_mode == CanvasResizeMode::FollowNoOverflow {
@@ -670,22 +684,8 @@ where
     true
 }
 
-fn has_no_overlaps_and_in_bounds(items: &[CanvasItem], max_cols: u16, max_rows: u16) -> bool {
-    for (i, a) in items.iter().enumerate() {
-        if !a.rect().fits_in(max_cols, max_rows) {
-            return false;
-        }
-        for b in items.iter().skip(i + 1) {
-            if a.rect().overlaps(b.rect()) {
-                return false;
-            }
-        }
-    }
-    true
-}
-
-fn pick_dodge_candidate(
-    work: &[CanvasItem],
+fn pick_dodge_candidate_rects(
+    work: &[GridRect],
     rest_rects: &[GridRect],
     moving_idx: usize,
     active_idx: usize,
@@ -694,118 +694,87 @@ fn pick_dodge_candidate(
     max_rows: u16,
     blocked: &[(usize, GridRect)],
 ) -> Option<GridRect> {
-    let b_rect = work[moving_idx].rect();
-    let rest_b = rest_rects[moving_idx];
-    let rest_a = rest_rects[active_idx];
-    let active_rect = work[active_idx].rect();
-
-    let mut candidates: Vec<(GridRect, u8)> = Vec::with_capacity(6);
-    if obstacle_rect.bottom().saturating_add(b_rect.row_span) <= max_rows {
-        candidates.push((
-            GridRect::new(
-                b_rect.col,
-                obstacle_rect.bottom(),
-                b_rect.col_span,
-                b_rect.row_span,
-            ),
-            0,
-        ));
-    }
-    if obstacle_rect.right().saturating_add(b_rect.col_span) <= max_cols {
-        candidates.push((
-            GridRect::new(
-                obstacle_rect.right(),
-                b_rect.row,
-                b_rect.col_span,
-                b_rect.row_span,
-            ),
-            1,
-        ));
-    }
-    if let Some(row) = obstacle_rect.row.checked_sub(b_rect.row_span) {
-        candidates.push((
-            GridRect::new(b_rect.col, row, b_rect.col_span, b_rect.row_span),
-            2,
-        ));
-    }
-    if let Some(col) = obstacle_rect.col.checked_sub(b_rect.col_span) {
-        candidates.push((
-            GridRect::new(col, b_rect.row, b_rect.col_span, b_rect.row_span),
-            3,
-        ));
-    }
-    let swap_tl = GridRect::new(rest_a.col, rest_a.row, b_rect.col_span, b_rect.row_span);
-    if swap_tl.fits_in(max_cols, max_rows) {
-        candidates.push((swap_tl, 4));
-    }
-    if let (Some(col), Some(row)) = (
-        rest_a.right().checked_sub(b_rect.col_span),
-        rest_a.bottom().checked_sub(b_rect.row_span),
-    ) {
-        let swap_br = GridRect::new(col, row, b_rect.col_span, b_rect.row_span);
-        if swap_br.fits_in(max_cols, max_rows) {
-            candidates.push((swap_br, 5));
-        }
-    }
+    let (b_rect, rest_b, rest_a, active_rect) = (
+        work[moving_idx],
+        rest_rects[moving_idx],
+        rest_rects[active_idx],
+        work[active_idx],
+    );
+    let (w, h) = (b_rect.col_span, b_rect.row_span);
+    let candidates = [
+        (obstacle_rect.bottom().saturating_add(h) <= max_rows)
+            .then(|| GridRect::new(b_rect.col, obstacle_rect.bottom(), w, h)),
+        (obstacle_rect.right().saturating_add(w) <= max_cols)
+            .then(|| GridRect::new(obstacle_rect.right(), b_rect.row, w, h)),
+        obstacle_rect
+            .row
+            .checked_sub(h)
+            .map(|r| GridRect::new(b_rect.col, r, w, h)),
+        obstacle_rect
+            .col
+            .checked_sub(w)
+            .map(|c| GridRect::new(c, b_rect.row, w, h)),
+        Some(GridRect::new(rest_a.col, rest_a.row, w, h)),
+        rest_a
+            .right()
+            .checked_sub(w)
+            .zip(rest_a.bottom().checked_sub(h))
+            .map(|(c, r)| GridRect::new(c, r, w, h)),
+    ];
 
     let mut best: Option<((usize, u8), GridRect)> = None;
-    for (cand, tie_rank) in candidates {
+    for (rank, opt) in candidates.into_iter().enumerate() {
+        let Some(cand) = opt else { continue };
         if !cand.fits_in(max_cols, max_rows)
             || cand.overlaps(active_rect)
             || cand.overlaps(obstacle_rect)
-            || blocked
-                .iter()
-                .any(|(idx, r)| *idx == moving_idx && *r == cand)
+            || blocked.iter().any(|&(i, r)| i == moving_idx && r == cand)
         {
             continue;
         }
         let l1 =
             usize::from(cand.col.abs_diff(rest_b.col)) + usize::from(cand.row.abs_diff(rest_b.row));
-        let secondary = work
-            .iter()
-            .enumerate()
-            .filter(|(k, other)| {
-                *k != moving_idx && *k != active_idx && cand.overlaps(other.rect())
-            })
-            .count();
+        let mut secondary = 0usize;
+        for (k, &other) in work.iter().enumerate() {
+            if k != moving_idx && k != active_idx && cand.overlaps(other) {
+                secondary += 1;
+            }
+        }
         let score = (
             l1.saturating_add(64usize.saturating_mul(secondary)),
-            tie_rank,
+            rank as u8,
         );
-        if best
-            .as_ref()
-            .is_none_or(|(best_score, _)| score < *best_score)
-        {
+        if best.as_ref().is_none_or(|(bs, _)| score < *bs) {
             best = Some((score, cand));
         }
     }
     best.map(|(_, rect)| rect)
 }
 
-fn dodge_attempt(
-    rest_items: &[CanvasItem],
+fn dodge_attempt_rects(
     rest_rects: &[GridRect],
     active_idx: usize,
     candidate_rect: GridRect,
     max_cols: u16,
     max_rows: u16,
     blocked: &[(usize, GridRect)],
-) -> Result<Vec<CanvasItem>, Option<(usize, GridRect)>> {
-    let mut work = rest_items.to_vec();
-    *work[active_idx].rect_mut() = candidate_rect;
-    let mut wave_depth = vec![u32::MAX; work.len()];
+    work: &mut [GridRect],
+    wave_depth: &mut [u32],
+) -> Result<(), Option<(usize, GridRect)>> {
+    work.copy_from_slice(rest_rects);
+    work[active_idx] = candidate_rect;
+    wave_depth.fill(u32::MAX);
     wave_depth[active_idx] = 0;
-    let mut first_displaced: Option<(usize, GridRect)> = None;
+    let mut first_displaced = None;
 
-    for _pass in 0..MAX_DODGE_PASSES {
+    for _ in 0..MAX_DODGE_PASSES {
         let mut changed = false;
-
         for i in 0..work.len() {
-            if i == active_idx || !work[i].rect().overlaps(candidate_rect) {
+            if i == active_idx || !work[i].overlaps(candidate_rect) {
                 continue;
             }
-            let Some(next) = pick_dodge_candidate(
-                &work,
+            let next = pick_dodge_candidate_rects(
+                work,
                 rest_rects,
                 i,
                 active_idx,
@@ -813,97 +782,177 @@ fn dodge_attempt(
                 max_cols,
                 max_rows,
                 blocked,
-            ) else {
-                return Err(first_displaced);
-            };
-            if first_displaced.is_none() {
-                first_displaced = Some((i, next));
-            }
-            *work[i].rect_mut() = next;
+            )
+            .ok_or(first_displaced)?;
+            first_displaced.get_or_insert((i, next));
+            work[i] = next;
             wave_depth[i] = 1;
             changed = true;
         }
 
-        let mut pair_overlap = None;
-        for i in 0..work.len() {
-            if i == active_idx {
-                continue;
-            }
-            for j in (i + 1)..work.len() {
-                if j == active_idx {
-                    continue;
-                }
-                if work[i].rect().overlaps(work[j].rect()) {
-                    pair_overlap = Some((i, j));
+        let pair_overlap = (0..work.len()).filter(|&i| i != active_idx).find_map(|i| {
+            ((i + 1)..work.len())
+                .find(|&j| j != active_idx && work[i].overlaps(work[j]))
+                .map(|j| (i, j))
+        });
+
+        if let Some((i, j)) = pair_overlap {
+            let pairs = if wave_depth[j] < wave_depth[i] {
+                [(i, j), (j, i)]
+            } else {
+                [(j, i), (i, j)]
+            };
+            let mut moved = false;
+            for (mover, obs) in pairs {
+                if let Some(next) = pick_dodge_candidate_rects(
+                    work, rest_rects, mover, active_idx, work[obs], max_cols, max_rows, blocked,
+                ) {
+                    first_displaced.get_or_insert((mover, next));
+                    work[mover] = next;
+                    wave_depth[mover] = wave_depth[obs].saturating_add(1);
+                    changed = true;
+                    moved = true;
                     break;
                 }
             }
-            if pair_overlap.is_some() {
-                break;
-            }
-        }
-
-        if let Some((i, j)) = pair_overlap {
-            let (primary_mover, primary_obs, fallback_mover, fallback_obs) =
-                if wave_depth[i] < wave_depth[j] {
-                    (j, i, i, j)
-                } else if wave_depth[j] < wave_depth[i] {
-                    (i, j, j, i)
-                } else {
-                    (j, i, i, j)
-                };
-
-            if let Some(next) = pick_dodge_candidate(
-                &work,
-                rest_rects,
-                primary_mover,
-                active_idx,
-                work[primary_obs].rect(),
-                max_cols,
-                max_rows,
-                blocked,
-            ) {
-                if first_displaced.is_none() {
-                    first_displaced = Some((primary_mover, next));
-                }
-                *work[primary_mover].rect_mut() = next;
-                wave_depth[primary_mover] = wave_depth[primary_obs].saturating_add(1);
-                changed = true;
-            } else if let Some(next) = pick_dodge_candidate(
-                &work,
-                rest_rects,
-                fallback_mover,
-                active_idx,
-                work[fallback_obs].rect(),
-                max_cols,
-                max_rows,
-                blocked,
-            ) {
-                if first_displaced.is_none() {
-                    first_displaced = Some((fallback_mover, next));
-                }
-                *work[fallback_mover].rect_mut() = next;
-                wave_depth[fallback_mover] = wave_depth[fallback_obs].saturating_add(1);
-                changed = true;
-            } else {
+            if !moved {
                 return Err(first_displaced);
             }
         }
-
         if !changed {
             break;
         }
     }
 
-    if has_no_overlaps_and_in_bounds(&work, max_cols, max_rows) {
-        Ok(work)
-    } else {
-        Err(first_displaced)
+    let valid = work.iter().enumerate().all(|(i, a)| {
+        a.fits_in(max_cols, max_rows) && work.iter().skip(i + 1).all(|b| !a.overlaps(*b))
+    });
+    if valid { Ok(()) } else { Err(first_displaced) }
+}
+
+struct DodgeSolver {
+    active_idx: usize,
+    max_cols: u16,
+    max_rows: u16,
+    resize_mode: CanvasResizeMode,
+    live_stage_px: CanvasSizePx,
+    rest_rects: Vec<GridRect>,
+    item_req_wh: Vec<(i64, i64)>,
+    work: Vec<GridRect>,
+    wave_depth: Vec<u32>,
+    blocked: Vec<(usize, GridRect)>,
+    x_buf: Vec<(usize, usize, i64)>,
+    y_buf: Vec<(usize, usize, i64)>,
+}
+
+impl DodgeSolver {
+    fn new<F: Fn(&str, (u16, u16)) -> (i32, i32)>(
+        rest_items: &[CanvasItem],
+        tabs: &BTreeMap<String, TabRecord>,
+        active_id: &str,
+        active_span: (u16, u16),
+        resize_mode: CanvasResizeMode,
+        live_stage_px: CanvasSizePx,
+        min_size_fn: &F,
+    ) -> Option<Self> {
+        let active_idx = rest_items.iter().position(|item| item.id() == active_id)?;
+        let (max_cols, max_rows) = bounds_for_mode(resize_mode);
+        let n = rest_items.len();
+        let rest_rects: Vec<GridRect> = rest_items.iter().map(CanvasItem::rect).collect();
+        let mut item_req_wh = Vec::new();
+        for (i, item) in rest_items.iter().enumerate() {
+            let span = if i == active_idx {
+                active_span
+            } else {
+                rest_rects[i].span()
+            };
+            match resize_mode {
+                CanvasResizeMode::FixedScroll => {
+                    let (mc, mr) = min_span_for_item(item, tabs, span, live_stage_px, min_size_fn);
+                    if span.0 < mc || span.1 < mr {
+                        return None;
+                    }
+                }
+                CanvasResizeMode::FollowNoOverflow => {
+                    let (mw, mh) = item_min_size_px(item, tabs, span, min_size_fn);
+                    item_req_wh.push((req_cells_i64(mw, span.0), req_cells_i64(mh, span.1)));
+                }
+            }
+        }
+        Some(Self {
+            active_idx,
+            max_cols,
+            max_rows,
+            resize_mode,
+            live_stage_px,
+            rest_rects,
+            item_req_wh,
+            work: vec![GridRect::new(0, 0, 0, 0); n],
+            wave_depth: vec![u32::MAX; n],
+            blocked: Vec::with_capacity(MAX_DODGE_ATTEMPTS),
+            x_buf: Vec::with_capacity(n),
+            y_buf: Vec::with_capacity(n),
+        })
+    }
+
+    fn rects_fit_stage(&mut self) -> bool {
+        if self.resize_mode != CanvasResizeMode::FollowNoOverflow {
+            return true;
+        }
+        self.x_buf.clear();
+        self.y_buf.clear();
+        for (rect, &(rw, rh)) in self.work.iter().zip(&self.item_req_wh) {
+            self.x_buf
+                .push((usize::from(rect.col), usize::from(rect.right()), rw));
+            self.y_buf
+                .push((usize::from(rect.row), usize::from(rect.bottom()), rh));
+        }
+        let min_w = (axis_min_cells_i64(usize::from(GRID_COLS), &mut self.x_buf) as i32)
+            .saturating_add(H_CHROME_PX)
+            .max(MIN_STAGE_WIDTH);
+        let min_h = (axis_min_cells_i64(usize::from(GRID_ROWS), &mut self.y_buf) as i32)
+            .saturating_add(V_CHROME_PX)
+            .max(MIN_STAGE_HEIGHT);
+        min_w <= self.live_stage_px.width && min_h <= self.live_stage_px.height
+    }
+
+    fn try_candidate(&mut self, candidate_rect: GridRect) -> bool {
+        if !candidate_rect.fits_in(self.max_cols, self.max_rows) {
+            return false;
+        }
+        self.blocked.clear();
+        for _ in 0..MAX_DODGE_ATTEMPTS {
+            match dodge_attempt_rects(
+                &self.rest_rects,
+                self.active_idx,
+                candidate_rect,
+                self.max_cols,
+                self.max_rows,
+                &self.blocked,
+                &mut self.work,
+                &mut self.wave_depth,
+            ) {
+                Ok(()) => return self.rects_fit_stage(),
+                Err(Some(dead_end)) if !self.blocked.contains(&dead_end) => {
+                    self.blocked.push(dead_end);
+                }
+                Err(_) => return false,
+            }
+        }
+        false
+    }
+
+    fn materialize(&self, rest_items: &[CanvasItem]) -> Vec<CanvasItem> {
+        let mut out = rest_items.to_vec();
+        for (item, &rect) in out.iter_mut().zip(&self.work) {
+            *item.rect_mut() = rect;
+        }
+        out
     }
 }
 
 /// Solves a drag move with zero-gravity `rest_rect` auto-dodge and wall-swap fallback.
-pub fn solve_grid_dodge<F>(
+pub fn solve_grid_dodge<F: Fn(&str, (u16, u16)) -> (i32, i32)>(
     rest_items: &[CanvasItem],
     tabs: &BTreeMap<String, TabRecord>,
     active_id: &str,
@@ -911,73 +960,23 @@ pub fn solve_grid_dodge<F>(
     resize_mode: CanvasResizeMode,
     live_stage_px: CanvasSizePx,
     min_size_fn: F,
-) -> Option<Vec<CanvasItem>>
-where
-    F: Fn(&str, (u16, u16)) -> (i32, i32),
-{
-    solve_grid_dodge_ref(
+) -> Option<Vec<CanvasItem>> {
+    let mut solver = DodgeSolver::new(
         rest_items,
         tabs,
         active_id,
-        candidate_rect,
+        candidate_rect.span(),
         resize_mode,
         live_stage_px,
         &min_size_fn,
-    )
+    )?;
+    solver
+        .try_candidate(candidate_rect)
+        .then(|| solver.materialize(rest_items))
 }
 
-fn solve_grid_dodge_ref<F>(
-    rest_items: &[CanvasItem],
-    tabs: &BTreeMap<String, TabRecord>,
-    active_id: &str,
-    candidate_rect: GridRect,
-    resize_mode: CanvasResizeMode,
-    live_stage_px: CanvasSizePx,
-    min_size_fn: &F,
-) -> Option<Vec<CanvasItem>>
-where
-    F: Fn(&str, (u16, u16)) -> (i32, i32),
-{
-    let active_idx = rest_items.iter().position(|item| item.id() == active_id)?;
-    let (max_cols, max_rows) = bounds_for_mode(resize_mode);
-    if !candidate_rect.fits_in(max_cols, max_rows) {
-        return None;
-    }
-
-    let rest_rects: Vec<GridRect> = rest_items.iter().map(CanvasItem::rect).collect();
-    let mut blocked: Vec<(usize, GridRect)> = Vec::new();
-
-    for _attempt in 0..MAX_DODGE_ATTEMPTS {
-        match dodge_attempt(
-            rest_items,
-            &rest_rects,
-            active_idx,
-            candidate_rect,
-            max_cols,
-            max_rows,
-            &blocked,
-        ) {
-            Ok(work) if layout_fits(&work, tabs, resize_mode, live_stage_px, min_size_fn) => {
-                return Some(work);
-            }
-            Ok(_) => return None,
-            Err(Some(dead_end)) if !blocked.contains(&dead_end) => {
-                blocked.push(dead_end);
-            }
-            Err(_) => return None,
-        }
-    }
-
-    None
-}
-
-/// Solves a drag move at the nearest feasible grid position when the exact drop point is
-/// infeasible (for example a wide player bar dropped across tall full-height blocks).
-///
-/// Tries `desired_rect` first, then a deterministic, bounded candidate set ordered by a
-/// row-weighted squared distance (rows cost 1.15x columns) so the resolved layout stays
-/// visually close to the pointer without ever overlapping or leaving the grid.
-pub fn solve_grid_dodge_nearest<F>(
+/// Solves a drag move at the nearest feasible grid position when the exact drop point is infeasible.
+pub fn solve_grid_dodge_nearest<F: Fn(&str, (u16, u16)) -> (i32, i32)>(
     rest_items: &[CanvasItem],
     tabs: &BTreeMap<String, TabRecord>,
     active_id: &str,
@@ -985,13 +984,12 @@ pub fn solve_grid_dodge_nearest<F>(
     resize_mode: CanvasResizeMode,
     live_stage_px: CanvasSizePx,
     min_size_fn: F,
-) -> Option<Vec<CanvasItem>>
-where
-    F: Fn(&str, (u16, u16)) -> (i32, i32),
-{
+) -> Option<Vec<CanvasItem>> {
     let (max_cols, max_rows) = bounds_for_mode(resize_mode);
-    let span_w = desired_rect.col_span.clamp(1, max_cols);
-    let span_h = desired_rect.row_span.clamp(1, max_rows);
+    let (span_w, span_h) = (
+        desired_rect.col_span.clamp(1, max_cols),
+        desired_rect.row_span.clamp(1, max_rows),
+    );
     let desired = GridRect::new(
         desired_rect.col.min(max_cols - span_w),
         desired_rect.row.min(max_rows - span_h),
@@ -999,35 +997,53 @@ where
         span_h,
     );
 
-    if let Some(solved) = solve_grid_dodge_ref(
+    let mut solver = DodgeSolver::new(
         rest_items,
         tabs,
         active_id,
-        desired,
+        (span_w, span_h),
         resize_mode,
         live_stage_px,
         &min_size_fn,
-    ) {
-        return Some(solved);
+    )?;
+    if solver.try_candidate(desired) {
+        return Some(solver.materialize(rest_items));
     }
 
-    let max_col = i32::from(max_cols - span_w);
-    let max_row = i32::from(max_rows - span_h);
-    let desired_col = i32::from(desired.col);
-    let desired_row = i32::from(desired.row);
-    let w = i32::from(span_w);
-    let h = i32::from(span_h);
+    let (max_col, max_row) = (i32::from(max_cols - span_w), i32::from(max_rows - span_h));
+    let (desired_col, desired_row) = (i32::from(desired.col), i32::from(desired.row));
+    let (w, h) = (i32::from(span_w), i32::from(span_h));
+    let score_cell = |col: u16, row: u16| -> (i64, u16, u16) {
+        let wc = (i64::from(col) - i64::from(desired.col)) * 100;
+        let wr = (i64::from(row) - i64::from(desired.row)) * 115;
+        (wc * wc + wr * wr, row, col)
+    };
 
-    let mut raw: Vec<(i32, i32)> = Vec::new();
-    // Grid edges.
+    let mut scored: Vec<(i64, u16, u16)> = Vec::with_capacity(256);
+    const GRID_BITSET_WORDS: usize = (GRID_COLS as usize * GRID_ROWS as usize).div_ceil(64);
+    let use_bitset = resize_mode == CanvasResizeMode::FollowNoOverflow;
+    let mut seen_bits = [0u64; GRID_BITSET_WORDS];
+    let mut raw_pairs: Vec<(u16, u16)> = Vec::new();
+    let mut push_raw = |rc: i32, rr: i32| {
+        let (col, row) = (rc.clamp(0, max_col) as u16, rr.clamp(0, max_row) as u16);
+        if use_bitset {
+            let bit = usize::from(row) * usize::from(GRID_COLS) + usize::from(col);
+            let mask = 1u64 << (bit & 63);
+            if seen_bits[bit >> 6] & mask == 0 {
+                seen_bits[bit >> 6] |= mask;
+                scored.push(score_cell(col, row));
+            }
+        } else {
+            raw_pairs.push((col, row));
+        }
+    };
+
     for col in [0, max_col] {
         for row in [0, max_row] {
-            raw.push((col, row));
+            push_raw(col, row);
         }
     }
-    // Seams aligned with existing item edges, plus the desired coordinate on the other axis.
-    for item in rest_items {
-        let rect = item.rect();
+    for &rect in &solver.rest_rects {
         let cols = [
             i32::from(rect.col),
             i32::from(rect.right()),
@@ -1041,70 +1057,43 @@ where
             i32::from(rect.bottom()) - h,
         ];
         for col in cols {
-            raw.push((col, desired_row));
+            push_raw(col, desired_row);
             for row in rows {
-                raw.push((col, row));
+                push_raw(col, row);
             }
         }
         for row in rows {
-            raw.push((desired_col, row));
+            push_raw(desired_col, row);
         }
     }
-    // Bounded local neighborhood around the desired position.
-    for delta_col in -NEAREST_DODGE_RADIUS..=NEAREST_DODGE_RADIUS {
-        for delta_row in -NEAREST_DODGE_RADIUS..=NEAREST_DODGE_RADIUS {
-            raw.push((desired_col + delta_col, desired_row + delta_row));
+    for dc in -NEAREST_DODGE_RADIUS..=NEAREST_DODGE_RADIUS {
+        for dr in -NEAREST_DODGE_RADIUS..=NEAREST_DODGE_RADIUS {
+            push_raw(desired_col + dc, desired_row + dr);
         }
     }
-    // Coarse sweep so a wide tile always finds the full-grid edges in FollowNoOverflow.
-    if resize_mode == CanvasResizeMode::FollowNoOverflow {
-        let mut col = 0;
-        while col <= max_col {
-            let mut row = 0;
-            while row <= max_row {
-                raw.push((col, row));
-                row += NEAREST_DODGE_STRIDE;
+    if use_bitset {
+        for col in (0..=max_col).step_by(NEAREST_DODGE_STRIDE as usize) {
+            for row in (0..=max_row).step_by(NEAREST_DODGE_STRIDE as usize) {
+                push_raw(col, row);
             }
-            col += NEAREST_DODGE_STRIDE;
         }
+    } else {
+        raw_pairs.sort_unstable();
+        raw_pairs.dedup();
+        scored.extend(raw_pairs.into_iter().map(|(c, r)| score_cell(c, r)));
     }
 
-    let mut clamped: Vec<(u16, u16)> = raw
-        .into_iter()
-        .map(|(col, row)| (col.clamp(0, max_col) as u16, row.clamp(0, max_row) as u16))
-        .collect();
-    clamped.sort_unstable();
-    clamped.dedup();
-
-    let mut scored: Vec<(i64, u16, u16)> = clamped
-        .into_iter()
-        .map(|(col, row)| {
-            let delta_col = i64::from(col) - i64::from(desired.col);
-            let delta_row = i64::from(row) - i64::from(desired.row);
-            let weighted_col = delta_col * 100;
-            let weighted_row = delta_row * 115;
-            (
-                weighted_col * weighted_col + weighted_row * weighted_row,
-                row,
-                col,
-            )
-        })
-        .collect();
+    if scored.len() > MAX_NEAREST_CANDIDATES {
+        scored.select_nth_unstable(MAX_NEAREST_CANDIDATES);
+        scored.truncate(MAX_NEAREST_CANDIDATES);
+    }
     scored.sort_unstable();
 
-    for (_, row, col) in scored.into_iter().take(MAX_NEAREST_CANDIDATES) {
-        let candidate = GridRect::new(col, row, span_w, span_h);
-        if let Some(solved) = solve_grid_dodge_ref(
-            rest_items,
-            tabs,
-            active_id,
-            candidate,
-            resize_mode,
-            live_stage_px,
-            &min_size_fn,
-        ) && has_no_overlaps_and_in_bounds(&solved, max_cols, max_rows)
+    for &(_, row, col) in &scored {
+        if (col, row) != (desired.col, desired.row)
+            && solver.try_candidate(GridRect::new(col, row, span_w, span_h))
         {
-            return Some(solved);
+            return Some(solver.materialize(rest_items));
         }
     }
     None
@@ -1118,7 +1107,50 @@ enum AxisPush {
     North,
 }
 
-fn build_resize_candidate<F>(
+fn resize_axis_span(
+    pos: u16,
+    span: u16,
+    delta: i32,
+    max_bound: u16,
+    grows_hi: bool,
+    grows_lo: bool,
+) -> (u16, u16) {
+    let end = pos.saturating_add(span);
+    if grows_hi {
+        let next_end = i32::from(end)
+            .saturating_add(delta)
+            .clamp(i32::from(pos) + 1, i32::from(max_bound)) as u16;
+        (pos, next_end - pos)
+    } else if grows_lo {
+        let next_pos = i32::from(pos)
+            .saturating_add(delta)
+            .clamp(0, i32::from(end) - 1) as u16;
+        (next_pos, end - next_pos)
+    } else {
+        (pos, span)
+    }
+}
+
+fn clamp_axis_min(
+    pos: &mut u16,
+    span: &mut u16,
+    rest_end: u16,
+    min_span: u16,
+    max_bound: u16,
+    grows_hi: bool,
+    grows_lo: bool,
+) {
+    if *span < min_span {
+        if grows_hi {
+            *span = min_span.min(max_bound.saturating_sub(*pos));
+        } else if grows_lo {
+            *pos = rest_end.saturating_sub(min_span);
+            *span = rest_end - *pos;
+        }
+    }
+}
+
+fn build_resize_candidate<F: Fn(&str, (u16, u16)) -> (i32, i32)>(
     active_item: &CanvasItem,
     tabs: &BTreeMap<String, TabRecord>,
     dir: ResizeDir,
@@ -1127,10 +1159,7 @@ fn build_resize_candidate<F>(
     max_rows: u16,
     live_stage_px: CanvasSizePx,
     min_size_fn: &F,
-) -> Option<GridRect>
-where
-    F: Fn(&str, (u16, u16)) -> (i32, i32),
-{
+) -> Option<GridRect> {
     let rest = active_item.rect();
     if rest.col_span == 0 || rest.row_span == 0 {
         return None;
@@ -1140,35 +1169,22 @@ where
     let has_n = matches!(dir, ResizeDir::N | ResizeDir::Nw | ResizeDir::Ne);
     let has_s = matches!(dir, ResizeDir::S | ResizeDir::Sw | ResizeDir::Se);
 
-    let (mut col, mut col_span) = if has_e {
-        let raw_right = i32::from(rest.right())
-            .saturating_add(delta_cells.0)
-            .clamp(i32::from(rest.col) + 1, i32::from(max_cols)) as u16;
-        (rest.col, raw_right - rest.col)
-    } else if has_w {
-        let fixed_right = rest.right();
-        let next_col = i32::from(rest.col)
-            .saturating_add(delta_cells.0)
-            .clamp(0, i32::from(fixed_right) - 1) as u16;
-        (next_col, fixed_right - next_col)
-    } else {
-        (rest.col, rest.col_span)
-    };
-
-    let (mut row, mut row_span) = if has_s {
-        let raw_bottom = i32::from(rest.bottom())
-            .saturating_add(delta_cells.1)
-            .clamp(i32::from(rest.row) + 1, i32::from(max_rows)) as u16;
-        (rest.row, raw_bottom - rest.row)
-    } else if has_n {
-        let fixed_bottom = rest.bottom();
-        let next_row = i32::from(rest.row)
-            .saturating_add(delta_cells.1)
-            .clamp(0, i32::from(fixed_bottom) - 1) as u16;
-        (next_row, fixed_bottom - next_row)
-    } else {
-        (rest.row, rest.row_span)
-    };
+    let (mut col, mut col_span) = resize_axis_span(
+        rest.col,
+        rest.col_span,
+        delta_cells.0,
+        max_cols,
+        has_e,
+        has_w,
+    );
+    let (mut row, mut row_span) = resize_axis_span(
+        rest.row,
+        rest.row_span,
+        delta_cells.1,
+        max_rows,
+        has_s,
+        has_n,
+    );
 
     let (min_c, min_r) = min_span_for_item(
         active_item,
@@ -1177,33 +1193,31 @@ where
         live_stage_px,
         min_size_fn,
     );
-    if col_span < min_c {
-        if has_e {
-            col_span = min_c.min(max_cols.saturating_sub(col));
-        } else if has_w {
-            col = rest.right().saturating_sub(min_c);
-            col_span = rest.right() - col;
-        }
-    }
-    if row_span < min_r {
-        if has_s {
-            row_span = min_r.min(max_rows.saturating_sub(row));
-        } else if has_n {
-            row = rest.bottom().saturating_sub(min_r);
-            row_span = rest.bottom() - row;
-        }
-    }
+    clamp_axis_min(
+        &mut col,
+        &mut col_span,
+        rest.right(),
+        min_c,
+        max_cols,
+        has_e,
+        has_w,
+    );
+    clamp_axis_min(
+        &mut row,
+        &mut row_span,
+        rest.bottom(),
+        min_r,
+        max_rows,
+        has_s,
+        has_n,
+    );
 
     let cand = GridRect::new(col, row, col_span, row_span);
     if !cand.fits_in(max_cols, max_rows) {
         return None;
     }
-    let (final_min_c, final_min_r) =
-        min_span_for_item(active_item, tabs, cand.span(), live_stage_px, min_size_fn);
-    if cand.col_span < final_min_c || cand.row_span < final_min_r {
-        return None;
-    }
-    Some(cand)
+    let (fmc, fmr) = min_span_for_item(active_item, tabs, cand.span(), live_stage_px, min_size_fn);
+    (cand.col_span >= fmc && cand.row_span >= fmr).then_some(cand)
 }
 
 fn push_axis_rect(rect: GridRect, axis: AxisPush, limit: u16, span: u16) -> Option<GridRect> {
@@ -1211,11 +1225,11 @@ fn push_axis_rect(rect: GridRect, axis: AxisPush, limit: u16, span: u16) -> Opti
         AxisPush::East => Some(GridRect::new(limit, rect.row, span, rect.row_span)),
         AxisPush::West => limit
             .checked_sub(span)
-            .map(|col| GridRect::new(col, rect.row, span, rect.row_span)),
+            .map(|c| GridRect::new(c, rect.row, span, rect.row_span)),
         AxisPush::South => Some(GridRect::new(rect.col, limit, rect.col_span, span)),
         AxisPush::North => limit
             .checked_sub(span)
-            .map(|row| GridRect::new(rect.col, row, rect.col_span, span)),
+            .map(|r| GridRect::new(rect.col, r, rect.col_span, span)),
     }
 }
 
@@ -1246,17 +1260,14 @@ struct ResizeContext<'a, F> {
     min_size_fn: &'a F,
 }
 
-fn resolve_push_along_axis<F>(
+fn resolve_push_along_axis<F: Fn(&str, (u16, u16)) -> (i32, i32)>(
     ctx: &ResizeContext<'_, F>,
     work: &mut Vec<CanvasItem>,
     item_idx: usize,
     axis: AxisPush,
     limit: u16,
     depth: usize,
-) -> bool
-where
-    F: Fn(&str, (u16, u16)) -> (i32, i32),
-{
+) -> bool {
     if depth > work.len() {
         return false;
     }
@@ -1264,18 +1275,10 @@ where
     if !needs_push(r, axis, limit) {
         return true;
     }
-
-    let orig_span = match axis {
-        AxisPush::East | AxisPush::West => r.col_span,
-        AxisPush::South | AxisPush::North => r.row_span,
+    let (orig_span, max_span_bound) = match axis {
+        AxisPush::East | AxisPush::West => (r.col_span, ctx.max_cols),
+        AxisPush::South | AxisPush::North => (r.row_span, ctx.max_rows),
     };
-    let max_span_bound = match axis {
-        AxisPush::East | AxisPush::West => ctx.max_cols,
-        AxisPush::South | AxisPush::North => ctx.max_rows,
-    };
-
-    // Try translating outward first (orig_span), then compressing down in descending order
-    // so neighbors shed the minimum cells needed after hitting a wall or neighbor chain.
     for span in std::iter::once(orig_span).chain((1..orig_span.min(max_span_bound)).rev()) {
         let Some(cand) = push_axis_rect(r, axis, limit, span) else {
             continue;
@@ -1283,14 +1286,14 @@ where
         if !cand.fits_in(ctx.max_cols, ctx.max_rows) {
             continue;
         }
-        let (min_c, min_r) = min_span_for_item(
+        let (mc, mr) = min_span_for_item(
             &work[item_idx],
             ctx.tabs,
             cand.span(),
             ctx.live_stage_px,
             ctx.min_size_fn,
         );
-        if cand.col_span < min_c || cand.row_span < min_r {
+        if cand.col_span < mc || cand.row_span < mr {
             continue;
         }
         let saved = work.clone();
@@ -1299,15 +1302,14 @@ where
         let colliding: Vec<usize> = (0..work.len())
             .filter(|&k| k != item_idx && k != ctx.active_idx && work[k].rect().overlaps(cand))
             .collect();
-        let ok = colliding
+        if colliding
             .into_iter()
-            .all(|k| resolve_push_along_axis(ctx, work, k, axis, next_limit, depth + 1));
-        if ok {
+            .all(|k| resolve_push_along_axis(ctx, work, k, axis, next_limit, depth + 1))
+        {
             return true;
         }
         *work = saved;
     }
-
     false
 }
 
@@ -1320,7 +1322,7 @@ fn belongs_to_axis(rest_a: GridRect, rest_k: GridRect, axis: AxisPush) -> bool {
     }
 }
 
-fn try_resize_axes<F>(
+fn try_resize_axes<F: Fn(&str, (u16, u16)) -> (i32, i32)>(
     rest_items: &[CanvasItem],
     active_idx: usize,
     candidate_rect: GridRect,
@@ -1329,10 +1331,7 @@ fn try_resize_axes<F>(
     resize_mode: CanvasResizeMode,
     live_stage_px: CanvasSizePx,
     min_size_fn: &F,
-) -> Option<Vec<CanvasItem>>
-where
-    F: Fn(&str, (u16, u16)) -> (i32, i32),
-{
+) -> Option<Vec<CanvasItem>> {
     let (max_cols, max_rows) = bounds_for_mode(resize_mode);
     let ctx = ResizeContext {
         tabs,
@@ -1347,18 +1346,13 @@ where
     *work[active_idx].rect_mut() = candidate_rect;
 
     for (axis_idx, &axis) in axes.iter().enumerate() {
-        let is_last_axis = axis_idx + 1 == axes.len();
-        let limit = match axis {
-            AxisPush::East => candidate_rect.right(),
-            AxisPush::West => candidate_rect.col,
-            AxisPush::South => candidate_rect.bottom(),
-            AxisPush::North => candidate_rect.row,
-        };
+        let is_last = axis_idx + 1 == axes.len();
+        let limit = next_push_limit(candidate_rect, axis);
         let overlapping: Vec<usize> = (0..work.len())
             .filter(|&k| {
                 k != active_idx
                     && work[k].rect().overlaps(candidate_rect)
-                    && (is_last_axis || belongs_to_axis(rest_a, rest_items[k].rect(), axis))
+                    && (is_last || belongs_to_axis(rest_a, rest_items[k].rect(), axis))
             })
             .collect();
         for k in overlapping {
@@ -1367,8 +1361,7 @@ where
             }
             let saved = work.clone();
             if !resolve_push_along_axis(&ctx, &mut work, k, axis, limit, 0) {
-                if !is_last_axis {
-                    // Leave diagonal corner item for the second resize axis to resolve.
+                if !is_last {
                     work = saved;
                 } else {
                     return None;
@@ -1376,17 +1369,11 @@ where
             }
         }
     }
-
-    if layout_fits(&work, tabs, resize_mode, live_stage_px, min_size_fn) {
-        Some(work)
-    } else {
-        None
-    }
+    layout_fits(&work, tabs, resize_mode, live_stage_px, min_size_fn).then_some(work)
 }
 
-/// Solves an 8-way resize by translating colliding neighbors outward first, then compressing down
-/// to their span-aware minimums before hard-stopping cleanly.
-pub fn solve_grid_resize<F>(
+/// Solves an 8-way resize by translating colliding neighbors outward first, then compressing down.
+pub fn solve_grid_resize<F: Fn(&str, (u16, u16)) -> (i32, i32)>(
     rest_items: &[CanvasItem],
     tabs: &BTreeMap<String, TabRecord>,
     active_id: &str,
@@ -1395,10 +1382,7 @@ pub fn solve_grid_resize<F>(
     resize_mode: CanvasResizeMode,
     live_stage_px: CanvasSizePx,
     min_size_fn: F,
-) -> Option<Vec<CanvasItem>>
-where
-    F: Fn(&str, (u16, u16)) -> (i32, i32),
-{
+) -> Option<Vec<CanvasItem>> {
     let active_idx = rest_items.iter().position(|item| item.id() == active_id)?;
     let (max_cols, max_rows) = bounds_for_mode(resize_mode);
     let candidate_rect = build_resize_candidate(
@@ -1412,78 +1396,50 @@ where
         &min_size_fn,
     )?;
 
-    let primary_axes: Vec<AxisPush> = match dir {
-        ResizeDir::E => vec![AxisPush::East],
-        ResizeDir::W => vec![AxisPush::West],
-        ResizeDir::S => vec![AxisPush::South],
-        ResizeDir::N => vec![AxisPush::North],
-        ResizeDir::Se => vec![AxisPush::East, AxisPush::South],
-        ResizeDir::Sw => vec![AxisPush::West, AxisPush::South],
-        ResizeDir::Ne => vec![AxisPush::East, AxisPush::North],
-        ResizeDir::Nw => vec![AxisPush::West, AxisPush::North],
+    let attempts: &[&[AxisPush]] = match dir {
+        ResizeDir::E => &[&[AxisPush::East]],
+        ResizeDir::W => &[&[AxisPush::West]],
+        ResizeDir::S => &[&[AxisPush::South]],
+        ResizeDir::N => &[&[AxisPush::North]],
+        ResizeDir::Se => &[
+            &[AxisPush::East, AxisPush::South],
+            &[AxisPush::South, AxisPush::East],
+        ],
+        ResizeDir::Sw => &[
+            &[AxisPush::West, AxisPush::South],
+            &[AxisPush::South, AxisPush::West],
+        ],
+        ResizeDir::Ne => &[
+            &[AxisPush::East, AxisPush::North],
+            &[AxisPush::North, AxisPush::East],
+        ],
+        ResizeDir::Nw => &[
+            &[AxisPush::West, AxisPush::North],
+            &[AxisPush::North, AxisPush::West],
+        ],
     };
-
-    if let Some(solved) = try_resize_axes(
-        rest_items,
-        active_idx,
-        candidate_rect,
-        &primary_axes,
-        tabs,
-        resize_mode,
-        live_stage_px,
-        &min_size_fn,
-    ) {
-        return Some(solved);
-    }
-
-    if primary_axes.len() == 2 {
-        let alt_axes = [primary_axes[1], primary_axes[0]];
-        if let Some(solved) = try_resize_axes(
+    attempts.iter().find_map(|axes| {
+        try_resize_axes(
             rest_items,
             active_idx,
             candidate_rect,
-            &alt_axes,
+            axes,
             tabs,
             resize_mode,
             live_stage_px,
             &min_size_fn,
-        ) {
-            return Some(solved);
-        }
-    }
-
-    None
+        )
+    })
 }
 
-/// Tests whether `pointer_px` falls inside the inner 50% core (25% inset on each edge)
-/// of any stationary item other than `active_id`.
+/// Tests whether `pointer_px` falls inside the inner 50% core of any stationary item other than `active_id`.
 pub fn hit_test_merge_target(
     items: &[CanvasItem],
     active_id: &str,
     pointer_px: (f32, f32),
     stage_px: CanvasSizePx,
 ) -> Option<String> {
-    if !pointer_px.0.is_finite() || !pointer_px.1.is_finite() {
-        return None;
-    }
-    for item in items {
-        if item.id() == active_id {
-            continue;
-        }
-        let (x, y, w, h) = rect_pixel_bounds(item.rect(), stage_px);
-        let core_left = x + 0.25 * w;
-        let core_right = x + 0.75 * w;
-        let core_top = y + 0.25 * h;
-        let core_bottom = y + 0.75 * h;
-        if pointer_px.0 >= core_left
-            && pointer_px.0 <= core_right
-            && pointer_px.1 >= core_top
-            && pointer_px.1 <= core_bottom
-        {
-            return Some(item.id().to_owned());
-        }
-    }
-    None
+    StageTrackLayout::uniform(stage_px).hit_test_merge_target(items, active_id, pointer_px)
 }
 
 fn remove_tabs_from_group(
@@ -1495,7 +1451,7 @@ fn remove_tabs_from_group(
 ) -> Option<CanvasItem> {
     let remaining: Vec<String> = tab_ids
         .iter()
-        .filter(|tab_id| !remove_ids.contains(tab_id))
+        .filter(|t| !remove_ids.contains(t))
         .cloned()
         .collect();
     match remaining.len() {
@@ -1505,25 +1461,21 @@ fn remove_tabs_from_group(
             tab_id: remaining[0].clone(),
             rect,
         }),
-        _ => {
-            let next_active = if remaining.iter().any(|tab| tab == active_tab_id) {
+        _ => Some(CanvasItem::Group {
+            id: id.to_owned(),
+            active_tab_id: if remaining.iter().any(|t| t == active_tab_id) {
                 active_tab_id.to_owned()
             } else {
                 remaining[0].clone()
-            };
-            Some(CanvasItem::Group {
-                id: id.to_owned(),
-                tab_ids: remaining,
-                active_tab_id: next_active,
-                rect,
-            })
-        }
+            },
+            tab_ids: remaining,
+            rect,
+        }),
     }
 }
 
-/// Merges `source_tab_ids` into `target_item_id`, expanding the target and dodging neighbors if
-/// the resulting `Group` header / member minimum size exceeds the target's current span.
-pub fn merge_into_item<F>(
+/// Merges `source_tab_ids` into `target_item_id`, expanding the target and dodging neighbors if needed.
+pub fn merge_into_item<F: Fn(&str, (u16, u16)) -> (i32, i32)>(
     rest_items: &[CanvasItem],
     tabs: &BTreeMap<String, TabRecord>,
     source_tab_ids: &[String],
@@ -1531,30 +1483,23 @@ pub fn merge_into_item<F>(
     resize_mode: CanvasResizeMode,
     live_stage_px: CanvasSizePx,
     min_size_fn: F,
-) -> Option<Vec<CanvasItem>>
-where
-    F: Fn(&str, (u16, u16)) -> (i32, i32),
-{
+) -> Option<Vec<CanvasItem>> {
     if source_tab_ids.is_empty() || source_tab_ids.iter().any(String::is_empty) {
         return None;
     }
     let target_item = rest_items.iter().find(|item| item.id() == target_item_id)?;
-    if source_tab_ids
-        .iter()
-        .any(|tab_id| target_item.contains_tab(tab_id))
-    {
+    if source_tab_ids.iter().any(|t| target_item.contains_tab(t)) {
         return None;
     }
 
     let (max_cols, max_rows) = bounds_for_mode(resize_mode);
-    let mut updated_items: Vec<CanvasItem> = Vec::with_capacity(rest_items.len());
-
+    let mut updated_items = Vec::with_capacity(rest_items.len());
     for item in rest_items {
         if item.id() == target_item_id {
             let mut combined = item.tab_ids().to_vec();
-            for tab_id in source_tab_ids {
-                if !combined.contains(tab_id) {
-                    combined.push(tab_id.clone());
+            for t in source_tab_ids {
+                if !combined.contains(t) {
+                    combined.push(t.clone());
                 }
             }
             if combined.len() < 2 {
@@ -1568,27 +1513,19 @@ where
             });
             continue;
         }
-
         match item {
-            CanvasItem::Block { id, tab_id, rect } => {
-                if !source_tab_ids.contains(tab_id) {
-                    updated_items.push(CanvasItem::Block {
-                        id: id.clone(),
-                        tab_id: tab_id.clone(),
-                        rect: *rect,
-                    });
-                }
-            }
+            CanvasItem::Block { tab_id, .. } if source_tab_ids.contains(tab_id) => {}
+            CanvasItem::Block { .. } => updated_items.push(item.clone()),
             CanvasItem::Group {
                 id,
                 tab_ids,
                 active_tab_id,
                 rect,
             } => {
-                if let Some(updated) =
+                if let Some(u) =
                     remove_tabs_from_group(id, tab_ids, active_tab_id, *rect, source_tab_ids)
                 {
-                    updated_items.push(updated);
+                    updated_items.push(u);
                 }
             }
         }
@@ -1596,40 +1533,31 @@ where
 
     let target_idx = updated_items
         .iter()
-        .position(|item| item.id() == target_item_id)?;
+        .position(|i| i.id() == target_item_id)?;
     let orig_rect = updated_items[target_idx].rect();
-    let (mut min_c, mut min_r) = min_span_for_item(
-        &updated_items[target_idx],
-        tabs,
-        orig_rect.span(),
-        live_stage_px,
-        &min_size_fn,
-    );
-    let mut req_c = orig_rect.col_span.max(min_c);
-    let mut req_r = orig_rect.row_span.max(min_r);
-    // Re-evaluate once if adaptive `min_size_fn` changes with the expanded span.
-    (min_c, min_r) = min_span_for_item(
-        &updated_items[target_idx],
-        tabs,
-        (req_c, req_r),
-        live_stage_px,
-        &min_size_fn,
-    );
-    req_c = req_c.max(min_c);
-    req_r = req_r.max(min_r);
-
+    let (mut req_c, mut req_r) = orig_rect.span();
+    for _ in 0..2 {
+        let (mc, mr) = min_span_for_item(
+            &updated_items[target_idx],
+            tabs,
+            (req_c, req_r),
+            live_stage_px,
+            &min_size_fn,
+        );
+        req_c = req_c.max(mc);
+        req_r = req_r.max(mr);
+    }
     if req_c > max_cols || req_r > max_rows {
         return None;
     }
 
-    let expanded_rect = GridRect::new(
+    let expanded = GridRect::new(
         orig_rect.col.min(max_cols - req_c),
         orig_rect.row.min(max_rows - req_r),
         req_c,
         req_r,
     );
-
-    if expanded_rect == orig_rect {
+    if expanded == orig_rect {
         return layout_fits(
             &updated_items,
             tabs,
@@ -1639,25 +1567,23 @@ where
         )
         .then_some(updated_items);
     }
-
-    solve_grid_dodge_ref(
+    solve_grid_dodge(
         &updated_items,
         tabs,
         target_item_id,
-        expanded_rect,
+        expanded,
         resize_mode,
         live_stage_px,
         &min_size_fn,
     )
 }
 
-/// Extracts `tab_id` from `group_id` into a new standalone `Block` (unwrapping a 2-tab `Group`
-/// back into a headerless `Block` for the survivor).
+/// Extracts `tab_id` from `group_id` into a new standalone `Block`.
 #[expect(
     clippy::too_many_arguments,
     reason = "public canvas solver signature keeps explicit parameters matching the rv-core spec"
 )]
-pub fn extract_from_group<F>(
+pub fn extract_from_group<F: Fn(&str, (u16, u16)) -> (i32, i32)>(
     items: &[CanvasItem],
     tabs: &BTreeMap<String, TabRecord>,
     group_id: &str,
@@ -1667,14 +1593,10 @@ pub fn extract_from_group<F>(
     resize_mode: CanvasResizeMode,
     live_stage_px: CanvasSizePx,
     min_size_fn: F,
-) -> Option<Vec<CanvasItem>>
-where
-    F: Fn(&str, (u16, u16)) -> (i32, i32),
-{
+) -> Option<Vec<CanvasItem>> {
     if new_item_id.is_empty() || items.iter().any(|item| item.id() == new_item_id) {
         return None;
     }
-
     let mut found = false;
     let mut base_items = Vec::with_capacity(items.len());
     for item in items {
@@ -1691,20 +1613,19 @@ where
         else {
             return None;
         };
-        if !tab_ids.iter().any(|candidate| candidate == tab_id) {
+        if !tab_ids.iter().any(|c| c == tab_id) {
             return None;
         }
         found = true;
-        let remove = [tab_id.to_owned()];
-        if let Some(updated) = remove_tabs_from_group(id, tab_ids, active_tab_id, *rect, &remove) {
-            base_items.push(updated);
+        if let Some(u) =
+            remove_tabs_from_group(id, tab_ids, active_tab_id, *rect, &[tab_id.to_owned()])
+        {
+            base_items.push(u);
         }
     }
-
     if !found {
         return None;
     }
-
     auto_place_block(
         &base_items,
         tabs,
@@ -1745,16 +1666,13 @@ struct PlacementContext<'a, F> {
     min_size_fn: &'a F,
 }
 
-fn place_in_free_region<F>(
+fn place_in_free_region<F: Fn(&str, (u16, u16)) -> (i32, i32)>(
     ctx: &PlacementContext<'_, F>,
     items: &[CanvasItem],
     new_item: &CanvasItem,
     start_w: u16,
     start_h: u16,
-) -> Option<Vec<CanvasItem>>
-where
-    F: Fn(&str, (u16, u16)) -> (i32, i32),
-{
+) -> Option<Vec<CanvasItem>> {
     let (max_cols, max_rows) = bounds_for_mode(ctx.resize_mode);
     for w in (1..=start_w).rev() {
         for h in (1..=start_h).rev() {
@@ -1788,7 +1706,7 @@ where
     None
 }
 
-fn try_carve_placement<F>(
+fn try_carve_placement<F: Fn(&str, (u16, u16)) -> (i32, i32)>(
     ctx: &PlacementContext<'_, F>,
     items: &[CanvasItem],
     host_idx: usize,
@@ -1796,24 +1714,17 @@ fn try_carve_placement<F>(
     preferred_rect: GridRect,
     span_wh: (u16, u16),
     new_item: &CanvasItem,
-) -> Option<Vec<CanvasItem>>
-where
-    F: Fn(&str, (u16, u16)) -> (i32, i32),
-{
+) -> Option<Vec<CanvasItem>> {
     let (max_cols, max_rows) = bounds_for_mode(ctx.resize_mode);
     let mut base = items.to_vec();
     *base[host_idx].rect_mut() = shrunk_host_rect;
-
     let rect = if preferred_rect.fits_in(max_cols, max_rows)
-        && base
-            .iter()
-            .all(|existing| !existing.rect().overlaps(preferred_rect))
+        && base.iter().all(|e| !e.rect().overlaps(preferred_rect))
     {
         preferred_rect
     } else {
         find_free_rect(&base, max_cols, max_rows, span_wh.0, span_wh.1)?
     };
-
     let mut placed = new_item.clone();
     *placed.rect_mut() = rect;
     base.push(placed);
@@ -1827,66 +1738,47 @@ where
     .then_some(base)
 }
 
-/// Places `new_item` (preserving `Block` or `Group` payload) into the first valid free region,
-/// or carves space from the item with the largest slack when the grid cannot fit it directly.
-fn place_or_carve_item<F>(
+fn place_or_carve_item<F: Fn(&str, (u16, u16)) -> (i32, i32)>(
     ctx: &PlacementContext<'_, F>,
     items: &[CanvasItem],
     new_item: &CanvasItem,
     preferred_span: (u16, u16),
-) -> Option<Vec<CanvasItem>>
-where
-    F: Fn(&str, (u16, u16)) -> (i32, i32),
-{
+) -> Option<Vec<CanvasItem>> {
     if new_item.id().is_empty() || items.iter().any(|item| item.id() == new_item.id()) {
         return None;
     }
-
     let (max_cols, max_rows) = bounds_for_mode(ctx.resize_mode);
-    let clamped_pref = (
+    let pref = (
         preferred_span.0.clamp(1, max_cols),
         preferred_span.1.clamp(1, max_rows),
     );
-    let (init_min_c, init_min_r) = min_span_for_item(
-        new_item,
-        ctx.tabs,
-        clamped_pref,
-        ctx.live_stage_px,
-        ctx.min_size_fn,
-    );
-    let start_w = clamped_pref.0.max(init_min_c).min(max_cols);
-    let start_h = clamped_pref.1.max(init_min_r).min(max_rows);
+    let (mc, mr) = min_span_for_item(new_item, ctx.tabs, pref, ctx.live_stage_px, ctx.min_size_fn);
+    let (start_w, start_h) = (pref.0.max(mc).min(max_cols), pref.1.max(mr).min(max_rows));
 
     if let Some(placed) = place_in_free_region(ctx, items, new_item, start_w, start_h) {
         return Some(placed);
     }
 
-    // Phase 2: carve space from existing items ordered by descending cell slack.
-    let mut ranked_items: Vec<(usize, u32, u16, u16)> = items
+    let mut ranked: Vec<(usize, u32, u16, u16)> = items
         .iter()
         .enumerate()
-        .map(|(idx, item)| {
-            let rect = item.rect();
-            let (min_c, min_r) = min_span_for_item(
-                item,
-                ctx.tabs,
-                rect.span(),
-                ctx.live_stage_px,
-                ctx.min_size_fn,
-            );
-            let area = u32::from(rect.col_span) * u32::from(rect.row_span);
-            let min_area = u32::from(min_c) * u32::from(min_r);
-            (idx, area.saturating_sub(min_area), min_c, min_r)
+        .filter_map(|(idx, item)| {
+            let r = item.rect();
+            let (mc, mr) =
+                min_span_for_item(item, ctx.tabs, r.span(), ctx.live_stage_px, ctx.min_size_fn);
+            let slack = (u32::from(r.col_span) * u32::from(r.row_span))
+                .saturating_sub(u32::from(mc) * u32::from(mr));
+            (slack > 0).then_some((idx, slack, mc, mr))
         })
-        .filter(|(_, slack, _, _)| *slack > 0)
         .collect();
-    ranked_items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
-    for (idx, _, host_min_c, host_min_r) in ranked_items {
-        let host_rect = items[idx].rect();
-        let max_carve_w = host_rect.col_span.saturating_sub(host_min_c);
-        let max_carve_h = host_rect.row_span.saturating_sub(host_min_r);
-
+    for (idx, _, host_mc, host_mr) in ranked {
+        let hr = items[idx].rect();
+        let (max_cw, max_ch) = (
+            hr.col_span.saturating_sub(host_mc),
+            hr.row_span.saturating_sub(host_mr),
+        );
         for w in (1..=start_w).rev() {
             for h in (1..=start_h).rev() {
                 let (mc, mr) = min_span_for_item(
@@ -1899,36 +1791,23 @@ where
                 if w < mc || h < mr {
                     continue;
                 }
-
-                // Try carving from host's right edge.
-                if max_carve_w >= 1 {
-                    let shrink_w = w.min(max_carve_w);
-                    let shrunk = GridRect::new(
-                        host_rect.col,
-                        host_rect.row,
-                        host_rect.col_span - shrink_w,
-                        host_rect.row_span,
-                    );
-                    let preferred =
-                        GridRect::new(host_rect.right() - shrink_w, host_rect.row, w, h);
-                    if let Some(next) =
-                        try_carve_placement(ctx, items, idx, shrunk, preferred, (w, h), new_item)
-                    {
-                        return Some(next);
-                    }
-                }
-
-                // Try carving from host's bottom edge.
-                if max_carve_h >= 1 {
-                    let shrink_h = h.min(max_carve_h);
-                    let shrunk = GridRect::new(
-                        host_rect.col,
-                        host_rect.row,
-                        host_rect.col_span,
-                        host_rect.row_span - shrink_h,
-                    );
-                    let preferred =
-                        GridRect::new(host_rect.col, host_rect.bottom() - shrink_h, w, h);
+                let carves = [
+                    (max_cw >= 1).then(|| {
+                        let sw = w.min(max_cw);
+                        (
+                            GridRect::new(hr.col, hr.row, hr.col_span - sw, hr.row_span),
+                            GridRect::new(hr.right() - sw, hr.row, w, h),
+                        )
+                    }),
+                    (max_ch >= 1).then(|| {
+                        let sh = h.min(max_ch);
+                        (
+                            GridRect::new(hr.col, hr.row, hr.col_span, hr.row_span - sh),
+                            GridRect::new(hr.col, hr.bottom() - sh, w, h),
+                        )
+                    }),
+                ];
+                for (shrunk, preferred) in carves.into_iter().flatten() {
                     if let Some(next) =
                         try_carve_placement(ctx, items, idx, shrunk, preferred, (w, h), new_item)
                     {
@@ -1938,13 +1817,11 @@ where
             }
         }
     }
-
     None
 }
 
-/// Auto-places a new `Block` onto the first free grid region, or carves space from the item
-/// with the largest slack when the stage is full.
-pub fn auto_place_block<F>(
+/// Auto-places a new `Block` onto the first free grid region, or carves space from the item with largest slack.
+pub fn auto_place_block<F: Fn(&str, (u16, u16)) -> (i32, i32)>(
     items: &[CanvasItem],
     tabs: &BTreeMap<String, TabRecord>,
     new_item_id: String,
@@ -1953,10 +1830,7 @@ pub fn auto_place_block<F>(
     resize_mode: CanvasResizeMode,
     live_stage_px: CanvasSizePx,
     min_size_fn: F,
-) -> Option<Vec<CanvasItem>>
-where
-    F: Fn(&str, (u16, u16)) -> (i32, i32),
-{
+) -> Option<Vec<CanvasItem>> {
     if new_item_id.is_empty() || tab_id.is_empty() {
         return None;
     }
@@ -1974,136 +1848,107 @@ where
     place_or_carve_item(&ctx, items, &new_item, preferred_span)
 }
 
-/// Compacts items placed across the larger `FixedScroll` space back into the `24 x 16`
-/// `FollowNoOverflow` grid with zero overlap.
-pub fn compact_to_follow_grid<F>(
+/// Compacts items placed across the larger `FixedScroll` space back into the `48 x 32` `FollowNoOverflow` grid.
+pub fn compact_to_follow_grid<F: Fn(&str, (u16, u16)) -> (i32, i32)>(
     items: &[CanvasItem],
     tabs: &BTreeMap<String, TabRecord>,
     live_stage_px: CanvasSizePx,
     min_size_fn: F,
-) -> Option<Vec<CanvasItem>>
-where
-    F: Fn(&str, (u16, u16)) -> (i32, i32),
-{
+) -> Option<Vec<CanvasItem>> {
     if items.is_empty() {
         return Some(Vec::new());
     }
-
-    if layout_fits(
-        items,
-        tabs,
-        CanvasResizeMode::FollowNoOverflow,
-        live_stage_px,
-        &min_size_fn,
-    ) {
+    let mode = CanvasResizeMode::FollowNoOverflow;
+    if layout_fits(items, tabs, mode, live_stage_px, &min_size_fn) {
         return Some(items.to_vec());
     }
 
     let max_right = items
         .iter()
-        .map(|item| item.rect().right())
+        .map(|i| i.rect().right())
         .max()
         .unwrap_or(GRID_COLS)
         .max(GRID_COLS);
     let max_bottom = items
         .iter()
-        .map(|item| item.rect().bottom())
+        .map(|i| i.rect().bottom())
         .max()
         .unwrap_or(GRID_ROWS)
         .max(GRID_ROWS);
-
-    let scale_x = f64::from(GRID_COLS) / f64::from(max_right);
-    let scale_y = f64::from(GRID_ROWS) / f64::from(max_bottom);
+    let (sx, sy) = (
+        f64::from(GRID_COLS) / f64::from(max_right),
+        f64::from(GRID_ROWS) / f64::from(max_bottom),
+    );
 
     let mut mapped: Vec<(usize, CanvasItem, GridRect)> = items
         .iter()
         .enumerate()
         .map(|(idx, item)| {
             let r = item.rect();
-            let raw_col = (f64::from(r.col) * scale_x).floor() as u16;
-            let raw_row = (f64::from(r.row) * scale_y).floor() as u16;
-            let raw_right = (f64::from(r.right()) * scale_x)
+            let raw_col = (f64::from(r.col) * sx).floor() as u16;
+            let raw_row = (f64::from(r.row) * sy).floor() as u16;
+            let raw_right = (f64::from(r.right()) * sx)
                 .round()
                 .max(f64::from(raw_col) + 1.0) as u16;
-            let raw_bottom = (f64::from(r.bottom()) * scale_y)
+            let raw_bottom = (f64::from(r.bottom()) * sy)
                 .round()
                 .max(f64::from(raw_row) + 1.0) as u16;
-            let mut span_w = raw_right.saturating_sub(raw_col).clamp(1, GRID_COLS);
-            let mut span_h = raw_bottom.saturating_sub(raw_row).clamp(1, GRID_ROWS);
-            let (min_c, min_r) =
-                min_span_for_item(item, tabs, (span_w, span_h), live_stage_px, &min_size_fn);
-            if min_c > GRID_COLS || min_r > GRID_ROWS {
+            let mut sw = raw_right.saturating_sub(raw_col).clamp(1, GRID_COLS);
+            let mut sh = raw_bottom.saturating_sub(raw_row).clamp(1, GRID_ROWS);
+            let (mc, mr) = min_span_for_item(item, tabs, (sw, sh), live_stage_px, &min_size_fn);
+            if mc > GRID_COLS || mr > GRID_ROWS {
                 return (idx, item.clone(), r);
             }
-            span_w = span_w.max(min_c).min(GRID_COLS);
-            span_h = span_h.max(min_r).min(GRID_ROWS);
-            let col = raw_col.min(GRID_COLS - span_w);
-            let row = raw_row.min(GRID_ROWS - span_h);
-            let cand_rect = GridRect::new(col, row, span_w, span_h);
+            sw = sw.max(mc).min(GRID_COLS);
+            sh = sh.max(mr).min(GRID_ROWS);
+            let cand = GridRect::new(
+                raw_col.min(GRID_COLS - sw),
+                raw_row.min(GRID_ROWS - sh),
+                sw,
+                sh,
+            );
             let mut updated = item.clone();
-            *updated.rect_mut() = cand_rect;
-            (idx, updated, cand_rect)
+            *updated.rect_mut() = cand;
+            (idx, updated, cand)
         })
         .collect();
 
-    // Check if proportional mapping already produces a clean layout.
     let direct: Vec<CanvasItem> = mapped.iter().map(|(_, item, _)| item.clone()).collect();
-    if layout_fits(
-        &direct,
-        tabs,
-        CanvasResizeMode::FollowNoOverflow,
-        live_stage_px,
-        &min_size_fn,
-    ) {
+    if layout_fits(&direct, tabs, mode, live_stage_px, &min_size_fn) {
         return Some(direct);
     }
 
     let placement_ctx = PlacementContext {
         tabs,
-        resize_mode: CanvasResizeMode::FollowNoOverflow,
+        resize_mode: mode,
         live_stage_px,
         min_size_fn: &min_size_fn,
     };
-
-    // Otherwise settle sequentially: keep each scaled rect if free, or dodge/carve while preserving Groups.
     let mut settled: Vec<(usize, CanvasItem)> = Vec::with_capacity(mapped.len());
     for (idx, mut item, desired) in mapped.drain(..) {
-        let current_items: Vec<CanvasItem> = settled.iter().map(|(_, it)| it.clone()).collect();
+        let current: Vec<CanvasItem> = settled.iter().map(|(_, it)| it.clone()).collect();
         if desired.fits_in(GRID_COLS, GRID_ROWS)
-            && current_items
-                .iter()
-                .all(|existing| !existing.rect().overlaps(desired))
+            && current.iter().all(|e| !e.rect().overlaps(desired))
         {
             *item.rect_mut() = desired;
             settled.push((idx, item));
             continue;
         }
-
-        // Try dodging existing settled items in FollowNoOverflow.
-        let mut with_candidate = current_items.clone();
+        let mut with_cand = current.clone();
         *item.rect_mut() = desired;
-        with_candidate.push(item.clone());
-        if let Some(dodged) = solve_grid_dodge_ref(
-            &with_candidate,
+        with_cand.push(item.clone());
+        let next = solve_grid_dodge(
+            &with_cand,
             tabs,
             item.id(),
             desired,
-            CanvasResizeMode::FollowNoOverflow,
+            mode,
             live_stage_px,
             &min_size_fn,
-        ) && let Some(placed_last) = dodged.last().cloned()
-        {
-            for (slot, next_item) in settled.iter_mut().zip(dodged.iter()) {
-                slot.1 = next_item.clone();
-            }
-            settled.push((idx, placed_last));
-            continue;
-        }
-
-        // Fall back to shared free-region placement or slack carving preserving `item` (`Block` or `Group`).
-        let placed = place_or_carve_item(&placement_ctx, &current_items, &item, desired.span())?;
-        let placed_last = placed.last()?.clone();
-        for (slot, next_item) in settled.iter_mut().zip(placed.iter()) {
+        )
+        .or_else(|| place_or_carve_item(&placement_ctx, &current, &item, desired.span()))?;
+        let placed_last = next.last()?.clone();
+        for (slot, next_item) in settled.iter_mut().zip(next.iter()) {
             slot.1 = next_item.clone();
         }
         settled.push((idx, placed_last));
@@ -2111,12 +1956,5 @@ where
 
     settled.sort_by_key(|(idx, _)| *idx);
     let result: Vec<CanvasItem> = settled.into_iter().map(|(_, item)| item).collect();
-    layout_fits(
-        &result,
-        tabs,
-        CanvasResizeMode::FollowNoOverflow,
-        live_stage_px,
-        &min_size_fn,
-    )
-    .then_some(result)
+    layout_fits(&result, tabs, mode, live_stage_px, &min_size_fn).then_some(result)
 }

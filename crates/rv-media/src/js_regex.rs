@@ -72,83 +72,86 @@ pub(crate) fn canonicalize(unit: u16) -> u16 {
 
 // Unicode 17/18 additions to the locked regex crate's Unicode 16 identifier tables.
 // Verified against Node v26.13.1 / ICU 79.1 for every code point.
+const EXTRA_ID_START: &[(u32, u32)] = &[
+    (0x558, 0x558),
+    (0x58b, 0x58c),
+    (0x88f, 0x88f),
+    (0xc5c, 0xc5c),
+    (0xcdc, 0xcdc),
+    (0x208f, 0x208f),
+    (0x209d, 0x209f),
+    (0xa7ce, 0xa7cf),
+    (0xa7d2, 0xa7d2),
+    (0xa7d4, 0xa7d4),
+    (0xa7dd, 0xa7dd),
+    (0xa7e2, 0xa7e2),
+    (0xa7f1, 0xa7f1),
+    (0xab6c, 0xab6d),
+    (0x107bb, 0x107bf),
+    (0x10940, 0x10959),
+    (0x10ec5, 0x10ec7),
+    (0x10ed9, 0x10eee),
+    (0x11b0a, 0x11b0a),
+    (0x11db0, 0x11ddb),
+    (0x11df1, 0x11df1),
+    (0x1246f, 0x1246f),
+    (0x12475, 0x1247f),
+    (0x12550, 0x12686),
+    (0x16ea0, 0x16eb8),
+    (0x16ebb, 0x16ed3),
+    (0x16ff2, 0x16ff6),
+    (0x187f8, 0x187ff),
+    (0x18cd6, 0x18cda),
+    (0x18d09, 0x18d20),
+    (0x18d80, 0x18df2),
+    (0x18e00, 0x19191),
+    (0x191a0, 0x191d2),
+    (0x1b123, 0x1b128),
+    (0x1b168, 0x1b168),
+    (0x1d6a6, 0x1d6a6),
+    (0x1df1f, 0x1df24),
+    (0x1df2b, 0x1df81),
+    (0x1df90, 0x1df96),
+    (0x1dfcd, 0x1dfff),
+    (0x1e6c0, 0x1e6de),
+    (0x1e6e0, 0x1e6e2),
+    (0x1e6e4, 0x1e6e5),
+    (0x1e6e7, 0x1e6ed),
+    (0x1e6f0, 0x1e6f4),
+    (0x1e6fe, 0x1e6ff),
+    (0x2b73a, 0x2b73f),
+    (0x2b81e, 0x2b81e),
+    (0x2cea2, 0x2cead),
+    (0x323b0, 0x33479),
+    (0x3d000, 0x3fc3f),
+];
+const EXTRA_ID_CONT: &[(u32, u32)] = &[
+    (0x5c8, 0x5c9),
+    (0xb53, 0xb54),
+    (0x1acf, 0x1af0),
+    (0x10ecb, 0x10ecf),
+    (0x10ef0, 0x10efb),
+    (0x11b60, 0x11b67),
+    (0x11de0, 0x11de9),
+    (0x11df0, 0x11df0),
+    (0x1d127, 0x1d128),
+    (0x1d250, 0x1d252),
+    (0x1d25b, 0x1d25c),
+    (0x1d25f, 0x1d25f),
+    (0x1d280, 0x1d281),
+    (0x1e6e3, 0x1e6e3),
+    (0x1e6e6, 0x1e6e6),
+    (0x1e6ee, 0x1e6ef),
+    (0x1e6f5, 0x1e6f5),
+];
+
 pub(crate) fn identifier_character(ch: char, first: bool) -> bool {
-    let additional_start = matches!(ch,
-            '\u{558}'
-            | '\u{58b}'..='\u{58c}'
-            | '\u{88f}'
-            | '\u{c5c}'
-            | '\u{cdc}'
-            | '\u{208f}'
-            | '\u{209d}'..='\u{209f}'
-            | '\u{a7ce}'..='\u{a7cf}'
-            | '\u{a7d2}'
-            | '\u{a7d4}'
-            | '\u{a7dd}'
-            | '\u{a7e2}'
-            | '\u{a7f1}'
-            | '\u{ab6c}'..='\u{ab6d}'
-            | '\u{107bb}'..='\u{107bf}'
-            | '\u{10940}'..='\u{10959}'
-            | '\u{10ec5}'..='\u{10ec7}'
-            | '\u{10ed9}'..='\u{10eee}'
-            | '\u{11b0a}'
-            | '\u{11db0}'..='\u{11ddb}'
-            | '\u{11df1}'
-            | '\u{1246f}'
-            | '\u{12475}'..='\u{1247f}'
-            | '\u{12550}'..='\u{12686}'
-            | '\u{16ea0}'..='\u{16eb8}'
-            | '\u{16ebb}'..='\u{16ed3}'
-            | '\u{16ff2}'..='\u{16ff6}'
-            | '\u{187f8}'..='\u{187ff}'
-            | '\u{18cd6}'..='\u{18cda}'
-            | '\u{18d09}'..='\u{18d20}'
-            | '\u{18d80}'..='\u{18df2}'
-            | '\u{18e00}'..='\u{19191}'
-            | '\u{191a0}'..='\u{191d2}'
-            | '\u{1b123}'..='\u{1b128}'
-            | '\u{1b168}'
-            | '\u{1d6a6}'
-            | '\u{1df1f}'..='\u{1df24}'
-            | '\u{1df2b}'..='\u{1df81}'
-            | '\u{1df90}'..='\u{1df96}'
-            | '\u{1dfcd}'..='\u{1dfff}'
-            | '\u{1e6c0}'..='\u{1e6de}'
-            | '\u{1e6e0}'..='\u{1e6e2}'
-            | '\u{1e6e4}'..='\u{1e6e5}'
-            | '\u{1e6e7}'..='\u{1e6ed}'
-            | '\u{1e6f0}'..='\u{1e6f4}'
-            | '\u{1e6fe}'..='\u{1e6ff}'
-            | '\u{2b73a}'..='\u{2b73f}'
-            | '\u{2b81e}'
-            | '\u{2cea2}'..='\u{2cead}'
-            | '\u{323b0}'..='\u{33479}'
-            | '\u{3d000}'..='\u{3fc3f}');
-    let additional_continue = !first
-        && matches!(ch,
-            '\u{5c8}'..='\u{5c9}'
-            | '\u{b53}'..='\u{b54}'
-            | '\u{1acf}'..='\u{1af0}'
-            | '\u{10ecb}'..='\u{10ecf}'
-            | '\u{10ef0}'..='\u{10efb}'
-            | '\u{11b60}'..='\u{11b67}'
-            | '\u{11de0}'..='\u{11de9}'
-            | '\u{11df0}'
-            | '\u{1d127}'..='\u{1d128}'
-            | '\u{1d250}'..='\u{1d252}'
-            | '\u{1d25b}'..='\u{1d25c}'
-            | '\u{1d25f}'
-            | '\u{1d280}'..='\u{1d281}'
-            | '\u{1e6e3}'
-            | '\u{1e6e6}'
-            | '\u{1e6ee}'..='\u{1e6ef}'
-            | '\u{1e6f5}');
+    let cp = u32::from(ch);
+    let in_ranges = |rs: &[(u32, u32)]| rs.iter().any(|&(lo, hi)| (lo..=hi).contains(&cp));
     if ch == '$'
         || ch == '_'
-        || additional_start
-        || additional_continue
-        || !first && matches!(ch, '\u{200c}' | '\u{200d}')
+        || in_ranges(EXTRA_ID_START)
+        || (!first && (matches!(ch, '\u{200c}' | '\u{200d}') || in_ranges(EXTRA_ID_CONT)))
     {
         return true;
     }
@@ -589,22 +592,9 @@ impl Parser {
                 },
             ),
             ClassAtom::Set(kind) => {
-                for unit in 0..=u16::MAX {
-                    let found = match kind | 0x20 {
-                        0x64 => (0x30..=0x39).contains(&unit),
-                        0x77 => word(unit),
-                        _ => space(unit),
-                    };
-                    if found == (kind & 0x20 != 0) {
-                        set_bit(
-                            bits,
-                            if ignore_case {
-                                canonicalize(unit)
-                            } else {
-                                unit
-                            },
-                        );
-                    }
+                let table = builtin_class_bits(kind);
+                for (dst, &src) in bits.iter_mut().zip(table.iter()) {
+                    *dst |= src;
                 }
             }
         }
@@ -665,25 +655,343 @@ fn hex(unit: u16) -> Option<u16> {
     }
 }
 
+fn builtin_class_bits(kind: u16) -> &'static [u64; 1024] {
+    fn build(kind: u16) -> Box<[u64; 1024]> {
+        let mut bits = Box::new([0u64; 1024]);
+        let want = kind & 0x20 != 0;
+        let base = kind | 0x20;
+        for unit in 0..=u16::MAX {
+            let found = match base {
+                0x64 => (0x30..=0x39).contains(&unit),
+                0x77 => word(unit),
+                _ => space(unit),
+            };
+            if found == want {
+                set_bit(&mut bits, unit);
+            }
+        }
+        bits
+    }
+    static DIGITS: LazyLock<Box<[u64; 1024]>> = LazyLock::new(|| build(0x64));
+    static NON_DIGITS: LazyLock<Box<[u64; 1024]>> = LazyLock::new(|| build(0x44));
+    static WORDS: LazyLock<Box<[u64; 1024]>> = LazyLock::new(|| build(0x77));
+    static NON_WORDS: LazyLock<Box<[u64; 1024]>> = LazyLock::new(|| build(0x57));
+    static SPACES: LazyLock<Box<[u64; 1024]>> = LazyLock::new(|| build(0x73));
+    static NON_SPACES: LazyLock<Box<[u64; 1024]>> = LazyLock::new(|| build(0x53));
+    match kind {
+        0x64 => &DIGITS,
+        0x44 => &NON_DIGITS,
+        0x77 => &WORDS,
+        0x57 => &NON_WORDS,
+        0x73 => &SPACES,
+        _ => &NON_SPACES,
+    }
+}
+
+enum FastPlan {
+    /// Non-empty case-sensitive literal (valid UTF-8, no surrogates).
+    LiteralUtf8(String),
+    /// Non-empty ASCII case-insensitive literal (ECMAScript non-u canonicalization never folds
+    /// non-ASCII into ASCII, so direct byte scanning is exact on all UTF-8 inputs).
+    LiteralAsciiCi {
+        lower: Vec<u8>,
+        first_lo: u8,
+        first_hi: u8,
+    },
+    /// Compiled Rust `regex::Regex` whose behavior matches ECMAScript bit-for-bit on pure ASCII
+    /// inputs (and when `!has_multiline_cr_risk || !value.contains('\r')`).
+    NativeAscii {
+        re: regex::Regex,
+        has_multiline_cr_risk: bool,
+    },
+    None,
+}
+
+fn extract_literal_plan(expr: &Expr) -> Option<FastPlan> {
+    let mut units = Vec::new();
+    let mut ignore_case: Option<bool> = None;
+    fn collect(expr: &Expr, units: &mut Vec<u16>, ic: &mut Option<bool>) -> bool {
+        match expr {
+            Expr::Unit(u, case_i) => {
+                if let Some(prev) = *ic {
+                    if prev != *case_i {
+                        return false;
+                    }
+                } else {
+                    *ic = Some(*case_i);
+                }
+                units.push(*u);
+                true
+            }
+            Expr::Sequence(seq) => seq.iter().all(|e| collect(e, units, ic)),
+            _ => false,
+        }
+    }
+    if !collect(expr, &mut units, &mut ignore_case) || units.is_empty() {
+        return None;
+    }
+    let ic = ignore_case.unwrap_or(false);
+    if !ic {
+        let needle = String::from_utf16(&units).ok()?;
+        Some(FastPlan::LiteralUtf8(needle))
+    } else if units.iter().all(|&u| u < 128) {
+        let lower: Vec<u8> = units
+            .iter()
+            .map(|&u| (u as u8).to_ascii_lowercase())
+            .collect();
+        let first_lo = lower[0];
+        let first_hi = first_lo.to_ascii_uppercase();
+        Some(FastPlan::LiteralAsciiCi {
+            lower,
+            first_lo,
+            first_hi,
+        })
+    } else {
+        None
+    }
+}
+
+fn is_strictly_nonempty_flat(expr: &Expr) -> bool {
+    match expr {
+        Expr::Unit(..) | Expr::Class(..) | Expr::Dot(..) => true,
+        Expr::Sequence(seq) => {
+            seq.iter()
+                .all(|e| !matches!(e, Expr::Repeat { .. } | Expr::Capture(..)))
+                && seq.iter().any(is_strictly_nonempty_flat)
+        }
+        Expr::Alternative(alts) => !alts.is_empty() && alts.iter().all(is_strictly_nonempty_flat),
+        _ => false,
+    }
+}
+
+fn push_ascii_byte_escaped(out: &mut String, byte: u8) {
+    use std::fmt::Write as _;
+    let _ = write!(out, "\\x{byte:02x}");
+}
+
+fn translate_expr_to_ascii_regex(
+    expr: &Expr,
+    out: &mut String,
+    has_multiline_cr_risk: &mut bool,
+    in_repeat: bool,
+) -> bool {
+    use std::fmt::Write as _;
+    match expr {
+        Expr::Sequence(seq) => {
+            for item in seq {
+                if !translate_expr_to_ascii_regex(item, out, has_multiline_cr_risk, in_repeat) {
+                    return false;
+                }
+            }
+            true
+        }
+        Expr::Alternative(alts) => {
+            if alts.is_empty() {
+                return false;
+            }
+            out.push_str("(?:");
+            for (idx, alt) in alts.iter().enumerate() {
+                if idx > 0 {
+                    out.push('|');
+                }
+                if !translate_expr_to_ascii_regex(alt, out, has_multiline_cr_risk, in_repeat) {
+                    return false;
+                }
+            }
+            out.push(')');
+            true
+        }
+        Expr::Unit(unit, ignore_case) => {
+            if *unit >= 128 {
+                // Impossible to match in an ASCII-only haystack (valid UTF-8 under `(?-u)`).
+                out.push_str("(?-u:\\b\\B)");
+                return true;
+            }
+            let b = *unit as u8;
+            if *ignore_case && b.is_ascii_alphabetic() {
+                out.push('[');
+                out.push(b.to_ascii_lowercase() as char);
+                out.push(b.to_ascii_uppercase() as char);
+                out.push(']');
+            } else {
+                push_ascii_byte_escaped(out, b);
+            }
+            true
+        }
+        Expr::Class(bits, invert, ignore_case) => {
+            let mut matched = [false; 128];
+            let mut any = false;
+            for b in 0u8..128 {
+                let key = if *ignore_case {
+                    canonicalize(u16::from(b))
+                } else {
+                    u16::from(b)
+                };
+                let hit = has_bit(bits, key) != *invert;
+                matched[usize::from(b)] = hit;
+                any |= hit;
+            }
+            if !any {
+                out.push_str("(?-u:\\b\\B)");
+                return true;
+            }
+            out.push('[');
+            let mut b = 0usize;
+            while b < 128 {
+                if !matched[b] {
+                    b += 1;
+                    continue;
+                }
+                let start = b;
+                while b + 1 < 128 && matched[b + 1] {
+                    b += 1;
+                }
+                push_ascii_byte_escaped(out, start as u8);
+                if b > start {
+                    out.push('-');
+                    push_ascii_byte_escaped(out, b as u8);
+                }
+                b += 1;
+            }
+            out.push(']');
+            true
+        }
+        Expr::Dot(dot_all) => {
+            if *dot_all {
+                out.push_str("[\\x00-\\x7f]");
+            } else {
+                // Explicit ASCII positive class so `unicode(false)` accepts UTF-8 `regex::Regex`.
+                out.push_str("[\\x00-\\x09\\x0b\\x0c\\x0e-\\x7f]");
+            }
+            true
+        }
+        Expr::Start(multiline) => {
+            if *multiline {
+                *has_multiline_cr_risk = true;
+                out.push_str("(?m:^)");
+            } else {
+                out.push_str("\\A");
+            }
+            true
+        }
+        Expr::End(multiline) => {
+            if *multiline {
+                *has_multiline_cr_risk = true;
+                out.push_str("(?m:$)");
+            } else {
+                out.push_str("\\z");
+            }
+            true
+        }
+        Expr::Boundary(positive) => {
+            out.push_str(if *positive { "(?-u:\\b)" } else { "(?-u:\\B)" });
+            true
+        }
+        Expr::Capture(_, inner) => {
+            if in_repeat {
+                return false;
+            }
+            out.push('(');
+            if !translate_expr_to_ascii_regex(inner, out, has_multiline_cr_risk, in_repeat) {
+                return false;
+            }
+            out.push(')');
+            true
+        }
+        Expr::Repeat {
+            atom,
+            min,
+            max,
+            lazy,
+            captures,
+        } => {
+            // Keep nested repeats and capture-clearing repeats in the step-budgeted VM.
+            if in_repeat || !captures.is_empty() || !is_strictly_nonempty_flat(atom) {
+                return false;
+            }
+            if *min > 100 || (*max != usize::MAX && *max > 100) {
+                return false;
+            }
+            out.push_str("(?:");
+            if !translate_expr_to_ascii_regex(atom, out, has_multiline_cr_risk, true) {
+                return false;
+            }
+            out.push(')');
+            match (*min, *max) {
+                (0, usize::MAX) => out.push('*'),
+                (1, usize::MAX) => out.push('+'),
+                (0, 1) => out.push('?'),
+                (lo, usize::MAX) => {
+                    let _ = write!(out, "{{{lo},}}");
+                }
+                (lo, hi) if lo == hi => {
+                    let _ = write!(out, "{{{lo}}}");
+                }
+                (lo, hi) => {
+                    let _ = write!(out, "{{{lo},{hi}}}");
+                }
+            }
+            if *lazy {
+                out.push('?');
+            }
+            true
+        }
+        Expr::Backref(..) | Expr::NamedBackref(..) | Expr::Look(..) => false,
+    }
+}
+
+fn build_fast_plan(expr: &Expr) -> FastPlan {
+    if let Some(lit) = extract_literal_plan(expr) {
+        return lit;
+    }
+    let mut src = String::from("(?-u)");
+    let mut has_multiline_cr_risk = false;
+    if translate_expr_to_ascii_regex(expr, &mut src, &mut has_multiline_cr_risk, false)
+        && let Ok(re) = regex::RegexBuilder::new(&src).unicode(false).build()
+    {
+        return FastPlan::NativeAscii {
+            re,
+            has_multiline_cr_risk,
+        };
+    }
+    FastPlan::None
+}
+
+fn is_always_start_anchored(expr: &Expr) -> bool {
+    match expr {
+        Expr::Start(false) => true,
+        Expr::Sequence(seq) => seq.first().is_some_and(is_always_start_anchored),
+        Expr::Capture(_, inner) => is_always_start_anchored(inner),
+        Expr::Alternative(alts) => !alts.is_empty() && alts.iter().all(is_always_start_anchored),
+        _ => false,
+    }
+}
+
 pub(crate) struct Regex {
     expr: Expr,
     captures: usize,
     names: BTreeMap<String, Vec<usize>>,
+    fast: FastPlan,
+    anchored_start: bool,
 }
 
 impl Regex {
     pub(crate) fn new(pattern: &str, regex: bool, case_sensitive: bool) -> Result<Self, String> {
         let source = pattern.encode_utf16().collect::<Vec<_>>();
         if !regex {
+            let expr = Expr::Sequence(
+                source
+                    .into_iter()
+                    .map(|unit| Expr::Unit(unit, !case_sensitive))
+                    .collect(),
+            );
+            let fast = build_fast_plan(&expr);
             return Ok(Self {
-                expr: Expr::Sequence(
-                    source
-                        .into_iter()
-                        .map(|unit| Expr::Unit(unit, !case_sensitive))
-                        .collect(),
-                ),
+                expr,
                 captures: 0,
                 names: BTreeMap::new(),
+                fast,
+                anchored_start: false,
             });
         }
         // First pass counts forward numeric references and enables named-reference grammar.
@@ -734,10 +1042,14 @@ impl Regex {
         {
             return Err(parser.error("unknown named capture reference"));
         }
+        let fast = build_fast_plan(&expr);
+        let anchored_start = is_always_start_anchored(&expr);
         Ok(Self {
             expr,
             captures: parser.captures,
             names: parser.names,
+            fast,
+            anchored_start,
         })
     }
 
@@ -755,28 +1067,286 @@ impl Regex {
         replacement: &str,
         budget: &mut Budget,
     ) -> Result<String, String> {
+        if budget.can_use_fast_path() {
+            match &self.fast {
+                FastPlan::LiteralUtf8(needle) => {
+                    return self.replace_literal_utf8(value, needle, replacement, budget);
+                }
+                FastPlan::LiteralAsciiCi {
+                    lower,
+                    first_lo,
+                    first_hi,
+                } => {
+                    return self.replace_literal_ascii_ci(
+                        value,
+                        lower,
+                        *first_lo,
+                        *first_hi,
+                        replacement,
+                        budget,
+                    );
+                }
+                FastPlan::NativeAscii {
+                    re,
+                    has_multiline_cr_risk,
+                } if value.is_ascii()
+                    && (!*has_multiline_cr_risk || !value.as_bytes().contains(&b'\r')) =>
+                {
+                    return self.replace_native_ascii(value, re, replacement, budget);
+                }
+                _ => {}
+            }
+        }
         let input = value.encode_utf16().collect::<Vec<_>>();
         let replacement = replacement.encode_utf16().collect::<Vec<_>>();
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(input.len());
         let mut next = 0;
         let mut copied = 0;
-        while next <= input.len() {
-            let state = MatchState {
-                pos: next,
-                captures: vec![None; self.captures + 1],
-            };
-            if let Some(mut matched) = self.run(&input, &self.expr, state, false, budget)? {
+        let max_start = if self.anchored_start { 0 } else { input.len() };
+        let mut tasks = Vec::with_capacity(16);
+        let mut choices = Vec::new();
+        let mut state = MatchState {
+            pos: 0,
+            captures: vec![None; self.captures + 1],
+        };
+        while next <= max_start {
+            state.pos = next;
+            state.captures.fill(None);
+            if self.run_with_scratch(
+                &input,
+                &self.expr,
+                &mut state,
+                false,
+                budget,
+                &mut tasks,
+                &mut choices,
+            )? {
                 append_output(&mut out, &input[copied..next])?;
-                matched.captures[0] = Some((next, matched.pos));
-                self.substitute(&mut out, &input, &replacement, &matched)?;
-                copied = matched.pos;
-                next = matched.pos + usize::from(matched.pos == next);
+                state.captures[0] = Some((next, state.pos));
+                self.substitute(&mut out, &input, &replacement, &state)?;
+                copied = state.pos;
+                next = state.pos + usize::from(state.pos == next);
             } else {
                 next += 1;
             }
         }
         append_output(&mut out, &input[copied..])?;
         Ok(String::from_utf16_lossy(&out))
+    }
+
+    fn replace_fast_utf8(
+        &self,
+        value: &str,
+        replacement: &str,
+        budget: &mut Budget,
+        anchored: bool,
+        mut find_next: impl FnMut(usize) -> Option<(usize, usize)>,
+        get_cap: impl Fn(usize) -> Option<(usize, usize)>,
+    ) -> Result<String, String> {
+        budget.charge_fast(value.len())?;
+        let Some(mut span) = find_next(0) else {
+            return Ok(value.to_owned());
+        };
+        let has_dollar = replacement.contains('$');
+        let mut out = String::with_capacity(value.len());
+        let mut out_utf16 = None;
+        let mut copied = 0usize;
+        loop {
+            let (start, end) = span;
+            append_utf8(&mut out, &mut out_utf16, &value[copied..start])?;
+            if has_dollar {
+                self.substitute_utf8(
+                    &mut out,
+                    &mut out_utf16,
+                    value,
+                    replacement,
+                    (start, end),
+                    &get_cap,
+                )?;
+            } else {
+                append_utf8(&mut out, &mut out_utf16, replacement)?;
+            }
+            copied = end;
+            if anchored {
+                break;
+            }
+            let next = end + usize::from(end == start);
+            if next > value.len() {
+                break;
+            }
+            budget.step()?;
+            let Some(matched) = find_next(next) else {
+                break;
+            };
+            span = matched;
+        }
+        append_utf8(&mut out, &mut out_utf16, &value[copied..])?;
+        Ok(out)
+    }
+
+    fn replace_literal_utf8(
+        &self,
+        value: &str,
+        needle: &str,
+        replacement: &str,
+        budget: &mut Budget,
+    ) -> Result<String, String> {
+        let (bytes, nb) = (value.as_bytes(), needle.as_bytes());
+        let nlen = nb.len();
+        if bytes.len() < nlen {
+            budget.charge_fast(value.len())?;
+            return Ok(value.to_owned());
+        }
+        let (first, last_off, last) = (nb[0], nlen - 1, nb[nlen - 1]);
+        self.replace_fast_utf8(
+            value,
+            replacement,
+            budget,
+            false,
+            |mut i| {
+                let limit = bytes.len() - nlen;
+                while i <= limit {
+                    if bytes[i] == first && bytes[i + last_off] == last && &bytes[i..i + nlen] == nb
+                    {
+                        return Some((i, i + nlen));
+                    }
+                    i += 1;
+                }
+                None
+            },
+            |_| None,
+        )
+    }
+
+    fn replace_literal_ascii_ci(
+        &self,
+        value: &str,
+        lower: &[u8],
+        first_lo: u8,
+        first_hi: u8,
+        replacement: &str,
+        budget: &mut Budget,
+    ) -> Result<String, String> {
+        let (bytes, nlen) = (value.as_bytes(), lower.len());
+        if bytes.len() < nlen {
+            budget.charge_fast(value.len())?;
+            return Ok(value.to_owned());
+        }
+        let (last_off, last_lo) = (nlen - 1, lower[nlen - 1]);
+        let last_hi = last_lo.to_ascii_uppercase();
+        self.replace_fast_utf8(
+            value,
+            replacement,
+            budget,
+            false,
+            |mut i| {
+                let limit = bytes.len() - nlen;
+                while i <= limit {
+                    let b = bytes[i];
+                    if (b == first_lo || b == first_hi)
+                        && (bytes[i + last_off] == last_lo || bytes[i + last_off] == last_hi)
+                        && bytes[i..i + nlen].eq_ignore_ascii_case(lower)
+                    {
+                        return Some((i, i + nlen));
+                    }
+                    i += 1;
+                }
+                None
+            },
+            |_| None,
+        )
+    }
+
+    fn replace_native_ascii(
+        &self,
+        value: &str,
+        re: &regex::Regex,
+        replacement: &str,
+        budget: &mut Budget,
+    ) -> Result<String, String> {
+        let need_captures = self.captures > 0 && replacement.contains('$');
+        let locs = std::cell::RefCell::new(need_captures.then(|| re.capture_locations()));
+        self.replace_fast_utf8(
+            value,
+            replacement,
+            budget,
+            self.anchored_start,
+            |at| {
+                let mut guard = locs.borrow_mut();
+                match guard.as_mut() {
+                    Some(l) => re.captures_read_at(l, value, at),
+                    None => re.find_at(value, at),
+                }
+                .map(|m| (m.start(), m.end()))
+            },
+            |idx| locs.borrow().as_ref().and_then(|l| l.get(idx)),
+        )
+    }
+
+    fn substitute_utf8(
+        &self,
+        out: &mut String,
+        out_utf16: &mut Option<usize>,
+        input: &str,
+        template: &str,
+        whole: (usize, usize),
+        get_cap: &impl Fn(usize) -> Option<(usize, usize)>,
+    ) -> Result<(), String> {
+        let (start, end) = whole;
+        let bytes = template.as_bytes();
+        let mut pos = 0usize;
+        while pos < bytes.len() {
+            if bytes[pos] == b'$'
+                && let Some(&next) = bytes.get(pos + 1)
+            {
+                let mut consumed = 2;
+                let range: Option<(usize, usize)> = match next {
+                    b'$' => {
+                        append_utf8(out, out_utf16, "$")?;
+                        Some((0, 0))
+                    }
+                    b'&' => Some((start, end)),
+                    b'`' => Some((0, start)),
+                    b'\'' => Some((end, input.len())),
+                    b'0'..=b'9' => {
+                        let first = usize::from(next - b'0');
+                        let index = match bytes.get(pos + 2).filter(|b| b.is_ascii_digit()) {
+                            Some(&d2)
+                                if (1..=self.captures)
+                                    .contains(&(first * 10 + usize::from(d2 - b'0'))) =>
+                            {
+                                consumed = 3;
+                                first * 10 + usize::from(d2 - b'0')
+                            }
+                            _ => first,
+                        };
+                        (1..=self.captures)
+                            .contains(&index)
+                            .then(|| get_cap(index).unwrap_or((0, 0)))
+                    }
+                    b'<' if !self.names.is_empty() => template[pos + 2..].find('>').map(|close| {
+                        consumed = close + 3;
+                        self.names
+                            .get(&template[pos + 2..pos + 2 + close])
+                            .and_then(|ids| ids.iter().find_map(|&i| get_cap(i)))
+                            .unwrap_or((0, 0))
+                    }),
+                    _ => None,
+                };
+                if let Some((s, e)) = range {
+                    append_utf8(out, out_utf16, &input[s..e])?;
+                    pos += consumed;
+                    continue;
+                }
+            }
+            let next_dollar = bytes[pos + 1..]
+                .iter()
+                .position(|&b| b == b'$')
+                .map_or(bytes.len(), |r| pos + 1 + r);
+            append_utf8(out, out_utf16, &template[pos..next_dollar])?;
+            pos = next_dollar;
+        }
+        Ok(())
     }
 
     fn substitute(
@@ -858,19 +1428,46 @@ impl Regex {
         &self,
         input: &[u16],
         expr: &Expr,
-        state: MatchState,
+        mut state: MatchState,
         backward: bool,
         budget: &mut Budget,
     ) -> Result<Option<MatchState>, String> {
-        let mut state = state;
-        let mut tasks = vec![Task::Match(expr, backward)];
+        let mut tasks = Vec::with_capacity(16);
         let mut choices = Vec::new();
+        if self.run_with_scratch(
+            input,
+            expr,
+            &mut state,
+            backward,
+            budget,
+            &mut tasks,
+            &mut choices,
+        )? {
+            Ok(Some(state))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn run_with_scratch<'a>(
+        &'a self,
+        input: &[u16],
+        expr: &'a Expr,
+        state: &mut MatchState,
+        backward: bool,
+        budget: &mut Budget,
+        tasks: &mut Vec<Task<'a>>,
+        choices: &mut Vec<(MatchState, Vec<Task<'a>>)>,
+    ) -> Result<bool, String> {
+        tasks.clear();
+        tasks.push(Task::Match(expr, backward));
+        choices.clear();
         let initial_saved_bytes = budget.saved_bytes;
         let result = (|| {
             loop {
                 budget.step()?;
                 let Some(task) = tasks.pop() else {
-                    return Ok(Some(state));
+                    return Ok(true);
                 };
                 let success = match task {
                     Task::Save(index, start) => {
@@ -904,24 +1501,30 @@ impl Regex {
                         } else {
                             if count >= *min {
                                 budget
-                                    .save_choice(&state, tasks.len() + if *lazy { 2 } else { 0 })?;
-                            }
-                            let mut again = tasks.clone();
-                            again.push(Task::RepeatEnd(repeat, count, state.pos, backward));
-                            again.push(Task::Match(atom, backward));
-                            let mut cleared = state.clone();
-                            for index in captures.clone() {
-                                cleared.captures[index] = None;
+                                    .save_choice(state, tasks.len() + if *lazy { 2 } else { 0 })?;
                             }
                             if count < *min {
-                                state = cleared;
-                                tasks = again;
+                                for index in captures.clone() {
+                                    state.captures[index] = None;
+                                }
+                                tasks.push(Task::RepeatEnd(repeat, count, state.pos, backward));
+                                tasks.push(Task::Match(atom, backward));
                             } else if *lazy {
+                                let mut again = tasks.clone();
+                                again.push(Task::RepeatEnd(repeat, count, state.pos, backward));
+                                again.push(Task::Match(atom, backward));
+                                let mut cleared = state.clone();
+                                for index in captures.clone() {
+                                    cleared.captures[index] = None;
+                                }
                                 choices.push((cleared, again));
                             } else {
-                                choices.push((state.clone(), tasks));
-                                state = cleared;
-                                tasks = again;
+                                choices.push((state.clone(), tasks.clone()));
+                                for index in captures.clone() {
+                                    state.captures[index] = None;
+                                }
+                                tasks.push(Task::RepeatEnd(repeat, count, state.pos, backward));
+                                tasks.push(Task::Match(atom, backward));
                             }
                             true
                         }
@@ -944,7 +1547,7 @@ impl Regex {
                         }
                         Expr::Alternative(alternatives) => {
                             for alternative in alternatives[1..].iter().rev() {
-                                budget.save_choice(&state, tasks.len() + 1)?;
+                                budget.save_choice(state, tasks.len() + 1)?;
                                 let mut branch = tasks.clone();
                                 branch.push(Task::Match(alternative, backward));
                                 choices.push((state.clone(), branch));
@@ -987,7 +1590,7 @@ impl Regex {
                             (before != after) == *positive
                         }
                         Expr::Backref(index, ignore_case) => {
-                            match_backref(input, &mut state, *index, *ignore_case, backward)
+                            match_backref(input, state, *index, *ignore_case, backward)
                         }
                         Expr::NamedBackref(name, ignore_case) => {
                             let index = self.names[name]
@@ -995,7 +1598,7 @@ impl Regex {
                                 .copied()
                                 .find(|&index| state.captures[index].is_some());
                             index.is_none_or(|index| {
-                                match_backref(input, &mut state, index, *ignore_case, backward)
+                                match_backref(input, state, index, *ignore_case, backward)
                             })
                         }
                         Expr::Unit(..) | Expr::Class(..) | Expr::Dot(..) => {
@@ -1039,10 +1642,10 @@ impl Regex {
                 if !success {
                     if let Some((saved, continuation)) = choices.pop() {
                         budget.saved_bytes -= saved_choice_bytes(&saved, continuation.len());
-                        state = saved;
-                        tasks = continuation;
+                        *state = saved;
+                        *tasks = continuation;
                     } else {
-                        return Ok(None);
+                        return Ok(false);
                     }
                 }
             }
@@ -1108,6 +1711,17 @@ impl Budget {
         self.steps
     }
 
+    fn can_use_fast_path(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.cancel_at.is_none()
+        }
+        #[cfg(not(test))]
+        {
+            true
+        }
+    }
+
     fn save_choice(&mut self, state: &MatchState, tasks: usize) -> Result<(), String> {
         let bytes = saved_choice_bytes(state, tasks);
         // Bound backtracking across nested lookarounds before cloning more paths.
@@ -1115,6 +1729,26 @@ impl Budget {
             return Err("Find/Replace exceeded 64 MiB of backtracking state".into());
         }
         self.saved_bytes += bytes;
+        Ok(())
+    }
+
+    fn charge_fast(&mut self, scan_bytes: usize) -> Result<(), String> {
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(CANCELLED_ERROR.into());
+        }
+        let prev_bucket = self.steps / DEADLINE_CHECK_INTERVAL;
+        let cost = (scan_bytes as u64 / 64).max(1);
+        if self.steps >= self.max_steps || self.max_steps - self.steps < cost {
+            self.steps = self.max_steps;
+            return Err(STEP_LIMIT_ERROR.into());
+        }
+        self.steps += cost;
+        if (self.steps / DEADLINE_CHECK_INTERVAL > prev_bucket
+            || scan_bytes >= DEADLINE_CHECK_INTERVAL as usize)
+            && Instant::now() >= self.deadline
+        {
+            return Err(DEADLINE_ERROR.into());
+        }
         Ok(())
     }
 
@@ -1136,6 +1770,25 @@ impl Budget {
             Ok(())
         }
     }
+}
+
+fn append_utf8(out: &mut String, out_utf16: &mut Option<usize>, text: &str) -> Result<(), String> {
+    const MAX_UTF16_UNITS: usize = 32 * 1024 * 1024;
+    if out_utf16.is_some() || out.len().saturating_add(text.len()) > MAX_UTF16_UNITS {
+        let current = *out_utf16.get_or_insert_with(|| out.encode_utf16().count());
+        let add = if text.is_ascii() {
+            text.len()
+        } else {
+            text.encode_utf16().count()
+        };
+        let next = current.saturating_add(add);
+        if next > MAX_UTF16_UNITS {
+            return Err("Find/Replace exceeded 64 MiB of UTF-16 output".into());
+        }
+        *out_utf16 = Some(next);
+    }
+    out.push_str(text);
+    Ok(())
 }
 
 fn append_output(out: &mut Vec<u16>, units: &[u16]) -> Result<(), String> {
@@ -1272,5 +1925,318 @@ mod tests {
             CANCELLED_ERROR
         );
         assert_eq!(budget.steps(), before, "no step runs once the flag is up");
+    }
+
+    #[test]
+    fn fast_plan_matches_vm_on_adversarial_cases_and_builtin_classes() {
+        // 1. Exhaustive check of builtin_class_bits vs canonicalize(unit) across all 65536 u16s.
+        for kind in [0x64u16, 0x44, 0x77, 0x57, 0x73, 0x53] {
+            let table = builtin_class_bits(kind);
+            let want = kind & 0x20 != 0;
+            let base = kind | 0x20;
+            for ignore_case in [false, true] {
+                let mut orig = Box::new([0u64; 1024]);
+                for unit in 0..=u16::MAX {
+                    let found = match base {
+                        0x64 => (0x30..=0x39).contains(&unit),
+                        0x77 => word(unit),
+                        _ => space(unit),
+                    };
+                    if found == want {
+                        set_bit(
+                            &mut orig,
+                            if ignore_case {
+                                canonicalize(unit)
+                            } else {
+                                unit
+                            },
+                        );
+                    }
+                }
+                for unit in 0..=u16::MAX {
+                    let key = if ignore_case {
+                        canonicalize(unit)
+                    } else {
+                        unit
+                    };
+                    assert_eq!(
+                        has_bit(table, key),
+                        has_bit(&orig, key),
+                        "builtin_class_bits mismatch kind=0x{kind:02x} ic={ignore_case} unit=0x{unit:04x}"
+                    );
+                }
+            }
+        }
+
+        // 2. Differential fuzz FastPlan vs VM (FastPlan::None) across adversarial patterns/inputs/replacements.
+        let patterns: &[(&str, bool, bool)] = &[
+            ("", false, true),
+            ("", false, false),
+            ("", true, true),
+            ("a", false, true),
+            ("a", false, false),
+            ("abc", false, true),
+            ("AbC", false, false),
+            ("é", false, true),
+            ("é", false, false),
+            ("😀", false, true),
+            ("😀", false, false),
+            (r"a+", true, true),
+            (r"a*", true, true),
+            (r"a?", true, true),
+            (r"a+?", true, true),
+            (r"a*?", true, true),
+            (r"a{0}", true, true),
+            (r"a{0,0}", true, true),
+            (r"a{0,2}", true, true),
+            (r"a{2,4}", true, true),
+            (r"a{2,4}?", true, true),
+            (r"(?:a|ab)+", true, true),
+            (r"(?:ab|a)+", true, true),
+            (r"(?:a|ab)+?", true, true),
+            (r"(?:a|ab)*", true, true),
+            (r"(?:a|ab){2}", true, true),
+            (r"(?:a|ab){1,2}b", true, true),
+            (r"(?:a|ab)+b", true, true),
+            (r"(?:a|ab)*?b", true, true),
+            (r"(a|ab)", true, true),
+            (r"(a)(b)?", true, true),
+            (r"(a)|(b)", true, true),
+            (r"((a)|b)", true, true),
+            (r"(?<a>x)|(?<a>y)", true, true),
+            (r"(?<a>x)(?<b>y)|(?<a>z)", true, true),
+            (r"(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)(k)", true, true),
+            (r"^", true, true),
+            (r"$", true, true),
+            (r"^|$", true, true),
+            (r"(?m:^)", true, true),
+            (r"(?m:$)", true, true),
+            (r"(?m:^|$)", true, true),
+            (r"(?m:^.*$)", true, true),
+            (r"(?m:^.+$)", true, true),
+            (r"(?s:.)", true, true),
+            (r".", true, true),
+            (r".+", true, true),
+            (r"\b", true, true),
+            (r"\B", true, true),
+            (r"\b\w+\b", true, false),
+            (r"\d+", true, true),
+            (r"\D+", true, false),
+            (r"\s+", true, true),
+            (r"\S+", true, false),
+            (r"\w+", true, false),
+            (r"\W+", true, false),
+            (r"[^a]", true, false),
+            (r"[]", true, true),
+            (r"[^]", true, true),
+            (r"[^\s\S]", true, true),
+            (r"[\d\D]", true, true),
+            (r"(?i:a)b", true, true),
+            (r"(?-i:a)b", true, false),
+            (r"(?i:[a-z])", true, true),
+            (r"(?m:^a)|(?m:b$)", true, true),
+            (r"^a|^b", true, true),
+            (r"^(?:a|b)$", true, true),
+            (r"k|s", true, false),
+            (r"[k-s]", true, false),
+            (r"[\x00-\x1f]", true, true),
+            (r"[\x2d\x5b\x5c\x5d\x5e]", true, true),
+        ];
+        let inputs: &[&str] = &[
+            "",
+            "a",
+            "ab",
+            "aab",
+            "aba",
+            "abb",
+            "abab",
+            "aaab",
+            "ba",
+            "xyz",
+            "xyx",
+            "abcdefghijk",
+            "AbC aBc ABC",
+            "\n",
+            "\r",
+            "\r\n",
+            "a\nb\n",
+            "a\rb\r",
+            "a\r\nb\r\n",
+            "a\u{2028}b\u{2029}c",
+            "abc_123 !@# \t\r\n\x0b\x0c",
+            "café É é 😀 😀😀",
+            "k K \u{212a} s S \u{017f}",
+            "-[\\]^",
+            "\0\x01\x1f ",
+        ];
+        let replacements: &[&str] = &[
+            "",
+            "#",
+            "$$",
+            "$&",
+            "$`",
+            "$'",
+            "[$1:$2]",
+            "$0-$00-$01-$02-$10-$11-$12-$99",
+            "$<a>-$<b>-$<missing>-$<unclosed",
+            "$€$",
+            "abc$",
+            "😀$&😀",
+        ];
+
+        let mut mismatches = Vec::new();
+        for &(pat, is_re, cs) in patterns {
+            let re_fast = Regex::new(pat, is_re, cs).unwrap();
+            let re_vm = Regex {
+                expr: Regex::new(pat, is_re, cs).unwrap().expr,
+                captures: re_fast.captures,
+                names: re_fast.names.clone(),
+                fast: FastPlan::None,
+                anchored_start: re_fast.anchored_start,
+            };
+            for &input in inputs {
+                for &repl in replacements {
+                    let got_fast = re_fast.replace(input, repl);
+                    let got_vm = re_vm.replace(input, repl);
+                    if got_fast != got_vm {
+                        mismatches.push(format!(
+                            "pat={pat:?} re={is_re} cs={cs} input={input:?} repl={repl:?} => fast={got_fast:?} vm={got_vm:?}"
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(
+            mismatches.is_empty(),
+            "Found {} FastPlan vs VM mismatches:\n{}",
+            mismatches.len(),
+            mismatches
+                .iter()
+                .take(20)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+
+        // 3. Verify dot, non-ASCII alternative, and empty class all compile into NativeAscii.
+        for pat in [r".+", r"^.* - (.*)$", r"(?:a|é)", r"[]"] {
+            let re = Regex::new(pat, true, true).unwrap();
+            assert!(
+                matches!(re.fast, FastPlan::NativeAscii { .. }),
+                "expected NativeAscii fast plan for {pat:?}"
+            );
+        }
+
+        // 4. Verify FastPlan enforces expired deadlines and tight step caps.
+        let expired = Instant::now() - Duration::from_secs(1);
+        let big = "a".repeat(20_000);
+        for (pat, is_re) in [("xyz", false), (r"\d+", true)] {
+            let re = Regex::new(pat, is_re, true).unwrap();
+            let mut expired_budget = Budget::new(u64::MAX, expired, Arc::default());
+            assert_eq!(
+                re.replace_within(&big, "Q", &mut expired_budget)
+                    .unwrap_err(),
+                DEADLINE_ERROR,
+                "expired deadline must fail on FastPlan ({pat:?})"
+            );
+            let mut tiny_budget =
+                Budget::new(5, Instant::now() + Duration::from_secs(60), Arc::default());
+            assert_eq!(
+                re.replace_within(&big, "Q", &mut tiny_budget).unwrap_err(),
+                STEP_LIMIT_ERROR,
+                "tight step cap must fail on FastPlan ({pat:?})"
+            );
+            assert_eq!(tiny_budget.steps(), 5);
+        }
+
+        // 5. Verify append_utf8 scales linearly (not O(N^2)) when UTF-8 bytes > 32 MiB while UTF-16 units < 32M.
+        let mut cjk = "音".repeat(11_500_000); // 34.5 MiB UTF-8, 11.5M UTF-16 units
+        cjk.push_str(&"a".repeat(100));
+        let re_a = Regex::new("a", false, true).unwrap();
+        let t0 = Instant::now();
+        let out = re_a.replace(&cjk, "b").unwrap();
+        let elapsed_ms = t0.elapsed().as_millis();
+        assert_eq!(out.len(), cjk.len());
+        assert!(out.ends_with(&"b".repeat(100)));
+        assert!(
+            elapsed_ms < 2_000,
+            "append_utf8 regressed to quadratic: {elapsed_ms} ms"
+        );
+    }
+
+    #[test]
+    #[ignore = "benchmark: js_regex hot paths"]
+    fn bench_js_regex_hot_paths() {
+        let titles: Vec<String> = (0..10_000)
+            .map(|i| {
+                format!(
+                    "{:02} - Symphony No. {} in D Minor (feat. Artist {:03}) (2024 Remaster)",
+                    (i % 20) + 1,
+                    i,
+                    i % 200
+                )
+            })
+            .collect();
+        let long_a = "a".repeat(32_768);
+        let cases: &[(&str, &str, bool, bool, &str, bool)] = &[
+            ("literal_10k", "(2024 Remaster)", false, true, "", false),
+            ("literal_ci_10k", "(2024 remaster)", false, false, "", false),
+            ("anchored_prefix_10k", r"^\d+\s*-\s*", true, true, "", false),
+            (
+                "suffix_regex_10k",
+                r"\s*\(\d{4}\s*Remaster\)$",
+                true,
+                true,
+                "",
+                false,
+            ),
+            (
+                "alt_ci_10k",
+                r"feat\.|ft\.|featuring",
+                true,
+                false,
+                "with",
+                false,
+            ),
+            ("dot_strip_10k", r"^.* - ", true, true, "", false),
+            ("dot_capture_10k", r"^.* - (.*)$", true, true, "$1", false),
+            ("repeat_32k", "a+", true, true, "#", true),
+        ];
+        println!("\n=== JS_REGEX BENCHMARK ===");
+        for &(name, pat, is_re, cs, repl, single_long) in cases {
+            let re = Regex::new(pat, is_re, cs).unwrap();
+            let mut budget = Budget::for_batch(Arc::default());
+            let t0 = Instant::now();
+            if single_long {
+                for _ in 0..10 {
+                    let out = re.replace_within(&long_a, repl, &mut budget).unwrap();
+                    std::hint::black_box(out);
+                }
+            } else {
+                for title in &titles {
+                    let out = re.replace_within(title, repl, &mut budget).unwrap();
+                    std::hint::black_box(out);
+                }
+            }
+            let us = t0.elapsed().as_micros();
+            if name.starts_with("dot_") {
+                let mut re_vm = Regex::new(pat, is_re, cs).unwrap();
+                re_vm.fast = FastPlan::None;
+                let mut vm_budget = Budget::for_batch(Arc::default());
+                let t1 = Instant::now();
+                for title in &titles {
+                    let out = re_vm.replace_within(title, repl, &mut vm_budget).unwrap();
+                    std::hint::black_box(out);
+                }
+                let vm_us = t1.elapsed().as_micros();
+                println!(
+                    "{name}: {us} us vs vm={vm_us} us ({:.1}x, steps={})",
+                    vm_us as f64 / us.max(1) as f64,
+                    budget.steps()
+                );
+            } else {
+                println!("{name}: {us} us (steps={})", budget.steps());
+            }
+        }
     }
 }

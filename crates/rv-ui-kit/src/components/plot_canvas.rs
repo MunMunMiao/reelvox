@@ -119,22 +119,15 @@ impl PlotPainter<'_> {
 
     /// Bottom-to-top two-stop gradient.
     pub fn fill_vertical_gradient(&mut self, rect: PlotRect, bottom: Hsla, top: Hsla) {
-        let bounds = self.rect_bounds(rect);
-        if bounds.size.width <= px(0.) || bounds.size.height <= px(0.) {
-            return;
-        }
-        self.window.paint_quad(fill(
-            bounds,
-            linear_gradient(
-                0.,
-                linear_color_stop(bottom, 0.),
-                linear_color_stop(top, 1.),
-            ),
-        ));
+        self.fill_linear_gradient(rect, 0., bottom, top);
     }
 
     /// Left-to-right two-stop gradient.
     pub fn fill_horizontal_gradient(&mut self, rect: PlotRect, left: Hsla, right: Hsla) {
+        self.fill_linear_gradient(rect, 90., left, right);
+    }
+
+    fn fill_linear_gradient(&mut self, rect: PlotRect, angle: f32, start: Hsla, end: Hsla) {
         let bounds = self.rect_bounds(rect);
         if bounds.size.width <= px(0.) || bounds.size.height <= px(0.) {
             return;
@@ -142,9 +135,9 @@ impl PlotPainter<'_> {
         self.window.paint_quad(fill(
             bounds,
             linear_gradient(
-                90.,
-                linear_color_stop(left, 0.),
-                linear_color_stop(right, 1.),
+                angle,
+                linear_color_stop(start, 0.),
+                linear_color_stop(end, 1.),
             ),
         ));
     }
@@ -431,14 +424,7 @@ pub struct PlotCanvas {
     on_mouse_move: Option<PlotPointerHandler>,
 }
 
-impl fmt::Debug for PlotCanvas {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("PlotCanvas")
-            .field("id", &self.id)
-            .finish_non_exhaustive()
-    }
-}
+impl_debug_non_exhaustive!(PlotCanvas, id);
 
 impl PlotCanvas {
     pub fn new(id: impl Into<ElementId>, paint: impl Fn(&mut PlotPainter<'_>) + 'static) -> Self {
@@ -457,73 +443,22 @@ impl PlotCanvas {
         }
     }
 
-    pub fn bg(mut self, color: Hsla) -> Self {
-        self.bg = Some(color);
-        self
-    }
-
-    pub fn a11y_label(mut self, label: impl Into<SharedString>) -> Self {
-        self.a11y_label = Some(label.into());
-        self
-    }
-
-    pub fn on_click(mut self, handler: impl Fn(&mut Window, &mut App) + 'static) -> Self {
-        self.on_click = Some(Rc::new(handler));
-        self
-    }
-
-    /// `Some(local_point)` on each move inside the canvas, `None` when hover ends.
-    pub fn on_hover(
-        mut self,
-        handler: impl Fn(Option<PlotPoint>, &mut Window, &mut App) + 'static,
-    ) -> Self {
-        self.on_hover = Some(Rc::new(handler));
-        self
-    }
-
-    /// Like [`Self::on_hover`], but also reports the current canvas `(width, height)`.
-    pub fn on_hover_sized(
-        mut self,
-        handler: impl Fn(Option<(PlotPoint, (f32, f32))>, &mut Window, &mut App) + 'static,
-    ) -> Self {
-        self.on_hover_sized = Some(Rc::new(handler));
-        self
-    }
-
-    /// Wheel scrolling over the canvas, in local pixels and logical scroll units.
-    pub fn on_scroll(
-        mut self,
-        handler: impl Fn(PlotScrollEvent, &mut Window, &mut App) + 'static,
-    ) -> Self {
-        self.on_scroll = Some(Rc::new(handler));
-        self
-    }
-
-    /// Left-button press in local pixels; `click_count == 2` marks a double click.
-    pub fn on_mouse_down(
-        mut self,
-        handler: impl Fn(PlotPointerEvent, &mut Window, &mut App) + 'static,
-    ) -> Self {
-        self.on_mouse_down = Some(Rc::new(handler));
-        self
-    }
-
-    /// Left-button release in local pixels, including releases outside the canvas.
-    pub fn on_mouse_up(
-        mut self,
-        handler: impl Fn(PlotPointerEvent, &mut Window, &mut App) + 'static,
-    ) -> Self {
-        self.on_mouse_up = Some(Rc::new(handler));
-        self
-    }
-
-    /// Pointer motion in local pixels; enabled while the pointer is over the canvas.
-    pub fn on_mouse_move(
-        mut self,
-        handler: impl Fn(PlotPointerEvent, &mut Window, &mut App) + 'static,
-    ) -> Self {
-        self.on_mouse_move = Some(Rc::new(handler));
-        self
+    builder_setters! {
+        opt bg: Hsla;
+        opt_into a11y_label: SharedString;
+        opt_rc on_click: (&mut Window, &mut App);
+        /// `Some(local_point)` on each move inside the canvas, `None` when hover ends.
+        opt_rc on_hover: (Option<PlotPoint>, &mut Window, &mut App);
+        /// Like [`Self::on_hover`], but also reports the current canvas `(width, height)`.
+        opt_rc on_hover_sized: (Option<(PlotPoint, (f32, f32))>, &mut Window, &mut App);
+        /// Wheel scrolling over the canvas, in local pixels and logical scroll units.
+        opt_rc on_scroll: (PlotScrollEvent, &mut Window, &mut App);
+        /// Left-button press in local pixels; `click_count == 2` marks a double click.
+        opt_rc on_mouse_down: (PlotPointerEvent, &mut Window, &mut App);
+        /// Left-button release in local pixels, including releases outside the canvas.
+        opt_rc on_mouse_up: (PlotPointerEvent, &mut Window, &mut App);
+        /// Pointer motion in local pixels; enabled while the pointer is over the canvas.
+        opt_rc on_mouse_move: (PlotPointerEvent, &mut Window, &mut App);
     }
 }
 
@@ -539,6 +474,23 @@ fn local_point_and_size(
         },
         (bounds.size.width.as_f32(), bounds.size.height.as_f32()),
     )
+}
+
+fn pointer_event(
+    position: Point<Pixels>,
+    bounds: Bounds<Pixels>,
+    click_count: usize,
+    modifiers: &gpui_kit::Modifiers,
+    cx: &App,
+) -> PlotPointerEvent {
+    let (point, size) = local_point_and_size(position, bounds);
+    PlotPointerEvent {
+        point,
+        size,
+        click_count,
+        shift: modifiers.shift,
+        secondary: modifiers.secondary(cx),
+    }
 }
 
 /// Clamp a local point into `0..=size` for hover readouts.
@@ -615,15 +567,14 @@ impl IntoElement for PlotCanvas {
             element = element.on_mouse_down(
                 MouseButton::Left,
                 move |event: &MouseDownEvent, window, cx| {
-                    let (point, size) = local_point_and_size(event.position, cell.get());
                     handler(
-                        PlotPointerEvent {
-                            point,
-                            size,
-                            click_count: event.click_count,
-                            shift: event.modifiers.shift,
-                            secondary: event.modifiers.secondary(cx),
-                        },
+                        pointer_event(
+                            event.position,
+                            cell.get(),
+                            event.click_count,
+                            &event.modifiers,
+                            cx,
+                        ),
                         window,
                         cx,
                     );
@@ -631,55 +582,39 @@ impl IntoElement for PlotCanvas {
             );
         }
         if let Some(handler) = on_mouse_up {
-            let cell = Rc::clone(&measured);
+            let make_up = || {
+                let handler = Rc::clone(&handler);
+                let cell = Rc::clone(&measured);
+                move |event: &MouseUpEvent, window: &mut Window, cx: &mut App| {
+                    handler(
+                        pointer_event(
+                            event.position,
+                            cell.get(),
+                            event.click_count,
+                            &event.modifiers,
+                            cx,
+                        ),
+                        window,
+                        cx,
+                    );
+                }
+            };
             element = element
-                .on_mouse_up(MouseButton::Left, {
-                    let handler = Rc::clone(&handler);
-                    let cell = Rc::clone(&cell);
-                    move |event: &MouseUpEvent, window, cx| {
-                        let (point, size) = local_point_and_size(event.position, cell.get());
-                        handler(
-                            PlotPointerEvent {
-                                point,
-                                size,
-                                click_count: event.click_count,
-                                shift: event.modifiers.shift,
-                                secondary: event.modifiers.secondary(cx),
-                            },
-                            window,
-                            cx,
-                        );
-                    }
-                })
+                .on_mouse_up(MouseButton::Left, make_up())
                 // A release outside the canvas must still end a drag started inside it.
-                .on_mouse_up_out(MouseButton::Left, {
-                    let handler = Rc::clone(&handler);
-                    move |event: &MouseUpEvent, window, cx| {
-                        let (point, size) = local_point_and_size(event.position, cell.get());
-                        handler(
-                            PlotPointerEvent {
-                                point,
-                                size,
-                                click_count: event.click_count,
-                                shift: event.modifiers.shift,
-                                secondary: event.modifiers.secondary(cx),
-                            },
-                            window,
-                            cx,
-                        );
-                    }
-                });
+                .on_mouse_up_out(MouseButton::Left, make_up());
         }
         if on_hover.is_some() || on_hover_sized.is_some() || on_mouse_move.is_some() {
             let hover_move = on_hover.as_ref().map(Rc::clone);
-            let hover_exit = on_hover.as_ref().map(Rc::clone);
+            let hover_exit = on_hover;
             let sized_move = on_hover_sized.as_ref().map(Rc::clone);
-            let sized_exit = on_hover_sized.as_ref().map(Rc::clone);
-            let pointer_move = on_mouse_move.as_ref().map(Rc::clone);
+            let sized_exit = on_hover_sized;
+            let pointer_move = on_mouse_move;
             let wants_exit = hover_exit.is_some() || sized_exit.is_some();
             let cell = Rc::clone(&measured);
             element = element.on_mouse_move(move |event: &MouseMoveEvent, window, cx| {
-                let (point, size) = local_point_and_size(event.position, cell.get());
+                let bounds = cell.get();
+                let (point, size) = local_point_and_size(event.position, bounds);
                 let inside =
                     point.x >= 0. && point.y >= 0. && point.x <= size.0 && point.y <= size.1;
                 let clamped = clamp_point(point, size);
@@ -691,13 +626,7 @@ impl IntoElement for PlotCanvas {
                 }
                 if let Some(handler) = &pointer_move {
                     handler(
-                        PlotPointerEvent {
-                            point,
-                            size,
-                            click_count: 0,
-                            shift: event.modifiers.shift,
-                            secondary: event.modifiers.secondary(cx),
-                        },
+                        pointer_event(event.position, bounds, 0, &event.modifiers, cx),
                         window,
                         cx,
                     );

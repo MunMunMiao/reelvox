@@ -70,14 +70,7 @@ pub struct InlineConfirm {
     theme: MonoTheme,
 }
 
-impl std::fmt::Debug for InlineConfirm {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("InlineConfirm")
-            .field("id", &self.id)
-            .finish_non_exhaustive()
-    }
-}
+impl_debug_non_exhaustive!(InlineConfirm, id);
 
 impl InlineConfirm {
     /// `id` names the trigger; the armed group is `{id}-confirmation` and the default button
@@ -117,28 +110,21 @@ impl InlineConfirm {
         }
     }
 
-    /// Accessible name of the armed group when it should differ from the painted prompt
-    /// (for example a short title above a longer explanation).
-    pub fn label(mut self, label: impl Into<SharedString>) -> Self {
-        self.label = Some(label.into());
-        self
-    }
-
-    pub fn armed(mut self, armed: bool) -> Self {
-        self.armed = armed;
-        self
-    }
-
-    /// Disable every button, for example while the destructive request is in flight.
-    pub fn disabled(mut self, disabled: bool) -> Self {
-        self.disabled = disabled;
-        self
-    }
-
-    /// Extra-small buttons and inset padding for dense surfaces such as menus.
-    pub fn compact(mut self) -> Self {
-        self.compact = true;
-        self
+    builder_setters! {
+        /// Accessible name of the armed group when it should differ from the painted prompt
+        /// (for example a short title above a longer explanation).
+        opt_into label: SharedString;
+        armed: bool;
+        /// Disable every button, for example while the destructive request is in flight.
+        disabled: bool;
+        /// Extra-small buttons and inset padding for dense surfaces such as menus.
+        flag compact;
+        /// Where Cancel and Escape send keyboard focus. Defaults to `focus`, which the trigger
+        /// holds again once the row disarms.
+        opt_ref_clone restore_focus -> restore_focus: FocusHandle;
+        opt_rc on_arm: (&ClickEvent, &mut Window, &mut App);
+        opt_rc on_confirm: (&ClickEvent, &mut Window, &mut App);
+        opt_rc on_cancel: (&ClickEvent, &mut Window, &mut App);
     }
 
     /// Built-in trigger shown at rest. `a11y_label` can name the target ("Remove /Music").
@@ -179,37 +165,6 @@ impl InlineConfirm {
             label: label.into(),
             a11y_label: None,
         };
-        self
-    }
-
-    /// Where Cancel and Escape send keyboard focus. Defaults to `focus`, which the trigger
-    /// holds again once the row disarms.
-    pub fn restore_focus(mut self, focus: &FocusHandle) -> Self {
-        self.restore_focus = Some(focus.clone());
-        self
-    }
-
-    pub fn on_arm(
-        mut self,
-        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    ) -> Self {
-        self.on_arm = Some(Rc::new(handler));
-        self
-    }
-
-    pub fn on_confirm(
-        mut self,
-        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    ) -> Self {
-        self.on_confirm = Some(Rc::new(handler));
-        self
-    }
-
-    pub fn on_cancel(
-        mut self,
-        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    ) -> Self {
-        self.on_cancel = Some(Rc::new(handler));
         self
     }
 

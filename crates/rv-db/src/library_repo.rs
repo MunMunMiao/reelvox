@@ -10,16 +10,16 @@ use crate::identity::{
     split_album_key,
 };
 use crate::library_stats::library_stats;
-use crate::migrations::FTS_SCHEMA;
+use crate::migrations::{FTS_SCHEMA, tracks_secondary_index_batches};
 use crate::schema::{
     ALL_ATTENTION_REASONS, ALL_SEARCH_COLUMNS, DatabaseError, DbResult, FTS_MIN_CHARS,
     MAX_QUERY_LIMIT, MAX_SECONDARY_SORTS, MAX_TABLE_QUERY_LIMIT, NewTrack, TrackCoverSource,
     TrackQueryOptions, UpsertReport, now_iso, recently_added_cutoff_iso,
 };
-use crate::selection_summary::summarize_selection_on_conn;
+use crate::selection_summary::{contiguous_unique_range, summarize_selection_on_conn};
 use crate::worklist_order::{
-    paste_worklist_tracks_on_conn, reorder_worklist_on_conn, worklist_membership_counts_on_conn,
-    worklist_track_ids_on_conn,
+    json_id_array, paste_worklist_tracks_on_conn, reorder_worklist_on_conn,
+    worklist_membership_counts_on_conn, worklist_track_ids_on_conn,
 };
 use rusqlite::types::{ToSql, ToSqlOutput, Value, ValueRef};
 use rusqlite::{Connection, OptionalExtension};
@@ -65,7 +65,7 @@ const TRACK_DETAIL_LIGHTWEIGHT_SELECT: &str = concat!(
     track_row_columns_sql!(),
     r#",
 "tracks"."track_key", "tracks"."artist_key", "tracks"."artist_id", "tracks"."album_key", "tracks"."album_id",
-NULL, '{}', "tracks"."updated_at", NULL
+"tracks"."updated_at"
 "#
 );
 
@@ -96,90 +96,59 @@ INSERT INTO "tracks" (
 
 const INSERT_PLAIN_SQL: &str = insert_tracks_prefix_sql!();
 
+macro_rules! upsert_set_and_where_sql {
+    ($($col:literal),+ $(,)?) => {
+        concat!(
+            " ON CONFLICT(\"track_key\") DO UPDATE SET ",
+            $("\"", $col, "\" = excluded.\"", $col, "\", ",)+
+            "\"missing\" = 0, \"updated_at\" = excluded.\"updated_at\" WHERE \"tracks\".\"missing\" != 0",
+            $(" OR \"tracks\".\"", $col, "\" IS NOT excluded.\"", $col, "\"",)+
+        )
+    };
+}
+
 const UPSERT_SQL: &str = concat!(
     insert_tracks_prefix_sql!(),
-    r#"
-ON CONFLICT("track_key") DO UPDATE SET
-  "path" = excluded."path",
-  "cue_path" = excluded."cue_path",
-  "cue_track_no" = excluded."cue_track_no",
-  "cue_start_ms" = excluded."cue_start_ms",
-  "cue_end_ms" = excluded."cue_end_ms",
-  "size" = excluded."size",
-  "mtime" = excluded."mtime",
-  "container" = excluded."container",
-  "codec" = excluded."codec",
-  "duration_ms" = excluded."duration_ms",
-  "bitrate" = excluded."bitrate",
-  "sample_rate" = excluded."sample_rate",
-  "channels" = excluded."channels",
-  "bit_depth" = excluded."bit_depth",
-  "title" = excluded."title",
-  "artist" = excluded."artist",
-  "album" = excluded."album",
-  "album_artist" = excluded."album_artist",
-  "artist_key" = excluded."artist_key",
-  "artist_spelling" = excluded."artist_spelling",
-  "artist_spelling_fold" = excluded."artist_spelling_fold",
-  "album_fold" = excluded."album_fold",
-  "group_artist_fold" = excluded."group_artist_fold",
-  "album_key" = excluded."album_key",
-  "album_id" = excluded."album_id",
-  "artist_id" = excluded."artist_id",
-  "genre" = excluded."genre",
-  "year" = excluded."year",
-  "track_no" = excluded."track_no",
-  "track_total" = excluded."track_total",
-  "disc_no" = excluded."disc_no",
-  "disc_total" = excluded."disc_total",
-  "comment" = excluded."comment",
-  "has_cover" = excluded."has_cover",
-  "cover_hash" = excluded."cover_hash",
-  "tags" = excluded."tags",
-  "writable" = excluded."writable",
-  "missing" = 0,
-  "scan_error" = excluded."scan_error",
-  "updated_at" = excluded."updated_at"
-WHERE "tracks"."missing" != 0
-   OR "tracks"."path" IS NOT excluded."path"
-   OR "tracks"."cue_path" IS NOT excluded."cue_path"
-   OR "tracks"."cue_track_no" IS NOT excluded."cue_track_no"
-   OR "tracks"."cue_start_ms" IS NOT excluded."cue_start_ms"
-   OR "tracks"."cue_end_ms" IS NOT excluded."cue_end_ms"
-   OR "tracks"."size" IS NOT excluded."size"
-   OR "tracks"."mtime" IS NOT excluded."mtime"
-   OR "tracks"."container" IS NOT excluded."container"
-   OR "tracks"."codec" IS NOT excluded."codec"
-   OR "tracks"."duration_ms" IS NOT excluded."duration_ms"
-   OR "tracks"."bitrate" IS NOT excluded."bitrate"
-   OR "tracks"."sample_rate" IS NOT excluded."sample_rate"
-   OR "tracks"."channels" IS NOT excluded."channels"
-   OR "tracks"."bit_depth" IS NOT excluded."bit_depth"
-   OR "tracks"."title" IS NOT excluded."title"
-   OR "tracks"."artist" IS NOT excluded."artist"
-   OR "tracks"."album" IS NOT excluded."album"
-   OR "tracks"."album_artist" IS NOT excluded."album_artist"
-   OR "tracks"."artist_key" IS NOT excluded."artist_key"
-   OR "tracks"."artist_spelling" IS NOT excluded."artist_spelling"
-   OR "tracks"."artist_spelling_fold" IS NOT excluded."artist_spelling_fold"
-   OR "tracks"."album_fold" IS NOT excluded."album_fold"
-   OR "tracks"."group_artist_fold" IS NOT excluded."group_artist_fold"
-   OR "tracks"."album_key" IS NOT excluded."album_key"
-   OR "tracks"."album_id" IS NOT excluded."album_id"
-   OR "tracks"."artist_id" IS NOT excluded."artist_id"
-   OR "tracks"."genre" IS NOT excluded."genre"
-   OR "tracks"."year" IS NOT excluded."year"
-   OR "tracks"."track_no" IS NOT excluded."track_no"
-   OR "tracks"."track_total" IS NOT excluded."track_total"
-   OR "tracks"."disc_no" IS NOT excluded."disc_no"
-   OR "tracks"."disc_total" IS NOT excluded."disc_total"
-   OR "tracks"."comment" IS NOT excluded."comment"
-   OR "tracks"."has_cover" IS NOT excluded."has_cover"
-   OR "tracks"."cover_hash" IS NOT excluded."cover_hash"
-   OR "tracks"."tags" IS NOT excluded."tags"
-   OR "tracks"."writable" IS NOT excluded."writable"
-   OR "tracks"."scan_error" IS NOT excluded."scan_error"
-"#
+    upsert_set_and_where_sql!(
+        "path",
+        "cue_path",
+        "cue_track_no",
+        "cue_start_ms",
+        "cue_end_ms",
+        "size",
+        "mtime",
+        "container",
+        "codec",
+        "duration_ms",
+        "bitrate",
+        "sample_rate",
+        "channels",
+        "bit_depth",
+        "title",
+        "artist",
+        "album",
+        "album_artist",
+        "artist_key",
+        "artist_spelling",
+        "artist_spelling_fold",
+        "album_fold",
+        "group_artist_fold",
+        "album_key",
+        "album_id",
+        "artist_id",
+        "genre",
+        "year",
+        "track_no",
+        "track_total",
+        "disc_no",
+        "disc_total",
+        "comment",
+        "has_cover",
+        "cover_hash",
+        "tags",
+        "writable",
+        "scan_error"
+    )
 );
 
 #[derive(Clone, Debug)]
@@ -206,9 +175,41 @@ struct FilterSql {
     scope_only_worklist_id: Option<i64>,
 }
 
+impl FilterSql {
+    fn push(&mut self, cond: impl Into<String>, param: SqlValue) {
+        self.conditions.push(cond.into());
+        self.params.push(param);
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct LibraryRepository {
     handle: LibraryDatabase,
+}
+
+macro_rules! repo_op {
+    ($($(#[$meta:meta])* pub fn $name:ident(&self $(, $arg:ident: $ty:ty)*) -> DbResult<$ret:ty> = $kind:ident($op:ident, $callee:expr);)+) => {
+        $(
+            $(#[$meta])*
+            pub fn $name(&self $(, $arg: $ty)*) -> DbResult<$ret> {
+                self.$kind(MetricOp::$op, |c, t| $callee(c, t $(, $arg)*))
+            }
+        )+
+    };
+}
+
+macro_rules! repo_cached_read {
+    ($name:ident, $op:ident, $cache_fn:ident, $callee:ident, ($($arg:ident: $ty:ty),*), $ret:ty) => {
+        pub fn $name(&self $(, $arg: $ty)*) -> DbResult<$ret> {
+            let rev = self.handle.data_revision();
+            self.handle.telemetry().observe_op(MetricOp::$op, || {
+                self.handle.stats_cache().$cache_fn(rev $(, $arg)*, || {
+                    let t = self.handle.telemetry();
+                    self.handle.with_read(|conn| $callee(conn, t $(, $arg)*))
+                })
+            })
+        }
+    };
 }
 
 impl LibraryRepository {
@@ -220,57 +221,80 @@ impl LibraryRepository {
         &self.handle
     }
 
-    pub fn query_tracks(&self, query: &LibraryQuery) -> DbResult<LibraryPage> {
+    fn read_op<T>(
+        &self,
+        op: MetricOp,
+        f: impl FnOnce(&Connection, &InvocationMetricsRegistry) -> DbResult<T>,
+    ) -> DbResult<T> {
         let telemetry = self.handle.telemetry();
-        telemetry.observe_op(MetricOp::DbQueryTracks, || {
-            self.handle.with_read(|conn| {
-                query_tracks_on_conn(conn, telemetry, query, MAX_QUERY_LIMIT, 100)
-            })
+        telemetry.observe_op(op, || self.handle.with_read(|conn| f(conn, telemetry)))
+    }
+
+    fn write_op<T>(
+        &self,
+        op: MetricOp,
+        f: impl FnOnce(&mut Connection, &InvocationMetricsRegistry) -> DbResult<T>,
+    ) -> DbResult<T> {
+        let telemetry = self.handle.telemetry();
+        telemetry.observe_op(op, || self.handle.with_conn_mut(|conn| f(conn, telemetry)))
+    }
+
+    fn tx_op<T>(
+        &self,
+        op: MetricOp,
+        f: impl FnOnce(&Connection, &InvocationMetricsRegistry) -> DbResult<T>,
+    ) -> DbResult<T> {
+        let telemetry = self.handle.telemetry();
+        telemetry.observe_op(op, || self.handle.with_transaction(|tx| f(tx, telemetry)))
+    }
+
+    pub fn query_tracks(&self, query: &LibraryQuery) -> DbResult<LibraryPage> {
+        let rev = self.handle.data_revision();
+        self.read_op(MetricOp::DbQueryTracks, |conn, t| {
+            query_tracks_on_conn(
+                conn,
+                t,
+                self.handle.stats_cache(),
+                rev,
+                query,
+                MAX_QUERY_LIMIT,
+                100,
+            )
         })
     }
 
     /// Lightweight single-pass table query supporting up to `MAX_TABLE_QUERY_LIMIT` rows
     /// without `tags` JSON decoding or `comment` / `scan_error` string allocations.
     pub fn query_tracks_table(&self, query: &LibraryQuery) -> DbResult<LibraryPage> {
-        let telemetry = self.handle.telemetry();
-        telemetry.observe_op(MetricOp::DbQueryTracks, || {
-            self.handle.with_read(|conn| {
-                query_tracks_on_conn(
-                    conn,
-                    telemetry,
-                    query,
-                    MAX_TABLE_QUERY_LIMIT,
-                    MAX_TABLE_QUERY_LIMIT,
-                )
-            })
-        })
-    }
-
-    /// Queries full or tags-free `TrackDetail` rows matching `query`.
-    pub fn query_track_details(
-        &self,
-        query: &LibraryQuery,
-        options: TrackQueryOptions,
-    ) -> DbResult<Vec<TrackDetail>> {
-        let telemetry = self.handle.telemetry();
-        telemetry.observe_op(MetricOp::DbQueryTracks, || {
-            self.handle
-                .with_read(|conn| query_track_details_on_conn(conn, telemetry, query, options))
+        let rev = self.handle.data_revision();
+        self.read_op(MetricOp::DbQueryTracks, |conn, t| {
+            query_tracks_on_conn(
+                conn,
+                t,
+                self.handle.stats_cache(),
+                rev,
+                query,
+                MAX_TABLE_QUERY_LIMIT,
+                MAX_TABLE_QUERY_LIMIT,
+            )
         })
     }
 
     pub fn upsert_tracks(&self, batch: &[NewTrack]) -> DbResult<UpsertReport> {
-        let telemetry = self.handle.telemetry();
-        telemetry.observe_op(MetricOp::DbUpsertTracks, || {
-            if batch.is_empty() {
-                return Ok(UpsertReport {
-                    inserted: 0,
-                    updated: 0,
-                    track_ids_by_key: BTreeMap::new(),
+        if batch.is_empty() {
+            return self
+                .handle
+                .telemetry()
+                .observe_op(MetricOp::DbUpsertTracks, || {
+                    Ok(UpsertReport {
+                        inserted: 0,
+                        updated: 0,
+                        track_ids_by_key: BTreeMap::new(),
+                    })
                 });
-            }
-            self.handle
-                .with_transaction(|tx| upsert_tracks_on_conn(tx, telemetry, batch))
+        }
+        self.tx_op(MetricOp::DbUpsertTracks, |tx, t| {
+            upsert_tracks_on_conn(tx, t, batch)
         })
     }
 
@@ -282,42 +306,22 @@ impl LibraryRepository {
         batch: &[NewTrack],
         worklist_id: Option<i64>,
     ) -> DbResult<UpsertReport> {
-        let Some(worklist_id) = worklist_id else {
+        let (Some(worklist_id), false) = (worklist_id, batch.is_empty()) else {
             return self.upsert_tracks(batch);
         };
-        if batch.is_empty() {
-            return self.upsert_tracks(batch);
-        }
-        let telemetry = self.handle.telemetry();
-        telemetry.observe_op(MetricOp::DbUpsertTracks, || {
-            self.handle.with_transaction(|tx| {
-                let report = upsert_tracks_on_conn(tx, telemetry, batch)?;
-                let ids = batch
-                    .iter()
-                    .filter_map(|item| report.track_ids_by_key.get(&item.track_key).copied())
-                    .collect::<Vec<_>>();
-                add_tracks_to_worklist_on_conn(tx, telemetry, worklist_id, &ids)?;
-                Ok(report)
-            })
+        self.tx_op(MetricOp::DbUpsertTracks, |tx, t| {
+            let report = upsert_tracks_on_conn(tx, t, batch)?;
+            let ids: Vec<_> = batch
+                .iter()
+                .filter_map(|item| report.track_ids_by_key.get(&item.track_key).copied())
+                .collect();
+            add_tracks_to_worklist_on_conn(tx, t, worklist_id, &ids)?;
+            Ok(report)
         })
     }
 
     pub fn get_tracks(&self, ids: &[i64]) -> DbResult<Vec<TrackDetail>> {
         self.get_tracks_with_options(ids, TrackQueryOptions::full())
-    }
-
-    /// Fetches `TrackDetail` records for `ids`, optionally skipping `tags` JSON parsing
-    /// and heavy `comment` / `scan_error` text allocations when `options.include_tags` is false.
-    pub fn get_tracks_with_options(
-        &self,
-        ids: &[i64],
-        options: TrackQueryOptions,
-    ) -> DbResult<Vec<TrackDetail>> {
-        let telemetry = self.handle.telemetry();
-        telemetry.observe_op(MetricOp::DbGetTracks, || {
-            self.handle
-                .with_read(|conn| get_tracks_on_conn(conn, telemetry, ids, options))
-        })
     }
 
     pub fn get_track_cover_source(&self, track_id: i64) -> DbResult<Option<TrackCoverSource>> {
@@ -347,9 +351,9 @@ impl LibraryRepository {
     /// Count, duration, containers, cover and shared tag fields of `track_ids` (repeats count
     /// once; unknown ids are ignored), without decoding `tags` JSON. See `selection_summary`.
     pub fn summarize_selection(&self, track_ids: &[i64]) -> DbResult<SelectionSummary> {
-        let telemetry = self.handle.telemetry();
+        let t = self.handle.telemetry();
         self.handle
-            .with_read(|conn| summarize_selection_on_conn(conn, telemetry, None, track_ids))
+            .with_read(|c| summarize_selection_on_conn(c, t, None, track_ids))
     }
 
     /// [`Self::summarize_selection`] restricted to members of `worklist_id`. `NotFound` for an
@@ -359,25 +363,20 @@ impl LibraryRepository {
         worklist_id: i64,
         track_ids: &[i64],
     ) -> DbResult<SelectionSummary> {
-        let telemetry = self.handle.telemetry();
-        self.handle.with_read(|conn| {
-            summarize_selection_on_conn(conn, telemetry, Some(worklist_id), track_ids)
-        })
+        let t = self.handle.telemetry();
+        self.handle
+            .with_read(|c| summarize_selection_on_conn(c, t, Some(worklist_id), track_ids))
     }
 
     pub fn mark_missing_paths(&self, paths: &[String]) -> DbResult<usize> {
-        let telemetry = self.handle.telemetry();
-        telemetry.observe_op(MetricOp::DbMarkMissingPaths, || {
-            self.handle
-                .with_transaction(|tx| mark_missing_paths_on_conn(tx, telemetry, paths))
+        self.tx_op(MetricOp::DbMarkMissingPaths, |tx, t| {
+            update_paths(tx, t, paths, 1, r#""missing" = 0"#)
         })
     }
 
     pub fn unmark_missing_paths(&self, paths: &[String]) -> DbResult<usize> {
-        let telemetry = self.handle.telemetry();
-        telemetry.observe_op(MetricOp::DbUnmarkMissingPaths, || {
-            self.handle
-                .with_transaction(|tx| unmark_missing_paths_on_conn(tx, telemetry, paths))
+        self.tx_op(MetricOp::DbUnmarkMissingPaths, |tx, t| {
+            update_paths(tx, t, paths, 0, r#""missing" != 0"#)
         })
     }
 
@@ -385,39 +384,15 @@ impl LibraryRepository {
         self.mark_missing_in_root_with_platform(root, cfg!(windows))
     }
 
-    pub fn mark_missing_in_root_with_platform(
-        &self,
-        root: &str,
-        windows_mode: bool,
-    ) -> DbResult<usize> {
-        let telemetry = self.handle.telemetry();
-        telemetry.observe_op(MetricOp::DbMarkMissingInRoot, || {
-            self.handle.with_conn_mut(|conn| {
-                mark_missing_in_root_on_conn(conn, telemetry, root, windows_mode)
-            })
-        })
-    }
-
-    pub fn remove_tracks(&self, ids: &[i64]) -> DbResult<usize> {
-        let telemetry = self.handle.telemetry();
-        telemetry.observe_op(MetricOp::DbRemoveTracks, || {
-            self.handle
-                .with_transaction(|tx| remove_tracks_on_conn(tx, telemetry, ids))
-        })
-    }
-
     pub fn managed_track_paths(&self) -> DbResult<Vec<String>> {
-        let telemetry = self.handle.telemetry();
-        telemetry.observe_op(MetricOp::DbManagedTrackPaths, || {
-            self.handle.with_read(|conn| {
-                query_vec_cached(
-                    conn,
-                    telemetry,
-                    r#"SELECT DISTINCT "path" FROM "tracks" ORDER BY "path" ASC"#,
-                    (),
-                    |row| row.get(0),
-                )
-            })
+        self.read_op(MetricOp::DbManagedTrackPaths, |conn, t| {
+            query_vec_cached(
+                conn,
+                t,
+                r#"SELECT DISTINCT "path" FROM "tracks" ORDER BY "path" ASC"#,
+                (),
+                |row| row.get(0),
+            )
         })
     }
 
@@ -425,19 +400,21 @@ impl LibraryRepository {
     /// grouped pass and cached until the data changes (see `library_stats`), so text, sort and
     /// filter changes do not recompute them.
     pub fn view_counts(&self, worklist_id: Option<i64>) -> DbResult<ViewCounts> {
-        let telemetry = self.handle.telemetry();
-        telemetry.observe_op(MetricOp::DbViewCounts, || {
-            library_stats(&self.handle, worklist_id).map(|stats| stats.counts)
-        })
+        self.handle
+            .telemetry()
+            .observe_op(MetricOp::DbViewCounts, || {
+                library_stats(&self.handle, worklist_id).map(|stats| stats.counts)
+            })
     }
 
     /// Overview for the library or one worklist, from the same cached pass as
     /// [`Self::view_counts`].
     pub fn overview(&self, worklist_id: Option<i64>) -> DbResult<Overview> {
-        let telemetry = self.handle.telemetry();
-        telemetry.observe_op(MetricOp::DbOverview, || {
-            library_stats(&self.handle, worklist_id).map(|stats| stats.overview)
-        })
+        self.handle
+            .telemetry()
+            .observe_op(MetricOp::DbOverview, || {
+                library_stats(&self.handle, worklist_id).map(|stats| stats.overview)
+            })
     }
 
     /// Times view counts and the overview were computed instead of served from the cache.
@@ -445,114 +422,66 @@ impl LibraryRepository {
         self.handle.stats_cache().misses()
     }
 
-    pub fn list_field_values(
+    repo_cached_read!(list_field_values, DbListFieldValues, get_or_compute_field_values, list_field_values_on_conn, (field: ListField, worklist_id: Option<i64>), Vec<ValueCount>);
+    repo_cached_read!(list_albums, DbListAlbums, get_or_compute_albums, list_albums_on_conn, (worklist_id: Option<i64>), Vec<AlbumGroup>);
+    repo_cached_read!(list_artists, DbListArtists, get_or_compute_artists, list_artists_on_conn, (worklist_id: Option<i64>), Vec<ArtistGroup>);
+
+    /// Queries full or tags-free `TrackDetail` rows matching `query`.
+    pub fn query_track_details(
         &self,
-        field: ListField,
-        worklist_id: Option<i64>,
-    ) -> DbResult<Vec<ValueCount>> {
-        let telemetry = self.handle.telemetry();
-        telemetry.observe_op(MetricOp::DbListFieldValues, || {
-            self.handle
-                .with_read(|conn| list_field_values_on_conn(conn, telemetry, field, worklist_id))
+        query: &LibraryQuery,
+        options: TrackQueryOptions,
+    ) -> DbResult<Vec<TrackDetail>> {
+        self.read_op(MetricOp::DbQueryTracks, |conn, t| {
+            query_track_details_on_conn(
+                conn,
+                t,
+                self.handle.stats_cache(),
+                self.handle.data_revision(),
+                query,
+                options,
+            )
         })
     }
 
-    pub fn list_albums(&self, worklist_id: Option<i64>) -> DbResult<Vec<AlbumGroup>> {
-        let telemetry = self.handle.telemetry();
-        telemetry.observe_op(MetricOp::DbListAlbums, || {
-            self.handle
-                .with_read(|conn| list_albums_on_conn(conn, telemetry, worklist_id))
-        })
-    }
-
-    pub fn album_tracks(&self, key: &str, worklist_id: Option<i64>) -> DbResult<Vec<TrackRow>> {
-        let telemetry = self.handle.telemetry();
-        telemetry.observe_op(MetricOp::DbAlbumTracks, || {
-            self.handle
-                .with_read(|conn| album_tracks_on_conn(conn, telemetry, key, worklist_id))
-        })
-    }
-
-    pub fn list_artists(&self, worklist_id: Option<i64>) -> DbResult<Vec<ArtistGroup>> {
-        let telemetry = self.handle.telemetry();
-        telemetry.observe_op(MetricOp::DbListArtists, || {
-            self.handle
-                .with_read(|conn| list_artists_on_conn(conn, telemetry, worklist_id))
-        })
-    }
-
-    pub fn list_worklists(&self) -> DbResult<Vec<WorklistSummary>> {
-        let telemetry = self.handle.telemetry();
-        telemetry.observe_op(MetricOp::DbListWorklists, || {
-            self.handle
-                .with_read(|conn| list_worklists_on_conn(conn, telemetry))
-        })
-    }
-
-    pub fn list_track_worklist_ids(&self, track_id: i64) -> DbResult<Vec<i64>> {
-        let telemetry = self.handle.telemetry();
-        telemetry.observe_op(MetricOp::DbListTrackWorklistIds, || {
-            self.handle
-                .with_read(|conn| list_track_worklist_ids_on_conn(conn, telemetry, track_id))
-        })
-    }
-
-    pub fn create_worklist(&self, name: &str, insert_at: Option<i64>) -> DbResult<WorklistSummary> {
-        let telemetry = self.handle.telemetry();
-        telemetry.observe_op(MetricOp::DbCreateWorklist, || {
-            self.handle
-                .with_transaction(|tx| create_worklist_on_conn(tx, telemetry, name, insert_at))
-        })
-    }
-
-    pub fn rename_worklist(&self, worklist_id: i64, name: &str) -> DbResult<WorklistSummary> {
-        let telemetry = self.handle.telemetry();
-        telemetry.observe_op(MetricOp::DbRenameWorklist, || {
-            self.handle
-                .with_conn_mut(|conn| rename_worklist_on_conn(conn, telemetry, worklist_id, name))
-        })
-    }
-
-    pub fn reorder_worklists(&self, ordered_ids: &[i64]) -> DbResult<()> {
-        let telemetry = self.handle.telemetry();
-        telemetry.observe_op(MetricOp::DbReorderWorklists, || {
-            self.handle
-                .with_transaction(|tx| reorder_worklists_on_conn(tx, telemetry, ordered_ids))
-        })
-    }
-
-    pub fn duplicate_worklist(&self, source_id: i64, new_name: &str) -> DbResult<WorklistSummary> {
-        let telemetry = self.handle.telemetry();
-        telemetry.observe_op(MetricOp::DbDuplicateWorklist, || {
-            self.handle.with_transaction(|tx| {
-                duplicate_worklist_on_conn(tx, telemetry, source_id, new_name)
-            })
-        })
-    }
-
-    pub fn clear_worklist(&self, worklist_id: i64) -> DbResult<()> {
-        let telemetry = self.handle.telemetry();
-        telemetry.observe_op(MetricOp::DbClearWorklist, || {
-            self.handle
-                .with_transaction(|tx| clear_worklist_on_conn(tx, telemetry, worklist_id))
-        })
-    }
-
-    pub fn delete_worklist(&self, worklist_id: i64) -> DbResult<()> {
-        let telemetry = self.handle.telemetry();
-        telemetry.observe_op(MetricOp::DbDeleteWorklist, || {
-            self.handle
-                .with_conn_mut(|conn| delete_worklist_on_conn(conn, telemetry, worklist_id))
-        })
-    }
-
-    pub fn add_tracks_to_worklist(&self, worklist_id: i64, track_ids: &[i64]) -> DbResult<usize> {
-        let telemetry = self.handle.telemetry();
-        telemetry.observe_op(MetricOp::DbAddTracksToWorklist, || {
-            self.handle.with_transaction(|tx| {
-                add_tracks_to_worklist_on_conn(tx, telemetry, worklist_id, track_ids)
-            })
-        })
+    repo_op! {
+        /// Fetches `TrackDetail` records for `ids`, optionally skipping `tags` JSON parsing
+        /// and heavy `comment` / `scan_error` text allocations when `options.include_tags` is false.
+        pub fn get_tracks_with_options(&self, ids: &[i64], options: TrackQueryOptions) -> DbResult<Vec<TrackDetail>> = read_op(DbGetTracks, get_tracks_on_conn);
+        pub fn mark_missing_in_root_with_platform(&self, root: &str, windows_mode: bool) -> DbResult<usize> = write_op(DbMarkMissingInRoot, mark_missing_in_root_on_conn);
+        pub fn remove_tracks(&self, ids: &[i64]) -> DbResult<usize> = tx_op(DbRemoveTracks, remove_tracks_on_conn);
+        pub fn album_tracks(&self, key: &str, worklist_id: Option<i64>) -> DbResult<Vec<TrackRow>> = read_op(DbAlbumTracks, album_tracks_on_conn);
+        pub fn list_worklists(&self) -> DbResult<Vec<WorklistSummary>> = read_op(DbListWorklists, list_worklists_on_conn);
+        pub fn list_track_worklist_ids(&self, track_id: i64) -> DbResult<Vec<i64>> = read_op(DbListTrackWorklistIds, list_track_worklist_ids_on_conn);
+        pub fn create_worklist(&self, name: &str, insert_at: Option<i64>) -> DbResult<WorklistSummary> = tx_op(DbCreateWorklist, create_worklist_on_conn);
+        pub fn rename_worklist(&self, worklist_id: i64, name: &str) -> DbResult<WorklistSummary> = write_op(DbRenameWorklist, rename_worklist_on_conn);
+        pub fn reorder_worklists(&self, ordered_ids: &[i64]) -> DbResult<()> = tx_op(DbReorderWorklists, reorder_worklists_on_conn);
+        pub fn duplicate_worklist(&self, source_id: i64, new_name: &str) -> DbResult<WorklistSummary> = tx_op(DbDuplicateWorklist, duplicate_worklist_on_conn);
+        pub fn clear_worklist(&self, worklist_id: i64) -> DbResult<()> = tx_op(DbClearWorklist, clear_worklist_on_conn);
+        pub fn delete_worklist(&self, worklist_id: i64) -> DbResult<()> = write_op(DbDeleteWorklist, delete_worklist_on_conn);
+        pub fn add_tracks_to_worklist(&self, worklist_id: i64, track_ids: &[i64]) -> DbResult<usize> = tx_op(DbAddTracksToWorklist, add_tracks_to_worklist_on_conn);
+        pub fn remove_tracks_from_worklist(&self, worklist_id: i64, track_ids: &[i64]) -> DbResult<usize> = tx_op(DbRemoveTracksFromWorklist, remove_tracks_from_worklist_on_conn);
+        pub fn reorder_worklist_tracks(&self, worklist_id: i64, ordered_track_ids: &[i64]) -> DbResult<()> = tx_op(DbReorderWorklistTracks, reorder_worklist_tracks_on_conn);
+        /// Every member of `worklist_id` in manual order (`position`, then `track_id`), ids only.
+        /// `NotFound` when the worklist does not exist.
+        pub fn worklist_track_ids(&self, worklist_id: i64) -> DbResult<Vec<i64>> = read_op(DbWorklistTrackIds, worklist_track_ids_on_conn);
+        /// The ids of every track `query` matches, in the order [`Self::query_tracks_table`] pages
+        /// them (same view, text, filter, scope and sort semantics). `limit` and `offset` are
+        /// ignored: the whole result is returned.
+        pub fn query_track_ids(&self, query: &LibraryQuery) -> DbResult<Vec<i64>> = read_op(DbQueryTrackIds, query_track_ids_on_conn);
+        /// For every worklist holding any of `track_ids`, how many of them it holds, ordered by
+        /// worklist id. Repeated ids count once; unknown ids are ignored. One statement for any
+        /// number of ids.
+        pub fn worklist_membership_counts(&self, track_ids: &[i64]) -> DbResult<Vec<WorklistMembershipCount>> = read_op(DbWorklistMembershipCounts, worklist_membership_counts_on_conn);
+        /// Pastes clipboard tracks into a worklist in one transaction; see [`PasteTracksParams`].
+        pub fn paste_worklist_tracks(&self, params: &PasteTracksParams) -> DbResult<PasteTracksResult> = tx_op(DbPasteWorklistTracks, paste_worklist_tracks_on_conn);
+        /// Validates `params` against the live membership and applies the new manual order in one
+        /// transaction, rewriting as few positions as possible; see `worklist_order`.
+        pub fn reorder_worklist(&self, params: &ReorderWorklistParams) -> DbResult<WorklistOrderResult> = tx_op(DbApplyWorklistOrder, reorder_worklist_on_conn);
+        pub fn list_library_roots(&self) -> DbResult<Vec<LibraryRootRow>> = read_op(DbListLibraryRoots, list_library_roots_on_conn);
+        pub fn upsert_library_root(&self, root_path: &str) -> DbResult<LibraryRootRow> = write_op(DbUpsertLibraryRoot, upsert_library_root_on_conn);
+        pub fn update_root_last_scan(&self, root_path: &str, scanned_at_iso: &str) -> DbResult<()> = write_op(DbUpdateRootLastScan, update_root_last_scan_on_conn);
+        pub fn remove_library_root(&self, root_path: &str) -> DbResult<usize> = write_op(DbRemoveLibraryRoot, remove_library_root_on_conn);
     }
 
     pub fn move_tracks_between_worklists(
@@ -561,79 +490,17 @@ impl LibraryRepository {
         to_worklist_id: i64,
         track_ids: &[i64],
     ) -> DbResult<usize> {
-        let telemetry = self.handle.telemetry();
-        telemetry.observe_op(MetricOp::DbMoveTracksBetweenWorklists, || {
-            if from_worklist_id == to_worklist_id {
-                return Ok(0);
-            }
-            self.handle.with_transaction(|tx| {
-                get_worklist_or_throw(tx, telemetry, from_worklist_id)?;
-                let added =
-                    add_tracks_to_worklist_on_conn(tx, telemetry, to_worklist_id, track_ids)?;
-                remove_tracks_from_worklist_on_conn(tx, telemetry, from_worklist_id, track_ids)?;
-                Ok(added)
-            })
-        })
-    }
-
-    pub fn remove_tracks_from_worklist(
-        &self,
-        worklist_id: i64,
-        track_ids: &[i64],
-    ) -> DbResult<usize> {
-        let telemetry = self.handle.telemetry();
-        telemetry.observe_op(MetricOp::DbRemoveTracksFromWorklist, || {
-            self.handle.with_transaction(|tx| {
-                remove_tracks_from_worklist_on_conn(tx, telemetry, worklist_id, track_ids)
-            })
-        })
-    }
-
-    pub fn reorder_worklist_tracks(
-        &self,
-        worklist_id: i64,
-        ordered_track_ids: &[i64],
-    ) -> DbResult<()> {
-        let telemetry = self.handle.telemetry();
-        telemetry.observe_op(MetricOp::DbReorderWorklistTracks, || {
-            self.handle.with_transaction(|tx| {
-                reorder_worklist_tracks_on_conn(tx, telemetry, worklist_id, ordered_track_ids)
-            })
-        })
-    }
-
-    /// Every member of `worklist_id` in manual order (`position`, then `track_id`), ids only.
-    /// `NotFound` when the worklist does not exist.
-    pub fn worklist_track_ids(&self, worklist_id: i64) -> DbResult<Vec<i64>> {
-        let telemetry = self.handle.telemetry();
-        telemetry.observe_op(MetricOp::DbWorklistTrackIds, || {
-            self.handle
-                .with_read(|conn| worklist_track_ids_on_conn(conn, telemetry, worklist_id))
-        })
-    }
-
-    /// The ids of every track `query` matches, in the order [`Self::query_tracks_table`] pages
-    /// them (same view, text, filter, scope and sort semantics). `limit` and `offset` are
-    /// ignored: the whole result is returned.
-    pub fn query_track_ids(&self, query: &LibraryQuery) -> DbResult<Vec<i64>> {
-        let telemetry = self.handle.telemetry();
-        telemetry.observe_op(MetricOp::DbQueryTrackIds, || {
-            self.handle
-                .with_read(|conn| query_track_ids_on_conn(conn, telemetry, query))
-        })
-    }
-
-    /// For every worklist holding any of `track_ids`, how many of them it holds, ordered by
-    /// worklist id. Repeated ids count once; unknown ids are ignored. One statement for any
-    /// number of ids.
-    pub fn worklist_membership_counts(
-        &self,
-        track_ids: &[i64],
-    ) -> DbResult<Vec<WorklistMembershipCount>> {
-        let telemetry = self.handle.telemetry();
-        telemetry.observe_op(MetricOp::DbWorklistMembershipCounts, || {
-            self.handle
-                .with_read(|conn| worklist_membership_counts_on_conn(conn, telemetry, track_ids))
+        if from_worklist_id == to_worklist_id {
+            return self
+                .handle
+                .telemetry()
+                .observe_op(MetricOp::DbMoveTracksBetweenWorklists, || Ok(0));
+        }
+        self.tx_op(MetricOp::DbMoveTracksBetweenWorklists, |tx, t| {
+            get_worklist_or_throw(tx, t, from_worklist_id)?;
+            let added = add_tracks_to_worklist_on_conn(tx, t, to_worklist_id, track_ids)?;
+            remove_tracks_from_worklist_on_conn(tx, t, from_worklist_id, track_ids)?;
+            Ok(added)
         })
     }
 
@@ -683,91 +550,27 @@ impl LibraryRepository {
         })
     }
 
-    /// Pastes clipboard tracks into a worklist in one transaction; see [`PasteTracksParams`].
-    pub fn paste_worklist_tracks(&self, params: &PasteTracksParams) -> DbResult<PasteTracksResult> {
-        let telemetry = self.handle.telemetry();
-        telemetry.observe_op(MetricOp::DbPasteWorklistTracks, || {
-            self.handle
-                .with_transaction(|tx| paste_worklist_tracks_on_conn(tx, telemetry, params))
-        })
-    }
-
-    /// Validates `params` against the live membership and applies the new manual order in one
-    /// transaction, rewriting as few positions as possible; see `worklist_order`.
-    pub fn reorder_worklist(
-        &self,
-        params: &ReorderWorklistParams,
-    ) -> DbResult<WorklistOrderResult> {
-        let telemetry = self.handle.telemetry();
-        telemetry.observe_op(MetricOp::DbApplyWorklistOrder, || {
-            self.handle
-                .with_transaction(|tx| reorder_worklist_on_conn(tx, telemetry, params))
-        })
-    }
-
-    pub fn list_library_roots(&self) -> DbResult<Vec<LibraryRootRow>> {
-        let telemetry = self.handle.telemetry();
-        telemetry.observe_op(MetricOp::DbListLibraryRoots, || {
-            self.handle
-                .with_read(|conn| list_library_roots_on_conn(conn, telemetry))
-        })
-    }
-
-    pub fn upsert_library_root(&self, root_path: &str) -> DbResult<LibraryRootRow> {
-        let telemetry = self.handle.telemetry();
-        telemetry.observe_op(MetricOp::DbUpsertLibraryRoot, || {
-            self.handle
-                .with_conn_mut(|conn| upsert_library_root_on_conn(conn, telemetry, root_path))
-        })
-    }
-
-    pub fn update_root_last_scan(&self, root_path: &str, scanned_at_iso: &str) -> DbResult<()> {
-        let telemetry = self.handle.telemetry();
-        telemetry.observe_op(MetricOp::DbUpdateRootLastScan, || {
-            self.handle.with_conn_mut(|conn| {
-                update_root_last_scan_on_conn(conn, telemetry, root_path, scanned_at_iso)
-            })
-        })
-    }
-
-    pub fn remove_library_root(&self, root_path: &str) -> DbResult<usize> {
-        let telemetry = self.handle.telemetry();
-        telemetry.observe_op(MetricOp::DbRemoveLibraryRoot, || {
-            self.handle
-                .with_conn_mut(|conn| remove_library_root_on_conn(conn, telemetry, root_path))
-        })
-    }
-
     pub fn get_setting(&self, key: &str) -> DbResult<Option<String>> {
-        let telemetry = self.handle.telemetry();
-        telemetry.observe_op(MetricOp::DbGetSetting, || {
-            self.handle.with_read(|conn| {
-                let value = get_setting_on_conn(conn, key)?;
-                telemetry.record_db_query(usize::from(value.is_some()));
-                Ok(value)
-            })
+        self.read_op(MetricOp::DbGetSetting, |conn, t| {
+            let value = get_setting_on_conn(conn, key)?;
+            t.record_db_query(usize::from(value.is_some()));
+            Ok(value)
         })
     }
 
     pub fn set_setting(&self, key: &str, json_value: &str) -> DbResult<()> {
-        let telemetry = self.handle.telemetry();
-        telemetry.observe_op(MetricOp::DbSetSetting, || {
-            self.handle.with_conn_mut(|conn| {
-                set_setting_on_conn(conn, key, json_value)?;
-                telemetry.record_db_write(1);
-                Ok(())
-            })
+        self.write_op(MetricOp::DbSetSetting, |conn, t| {
+            set_setting_on_conn(conn, key, json_value)?;
+            t.record_db_write(1);
+            Ok(())
         })
     }
 
     pub fn delete_setting(&self, key: &str) -> DbResult<usize> {
-        let telemetry = self.handle.telemetry();
-        telemetry.observe_op(MetricOp::DbDeleteSetting, || {
-            self.handle.with_conn_mut(|conn| {
-                let deleted = delete_setting_on_conn(conn, key)?;
-                telemetry.record_db_write(deleted);
-                Ok(deleted)
-            })
+        self.write_op(MetricOp::DbDeleteSetting, |conn, t| {
+            let deleted = delete_setting_on_conn(conn, key)?;
+            t.record_db_write(deleted);
+            Ok(deleted)
         })
     }
 }
@@ -783,11 +586,26 @@ where
     P: rusqlite::Params,
     F: FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
 {
+    query_vec_cached_cap(conn, telemetry, sql, params, 0, map)
+}
+
+fn query_vec_cached_cap<T, P, F>(
+    conn: &Connection,
+    telemetry: &InvocationMetricsRegistry,
+    sql: &str,
+    params: P,
+    capacity: usize,
+    mut map: F,
+) -> DbResult<Vec<T>>
+where
+    P: rusqlite::Params,
+    F: FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+{
     let mut stmt = conn.prepare_cached(sql)?;
-    let rows = stmt.query_map(params, map)?;
-    let mut out = Vec::new();
-    for row in rows {
-        out.push(row?);
+    let mut rows = stmt.query(params)?;
+    let mut out = Vec::with_capacity(capacity);
+    while let Some(row) = rows.next()? {
+        out.push(map(row)?);
     }
     telemetry.record_db_query(out.len());
     Ok(out)
@@ -833,11 +651,83 @@ fn read_track_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TrackRow> {
     })
 }
 
-fn parse_tags(raw: &str) -> BTreeMap<String, Vec<String>> {
+fn parse_tags_fast(raw: &str) -> Option<BTreeMap<String, Vec<String>>> {
+    let b = raw.as_bytes();
+    let mut i = 0;
+    let ws = |i: &mut usize| {
+        while *i < b.len() && matches!(b[*i], b' ' | b'\t' | b'\n' | b'\r') {
+            *i += 1;
+        }
+    };
+    let expect = |i: &mut usize, ch: u8| -> Option<()> {
+        ws(i);
+        (*b.get(*i)? == ch).then(|| *i += 1)
+    };
+    let read_str = |i: &mut usize| -> Option<&str> {
+        expect(i, b'"')?;
+        let start = *i;
+        let rel = b[start..]
+            .iter()
+            .position(|&c| c == b'"' || c == b'\\' || c < 0x20)?;
+        (b[start + rel] == b'"').then(|| {
+            *i = start + rel + 1;
+            &raw[start..start + rel]
+        })
+    };
+    expect(&mut i, b'{')?;
+    let mut map = BTreeMap::new();
+    ws(&mut i);
+    if b.get(i) == Some(&b'}') {
+        i += 1;
+        ws(&mut i);
+        return (i == b.len()).then_some(map);
+    }
+    loop {
+        let key = read_str(&mut i)?;
+        expect(&mut i, b':')?;
+        expect(&mut i, b'[')?;
+        ws(&mut i);
+        let vals = if b.get(i) == Some(&b']') {
+            i += 1;
+            Vec::new()
+        } else {
+            let mut vals = vec![read_str(&mut i)?.to_owned()];
+            loop {
+                ws(&mut i);
+                match b.get(i) {
+                    Some(&b',') => {
+                        i += 1;
+                        vals.push(read_str(&mut i)?.to_owned());
+                    }
+                    Some(&b']') => {
+                        i += 1;
+                        break;
+                    }
+                    _ => return None,
+                }
+            }
+            vals
+        };
+        map.insert(key.to_owned(), vals);
+        ws(&mut i);
+        match b.get(i) {
+            Some(&b',') => i += 1,
+            Some(&b'}') => {
+                i += 1;
+                break;
+            }
+            _ => return None,
+        }
+    }
+    ws(&mut i);
+    (i == b.len()).then_some(map)
+}
+
+pub(crate) fn parse_tags(raw: &str) -> BTreeMap<String, Vec<String>> {
     if raw == "{}" || raw.is_empty() {
         return BTreeMap::new();
     }
-    serde_json::from_str(raw).unwrap_or_default()
+    parse_tags_fast(raw).unwrap_or_else(|| serde_json::from_str(raw).unwrap_or_default())
 }
 
 fn read_track_detail_with_options(
@@ -845,11 +735,16 @@ fn read_track_detail_with_options(
     include_tags: bool,
 ) -> rusqlite::Result<TrackDetail> {
     let track_row = read_track_row(row)?;
-    let (comment, tags, scan_error_message) = if include_tags {
+    let (comment, tags, updated_at, scan_error_message) = if include_tags {
         let tags_raw = row.get_ref(37)?.as_str()?;
-        (row.get(36)?, parse_tags(tags_raw), row.get(39)?)
+        (
+            row.get(36)?,
+            parse_tags(tags_raw),
+            row.get(38)?,
+            row.get(39)?,
+        )
     } else {
-        (None, BTreeMap::new(), None)
+        (None, BTreeMap::new(), row.get(36)?, None)
     };
     Ok(TrackDetail {
         row: track_row,
@@ -861,7 +756,7 @@ fn read_track_detail_with_options(
         comment,
         tags,
         scan_error_message,
-        updated_at: row.get(38)?,
+        updated_at,
     })
 }
 
@@ -1062,61 +957,54 @@ fn apply_filters(
 }
 
 fn push_filter_clauses(sql: &mut FilterSql, filters: &LibraryFilters) -> DbResult<()> {
-    if let Some(format) = filters.format.as_ref() {
-        sql.conditions
-            .push(r#""tracks"."container" = ?"#.to_owned());
-        sql.params.push(SqlValue::Text(format.clone()));
+    if let Some(format) = &filters.format {
+        sql.push(
+            r#""tracks"."container" = ?"#,
+            SqlValue::Text(format.clone()),
+        );
     }
-    if let Some(formats) = filters.formats.as_ref()
+    if let Some(formats) = &filters.formats
         && !formats.is_empty()
     {
-        let lowered: Vec<String> = formats.iter().map(|value| value.to_lowercase()).collect();
         sql.conditions.push(format!(
             r#"lower("tracks"."container") IN ({})"#,
-            placeholders(lowered.len())
+            placeholders(formats.len())
         ));
-        for value in lowered {
-            sql.params.push(SqlValue::Text(value));
-        }
-    }
-    if let Some(codec) = filters.codec.as_ref() {
-        sql.conditions.push(r#""tracks"."codec" = ?"#.to_owned());
-        sql.params.push(SqlValue::Text(codec.clone()));
-    }
-    if let Some(prefix) = filters.path_prefix.as_ref() {
-        sql.conditions
-            .push(format!(r#""tracks"."path" LIKE ? {LIKE_ESCAPE_SQL}"#));
         sql.params
-            .push(SqlValue::Text(format!("{}%", escape_like(prefix))));
+            .extend(formats.iter().map(|v| SqlValue::Text(v.to_lowercase())));
+    }
+    if let Some(codec) = &filters.codec {
+        sql.push(r#""tracks"."codec" = ?"#, SqlValue::Text(codec.clone()));
+    }
+    if let Some(prefix) = &filters.path_prefix {
+        sql.push(
+            format!(r#""tracks"."path" LIKE ? {LIKE_ESCAPE_SQL}"#),
+            SqlValue::Text(format!("{}%", escape_like(prefix))),
+        );
     }
     if let Some(has_cover) = filters.has_cover {
+        sql.push(
+            r#""tracks"."has_cover" = ?"#,
+            SqlValue::Int(i64::from(has_cover)),
+        );
+    }
+    if let Some(v) = filters.min_bitrate {
+        sql.push(r#""tracks"."bitrate" >= ?"#, SqlValue::Real(v));
+    }
+    if let Some(v) = filters.max_bitrate {
+        sql.push(r#""tracks"."bitrate" <= ?"#, SqlValue::Real(v));
+    }
+    if let Some(v) = filters.min_year {
+        sql.push(r#""tracks"."year" >= ?"#, SqlValue::Int(v));
+    }
+    if let Some(v) = filters.max_year {
+        sql.push(r#""tracks"."year" <= ?"#, SqlValue::Int(v));
+    }
+    if let Some(fields) = &filters.missing_fields {
         sql.conditions
-            .push(r#""tracks"."has_cover" = ?"#.to_owned());
-        sql.params
-            .push(SqlValue::Int(if has_cover { 1 } else { 0 }));
+            .extend(fields.iter().map(|f| missing_field_sql(*f).to_owned()));
     }
-    if let Some(min_bitrate) = filters.min_bitrate {
-        sql.conditions.push(r#""tracks"."bitrate" >= ?"#.to_owned());
-        sql.params.push(SqlValue::Real(min_bitrate));
-    }
-    if let Some(max_bitrate) = filters.max_bitrate {
-        sql.conditions.push(r#""tracks"."bitrate" <= ?"#.to_owned());
-        sql.params.push(SqlValue::Real(max_bitrate));
-    }
-    if let Some(min_year) = filters.min_year {
-        sql.conditions.push(r#""tracks"."year" >= ?"#.to_owned());
-        sql.params.push(SqlValue::Int(min_year));
-    }
-    if let Some(max_year) = filters.max_year {
-        sql.conditions.push(r#""tracks"."year" <= ?"#.to_owned());
-        sql.params.push(SqlValue::Int(max_year));
-    }
-    if let Some(fields) = filters.missing_fields.as_ref() {
-        for field in fields {
-            sql.conditions.push(missing_field_sql(*field).to_owned());
-        }
-    }
-    if let Some(tags) = filters.missing_tags.as_ref() {
+    if let Some(tags) = &filters.missing_tags {
         for raw_key in tags {
             let key = raw_key
                 .trim_matches(is_ecmascript_whitespace)
@@ -1128,31 +1016,19 @@ fn push_filter_clauses(sql: &mut FilterSql, filters: &LibraryFilters) -> DbResul
             }
             let json_path = format!("$.{key}");
             sql.conditions.push(
-                r#"(
-            json_type("tracks"."tags", ?) IS NULL
-            OR json_type("tracks"."tags", ?) = 'null'
-            OR (json_type("tracks"."tags", ?) = 'text' AND json_extract("tracks"."tags", ?) = '')
-            OR (
-              json_type("tracks"."tags", ?) = 'array'
-              AND NOT EXISTS (
-                SELECT 1 FROM json_each("tracks"."tags", ?) "je"
-                WHERE "je"."value" IS NOT NULL AND "je"."value" != ''
-              )
-            )
-          )"#
-                .to_owned(),
+                r#"(json_type("tracks"."tags", ?) IS NULL OR json_type("tracks"."tags", ?) = 'null' OR (json_type("tracks"."tags", ?) = 'text' AND json_extract("tracks"."tags", ?) = '') OR (json_type("tracks"."tags", ?) = 'array' AND NOT EXISTS (SELECT 1 FROM json_each("tracks"."tags", ?) "je" WHERE "je"."value" IS NOT NULL AND "je"."value" != '')))"#
+                    .to_owned(),
             );
-            for _ in 0..6 {
-                sql.params.push(SqlValue::Text(json_path.clone()));
-            }
+            sql.params
+                .extend((0..6).map(|_| SqlValue::Text(json_path.clone())));
         }
     }
-    if let Some(attention) = filters.attention.as_ref()
+    if let Some(attention) = &filters.attention
         && !attention.is_empty()
     {
         let union = attention
             .iter()
-            .map(|reason| attention_sql(*reason))
+            .map(|r| attention_sql(*r))
             .collect::<Vec<_>>()
             .join(" OR ");
         sql.conditions.push(format!("({union})"));
@@ -1167,6 +1043,25 @@ fn where_clause(filter: &FilterSql) -> String {
         format!(" WHERE {}", filter.conditions.join(" AND "))
     }
 }
+
+const DEFAULT_SORTS: [SortSpec; 4] = [
+    SortSpec {
+        field: SortField::Artist,
+        dir: SortDir::Asc,
+    },
+    SortSpec {
+        field: SortField::Album,
+        dir: SortDir::Asc,
+    },
+    SortSpec {
+        field: SortField::DiscNo,
+        dir: SortDir::Asc,
+    },
+    SortSpec {
+        field: SortField::TrackNo,
+        dir: SortDir::Asc,
+    },
+];
 
 fn resolve_sorts(query: &LibraryQuery) -> DbResult<Vec<SortSpec>> {
     let then_by_len = query.then_by.as_ref().map_or(0, Vec::len);
@@ -1187,24 +1082,7 @@ fn resolve_sorts(query: &LibraryQuery) -> DbResult<Vec<SortSpec>> {
     {
         then_by.clone()
     } else {
-        vec![
-            SortSpec {
-                field: SortField::Artist,
-                dir: SortDir::Asc,
-            },
-            SortSpec {
-                field: SortField::Album,
-                dir: SortDir::Asc,
-            },
-            SortSpec {
-                field: SortField::DiscNo,
-                dir: SortDir::Asc,
-            },
-            SortSpec {
-                field: SortField::TrackNo,
-                dir: SortDir::Asc,
-            },
-        ]
+        DEFAULT_SORTS.to_vec()
     };
     if sorts
         .iter()
@@ -1370,9 +1248,33 @@ fn query_track_ids_on_conn(
     )
 }
 
+fn query_hint_cap(
+    cache: &crate::library_stats::StatsCache,
+    revision: u64,
+    filter: &FilterSql,
+    effective_limit: i64,
+    offset: i64,
+) -> usize {
+    let known_total = if filter.conditions.is_empty() {
+        cache.get_total_count(revision, None)
+    } else {
+        filter
+            .scope_only_worklist_id
+            .and_then(|wl_id| cache.get_total_count(revision, Some(wl_id)))
+    };
+    let cap_limit = known_total
+        .map_or(effective_limit.min(1024), |total| {
+            effective_limit.min(total.saturating_sub(offset).max(0))
+        })
+        .min(MAX_TABLE_QUERY_LIMIT);
+    usize::try_from(cap_limit).unwrap_or(0)
+}
+
 fn query_tracks_on_conn(
     conn: &Connection,
     telemetry: &InvocationMetricsRegistry,
+    cache: &crate::library_stats::StatsCache,
+    revision: u64,
     query: &LibraryQuery,
     max_limit: i64,
     default_limit: i64,
@@ -1380,7 +1282,7 @@ fn query_tracks_on_conn(
     let (filter, where_sql, params, requested_limit, effective_limit, offset, join_sql, order) =
         prepare_query_sql(query, max_limit, default_limit)?;
 
-    if requested_limit == 0 {
+    let resolve_total = |filter: FilterSql| -> DbResult<i64> {
         let count_filter = if join_sql.is_empty() {
             filter
         } else {
@@ -1391,22 +1293,41 @@ fn query_tracks_on_conn(
             };
             apply_filters(query, &cutoff, false)?
         };
+        let cache_scope = if count_filter.conditions.is_empty() {
+            Some(None)
+        } else {
+            count_filter.scope_only_worklist_id.map(Some)
+        };
+        if let Some(scope) = cache_scope
+            && let Some(cached) = cache.get_total_count(revision, scope)
+        {
+            return Ok(cached);
+        }
         let count_where = where_clause(&count_filter);
         let total = count_filtered_tracks(conn, telemetry, &count_filter, &count_where)?;
+        if let Some(scope) = cache_scope {
+            cache.put_total_count(revision, scope, total);
+        }
+        Ok(total)
+    };
+
+    if requested_limit == 0 {
         return Ok(LibraryPage {
             rows: Vec::new(),
-            total,
+            total: resolve_total(filter)?,
         });
     }
 
     let data_sql = format!(
         "SELECT {TRACK_ROW_SELECT} FROM \"tracks\"{join_sql}{where_sql} ORDER BY {order} LIMIT ? OFFSET ?"
     );
-    let rows = query_vec_cached(
+    let hint_cap = query_hint_cap(cache, revision, &filter, effective_limit, offset);
+    let rows = query_vec_cached_cap(
         conn,
         telemetry,
         &data_sql,
         rusqlite::params_from_iter(params.iter()),
+        hint_cap,
         read_track_row,
     )?;
 
@@ -1414,18 +1335,7 @@ fn query_tracks_on_conn(
     let total = if row_count < effective_limit && (offset == 0 || row_count > 0) {
         offset.saturating_add(row_count)
     } else {
-        let count_filter = if join_sql.is_empty() {
-            filter
-        } else {
-            let cutoff = if query.view == Some(rv_core::LibraryView::RecentlyAdded) {
-                recently_added_cutoff_iso()
-            } else {
-                String::new()
-            };
-            apply_filters(query, &cutoff, false)?
-        };
-        let count_where = where_clause(&count_filter);
-        count_filtered_tracks(conn, telemetry, &count_filter, &count_where)?
+        resolve_total(filter)?
     };
     Ok(LibraryPage { rows, total })
 }
@@ -1433,10 +1343,12 @@ fn query_tracks_on_conn(
 fn query_track_details_on_conn(
     conn: &Connection,
     telemetry: &InvocationMetricsRegistry,
+    cache: &crate::library_stats::StatsCache,
+    revision: u64,
     query: &LibraryQuery,
     options: TrackQueryOptions,
 ) -> DbResult<Vec<TrackDetail>> {
-    let (_filter, where_sql, params, requested_limit, _effective_limit, _offset, join_sql, order) =
+    let (filter, where_sql, params, requested_limit, effective_limit, offset, join_sql, order) =
         prepare_query_sql(query, MAX_TABLE_QUERY_LIMIT, MAX_TABLE_QUERY_LIMIT)?;
     if requested_limit == 0 {
         return Ok(Vec::new());
@@ -1449,11 +1361,13 @@ fn query_track_details_on_conn(
     let data_sql = format!(
         "SELECT {select} FROM \"tracks\"{join_sql}{where_sql} ORDER BY {order} LIMIT ? OFFSET ?"
     );
-    query_vec_cached(
+    let hint_cap = query_hint_cap(cache, revision, &filter, effective_limit, offset);
+    query_vec_cached_cap(
         conn,
         telemetry,
         &data_sql,
         rusqlite::params_from_iter(params.iter()),
+        hint_cap,
         |row| read_track_detail_with_options(row, options.include_tags),
     )
 }
@@ -1464,10 +1378,10 @@ fn lookup_existing_track_ids_on_conn<'a>(
     conn: &Connection,
     telemetry: &InvocationMetricsRegistry,
     batch: &'a [NewTrack],
-) -> DbResult<(bool, bool, HashMap<&'a str, i64>)> {
-    let mut table_has_rows =
-        conn.prepare_cached(r#"SELECT EXISTS (SELECT 1 FROM "tracks" LIMIT 1)"#)?;
-    let has_rows: i64 = table_has_rows.query_row((), |row| row.get(0))?;
+) -> DbResult<(usize, bool, HashMap<&'a str, i64>)> {
+    let mut table_count = conn.prepare_cached(r#"SELECT COUNT(*) FROM "tracks""#)?;
+    let existing_rows = usize::try_from(table_count.query_row((), |row| row.get::<_, i64>(0))?)
+        .unwrap_or(usize::MAX);
     telemetry.record_db_query(0);
 
     let mut seen: HashSet<&'a str> = HashSet::with_capacity(batch.len());
@@ -1481,8 +1395,8 @@ fn lookup_existing_track_ids_on_conn<'a>(
         }
     }
 
-    if has_rows == 0 {
-        return Ok((false, has_intra_batch_duplicates, HashMap::new()));
+    if existing_rows == 0 {
+        return Ok((0, has_intra_batch_duplicates, HashMap::new()));
     }
 
     let mut existing = HashMap::with_capacity(unique_keys.len());
@@ -1504,7 +1418,7 @@ fn lookup_existing_track_ids_on_conn<'a>(
         }
         telemetry.record_db_query(read);
     }
-    Ok((true, has_intra_batch_duplicates, existing))
+    Ok((existing_rows, has_intra_batch_duplicates, existing))
 }
 
 fn execute_track_write<'a>(
@@ -1584,6 +1498,9 @@ fn execute_track_write<'a>(
 }
 
 const BULK_FTS_THRESHOLD: usize = 64;
+/// Above this empty-table insert size, building the 29 secondary `"tracks"` B-trees sequentially
+/// via `CREATE INDEX` avoids 30-way random page-cache thrashing during initial library scans.
+const BULK_INDEX_REBUILD_THRESHOLD: usize = 1_024;
 
 fn upsert_tracks_on_conn<'a>(
     conn: &Connection,
@@ -1596,8 +1513,9 @@ fn upsert_tracks_on_conn<'a>(
     let mut track_ids_by_key = BTreeMap::new();
     let mut catalog_cache: HashMap<CatalogCacheKey<'a>, CatalogFields> = HashMap::new();
     let mut tags_buf = Vec::with_capacity(256);
-    let (table_had_rows, has_intra_batch_duplicates, mut existing_ids) =
+    let (existing_table_rows, has_intra_batch_duplicates, mut existing_ids) =
         lookup_existing_track_ids_on_conn(conn, telemetry, batch)?;
+    let table_had_rows = existing_table_rows > 0;
 
     let new_count = batch.len().saturating_sub(existing_ids.len());
     if !has_intra_batch_duplicates && new_count >= BULK_FTS_THRESHOLD {
@@ -1628,13 +1546,20 @@ fn upsert_tracks_on_conn<'a>(
             0
         };
 
+        let rebuild_secondary_indexes = new_count >= BULK_INDEX_REBUILD_THRESHOLD
+            && new_count.saturating_mul(2) >= existing_table_rows;
+        let index_batches = rebuild_secondary_indexes.then(tracks_secondary_index_batches);
+        if let Some((drop_sql, _)) = index_batches {
+            conn.execute_batch(drop_sql)?;
+        }
+
         // Temporarily suspend per-row AFTER INSERT FTS trigger inside this ACID transaction
         // so SQLite can index the whole bulk insert in a single pass without triggering O(N) merges.
         conn.execute_batch(r#"DROP TRIGGER IF EXISTS "tracks_fts_ai""#)?;
         {
             let mut insert_stmt = conn.prepare_cached(INSERT_PLAIN_SQL)?;
             for item in batch {
-                if !existing_ids.contains_key(item.track_key.as_str()) {
+                if existing_ids.is_empty() || !existing_ids.contains_key(item.track_key.as_str()) {
                     execute_track_write(
                         &mut insert_stmt,
                         item,
@@ -1647,6 +1572,9 @@ fn upsert_tracks_on_conn<'a>(
                     track_ids_by_key.insert(item.track_key.clone(), new_id);
                 }
             }
+        }
+        if let Some((_, create_sql)) = index_batches {
+            conn.execute_batch(create_sql)?;
         }
         if !table_had_rows {
             conn.execute_batch(r#"INSERT INTO "tracks_fts"("tracks_fts") VALUES('rebuild')"#)?;
@@ -1784,22 +1712,6 @@ fn update_paths(
     Ok(total)
 }
 
-fn mark_missing_paths_on_conn(
-    conn: &Connection,
-    telemetry: &InvocationMetricsRegistry,
-    paths: &[String],
-) -> DbResult<usize> {
-    update_paths(conn, telemetry, paths, 1, r#""missing" = 0"#)
-}
-
-fn unmark_missing_paths_on_conn(
-    conn: &Connection,
-    telemetry: &InvocationMetricsRegistry,
-    paths: &[String],
-) -> DbResult<usize> {
-    update_paths(conn, telemetry, paths, 0, r#""missing" != 0"#)
-}
-
 fn mark_missing_in_root_on_conn(
     conn: &Connection,
     telemetry: &InvocationMetricsRegistry,
@@ -1901,94 +1813,60 @@ fn list_field_values_on_conn(
         ListField::Year => format!("{column} IS NOT NULL"),
         _ => format!("{column} IS NOT NULL AND {column} != ''"),
     };
+    let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<ValueCount> {
+        Ok(ValueCount {
+            value: sql_value_to_string(row.get(0)?),
+            count: row.get(1)?,
+        })
+    };
     if let Some(id) = worklist_id {
-        let sql = if prefer_tracks_driving_worklist(conn, telemetry, id)? {
+        let from_where = if prefer_tracks_driving_worklist(conn, telemetry, id)? {
             format!(
-                r#"SELECT {column} AS "val", COUNT(*) AS "cnt"
-                   FROM "tracks" "t"
-                   CROSS JOIN "worklist_tracks" "wt" ON "wt"."track_id" = "t"."id" AND "wt"."worklist_id" = ?1
-                   WHERE {non_empty_pred}
-                   GROUP BY {column}
-                   ORDER BY "cnt" DESC, "val" ASC"#
+                r#"FROM "tracks" "t" CROSS JOIN "worklist_tracks" "wt" ON "wt"."track_id" = "t"."id" AND "wt"."worklist_id" = ?1 WHERE {non_empty_pred}"#
             )
         } else {
             format!(
-                r#"SELECT {column} AS "val", COUNT(*) AS "cnt"
-                   FROM "worklist_tracks" "wt"
-                   INNER JOIN "tracks" "t" INDEXED BY "tracks_id_facet_cover" ON "t"."id" = "wt"."track_id"
-                   WHERE "wt"."worklist_id" = ?1 AND {non_empty_pred}
-                   GROUP BY {column}
-                   ORDER BY "cnt" DESC, "val" ASC"#
+                r#"FROM "worklist_tracks" "wt" INNER JOIN "tracks" "t" INDEXED BY "tracks_id_facet_cover" ON "t"."id" = "wt"."track_id" WHERE "wt"."worklist_id" = ?1 AND {non_empty_pred}"#
             )
         };
-        query_vec_cached(conn, telemetry, &sql, [id], |row| {
-            let value: Value = row.get(0)?;
-            Ok(ValueCount {
-                value: sql_value_to_string(value),
-                count: row.get(1)?,
-            })
-        })
+        let sql = format!(
+            r#"SELECT {column} AS "val", COUNT(*) AS "cnt" {from_where} GROUP BY {column} ORDER BY "cnt" DESC, "val" ASC"#
+        );
+        query_vec_cached(conn, telemetry, &sql, [id], map_row)
     } else {
         let sql = format!(
-            r#"SELECT {column} AS "val", COUNT(*) AS "cnt"
-               FROM "tracks" "t"
-               WHERE {non_empty_pred}
-               GROUP BY {column}
-               ORDER BY "cnt" DESC, "val" ASC"#
+            r#"SELECT {column} AS "val", COUNT(*) AS "cnt" FROM "tracks" "t" WHERE {non_empty_pred} GROUP BY {column} ORDER BY "cnt" DESC, "val" ASC"#
         );
-        query_vec_cached(conn, telemetry, &sql, (), |row| {
-            let value: Value = row.get(0)?;
-            Ok(ValueCount {
-                value: sql_value_to_string(value),
-                count: row.get(1)?,
-            })
-        })
+        query_vec_cached(conn, telemetry, &sql, (), map_row)
     }
 }
 
-const LIST_ALBUMS_ALL_SQL: &str = r#"
-SELECT COALESCE("tracks"."album_artist", "tracks"."artist", '') AS "group_artist",
-       "tracks"."album" AS "album",
-       MIN("tracks"."year") AS "year",
-       COUNT(*) AS "track_count",
-       MAX("tracks"."has_cover") AS "has_cover",
-       CAST(TOTAL("tracks"."duration_ms") AS INTEGER) AS "duration_total",
-       MAX("tracks"."added_at") AS "added_at"
-FROM "tracks"
-WHERE "tracks"."album" IS NOT NULL AND "tracks"."album" != ''
-GROUP BY COALESCE("tracks"."album_artist", "tracks"."artist", ''), "tracks"."album"
-ORDER BY COALESCE("tracks"."album_artist", "tracks"."artist", '') ASC, "tracks"."album" ASC
-"#;
+macro_rules! album_list_sql {
+    ($from_where:literal) => {
+        concat!(
+            r#"SELECT COALESCE("tracks"."album_artist", "tracks"."artist", '') AS "group_artist",
+                      "tracks"."album" AS "album", MIN("tracks"."year") AS "year",
+                      COUNT(*) AS "track_count", MAX("tracks"."has_cover") AS "has_cover",
+                      CAST(TOTAL("tracks"."duration_ms") AS INTEGER) AS "duration_total",
+                      MAX("tracks"."added_at") AS "added_at" "#,
+            $from_where,
+            r#" GROUP BY COALESCE("tracks"."album_artist", "tracks"."artist", ''), "tracks"."album"
+                ORDER BY COALESCE("tracks"."album_artist", "tracks"."artist", '') ASC, "tracks"."album" ASC"#,
+        )
+    };
+}
 
-const LIST_ALBUMS_SCOPED_CROSS_SQL: &str = r#"
-SELECT COALESCE("tracks"."album_artist", "tracks"."artist", '') AS "group_artist",
-       "tracks"."album" AS "album",
-       MIN("tracks"."year") AS "year",
-       COUNT(*) AS "track_count",
-       MAX("tracks"."has_cover") AS "has_cover",
-       CAST(TOTAL("tracks"."duration_ms") AS INTEGER) AS "duration_total",
-       MAX("tracks"."added_at") AS "added_at"
-FROM "tracks"
-CROSS JOIN "worklist_tracks" "wt" ON "wt"."track_id" = "tracks"."id" AND "wt"."worklist_id" = ?1
-WHERE "tracks"."album" IS NOT NULL AND "tracks"."album" != ''
-GROUP BY COALESCE("tracks"."album_artist", "tracks"."artist", ''), "tracks"."album"
-ORDER BY COALESCE("tracks"."album_artist", "tracks"."artist", '') ASC, "tracks"."album" ASC
-"#;
-
-const LIST_ALBUMS_SCOPED_ID_IDX_SQL: &str = r#"
-SELECT COALESCE("tracks"."album_artist", "tracks"."artist", '') AS "group_artist",
-       "tracks"."album" AS "album",
-       MIN("tracks"."year") AS "year",
-       COUNT(*) AS "track_count",
-       MAX("tracks"."has_cover") AS "has_cover",
-       CAST(TOTAL("tracks"."duration_ms") AS INTEGER) AS "duration_total",
-       MAX("tracks"."added_at") AS "added_at"
-FROM "worklist_tracks" "wt"
-INNER JOIN "tracks" INDEXED BY "tracks_id_facet_cover" ON "tracks"."id" = "wt"."track_id"
-WHERE "wt"."worklist_id" = ?1 AND "tracks"."album" IS NOT NULL AND "tracks"."album" != ''
-GROUP BY COALESCE("tracks"."album_artist", "tracks"."artist", ''), "tracks"."album"
-ORDER BY COALESCE("tracks"."album_artist", "tracks"."artist", '') ASC, "tracks"."album" ASC
-"#;
+const LIST_ALBUMS_ALL_SQL: &str = album_list_sql!(
+    r#"FROM "tracks" WHERE "tracks"."album" IS NOT NULL AND "tracks"."album" != ''"#
+);
+const LIST_ALBUMS_SCOPED_CROSS_SQL: &str = album_list_sql!(
+    r#"FROM "tracks" CROSS JOIN "worklist_tracks" "wt" ON "wt"."track_id" = "tracks"."id" AND "wt"."worklist_id" = ?1
+       WHERE "tracks"."album" IS NOT NULL AND "tracks"."album" != ''"#
+);
+const LIST_ALBUMS_SCOPED_ID_IDX_SQL: &str = album_list_sql!(
+    r#"FROM "worklist_tracks" "wt" INNER JOIN "tracks" INDEXED BY "tracks_id_facet_cover" ON "tracks"."id" = "wt"."track_id"
+       WHERE "wt"."worklist_id" = ?1 AND "tracks"."album" IS NOT NULL AND "tracks"."album" != ''"#
+);
 
 fn read_album_group(row: &rusqlite::Row<'_>) -> rusqlite::Result<AlbumGroup> {
     let group_artist: String = row.get(0)?;
@@ -2058,28 +1936,27 @@ fn album_tracks_on_conn(
     )
 }
 
-const LIST_ARTISTS_ALL_SQL: &str = r#"
-SELECT "tracks"."artist", "tracks"."artist_key", "tracks"."album_key", COUNT(*)
-FROM "tracks"
-WHERE "tracks"."artist" IS NOT NULL AND "tracks"."artist" != ''
-GROUP BY "tracks"."artist", "tracks"."artist_key", "tracks"."album_key"
-"#;
+macro_rules! artist_list_sql {
+    ($from_where:literal) => {
+        concat!(
+            r#"SELECT "tracks"."artist", "tracks"."artist_key", "tracks"."album_key", COUNT(*) "#,
+            $from_where,
+            r#" GROUP BY "tracks"."artist", "tracks"."artist_key", "tracks"."album_key""#,
+        )
+    };
+}
 
-const LIST_ARTISTS_SCOPED_CROSS_SQL: &str = r#"
-SELECT "tracks"."artist", "tracks"."artist_key", "tracks"."album_key", COUNT(*)
-FROM "tracks"
-CROSS JOIN "worklist_tracks" "wt" ON "wt"."track_id" = "tracks"."id" AND "wt"."worklist_id" = ?1
-WHERE "tracks"."artist" IS NOT NULL AND "tracks"."artist" != ''
-GROUP BY "tracks"."artist", "tracks"."artist_key", "tracks"."album_key"
-"#;
-
-const LIST_ARTISTS_SCOPED_ID_IDX_SQL: &str = r#"
-SELECT "tracks"."artist", "tracks"."artist_key", "tracks"."album_key", COUNT(*)
-FROM "worklist_tracks" "wt"
-INNER JOIN "tracks" INDEXED BY "tracks_id_facet_cover" ON "tracks"."id" = "wt"."track_id"
-WHERE "wt"."worklist_id" = ?1 AND "tracks"."artist" IS NOT NULL AND "tracks"."artist" != ''
-GROUP BY "tracks"."artist", "tracks"."artist_key", "tracks"."album_key"
-"#;
+const LIST_ARTISTS_ALL_SQL: &str = artist_list_sql!(
+    r#"FROM "tracks" WHERE "tracks"."artist" IS NOT NULL AND "tracks"."artist" != ''"#
+);
+const LIST_ARTISTS_SCOPED_CROSS_SQL: &str = artist_list_sql!(
+    r#"FROM "tracks" CROSS JOIN "worklist_tracks" "wt" ON "wt"."track_id" = "tracks"."id" AND "wt"."worklist_id" = ?1
+       WHERE "tracks"."artist" IS NOT NULL AND "tracks"."artist" != ''"#
+);
+const LIST_ARTISTS_SCOPED_ID_IDX_SQL: &str = artist_list_sql!(
+    r#"FROM "worklist_tracks" "wt" INNER JOIN "tracks" INDEXED BY "tracks_id_facet_cover" ON "tracks"."id" = "wt"."track_id"
+       WHERE "wt"."worklist_id" = ?1 AND "tracks"."artist" IS NOT NULL AND "tracks"."artist" != ''"#
+);
 
 fn opt_text_ref<'a>(value: ValueRef<'a>) -> rusqlite::Result<Option<&'a str>> {
     value.as_str_or_null().map_err(Into::into)
@@ -2091,7 +1968,7 @@ fn list_artists_on_conn(
     worklist_id: Option<i64>,
 ) -> DbResult<Vec<ArtistGroup>> {
     struct Group {
-        variants: HashMap<String, i64>,
+        variants: Vec<(String, i64)>,
         albums: HashSet<String>,
         track_count: i64,
     }
@@ -2125,15 +2002,19 @@ fn list_artists_on_conn(
                 group
             } else {
                 groups.entry(key.to_owned()).or_insert_with(|| Group {
-                    variants: HashMap::new(),
+                    variants: Vec::with_capacity(1),
                     albums: HashSet::new(),
                     track_count: 0,
                 })
             };
-            if let Some(count_slot) = group.variants.get_mut(spelling) {
+            if let Some((_, count_slot)) = group
+                .variants
+                .iter_mut()
+                .find(|(existing, _)| existing == spelling)
+            {
                 *count_slot += row_count;
             } else {
-                group.variants.insert(spelling.to_owned(), row_count);
+                group.variants.push((spelling.to_owned(), row_count));
             }
             group.track_count += row_count;
             if let Some(album_key_value) = album_key_val
@@ -2161,6 +2042,7 @@ fn list_artists_on_conn(
     telemetry.record_db_query(read_count);
 
     let mut result = Vec::with_capacity(groups.len());
+    let mut all_ascii = true;
     for (key, group) in groups {
         let mut variants: Vec<ValueCount> = group
             .variants
@@ -2168,14 +2050,23 @@ fn list_artists_on_conn(
             .map(|(value, count)| ValueCount { value, count })
             .collect();
         if variants.len() > 1 {
-            variants.sort_by_cached_key(|variant| {
-                (Reverse(variant.count), artist_sort_key(&variant.value))
-            });
+            if variants.iter().all(|v| v.value.is_ascii()) {
+                variants.sort_unstable_by(|a, b| {
+                    b.count
+                        .cmp(&a.count)
+                        .then_with(|| cmp_ascii_artist_name(&a.value, &b.value))
+                });
+            } else {
+                variants.sort_by_cached_key(|variant| {
+                    (Reverse(variant.count), artist_sort_key(&variant.value))
+                });
+            }
         }
         let name = variants
             .first()
             .map(|variant| variant.value.clone())
             .unwrap_or_else(|| key.clone());
+        all_ascii &= name.is_ascii();
         result.push(ArtistGroup {
             key,
             name,
@@ -2184,8 +2075,33 @@ fn list_artists_on_conn(
             track_count: group.track_count,
         });
     }
-    result.sort_by_cached_key(|artist| artist_sort_key(&artist.name));
+    if all_ascii {
+        result.sort_unstable_by(|a, b| cmp_ascii_artist_name(&a.name, &b.name));
+    } else {
+        result.sort_by_cached_key(|artist| artist_sort_key(&artist.name));
+    }
     Ok(result)
+}
+
+#[inline]
+fn cmp_ascii_artist_name(a: &str, b: &str) -> std::cmp::Ordering {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    for (&x, &y) in ab.iter().zip(bb) {
+        let ord = x.to_ascii_lowercase().cmp(&y.to_ascii_lowercase());
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+    }
+    ab.len().cmp(&bb.len()).then_with(|| {
+        for (&x, &y) in ab.iter().zip(bb) {
+            let ord = x.is_ascii_uppercase().cmp(&y.is_ascii_uppercase());
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+        }
+        std::cmp::Ordering::Equal
+    })
 }
 
 fn artist_sort_key(text: &str) -> impl Ord + use<> {
@@ -2268,20 +2184,20 @@ fn read_worklist(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorklistSummary> {
     })
 }
 
-const LIST_WORKLISTS_SQL: &str = r#"
-SELECT "w"."id", "w"."name", "w"."position", "w"."is_default", "w"."created_at", "w"."updated_at",
-       (SELECT COUNT(*) FROM "worklist_tracks" "wt" WHERE "wt"."worklist_id" = "w"."id") AS "track_count"
-FROM "worklists" "w"
-ORDER BY "w"."position" ASC, "w"."id" ASC
-"#;
+macro_rules! worklist_select_sql {
+    ($tail:literal) => {
+        concat!(
+            r#"SELECT "w"."id", "w"."name", "w"."position", "w"."is_default", "w"."created_at", "w"."updated_at",
+                      (SELECT COUNT(*) FROM "worklist_tracks" "wt" WHERE "wt"."worklist_id" = "w"."id") AS "track_count"
+               FROM "worklists" "w" "#,
+            $tail
+        )
+    };
+}
 
-const GET_WORKLIST_SQL: &str = r#"
-SELECT "w"."id", "w"."name", "w"."position", "w"."is_default", "w"."created_at", "w"."updated_at",
-       (SELECT COUNT(*) FROM "worklist_tracks" "wt" WHERE "wt"."worklist_id" = "w"."id") AS "track_count"
-FROM "worklists" "w"
-WHERE "w"."id" = ?1
-LIMIT 1
-"#;
+const LIST_WORKLISTS_SQL: &str =
+    worklist_select_sql!(r#"ORDER BY "w"."position" ASC, "w"."id" ASC"#);
+const GET_WORKLIST_SQL: &str = worklist_select_sql!(r#"WHERE "w"."id" = ?1 LIMIT 1"#);
 
 fn list_worklists_on_conn(
     conn: &Connection,
@@ -2479,31 +2395,6 @@ fn delete_worklist_on_conn(
     Ok(())
 }
 
-fn worklist_insert_sql(count: usize) -> Cow<'static, str> {
-    fn build(count: usize) -> String {
-        use std::fmt::Write;
-        let mut sql = String::with_capacity(96 + count.saturating_mul(16));
-        sql.push_str(
-            r#"INSERT OR IGNORE INTO "worklist_tracks" ("worklist_id", "track_id", "position", "added_at") VALUES "#,
-        );
-        for idx in 0..count {
-            if idx > 0 {
-                sql.push_str(", ");
-            }
-            let p_track = 3 + idx * 2;
-            let p_pos = p_track + 1;
-            let _ = write!(sql, "(?1, ?{p_track}, ?{p_pos}, ?2)");
-        }
-        sql
-    }
-
-    if count == 400 {
-        static WL_400: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-        return Cow::Borrowed(WL_400.get_or_init(|| build(400)));
-    }
-    Cow::Owned(build(count))
-}
-
 fn add_tracks_to_worklist_on_conn(
     conn: &Connection,
     telemetry: &InvocationMetricsRegistry,
@@ -2515,65 +2406,57 @@ fn add_tracks_to_worklist_on_conn(
         return Ok(0);
     }
 
-    let mut seen = HashSet::with_capacity(track_ids.len());
-    let mut unique = Vec::with_capacity(track_ids.len());
-    for &track_id in track_ids {
-        if seen.insert(track_id) {
-            unique.push(track_id);
-        }
-    }
-
+    let unique = rv_core::dedup_ids(track_ids);
     let mut max_stmt = conn.prepare_cached(
         r#"SELECT MAX("position") FROM "worklist_tracks" WHERE "worklist_id" = ?1"#,
     )?;
     let max_pos: Option<i64> = max_stmt.query_row([worklist_id], |row| row.get(0))?;
     telemetry.record_db_query(1);
 
-    let new_ids: Vec<i64> = if max_pos.is_some() {
+    let new_ids: Cow<'_, [i64]> = if max_pos.is_some() {
+        let mut present_stmt = conn.prepare_cached(
+            r#"SELECT "wt"."track_id" FROM json_each(?1) "sel"
+               CROSS JOIN "worklist_tracks" "wt" ON "wt"."worklist_id" = ?2 AND "wt"."track_id" = "sel"."value""#,
+        )?;
+        let rows = present_stmt.query_map((json_id_array(&unique), worklist_id), |row| {
+            row.get::<_, i64>(0)
+        })?;
         let mut present = HashSet::new();
-        for chunk in unique.chunks(400) {
-            let sql = format!(
-                r#"SELECT "track_id" FROM "worklist_tracks" WHERE "worklist_id" = ? AND "track_id" IN ({})"#,
-                placeholders(chunk.len())
-            );
-            let mut stmt = conn.prepare_cached(&sql)?;
-            let params = std::iter::once(worklist_id).chain(chunk.iter().copied());
-            let rows = stmt.query_map(rusqlite::params_from_iter(params), |row| {
-                row.get::<_, i64>(0)
-            })?;
-            let mut read = 0usize;
-            for row in rows {
-                present.insert(row?);
-                read += 1;
-            }
-            telemetry.record_db_query(read);
+        for row in rows {
+            present.insert(row?);
         }
-        unique
-            .into_iter()
-            .filter(|id| !present.contains(id))
-            .collect()
+        telemetry.record_db_query(present.len());
+        if present.is_empty() {
+            Cow::Borrowed(&unique)
+        } else {
+            Cow::Owned(
+                unique
+                    .iter()
+                    .copied()
+                    .filter(|id| !present.contains(id))
+                    .collect(),
+            )
+        }
     } else {
-        unique
+        Cow::Borrowed(&unique)
     };
 
     let now = now_iso();
-    let mut added = 0usize;
-    if !new_ids.is_empty() {
-        let mut next_pos = max_pos.unwrap_or(-1) + 1;
-        for chunk in new_ids.chunks(400) {
-            let sql = worklist_insert_sql(chunk.len());
-            let mut insert_stmt = conn.prepare_cached(sql.as_ref())?;
-            let mut params = Vec::with_capacity(2 + chunk.len() * 2);
-            params.push(SqlValue::Int(worklist_id));
-            params.push(SqlValue::Text(now.clone()));
-            for &track_id in chunk {
-                params.push(SqlValue::Int(track_id));
-                params.push(SqlValue::Int(next_pos));
-                next_pos += 1;
-            }
-            added += insert_stmt.execute(rusqlite::params_from_iter(params.iter()))?;
-        }
-    }
+    let added = if new_ids.is_empty() {
+        0
+    } else {
+        let base_pos = max_pos.unwrap_or(-1) + 1;
+        let mut insert_stmt = conn.prepare_cached(
+            r#"INSERT OR IGNORE INTO "worklist_tracks" ("worklist_id", "track_id", "position", "added_at")
+               SELECT ?1, "value", ?2 + CAST("key" AS INTEGER), ?3 FROM json_each(?4)"#,
+        )?;
+        insert_stmt.execute(rusqlite::params![
+            worklist_id,
+            base_pos,
+            now,
+            json_id_array(&new_ids)
+        ])?
+    };
     let mut upd_stmt =
         conn.prepare_cached(r#"UPDATE "worklists" SET "updated_at" = ?1 WHERE "id" = ?2"#)?;
     upd_stmt.execute(rusqlite::params![now, worklist_id])?;
@@ -2591,24 +2474,19 @@ fn remove_tracks_from_worklist_on_conn(
     if track_ids.is_empty() {
         return Ok(0);
     }
-    let mut seen = HashSet::with_capacity(track_ids.len());
-    let mut unique = Vec::with_capacity(track_ids.len());
-    for &track_id in track_ids {
-        if seen.insert(track_id) {
-            unique.push(track_id);
-        }
-    }
+    let unique = rv_core::dedup_ids(track_ids);
     let now = now_iso();
-    let mut removed = 0usize;
-    for chunk in unique.chunks(400) {
-        let sql = format!(
-            r#"DELETE FROM "worklist_tracks" WHERE "worklist_id" = ? AND "track_id" IN ({})"#,
-            placeholders(chunk.len())
-        );
-        let mut del_stmt = conn.prepare_cached(&sql)?;
-        let params = std::iter::once(worklist_id).chain(chunk.iter().copied());
-        removed += del_stmt.execute(rusqlite::params_from_iter(params))?;
-    }
+    let removed = if let Some((lo, hi)) = contiguous_unique_range(&unique) {
+        let mut del_stmt = conn.prepare_cached(
+            r#"DELETE FROM "worklist_tracks" WHERE "worklist_id" = ?1 AND "track_id" BETWEEN ?2 AND ?3"#,
+        )?;
+        del_stmt.execute(rusqlite::params![worklist_id, lo, hi])?
+    } else {
+        let mut del_stmt = conn.prepare_cached(
+            r#"DELETE FROM "worklist_tracks" WHERE "worklist_id" = ?1 AND "track_id" IN (SELECT "value" FROM json_each(?2))"#,
+        )?;
+        del_stmt.execute(rusqlite::params![worklist_id, json_id_array(&unique)])?
+    };
     let mut upd_stmt =
         conn.prepare_cached(r#"UPDATE "worklists" SET "updated_at" = ?1 WHERE "id" = ?2"#)?;
     upd_stmt.execute(rusqlite::params![now, worklist_id])?;
@@ -2631,29 +2509,85 @@ fn reorder_worklist_tracks_on_conn(
         [worklist_id],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    let mut remaining: HashMap<i64, i64> = HashMap::with_capacity(existing.len());
-    for &(track_id, pos) in &existing {
-        remaining.insert(track_id, pos);
-    }
-
     let now = now_iso();
     let mut update_position = conn.prepare_cached(
         r#"UPDATE "worklist_tracks" SET "position" = ?1 WHERE "worklist_id" = ?2 AND "track_id" = ?3"#,
     )?;
     let mut written = 0usize;
-    let mut next_index = 0usize;
-    for &track_id in ordered_track_ids
-        .iter()
-        .chain(existing.iter().map(|(id, _)| id))
+    // Skip any unchanged prefix whose track_ids and dense positions already match, avoiding
+    // allocating a full-size HashMap for local drags and tail swaps.
+    let mut prefix = 0usize;
+    while prefix < existing.len()
+        && prefix < ordered_track_ids.len()
+        && existing[prefix].0 == ordered_track_ids[prefix]
+        && existing[prefix].1 == i64::try_from(prefix).unwrap_or(i64::MAX)
     {
-        let Some(old_position) = remaining.remove(&track_id) else {
-            continue;
-        };
-        let position = i64::try_from(next_index).unwrap_or(i64::MAX);
-        next_index += 1;
-        if old_position != position {
-            update_position.execute(rusqlite::params![position, worklist_id, track_id])?;
-            written += 1;
+        prefix += 1;
+    }
+    if prefix < existing.len() {
+        // A matching dense suffix is only safe to skip if the middle slice of `ordered_track_ids`
+        // is an exact permutation of `existing[prefix..suffix_ok]` (no unknowns, duplicates, or
+        // early references to suffix members). Verify before trusting the suffix.
+        let mut suffix_ok = existing.len();
+        if ordered_track_ids.len() == existing.len() {
+            while suffix_ok > prefix
+                && existing[suffix_ok - 1].0 == ordered_track_ids[suffix_ok - 1]
+                && existing[suffix_ok - 1].1 == i64::try_from(suffix_ok - 1).unwrap_or(i64::MAX)
+            {
+                suffix_ok -= 1;
+            }
+        }
+        let mut mid_plan: Option<Vec<(i64, i64, i64)>> = None;
+        if suffix_ok < existing.len() {
+            let mid_existing = &existing[prefix..suffix_ok];
+            let mid_ordered = &ordered_track_ids[prefix..suffix_ok];
+            let mut mid_rem: HashMap<i64, i64> = HashMap::with_capacity(mid_existing.len());
+            for &(track_id, pos) in mid_existing {
+                mid_rem.insert(track_id, pos);
+            }
+            let mut updates = Vec::new();
+            let mut exact = true;
+            for (offset, &track_id) in mid_ordered.iter().enumerate() {
+                let Some(old_position) = mid_rem.remove(&track_id) else {
+                    exact = false;
+                    break;
+                };
+                let position = i64::try_from(prefix + offset).unwrap_or(i64::MAX);
+                if old_position != position {
+                    updates.push((position, track_id, old_position));
+                }
+            }
+            if exact && mid_rem.is_empty() {
+                mid_plan = Some(updates);
+            }
+        }
+        if let Some(updates) = mid_plan {
+            for (position, track_id, _) in updates {
+                update_position.execute(rusqlite::params![position, worklist_id, track_id])?;
+                written += 1;
+            }
+        } else {
+            let tail_existing = &existing[prefix..];
+            let tail_ordered = &ordered_track_ids[prefix.min(ordered_track_ids.len())..];
+            let mut remaining: HashMap<i64, i64> = HashMap::with_capacity(tail_existing.len());
+            for &(track_id, pos) in tail_existing {
+                remaining.insert(track_id, pos);
+            }
+            let mut next_index = prefix;
+            for &track_id in tail_ordered
+                .iter()
+                .chain(tail_existing.iter().map(|(id, _)| id))
+            {
+                let Some(old_position) = remaining.remove(&track_id) else {
+                    continue;
+                };
+                let position = i64::try_from(next_index).unwrap_or(i64::MAX);
+                next_index += 1;
+                if old_position != position {
+                    update_position.execute(rusqlite::params![position, worklist_id, track_id])?;
+                    written += 1;
+                }
+            }
         }
     }
     let mut upd_worklist =
@@ -2661,6 +2595,15 @@ fn reorder_worklist_tracks_on_conn(
     upd_worklist.execute(rusqlite::params![now, worklist_id])?;
     telemetry.record_db_write(written + 1);
     Ok(())
+}
+
+fn read_library_root(row: &rusqlite::Row<'_>) -> rusqlite::Result<LibraryRootRow> {
+    Ok(LibraryRootRow {
+        id: row.get(0)?,
+        path: row.get(1)?,
+        added_at: row.get(2)?,
+        last_scan_at: row.get(3)?,
+    })
 }
 
 fn list_library_roots_on_conn(
@@ -2672,14 +2615,7 @@ fn list_library_roots_on_conn(
         telemetry,
         r#"SELECT "id", "path", "added_at", "last_scan_at" FROM "library_roots" ORDER BY "added_at" ASC, "id" ASC"#,
         (),
-        |row| {
-            Ok(LibraryRootRow {
-                id: row.get(0)?,
-                path: row.get(1)?,
-                added_at: row.get(2)?,
-                last_scan_at: row.get(3)?,
-            })
-        },
+        read_library_root,
     )
 }
 
@@ -2689,24 +2625,19 @@ fn upsert_library_root_on_conn(
     root_path: &str,
 ) -> DbResult<LibraryRootRow> {
     let now = now_iso();
-    let mut insert_stmt = conn.prepare_cached(
-        r#"INSERT INTO "library_roots" ("path", "added_at", "last_scan_at") VALUES (?1, ?2, NULL)
-           ON CONFLICT("path") DO NOTHING"#,
-    )?;
-    let changed = insert_stmt.execute(rusqlite::params![root_path, now])?;
+    let changed = conn
+        .prepare_cached(
+            r#"INSERT INTO "library_roots" ("path", "added_at", "last_scan_at") VALUES (?1, ?2, NULL)
+               ON CONFLICT("path") DO NOTHING"#,
+        )?
+        .execute(rusqlite::params![root_path, now])?;
     telemetry.record_db_write(changed);
 
-    let mut select_stmt = conn.prepare_cached(
-        r#"SELECT "id", "path", "added_at", "last_scan_at" FROM "library_roots" WHERE "path" = ?1"#,
-    )?;
-    let row = select_stmt.query_row([root_path], |row| {
-        Ok(LibraryRootRow {
-            id: row.get(0)?,
-            path: row.get(1)?,
-            added_at: row.get(2)?,
-            last_scan_at: row.get(3)?,
-        })
-    })?;
+    let row = conn
+        .prepare_cached(
+            r#"SELECT "id", "path", "added_at", "last_scan_at" FROM "library_roots" WHERE "path" = ?1"#,
+        )?
+        .query_row([root_path], read_library_root)?;
     telemetry.record_db_query(1);
     Ok(row)
 }

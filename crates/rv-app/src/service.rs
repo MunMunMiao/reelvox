@@ -337,13 +337,18 @@ impl Drop for EventBatchGuard<'_> {
     }
 }
 
+pub(crate) struct SettingsGuardState {
+    pub(crate) revision: u64,
+    pub(crate) cached: Option<(u64, rv_core::SettingsSnapshot, bool)>,
+}
+
 pub(crate) struct AppInner {
     db: LibraryDatabase,
     repo: LibraryRepository,
     settings: SettingsService,
-    /// Serializes settings reads and writes; holds the settings revision, bumped by every
-    /// committed write.
-    settings_lock: Mutex<u64>,
+    /// Serializes settings reads and writes; holds the settings revision and a
+    /// `db.data_revision()`-keyed parsed snapshot cache.
+    settings_lock: Mutex<SettingsGuardState>,
     #[cfg_attr(
         not(any(test, feature = "test-support")),
         expect(
@@ -616,7 +621,10 @@ impl AppService {
                 db,
                 repo: repo.clone(),
                 settings: settings.clone(),
-                settings_lock: Mutex::new(0),
+                settings_lock: Mutex::new(SettingsGuardState {
+                    revision: 0,
+                    cached: None,
+                }),
                 secrets,
                 logger,
                 cover_cache,
@@ -1037,8 +1045,8 @@ impl AppService {
         revision
     }
 
-    /// The settings lock. The guarded value is the settings revision.
-    pub(crate) fn lock_settings(&self) -> MutexGuard<'_, u64> {
+    /// The settings lock. Holds the settings revision and cached parsed snapshot.
+    pub(crate) fn lock_settings(&self) -> MutexGuard<'_, SettingsGuardState> {
         self.inner
             .settings_lock
             .lock()
@@ -1046,15 +1054,15 @@ impl AppService {
     }
 
     /// Runs a settings write under the settings lock and, once it committed, bumps the settings
-    /// revision. Returns the update and the revision it produced.
+    /// revision and refreshes the revision-keyed snapshot cache.
     pub(crate) fn update_settings(
         &self,
         update: impl FnOnce() -> Result<(SettingsUpdateResult, Option<String>), RpcErrorPayload>,
     ) -> Result<(SettingsUpdateResult, u64), RpcErrorPayload> {
-        let mut revision = self.lock_settings();
+        let mut state = self.lock_settings();
         let (mut updated, raw_workspace) = update()?;
-        *revision += 1;
-        let revision = *revision;
+        state.revision += 1;
+        let revision = state.revision;
         if updated.changed_keys.contains(&SettingsKey::Playback) {
             sync_playback_settings(
                 self.audio_player(),
@@ -1063,8 +1071,10 @@ impl AppService {
             );
         }
         if let Some(raw_workspace) = raw_workspace {
-            updated.settings.workspace = Self::parse_workspace_setting(Some(&raw_workspace));
+            updated.settings.workspace =
+                Self::try_parse_workspace_setting(Some(&raw_workspace)).unwrap_or_default();
         }
+        state.cached = None;
         Ok((updated, revision))
     }
 
@@ -1186,9 +1196,7 @@ impl AppService {
         self.inner
             .telemetry
             .observe_op(MetricOp::ServicePlaybackCacheStatus, || {
-                let _guard = self.lock_settings();
-                let playback = rpc(self.inner.settings.get_playback())?;
-                let limit = playback.cache_limit_bytes.unwrap_or(0);
+                let limit = self.get_settings()?.playback.cache_limit_bytes.unwrap_or(0);
                 self.inner
                     .playback_cache
                     .status(limit)
@@ -1200,9 +1208,7 @@ impl AppService {
         self.inner
             .telemetry
             .observe_op(MetricOp::ServicePlaybackCacheClear, || {
-                let _guard = self.lock_settings();
-                let playback = rpc(self.inner.settings.get_playback())?;
-                let limit = playback.cache_limit_bytes.unwrap_or(0);
+                let limit = self.get_settings()?.playback.cache_limit_bytes.unwrap_or(0);
                 self.inner
                     .playback_cache
                     .clear(limit)

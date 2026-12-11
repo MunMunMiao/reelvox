@@ -24,7 +24,7 @@ const MAX_MARKDOWN_REF_CACHE_ENTRIES: usize = 512;
 
 pub(crate) type ResolvedMarkdownLink = (usize, usize, String, SharedString);
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CachedCodeBlock {
     pub offset: usize,
     pub lang: SharedString,
@@ -226,7 +226,46 @@ type MarkdownRefsResult = (
     Arc<[CachedCodeBlock]>,
 );
 
+fn may_contain_markdown_refs(content: &str) -> bool {
+    let b = content.as_bytes();
+    let mut spaces = 0usize;
+    for (i, &c) in b.iter().enumerate() {
+        if c == b' ' {
+            spaces += 1;
+            if spaces >= 4 {
+                return true;
+            }
+            continue;
+        }
+        spaces = 0;
+        if matches!(c, b'`' | b'~' | b'[' | b'<' | b'\t' | b'@')
+            || (c == b':' && b.get(i + 1..i + 3) == Some(b"//"))
+            || ((c == b'w' || c == b'W')
+                && b.get(i..i + 4)
+                    .is_some_and(|w| w.eq_ignore_ascii_case(b"www.")))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn empty_markdown_refs() -> MarkdownRefsResult {
+    static EMPTY: std::sync::OnceLock<MarkdownRefsResult> = std::sync::OnceLock::new();
+    let (offsets, links, blocks) = EMPTY.get_or_init(|| {
+        (
+            Arc::new(Vec::new()),
+            Arc::new(Vec::new()),
+            Arc::from([] as [CachedCodeBlock; 0]),
+        )
+    });
+    (Arc::clone(offsets), Arc::clone(links), Arc::clone(blocks))
+}
+
 pub(super) fn cached_markdown_refs(content: &str) -> MarkdownRefsResult {
+    if !may_contain_markdown_refs(content) {
+        return empty_markdown_refs();
+    }
     let mut hasher = DefaultHasher::new();
     content.hash(&mut hasher);
     let key = (hasher.finish(), content.len());
@@ -247,6 +286,34 @@ pub(super) fn cached_markdown_refs(content: &str) -> MarkdownRefsResult {
         return hit;
     }
 
+    let (code_offsets, links, code_blocks) = parse_markdown_refs_uncached(content);
+
+    MARKDOWN_REF_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if !cache.entries.contains_key(&key) {
+            while cache.entries.len() >= MAX_MARKDOWN_REF_CACHE_ENTRIES {
+                let Some(evicted) = cache.order.pop_front() else {
+                    break;
+                };
+                cache.entries.remove(&evicted);
+            }
+            cache.order.push_back(key);
+        }
+        cache.entries.insert(
+            key,
+            CachedMarkdownRefs {
+                content: Arc::from(content),
+                code_offsets: code_offsets.clone(),
+                links: links.clone(),
+                code_blocks: code_blocks.clone(),
+            },
+        );
+    });
+
+    (code_offsets, links, code_blocks)
+}
+
+pub(super) fn parse_markdown_refs_uncached(content: &str) -> MarkdownRefsResult {
     let references = MarkdownReferences::parse(content);
     let code_offsets = Arc::new(references.code_offsets);
     let code_blocks: Arc<[CachedCodeBlock]> = Arc::from(references.code_blocks);
@@ -272,29 +339,6 @@ pub(super) fn cached_markdown_refs(content: &str) -> MarkdownRefsResult {
             })
             .collect::<Vec<_>>(),
     );
-
-    MARKDOWN_REF_CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        if !cache.entries.contains_key(&key) {
-            while cache.entries.len() >= MAX_MARKDOWN_REF_CACHE_ENTRIES {
-                let Some(evicted) = cache.order.pop_front() else {
-                    break;
-                };
-                cache.entries.remove(&evicted);
-            }
-            cache.order.push_back(key);
-        }
-        cache.entries.insert(
-            key,
-            CachedMarkdownRefs {
-                content: Arc::from(content),
-                code_offsets: code_offsets.clone(),
-                links: links.clone(),
-                code_blocks: code_blocks.clone(),
-            },
-        );
-    });
-
     (code_offsets, links, code_blocks)
 }
 

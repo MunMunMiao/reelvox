@@ -78,11 +78,7 @@ pub struct MonoInput {
     style: StyleRefinement,
 }
 
-impl std::fmt::Debug for MonoInput {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MonoInput").finish_non_exhaustive()
-    }
-}
+impl_debug_non_exhaustive!(MonoInput);
 
 impl MonoInput {
     pub fn new(state: &Entity<InputState>, theme: MonoTheme) -> Self {
@@ -98,49 +94,21 @@ impl MonoInput {
             style: StyleRefinement::default(),
         }
     }
-    pub fn id(mut self, id: impl Into<ElementId>) -> Self {
-        self.input = self.input.id(id);
-        self
+    builder_setters! {
+        size: MonoInputSize;
+        appearance: bool;
+        bordered: bool;
+        error: bool;
+        disabled: bool;
     }
-    pub fn size(mut self, size: MonoInputSize) -> Self {
-        self.size = size;
-        self
-    }
-    pub fn appearance(mut self, appearance: bool) -> Self {
-        self.appearance = appearance;
-        self
-    }
-    pub fn bordered(mut self, bordered: bool) -> Self {
-        self.bordered = bordered;
-        self
-    }
-    pub fn cleanable(mut self, cleanable: bool) -> Self {
-        self.input = self.input.cleanable(cleanable);
-        self
-    }
-    pub fn mask_toggle(mut self) -> Self {
-        self.input = self.input.mask_toggle();
-        self
-    }
-    pub fn error(mut self, error: bool) -> Self {
-        self.error = error;
-        self
-    }
-    pub fn prefix(mut self, prefix: impl IntoElement) -> Self {
-        self.input = self.input.prefix(prefix);
-        self
-    }
-    pub fn suffix(mut self, suffix: impl IntoElement) -> Self {
-        self.input = self.input.suffix(suffix);
-        self
-    }
-    pub fn aria_label(mut self, label: impl Into<SharedString>) -> Self {
-        self.input = self.input.aria_label(label);
-        self
-    }
-    pub fn disabled(mut self, disabled: bool) -> Self {
-        self.disabled = disabled;
-        self
+
+    delegate_inner! { input;
+        id(id: impl Into<ElementId>);
+        cleanable(cleanable: bool);
+        mask_toggle();
+        prefix(prefix: impl IntoElement);
+        suffix(suffix: impl IntoElement);
+        aria_label(label: impl Into<SharedString>);
     }
 }
 
@@ -194,13 +162,7 @@ pub struct MonoTextarea {
     style: StyleRefinement,
 }
 
-impl std::fmt::Debug for MonoTextarea {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MonoTextarea")
-            .field("id", &self.id)
-            .finish_non_exhaustive()
-    }
-}
+impl_debug_non_exhaustive!(MonoTextarea, id);
 
 impl MonoTextarea {
     /// Auto-growing editor for a composite that owns its own frame and focus border.
@@ -226,28 +188,16 @@ impl MonoTextarea {
             style: StyleRefinement::default(),
         }
     }
-    pub fn id(mut self, id: impl Into<ElementId>) -> Self {
-        self.id = Some(id.into());
-        self
+    builder_setters! {
+        opt_into id: ElementId;
+        size: MonoInputSize;
+        into height: DefiniteLength;
+        error: bool;
+        disabled: bool;
     }
-    pub fn size(mut self, size: MonoInputSize) -> Self {
-        self.size = size;
-        self
-    }
-    pub fn height(mut self, height: impl Into<DefiniteLength>) -> Self {
-        self.height = height.into();
-        self
-    }
-    pub fn error(mut self, error: bool) -> Self {
-        self.error = error;
-        self
-    }
+
     pub fn aria_label(mut self, label: impl Into<SharedString>) -> Self {
         self.label = Some(label.into());
-        self
-    }
-    pub fn disabled(mut self, disabled: bool) -> Self {
-        self.disabled = disabled;
         self
     }
 }

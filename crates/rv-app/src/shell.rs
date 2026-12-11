@@ -277,98 +277,69 @@ pub struct ProductionDesktopShellHooks {
     locate_track: Mutex<Option<LocateCb>>,
 }
 
-impl std::fmt::Debug for ProductionDesktopShellHooks {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("ProductionDesktopShellHooks")
-            .finish_non_exhaustive()
-    }
+macro_rules! debug_non_exhaustive {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl std::fmt::Debug for $ty {
+                fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    formatter.debug_struct(stringify!($ty)).finish_non_exhaustive()
+                }
+            }
+        )+
+    };
 }
+
+macro_rules! hook_setters {
+    ($($method:ident($field:ident: $($sig:tt)+);)+) => {
+        $(
+            pub fn $method(self, callback: impl $($sig)+ + Send + Sync + 'static) -> Self {
+                *lock(&self.$field) = Some(Arc::new(callback));
+                self
+            }
+        )+
+    };
+}
+
+debug_non_exhaustive!(
+    ProductionDesktopShellHooks,
+    QuitGuard,
+    ToolWindowHandle,
+    ToolWindowHooks,
+    ToolWindowManagerDeps,
+    ToolWindowManager,
+);
 
 type IdResultCb = Arc<dyn Fn(&str) -> Result<(), RpcErrorPayload> + Send + Sync>;
 
 impl ProductionDesktopShellHooks {
-    pub fn with_reveal(
-        self,
-        callback: impl Fn(&Path) -> Result<(), RpcErrorPayload> + Send + Sync + 'static,
-    ) -> Self {
-        *lock(&self.reveal) = Some(Arc::new(callback));
-        self
+    hook_setters! {
+        with_reveal(reveal: Fn(&Path) -> Result<(), RpcErrorPayload>);
+        with_open_external_url(open_url: Fn(&str) -> Result<(), RpcErrorPayload>);
+        with_quit_requested(quit_requested: Fn(&str));
+        with_quit_ack(quit_ack: Fn(&str));
+        with_confirm_quit(confirm_quit: Fn(&str, bool));
+        with_open_tool_window(open_tool_window: Fn(&OpenToolWindowInput) -> Result<(), RpcErrorPayload>);
+        with_close_tool_window(close_tool_window: Fn(&str) -> Result<(), RpcErrorPayload>);
+        with_sync_workspace(sync_workspace: Fn(&WorkspaceState, &str) -> Result<(), RpcErrorPayload>);
+        with_open_image_viewer(open_image_viewer: Fn(&OpenImageViewerInput) -> Result<OpenedResult, RpcErrorPayload>);
+        with_close_image_viewer(close_image_viewer: Fn() -> Result<(), RpcErrorPayload>);
+        with_locate_track(locate_track: Fn(i64, Option<i64>) -> Result<(), RpcErrorPayload>);
     }
+}
 
-    pub fn with_open_external_url(
-        self,
-        callback: impl Fn(&str) -> Result<(), RpcErrorPayload> + Send + Sync + 'static,
-    ) -> Self {
-        *lock(&self.open_url) = Some(Arc::new(callback));
-        self
-    }
-
-    pub fn with_quit_requested(self, callback: impl Fn(&str) + Send + Sync + 'static) -> Self {
-        *lock(&self.quit_requested) = Some(Arc::new(callback));
-        self
-    }
-
-    pub fn with_quit_ack(self, callback: impl Fn(&str) + Send + Sync + 'static) -> Self {
-        *lock(&self.quit_ack) = Some(Arc::new(callback));
-        self
-    }
-
-    pub fn with_confirm_quit(self, callback: impl Fn(&str, bool) + Send + Sync + 'static) -> Self {
-        *lock(&self.confirm_quit) = Some(Arc::new(callback));
-        self
-    }
-
-    pub fn with_open_tool_window(
-        self,
-        callback: impl Fn(&OpenToolWindowInput) -> Result<(), RpcErrorPayload> + Send + Sync + 'static,
-    ) -> Self {
-        *lock(&self.open_tool_window) = Some(Arc::new(callback));
-        self
-    }
-
-    pub fn with_close_tool_window(
-        self,
-        callback: impl Fn(&str) -> Result<(), RpcErrorPayload> + Send + Sync + 'static,
-    ) -> Self {
-        *lock(&self.close_tool_window) = Some(Arc::new(callback));
-        self
-    }
-
-    pub fn with_sync_workspace(
-        self,
-        callback: impl Fn(&WorkspaceState, &str) -> Result<(), RpcErrorPayload> + Send + Sync + 'static,
-    ) -> Self {
-        *lock(&self.sync_workspace) = Some(Arc::new(callback));
-        self
-    }
-
-    pub fn with_open_image_viewer(
-        self,
-        callback: impl Fn(&OpenImageViewerInput) -> Result<OpenedResult, RpcErrorPayload>
-        + Send
-        + Sync
-        + 'static,
-    ) -> Self {
-        *lock(&self.open_image_viewer) = Some(Arc::new(callback));
-        self
-    }
-
-    pub fn with_close_image_viewer(
-        self,
-        callback: impl Fn() -> Result<(), RpcErrorPayload> + Send + Sync + 'static,
-    ) -> Self {
-        *lock(&self.close_image_viewer) = Some(Arc::new(callback));
-        self
-    }
-
-    pub fn with_locate_track(
-        self,
-        callback: impl Fn(i64, Option<i64>) -> Result<(), RpcErrorPayload> + Send + Sync + 'static,
-    ) -> Self {
-        *lock(&self.locate_track) = Some(Arc::new(callback));
-        self
-    }
+macro_rules! forward_hook {
+    (void $fn_name:ident($field:ident $(, $arg:ident: $ty:ty)*)) => {
+        fn $fn_name(&self $(, $arg: $ty)*) {
+            if let Some(cb) = lock(&self.$field).clone() {
+                cb($($arg),*);
+            }
+        }
+    };
+    (ret $fn_name:ident($field:ident $(, $arg:ident: $ty:ty)*) -> $ret:ty = $default:expr) => {
+        fn $fn_name(&self $(, $arg: $ty)*) -> $ret {
+            lock(&self.$field).clone().map_or_else(|| $default, |cb| cb($($arg),*))
+        }
+    };
 }
 
 impl DesktopShellHooks for ProductionDesktopShellHooks {
@@ -403,72 +374,15 @@ impl DesktopShellHooks for ProductionDesktopShellHooks {
         })
     }
 
-    fn on_quit_requested(&self, request_id: &str) {
-        if let Some(callback) = lock(&self.quit_requested).clone() {
-            callback(request_id);
-        }
-    }
-
-    fn on_quit_ack(&self, request_id: &str) {
-        if let Some(callback) = lock(&self.quit_ack).clone() {
-            callback(request_id);
-        }
-    }
-
-    fn on_confirm_quit(&self, request_id: &str, allow: bool) {
-        if let Some(callback) = lock(&self.confirm_quit).clone() {
-            callback(request_id, allow);
-        }
-    }
-
-    fn open_tool_window(&self, params: &OpenToolWindowInput) -> Result<(), RpcErrorPayload> {
-        if let Some(callback) = lock(&self.open_tool_window).clone() {
-            return callback(params);
-        }
-        Ok(())
-    }
-
-    fn close_tool_window(&self, window_id: &str) -> Result<(), RpcErrorPayload> {
-        if let Some(callback) = lock(&self.close_tool_window).clone() {
-            return callback(window_id);
-        }
-        Ok(())
-    }
-
-    fn sync_workspace(
-        &self,
-        workspace: &WorkspaceState,
-        sender_window_id: &str,
-    ) -> Result<(), RpcErrorPayload> {
-        if let Some(callback) = lock(&self.sync_workspace).clone() {
-            return callback(workspace, sender_window_id);
-        }
-        Ok(())
-    }
-
-    fn open_image_viewer(
-        &self,
-        input: &OpenImageViewerInput,
-    ) -> Result<OpenedResult, RpcErrorPayload> {
-        if let Some(callback) = lock(&self.open_image_viewer).clone() {
-            return callback(input);
-        }
-        Ok(OpenedResult { opened: false })
-    }
-
-    fn close_image_viewer(&self) -> Result<(), RpcErrorPayload> {
-        if let Some(callback) = lock(&self.close_image_viewer).clone() {
-            return callback();
-        }
-        Ok(())
-    }
-
-    fn locate_track(&self, track_id: i64, worklist_id: Option<i64>) -> Result<(), RpcErrorPayload> {
-        if let Some(callback) = lock(&self.locate_track).clone() {
-            return callback(track_id, worklist_id);
-        }
-        Ok(())
-    }
+    forward_hook!(void on_quit_requested(quit_requested, request_id: &str));
+    forward_hook!(void on_quit_ack(quit_ack, request_id: &str));
+    forward_hook!(void on_confirm_quit(confirm_quit, request_id: &str, allow: bool));
+    forward_hook!(ret open_tool_window(open_tool_window, params: &OpenToolWindowInput) -> Result<(), RpcErrorPayload> = Ok(()));
+    forward_hook!(ret close_tool_window(close_tool_window, window_id: &str) -> Result<(), RpcErrorPayload> = Ok(()));
+    forward_hook!(ret sync_workspace(sync_workspace, workspace: &WorkspaceState, sender_window_id: &str) -> Result<(), RpcErrorPayload> = Ok(()));
+    forward_hook!(ret open_image_viewer(open_image_viewer, input: &OpenImageViewerInput) -> Result<OpenedResult, RpcErrorPayload> = Ok(OpenedResult { opened: false }));
+    forward_hook!(ret close_image_viewer(close_image_viewer) -> Result<(), RpcErrorPayload> = Ok(()));
+    forward_hook!(ret locate_track(locate_track, track_id: i64, worklist_id: Option<i64>) -> Result<(), RpcErrorPayload> = Ok(()));
 }
 
 fn reveal_with_os(path: &Path) -> Result<(), RpcErrorPayload> {
@@ -522,26 +436,16 @@ fn reveal_file(path: &Path) -> Result<(), RpcErrorPayload> {
 /// Recorded shell activity for tests. Never starts Finder, Explorer, or a browser.
 #[derive(Debug, Default)]
 struct HeadlessState {
-    pub revealed_paths: Vec<PathBuf>,
-    pub opened_external_urls: Vec<String>,
-    pub quit_requests: Vec<String>,
-    pub quit_acks: Vec<String>,
-    pub quit_confirms: Vec<(String, bool)>,
-    pub opened_tool_windows: Vec<OpenToolWindowInput>,
-    pub closed_tool_windows: Vec<String>,
-    pub synced_workspaces: Vec<(WorkspaceState, String)>,
-    pub opened_image_viewers: Vec<OpenImageViewerInput>,
-    pub image_viewer_closes: usize,
-    pub located_tracks: Vec<(i64, Option<i64>)>,
-    pub open_image_viewer_result: bool,
-    pub fail_reveal: bool,
-    pub fail_open_external: bool,
-    pub fail_open_tool_window: bool,
-    pub fail_close_tool_window: bool,
-    pub fail_sync_workspace: bool,
-    pub fail_open_image_viewer: bool,
-    pub fail_close_image_viewer: bool,
-    pub fail_locate_track: bool,
+    log: HeadlessShellLog,
+    open_image_viewer_result: bool,
+    fail_reveal: bool,
+    fail_open_external: bool,
+    fail_open_tool_window: bool,
+    fail_close_tool_window: bool,
+    fail_sync_workspace: bool,
+    fail_open_image_viewer: bool,
+    fail_close_image_viewer: bool,
+    fail_locate_track: bool,
 }
 
 impl HeadlessState {
@@ -582,46 +486,28 @@ impl Default for HeadlessDesktopShellHooks {
     }
 }
 
+macro_rules! headless_bool_setters {
+    ($($method:ident => $field:ident;)+) => {
+        $(
+            pub fn $method(&self, value: bool) {
+                lock(&self.state).$field = value;
+            }
+        )+
+    };
+}
+
 impl HeadlessDesktopShellHooks {
     pub fn log(&self) -> HeadlessShellLog {
-        let state = lock(&self.state);
-        HeadlessShellLog {
-            revealed_paths: state.revealed_paths.clone(),
-            opened_external_urls: state.opened_external_urls.clone(),
-            quit_requests: state.quit_requests.clone(),
-            quit_acks: state.quit_acks.clone(),
-            quit_confirms: state.quit_confirms.clone(),
-            opened_tool_windows: state.opened_tool_windows.clone(),
-            closed_tool_windows: state.closed_tool_windows.clone(),
-            synced_workspaces: state.synced_workspaces.clone(),
-            opened_image_viewers: state.opened_image_viewers.clone(),
-            image_viewer_closes: state.image_viewer_closes,
-            located_tracks: state.located_tracks.clone(),
-        }
+        lock(&self.state).log.clone()
     }
 
-    pub fn set_open_image_viewer_result(&self, opened: bool) {
-        lock(&self.state).open_image_viewer_result = opened;
-    }
-
-    pub fn set_fail_reveal(&self, fail: bool) {
-        lock(&self.state).fail_reveal = fail;
-    }
-
-    pub fn set_fail_open_external(&self, fail: bool) {
-        lock(&self.state).fail_open_external = fail;
-    }
-
-    pub fn set_fail_open_tool_window(&self, fail: bool) {
-        lock(&self.state).fail_open_tool_window = fail;
-    }
-
-    pub fn set_fail_close_tool_window(&self, fail: bool) {
-        lock(&self.state).fail_close_tool_window = fail;
-    }
-
-    pub fn set_fail_open_image_viewer(&self, fail: bool) {
-        lock(&self.state).fail_open_image_viewer = fail;
+    headless_bool_setters! {
+        set_open_image_viewer_result => open_image_viewer_result;
+        set_fail_reveal => fail_reveal;
+        set_fail_open_external => fail_open_external;
+        set_fail_open_tool_window => fail_open_tool_window;
+        set_fail_close_tool_window => fail_close_tool_window;
+        set_fail_open_image_viewer => fail_open_image_viewer;
     }
 }
 
@@ -631,7 +517,7 @@ impl DesktopShellHooks for HeadlessDesktopShellHooks {
         if state.fail_reveal {
             return Err(io_error(format!("reveal failed for {}", path.display())));
         }
-        state.revealed_paths.push(path.to_path_buf());
+        state.log.revealed_paths.push(path.to_path_buf());
         Ok(())
     }
 
@@ -643,20 +529,24 @@ impl DesktopShellHooks for HeadlessDesktopShellHooks {
         if state.fail_open_external {
             return Err(io_error(format!("open external failed for {url}")));
         }
-        state.opened_external_urls.push(url.to_owned());
+        state.log.opened_external_urls.push(url.to_owned());
         Ok(())
     }
 
     fn on_quit_requested(&self, request_id: &str) {
-        lock(&self.state).quit_requests.push(request_id.to_owned());
+        lock(&self.state)
+            .log
+            .quit_requests
+            .push(request_id.to_owned());
     }
 
     fn on_quit_ack(&self, request_id: &str) {
-        lock(&self.state).quit_acks.push(request_id.to_owned());
+        lock(&self.state).log.quit_acks.push(request_id.to_owned());
     }
 
     fn on_confirm_quit(&self, request_id: &str, allow: bool) {
         lock(&self.state)
+            .log
             .quit_confirms
             .push((request_id.to_owned(), allow));
     }
@@ -666,7 +556,7 @@ impl DesktopShellHooks for HeadlessDesktopShellHooks {
         if state.fail_open_tool_window {
             return Err(internal_error("tool window open failed"));
         }
-        state.opened_tool_windows.push(params.clone());
+        state.log.opened_tool_windows.push(params.clone());
         Ok(())
     }
 
@@ -675,7 +565,7 @@ impl DesktopShellHooks for HeadlessDesktopShellHooks {
         if state.fail_close_tool_window {
             return Err(internal_error("close tool window failed"));
         }
-        state.closed_tool_windows.push(window_id.to_owned());
+        state.log.closed_tool_windows.push(window_id.to_owned());
         Ok(())
     }
 
@@ -689,6 +579,7 @@ impl DesktopShellHooks for HeadlessDesktopShellHooks {
             return Err(internal_error("sync workspace failed"));
         }
         state
+            .log
             .synced_workspaces
             .push((workspace.clone(), sender_window_id.to_owned()));
         Ok(())
@@ -703,7 +594,7 @@ impl DesktopShellHooks for HeadlessDesktopShellHooks {
             return Err(internal_error("image viewer open failed"));
         }
         let opened = state.open_image_viewer_result;
-        state.opened_image_viewers.push(input.clone());
+        state.log.opened_image_viewers.push(input.clone());
         Ok(OpenedResult { opened })
     }
 
@@ -712,7 +603,7 @@ impl DesktopShellHooks for HeadlessDesktopShellHooks {
         if state.fail_close_image_viewer {
             return Err(internal_error("image viewer close failed"));
         }
-        state.image_viewer_closes += 1;
+        state.log.image_viewer_closes += 1;
         Ok(())
     }
 
@@ -721,7 +612,7 @@ impl DesktopShellHooks for HeadlessDesktopShellHooks {
         if state.fail_locate_track {
             return Err(internal_error("locate track failed"));
         }
-        state.located_tracks.push((track_id, worklist_id));
+        state.log.located_tracks.push((track_id, worklist_id));
         Ok(())
     }
 }
@@ -751,12 +642,6 @@ struct GuardInner {
 #[derive(Clone)]
 pub struct QuitGuard {
     inner: Arc<Mutex<GuardInner>>,
-}
-
-impl std::fmt::Debug for QuitGuard {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.debug_struct("QuitGuard").finish_non_exhaustive()
-    }
 }
 
 impl Default for QuitGuard {
@@ -976,28 +861,12 @@ pub struct ToolWindowHandle {
     pub close: Arc<dyn Fn() + Send + Sync>,
 }
 
-impl std::fmt::Debug for ToolWindowHandle {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("ToolWindowHandle")
-            .finish_non_exhaustive()
-    }
-}
-
 /// Callbacks the platform window invokes as the user moves or closes it.
 #[derive(Clone)]
 pub struct ToolWindowHooks {
     pub on_bounds_changed: Arc<dyn Fn(WindowBounds) + Send + Sync>,
     pub on_closed_by_user: Arc<dyn Fn() + Send + Sync>,
     pub on_destroyed: Arc<dyn Fn() + Send + Sync>,
-}
-
-impl std::fmt::Debug for ToolWindowHooks {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("ToolWindowHooks")
-            .finish_non_exhaustive()
-    }
 }
 
 /// Platform glue for [`ToolWindowManager`].
@@ -1013,14 +882,6 @@ pub struct ToolWindowManagerDeps {
     pub on_bounds_updated: Option<BoundsUpdated>,
 }
 
-impl std::fmt::Debug for ToolWindowManagerDeps {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("ToolWindowManagerDeps")
-            .finish_non_exhaustive()
-    }
-}
-
 struct ToolWindowInner {
     deps: ToolWindowManagerDeps,
     windows: Mutex<HashMap<String, ToolWindowHandle>>,
@@ -1031,14 +892,6 @@ struct ToolWindowInner {
 #[derive(Clone)]
 pub struct ToolWindowManager {
     inner: Arc<ToolWindowInner>,
-}
-
-impl std::fmt::Debug for ToolWindowManager {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("ToolWindowManager")
-            .finish_non_exhaustive()
-    }
 }
 
 impl ToolWindowManager {

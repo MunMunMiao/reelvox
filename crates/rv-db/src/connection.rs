@@ -14,7 +14,7 @@ use rv_core::{InvocationMetricsRegistry, TelemetrySnapshot};
 use std::fs;
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
@@ -84,12 +84,24 @@ fn reject_reserved_or_directory(path: &Path) -> DbResult<&str> {
     Ok(text)
 }
 
-/// The writer connection, locked. Dropping it publishes the connection's
-/// `total_changes()` as the database's data revision.
-#[derive(Debug)]
+fn main_schema_version(conn: &Connection) -> rusqlite::Result<i64> {
+    conn.prepare_cached("PRAGMA main.schema_version")?
+        .query_row((), |row| row.get(0))
+}
+
+/// The writer connection, locked. Dropping it advances the database's data revision
+/// whenever DML (`total_changes()`) or DDL (`PRAGMA main.schema_version`) modified state.
 pub struct WriterGuard<'a> {
     guard: MutexGuard<'a, Connection>,
-    revision: &'a AtomicU64,
+    shared: &'a Shared,
+}
+
+impl std::fmt::Debug for WriterGuard<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WriterGuard")
+            .field("revision", &self.shared.revision.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
 }
 
 impl Deref for WriterGuard<'_> {
@@ -108,10 +120,20 @@ impl DerefMut for WriterGuard<'_> {
 
 impl Drop for WriterGuard<'_> {
     fn drop(&mut self) {
-        // Every in-process write goes through the writer, and readers are `query_only`, so the
-        // writer's monotonic change counter is a revision for all library data.
-        self.revision
-            .fetch_max(self.guard.total_changes(), Ordering::AcqRel);
+        // Every in-process write/DDL goes through the writer, and readers are `query_only`.
+        // Tracking both `total_changes()` (DML) and `PRAGMA main.schema_version` (DDL) ensures
+        // caches invalidate on table renames, drops, and schema changes as well as row writes.
+        let changes = self.guard.total_changes();
+        let prev_changes = self.shared.last_changes.swap(changes, Ordering::Relaxed);
+        let prev_schema = self.shared.last_schema.load(Ordering::Relaxed);
+        let schema =
+            main_schema_version(&self.guard).unwrap_or_else(|_| prev_schema.wrapping_add(1));
+        if schema != prev_schema {
+            self.shared.last_schema.store(schema, Ordering::Relaxed);
+        }
+        if changes != prev_changes || schema != prev_schema {
+            self.shared.revision.fetch_add(1, Ordering::AcqRel);
+        }
     }
 }
 
@@ -264,6 +286,8 @@ fn open_reader(path: &Path) -> DbResult<Connection> {
 struct Shared {
     readers: Option<ReaderPool>,
     revision: AtomicU64,
+    last_changes: AtomicU64,
+    last_schema: AtomicI64,
     stats: StatsCache,
 }
 
@@ -325,7 +349,7 @@ impl LibraryDatabase {
         let guard = self.lock_writer()?;
         Ok(WriterGuard {
             guard,
-            revision: &self.shared.revision,
+            shared: &self.shared,
         })
     }
 
@@ -366,14 +390,16 @@ impl LibraryDatabase {
             .as_ref()
             .filter(|pool| !pool.disabled.load(Ordering::Acquire))
         else {
-            return self.with_conn(f);
+            let guard = self.lock_writer()?;
+            return f(&guard);
         };
         let conn = match pool.acquire(&self.telemetry) {
             Ok(conn) => conn,
             Err(error) => {
                 pool.writer_fallbacks.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(%error, "read-only SQLite connection unavailable; reading on the writer");
-                return self.with_conn(f);
+                let guard = self.lock_writer()?;
+                return f(&guard);
             }
         };
         pool.reads_served.fetch_add(1, Ordering::Relaxed);
@@ -394,8 +420,8 @@ impl LibraryDatabase {
             .unwrap_or_default()
     }
 
-    /// Monotonic revision of the library data: the writer's `total_changes()` as of the last
-    /// time its lock was released. Equal revisions mean no row was written in between.
+    /// Monotonic revision of the library data and schema, bumped whenever a writer lock
+    /// observes DML (`total_changes()`) or DDL (`PRAGMA main.schema_version`) changes.
     pub fn data_revision(&self) -> u64 {
         self.shared.revision.load(Ordering::Acquire)
     }
@@ -486,7 +512,8 @@ impl LibraryDatabase {
         let mut conn = conn;
         run_schema_migrations(&mut conn)?;
         let default_worklist_id = ensure_default_worklist(&mut conn)?;
-        let revision = AtomicU64::new(conn.total_changes());
+        let last_changes = AtomicU64::new(conn.total_changes());
+        let last_schema = AtomicI64::new(main_schema_version(&conn).unwrap_or(0));
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             telemetry,
@@ -494,7 +521,9 @@ impl LibraryDatabase {
             is_memory,
             shared: Arc::new(Shared {
                 readers: file_path.map(|path| ReaderPool::new(path, READER_POOL_CAPACITY)),
-                revision,
+                revision: AtomicU64::new(0),
+                last_changes,
+                last_schema,
                 stats: StatsCache::default(),
             }),
         })

@@ -3,6 +3,7 @@
 use crate::ids::{
     BatchEditWarningKind, CaseMode, EditSource, TranscodeOutcomeStatus, TranscodePresetId,
 };
+use crate::wire::wire_structs;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
@@ -20,26 +21,6 @@ pub enum SelectionCoverKind {
     Same,
     Mixed,
     None,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SelectionCoverSummary {
-    pub kind: SelectionCoverKind,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub sample_track_id: Option<i64>,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub preview_url: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SelectionSummary {
-    pub count: i64,
-    pub total_duration_ms: i64,
-    pub by_container: BTreeMap<String, i64>,
-    pub cover: SelectionCoverSummary,
-    pub shared_fields: BTreeMap<String, SelectionSharedField>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,68 +83,6 @@ pub enum CoverEdit {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TrackEditPlan {
-    pub track_id: i64,
-    #[serde(deserialize_with = "edit_fields")]
-    pub fields: BTreeMap<String, FieldAction>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    pub cover: Option<CoverEdit>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UnsavedWarning {
-    #[serde(rename = "trackId")]
-    pub track_id: i64,
-    pub fields: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ApplyEditsResult {
-    pub batch_id: i64,
-    pub updated_track_ids: Vec<i64>,
-    pub unsaved_warnings: Vec<UnsavedWarning>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FieldDiff {
-    pub key: String,
-    pub before: Vec<String>,
-    pub after: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct EditBatchDiffItem {
-    pub track_id: i64,
-    pub path: String,
-    pub diffs: Vec<FieldDiff>,
-    pub cover_changed: bool,
-    /// The track's `TITLE` after the edit (before it, when the edit cleared it); `None` when
-    /// the track has none. History shows a UI edit, which stores no prose summary, by this
-    /// title in the reader's locale.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct EditBatchDiff {
-    pub batch_id: i64,
-    pub source: EditSource,
-    pub summary: String,
-    pub created_at: String,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub undone_at: Option<String>,
-    pub items: Vec<EditBatchDiffItem>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind")]
 pub enum BatchRule {
     #[serde(rename = "auto_number", rename_all = "camelCase")]
@@ -192,126 +111,65 @@ pub enum BatchRule {
     FilenameExtract { pattern: String },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BatchEditRequest {
-    pub worklist_id: i64,
-    pub track_ids: Vec<i64>,
-    #[serde(deserialize_with = "edit_fields")]
-    pub fields: BTreeMap<String, FieldAction>,
-    pub rules: Vec<BatchRule>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    pub cover: Option<CoverEdit>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    pub summary: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BatchEditWarning {
-    #[serde(rename = "trackId")]
-    pub track_id: i64,
-    pub kind: BatchEditWarningKind,
-    pub message: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BatchEditPreview {
-    pub items: Vec<EditBatchDiffItem>,
-    pub warnings: Vec<BatchEditWarning>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UpdateTagsInput {
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    pub source: Option<EditSource>,
-    pub summary: String,
-    pub edits: Vec<TrackEditPlan>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SetCoverInput {
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    pub source: Option<EditSource>,
-    pub summary: String,
-    pub track_ids: Vec<i64>,
-    pub cover: CoverEdit,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UndoBatchParams {
-    pub batch_id: i64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UndoBatchResult {
-    pub batch_id: i64,
-    pub restored_track_ids: Vec<i64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TranscodePreset {
-    pub id: TranscodePresetId,
-    pub container: String,
-    pub codec: String,
-    pub extension: String,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub bitrate_kbps: Option<i64>,
-    pub variable_bitrate: bool,
-    pub lossless: bool,
-    pub carries_cover: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TranscodeOutcome {
-    pub track_id: i64,
-    pub source_path: String,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub output_path: Option<String>,
-    pub status: TranscodeOutcomeStatus,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub error_message: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TranscodeTracksResult {
-    pub completed: i64,
-    pub failed: i64,
-    pub skipped: i64,
-    pub outcomes: Vec<TranscodeOutcome>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TranscodeStartParams {
-    pub worklist_id: i64,
-    pub track_ids: Vec<i64>,
-    pub preset_id: TranscodePresetId,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    pub dest_dir: Option<String>,
+wire_structs! {
+    camel eq pub struct SelectionCoverSummary {
+        kind: SelectionCoverKind, @null sample_track_id: i64, @null preview_url: String,
+    }
+    camel eq pub struct SelectionSummary {
+        count: i64, total_duration_ms: i64, by_container: BTreeMap<String, i64>,
+        cover: SelectionCoverSummary, shared_fields: BTreeMap<String, SelectionSharedField>,
+    }
+    camel eq pub struct TrackEditPlan {
+        track_id: i64,
+        #[serde(deserialize_with = "edit_fields")] fields: BTreeMap<String, FieldAction>,
+        @opt cover: CoverEdit,
+    }
+    plain eq pub struct UnsavedWarning { #[serde(rename = "trackId")] track_id: i64, fields: Vec<String> }
+    camel eq pub struct ApplyEditsResult {
+        batch_id: i64, updated_track_ids: Vec<i64>, unsaved_warnings: Vec<UnsavedWarning>,
+    }
+    plain eq pub struct FieldDiff { key: String, before: Vec<String>, after: Vec<String> }
+    camel eq pub struct EditBatchDiffItem {
+        track_id: i64, path: String, diffs: Vec<FieldDiff>, cover_changed: bool,
+        /// The track's `TITLE` after the edit (before it, when the edit cleared it); `None` when
+        /// the track has none.
+        #[serde(default, skip_serializing_if = "Option::is_none")] title: Option<String>,
+    }
+    camel eq pub struct EditBatchDiff {
+        batch_id: i64, source: EditSource, summary: String, created_at: String,
+        @null undone_at: String, items: Vec<EditBatchDiffItem>,
+    }
+    camel eq pub struct BatchEditRequest {
+        worklist_id: i64, track_ids: Vec<i64>,
+        #[serde(deserialize_with = "edit_fields")] fields: BTreeMap<String, FieldAction>,
+        rules: Vec<BatchRule>, @opt cover: CoverEdit, @opt summary: String,
+    }
+    plain eq pub struct BatchEditWarning {
+        #[serde(rename = "trackId")] track_id: i64, kind: BatchEditWarningKind, message: String,
+    }
+    plain eq pub struct BatchEditPreview {
+        items: Vec<EditBatchDiffItem>, warnings: Vec<BatchEditWarning>,
+    }
+    camel eq pub struct UpdateTagsInput {
+        @opt source: EditSource, summary: String, edits: Vec<TrackEditPlan>,
+    }
+    camel eq pub struct SetCoverInput {
+        @opt source: EditSource, summary: String, track_ids: Vec<i64>, cover: CoverEdit,
+    }
+    camel eq pub struct UndoBatchParams { batch_id: i64 }
+    camel eq pub struct UndoBatchResult { batch_id: i64, restored_track_ids: Vec<i64> }
+    camel eq pub struct TranscodePreset {
+        id: TranscodePresetId, container: String, codec: String, extension: String,
+        @null bitrate_kbps: i64, variable_bitrate: bool, lossless: bool, carries_cover: bool,
+    }
+    camel eq pub struct TranscodeOutcome {
+        track_id: i64, source_path: String, @null output_path: String,
+        status: TranscodeOutcomeStatus, @null error_message: String,
+    }
+    plain eq pub struct TranscodeTracksResult {
+        completed: i64, failed: i64, skipped: i64, outcomes: Vec<TranscodeOutcome>,
+    }
+    camel eq pub struct TranscodeStartParams {
+        worklist_id: i64, track_ids: Vec<i64>, preset_id: TranscodePresetId, @opt dest_dir: String,
+    }
 }

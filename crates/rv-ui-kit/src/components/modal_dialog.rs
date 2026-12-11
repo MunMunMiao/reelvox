@@ -80,13 +80,7 @@ pub struct ModalHeader {
     theme: MonoTheme,
 }
 
-impl std::fmt::Debug for ModalHeader {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("ModalHeader")
-            .finish_non_exhaustive()
-    }
-}
+impl_debug_non_exhaustive!(ModalHeader);
 
 impl ModalHeader {
     pub fn new(title: impl Into<SharedString>, theme: MonoTheme) -> Self {
@@ -221,14 +215,7 @@ pub struct ModalDialog {
     on_key_down: Option<ModalKeyCallback>,
 }
 
-impl std::fmt::Debug for ModalDialog {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("ModalDialog")
-            .field("id", &self.id)
-            .finish_non_exhaustive()
-    }
-}
+impl_debug_non_exhaustive!(ModalDialog, id);
 
 impl ModalDialog {
     /// Standard modal dialog (`Role::Dialog`, dismisses on Escape and backdrop press).
@@ -273,24 +260,32 @@ impl ModalDialog {
             .close_on_backdrop_press(false)
     }
 
-    pub fn open(mut self, open: bool) -> Self {
-        self.open = open;
-        self
-    }
-
-    pub fn role(mut self, role: Role) -> Self {
-        self.role = role;
-        self
-    }
-
-    pub fn accessibility_label(mut self, label: impl Into<SharedString>) -> Self {
-        self.accessibility_label = Some(label.into());
-        self
-    }
-
-    pub fn layer(mut self, layer: usize) -> Self {
-        self.layer = layer;
-        self
+    builder_setters! {
+        open: bool;
+        role: Role;
+        opt_into accessibility_label: SharedString;
+        layer: usize;
+        topmost: bool;
+        opt width: Pixels;
+        opt_into max_width: Length;
+        opt_into max_height: Length;
+        radius: f32;
+        backdrop_color: Hsla;
+        close_on_escape: bool;
+        close_on_backdrop_press: bool;
+        /// Paints an inset scrim over this modal card so a stacked layer-1 modal reads above it.
+        nested_dimmed: bool;
+        dismiss_below_y: Pixels;
+        opt_rc can_close: () -> bool;
+        opt focus_handle: FocusHandle;
+        opt initial_focus: FocusHandle;
+        restore_focus_on_close: bool;
+        opt_into title: SharedString;
+        opt_into description: SharedString;
+        opt_el header;
+        opt_el footer;
+        opt_rc on_close: (&mut Window, &mut App);
+        opt_rc on_key_down: (&KeyDownEvent, &mut Window, &mut App);
     }
 
     /// Places this dialog on `layer = 1` above a primary layer-0 dialog when `true`.
@@ -299,89 +294,8 @@ impl ModalDialog {
         self
     }
 
-    pub fn topmost(mut self, topmost: bool) -> Self {
-        self.topmost = topmost;
-        self
-    }
-
-    pub fn width(mut self, width: Pixels) -> Self {
-        self.width = Some(width);
-        self
-    }
-
     pub fn width_auto(mut self) -> Self {
         self.width = None;
-        self
-    }
-
-    pub fn max_width(mut self, max_width: impl Into<Length>) -> Self {
-        self.max_width = Some(max_width.into());
-        self
-    }
-
-    pub fn max_height(mut self, max_height: impl Into<Length>) -> Self {
-        self.max_height = Some(max_height.into());
-        self
-    }
-
-    pub fn radius(mut self, radius: f32) -> Self {
-        self.radius = radius;
-        self
-    }
-
-    pub fn backdrop_color(mut self, color: Hsla) -> Self {
-        self.backdrop_color = color;
-        self
-    }
-
-    pub fn close_on_escape(mut self, allow: bool) -> Self {
-        self.close_on_escape = allow;
-        self
-    }
-
-    pub fn close_on_backdrop_press(mut self, allow: bool) -> Self {
-        self.close_on_backdrop_press = allow;
-        self
-    }
-
-    /// Paints an inset scrim over this modal card so a stacked layer-1 modal reads above it.
-    pub fn nested_dimmed(mut self, dimmed: bool) -> Self {
-        self.nested_dimmed = dimmed;
-        self
-    }
-
-    pub fn dismiss_below_y(mut self, y: Pixels) -> Self {
-        self.dismiss_below_y = y;
-        self
-    }
-
-    pub fn can_close(mut self, predicate: impl Fn() -> bool + 'static) -> Self {
-        self.can_close = Some(Rc::new(predicate));
-        self
-    }
-
-    pub fn focus_handle(mut self, handle: FocusHandle) -> Self {
-        self.focus_handle = Some(handle);
-        self
-    }
-
-    pub fn initial_focus(mut self, handle: FocusHandle) -> Self {
-        self.initial_focus = Some(handle);
-        self
-    }
-
-    pub fn restore_focus_on_close(mut self, restore: bool) -> Self {
-        self.restore_focus_on_close = restore;
-        self
-    }
-
-    pub fn title(mut self, title: impl Into<SharedString>) -> Self {
-        self.title = Some(title.into());
-        self
-    }
-
-    pub fn description(mut self, description: impl Into<SharedString>) -> Self {
-        self.description = Some(description.into());
         self
     }
 
@@ -392,29 +306,6 @@ impl ModalDialog {
         disabled: bool,
     ) -> Self {
         self.close_button = Some((id.into(), label.into(), disabled));
-        self
-    }
-
-    pub fn header(mut self, header: impl IntoElement) -> Self {
-        self.header = Some(header.into_any_element());
-        self
-    }
-
-    pub fn footer(mut self, footer: impl IntoElement) -> Self {
-        self.footer = Some(footer.into_any_element());
-        self
-    }
-
-    pub fn on_close(mut self, handler: impl Fn(&mut Window, &mut App) + 'static) -> Self {
-        self.on_close = Some(Rc::new(handler));
-        self
-    }
-
-    pub fn on_key_down(
-        mut self,
-        handler: impl Fn(&KeyDownEvent, &mut Window, &mut App) + 'static,
-    ) -> Self {
-        self.on_key_down = Some(Rc::new(handler));
         self
     }
 }

@@ -120,192 +120,197 @@ pub mod metrics {
     }
 }
 
-/// Meter, spectrum, and oscilloscope palette in GPUI HSLA.
-///
-/// Mirrors [`MeterPaletteTokens`] one-to-one so `PlotCanvas` consumers never build colours
-/// from raw channels (guardrail Rule 9).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct MeterPalette {
-    pub bg: Hsla,
-    pub track: Hsla,
-    pub grid: Hsla,
-    pub axis: Hsla,
-    pub label: Hsla,
-    pub level_low: Hsla,
-    pub level_mid: Hsla,
-    pub level_warn: Hsla,
-    pub level_clip: Hsla,
-    pub rms_marker: Hsla,
-    pub peak_cap: Hsla,
-    pub series: [Hsla; 6],
+macro_rules! define_hsla_struct {
+    (
+        $(#[$smeta:meta])*
+        pub struct $name:ident ($fn_vis:vis fn from_tokens($tok_ident:ident : $tok_ty:ty $(, $arg:ident : $arg_ty:ty)*)) {
+            $(
+                $(#[$fmeta:meta])*
+                $field:ident
+            ),* $(,)?
+            $(
+                ; extra {
+                    $(
+                        $(#[$emeta:meta])*
+                        $efield:ident : $ety:ty = $eexpr:expr
+                    ),* $(,)?
+                }
+            )?
+        }
+    ) => {
+        $(#[$smeta])*
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        pub struct $name {
+            $( $(#[$fmeta])* pub $field: Hsla, )*
+            $( $( $(#[$emeta])* pub $efield: $ety, )* )?
+        }
+
+        impl $name {
+            /// Map every semantic colour token into HSLA.
+            $fn_vis fn from_tokens($tok_ident: $tok_ty $(, $arg: $arg_ty)*) -> Self {
+                Self {
+                    $( $field: rgba_to_hsla($tok_ident.$field), )*
+                    $( $( $efield: $eexpr, )* )?
+                }
+            }
+        }
+    };
 }
 
-impl MeterPalette {
-    fn from_tokens(tokens: MeterPaletteTokens) -> Self {
-        Self {
-            bg: rgba_to_hsla(tokens.bg),
-            track: rgba_to_hsla(tokens.track),
-            grid: rgba_to_hsla(tokens.grid),
-            axis: rgba_to_hsla(tokens.axis),
-            label: rgba_to_hsla(tokens.label),
-            level_low: rgba_to_hsla(tokens.level_low),
-            level_mid: rgba_to_hsla(tokens.level_mid),
-            level_warn: rgba_to_hsla(tokens.level_warn),
-            level_clip: rgba_to_hsla(tokens.level_clip),
-            rms_marker: rgba_to_hsla(tokens.rms_marker),
-            peak_cap: rgba_to_hsla(tokens.peak_cap),
-            series: tokens.series.map(rgba_to_hsla),
+define_hsla_struct! {
+    /// Meter, spectrum, and oscilloscope palette in GPUI HSLA.
+    ///
+    /// Mirrors [`MeterPaletteTokens`] one-to-one so `PlotCanvas` consumers never build colours
+    /// from raw channels (guardrail Rule 9).
+    pub struct MeterPalette(fn from_tokens(tokens: MeterPaletteTokens)) {
+        bg,
+        track,
+        grid,
+        axis,
+        label,
+        level_low,
+        level_mid,
+        level_warn,
+        level_clip,
+        rms_marker,
+        peak_cap;
+        extra {
+            series: [Hsla; 6] = tokens.series.map(rgba_to_hsla),
         }
     }
 }
 
-/// Spectrogram axis, guide, crosshair, playhead, and wipe-handle palette in GPUI HSLA.
-///
-/// Mirrors [`SpectrogramOverlayTokens`] one-to-one so the spectrogram plugin never builds
-/// colours from raw channels (guardrail Rule 9).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct SpectrogramOverlayPalette {
-    pub bg: Hsla,
-    pub plot_border: Hsla,
-    pub grid: Hsla,
-    pub cutoff_guide: Hsla,
-    pub nyquist_guide: Hsla,
-    pub axis_label: Hsla,
-    pub crosshair: Hsla,
-    pub playhead: Hsla,
-    pub wipe_line: Hsla,
-    pub wipe_handle_bg: Hsla,
-    pub wipe_handle_fg: Hsla,
-    pub badge_bg: Hsla,
-    pub badge_fg: Hsla,
-}
-
-impl SpectrogramOverlayPalette {
-    fn from_tokens(tokens: SpectrogramOverlayTokens) -> Self {
-        Self {
-            bg: rgba_to_hsla(tokens.bg),
-            plot_border: rgba_to_hsla(tokens.plot_border),
-            grid: rgba_to_hsla(tokens.grid),
-            cutoff_guide: rgba_to_hsla(tokens.cutoff_guide),
-            nyquist_guide: rgba_to_hsla(tokens.nyquist_guide),
-            axis_label: rgba_to_hsla(tokens.axis_label),
-            crosshair: rgba_to_hsla(tokens.crosshair),
-            playhead: rgba_to_hsla(tokens.playhead),
-            wipe_line: rgba_to_hsla(tokens.wipe_line),
-            wipe_handle_bg: rgba_to_hsla(tokens.wipe_handle_bg),
-            wipe_handle_fg: rgba_to_hsla(tokens.wipe_handle_fg),
-            badge_bg: rgba_to_hsla(tokens.badge_bg),
-            badge_fg: rgba_to_hsla(tokens.badge_fg),
-        }
+define_hsla_struct! {
+    /// Spectrogram axis, guide, crosshair, playhead, and wipe-handle palette in GPUI HSLA.
+    ///
+    /// Mirrors [`SpectrogramOverlayTokens`] one-to-one so the spectrogram plugin never builds
+    /// colours from raw channels (guardrail Rule 9).
+    pub struct SpectrogramOverlayPalette(fn from_tokens(tokens: SpectrogramOverlayTokens)) {
+        bg,
+        plot_border,
+        grid,
+        cutoff_guide,
+        nyquist_guide,
+        axis_label,
+        crosshair,
+        playhead,
+        wipe_line,
+        wipe_handle_bg,
+        wipe_handle_fg,
+        badge_bg,
+        badge_fg,
     }
 }
 
-/// One resolved built-in color theme, including material, rim, focus-halo, and shadow tokens.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct MonoTheme {
-    pub color_theme: ColorThemeId,
-    pub bg_canvas: Hsla,
-    pub bg: Hsla,
-    pub bg_chrome: Hsla,
-    pub bg_elev: Hsla,
-    pub bg_subtle: Hsla,
-    pub bg_hover: Hsla,
-    pub bg_row_alt: Hsla,
-    pub bg_sel: Hsla,
-    pub bg_play: Hsla,
-    pub tab_active_bg: Hsla,
-    pub tab_active_border: Hsla,
-    pub tab_hover_bg: Hsla,
-    pub border: Hsla,
-    pub card_border: Hsla,
-    pub border_strong: Hsla,
-    pub slider_thumb: Hsla,
-    pub slider_thumb_border: Hsla,
-    pub input_border: Hsla,
-    pub switch_track: Hsla,
-    pub selection_bg: Hsla,
-    pub fg: Hsla,
-    pub fg_2: Hsla,
-    pub fg_3: Hsla,
-    pub accent: Hsla,
-    pub accent_soft: Hsla,
-    pub accent_fg: Hsla,
-    pub accent_fill: Hsla,
-    pub accent_fill_hover: Hsla,
-    pub accent_fill_active: Hsla,
-    pub accent_fill_fg: Hsla,
-    pub ok: Hsla,
-    pub ok_bg: Hsla,
-    pub warn: Hsla,
-    pub warn_bg: Hsla,
-    pub err: Hsla,
-    pub err_bg: Hsla,
-    pub err_fg: Hsla,
-    pub cue: Hsla,
-    pub cue_bg: Hsla,
-    pub err_fill: Hsla,
-    pub err_fill_hover: Hsla,
-    pub err_fill_active: Hsla,
-    pub err_fill_fg: Hsla,
-    pub ok_fill: Hsla,
-    pub ok_fill_hover: Hsla,
-    pub ok_fill_active: Hsla,
-    pub ok_fill_fg: Hsla,
-    pub warn_fill: Hsla,
-    pub warn_fill_hover: Hsla,
-    pub warn_fill_active: Hsla,
-    pub warn_fill_fg: Hsla,
-    pub cue_fill: Hsla,
-    pub cue_fill_hover: Hsla,
-    pub cue_fill_active: Hsla,
-    pub cue_fill_fg: Hsla,
-    pub focus: Hsla,
-    pub sb_thumb: Hsla,
-    pub sb_thumb_hover: Hsla,
-    pub sb_thumb_active: Hsla,
-    pub sb_track: Hsla,
-    pub send_disabled_bg: Hsla,
-    pub send_disabled_fg: Hsla,
-    pub surface_bubble: Hsla,
-    pub surface_code: Hsla,
-    pub surface_field: Hsla,
-    pub surface_inset: Hsla,
-    pub surface_sidebar: Hsla,
-    pub surface_button: Hsla,
-    pub surface_button_hover: Hsla,
-    pub surface_button_active: Hsla,
-    pub surface_menu_hover: Hsla,
-    pub scrim: Hsla,
-    pub scrim_overlay: Hsla,
-    /// 1 px inset rim that separates a surface from its background (Dark only).
-    pub ring_rim: Hsla,
-    /// Inset rim for elevated surfaces — same polarity, slightly brighter in Dark.
-    pub ring_rim_elev: Hsla,
-    /// Outer halo of the 3-layer focus treatment (accent at low alpha).
-    pub focus_halo: Hsla,
-    /// Tight contact shadow directly under an elevated surface.
-    pub shadow_contact: Hsla,
-    /// Small ambient shadow for cards and resting surfaces.
-    pub shadow_ambient_sm: Hsla,
-    /// Medium ambient shadow for composer and popover elevations.
-    pub shadow_ambient_md: Hsla,
-    /// Large ambient shadow for modals and the viewer stage.
-    pub shadow_ambient_lg: Hsla,
-    /// Hairline divider that reads without competing with `border`.
-    pub divider_subtle: Hsla,
-    pub brand_tile_bg: Hsla,
-    pub brand_tile_border: Hsla,
-    pub brand_tile_hub: Hsla,
-    pub viewer_backdrop: Hsla,
-    pub viewer_surface: Hsla,
-    pub viewer_control_hover: Hsla,
-    pub viewer_control_active: Hsla,
-    pub viewer_fg: Hsla,
-    pub viewer_shadow: Hsla,
-    pub meter_mono: MeterPalette,
-    pub meter_classic: MeterPalette,
-    pub meter_dark_scope: MeterPalette,
-    pub is_dark: bool,
+define_hsla_struct! {
+    /// One resolved built-in color theme, including material, rim, focus-halo, and shadow tokens.
+    pub struct MonoTheme(pub fn from_tokens(tokens: ThemeTokens, is_dark: bool)) {
+        bg_canvas,
+        bg,
+        bg_chrome,
+        bg_elev,
+        bg_subtle,
+        bg_hover,
+        bg_row_alt,
+        bg_sel,
+        bg_play,
+        tab_active_bg,
+        tab_active_border,
+        tab_hover_bg,
+        border,
+        card_border,
+        border_strong,
+        slider_thumb,
+        slider_thumb_border,
+        input_border,
+        switch_track,
+        selection_bg,
+        fg,
+        fg_2,
+        fg_3,
+        accent,
+        accent_soft,
+        accent_fg,
+        accent_fill,
+        accent_fill_hover,
+        accent_fill_active,
+        accent_fill_fg,
+        ok,
+        ok_bg,
+        warn,
+        warn_bg,
+        err,
+        err_bg,
+        err_fg,
+        cue,
+        cue_bg,
+        err_fill,
+        err_fill_hover,
+        err_fill_active,
+        err_fill_fg,
+        ok_fill,
+        ok_fill_hover,
+        ok_fill_active,
+        ok_fill_fg,
+        warn_fill,
+        warn_fill_hover,
+        warn_fill_active,
+        warn_fill_fg,
+        cue_fill,
+        cue_fill_hover,
+        cue_fill_active,
+        cue_fill_fg,
+        focus,
+        sb_thumb,
+        sb_thumb_hover,
+        sb_thumb_active,
+        sb_track,
+        send_disabled_bg,
+        send_disabled_fg,
+        surface_bubble,
+        surface_code,
+        surface_field,
+        surface_inset,
+        surface_sidebar,
+        surface_button,
+        surface_button_hover,
+        surface_button_active,
+        surface_menu_hover,
+        scrim,
+        scrim_overlay,
+        /// 1 px inset rim that separates a surface from its background (Dark only).
+        ring_rim,
+        /// Inset rim for elevated surfaces — same polarity, slightly brighter in Dark.
+        ring_rim_elev,
+        /// Outer halo of the 3-layer focus treatment (accent at low alpha).
+        focus_halo,
+        /// Tight contact shadow directly under an elevated surface.
+        shadow_contact,
+        /// Small ambient shadow for cards and resting surfaces.
+        shadow_ambient_sm,
+        /// Medium ambient shadow for composer and popover elevations.
+        shadow_ambient_md,
+        /// Large ambient shadow for modals and the viewer stage.
+        shadow_ambient_lg,
+        /// Hairline divider that reads without competing with `border`.
+        divider_subtle,
+        brand_tile_bg,
+        brand_tile_border,
+        brand_tile_hub,
+        viewer_backdrop,
+        viewer_surface,
+        viewer_control_hover,
+        viewer_control_active,
+        viewer_fg,
+        viewer_shadow;
+        extra {
+            color_theme: ColorThemeId = tokens.color_theme,
+            meter_mono: MeterPalette = MeterPalette::from_tokens(tokens.meter_mono),
+            meter_classic: MeterPalette = MeterPalette::from_tokens(tokens.meter_classic),
+            meter_dark_scope: MeterPalette = MeterPalette::from_tokens(tokens.meter_dark_scope),
+            is_dark: bool = is_dark,
+        }
+    }
 }
 
 impl MonoTheme {
@@ -324,107 +329,6 @@ impl MonoTheme {
             ThemeTokens::for_theme(color_theme, preference, system_dark),
             is_dark,
         )
-    }
-
-    /// Map every semantic colour token into HSLA.
-    pub fn from_tokens(tokens: ThemeTokens, is_dark: bool) -> Self {
-        Self {
-            color_theme: tokens.color_theme,
-            bg_canvas: rgba_to_hsla(tokens.bg_canvas),
-            bg: rgba_to_hsla(tokens.bg),
-            bg_chrome: rgba_to_hsla(tokens.bg_chrome),
-            bg_elev: rgba_to_hsla(tokens.bg_elev),
-            bg_subtle: rgba_to_hsla(tokens.bg_subtle),
-            bg_hover: rgba_to_hsla(tokens.bg_hover),
-            bg_row_alt: rgba_to_hsla(tokens.bg_row_alt),
-            bg_sel: rgba_to_hsla(tokens.bg_sel),
-            bg_play: rgba_to_hsla(tokens.bg_play),
-            tab_active_bg: rgba_to_hsla(tokens.tab_active_bg),
-            tab_active_border: rgba_to_hsla(tokens.tab_active_border),
-            tab_hover_bg: rgba_to_hsla(tokens.tab_hover_bg),
-            border: rgba_to_hsla(tokens.border),
-            card_border: rgba_to_hsla(tokens.card_border),
-            border_strong: rgba_to_hsla(tokens.border_strong),
-            slider_thumb: rgba_to_hsla(tokens.slider_thumb),
-            slider_thumb_border: rgba_to_hsla(tokens.slider_thumb_border),
-            input_border: rgba_to_hsla(tokens.input_border),
-            switch_track: rgba_to_hsla(tokens.switch_track),
-            selection_bg: rgba_to_hsla(tokens.selection_bg),
-            fg: rgba_to_hsla(tokens.fg),
-            fg_2: rgba_to_hsla(tokens.fg_2),
-            fg_3: rgba_to_hsla(tokens.fg_3),
-            accent: rgba_to_hsla(tokens.accent),
-            accent_soft: rgba_to_hsla(tokens.accent_soft),
-            accent_fg: rgba_to_hsla(tokens.accent_fg),
-            accent_fill: rgba_to_hsla(tokens.accent_fill),
-            accent_fill_hover: rgba_to_hsla(tokens.accent_fill_hover),
-            accent_fill_active: rgba_to_hsla(tokens.accent_fill_active),
-            accent_fill_fg: rgba_to_hsla(tokens.accent_fill_fg),
-            ok: rgba_to_hsla(tokens.ok),
-            ok_bg: rgba_to_hsla(tokens.ok_bg),
-            warn: rgba_to_hsla(tokens.warn),
-            warn_bg: rgba_to_hsla(tokens.warn_bg),
-            err: rgba_to_hsla(tokens.err),
-            err_bg: rgba_to_hsla(tokens.err_bg),
-            err_fg: rgba_to_hsla(tokens.err_fg),
-            cue: rgba_to_hsla(tokens.cue),
-            cue_bg: rgba_to_hsla(tokens.cue_bg),
-            err_fill: rgba_to_hsla(tokens.err_fill),
-            err_fill_hover: rgba_to_hsla(tokens.err_fill_hover),
-            err_fill_active: rgba_to_hsla(tokens.err_fill_active),
-            err_fill_fg: rgba_to_hsla(tokens.err_fill_fg),
-            ok_fill: rgba_to_hsla(tokens.ok_fill),
-            ok_fill_hover: rgba_to_hsla(tokens.ok_fill_hover),
-            ok_fill_active: rgba_to_hsla(tokens.ok_fill_active),
-            ok_fill_fg: rgba_to_hsla(tokens.ok_fill_fg),
-            warn_fill: rgba_to_hsla(tokens.warn_fill),
-            warn_fill_hover: rgba_to_hsla(tokens.warn_fill_hover),
-            warn_fill_active: rgba_to_hsla(tokens.warn_fill_active),
-            warn_fill_fg: rgba_to_hsla(tokens.warn_fill_fg),
-            cue_fill: rgba_to_hsla(tokens.cue_fill),
-            cue_fill_hover: rgba_to_hsla(tokens.cue_fill_hover),
-            cue_fill_active: rgba_to_hsla(tokens.cue_fill_active),
-            cue_fill_fg: rgba_to_hsla(tokens.cue_fill_fg),
-            focus: rgba_to_hsla(tokens.focus),
-            sb_thumb: rgba_to_hsla(tokens.sb_thumb),
-            sb_thumb_hover: rgba_to_hsla(tokens.sb_thumb_hover),
-            sb_thumb_active: rgba_to_hsla(tokens.sb_thumb_active),
-            sb_track: rgba_to_hsla(tokens.sb_track),
-            send_disabled_bg: rgba_to_hsla(tokens.send_disabled_bg),
-            send_disabled_fg: rgba_to_hsla(tokens.send_disabled_fg),
-            surface_bubble: rgba_to_hsla(tokens.surface_bubble),
-            surface_code: rgba_to_hsla(tokens.surface_code),
-            surface_field: rgba_to_hsla(tokens.surface_field),
-            surface_inset: rgba_to_hsla(tokens.surface_inset),
-            surface_sidebar: rgba_to_hsla(tokens.surface_sidebar),
-            surface_button: rgba_to_hsla(tokens.surface_button),
-            surface_button_hover: rgba_to_hsla(tokens.surface_button_hover),
-            surface_button_active: rgba_to_hsla(tokens.surface_button_active),
-            surface_menu_hover: rgba_to_hsla(tokens.surface_menu_hover),
-            scrim: rgba_to_hsla(tokens.scrim),
-            scrim_overlay: rgba_to_hsla(tokens.scrim_overlay),
-            ring_rim: rgba_to_hsla(tokens.ring_rim),
-            ring_rim_elev: rgba_to_hsla(tokens.ring_rim_elev),
-            focus_halo: rgba_to_hsla(tokens.focus_halo),
-            shadow_contact: rgba_to_hsla(tokens.shadow_contact),
-            shadow_ambient_sm: rgba_to_hsla(tokens.shadow_ambient_sm),
-            shadow_ambient_md: rgba_to_hsla(tokens.shadow_ambient_md),
-            shadow_ambient_lg: rgba_to_hsla(tokens.shadow_ambient_lg),
-            divider_subtle: rgba_to_hsla(tokens.divider_subtle),
-            brand_tile_bg: rgba_to_hsla(tokens.brand_tile_bg),
-            brand_tile_border: rgba_to_hsla(tokens.brand_tile_border),
-            brand_tile_hub: rgba_to_hsla(tokens.brand_tile_hub),
-            viewer_backdrop: rgba_to_hsla(tokens.viewer_backdrop),
-            viewer_surface: rgba_to_hsla(tokens.viewer_surface),
-            viewer_control_hover: rgba_to_hsla(tokens.viewer_control_hover),
-            viewer_control_active: rgba_to_hsla(tokens.viewer_control_active),
-            viewer_fg: rgba_to_hsla(tokens.viewer_fg),
-            viewer_shadow: rgba_to_hsla(tokens.viewer_shadow),
-            meter_mono: MeterPalette::from_tokens(tokens.meter_mono),
-            meter_classic: MeterPalette::from_tokens(tokens.meter_classic),
-            meter_dark_scope: MeterPalette::from_tokens(tokens.meter_dark_scope),
-            is_dark,
-        }
     }
 
     /// The palette chosen by a real-time analyzer's own configuration.
@@ -564,58 +468,28 @@ fn paint_theme_colors(theme: &mut Theme, mono: &MonoTheme) {
     colors.muted_foreground = mono.fg_3;
     colors.accent = mono.surface_menu_hover;
     colors.accent_foreground = mono.fg;
-    colors.primary = mono.accent_fill;
-    colors.primary_foreground = mono.accent_fill_fg;
-    colors.primary_hover = mono.accent_fill_hover;
-    colors.primary_active = mono.accent_fill_active;
-    colors.button_primary = colors.primary;
-    colors.button_primary_foreground = colors.primary_foreground;
-    colors.button_primary_hover = colors.primary_hover;
-    colors.button_primary_active = colors.primary_active;
-    colors.secondary = mono.surface_button;
-    colors.secondary_foreground = mono.fg;
-    colors.secondary_hover = mono.surface_button_hover;
-    colors.secondary_active = mono.surface_button_active;
+    macro_rules! paint_role {
+        ($base:ident, $fg:ident, $hover:ident, $active:ident, $b_base:ident, $b_fg:ident, $b_hover:ident, $b_active:ident => $v_base:expr, $v_fg:expr, $v_hover:expr, $v_active:expr) => {
+            colors.$base = $v_base;
+            colors.$fg = $v_fg;
+            colors.$hover = $v_hover;
+            colors.$active = $v_active;
+            colors.$b_base = $v_base;
+            colors.$b_fg = $v_fg;
+            colors.$b_hover = $v_hover;
+            colors.$b_active = $v_active;
+        };
+    }
+    paint_role!(primary, primary_foreground, primary_hover, primary_active, button_primary, button_primary_foreground, button_primary_hover, button_primary_active => mono.accent_fill, mono.accent_fill_fg, mono.accent_fill_hover, mono.accent_fill_active);
+    paint_role!(secondary, secondary_foreground, secondary_hover, secondary_active, button_secondary, button_secondary_foreground, button_secondary_hover, button_secondary_active => mono.surface_button, mono.fg, mono.surface_button_hover, mono.surface_button_active);
     colors.button = mono.surface_button;
     colors.button_foreground = mono.fg;
     colors.button_hover = mono.surface_button_hover;
-    colors.button_secondary = colors.secondary;
-    colors.button_secondary_foreground = colors.secondary_foreground;
-    colors.button_secondary_hover = colors.secondary_hover;
-    colors.button_secondary_active = colors.secondary_active;
-    colors.danger = mono.err_fill;
-    colors.danger_foreground = mono.err_fill_fg;
-    colors.danger_hover = mono.err_fill_hover;
-    colors.danger_active = mono.err_fill_active;
-    colors.button_danger = colors.danger;
-    colors.button_danger_foreground = colors.danger_foreground;
-    colors.button_danger_hover = colors.danger_hover;
-    colors.button_danger_active = colors.danger_active;
-    colors.success = mono.ok_fill;
-    colors.success_foreground = mono.ok_fill_fg;
-    colors.success_hover = mono.ok_fill_hover;
-    colors.success_active = mono.ok_fill_active;
-    colors.button_success = colors.success;
-    colors.button_success_foreground = colors.success_foreground;
-    colors.button_success_hover = colors.success_hover;
-    colors.button_success_active = colors.success_active;
-    colors.warning = mono.warn_fill;
-    colors.warning_foreground = mono.warn_fill_fg;
-    colors.warning_hover = mono.warn_fill_hover;
-    colors.warning_active = mono.warn_fill_active;
-    colors.button_warning = colors.warning;
-    colors.button_warning_foreground = colors.warning_foreground;
-    colors.button_warning_hover = colors.warning_hover;
-    colors.button_warning_active = colors.warning_active;
-    colors.info = mono.cue_fill;
-    colors.info_foreground = mono.cue_fill_fg;
-    colors.info_hover = mono.cue_fill_hover;
-    colors.info_active = mono.cue_fill_active;
-    colors.button_info = colors.info;
-    colors.button_info_foreground = colors.info_foreground;
-    colors.button_info_hover = colors.info_hover;
-    colors.button_info_active = colors.info_active;
     colors.button_active = mono.surface_button_active;
+    paint_role!(danger, danger_foreground, danger_hover, danger_active, button_danger, button_danger_foreground, button_danger_hover, button_danger_active => mono.err_fill, mono.err_fill_fg, mono.err_fill_hover, mono.err_fill_active);
+    paint_role!(success, success_foreground, success_hover, success_active, button_success, button_success_foreground, button_success_hover, button_success_active => mono.ok_fill, mono.ok_fill_fg, mono.ok_fill_hover, mono.ok_fill_active);
+    paint_role!(warning, warning_foreground, warning_hover, warning_active, button_warning, button_warning_foreground, button_warning_hover, button_warning_active => mono.warn_fill, mono.warn_fill_fg, mono.warn_fill_hover, mono.warn_fill_active);
+    paint_role!(info, info_foreground, info_hover, info_active, button_info, button_info_foreground, button_info_hover, button_info_active => mono.cue_fill, mono.cue_fill_fg, mono.cue_fill_hover, mono.cue_fill_active);
     colors.overlay = mono.scrim;
     colors.popover = mono.bg_elev;
     colors.popover_foreground = mono.fg;

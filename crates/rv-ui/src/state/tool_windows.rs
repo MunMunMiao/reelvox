@@ -143,32 +143,45 @@ impl WorkbenchState {
         }
     }
 
+    fn launch_planned_entry(
+        &mut self,
+        entry_id: &str,
+        command_id: Option<&str>,
+        invocation: Option<&Invocation>,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        if self.is_welcome_active() {
+            return None;
+        }
+        let entry = PluginRegistry::global(cx).entry(entry_id)?.clone();
+        let canonical_id = entry.manifest().id;
+        let plan =
+            self.with_host_write_queue(None, cx, |host, cx| match (command_id, invocation) {
+                (Some(cmd), Some(inv)) => entry.plan_command(cmd, inv.clone(), host, cx),
+                _ => entry.plan_default(host, cx),
+            })?;
+        match entry.manifest().surface {
+            SurfaceKind::CanvasBlock { .. } => {
+                self.open_canvas_block(canonical_id, plan, command_id, invocation, cx)
+            }
+            SurfaceKind::ToolWindow { default_size } => Some(self.open_tool_window_for_tab(
+                canonical_id,
+                plan,
+                command_id,
+                invocation,
+                default_size,
+                cx,
+            )),
+        }
+    }
+
     pub fn launch_default_entry(
         &mut self,
         entry_id: &str,
         _ignored: Option<()>,
         cx: &mut Context<Self>,
     ) -> Option<String> {
-        if self.is_welcome_active() {
-            return None;
-        }
-        let registry = PluginRegistry::global(cx);
-        let entry = registry.entry(entry_id)?.clone();
-        let canonical_id = entry.manifest().id;
-        let plan = self.with_host_write_queue(None, cx, |host, cx| entry.plan_default(host, cx))?;
-        match entry.manifest().surface {
-            SurfaceKind::CanvasBlock { .. } => {
-                self.open_canvas_block(canonical_id, plan, None, None, cx)
-            }
-            SurfaceKind::ToolWindow { default_size } => Some(self.open_tool_window_for_tab(
-                canonical_id,
-                plan,
-                None,
-                None,
-                default_size,
-                cx,
-            )),
-        }
+        self.launch_planned_entry(entry_id, None, None, cx)
     }
 
     pub fn run_plugin_command(
@@ -179,28 +192,7 @@ impl WorkbenchState {
         _ignored: Option<()>,
         cx: &mut Context<Self>,
     ) -> Option<String> {
-        if self.is_welcome_active() {
-            return None;
-        }
-        let registry = PluginRegistry::global(cx);
-        let entry = registry.entry(entry_id)?.clone();
-        let canonical_id = entry.manifest().id;
-        let plan = self.with_host_write_queue(None, cx, |host, cx| {
-            entry.plan_command(command_id, invocation.clone(), host, cx)
-        })?;
-        match entry.manifest().surface {
-            SurfaceKind::CanvasBlock { .. } => {
-                self.open_canvas_block(canonical_id, plan, Some(command_id), Some(&invocation), cx)
-            }
-            SurfaceKind::ToolWindow { default_size } => Some(self.open_tool_window_for_tab(
-                canonical_id,
-                plan,
-                Some(command_id),
-                Some(&invocation),
-                default_size,
-                cx,
-            )),
-        }
+        self.launch_planned_entry(entry_id, Some(command_id), Some(&invocation), cx)
     }
 
     pub fn open_tool_window_for_tab(

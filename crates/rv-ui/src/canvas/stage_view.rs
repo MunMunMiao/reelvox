@@ -75,14 +75,7 @@ pub struct CanvasStageView {
     _subs: Vec<Subscription>,
 }
 
-impl std::fmt::Debug for CanvasStageView {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("CanvasStageView")
-            .field("last_viewport", &self.last_viewport)
-            .finish_non_exhaustive()
-    }
-}
+crate::impl_debug_non_exhaustive!(CanvasStageView, last_viewport);
 
 impl CanvasStageView {
     pub fn new(
