@@ -41,16 +41,7 @@ pub struct SpectrumView {
     _events: Subscription,
 }
 
-impl std::fmt::Debug for SpectrumView {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("SpectrumView")
-            .field("tab_id", &self.tab_id)
-            .field("state", &self.state)
-            .field("config_open", &self.config_open)
-            .finish_non_exhaustive()
-    }
-}
+rv_core::impl_debug_non_exhaustive!(SpectrumView, tab_id, state, config_open);
 
 impl SpectrumView {
     pub(crate) fn new(tab_id: SharedString, host: PluginHost, cx: &mut Context<Self>) -> Self {

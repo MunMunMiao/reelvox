@@ -7,86 +7,39 @@ use super::{CUE_KEYS, STANDARD_KEYS};
 use rv_core::js_trim;
 
 pub(super) fn fields_from_detail(track: &TrackDetail) -> BTreeMap<String, String> {
-    let mut fields = BTreeMap::new();
-    fields.insert(
-        "TITLE".to_owned(),
-        track.row.title.clone().unwrap_or_default(),
-    );
-    fields.insert(
-        "ARTIST".to_owned(),
-        track.row.artist.clone().unwrap_or_default(),
-    );
-    fields.insert(
-        "ALBUM".to_owned(),
-        track.row.album.clone().unwrap_or_default(),
-    );
-    fields.insert(
-        "ALBUMARTIST".to_owned(),
-        track.row.album_artist.clone().unwrap_or_default(),
-    );
-    fields.insert(
-        "GENRE".to_owned(),
-        track.row.genre.clone().unwrap_or_default(),
-    );
-    fields.insert(
-        "DATE".to_owned(),
-        track
-            .row
-            .year
-            .map(|year| year.to_string())
-            .unwrap_or_default(),
-    );
-    fields.insert(
-        "TRACKNUMBER".to_owned(),
-        track
-            .row
-            .track_no
-            .map(|value| value.to_string())
-            .unwrap_or_default(),
-    );
-    fields.insert(
-        "TRACKTOTAL".to_owned(),
-        track
-            .row
-            .track_total
-            .map(|value| value.to_string())
-            .or_else(|| first_tag(&track.tags, "TRACKTOTAL"))
-            .unwrap_or_default(),
-    );
-    fields.insert(
-        "DISCNUMBER".to_owned(),
-        track
-            .row
-            .disc_no
-            .map(|value| value.to_string())
-            .unwrap_or_default(),
-    );
-    fields.insert(
-        "DISCTOTAL".to_owned(),
-        track
-            .row
-            .disc_total
-            .map(|value| value.to_string())
-            .or_else(|| first_tag(&track.tags, "DISCTOTAL"))
-            .unwrap_or_default(),
-    );
-    fields.insert(
-        "COMMENT".to_owned(),
-        track.comment.clone().unwrap_or_default(),
-    );
-    fields.insert(
-        "COMPOSER".to_owned(),
-        first_tag(&track.tags, "COMPOSER").unwrap_or_default(),
-    );
-    fields.insert(
-        "LYRICIST".to_owned(),
-        first_tag(&track.tags, "LYRICIST").unwrap_or_default(),
-    );
-    fields.insert(
-        "BPM".to_owned(),
-        first_tag(&track.tags, "BPM").unwrap_or_default(),
-    );
-    fields
+    let row = &track.row;
+    let opt = |v: &Option<String>| v.clone().unwrap_or_default();
+    let num = |v: Option<i64>| v.map(|n| n.to_string());
+    let tag = |k: &str| first_tag(&track.tags, k);
+    [
+        ("TITLE", opt(&row.title)),
+        ("ARTIST", opt(&row.artist)),
+        ("ALBUM", opt(&row.album)),
+        ("ALBUMARTIST", opt(&row.album_artist)),
+        ("GENRE", opt(&row.genre)),
+        ("DATE", num(row.year).unwrap_or_default()),
+        ("TRACKNUMBER", num(row.track_no).unwrap_or_default()),
+        (
+            "TRACKTOTAL",
+            num(row.track_total)
+                .or_else(|| tag("TRACKTOTAL"))
+                .unwrap_or_default(),
+        ),
+        ("DISCNUMBER", num(row.disc_no).unwrap_or_default()),
+        (
+            "DISCTOTAL",
+            num(row.disc_total)
+                .or_else(|| tag("DISCTOTAL"))
+                .unwrap_or_default(),
+        ),
+        ("COMMENT", opt(&track.comment)),
+        ("COMPOSER", tag("COMPOSER").unwrap_or_default()),
+        ("LYRICIST", tag("LYRICIST").unwrap_or_default()),
+        ("BPM", tag("BPM").unwrap_or_default()),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_owned(), v))
+    .collect()
 }
 
 fn first_tag(tags: &BTreeMap<String, Vec<String>>, key: &str) -> Option<String> {

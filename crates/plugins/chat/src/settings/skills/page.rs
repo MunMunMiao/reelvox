@@ -1,5 +1,7 @@
 use super::*;
-use crate::settings::{Navigation, focus_skill_item, focused_input, submit_on_enter};
+use crate::settings::{
+    Navigation, cancel_confirm, clear_inputs, focus_skill_item, focused_input, submit_on_enter,
+};
 use gpui_kit::component::input::InputEvent;
 use gpui_kit::{Render, Subscription};
 use rv_plugin_api::settings::{SettingsPageChrome, SettingsPageView};
@@ -97,9 +99,7 @@ impl SettingsPageView for SkillsPage {
             self.skills.filter = SkillFilter::All;
             self.skills.clear_error();
             self.skills.remove_armed = false;
-            for input in [&self.skills.search, &self.skills.install_path] {
-                set_input_text(input, "", window, cx);
-            }
+            clear_inputs([&self.skills.search, &self.skills.install_path], window, cx);
         }
         cx.notify();
     }
@@ -109,11 +109,11 @@ impl SettingsPageView for SkillsPage {
     }
 
     fn cancel_confirmation(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let armed = std::mem::take(&mut self.skills.remove_armed);
-        if armed {
-            self.skills.remove_focus.focus(window, cx);
-            cx.notify();
-        }
-        armed
+        cancel_confirm(
+            &mut self.skills.remove_armed,
+            &self.skills.remove_focus,
+            window,
+            cx,
+        )
     }
 }

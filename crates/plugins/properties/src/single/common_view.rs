@@ -19,40 +19,46 @@ impl SingleView {
         let is_cue = track.row.cue_path.is_some();
         let read_only = self.read_only();
         let mut column = div().flex().flex_col().gap_2();
-        if is_cue {
-            column = column.child(AlertBanner::new(
-                SharedString::from(format!("track-cue-{tab_id}")),
+        let banners = [
+            (
+                is_cue,
+                "track-cue",
                 AlertTone::Cue,
-                self.host.t("inspector.cue.notice", cx),
-                "",
-                theme,
-            ));
-        }
-        if track.row.missing {
-            column = column.child(AlertBanner::new(
-                SharedString::from(format!("track-missing-banner-{tab_id}")),
+                "inspector.cue.notice",
+                String::new(),
+            ),
+            (
+                track.row.missing,
+                "track-missing-banner",
                 AlertTone::Err,
-                self.host.t("inspector.missingNotice", cx),
-                "",
-                theme,
-            ));
-        } else if !track.row.writable {
-            column = column.child(AlertBanner::new(
-                SharedString::from(format!("track-readonly-{tab_id}")),
+                "inspector.missingNotice",
+                String::new(),
+            ),
+            (
+                !track.row.missing && !track.row.writable,
+                "track-readonly",
                 AlertTone::Warn,
-                self.host.t("inspector.readOnlyNotice", cx),
-                "",
-                theme,
-            ));
-        }
-        if track.row.scan_error {
-            column = column.child(AlertBanner::new(
-                SharedString::from(format!("track-unreadable-{tab_id}")),
+                "inspector.readOnlyNotice",
+                String::new(),
+            ),
+            (
+                track.row.scan_error,
+                "track-unreadable",
                 AlertTone::Err,
-                self.host.t("inspector.unreadableNotice", cx),
+                "inspector.unreadableNotice",
                 track.scan_error_message.clone().unwrap_or_default(),
-                theme,
-            ));
+            ),
+        ];
+        for (show, prefix, tone, title_key, detail) in banners {
+            if show {
+                column = column.child(AlertBanner::new(
+                    SharedString::from(format!("{prefix}-{tab_id}")),
+                    tone,
+                    self.host.t(title_key, cx),
+                    detail,
+                    theme,
+                ));
+            }
         }
         let body = match sub {
             SingleSubTab::Common => self.render_common(&track, tab_id, theme, width, cx),
@@ -114,6 +120,25 @@ impl SingleView {
         let pane = cx.entity();
         let drop_pane = pane.clone();
         let track_id = track.row.id;
+        let cover_btn =
+            |id: &str,
+             label_key: &str,
+             variant: MonoButtonVariant,
+             cx: &mut Context<Self>,
+             on_click: Box<dyn Fn(&mut Self, &mut Window, &mut Context<Self>)>| {
+                let pane = pane.clone();
+                MonoButton::new(
+                    SharedString::from(format!("{id}-{tab_id}")),
+                    self.host.t(label_key, cx),
+                )
+                .variant(variant)
+                .size(MonoButtonSize::Xs)
+                .build(&theme, cx)
+                .w_full()
+                .on_click(move |_, window, cx| {
+                    pane.update(cx, |this, cx| on_click(this, window, cx))
+                })
+            };
         div()
             .flex_row_dir(cx)
             .when(width < 360., |layout| layout.flex_col())
@@ -138,19 +163,13 @@ impl SingleView {
                     .when(
                         editing && native && track.row.has_cover && !cover_cleared,
                         |column| {
-                            let pane = pane.clone();
-                            column.child(
-                                MonoButton::new(
-                                    SharedString::from(format!("track-cover-extract-{tab_id}")),
-                                    self.host.t("properties.single.extractCover", cx),
-                                )
-                                .size(MonoButtonSize::Xs)
-                                .build(&theme, cx)
-                                .w_full()
-                                .on_click(move |_, _, cx| {
-                                    pane.update(cx, |this, cx| this.extract_cover(track_id, cx))
-                                }),
-                            )
+                            column.child(cover_btn(
+                                "track-cover-extract",
+                                "properties.single.extractCover",
+                                MonoButtonVariant::Secondary,
+                                cx,
+                                Box::new(move |this, _, cx| this.extract_cover(track_id, cx)),
+                            ))
                         },
                     )
                     .children(pending.map(|text| {
@@ -166,21 +185,13 @@ impl SingleView {
                     .when(
                         editing && !is_cue && !read_only && !self.draft.saving,
                         |this| {
-                            this.child({
-                                let pane = pane.clone();
-                                MonoButton::new(
-                                    SharedString::from(format!("track-cover-replace-{tab_id}")),
-                                    self.host.t("inspector.cover.replace", cx),
-                                )
-                                .size(MonoButtonSize::Xs)
-                                .build(&theme, cx)
-                                .w_full()
-                                .on_click(
-                                    move |_event, window, cx| {
-                                        pane.update(cx, |this, cx| this.pick_cover(window, cx));
-                                    },
-                                )
-                            })
+                            this.child(cover_btn(
+                                "track-cover-replace",
+                                "inspector.cover.replace",
+                                MonoButtonVariant::Secondary,
+                                cx,
+                                Box::new(|this, window, cx| this.pick_cover(window, cx)),
+                            ))
                             .when(show_path, |this| {
                                 this.child(
                                     MonoInput::new(&self.cover_path, theme)
@@ -190,77 +201,43 @@ impl SingleView {
                                         )))
                                         .aria_label(self.host.t("inspector.cover.replace", cx)),
                                 )
-                                .child({
-                                    let pane = pane.clone();
-                                    MonoButton::new(
-                                        SharedString::from(format!("track-cover-use-{tab_id}")),
-                                        self.host.t("inspector.cover.useImage", cx),
-                                    )
-                                    .variant(MonoButtonVariant::Primary)
-                                    .size(MonoButtonSize::Xs)
-                                    .build(&theme, cx)
-                                    .w_full()
-                                    .on_click(
-                                        move |_event, _window, cx| {
-                                            pane.update(cx, |this, cx| this.use_cover_path(cx));
-                                        },
-                                    )
-                                })
+                                .child(cover_btn(
+                                    "track-cover-use",
+                                    "inspector.cover.useImage",
+                                    MonoButtonVariant::Primary,
+                                    cx,
+                                    Box::new(|this, _, cx| this.use_cover_path(cx)),
+                                ))
                             })
                             .when(has_cover_action, |this| {
-                                let pane = pane.clone();
-                                this.child(
-                                    MonoButton::new(
-                                        SharedString::from(format!("track-cover-remove-{tab_id}")),
-                                        self.host.t("inspector.cover.remove", cx),
-                                    )
-                                    .variant(MonoButtonVariant::DangerGhost)
-                                    .size(MonoButtonSize::Xs)
-                                    .build(&theme, cx)
-                                    .w_full()
-                                    .on_click(
-                                        move |_event, _window, cx| {
-                                            pane.update(cx, |this, cx| {
-                                                if this.can_edit()
-                                                    && this.track_id == Some(track_id)
-                                                {
-                                                    this.draft.cover_edit = TrackCoverDraft::Clear;
-                                                    this.publish_edit(cx);
-                                                }
-                                            });
-                                        },
-                                    ),
-                                )
+                                this.child(cover_btn(
+                                    "track-cover-remove",
+                                    "inspector.cover.remove",
+                                    MonoButtonVariant::DangerGhost,
+                                    cx,
+                                    Box::new(move |this, _, cx| {
+                                        if this.can_edit() && this.track_id == Some(track_id) {
+                                            this.draft.cover_edit = TrackCoverDraft::Clear;
+                                            this.publish_edit(cx);
+                                        }
+                                    }),
+                                ))
                             })
                             .when(
                                 !matches!(self.draft.cover_edit, TrackCoverDraft::Keep),
                                 |this| {
-                                    let pane = pane.clone();
-                                    this.child(
-                                        MonoButton::new(
-                                            SharedString::from(format!(
-                                                "track-cover-cancel-{tab_id}"
-                                            )),
-                                            self.host.t("inspector.cover.cancel", cx),
-                                        )
-                                        .variant(MonoButtonVariant::Ghost)
-                                        .size(MonoButtonSize::Xs)
-                                        .build(&theme, cx)
-                                        .w_full()
-                                        .on_click(
-                                            move |_event, _window, cx| {
-                                                pane.update(cx, |this, cx| {
-                                                    if this.can_edit()
-                                                        && this.track_id == Some(track_id)
-                                                    {
-                                                        this.draft.cover_edit =
-                                                            TrackCoverDraft::Keep;
-                                                        this.publish_edit(cx);
-                                                    }
-                                                });
-                                            },
-                                        ),
-                                    )
+                                    this.child(cover_btn(
+                                        "track-cover-cancel",
+                                        "inspector.cover.cancel",
+                                        MonoButtonVariant::Ghost,
+                                        cx,
+                                        Box::new(move |this, _, cx| {
+                                            if this.can_edit() && this.track_id == Some(track_id) {
+                                                this.draft.cover_edit = TrackCoverDraft::Keep;
+                                                this.publish_edit(cx);
+                                            }
+                                        }),
+                                    ))
                                 },
                             )
                         },
@@ -277,7 +254,6 @@ impl SingleView {
         width: f32,
         cx: &mut Context<Self>,
     ) -> gpui_kit::Div {
-        let specs = field_specs();
         let text_columns = form_grid_cols(width);
         let numeric_columns = if width >= 520. {
             5
@@ -288,31 +264,31 @@ impl SingleView {
         };
         let mut form = div().flex().flex_col().gap_3().min_w_0().flex_1();
         for (specs, columns) in [
-            (&specs[..6], text_columns),
-            (&specs[6..11], numeric_columns),
-            (&specs[11..13], text_columns),
-            (&specs[13..], 1),
+            (&FIELD_SPECS[..6], text_columns),
+            (&FIELD_SPECS[6..11], numeric_columns),
+            (&FIELD_SPECS[11..13], text_columns),
+            (&FIELD_SPECS[13..], 1),
         ] {
             let mut grid = div().grid().grid_cols(columns).gap_2().min_w_0().w_full();
-            for (index, spec) in specs.iter().enumerate() {
+            for (index, &(key, label_key, mono)) in specs.iter().enumerate() {
                 let disabled = self.draft.saving
                     || self.read_only()
-                    || (self.is_cue() && !CUE_KEYS.contains(&spec.key));
-                let label = if spec.label_key.is_empty() {
-                    spec.key.to_owned()
+                    || (self.is_cue() && !CUE_KEYS.contains(&key));
+                let label = if label_key.is_empty() {
+                    key.to_owned()
                 } else {
-                    self.host.t(spec.label_key, cx)
+                    self.host.t(label_key, cx)
                 };
                 let cell = grid_cell(index, columns, cx);
                 if self.mode == PropertiesMode::View {
                     let value = self
                         .draft
                         .baseline_fields
-                        .get(spec.key)
+                        .get(key)
                         .cloned()
                         .unwrap_or_default();
                     grid = grid.child(cell.child(view_mode::field(
-                        format!("track-value-{tab_id}-{}", spec.key),
+                        format!("track-value-{tab_id}-{key}"),
                         label,
                         value,
                         theme,
@@ -320,7 +296,7 @@ impl SingleView {
                     )));
                     continue;
                 }
-                let input = self.inputs.get(spec.key).cloned();
+                let input = self.inputs.get(key).cloned();
                 grid = grid.child(
                     cell.flex()
                         .flex_col()
@@ -334,13 +310,10 @@ impl SingleView {
                         .children(input.map(|input| {
                             let mut field = MonoInput::new(&input, theme)
                                 .size(MonoInputSize::Md)
-                                .id(SharedString::from(format!(
-                                    "track-field-{tab_id}-{}",
-                                    spec.key
-                                )))
+                                .id(SharedString::from(format!("track-field-{tab_id}-{key}")))
                                 .disabled(disabled)
                                 .aria_label(SharedString::from(label));
-                            if spec.mono {
+                            if mono {
                                 field = field.font_family(rv_ui_kit::theme::mono_font_family(cx));
                             }
                             field
@@ -353,83 +326,19 @@ impl SingleView {
     }
 }
 
-struct FieldSpec {
-    key: &'static str,
-    label_key: &'static str,
-    mono: bool,
-}
-
-fn field_specs() -> [FieldSpec; 14] {
-    [
-        FieldSpec {
-            key: "TITLE",
-            label_key: "inspector.field.title",
-            mono: false,
-        },
-        FieldSpec {
-            key: "ARTIST",
-            label_key: "inspector.field.artist",
-            mono: false,
-        },
-        FieldSpec {
-            key: "ALBUM",
-            label_key: "inspector.field.album",
-            mono: false,
-        },
-        FieldSpec {
-            key: "ALBUMARTIST",
-            label_key: "inspector.field.albumArtist",
-            mono: false,
-        },
-        FieldSpec {
-            key: "GENRE",
-            label_key: "inspector.field.genre",
-            mono: false,
-        },
-        FieldSpec {
-            key: "COMPOSER",
-            label_key: "properties.single.field.composer",
-            mono: false,
-        },
-        FieldSpec {
-            key: "DATE",
-            label_key: "inspector.field.year",
-            mono: true,
-        },
-        FieldSpec {
-            key: "TRACKNUMBER",
-            label_key: "inspector.field.trackNo",
-            mono: true,
-        },
-        FieldSpec {
-            key: "TRACKTOTAL",
-            label_key: "properties.single.field.trackTotal",
-            mono: true,
-        },
-        FieldSpec {
-            key: "DISCNUMBER",
-            label_key: "inspector.field.discNo",
-            mono: true,
-        },
-        FieldSpec {
-            key: "DISCTOTAL",
-            label_key: "properties.single.field.discTotal",
-            mono: true,
-        },
-        FieldSpec {
-            key: "LYRICIST",
-            label_key: "properties.single.field.lyricist",
-            mono: false,
-        },
-        FieldSpec {
-            key: "BPM",
-            label_key: "properties.single.field.bpm",
-            mono: true,
-        },
-        FieldSpec {
-            key: "COMMENT",
-            label_key: "inspector.field.comment",
-            mono: false,
-        },
-    ]
-}
+const FIELD_SPECS: &[(&str, &str, bool)] = &[
+    ("TITLE", "inspector.field.title", false),
+    ("ARTIST", "inspector.field.artist", false),
+    ("ALBUM", "inspector.field.album", false),
+    ("ALBUMARTIST", "inspector.field.albumArtist", false),
+    ("GENRE", "inspector.field.genre", false),
+    ("COMPOSER", "properties.single.field.composer", false),
+    ("DATE", "inspector.field.year", true),
+    ("TRACKNUMBER", "inspector.field.trackNo", true),
+    ("TRACKTOTAL", "properties.single.field.trackTotal", true),
+    ("DISCNUMBER", "inspector.field.discNo", true),
+    ("DISCTOTAL", "properties.single.field.discTotal", true),
+    ("LYRICIST", "properties.single.field.lyricist", false),
+    ("BPM", "properties.single.field.bpm", true),
+    ("COMMENT", "inspector.field.comment", false),
+];

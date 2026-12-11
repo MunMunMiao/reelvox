@@ -12,7 +12,6 @@ mod square_widget;
 mod volume;
 
 use std::cell::Cell;
-use std::fmt;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -170,15 +169,7 @@ pub(crate) struct PlayerView {
     _playback_task: Task<()>,
 }
 
-impl fmt::Debug for PlayerView {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PlayerView")
-            .field("tab_id", &self.tab_id)
-            .field("status", &self.snapshot.player_state.status)
-            .field("track_id", &self.snapshot.player_state.track_id)
-            .finish_non_exhaustive()
-    }
-}
+rv_core::impl_debug_non_exhaustive!(PlayerView);
 
 impl PlayerView {
     fn new(
@@ -539,43 +530,27 @@ fn build_display(view: &PlayerView, prefer_full_cover: bool, cx: &mut App) -> Pl
     let has_error = state.error_message.is_some();
     let error_message = state.error_message.clone().unwrap_or_default();
 
-    let title = Some(state.title.trim())
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            track_row
-                .and_then(|r| r.title.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| rv_i18n::t(locale, "library.table.untitled").to_owned());
-
-    let artist = state
-        .artist
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            track_row
-                .and_then(|r| r.artist.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or(rv_i18n::t(locale, "library.table.unknownArtist"))
-        .to_owned();
-
-    let album = state
-        .album
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            track_row
-                .and_then(|r| r.album.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
-        .map(ToOwned::to_owned);
+    let non_empty = |primary: Option<&str>, fallback: Option<&str>| {
+        primary
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| fallback.map(str::trim).filter(|s| !s.is_empty()))
+            .map(ToOwned::to_owned)
+    };
+    let title = non_empty(
+        Some(state.title.as_str()),
+        track_row.and_then(|r| r.title.as_deref()),
+    )
+    .unwrap_or_else(|| rv_i18n::t(locale, "library.table.untitled").to_owned());
+    let artist = non_empty(
+        state.artist.as_deref(),
+        track_row.and_then(|r| r.artist.as_deref()),
+    )
+    .unwrap_or_else(|| rv_i18n::t(locale, "library.table.unknownArtist").to_owned());
+    let album = non_empty(
+        state.album.as_deref(),
+        track_row.and_then(|r| r.album.as_deref()),
+    );
     let year = track_row.and_then(|r| r.year).filter(|&y| y > 0);
 
     let subtitle = match album.as_deref() {
@@ -583,20 +558,10 @@ fn build_display(view: &PlayerView, prefer_full_cover: bool, cx: &mut App) -> Pl
         _ => artist.clone(),
     };
 
-    let transcode_badge = if loading {
-        Some(
-            rv_i18n::t(
-                locale,
-                if state.is_transcoded {
-                    "player.transcodingPreview"
-                } else {
-                    "player.loading"
-                },
-            )
-            .to_owned(),
-        )
-    } else if state.is_transcoded {
+    let transcode_badge = if state.is_transcoded {
         Some(rv_i18n::t(locale, "player.transcodingPreview").to_owned())
+    } else if loading {
+        Some(rv_i18n::t(locale, "player.loading").to_owned())
     } else {
         None
     };
@@ -795,10 +760,22 @@ pub(crate) fn render_transport_controls(
     let stop_disabled = !display.has_track && display.status == PlayerStatus::Idle;
     let play_disabled = false;
 
-    let prev_app = Arc::clone(app);
+    let ghost_btn = |id: &'static str,
+                     icon: IconName,
+                     label: &'static str,
+                     disabled: bool,
+                     action: fn(&rv_app::PlaybackController)| {
+        let app = Arc::clone(app);
+        MonoButton::icon_only(id, icon, label)
+            .variant(MonoButtonVariant::Ghost)
+            .size(icon_size)
+            .tooltip(true)
+            .focus_ring()
+            .on_press(move |_, _| action(app.playback()))
+            .build_base(&theme)
+            .disabled(disabled)
+    };
     let play_app = Arc::clone(app);
-    let stop_app = Arc::clone(app);
-    let next_app = Arc::clone(app);
 
     div()
         .flex_shrink_0()
@@ -808,18 +785,13 @@ pub(crate) fn render_transport_controls(
         .when(show_mode_and_stop, |row| {
             row.child(render_mode_button(display, app, compact_buttons, theme, cx))
         })
-        .child(
-            MonoButton::icon_only("player-previous", prev_icon, prev_label)
-                .variant(MonoButtonVariant::Ghost)
-                .size(icon_size)
-                .tooltip(true)
-                .focus_ring()
-                .on_press(move |_, _| {
-                    prev_app.playback().play_previous();
-                })
-                .build_base(&theme)
-                .disabled(prev_next_disabled),
-        )
+        .child(ghost_btn(
+            "player-previous",
+            prev_icon,
+            prev_label,
+            prev_next_disabled,
+            |p| p.play_previous(),
+        ))
         .child(
             div()
                 .id("player-play-pause-wrap")
@@ -832,36 +804,24 @@ pub(crate) fn render_transport_controls(
                         .build(&theme, cx)
                         .rounded(ButtonRounded::Size(metrics::RADIUS_FULL))
                         .disabled(play_disabled)
-                        .on_click(move |_, _, _| {
-                            play_app.playback().toggle_play_pause();
-                        }),
+                        .on_click(move |_, _, _| play_app.playback().toggle_play_pause()),
                 ),
         )
-        .child(
-            MonoButton::icon_only("player-next", next_icon, next_label)
-                .variant(MonoButtonVariant::Ghost)
-                .size(icon_size)
-                .tooltip(true)
-                .focus_ring()
-                .on_press(move |_, _| {
-                    next_app.playback().play_next();
-                })
-                .build_base(&theme)
-                .disabled(prev_next_disabled),
-        )
+        .child(ghost_btn(
+            "player-next",
+            next_icon,
+            next_label,
+            prev_next_disabled,
+            |p| p.play_next(),
+        ))
         .when(show_mode_and_stop, |row| {
-            row.child(
-                MonoButton::icon_only("player-stop", IconName::Square, stop_label)
-                    .variant(MonoButtonVariant::Ghost)
-                    .size(icon_size)
-                    .tooltip(true)
-                    .focus_ring()
-                    .on_press(move |_, _| {
-                        stop_app.playback().stop();
-                    })
-                    .build_base(&theme)
-                    .disabled(stop_disabled),
-            )
+            row.child(ghost_btn(
+                "player-stop",
+                IconName::Square,
+                stop_label,
+                stop_disabled,
+                |p| p.stop(),
+            ))
         })
 }
 

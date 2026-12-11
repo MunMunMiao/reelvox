@@ -182,10 +182,6 @@ impl TrackTableView {
         }
     }
 
-    pub fn focus_table(&self, window: &mut Window, cx: &mut gpui_kit::App) {
-        window.focus(&self.focus, cx);
-    }
-
     #[cfg(any(test, feature = "test-support"))]
     pub fn header_widths_for_test(&self) -> &[(ColumnId, f32)] {
         &self.cached_widths
@@ -196,10 +192,33 @@ impl TrackTableView {
         self.resolved_width_recomputes_for_test
     }
 
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn set_auto_size(&self, enabled: bool, cx: &mut Context<Self>) {
-        self.state
-            .update(cx, |s, cx| s.set_auto_size_columns(enabled, cx));
+    pub(super) fn handle_clear_selection_click(
+        &mut self,
+        ev: &gpui_kit::MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if ev.modifiers.shift
+            || ev.modifiers.platform
+            || ev.modifiers.control
+            || rv_ui_kit::components::has_active_popup(window, cx)
+            || rv_ui_kit::components::has_active_modal(window, cx)
+            || self.row_menu.is_some()
+            || self.header_menu.is_some()
+            || self.canvas_menu.is_some()
+            || self.resize.is_some()
+            || self.column_drag.is_some()
+            || self.inline_edit.is_some()
+        {
+            return;
+        }
+        self.focus.focus(window, cx);
+        self.state.update(cx, |s, cx| {
+            if s.worklist_actions_menu().is_none() && !s.selected_track_ids().is_empty() {
+                s.clear_selection(cx);
+            }
+        });
+        cx.stop_propagation();
     }
 
     fn sync_locate_scroll(&mut self, cx: &mut Context<Self>) {
@@ -664,34 +683,9 @@ impl gpui_kit::Render for TrackTableView {
                     body_bounds_ref.set(bounds);
                 })
                 .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
-                    if ev.modifiers.shift
-                        || ev.modifiers.platform
-                        || ev.modifiers.control
-                        || rv_ui_kit::components::has_active_popup(window, cx)
-                        || rv_ui_kit::components::has_active_modal(window, cx)
-                    {
-                        return;
-                    }
                     clear_view.update(cx, |this, cx| {
-                        if this.row_menu.is_some()
-                            || this.header_menu.is_some()
-                            || this.canvas_menu.is_some()
-                            || this.resize.is_some()
-                            || this.column_drag.is_some()
-                            || this.inline_edit.is_some()
-                        {
-                            return;
-                        }
-                        this.focus.focus(window, cx);
-                        this.state.update(cx, |s, cx| {
-                            if s.worklist_actions_menu().is_none()
-                                && !s.selected_track_ids().is_empty()
-                            {
-                                s.clear_selection(cx);
-                            }
-                        });
+                        this.handle_clear_selection_click(ev, window, cx);
                     });
-                    cx.stop_propagation();
                 })
                 .on_drag_move::<TrackDragPayload>(move |ev, window, cx| {
                     let pos = ev.event.position;

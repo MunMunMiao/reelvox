@@ -69,21 +69,17 @@ pub struct AppServiceConfig {
     pub worker_pool_config: WorkerPoolConfig,
 }
 
-impl std::fmt::Debug for AppServiceConfig {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("AppServiceConfig")
-            .field("db_path", &self.db_path)
-            .field("data_dir", &self.data_dir)
-            .field("logs_dir", &self.logs_dir)
-            .field("diagnostics_dir", &self.diagnostics_dir)
-            .field("app_version", &self.app_version)
-            .field("headless_audio", &self.headless_audio)
-            .field("worker_mode", &self.worker_mode)
-            .field("worker_pool_config", &self.worker_pool_config)
-            .finish_non_exhaustive()
-    }
-}
+rv_core::impl_debug_non_exhaustive!(
+    AppServiceConfig,
+    db_path,
+    data_dir,
+    logs_dir,
+    diagnostics_dir,
+    app_version,
+    headless_audio,
+    worker_mode,
+    worker_pool_config
+);
 
 impl AppServiceConfig {
     pub fn new(data_dir: impl Into<PathBuf>) -> Self {
@@ -399,11 +395,7 @@ pub struct AppService {
     inner: Arc<AppInner>,
 }
 
-impl std::fmt::Debug for AppService {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.debug_struct("AppService").finish_non_exhaustive()
-    }
-}
+rv_core::impl_debug_non_exhaustive!(AppService);
 
 /// Engine handles: `pub(crate)` in a production build, so callers outside `rv-app` go through
 /// `AppService`'s narrow methods; `pub` with the `test-support` feature (and in this crate's

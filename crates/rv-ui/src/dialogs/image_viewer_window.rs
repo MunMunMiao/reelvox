@@ -122,6 +122,30 @@ impl ImageViewerWindow {
         });
     }
 
+    fn apply_anchored_zoom(
+        &mut self,
+        target_zoom: f32,
+        at: Point<Pixels>,
+        reset_any_subunit: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let model = self.state.read(cx).image_viewer();
+        let viewport = window.viewport_size();
+        let (zoom, pan_x, pan_y) = anchor_zoom(
+            model.zoom,
+            model.pan_x,
+            model.pan_y,
+            target_zoom,
+            at.x.as_f32(),
+            at.y.as_f32(),
+            viewport.width.as_f32() / 2.0,
+            viewport.height.as_f32() / 2.0,
+            reset_any_subunit,
+        );
+        self.apply_zoom(zoom, pan_x, pan_y, cx);
+    }
+
     fn zoom_by(
         &mut self,
         factor: f32,
@@ -131,49 +155,25 @@ impl ImageViewerWindow {
         cx: &mut Context<Self>,
     ) {
         let model = self.state.read(cx).image_viewer();
-        let viewport = window.viewport_size();
-        let (zoom, pan_x, pan_y) = if let Some(anchor) = anchor {
-            anchor_zoom(
-                model.zoom,
-                model.pan_x,
-                model.pan_y,
-                model.zoom * factor,
-                anchor.x.as_f32(),
-                anchor.y.as_f32(),
-                viewport.width.as_f32() / 2.0,
-                viewport.height.as_f32() / 2.0,
-                reset_any_subunit,
-            )
+        if let Some(at) = anchor {
+            self.apply_anchored_zoom(model.zoom * factor, at, reset_any_subunit, window, cx);
+            return;
+        }
+        let next = (model.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+        let (pan_x, pan_y) = if next <= 1.001 && (reset_any_subunit || factor < 1.0) {
+            (0.0, 0.0)
         } else {
-            let next = (model.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
-            if next <= 1.001 && (reset_any_subunit || factor < 1.0) {
-                (next, 0.0, 0.0)
-            } else {
-                (next, model.pan_x, model.pan_y)
-            }
+            (model.pan_x, model.pan_y)
         };
-        self.apply_zoom(zoom, pan_x, pan_y, cx);
+        self.apply_zoom(next, pan_x, pan_y, cx);
     }
 
     fn toggle_double_zoom(&mut self, at: Point<Pixels>, window: &Window, cx: &mut Context<Self>) {
-        let model = self.state.read(cx).image_viewer();
-        if model.zoom > 1.05 {
+        if self.state.read(cx).image_viewer().zoom > 1.05 {
             self.apply_zoom(1.0, 0.0, 0.0, cx);
-            return;
+        } else {
+            self.apply_anchored_zoom(DOUBLE_CLICK_ZOOM, at, true, window, cx);
         }
-        let viewport = window.viewport_size();
-        let (zoom, pan_x, pan_y) = anchor_zoom(
-            model.zoom,
-            model.pan_x,
-            model.pan_y,
-            DOUBLE_CLICK_ZOOM,
-            at.x.as_f32(),
-            at.y.as_f32(),
-            viewport.width.as_f32() / 2.0,
-            viewport.height.as_f32() / 2.0,
-            true,
-        );
-        self.apply_zoom(zoom, pan_x, pan_y, cx);
     }
 }
 
@@ -438,7 +438,6 @@ impl ImageViewerWindow {
                                 IconName::ZoomOut,
                                 zoom_out,
                                 &theme,
-                                cx,
                                 cx.listener(|this, _event, window, cx| {
                                     cx.stop_propagation();
                                     this.zoom_by(0.8, None, false, window, cx);
@@ -462,7 +461,6 @@ impl ImageViewerWindow {
                                 IconName::ZoomIn,
                                 zoom_in,
                                 &theme,
-                                cx,
                                 cx.listener(|this, _event, window, cx| {
                                     cx.stop_propagation();
                                     this.zoom_by(1.25, None, false, window, cx);
@@ -496,7 +494,6 @@ impl ImageViewerWindow {
                         IconName::RotateCcw,
                         reset_label,
                         &theme,
-                        cx,
                         cx.listener(|this, _event, _window, cx| {
                             cx.stop_propagation();
                             this.apply_zoom(1.0, 0.0, 0.0, cx);
@@ -507,7 +504,6 @@ impl ImageViewerWindow {
                         IconName::X,
                         close_label,
                         &theme,
-                        cx,
                         cx.listener(|this, _event, _window, cx| {
                             cx.stop_propagation();
                             this.close_from_user(cx);
@@ -522,16 +518,14 @@ fn viewer_tool(
     icon: IconName,
     label: &'static str,
     theme: &rv_ui_kit::theme::MonoTheme,
-    _cx: &gpui_kit::App,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
 ) -> impl IntoElement {
     let white = theme.viewer_fg;
-    let scrim = theme.viewer_surface;
     let theme = *theme;
     MonoButton::icon_only(id, icon, label)
         .build_base(&theme)
         .rounded(CORNER_TOOL_RADIUS)
-        .bg(scrim.opacity(0.80))
+        .bg(theme.viewer_surface.opacity(0.80))
         .text_color(white)
         .hover(move |style| style.bg(theme.viewer_control_hover.opacity(0.86)))
         .active(move |style| style.bg(theme.viewer_control_active.opacity(0.92)))
@@ -546,16 +540,14 @@ fn viewer_toolbar_tool(
     icon: IconName,
     label: &'static str,
     theme: &rv_ui_kit::theme::MonoTheme,
-    _cx: &gpui_kit::App,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
 ) -> impl IntoElement {
     let white = theme.viewer_fg;
-    let fg = white.opacity(0.86);
     MonoButton::icon_only(id, icon, label)
         .build_base(theme)
         .rounded(metrics::RADIUS_LG)
         .bg(gpui_kit::transparent_black())
-        .text_color(fg)
+        .text_color(white.opacity(0.86))
         .hover(move |style| style.bg(white.opacity(0.15)))
         .active(move |style| style.bg(white.opacity(0.22)))
         .on_click(on_click)

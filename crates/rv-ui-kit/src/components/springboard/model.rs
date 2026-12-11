@@ -3,7 +3,6 @@
 //! Everything here is expressed with opaque `String` ids and caller-supplied copy, so the
 //! component never knows what a "library", "player" or "track" is.
 
-use std::fmt;
 use std::rc::Rc;
 
 use gpui_kit::{Modifiers, SharedString};
@@ -230,16 +229,12 @@ pub struct SpringboardCopy {
     pub group_ungroup: SharedString,
 }
 
-impl fmt::Debug for SpringboardCopy {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("SpringboardCopy")
-            .field("group_tab_list", &self.group_tab_list)
-            .field("group_close_tab", &self.group_close_tab)
-            .field("group_ungroup", &self.group_ungroup)
-            .finish_non_exhaustive()
-    }
-}
+rv_core::impl_debug_non_exhaustive!(
+    SpringboardCopy,
+    group_tab_list,
+    group_close_tab,
+    group_ungroup
+);
 
 /// Event emitted to the host. The host owns all state mutations.
 #[derive(Debug, Clone, PartialEq, Eq)]

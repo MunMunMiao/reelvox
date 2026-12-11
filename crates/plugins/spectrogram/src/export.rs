@@ -19,6 +19,7 @@ use rv_audio::{SpectrogramData, SpectrogramFreqScale, SpectrogramTimeAlign};
 use rv_core::{ColorThemeId, RgbaColor, SpectrogramOverlayTokens, ThemeTokens};
 
 use crate::colormap::{TextureParams, render_diff_rgba, render_track_rgba};
+use crate::render::{format_hz_axis, format_percent};
 use crate::state::{
     CompareLayout, SpectrogramConfig, ViewportState, common_duration_sec, common_max_hz,
     effective_channel_mode, resolve_compare_pair,
@@ -161,25 +162,18 @@ pub(crate) fn render_export_png_image(
         let (f0, f1) = viewport.visible_freq_norm();
         let hz0 = SpectrogramData::y_frac_to_hz(f0, max_hz, config.freq_scale);
         let hz1 = SpectrogramData::y_frac_to_hz(f1, max_hz, config.freq_scale);
-        if normalized_percent {
-            let (t0, t1) = viewport.visible_time_norm();
-            title.push_str(&format!(
-                "  [{}–{} · {:.1}–{:.1} kHz]",
-                percent_label(t0),
-                percent_label(t1),
-                hz0 / 1000.0,
-                hz1 / 1000.0
-            ));
+        let (t0, t1) = if normalized_percent {
+            let (a, b) = viewport.visible_time_norm();
+            (format_percent(a), format_percent(b))
         } else {
-            let (t0, t1) = viewport.visible_time_range(total);
-            title.push_str(&format!(
-                "  [{}–{} · {:.1}–{:.1} kHz]",
-                mmss(t0),
-                mmss(t1),
-                hz0 / 1000.0,
-                hz1 / 1000.0
-            ));
-        }
+            let (a, b) = viewport.visible_time_range(total);
+            (mmss(a), mmss(b))
+        };
+        title.push_str(&format!(
+            "  [{t0}–{t1} · {:.1}–{:.1} kHz]",
+            hz0 / 1000.0,
+            hz1 / 1000.0
+        ));
     }
     text.draw(
         &mut canvas,
@@ -218,6 +212,13 @@ pub(crate) fn render_export_png_image(
         h: plot_h,
     };
 
+    let mut blit_lane = |data: &SpectrogramData, lane: usize, rect: PixelRect| {
+        let params = texture_params(rect, max_hz, total, config, light_theme);
+        let rgba = render_track_rgba(data, mode, lane, &params, t_range, f_range);
+        image::imageops::replace(&mut canvas, &rgba, i64::from(rect.x), i64::from(rect.y));
+        plot_rects.push(rect);
+    };
+
     if datas.is_empty() {
         plot_rects.push(full_plot);
     } else {
@@ -227,16 +228,16 @@ pub(crate) fn render_export_png_image(
                 let mut cursor_y = plot_top;
                 for (index, data) in datas.iter().enumerate() {
                     for lane in 0..lane_counts[index] {
-                        let rect = PixelRect {
-                            x: MARGIN_LEFT,
-                            y: cursor_y,
-                            w: plot_w,
-                            h: lane_h,
-                        };
-                        let params = texture_params(rect, max_hz, total, config, light_theme);
-                        let rgba = render_track_rgba(data, mode, lane, &params, t_range, f_range);
-                        blit(&mut canvas, &rgba, rect.x, rect.y);
-                        plot_rects.push(rect);
+                        blit_lane(
+                            data,
+                            lane,
+                            PixelRect {
+                                x: MARGIN_LEFT,
+                                y: cursor_y,
+                                w: plot_w,
+                                h: lane_h,
+                            },
+                        );
                         cursor_y += lane_h;
                     }
                 }
@@ -245,23 +246,21 @@ pub(crate) fn render_export_png_image(
                 let cell_w = (plot_w - COLUMN_GAP) / 2;
                 let cell_h = (plot_h / rows as u32).max(1);
                 for (index, data) in datas.iter().enumerate() {
-                    let column = index % 2;
-                    let row = index / 2;
-                    let cell_x = MARGIN_LEFT + column as u32 * (cell_w + COLUMN_GAP);
-                    let cell_y = plot_top + row as u32 * cell_h;
+                    let cell_x = MARGIN_LEFT + (index % 2) as u32 * (cell_w + COLUMN_GAP);
+                    let cell_y = plot_top + (index / 2) as u32 * cell_h;
                     let lanes = lane_counts[index];
                     let lane_h = (cell_h / lanes as u32).max(1);
                     for lane in 0..lanes {
-                        let rect = PixelRect {
-                            x: cell_x,
-                            y: cell_y + lane as u32 * lane_h,
-                            w: cell_w,
-                            h: lane_h,
-                        };
-                        let params = texture_params(rect, max_hz, total, config, light_theme);
-                        let rgba = render_track_rgba(data, mode, lane, &params, t_range, f_range);
-                        blit(&mut canvas, &rgba, rect.x, rect.y);
-                        plot_rects.push(rect);
+                        blit_lane(
+                            data,
+                            lane,
+                            PixelRect {
+                                x: cell_x,
+                                y: cell_y + lane as u32 * lane_h,
+                                w: cell_w,
+                                h: lane_h,
+                            },
+                        );
                     }
                 }
             }
@@ -294,15 +293,15 @@ pub(crate) fn render_export_png_image(
                     t_range,
                     f_range,
                 );
-                blit(&mut canvas, &rgba, full_plot.x, full_plot.y);
+                image::imageops::replace(
+                    &mut canvas,
+                    &rgba,
+                    i64::from(full_plot.x),
+                    i64::from(full_plot.y),
+                );
                 plot_rects.push(full_plot);
             }
-            _ => {
-                let params = texture_params(full_plot, max_hz, total, config, light_theme);
-                let rgba = render_track_rgba(datas[0], mode, 0, &params, t_range, f_range);
-                blit(&mut canvas, &rgba, full_plot.x, full_plot.y);
-                plot_rects.push(full_plot);
-            }
+            _ => blit_lane(datas[0], 0, full_plot),
         }
     }
 
@@ -379,7 +378,7 @@ pub(crate) fn render_export_png_image(
 /// Encodes an RGBA image as PNG bytes.
 pub(crate) fn encode_png_bytes(image: &RgbaImage) -> Result<Vec<u8>, String> {
     let mut cursor = Cursor::new(Vec::new());
-    image::DynamicImage::ImageRgba8(image.clone())
+    image
         .write_to(&mut cursor, image::ImageFormat::Png)
         .map_err(|error| format!("failed to encode PNG: {error}"))?;
     Ok(cursor.into_inner())
@@ -552,10 +551,9 @@ fn draw_time_axis(
         let fraction = t0 + span * step as f32 / 6.0;
         let x = rect.x + rect.w * step / 6;
         let label = if normalized_percent {
-            percent_label(fraction)
+            format_percent(fraction)
         } else {
-            let seconds = f64::from(fraction) * total;
-            mmss(seconds)
+            mmss(f64::from(fraction) * total)
         };
         text.draw(
             canvas,
@@ -586,7 +584,7 @@ fn draw_frequency_axis(
         let y = rect.y as f32 + (1.0 - (fraction - f0) / span) * rect.h as f32;
         text.draw(
             canvas,
-            &freq_label(hz),
+            &format_hz_axis(hz),
             4,
             y.round() as i32 - 8,
             AXIS_SIZE,
@@ -719,12 +717,6 @@ fn fill_rect(canvas: &mut RgbaImage, rect: PixelRect, color: RgbaColor) {
     }
 }
 
-fn blit(canvas: &mut RgbaImage, source: &RgbaImage, x0: u32, y0: u32) {
-    for (x, y, pixel) in source.enumerate_pixels() {
-        canvas.put_pixel(x0 + x, y0 + y, *pixel);
-    }
-}
-
 fn rgba8(color: RgbaColor) -> [u8; 4] {
     let alpha = (color.a.clamp(0.0, 1.0) * 255.0).round() as u8;
     [color.r, color.g, color.b, alpha]
@@ -771,25 +763,6 @@ fn mmss(seconds: f64) -> String {
     };
     let whole = total as u64;
     format!("{}:{:02}", whole / 60, whole % 60)
-}
-
-fn percent_label(fraction: f32) -> String {
-    let pct = if fraction.is_finite() {
-        (fraction.clamp(0.0, 1.0) * 100.0).round() as u32
-    } else {
-        0
-    };
-    format!("{pct}%")
-}
-
-fn freq_label(hz: f32) -> String {
-    if !hz.is_finite() || hz <= 0.0 {
-        "0".to_owned()
-    } else if hz >= 1000.0 {
-        format!("{:.0}k", hz / 1000.0)
-    } else {
-        format!("{hz:.0}")
-    }
 }
 
 fn cosmic_color(color: RgbaColor) -> cosmic_text::Color {

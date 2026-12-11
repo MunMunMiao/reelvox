@@ -513,62 +513,42 @@ pub(crate) fn paint_spectrogram(
         let image_rect = input.viewport.image_rect_for_plot(slot.rect);
         let mut painted = false;
 
+        let mut draw_revealed = |clip_base: PlotRect, reveal_frac: f32, tex: &Arc<RenderImage>| {
+            let max_right = reveal_right_for_track(slot.rect, input.viewport, reveal_frac);
+            let clip = clip_rect_right(clip_base, max_right);
+            if clip.w > 0.0 {
+                painter.draw_image(clip, image_rect, Arc::clone(tex));
+            }
+            painted = true;
+        };
+
         if wipe {
             let split_x =
                 (slot.rect.x + input.wipe_pos * slot.rect.w).clamp(slot.rect.x, slot.rect.right());
             let left_clip = PlotRect {
-                x: slot.rect.x,
-                y: slot.rect.y,
                 w: (split_x - slot.rect.x).max(0.0),
-                h: slot.rect.h,
+                ..slot.rect
             };
             let right_clip = PlotRect {
                 x: split_x,
-                y: slot.rect.y,
                 w: (slot.rect.right() - split_x).max(0.0),
-                h: slot.rect.h,
+                ..slot.rect
             };
-            if let Some(track_a_info) = input.tracks.get(track_a)
-                && let Some(texture) = track_a_info.textures.first()
-            {
-                let max_right =
-                    reveal_right_for_track(slot.rect, input.viewport, track_a_info.reveal_frac);
-                let clip = clip_rect_right(left_clip, max_right);
-                if clip.w > 0.0 {
-                    painter.draw_image(clip, image_rect, Arc::clone(texture));
+            for (idx, clip) in [(track_a, left_clip), (track_b, right_clip)] {
+                if let Some(info) = input.tracks.get(idx)
+                    && let Some(texture) = info.textures.first()
+                {
+                    draw_revealed(clip, info.reveal_frac, texture);
                 }
-                painted = true;
-            }
-            if let Some(track_b_info) = input.tracks.get(track_b)
-                && let Some(texture) = track_b_info.textures.first()
-            {
-                let max_right =
-                    reveal_right_for_track(slot.rect, input.viewport, track_b_info.reveal_frac);
-                let clip = clip_rect_right(right_clip, max_right);
-                if clip.w > 0.0 {
-                    painter.draw_image(clip, image_rect, Arc::clone(texture));
-                }
-                painted = true;
             }
         } else if diff {
             if let Some(texture) = input.diff_texture {
                 let reveal_a = input.tracks.get(track_a).map_or(1.0, |t| t.reveal_frac);
                 let reveal_b = input.tracks.get(track_b).map_or(1.0, |t| t.reveal_frac);
-                let max_right =
-                    reveal_right_for_track(slot.rect, input.viewport, reveal_a.min(reveal_b));
-                let clip = clip_rect_right(slot.rect, max_right);
-                if clip.w > 0.0 {
-                    painter.draw_image(clip, image_rect, Arc::clone(texture));
-                }
-                painted = true;
+                draw_revealed(slot.rect, reveal_a.min(reveal_b), texture);
             }
         } else if let Some(texture) = track.textures.get(slot.lane_index) {
-            let max_right = reveal_right_for_track(slot.rect, input.viewport, track.reveal_frac);
-            let clip = clip_rect_right(slot.rect, max_right);
-            if clip.w > 0.0 {
-                painter.draw_image(clip, image_rect, Arc::clone(texture));
-            }
-            painted = true;
+            draw_revealed(slot.rect, track.reveal_frac, texture);
         }
 
         draw_grid(painter, input, slot);
@@ -1077,7 +1057,7 @@ pub(crate) fn format_percent(fraction: f32) -> String {
     format!("{pct}%")
 }
 
-fn format_hz_axis(hz: f32) -> String {
+pub(crate) fn format_hz_axis(hz: f32) -> String {
     if !hz.is_finite() || hz < 0.0 {
         return "0".to_owned();
     }

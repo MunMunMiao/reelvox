@@ -456,78 +456,53 @@ impl WorkbenchState {
         (&record.bounds == bounds).then(|| record.display.clone())
     }
 
+    fn tab_record_mut(&mut self, tab_id: &str) -> Option<(&mut TabRecord, bool)> {
+        if let Some(tab) = self.workspace.tabs.get_mut(tab_id) {
+            return Some((tab, true));
+        }
+        self.tool_windows
+            .values_mut()
+            .find(|rec| rec.tab.id == tab_id)
+            .map(|rec| (&mut rec.tab, false))
+    }
+
     pub(crate) fn update_tab_state(
         &mut self,
         tab_id: &str,
         value: serde_json::Value,
         cx: &mut Context<Self>,
     ) {
-        if let Some(tab) = self.workspace.tabs.get_mut(tab_id) {
-            if tab.state == value {
-                return;
-            }
-            tab.state = value;
-            self.sync_host_tabs(cx);
-            if self.workspace_published {
-                self.settings.workspace = self.workspace.clone();
-                self.schedule_workspace_persist(cx);
-            }
-            self.sync_quit_guard(cx);
-            self.plugin_services.emit(
-                HostEvent::TabStateChanged {
-                    tab_id: tab_id.to_owned().into(),
-                },
-                cx,
-            );
-            cx.notify();
+        let Some((tab, is_workspace)) = self.tab_record_mut(tab_id) else {
+            return;
+        };
+        if tab.state == value {
             return;
         }
-        if let Some(rec) = self
-            .tool_windows
-            .values_mut()
-            .find(|rec| rec.tab.id == tab_id)
-        {
-            if rec.tab.state == value {
-                return;
-            }
-            rec.tab.state = value;
-            self.sync_host_tabs(cx);
-            self.sync_quit_guard(cx);
-            self.plugin_services.emit(
-                HostEvent::TabStateChanged {
-                    tab_id: tab_id.to_owned().into(),
-                },
-                cx,
-            );
-            cx.notify();
+        tab.state = value;
+        self.sync_host_tabs(cx);
+        if is_workspace && self.workspace_published {
+            self.settings.workspace = self.workspace.clone();
+            self.schedule_workspace_persist(cx);
         }
+        self.sync_quit_guard(cx);
+        self.plugin_services.emit(
+            HostEvent::TabStateChanged {
+                tab_id: tab_id.to_owned().into(),
+            },
+            cx,
+        );
+        cx.notify();
     }
 
     pub(crate) fn update_tab_state_quiet(&mut self, tab_id: &str, value: serde_json::Value) {
-        if let Some(tab) = self.workspace.tabs.get_mut(tab_id) {
+        if let Some((tab, _)) = self.tab_record_mut(tab_id) {
             tab.state = value;
-            return;
-        }
-        if let Some(rec) = self
-            .tool_windows
-            .values_mut()
-            .find(|rec| rec.tab.id == tab_id)
-        {
-            rec.tab.state = value;
         }
     }
 
     pub(crate) fn set_tab_title(&mut self, tab_id: &str, title: Option<String>) {
-        if let Some(tab) = self.workspace.tabs.get_mut(tab_id) {
+        if let Some((tab, _)) = self.tab_record_mut(tab_id) {
             tab.title = title;
-            return;
-        }
-        if let Some(rec) = self
-            .tool_windows
-            .values_mut()
-            .find(|rec| rec.tab.id == tab_id)
-        {
-            rec.tab.title = title;
         }
     }
 
@@ -639,68 +614,32 @@ impl WorkbenchState {
         if collides {
             return false;
         }
-        if let Some(tab) = self.workspace.tabs.get_mut(tab_id) {
-            if tab.run_id == new_run_id {
-                return true;
-            }
-            tab.run_id = new_run_id;
+        let Some((tab, is_workspace)) = self.tab_record_mut(tab_id) else {
+            return false;
+        };
+        if tab.run_id == new_run_id {
+            return true;
+        }
+        tab.run_id = new_run_id;
+        if is_workspace {
             self.publish_workspace(cx);
-            self.plugin_services.emit(
-                HostEvent::TabStateChanged {
-                    tab_id: tab_id.to_owned().into(),
-                },
-                cx,
-            );
-            return true;
-        }
-        if let Some(rec) = self
-            .tool_windows
-            .values_mut()
-            .find(|rec| rec.tab.id == tab_id)
-        {
-            if rec.tab.run_id == new_run_id {
-                return true;
-            }
-            rec.tab.run_id = new_run_id;
+        } else {
             self.sync_host_tabs(cx);
-            self.plugin_services.emit(
-                HostEvent::TabStateChanged {
-                    tab_id: tab_id.to_owned().into(),
-                },
-                cx,
-            );
-            cx.notify();
-            return true;
         }
-        false
+        self.plugin_services.emit(
+            HostEvent::TabStateChanged {
+                tab_id: tab_id.to_owned().into(),
+            },
+            cx,
+        );
+        if !is_workspace {
+            cx.notify();
+        }
+        true
     }
 
     pub fn request_remove_canvas_tab(&mut self, tab_id: String, cx: &mut Context<Self>) {
         self.request_close_tab_anywhere(tab_id, cx);
-    }
-
-    pub fn request_close_active_tab(&mut self, cx: &mut Context<Self>) {
-        let active = self
-            .canvas_layout
-            .read(cx)
-            .selected_item_id
-            .as_deref()
-            .and_then(|item_id| {
-                self.workspace
-                    .items
-                    .iter()
-                    .find(|item| item.id() == item_id)
-                    .map(|item| item.active_tab_id().to_owned())
-            })
-            .or_else(|| {
-                self.workspace
-                    .items
-                    .first()
-                    .map(|item| item.active_tab_id().to_owned())
-            });
-        if let Some(tab_id) = active {
-            self.request_close_tab_anywhere(tab_id, cx);
-        }
     }
 
     pub fn transcode_jobs(&self) -> &[TranscodeJobRecord] {

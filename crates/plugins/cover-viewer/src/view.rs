@@ -90,16 +90,7 @@ pub struct CoverViewerView {
     _events: Subscription,
 }
 
-impl std::fmt::Debug for CoverViewerView {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("CoverViewerView")
-            .field("tab_id", &self.tab_id)
-            .field("zoom", &self.zoom)
-            .field("pan", &self.pan)
-            .finish_non_exhaustive()
-    }
-}
+rv_core::impl_debug_non_exhaustive!(CoverViewerView, tab_id, zoom, pan);
 
 impl CoverViewerView {
     pub(super) fn live(tab_id: SharedString, host: PluginHost, cx: &mut Context<Self>) -> Self {
@@ -215,14 +206,6 @@ impl CoverViewerView {
     #[cfg(any(test, feature = "test-support"))]
     pub fn pan(&self) -> (f32, f32) {
         self.pan
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn expanded_track_id(&self) -> Option<i64> {
-        match &self.subject {
-            CoverSubject::Track { expanded, .. } => *expanded,
-            CoverSubject::Live { .. } => None,
-        }
     }
 
     fn persist_state(&self, cx: &mut App) {

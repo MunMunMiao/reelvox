@@ -9,20 +9,24 @@ mod skills;
 use std::cell::Cell;
 use std::future::Future;
 
-use gpui_kit::base::{LogicalStyledExt as _, TestSupportExt};
-use gpui_kit::component::input::{Enter, InputState};
+use gpui_kit::FontWeight;
+use gpui_kit::assets::IconName;
+use gpui_kit::base::{LogicalStyledExt as _, TestSupportExt, TestTextExt};
+use gpui_kit::component::Disableable;
+use gpui_kit::component::input::{Enter, InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, AnyView, App, AppContext, Context, Entity, EntityInputHandler, FocusHandle,
-    Focusable, IntoElement, ScrollHandle, SharedString, WeakEntity, Window, div, px,
+    AnyElement, AnyView, App, AppContext, ClickEvent, Context, Entity, EntityInputHandler,
+    FocusHandle, Focusable, IntoElement, Pixels, Role, ScrollHandle, SharedString, Subscription,
+    WeakEntity, Window, div, px,
 };
 use rv_core::{RpcErrorCode, RpcErrorPayload, SkillSourceKind};
 use rv_plugin_api::settings::SettingsPage;
 use rv_plugin_api::tasks::{spawn_blocking_with_app, spawn_task_with_app};
 use rv_plugin_api::{PluginHost, SettingsSearchContribution};
 use rv_ui_kit::components::badges::{AlertBanner, AlertTone};
-use rv_ui_kit::components::{FieldLabel, MonoInput, MonoInputSize};
-use rv_ui_kit::theme::MonoTheme;
+use rv_ui_kit::components::{FieldLabel, MonoButton, MonoButtonVariant, MonoInput, MonoInputSize};
+use rv_ui_kit::theme::{MonoTheme, metrics};
 
 use mcp::page::McpPage;
 use providers::page::ProvidersPage;
@@ -76,18 +80,7 @@ pub(crate) fn page(
     })
 }
 
-macro_rules! debug_non_exhaustive {
-    ($($ty:ty),+ $(,)?) => {
-        $(
-            impl std::fmt::Debug for $ty {
-                fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                    formatter.debug_struct(stringify!($ty)).finish_non_exhaustive()
-                }
-            }
-        )+
-    };
-}
-use debug_non_exhaustive;
+use rv_core::impl_debug_non_exhaustive as debug_non_exhaustive;
 
 fn input_field<V: 'static>(
     placeholder: impl Into<SharedString>,
@@ -115,6 +108,185 @@ fn clear_masked_input(input: &Entity<InputState>, window: &mut Window, cx: &mut 
         input.set_value("", window, cx);
         input.set_masked(true, window, cx);
     });
+}
+
+fn clear_inputs<'a>(
+    inputs: impl IntoIterator<Item = &'a Entity<InputState>>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    for input in inputs {
+        set_input_text(input, "", window, cx);
+    }
+}
+
+fn clear_masked_inputs<'a>(
+    inputs: impl IntoIterator<Item = &'a Entity<InputState>>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    for input in inputs {
+        clear_masked_input(input, window, cx);
+    }
+}
+
+fn subscribe_input_changes<'a, V: 'static>(
+    inputs: impl IntoIterator<Item = &'a Entity<InputState>>,
+    on_change: impl Fn(&mut V) + Copy + 'static,
+    cx: &mut Context<V>,
+) -> Vec<Subscription> {
+    inputs
+        .into_iter()
+        .map(|input| {
+            cx.subscribe(input, move |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    on_change(this);
+                    cx.notify();
+                }
+            })
+        })
+        .collect()
+}
+
+fn cancel_confirm<V: 'static>(
+    armed: &mut bool,
+    focus: &FocusHandle,
+    window: &mut Window,
+    cx: &mut Context<V>,
+) -> bool {
+    let was_armed = std::mem::take(armed);
+    if was_armed {
+        focus.focus(window, cx);
+        cx.notify();
+    }
+    was_armed
+}
+
+fn detail_heading(title: impl Into<SharedString>, theme: &MonoTheme) -> impl IntoElement {
+    div()
+        .text_size(metrics::FONT_SIZE_2XL)
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(theme.fg)
+        .child(title.into())
+}
+
+fn info_line(
+    label: impl Into<SharedString>,
+    value: impl Into<SharedString>,
+    theme: &MonoTheme,
+    cx: &App,
+) -> impl IntoElement {
+    div()
+        .flex_row_dir(cx)
+        .gap_2()
+        .text_size(metrics::FONT_SIZE_SM)
+        .child(div().text_color(theme.fg_2).child(label.into()))
+        .child(div().text_color(theme.fg).child(value.into()))
+}
+
+fn list_pane_shell(
+    id: &'static str,
+    aria_label: String,
+    width: Pixels,
+    narrow: bool,
+    scroll: &ScrollHandle,
+    rows: Vec<AnyElement>,
+    theme: &MonoTheme,
+    cx: &App,
+) -> AnyElement {
+    div()
+        .id(id)
+        .min_w(px(0.))
+        .role(Role::Group)
+        .aria_label(aria_label)
+        .when(narrow, |list| list.flex_1())
+        .when(!narrow, |list| {
+            list.w(width).flex_shrink_0().border_e(px(1.), cx)
+        })
+        .h_full()
+        .flex()
+        .flex_col()
+        .overflow_y_scroll()
+        .track_scroll(scroll)
+        .border_color(theme.border)
+        .children(rows)
+        .test_support()
+        .into_any_element()
+}
+
+fn add_icon_button(
+    id: &'static str,
+    label: String,
+    theme: &MonoTheme,
+    cx: &App,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> rv_ui_kit::components::BuiltButton {
+    MonoButton::icon_only(id, IconName::Plus, label.clone())
+        .variant(MonoButtonVariant::Ghost)
+        .build(theme, cx)
+        .accessibility_label(label)
+        .on_click(on_click)
+}
+
+fn form_action_row(
+    save: (&'static str, String, bool),
+    cancel: (&'static str, String),
+    theme: &MonoTheme,
+    cx: &App,
+    on_save: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    on_cancel: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .flex_row_dir(cx)
+        .gap_2()
+        .child(
+            MonoButton::new(save.0, save.1)
+                .variant(MonoButtonVariant::Primary)
+                .build(theme, cx)
+                .disabled(save.2)
+                .on_click(on_save),
+        )
+        .child(
+            MonoButton::new(cancel.0, cancel.1)
+                .variant(MonoButtonVariant::Ghost)
+                .build(theme, cx)
+                .on_click(on_cancel),
+        )
+}
+
+fn labeled_input(
+    id: &'static str,
+    label: String,
+    input: &Entity<InputState>,
+    masked: bool,
+    error: Option<(&'static str, &Option<String>)>,
+    theme: &MonoTheme,
+) -> impl IntoElement {
+    let has_err = error.is_some_and(|(_, msg)| msg.is_some());
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(FieldLabel::new(label.clone(), *theme))
+        .child(
+            MonoInput::new(input, *theme)
+                .size(MonoInputSize::Lg)
+                .id(id)
+                .error(has_err)
+                .aria_label(label)
+                .when(masked, MonoInput::mask_toggle),
+        )
+        .children(error.and_then(|(err_id, msg)| {
+            msg.as_ref().map(|err| {
+                div()
+                    .id(err_id)
+                    .test_support()
+                    .text_size(metrics::FONT_SIZE_SM)
+                    .text_color(theme.err)
+                    .child(err.clone().test_text(err.clone()))
+                    .into_any_element()
+            })
+        }))
 }
 
 fn sync_input_placeholders<'a>(

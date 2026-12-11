@@ -91,13 +91,7 @@ pub(super) fn preview(
         .p(metrics::SPACE_24)
         .overflow_y_scroll()
         .children(error)
-        .child(
-            div()
-                .text_size(metrics::FONT_SIZE_2XL)
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.fg)
-                .child(summary.name.clone()),
-        )
+        .child(detail_heading(summary.name.clone(), theme))
         .child(
             div()
                 .flex_row_dir(cx)
@@ -201,41 +195,46 @@ pub(super) fn preview(
         .child(
             Panel::new(*theme)
                 .flex_shrink_0()
-                .children(meta_row(
-                    "license",
-                    text("skills.preview.license"),
-                    summary.license.clone(),
-                    theme,
-                    cx,
-                ))
-                .children(meta_row(
-                    "compatibility",
-                    text("skills.preview.compatibility"),
-                    summary.compatibility.clone(),
-                    theme,
-                    cx,
-                ))
-                .children(meta_row(
-                    "allowed-tools",
-                    text("skills.preview.allowedTools"),
-                    (!summary.allowed_tools.is_empty()).then(|| summary.allowed_tools.join(", ")),
-                    theme,
-                    cx,
-                ))
-                .children(meta_row(
-                    "resources",
-                    text("skills.preview.resources"),
-                    (!summary.resources.is_empty()).then(|| summary.resources.join(", ")),
-                    theme,
-                    cx,
-                ))
+                .children(
+                    [
+                        ("license", "skills.preview.license", summary.license.clone()),
+                        (
+                            "compatibility",
+                            "skills.preview.compatibility",
+                            summary.compatibility.clone(),
+                        ),
+                        (
+                            "allowed-tools",
+                            "skills.preview.allowedTools",
+                            (!summary.allowed_tools.is_empty())
+                                .then(|| summary.allowed_tools.join(", ")),
+                        ),
+                        (
+                            "resources",
+                            "skills.preview.resources",
+                            (!summary.resources.is_empty()).then(|| summary.resources.join(", ")),
+                        ),
+                    ]
+                    .into_iter()
+                    .filter_map(|(id, key, val)| {
+                        val.map(|value| {
+                            let label = text(key);
+                            div()
+                                .id(SharedString::from(format!("skill-meta-{id}")))
+                                .aria_label(label.clone())
+                                .child(info_line(label, value, theme, cx))
+                                .test_support()
+                                .into_any_element()
+                        })
+                    }),
+                )
                 .children(summary.dir_path.clone().map(|dir| {
                     let state = state.clone();
                     div()
                         .flex_row_dir(cx)
                         .items_center()
                         .gap_2()
-                        .child(meta_line(
+                        .child(info_line(
                             text("skills.preview.dirPath"),
                             dir.clone(),
                             theme,
@@ -307,35 +306,4 @@ pub(super) fn preview(
         )
         .test_support()
         .into_any_element()
-}
-
-fn meta_row(
-    id: &str,
-    label: String,
-    value: Option<String>,
-    theme: &MonoTheme,
-    cx: &gpui_kit::App,
-) -> Option<AnyElement> {
-    value.map(|value| {
-        div()
-            .id(SharedString::from(format!("skill-meta-{id}")))
-            .aria_label(label.clone())
-            .child(meta_line(label, value, theme, cx))
-            .test_support()
-            .into_any_element()
-    })
-}
-
-fn meta_line(
-    label: String,
-    value: String,
-    theme: &MonoTheme,
-    cx: &gpui_kit::App,
-) -> impl IntoElement {
-    div()
-        .flex_row_dir(cx)
-        .gap_2()
-        .text_size(metrics::FONT_SIZE_SM)
-        .child(div().text_color(theme.fg_2).child(label))
-        .child(div().text_color(theme.fg).child(value))
 }

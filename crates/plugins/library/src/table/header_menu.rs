@@ -60,40 +60,32 @@ pub(super) fn render_header_menu(
             v_dismiss.update(cx, TrackTableView::dismiss_header_menu);
         });
 
-    let s_asc = state.clone();
     let col = menu.col;
-    body = body.item(
-        MonoPopupMenuItem::new(
+    for (id, label_key, icon, dir) in [
+        (
             "col-menu-sort-asc",
-            t(locale, "library.columns.sortAsc"),
-            theme,
-        )
-        .icon(IconName::ArrowUp)
-        .disabled(!sortable)
-        .checked(sort_dir == Some(SortDir::Asc))
-        .on_click(move |_, _, cx| {
-            s_asc.update(cx, |s, cx| {
-                set_explicit_column_sort(s, col, SortDir::Asc, cx);
-            });
-        }),
-    );
-
-    let s_desc = state.clone();
-    body = body.item(
-        MonoPopupMenuItem::new(
+            "library.columns.sortAsc",
+            IconName::ArrowUp,
+            SortDir::Asc,
+        ),
+        (
             "col-menu-sort-desc",
-            t(locale, "library.columns.sortDesc"),
-            theme,
-        )
-        .icon(IconName::ArrowDown)
-        .disabled(!sortable)
-        .checked(sort_dir == Some(SortDir::Desc))
-        .on_click(move |_, _, cx| {
-            s_desc.update(cx, |s, cx| {
-                set_explicit_column_sort(s, col, SortDir::Desc, cx);
-            });
-        }),
-    );
+            "library.columns.sortDesc",
+            IconName::ArrowDown,
+            SortDir::Desc,
+        ),
+    ] {
+        let s_dir = state.clone();
+        body = body.item(
+            MonoPopupMenuItem::new(id, t(locale, label_key), theme)
+                .icon(icon)
+                .disabled(!sortable)
+                .checked(sort_dir == Some(dir))
+                .on_click(move |_, _, cx| {
+                    s_dir.update(cx, |s, cx| set_explicit_column_sort(s, col, dir, cx));
+                }),
+        );
+    }
 
     let s_clear = state.clone();
     body = body.item(
@@ -104,133 +96,104 @@ pub(super) fn render_header_menu(
         )
         .icon(IconName::X)
         .disabled(!sortable || sort_cleared)
-        .on_click(move |_, _, cx| {
-            s_clear.update(cx, LibraryState::clear_sort);
-        }),
+        .on_click(move |_, _, cx| s_clear.update(cx, LibraryState::clear_sort)),
     );
 
-    let s_sel_asc = state.clone();
-    body = body.item(
-        MonoPopupMenuItem::new(
+    for (id, label_key, dir) in [
+        (
             "col-menu-selection-sort-asc",
-            t(locale, "library.columns.selectionSortAsc"),
-            theme,
-        )
-        .disabled(!can_selection_sort)
-        .on_click(move |_, _, cx| {
-            s_sel_asc.update(cx, |s, cx| {
-                if let Some(next) = sort_selected_subset(
-                    s.tracks(),
-                    s.track_row_ids(),
-                    s.selected_track_ids(),
-                    col,
-                    SortDir::Asc,
-                    locale,
-                ) {
-                    s.reorder_tracks_in_active_worklist(next, cx);
-                }
-            });
-        }),
-    );
-
-    let s_sel_desc = state.clone();
-    body = body.item(
-        MonoPopupMenuItem::new(
+            "library.columns.selectionSortAsc",
+            SortDir::Asc,
+        ),
+        (
             "col-menu-selection-sort-desc",
-            t(locale, "library.columns.selectionSortDesc"),
-            theme,
-        )
-        .disabled(!can_selection_sort)
-        .on_click(move |_, _, cx| {
-            s_sel_desc.update(cx, |s, cx| {
-                if let Some(next) = sort_selected_subset(
-                    s.tracks(),
-                    s.track_row_ids(),
-                    s.selected_track_ids(),
-                    col,
-                    SortDir::Desc,
-                    locale,
-                ) {
-                    s.reorder_tracks_in_active_worklist(next, cx);
-                }
-            });
-        }),
-    );
-
-    body = body.separator();
+            "library.columns.selectionSortDesc",
+            SortDir::Desc,
+        ),
+    ] {
+        let s_sel = state.clone();
+        body = body.item(
+            MonoPopupMenuItem::new(id, t(locale, label_key), theme)
+                .disabled(!can_selection_sort)
+                .on_click(move |_, _, cx| {
+                    s_sel.update(cx, |s, cx| {
+                        if let Some(next) = sort_selected_subset(
+                            s.tracks(),
+                            s.track_row_ids(),
+                            s.selected_track_ids(),
+                            col,
+                            dir,
+                            locale,
+                        ) {
+                            s.reorder_tracks_in_active_worklist(next, cx);
+                        }
+                    });
+                }),
+        );
+    }
 
     let v_fit = view_entity;
-    body = body.item(
-        MonoPopupMenuItem::new(
-            "col-menu-auto-fit",
-            t(locale, "library.columns.autoFit"),
-            theme,
-        )
-        .on_click(move |_, window, cx| {
-            v_fit.update(cx, |this, cx| {
-                this.auto_fit_column(col, window, cx);
-            });
-        }),
-    );
-
     let s_auto = state.clone();
-    body = body.item(
-        MonoPopupMenuItem::new(
-            "col-menu-auto-size",
-            t(locale, "library.columns.autoSizeColumns"),
-            theme,
+    body = body
+        .separator()
+        .item(
+            MonoPopupMenuItem::new(
+                "col-menu-auto-fit",
+                t(locale, "library.columns.autoFit"),
+                theme,
+            )
+            .on_click(move |_, window, cx| {
+                v_fit.update(cx, |this, cx| this.auto_fit_column(col, window, cx));
+            }),
         )
-        .checked(auto_size)
-        .on_click(move |_, _, cx| {
-            s_auto.update(cx, |s, cx| s.set_auto_size_columns(!auto_size, cx));
-        }),
-    );
+        .item(
+            MonoPopupMenuItem::new(
+                "col-menu-auto-size",
+                t(locale, "library.columns.autoSizeColumns"),
+                theme,
+            )
+            .checked(auto_size)
+            .on_click(move |_, _, cx| {
+                s_auto.update(cx, |s, cx| s.set_auto_size_columns(!auto_size, cx));
+            }),
+        );
 
-    body = body.separator().section_label(
-        "col-menu-default-group",
-        t(locale, "library.columns.defaultGroup"),
-    );
-
-    for group_col in CORE_COLUMN_IDS {
-        body = body.item(column_toggle_row(
-            group_col,
-            &visible_cols,
-            last_column,
-            locale,
-            theme,
-            &state,
-        ));
+    for (section_id, label_key, cols) in [
+        (
+            "col-menu-default-group",
+            "library.columns.defaultGroup",
+            CORE_COLUMN_IDS.as_slice(),
+        ),
+        (
+            "col-menu-optional-group",
+            "library.columns.optionalGroup",
+            OPTIONAL_COLUMN_IDS.as_slice(),
+        ),
+    ] {
+        body = body
+            .separator()
+            .section_label(section_id, t(locale, label_key));
+        for &group_col in cols {
+            body = body.item(column_toggle_row(
+                group_col,
+                &visible_cols,
+                last_column,
+                locale,
+                theme,
+                &state,
+            ));
+        }
     }
-
-    body = body.separator().section_label(
-        "col-menu-optional-group",
-        t(locale, "library.columns.optionalGroup"),
-    );
-
-    for group_col in OPTIONAL_COLUMN_IDS {
-        body = body.item(column_toggle_row(
-            group_col,
-            &visible_cols,
-            last_column,
-            locale,
-            theme,
-            &state,
-        ));
-    }
-
-    body = body.separator();
 
     let s_reset = state;
-    body = body.item(
+    body = body.separator().item(
         MonoPopupMenuItem::new(
             "col-menu-reset",
             t(locale, "library.columns.resetDefaults"),
             theme,
         )
         .icon(IconName::RotateCcw)
-        .on_click(move |_, _, cx| {
-            s_reset.update(cx, LibraryState::reset_columns);
-        }),
+        .on_click(move |_, _, cx| s_reset.update(cx, LibraryState::reset_columns)),
     );
 
     Some(body.into_any_element())

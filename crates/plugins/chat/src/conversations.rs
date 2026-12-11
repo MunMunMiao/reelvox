@@ -184,11 +184,7 @@ impl ChatView {
                             *slot = summary;
                         }
                     }
-                    Err(error) => {
-                        let message =
-                            friendly_code(pane.locale(cx), error.code.as_str(), &error.message);
-                        pane.host.services().push_toast(message, ToastTone::Err, cx);
-                    }
+                    Err(error) => pane.push_rpc_error_toast(&error, cx),
                 }
                 cx.notify();
             },
@@ -231,11 +227,7 @@ impl ChatView {
                             pane.set_conversation(None, cx);
                         }
                     }
-                    Err(error) => {
-                        let message =
-                            friendly_code(pane.locale(cx), error.code.as_str(), &error.message);
-                        pane.host.services().push_toast(message, ToastTone::Err, cx);
-                    }
+                    Err(error) => pane.push_rpc_error_toast(&error, cx),
                 }
                 cx.notify();
             },
@@ -292,5 +284,10 @@ impl ChatView {
             },
         );
         cx.notify();
+    }
+
+    fn push_rpc_error_toast(&self, error: &rv_core::RpcErrorPayload, cx: &mut Context<Self>) {
+        let message = friendly_code(self.locale(cx), error.code.as_str(), &error.message);
+        self.host.services().push_toast(message, ToastTone::Err, cx);
     }
 }

@@ -96,11 +96,7 @@ pub struct ChatView {
     pub(super) _release: Subscription,
 }
 
-impl std::fmt::Debug for ChatView {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.debug_struct("ChatView").finish_non_exhaustive()
-    }
-}
+rv_core::impl_debug_non_exhaustive!(ChatView);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum LocateTrack {

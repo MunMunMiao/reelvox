@@ -176,20 +176,6 @@ impl TranscodeDispatchView {
         );
     }
 
-    /// Load track rows synchronously for deterministic tests and playground fixtures.
-    #[cfg(feature = "test-support")]
-    pub fn load_tracks_sync(&mut self, cx: &mut Context<Self>) {
-        let ids = self.tab(cx).target_track_ids;
-        let app = self.host.services().app(cx);
-        self.loaded_ids = Some(ids.clone());
-        self.tracks = if ids.is_empty() {
-            Vec::new()
-        } else {
-            app.get_tracks(&TrackIdsParams { ids }).unwrap_or_default()
-        };
-        cx.notify();
-    }
-
     fn choose_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.host.services().native_dialogs_enabled(cx) {
             self.dest_input

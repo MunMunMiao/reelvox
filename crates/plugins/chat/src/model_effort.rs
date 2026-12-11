@@ -328,50 +328,24 @@ fn ensure_model_menu(
                         model.clone(),
                         window,
                         cx,
-                        move |mut sub, _, _| {
-                            sub = sub
-                                .min_w(SUBMENU_MIN_W)
-                                .max_w(SUBMENU_MAX_W)
-                                .max_h(submenu_max_h)
-                                .scrollable(true)
-                                .item(mono_popup_menu_header(
-                                    format!(
+                        move |sub, _, _| {
+                            populate_effort_submenu(
+                                sub,
+                                (
+                                    &format!(
                                         "chat-model-effort-header-{provider_id}-{model_for_sub}"
                                     ),
-                                    effort_heading.clone(),
-                                    theme,
-                                ));
-
-                            for effort in &supported_efforts {
-                                let effort = *effort;
-                                let is_selected_effort =
-                                    is_active_model && selected_effort == Some(effort);
-                                let item_id = format!(
-                                    "chat-model-effort-item-{provider_id}-{model_for_sub}-{}",
-                                    effort.as_str()
-                                );
-                                let label = effort_label(locale, effort);
-                                let desc = effort_description(locale, effort);
-                                let model_for_click = model_for_sub.clone();
-                                let pane_for_click = pane_for_sub.clone();
-                                sub = sub.item(
-                                    MonoPopupMenuItem::new(item_id, label, theme)
-                                        .subtitle(desc)
-                                        .checked(is_selected_effort)
-                                        .on_click(move |_, _, cx| {
-                                            pane_for_click.update(cx, |pane, cx| {
-                                                pane.choose_model_with_effort(
-                                                    provider_id,
-                                                    kind,
-                                                    model_for_click.clone(),
-                                                    Some(effort),
-                                                    cx,
-                                                );
-                                            });
-                                        }),
-                                );
-                            }
-                            sub
+                                    &format!(
+                                        "chat-model-effort-item-{provider_id}-{model_for_sub}"
+                                    ),
+                                ),
+                                effort_heading.clone(),
+                                &supported_efforts,
+                                is_active_model.then_some(selected_effort).flatten(),
+                                (provider_id, kind, model_for_sub.clone()),
+                                (locale, theme, submenu_max_h),
+                                pane_for_sub.clone(),
+                            )
                         },
                     );
                 }
@@ -390,43 +364,17 @@ fn ensure_model_menu(
                 format!("{} · {}", heading, effort_label(locale, effort)),
                 window,
                 cx,
-                move |mut sub, _, _| {
-                    sub = sub
-                        .min_w(SUBMENU_MIN_W)
-                        .max_w(SUBMENU_MAX_W)
-                        .max_h(max_h)
-                        .scrollable(true)
-                        .item(mono_popup_menu_header(
-                            "chat-active-effort-header",
-                            heading.clone(),
-                            theme,
-                        ));
-                    for option in &supported {
-                        let option = *option;
-                        let model = model.clone();
-                        let pane = pane_for_effort.clone();
-                        sub = sub.item(
-                            MonoPopupMenuItem::new(
-                                format!("chat-active-effort-item-{}", option.as_str()),
-                                effort_label(locale, option),
-                                theme,
-                            )
-                            .subtitle(effort_description(locale, option))
-                            .checked(option == effort)
-                            .on_click(move |_, _, cx| {
-                                pane.update(cx, |pane, cx| {
-                                    pane.choose_model_with_effort(
-                                        active_provider_id,
-                                        active_provider_kind,
-                                        model.clone(),
-                                        Some(option),
-                                        cx,
-                                    );
-                                })
-                            }),
-                        );
-                    }
-                    sub
+                move |sub, _, _| {
+                    populate_effort_submenu(
+                        sub,
+                        ("chat-active-effort-header", "chat-active-effort-item"),
+                        heading.clone(),
+                        &supported,
+                        Some(effort),
+                        (active_provider_id, active_provider_kind, model.clone()),
+                        (locale, theme, max_h),
+                        pane_for_effort.clone(),
+                    )
                 },
             );
         }
@@ -474,6 +422,53 @@ pub(crate) fn provider_models(provider: &ProviderSummary) -> Vec<String> {
         }
     }
     models
+}
+
+fn populate_effort_submenu(
+    sub: PopupMenu,
+    (header_id, item_prefix): (&str, &str),
+    heading: String,
+    supported: &[ReasoningEffort],
+    selected: Option<ReasoningEffort>,
+    (provider_id, kind, model): (i64, ProviderKind, String),
+    (locale, theme, max_h): (
+        rv_core::Locale,
+        rv_ui_kit::theme::MonoTheme,
+        gpui_kit::Pixels,
+    ),
+    pane_entity: Entity<ChatView>,
+) -> PopupMenu {
+    let mut sub = sub
+        .min_w(SUBMENU_MIN_W)
+        .max_w(SUBMENU_MAX_W)
+        .max_h(max_h)
+        .scrollable(true)
+        .item(mono_popup_menu_header(header_id.to_owned(), heading, theme));
+    for &effort in supported {
+        let model = model.clone();
+        let pane = pane_entity.clone();
+        sub = sub.item(
+            MonoPopupMenuItem::new(
+                format!("{item_prefix}-{}", effort.as_str()),
+                effort_label(locale, effort),
+                theme,
+            )
+            .subtitle(effort_description(locale, effort))
+            .checked(selected == Some(effort))
+            .on_click(move |_, _, cx| {
+                pane.update(cx, |pane, cx| {
+                    pane.choose_model_with_effort(
+                        provider_id,
+                        kind,
+                        model.clone(),
+                        Some(effort),
+                        cx,
+                    );
+                });
+            }),
+        );
+    }
+    sub
 }
 
 #[cfg_attr(

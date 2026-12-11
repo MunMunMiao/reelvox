@@ -130,13 +130,7 @@ pub struct ConversationView {
     pub perf: std::cell::RefCell<test_support::TranscriptPerfStats>,
 }
 
-impl std::fmt::Debug for ConversationView {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("ConversationView")
-            .finish_non_exhaustive()
-    }
-}
+rv_core::impl_debug_non_exhaustive!(ConversationView);
 
 impl ConversationView {
     pub(super) fn run_start(&self) -> usize {

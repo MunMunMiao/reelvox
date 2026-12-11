@@ -50,13 +50,7 @@ pub struct LyricsSettingsPage {
     _events: Subscription,
 }
 
-impl std::fmt::Debug for LyricsSettingsPage {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("LyricsSettingsPage")
-            .finish_non_exhaustive()
-    }
-}
+rv_core::impl_debug_non_exhaustive!(LyricsSettingsPage);
 
 impl LyricsSettingsPage {
     pub(crate) fn new(host: PluginHost, _focus: FocusHandle, cx: &mut Context<Self>) -> Self {

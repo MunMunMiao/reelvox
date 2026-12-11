@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 
 use std::collections::VecDeque;
-use std::fmt;
 use std::io::{self, BufReader, BufWriter, Read};
 use std::process::{Child, ExitStatus};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,14 +28,7 @@ pub(super) struct WorkerChild {
     wake_after_kill: Box<dyn Fn() + Send + Sync>,
 }
 
-impl fmt::Debug for WorkerChild {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("WorkerChild")
-            .field("pid", &self.pid)
-            .finish_non_exhaustive()
-    }
-}
+rv_core::impl_debug_non_exhaustive!(WorkerChild, pid);
 
 impl WorkerChild {
     pub(super) fn is_running(&self) -> bool {

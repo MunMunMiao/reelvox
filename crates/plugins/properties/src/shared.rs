@@ -1,13 +1,13 @@
 use std::future::Future;
 use std::io::Read as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use gpui_kit::{App, SharedString};
 use rv_app::{MediaOperation, MediaPhase};
 use rv_core::{RpcErrorCode, RpcErrorPayload, TrackRow};
 use rv_plugin_api::{DEFAULT_KEEP_ALIVE_TTL, PluginHost, tasks::spawn_atomic_write};
-use rv_ui_kit::components::{CoverArt, CoverSize};
+use rv_ui_kit::components::{CoverArt, CoverSize, ToastTone};
 use tokio::sync::{broadcast::error::RecvError, oneshot};
 
 pub(crate) fn read_cover_file(path: &Path) -> Option<(Vec<u8>, &'static str)> {
@@ -17,6 +17,29 @@ pub(crate) fn read_cover_file(path: &Path) -> Option<(Vec<u8>, &'static str)> {
         .ok()?;
     let mime = rv_media::detect_image_mime(&bytes)?;
     Some((bytes, mime))
+}
+
+pub(crate) fn pick_cover_file(filter_name: &str) -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .add_filter(filter_name, &["jpg", "jpeg", "png", "webp"])
+        .pick_file()
+}
+
+pub(crate) fn finish_undo_result(host: &PluginHost, batch_id: i64, success: bool, cx: &mut App) {
+    let services = host.services();
+    if success {
+        if services.last_edit_batch_id(cx) == Some(batch_id) {
+            services.set_last_edit_batch_id(None, cx);
+        }
+        services.push_toast(host.t("library.bulk.undoDone", cx), ToastTone::Ok, cx);
+        services.reload_after_write(cx);
+    } else {
+        services.push_toast(
+            host.t("inspector.status.undoFailed", cx),
+            ToastTone::Err,
+            cx,
+        );
+    }
 }
 
 pub(crate) fn encode_cover(bytes: &[u8]) -> String {

@@ -389,7 +389,6 @@ impl BatchView {
             cx,
             async move { app.undo_batch(&UndoBatchParams { batch_id }).await },
             move |host, result, tab_is_live, cx| {
-                let services = host.services();
                 let success = result.is_ok();
                 if tab_is_live {
                     history.update(cx, |store, cx| {
@@ -402,19 +401,7 @@ impl BatchView {
                         }
                     });
                 }
-                if success {
-                    if services.last_edit_batch_id(cx) == Some(batch_id) {
-                        services.set_last_edit_batch_id(None, cx);
-                    }
-                    services.push_toast(host.t("library.bulk.undoDone", cx), ToastTone::Ok, cx);
-                    services.reload_after_write(cx);
-                } else {
-                    services.push_toast(
-                        host.t("inspector.status.undoFailed", cx),
-                        ToastTone::Err,
-                        cx,
-                    );
-                }
+                finish_undo_result(host, batch_id, success, cx);
             },
         );
     }

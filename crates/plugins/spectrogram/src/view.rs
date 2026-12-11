@@ -113,16 +113,7 @@ pub struct SpectrogramView {
     _release: Subscription,
 }
 
-impl std::fmt::Debug for SpectrogramView {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("SpectrogramView")
-            .field("tab_id", &self.tab_id)
-            .field("slots", &self.slots.len())
-            .field("config", &self.config)
-            .finish_non_exhaustive()
-    }
-}
+rv_core::impl_debug_non_exhaustive!(SpectrogramView);
 
 impl SpectrogramView {
     pub(crate) fn live(tab_id: SharedString, host: PluginHost, cx: &mut Context<Self>) -> Self {
@@ -212,7 +203,7 @@ impl SpectrogramView {
             _events: subscription,
             _release: release,
         };
-        view.load_meta(cx);
+        view.refresh_meta(false, cx);
         view.restart_analysis(cx);
         if view.visible {
             view.host.services().app(cx).prewarm_spectrogram_worker();
@@ -226,12 +217,6 @@ impl SpectrogramView {
     #[cfg(any(test, feature = "test-support"))]
     pub fn displayed_track_ids(&self, _cx: &App) -> Vec<i64> {
         self.slots.iter().map(|slot| slot.track_id).collect()
-    }
-
-    /// Test hook: the spectrogram configuration this view currently holds.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn config_snapshot(&self, _cx: &App) -> SpectrogramConfig {
-        self.config
     }
 
     /// Test hook: persisted live state snapshot when mounted as `"spectrogram.live"`.
@@ -328,7 +313,7 @@ impl SpectrogramView {
         self.viewport.reset();
         self.hover = None;
         self.playing_time = None;
-        self.load_meta(cx);
+        self.refresh_meta(false, cx);
         self.restart_analysis(cx);
         self.sync_title(cx);
     }
@@ -352,10 +337,6 @@ impl SpectrogramView {
         if let Some(lease) = self.keep_alive.take() {
             self.host.services().release_keep_alive(lease, cx);
         }
-    }
-
-    fn load_meta(&mut self, cx: &mut Context<Self>) {
-        self.refresh_meta(false, cx);
     }
 
     fn refresh_meta(&mut self, restart_if_audio_changed: bool, cx: &mut Context<Self>) {
@@ -406,18 +387,7 @@ impl SpectrogramView {
                     return;
                 }
                 for slot in &mut view.slots {
-                    if slot.is_partial
-                        && let Some(data) = &slot.data
-                    {
-                        let expected = slot.expected_duration_sec();
-                        let raw_cov = if expected > 0.0 {
-                            (data.stats().duration_secs / expected) as f32
-                        } else {
-                            1.0
-                        }
-                        .clamp(0.0, 1.0);
-                        slot.target_reveal = slot.target_reveal.max(raw_cov);
-                    }
+                    slot.advance_partial_reveal();
                 }
                 if duration_updated {
                     view.texture_signature = None;
@@ -648,18 +618,7 @@ impl SpectrogramView {
                 slot.is_partial = true;
                 slot.data = Some(partial);
                 if slot.row.is_some() || !self.meta_pending {
-                    let expected = slot.expected_duration_sec();
-                    let decoded = slot
-                        .data
-                        .as_ref()
-                        .map_or(0.0, |data| data.stats().duration_secs);
-                    let raw_cov = if expected > 0.0 {
-                        (decoded / expected) as f32
-                    } else {
-                        1.0
-                    }
-                    .clamp(0.0, 1.0);
-                    slot.target_reveal = slot.target_reveal.max(raw_cov);
+                    slot.advance_partial_reveal();
                 }
                 changed = true;
             }
@@ -735,14 +694,7 @@ impl SpectrogramView {
     }
 
     pub(crate) fn reset_defaults(&mut self, cx: &mut Context<Self>) {
-        let before = self.config.analysis_key();
-        self.config = SpectrogramConfig::default();
-        let after = self.config.analysis_key();
-        self.persist_state(cx);
-        if before != after {
-            self.restart_analysis(cx);
-        }
-        cx.notify();
+        self.edit(cx, |cfg| *cfg = SpectrogramConfig::default());
     }
 
     fn swap_ab(&mut self, cx: &mut Context<Self>) {

@@ -3,8 +3,6 @@
 //! Intentionally form-free: contains zero preset selectors, zero folder inputs,
 //! and zero job-initiation controls.
 
-use std::fmt;
-
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{LogicalStyledExt, TestSupportExt};
 use gpui_kit::component::{Icon, Sizable, spinner::Spinner};
@@ -35,13 +33,31 @@ pub struct TranscodeQueueView {
     test_jobs: Option<Vec<TranscodeJobRecord>>,
 }
 
-impl fmt::Debug for TranscodeQueueView {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("TranscodeQueueView")
-            .field("tab_id", &self.tab_id)
-            .finish_non_exhaustive()
-    }
+rv_core::impl_debug_non_exhaustive!(TranscodeQueueView, tab_id);
+
+fn is_active_phase(phase: &TranscodeJobPhase) -> bool {
+    matches!(
+        phase,
+        TranscodeJobPhase::Queued | TranscodeJobPhase::Running { .. }
+    )
+}
+
+fn progress_count(
+    tab_id: &str,
+    job_id: u64,
+    progress_text: String,
+    theme: MonoTheme,
+) -> impl IntoElement {
+    div()
+        .id(SharedString::from(format!(
+            "transcode-queue-count-{tab_id}-{job_id}"
+        )))
+        .test_support()
+        .aria_label(progress_text.clone())
+        .text_size(metrics::FONT_SIZE_XS)
+        .text_color(theme.fg_2)
+        .font_features(tabular_font_features())
+        .child(observed_text(progress_text))
 }
 
 impl TranscodeQueueView {
@@ -82,12 +98,7 @@ impl TranscodeQueueView {
     fn clear_finished(&mut self, cx: &mut Context<Self>) {
         #[cfg(test)]
         if let Some(jobs) = &mut self.test_jobs {
-            jobs.retain(|job| {
-                matches!(
-                    job.phase,
-                    TranscodeJobPhase::Queued | TranscodeJobPhase::Running { .. }
-                )
-            });
+            jobs.retain(|job| is_active_phase(&job.phase));
             cx.notify();
             return;
         }
@@ -99,10 +110,7 @@ impl TranscodeQueueView {
         #[cfg(test)]
         if let Some(jobs) = &mut self.test_jobs {
             if let Some(job) = jobs.iter_mut().find(|job| job.job_id == job_id)
-                && matches!(
-                    job.phase,
-                    TranscodeJobPhase::Queued | TranscodeJobPhase::Running { .. }
-                )
+                && is_active_phase(&job.phase)
             {
                 job.phase = TranscodeJobPhase::Cancelled;
             }
@@ -222,18 +230,7 @@ impl TranscodeQueueView {
                     &[("processed", "0"), ("total", &count.to_string())],
                     cx,
                 );
-                card = card.child(
-                    div()
-                        .id(SharedString::from(format!(
-                            "transcode-queue-count-{tab_id}-{job_id}"
-                        )))
-                        .test_support()
-                        .aria_label(progress_text.clone())
-                        .text_size(metrics::FONT_SIZE_XS)
-                        .text_color(theme.fg_2)
-                        .font_features(tabular_font_features())
-                        .child(observed_text(progress_text)),
-                );
+                card = card.child(progress_count(tab_id, job_id, progress_text, theme));
             }
             TranscodeJobPhase::Running {
                 processed,
@@ -280,18 +277,7 @@ impl TranscodeQueueView {
                                     .test_support()
                                     .child(Spinner::new().xsmall()),
                             )
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!(
-                                        "transcode-queue-count-{tab_id}-{job_id}"
-                                    )))
-                                    .test_support()
-                                    .aria_label(progress_text.clone())
-                                    .text_size(metrics::FONT_SIZE_XS)
-                                    .text_color(theme.fg_2)
-                                    .font_features(tabular_font_features())
-                                    .child(observed_text(progress_text)),
-                            ),
+                            .child(progress_count(tab_id, job_id, progress_text, theme)),
                     )
                     .when_some(current_path.as_ref(), |card, path| {
                         let line = self.host.t_args(
@@ -366,19 +352,9 @@ impl Render for TranscodeQueueView {
         let jobs = self.jobs_snapshot(cx);
         let active_count = jobs
             .iter()
-            .filter(|job| {
-                matches!(
-                    job.phase,
-                    TranscodeJobPhase::Queued | TranscodeJobPhase::Running { .. }
-                )
-            })
+            .filter(|job| is_active_phase(&job.phase))
             .count();
-        let has_finished = jobs.iter().any(|job| {
-            !matches!(
-                job.phase,
-                TranscodeJobPhase::Queued | TranscodeJobPhase::Running { .. }
-            )
-        });
+        let has_finished = active_count < jobs.len();
 
         let toolbar_leading = div()
             .flex_row_dir(cx)

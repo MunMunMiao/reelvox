@@ -132,15 +132,6 @@ impl WorkbenchState {
         &self.image_viewer
     }
 
-    pub fn set_image_zoom(&mut self, zoom: f32, cx: &mut Context<Self>) {
-        let clamped = zoom.clamp(0.25, 8.0);
-        if (self.image_viewer.zoom - clamped).abs() <= f32::EPSILON {
-            return;
-        }
-        self.image_viewer.zoom = clamped;
-        cx.notify();
-    }
-
     /// Set zoom and pan together. Resetting zoom is a separate viewer action.
     pub fn set_image_transform(
         &mut self,
@@ -162,21 +153,8 @@ impl WorkbenchState {
         cx.notify();
     }
 
-    pub fn image_zoom_by(&mut self, factor: f32, cx: &mut Context<Self>) {
-        self.set_image_zoom(self.image_viewer.zoom * factor, cx);
-    }
-
     pub fn reset_image_zoom(&mut self, cx: &mut Context<Self>) {
         self.set_image_transform(1.0, 0.0, 0.0, cx);
-    }
-
-    pub fn pan_image(&mut self, dx: f32, dy: f32, cx: &mut Context<Self>) {
-        if dx == 0.0 && dy == 0.0 {
-            return;
-        }
-        self.image_viewer.pan_x += dx;
-        self.image_viewer.pan_y += dy;
-        cx.notify();
     }
 
     pub fn attach_image_viewer_window(&mut self, cx: &mut Context<Self>) {

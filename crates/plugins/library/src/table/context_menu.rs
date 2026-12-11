@@ -95,14 +95,29 @@ pub(super) fn render_row_context_menu(
 
     let s_play = state.clone();
     let row_id = menu.row_id;
+    let action_item =
+        |id: &'static str,
+         label: String,
+         icon: IconName,
+         disabled: bool,
+         on_click: Box<dyn Fn(&mut LibraryState, &mut Context<LibraryState>)>| {
+            let s = state.clone();
+            MonoPopupMenuItem::new(id, label, theme)
+                .icon(icon)
+                .disabled(disabled)
+                .on_click(move |_, _, cx| s.update(cx, |state, cx| on_click(state, cx)))
+        };
     primary = primary.item(
         MonoPopupMenuItem::new(
             "ctx-row-play",
-            if is_playing {
-                t(locale, "library.contextMenu.pause")
-            } else {
-                t(locale, "library.contextMenu.play")
-            },
+            t(
+                locale,
+                if is_playing {
+                    "library.contextMenu.pause"
+                } else {
+                    "library.contextMenu.play"
+                },
+            ),
             theme,
         )
         .icon(if is_playing {
@@ -110,9 +125,7 @@ pub(super) fn render_row_context_menu(
         } else {
             IconName::Play
         })
-        .on_click(move |_, _, cx| {
-            play_or_toggle_track_by_id(s_play.read(cx), row_id);
-        }),
+        .on_click(move |_, _, cx| play_or_toggle_track_by_id(s_play.read(cx), row_id)),
     );
 
     // Plugin items aggregated via HostServices::track_menu_items
@@ -208,15 +221,13 @@ pub(super) fn render_row_context_menu(
         },
     );
     if target_ids.len() == 1 {
-        let s_rev = state.clone();
-        primary = primary.item(
-            MonoPopupMenuItem::new("ctx-row-reveal", reveal_label, theme)
-                .icon(IconName::FolderOpen)
-                .disabled(!path_ready)
-                .on_click(move |_, _, cx| {
-                    s_rev.update(cx, |s, cx| s.reveal_track(row_id, cx));
-                }),
-        );
+        primary = primary.item(action_item(
+            "ctx-row-reveal",
+            reveal_label.to_owned(),
+            IconName::FolderOpen,
+            !path_ready,
+            Box::new(move |s, cx| s.reveal_track(row_id, cx)),
+        ));
 
         let host_path = host.clone();
         let path_to_copy = row_path;
@@ -240,82 +251,51 @@ pub(super) fn render_row_context_menu(
     }
 
     {
-        let s_cut = state.clone();
         let ids_cut = target_ids.clone();
-        primary = primary.item(
-            MonoPopupMenuItem::new(
-                "ctx-row-cut",
-                t(locale, "library.contextMenu.cutTracks"),
-                theme,
-            )
-            .icon(IconName::Scissors)
-            .disabled(active_worklist_id.is_none())
-            .on_click(move |_, _, cx| {
-                s_cut.update(cx, |s, cx| {
-                    s.copy_tracks(ids_cut.clone(), TrackClipboardMode::Cut, cx);
-                });
-            }),
-        );
-
-        let s_copy = state.clone();
         let ids_copy = target_ids.clone();
-        primary = primary.item(
-            MonoPopupMenuItem::new(
+        let ids_details = target_ids.clone();
+        primary = primary
+            .item(action_item(
+                "ctx-row-cut",
+                t(locale, "library.contextMenu.cutTracks").to_owned(),
+                IconName::Scissors,
+                active_worklist_id.is_none(),
+                Box::new(move |s, cx| s.copy_tracks(ids_cut.clone(), TrackClipboardMode::Cut, cx)),
+            ))
+            .item(action_item(
                 "ctx-row-copy",
-                t(locale, "library.contextMenu.copyTracks"),
-                theme,
-            )
-            .icon(IconName::Copy)
-            .on_click(move |_, _, cx| {
-                s_copy.update(cx, |s, cx| {
-                    s.copy_tracks(ids_copy.clone(), TrackClipboardMode::Copy, cx);
-                });
-            }),
-        );
-
-        let s_paste = state.clone();
-        primary = primary.item(
-            MonoPopupMenuItem::new(
+                t(locale, "library.contextMenu.copyTracks").to_owned(),
+                IconName::Copy,
+                false,
+                Box::new(move |s, cx| {
+                    s.copy_tracks(ids_copy.clone(), TrackClipboardMode::Copy, cx)
+                }),
+            ))
+            .item(action_item(
                 "ctx-row-paste",
-                t(locale, "library.contextMenu.pasteTracks"),
-                theme,
-            )
-            .icon(IconName::ClipboardPaste)
-            .disabled(!has_clipboard || active_worklist_id.is_none())
-            .on_click(move |_, _, cx| {
-                s_paste.update(cx, |s, cx| {
-                    s.paste_tracks_after(Some(row_id), cx);
-                });
-            }),
-        );
+                t(locale, "library.contextMenu.pasteTracks").to_owned(),
+                IconName::ClipboardPaste,
+                !has_clipboard || active_worklist_id.is_none(),
+                Box::new(move |s, cx| s.paste_tracks_after(Some(row_id), cx)),
+            ));
 
         if let Some(col) = menu.col {
-            let s_cell = state.clone();
-            let cell_label = format!("{} · {}", copy.copy, column_label(locale, col));
-            primary = primary.item(
-                MonoPopupMenuItem::new("ctx-row-copy-cell", cell_label, theme)
-                    .icon(IconName::Copy)
-                    .on_click(move |_, _, cx| {
-                        s_cell.update(cx, |s, cx| copy_track_cell(s, row_id, col, cx));
-                    }),
-            );
+            primary = primary.item(action_item(
+                "ctx-row-copy-cell",
+                format!("{} · {}", copy.copy, column_label(locale, col)),
+                IconName::Copy,
+                false,
+                Box::new(move |s, cx| copy_track_cell(s, row_id, col, cx)),
+            ));
         }
 
-        let s_details = state.clone();
-        let ids_details = target_ids.clone();
-        primary = primary.item(
-            MonoPopupMenuItem::new(
-                "ctx-row-copy-tsv",
-                t(locale, "library.contextMenu.copyTsv"),
-                theme,
-            )
-            .icon(IconName::Copy)
-            .on_click(move |_, _, cx| {
-                s_details.update(cx, |s, cx| {
-                    copy_track_details_tsv(s, &ids_details, cx);
-                });
-            }),
-        );
+        primary = primary.item(action_item(
+            "ctx-row-copy-tsv",
+            t(locale, "library.contextMenu.copyTsv").to_owned(),
+            IconName::Copy,
+            false,
+            Box::new(move |s, cx| copy_track_details_tsv(s, &ids_details, cx)),
+        ));
     }
 
     primary = primary.separator();
@@ -420,19 +400,14 @@ pub(super) fn render_row_context_menu(
     primary = append_playlist_undo_redo(
         primary,
         &state,
-        can_undo_pl,
-        can_redo_pl,
-        "ctx-row-undo-playlist",
-        "ctx-row-redo-playlist",
-        copy.undo,
-        copy.redo,
+        (can_undo_pl, "ctx-row-undo-playlist", copy.undo),
+        (can_redo_pl, "ctx-row-redo-playlist", copy.redo),
         theme,
     );
 
     primary = primary.separator();
 
     if active_worklist_id.is_some() {
-        let s_rem = state.clone();
         let ids_rem = target_ids.clone();
         let rem_label = if target_ids.len() > 1 {
             format!(
@@ -444,59 +419,61 @@ pub(super) fn render_row_context_menu(
             t(locale, "library.contextMenu.removeFromWorklist").to_owned()
         };
         primary = primary.item(
-            MonoPopupMenuItem::new("ctx-row-remove-worklist", rem_label, theme)
-                .icon(IconName::Trash)
-                .destructive(true)
-                .on_click(move |_, _, cx| {
-                    s_rem.update(cx, |s, cx| {
-                        s.remove_tracks_from_active_worklist(ids_rem.clone(), cx);
-                    });
-                }),
+            action_item(
+                "ctx-row-remove-worklist",
+                rem_label,
+                IconName::Trash,
+                false,
+                Box::new(move |s, cx| s.remove_tracks_from_active_worklist(ids_rem.clone(), cx)),
+            )
+            .destructive(true),
         );
     }
 
-    let s_undo_edit = state;
-    primary = primary.item(
-        MonoPopupMenuItem::new("ctx-undo-edit", copy.undo_tag_edit, theme)
-            .icon(IconName::Undo2)
-            .disabled(!undo_edit_enabled)
-            .on_click(move |_, _, cx| {
-                s_undo_edit.update(cx, LibraryState::undo_last_edit_batch);
-            }),
-    );
+    primary = primary.item(action_item(
+        "ctx-undo-edit",
+        copy.undo_tag_edit.to_owned(),
+        IconName::Undo2,
+        !undo_edit_enabled,
+        Box::new(LibraryState::undo_last_edit_batch),
+    ));
 
     Some(primary.into_any_element())
 }
 
-#[expect(clippy::too_many_arguments, reason = "shared undo/redo menu rows")]
 fn append_playlist_undo_redo(
     mut menu: MonoMenu,
     state: &gpui_kit::Entity<LibraryState>,
-    can_undo: bool,
-    can_redo: bool,
-    undo_id: &'static str,
-    redo_id: &'static str,
-    undo_label: &'static str,
-    redo_label: &'static str,
+    (can_undo, undo_id, undo_label): (bool, &'static str, &'static str),
+    (can_redo, redo_id, redo_label): (bool, &'static str, &'static str),
     theme: rv_ui_kit::theme::MonoTheme,
 ) -> MonoMenu {
     if can_undo || can_redo {
         menu = menu.separator();
-        if can_undo {
-            let s_undo = state.clone();
-            menu = menu.item(
-                MonoPopupMenuItem::new(undo_id, undo_label, theme)
-                    .icon(IconName::Undo2)
-                    .on_click(move |_, _, cx| s_undo.update(cx, LibraryState::undo_playlist)),
-            );
-        }
-        if can_redo {
-            let s_redo = state.clone();
-            menu = menu.item(
-                MonoPopupMenuItem::new(redo_id, redo_label, theme)
-                    .icon(IconName::Redo2)
-                    .on_click(move |_, _, cx| s_redo.update(cx, LibraryState::redo_playlist)),
-            );
+        for (enabled, id, label, icon, action) in [
+            (
+                can_undo,
+                undo_id,
+                undo_label,
+                IconName::Undo2,
+                LibraryState::undo_playlist as fn(&mut LibraryState, &mut Context<LibraryState>),
+            ),
+            (
+                can_redo,
+                redo_id,
+                redo_label,
+                IconName::Redo2,
+                LibraryState::redo_playlist as fn(&mut LibraryState, &mut Context<LibraryState>),
+            ),
+        ] {
+            if enabled {
+                let s = state.clone();
+                menu = menu.item(
+                    MonoPopupMenuItem::new(id, label, theme)
+                        .icon(icon)
+                        .on_click(move |_, _, cx| s.update(cx, action)),
+                );
+            }
         }
     }
     menu
@@ -573,12 +550,8 @@ pub(super) fn render_canvas_context_menu(
     surface = append_playlist_undo_redo(
         surface,
         &state,
-        can_undo_pl,
-        can_redo_pl,
-        "ctx-canvas-undo-playlist",
-        "ctx-canvas-redo-playlist",
-        copy.undo,
-        copy.redo,
+        (can_undo_pl, "ctx-canvas-undo-playlist", copy.undo),
+        (can_redo_pl, "ctx-canvas-redo-playlist", copy.redo),
         theme,
     );
 

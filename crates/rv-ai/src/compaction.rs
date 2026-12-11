@@ -1296,8 +1296,9 @@ fn collect_head_preservation_for_msg(
                             *user_intent = Some(truncate_chars(&text.text, 400));
                             touched = true;
                         }
-                        if text.text.contains("<skill_content")
-                            || text.text.contains("<skill_resource")
+                        if text.text.contains("<skill_")
+                            && (text.text.contains("<skill_content")
+                                || text.text.contains("<skill_resource"))
                         {
                             collect_skill_blocks_from_text(&text.text, skills_map);
                             touched = true;
@@ -1305,8 +1306,9 @@ fn collect_head_preservation_for_msg(
                     }
                     UserContent::ToolResult(result) => {
                         let rendered = tool_result_text_cow(&result.content);
-                        if rendered.contains("<skill_content")
-                            || rendered.contains("<skill_resource")
+                        if rendered.contains("<skill_")
+                            && (rendered.contains("<skill_content")
+                                || rendered.contains("<skill_resource"))
                         {
                             collect_skill_blocks_from_text(rendered.as_ref(), skills_map);
                             touched = true;
@@ -2192,6 +2194,7 @@ fn evict_rig(
     let mut head_undone = BTreeSet::<i64>::new();
     let mut head_user_intent = None;
     let mut prev_tail_has_user = true;
+    let mut candidate_dirty = true;
     let mut cached_has_critical = false;
     let mut cached_candidate: Option<Arc<Message>> = None;
     let mut cached_candidate_cost = 0_i64;
@@ -2203,7 +2206,6 @@ fn evict_rig(
             .unwrap_or(history.len());
         dropped_cost += msg_costs[prev_start..start].iter().sum::<i64>();
 
-        let mut need_rebuild = drop == 1;
         for msg in &history[prev_start..start] {
             if collect_head_preservation_for_msg(
                 msg.as_ref(),
@@ -2213,10 +2215,10 @@ fn evict_rig(
                 &mut head_undone,
                 &mut head_user_intent,
             ) {
-                need_rebuild = true;
+                candidate_dirty = true;
             }
         }
-        if !need_rebuild
+        if !candidate_dirty
             && head_skills.keys().any(|k| {
                 tail_index
                     .last_skill_idx
@@ -2224,7 +2226,7 @@ fn evict_rig(
                     .is_some_and(|&idx| idx >= prev_start && idx < start)
             })
         {
-            need_rebuild = true;
+            candidate_dirty = true;
         }
         prev_start = start;
 
@@ -2235,11 +2237,18 @@ fn evict_rig(
                 .last_user_text_idx
                 .is_some_and(|idx| idx >= start);
         if tail_has_user != prev_tail_has_user {
-            need_rebuild = true;
+            candidate_dirty = true;
             prev_tail_has_user = tail_has_user;
         }
 
-        if need_rebuild {
+        // `cached_candidate_cost >= 0`, so `remaining_total > budget` can never satisfy the budget
+        // check on a non-final drop; defer formatting/tokenizing the preservation message until needed.
+        if remaining_total > budget && drop < max_drop {
+            continue;
+        }
+
+        if candidate_dirty {
+            candidate_dirty = false;
             let undo_batches: Vec<(i64, String)> = head_batches
                 .iter()
                 .filter(|(id, _)| !tail_index.all_undone.contains(id))

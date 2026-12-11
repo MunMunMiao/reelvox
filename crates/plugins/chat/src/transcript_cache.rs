@@ -64,7 +64,6 @@ pub(crate) enum CachedMessage {
     },
     Assistant {
         id: String,
-        parts: Arc<[MessagePart]>,
         segments: Arc<[CachedSegment]>,
         plain_text: SharedString,
         streaming: bool,
@@ -438,7 +437,7 @@ fn build_cached_message(
             let plain_text = SharedString::from(plain_assistant_text(&parts));
             let raw = ChatMessage::Assistant {
                 id: id.clone(),
-                parts: parts.clone(),
+                parts,
                 streaming,
                 usage,
                 latency_ms,
@@ -446,7 +445,6 @@ fn build_cached_message(
             };
             Arc::new(CachedMessage::Assistant {
                 id,
-                parts: Arc::from(parts),
                 segments: Arc::from(segments),
                 plain_text,
                 streaming,

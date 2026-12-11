@@ -303,13 +303,7 @@ pub struct SettingsPageChrome {
     pub modal: Option<AnyElement>,
 }
 
-impl std::fmt::Debug for SettingsPageChrome {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("SettingsPageChrome")
-            .finish_non_exhaustive()
-    }
-}
+rv_core::impl_debug_non_exhaustive!(SettingsPageChrome);
 
 /// The dialog interactions a page can implement in addition to rendering its body.
 pub trait SettingsPageView: Render + Sized {
@@ -365,13 +359,7 @@ pub struct SettingsPage {
     _body_updates: Subscription,
 }
 
-impl std::fmt::Debug for SettingsPage {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("SettingsPage")
-            .finish_non_exhaustive()
-    }
-}
+rv_core::impl_debug_non_exhaustive!(SettingsPage);
 
 impl SettingsPage {
     pub fn new<V: SettingsPageView>(

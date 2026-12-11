@@ -173,14 +173,6 @@ impl LibrarySession {
             .await
     }
 
-    /// Blocking selection summary wrapper.
-    pub fn selection_summary_blocking(
-        &self,
-        track_ids: &[i64],
-    ) -> Result<SelectionSummary, RpcErrorPayload> {
-        self.upgrade_app()?.selection_summary(track_ids)
-    }
-
     /// Atomically pastes tracks in SQLite and returns the committed `write_revision` for echo drain.
     pub async fn paste_tracks(
         &self,

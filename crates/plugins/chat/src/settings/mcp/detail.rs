@@ -279,13 +279,7 @@ pub(super) fn server_detail(
         .flex_col()
         .gap_3()
         .overflow_y_scroll()
-        .child(
-            div()
-                .text_size(metrics::FONT_SIZE_2XL)
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.fg)
-                .child(server.name.clone()),
-        )
+        .child(detail_heading(server.name.clone(), theme))
         .children(blocks)
         .test_support()
         .into_any_element()
@@ -303,22 +297,6 @@ fn action_button(
         .build(theme, cx)
         .disabled(disabled)
         .on_click(on_click)
-}
-
-fn info_line(
-    label: impl Into<SharedString>,
-    value: impl Into<SharedString>,
-    theme: &MonoTheme,
-    cx: &App,
-) -> impl IntoElement {
-    let label = label.into();
-    let value = value.into();
-    div()
-        .flex_row_dir(cx)
-        .gap_2()
-        .text_size(metrics::FONT_SIZE_SM)
-        .child(div().text_color(theme.fg_2).child(label))
-        .child(div().text_color(theme.fg).child(value))
 }
 
 fn begin_edit(view: &mut McpPage, id: i64, window: &mut Window, cx: &mut Context<McpPage>) {
@@ -346,13 +324,15 @@ fn begin_edit(view: &mut McpPage, id: i64, window: &mut Window, cx: &mut Context
             window,
             cx,
         );
-        for input in [
-            &view.mcp.edit_token,
-            &view.mcp.edit_client_secret,
-            &view.mcp.header_value,
-        ] {
-            clear_masked_input(input, window, cx);
-        }
+        clear_masked_inputs(
+            [
+                &view.mcp.edit_token,
+                &view.mcp.edit_client_secret,
+                &view.mcp.header_value,
+            ],
+            window,
+            cx,
+        );
     }
     cx.notify();
 }

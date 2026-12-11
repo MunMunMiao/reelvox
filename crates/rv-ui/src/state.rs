@@ -38,7 +38,7 @@ pub(crate) use modal_stack::SEARCH_DEBOUNCE;
 use models::ImportRetry;
 pub use models::{
     CommandCenterMode, ImageViewerModel, ImportDialogMode, ImportDialogModel, QuitGuardUi,
-    SettingsTab, ShellRoute, Toast, ToolWindowRecord, TrackSelectMode, WorklistDraftRequest,
+    SettingsTab, ShellRoute, Toast, ToolWindowRecord, TrackSelectMode,
 };
 pub(crate) use rv_core::{I64Map, I64Set, i64_map_with_capacity, i64_set_with_capacity};
 pub use selection_slice::TrackSelectionSlice;
@@ -59,8 +59,7 @@ use crate::plugins::{HostSnapshotSlice, PluginRegistry, WorkbenchHost, builtin_m
 use futures::StreamExt;
 use gpui_kit::base::ToastManager;
 use gpui_kit::{
-    AnyWindowHandle, AppContext, Context, Entity, Pixels, Point, RenderImage, SharedString, Task,
-    WeakEntity,
+    AnyWindowHandle, AppContext, Context, Entity, RenderImage, SharedString, Task, WeakEntity,
 };
 use rv_app::{AppService, PlaybackUiSnapshot, TranscodeJobRecord};
 use rv_core::{
@@ -198,18 +197,12 @@ pub struct WorkbenchState {
     canvas_layout: Entity<CanvasLayoutSlice>,
     pub(crate) tab_runtime: TabRuntime,
     shared_viewport: SharedViewport,
-    worklist_actions_for: Option<i64>,
-    worklist_actions_at: Option<Point<Pixels>>,
-    worklist_actions_empty: bool,
     close_latch: bool,
     plugin_services: Rc<WorkbenchHost>,
-    worklist_draft: Option<WorklistDraftRequest>,
-    draft_revision: u64,
     last_edit_batch_id: Option<i64>,
     viewport: (f64, f64),
     native_dialogs: bool,
     text_editing: u32,
-    clear_confirm_worklist_id: Option<i64>,
     /// `(deleted, fallback)` while the active worklist is being deleted: the worklist to show
     /// once it is gone, even if its change is drained before the delete completes.
     delete_fallback: Option<(i64, i64)>,
@@ -468,18 +461,12 @@ impl WorkbenchState {
             canvas_layout,
             tab_runtime: TabRuntime::default(),
             shared_viewport,
-            worklist_actions_for: None,
-            worklist_actions_at: None,
-            worklist_actions_empty: false,
             close_latch: false,
             plugin_services,
-            worklist_draft: None,
-            draft_revision: 0,
             last_edit_batch_id: None,
             viewport: (1280.0, 820.0),
             native_dialogs: false,
             text_editing: 0,
-            clear_confirm_worklist_id: None,
             delete_fallback: None,
             applied_appearance: None,
             applied_menu: None,

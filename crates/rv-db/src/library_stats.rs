@@ -12,7 +12,7 @@ use crate::schema::{DbResult, recently_added_cutoff_minute_iso};
 use rusqlite::Connection;
 use rv_core::{
     AlbumGroup, ArtistGroup, InvocationMetricsRegistry, ListField, MissingCounts, Overview,
-    ValueCount, ViewCounts,
+    SelectionSummary, ValueCount, ViewCounts,
 };
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// Worklists whose stats stay cached; the active worklist and the library are the common keys.
 const CACHE_ENTRIES: usize = 16;
 const FIELD_VALUES_CACHE_ENTRIES: usize = 32;
+const SELECTION_SUMMARY_CACHE_ENTRIES: usize = 32;
 
 macro_rules! stats_select_sql {
     () => {
@@ -131,7 +132,22 @@ impl<K: PartialEq, V: Clone, const CAP: usize> RevLru<K, V, CAP> {
             last_used: tick,
         });
     }
+    fn get_or_compute(
+        &self,
+        key: K,
+        revision: u64,
+        compute: impl FnOnce() -> DbResult<V>,
+    ) -> DbResult<V> {
+        if let Some(hit) = self.get(&key, revision) {
+            return Ok(hit);
+        }
+        let value = compute()?;
+        self.put(key, revision, value.clone());
+        Ok(value)
+    }
 }
+
+pub(crate) type SelectionSummaryCacheKey = (Option<i64>, usize, [u8; 32]);
 
 /// Recently computed revision-keyed read snapshots, shared by every clone of a [`LibraryDatabase`].
 #[derive(Default)]
@@ -140,6 +156,8 @@ pub(crate) struct StatsCache {
     albums: RevLru<Option<i64>, Vec<AlbumGroup>, CACHE_ENTRIES>,
     artists: RevLru<Option<i64>, Vec<ArtistGroup>, CACHE_ENTRIES>,
     field_values: RevLru<(ListField, Option<i64>), Vec<ValueCount>, FIELD_VALUES_CACHE_ENTRIES>,
+    selection_summaries:
+        RevLru<SelectionSummaryCacheKey, SelectionSummary, SELECTION_SUMMARY_CACHE_ENTRIES>,
     total_counts: RevLru<Option<i64>, i64, CACHE_ENTRIES>,
     misses: AtomicU64,
 }
@@ -156,12 +174,7 @@ impl StatsCache {
         worklist_id: Option<i64>,
         compute: impl FnOnce() -> DbResult<Vec<AlbumGroup>>,
     ) -> DbResult<Vec<AlbumGroup>> {
-        if let Some(hit) = self.albums.get(&worklist_id, revision) {
-            return Ok(hit);
-        }
-        let value = compute()?;
-        self.albums.put(worklist_id, revision, value.clone());
-        Ok(value)
+        self.albums.get_or_compute(worklist_id, revision, compute)
     }
 
     pub(crate) fn get_or_compute_artists(
@@ -170,12 +183,7 @@ impl StatsCache {
         worklist_id: Option<i64>,
         compute: impl FnOnce() -> DbResult<Vec<ArtistGroup>>,
     ) -> DbResult<Vec<ArtistGroup>> {
-        if let Some(hit) = self.artists.get(&worklist_id, revision) {
-            return Ok(hit);
-        }
-        let value = compute()?;
-        self.artists.put(worklist_id, revision, value.clone());
-        Ok(value)
+        self.artists.get_or_compute(worklist_id, revision, compute)
     }
 
     pub(crate) fn get_or_compute_field_values(
@@ -185,13 +193,18 @@ impl StatsCache {
         worklist_id: Option<i64>,
         compute: impl FnOnce() -> DbResult<Vec<ValueCount>>,
     ) -> DbResult<Vec<ValueCount>> {
-        let key = (field, worklist_id);
-        if let Some(hit) = self.field_values.get(&key, revision) {
-            return Ok(hit);
-        }
-        let value = compute()?;
-        self.field_values.put(key, revision, value.clone());
-        Ok(value)
+        self.field_values
+            .get_or_compute((field, worklist_id), revision, compute)
+    }
+
+    pub(crate) fn get_or_compute_selection_summary(
+        &self,
+        revision: u64,
+        key: SelectionSummaryCacheKey,
+        compute: impl FnOnce() -> DbResult<SelectionSummary>,
+    ) -> DbResult<SelectionSummary> {
+        self.selection_summaries
+            .get_or_compute(key, revision, compute)
     }
 
     pub(crate) fn get_total_count(&self, revision: u64, worklist_id: Option<i64>) -> Option<i64> {

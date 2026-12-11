@@ -491,41 +491,45 @@ fn rasterize_lane_range(
         return;
     }
     let (col_offsets, all_some) = build_col_offsets(col_slice, freq_bins);
-    let mut fill_row = |f: &mut dyn FnMut(usize, &mut [[u8; 4]])| {
-        rasterize_rows_dedup(buf, stride, byte_x0, byte_x1, bin_for_y, floor_px, f);
-    };
+    macro_rules! run_rows {
+        ($pixel:expr) => {
+            rasterize_rows_dedup(
+                buf,
+                stride,
+                byte_x0,
+                byte_x1,
+                bin_for_y,
+                floor_px,
+                |bin, dst_px| {
+                    map_col_offsets(&col_offsets, all_some, dst_px, floor_px, |base| {
+                        ($pixel)(base, bin)
+                    });
+                },
+            )
+        };
+    }
     match source {
         LaneSource::None => unreachable!(),
         LaneSource::ConstantFloorDb => {
             let db_floor_px = lut[0];
-            fill_row(&mut |_, dst_px| {
-                map_col_offsets(&col_offsets, all_some, dst_px, floor_px, |_| db_floor_px);
-            });
+            run_rows!(|_, _| db_floor_px);
         }
         LaneSource::Single(grid) => {
-            fill_row(&mut |bin, dst_px| {
-                map_col_offsets(&col_offsets, all_some, dst_px, floor_px, |base| {
-                    lut[db_lut_index(grid[base + bin])]
-                });
-            });
+            run_rows!(|base, bin| lut[db_lut_index(grid[base + bin])]);
         }
         LaneSource::Combined(grids) if grids.len() == 2 => {
             let (g0, g1, delta_lut) =
                 (grids[0].as_slice(), grids[1].as_slice(), stereo_delta_lut());
-            fill_row(&mut |bin, dst_px| {
-                map_col_offsets(&col_offsets, all_some, dst_px, floor_px, |base| {
-                    let off = base + bin;
-                    lut[(stereo_combined_centi(g0[off], g1[off], delta_lut) - DB_MIN_I16) as usize]
-                });
+            run_rows!(|base, bin| {
+                let off = base + bin;
+                lut[(stereo_combined_centi(g0[off], g1[off], delta_lut) - DB_MIN_I16) as usize]
             });
         }
         LaneSource::Combined(grids) => {
             let (power_lut, inv_n) = (linear_power_lut(), 1.0f32 / grids.len() as f32);
-            fill_row(&mut |bin, dst_px| {
-                map_col_offsets(&col_offsets, all_some, dst_px, floor_px, |base| {
-                    let db_centi = multi_channel_centi(grids, base + bin, power_lut, inv_n);
-                    lut[(db_centi.clamp(DB_MIN_I16, 0) - DB_MIN_I16) as usize]
-                });
+            run_rows!(|base, bin| {
+                let db_centi = multi_channel_centi(grids, base + bin, power_lut, inv_n);
+                lut[(db_centi.clamp(DB_MIN_I16, 0) - DB_MIN_I16) as usize]
             });
         }
     }
@@ -541,6 +545,7 @@ fn rasterize_lane_pixels(source: LaneSource<'_>, grid_map: &RasterGrid<'_>) -> R
 fn fill_row_clamped_centi(
     source: &LaneSource<'_>,
     col_offsets: &[usize],
+    all_some: bool,
     bin_opt: Option<usize>,
     floor_centi: i32,
     ceiling_centi: i32,
@@ -555,23 +560,23 @@ fn fill_row_clamped_centi(
         LaneSource::None => out.fill(floor_centi),
         LaneSource::ConstantFloorDb => {
             let clamped = DB_MIN_I16.clamp(floor_centi, ceiling_centi);
-            map_col_offsets(col_offsets, false, out, floor_centi, |_| clamped);
+            map_col_offsets(col_offsets, all_some, out, floor_centi, |_| clamped);
         }
         LaneSource::Single(grid) => {
-            map_col_offsets(col_offsets, false, out, floor_centi, |base| {
+            map_col_offsets(col_offsets, all_some, out, floor_centi, |base| {
                 i32::from(grid[base + bin]).clamp(floor_centi, ceiling_centi)
             });
         }
         LaneSource::Combined(grids) if grids.len() == 2 => {
             let (g0, g1) = (grids[0].as_slice(), grids[1].as_slice());
-            map_col_offsets(col_offsets, false, out, floor_centi, |base| {
+            map_col_offsets(col_offsets, all_some, out, floor_centi, |base| {
                 let off = base + bin;
                 stereo_combined_centi(g0[off], g1[off], delta_lut).clamp(floor_centi, ceiling_centi)
             });
         }
         LaneSource::Combined(grids) => {
             let (power_lut, inv_n) = (linear_power_lut(), 1.0f32 / grids.len() as f32);
-            map_col_offsets(col_offsets, false, out, floor_centi, |base| {
+            map_col_offsets(col_offsets, all_some, out, floor_centi, |base| {
                 multi_channel_centi(grids, base + bin, power_lut, inv_n)
                     .clamp(floor_centi, ceiling_centi)
             });
@@ -598,8 +603,8 @@ fn rasterize_diff_pixels(
     let src_b = lane_source(track_b, mode, 0);
     let bins_len_a = track_a.freq_bins();
     let bins_len_b = track_b.freq_bins();
-    let (col_offsets_a, _) = build_col_offsets(&cols_a, bins_len_a);
-    let (col_offsets_b, _) = build_col_offsets(&cols_b, bins_len_b);
+    let (col_offsets_a, all_some_a) = build_col_offsets(&cols_a, bins_len_a);
+    let (col_offsets_b, all_some_b) = build_col_offsets(&cols_b, bins_len_b);
     let floor_centi = params.config.floor_db.saturating_mul(100);
     let ceiling_centi = params
         .config
@@ -636,6 +641,7 @@ fn rasterize_diff_pixels(
             fill_row_clamped_centi(
                 &src_a,
                 &col_offsets_a,
+                all_some_a,
                 bin_a,
                 floor_centi,
                 ceiling_centi,
@@ -648,6 +654,7 @@ fn rasterize_diff_pixels(
             fill_row_clamped_centi(
                 &src_b,
                 &col_offsets_b,
+                all_some_b,
                 bin_b,
                 floor_centi,
                 ceiling_centi,
@@ -792,6 +799,15 @@ pub(crate) fn update_track_textures_incremental(
         floor_px,
     };
     let expected_len = (width as usize) * (height as usize) * 4;
+    if params.expected_track_duration_sec.is_none() {
+        lane_buffers.clear();
+        return (0..lanes)
+            .map(|lane| {
+                let image = rasterize_lane_pixels(lane_source(data, mode, lane), &grid_map);
+                Arc::new(RenderImage::new([image::Frame::new(image)]))
+            })
+            .collect();
+    }
     lane_buffers.truncate(lanes);
 
     (0..lanes)

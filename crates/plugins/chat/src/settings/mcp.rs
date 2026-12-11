@@ -5,7 +5,6 @@ use rv_ui_kit::theme::metrics;
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
-use gpui_kit::FontWeight;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{LogicalStyledExt as _, SelectableText, TestSupportExt, TestTextExt};
 use gpui_kit::component::Disableable;
@@ -49,7 +48,8 @@ use super::mcp_helpers::{
     state_badge_variant, state_label, validate_mcp_url_input,
 };
 use crate::settings::{
-    clear_masked_input, debug_non_exhaustive, err_banner, form_field, input_field, input_text,
+    clear_inputs, clear_masked_input, clear_masked_inputs, debug_non_exhaustive, detail_heading,
+    err_banner, form_action_row, form_field, info_line, input_field, input_text, list_pane_shell,
     master_detail_workbench, set_input_text, sync_input_placeholders,
 };
 use rv_plugin_api::settings::{
@@ -337,21 +337,25 @@ pub(super) fn open_add(view: &mut McpPage, window: &mut Window, cx: &mut Context
     view.mcp.auth = McpAuthKind::None;
     view.mcp.allow_insecure = false;
     view.mcp.headers.clear();
-    for input in [
-        &view.mcp.add_name,
-        &view.mcp.add_url,
-        &view.mcp.header_name,
-        &view.mcp.client_id,
-    ] {
-        set_input_text(input, "", window, cx);
-    }
-    for input in [
-        &view.mcp.add_token,
-        &view.mcp.header_value,
-        &view.mcp.client_secret,
-    ] {
-        clear_masked_input(input, window, cx);
-    }
+    clear_inputs(
+        [
+            &view.mcp.add_name,
+            &view.mcp.add_url,
+            &view.mcp.header_name,
+            &view.mcp.client_id,
+        ],
+        window,
+        cx,
+    );
+    clear_masked_inputs(
+        [
+            &view.mcp.add_token,
+            &view.mcp.header_value,
+            &view.mcp.client_secret,
+        ],
+        window,
+        cx,
+    );
 }
 
 pub(super) fn open_import(view: &mut McpPage, window: &mut Window, cx: &mut Context<McpPage>) {
@@ -495,7 +499,7 @@ fn detail_pane(
     let adding = view.mcp.adding;
     let selected = view.mcp.selected;
     if adding {
-        return add_form(view, theme, text, state, cx);
+        return server_form(view, None, theme, text, state, cx);
     }
     let Some(server) =
         selected.and_then(|id| servers.iter().find(|server| server.id == id).cloned())
@@ -855,63 +859,46 @@ pub(super) fn server_form(
             ))
         })
         .children(error.map(|error| err_banner("mcp-add-error", error, theme)))
-        .child(
-            div()
-                .flex_row_dir(cx)
-                .gap_2()
-                .child(
-                    MonoButton::new(
-                        ids.save,
-                        text(if view.mcp.saving {
-                            "mcp.form.saving"
-                        } else {
-                            "mcp.form.save"
-                        }),
-                    )
-                    .variant(MonoButtonVariant::Primary)
-                    .build(theme, cx)
-                    .disabled(save_disabled)
-                    .on_click(cx.listener(move |this, _event, window, cx| match edit_id {
-                        Some(id) => save_edit(this, &state, id, window, cx),
-                        None => save_server(this, &state, window, cx),
-                    })),
-                )
-                .child(
-                    MonoButton::new(ids.cancel, text("mcp.cancel"))
-                        .variant(MonoButtonVariant::Ghost)
-                        .build(theme, cx)
-                        .on_click(cx.listener(move |this, _event, window, cx| {
-                            this.mcp.clear_form_errors();
-                            if editing {
-                                this.mcp.editing = false;
-                                this.mcp.headers.clear();
-                                set_input_text(&this.mcp.header_name, "", window, cx);
-                                for input in [
-                                    &this.mcp.edit_token,
-                                    &this.mcp.edit_client_secret,
-                                    &this.mcp.header_value,
-                                ] {
-                                    clear_masked_input(input, window, cx);
-                                }
-                            } else {
-                                this.mcp.adding = false;
-                            }
-                            cx.notify();
-                        })),
-                ),
-        )
+        .child(form_action_row(
+            (
+                ids.save,
+                text(if view.mcp.saving {
+                    "mcp.form.saving"
+                } else {
+                    "mcp.form.save"
+                }),
+                save_disabled,
+            ),
+            (ids.cancel, text("mcp.cancel")),
+            theme,
+            cx,
+            cx.listener(move |this, _event, window, cx| match edit_id {
+                Some(id) => save_edit(this, &state, id, window, cx),
+                None => save_server(this, &state, window, cx),
+            }),
+            cx.listener(move |this, _event, window, cx| {
+                this.mcp.clear_form_errors();
+                if editing {
+                    this.mcp.editing = false;
+                    this.mcp.headers.clear();
+                    set_input_text(&this.mcp.header_name, "", window, cx);
+                    clear_masked_inputs(
+                        [
+                            &this.mcp.edit_token,
+                            &this.mcp.edit_client_secret,
+                            &this.mcp.header_value,
+                        ],
+                        window,
+                        cx,
+                    );
+                } else {
+                    this.mcp.adding = false;
+                }
+                cx.notify();
+            }),
+        ))
         .test_support()
         .into_any_element()
-}
-
-fn add_form(
-    view: &mut McpPage,
-    theme: &MonoTheme,
-    text: &impl Fn(&str) -> String,
-    state: &PluginHost,
-    cx: &mut Context<McpPage>,
-) -> AnyElement {
-    server_form(view, None, theme, text, state, cx)
 }
 
 pub(super) fn validate_add_url(view: &mut McpPage, cx: &Context<McpPage>) {

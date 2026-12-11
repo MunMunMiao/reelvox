@@ -382,13 +382,7 @@ impl AppMediaOps {
     }
 }
 
-impl std::fmt::Debug for AppMediaOps {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("AppMediaOps")
-            .finish_non_exhaustive()
-    }
-}
+rv_core::impl_debug_non_exhaustive!(AppMediaOps);
 
 impl LibraryToolMediaOps for AppMediaOps {
     fn apply_track_edits<'a>(

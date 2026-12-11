@@ -91,6 +91,14 @@ impl BatchView {
                 .iter()
                 .filter(|item| !item.diffs.is_empty() || item.cover_changed)
                 .count();
+            let summary = self.host.t_args(
+                "properties.batch.previewSummary",
+                &[
+                    ("changed", &changed.to_string()),
+                    ("total", &preview.items.len().to_string()),
+                ],
+                cx,
+            );
             column = column.child(
                 div()
                     .id(SharedString::from(format!(
@@ -98,22 +106,8 @@ impl BatchView {
                     )))
                     .test_support()
                     .font_features(tabular_font_features())
-                    .aria_label(SharedString::from(self.host.t_args(
-                        "properties.batch.previewSummary",
-                        &[
-                            ("changed", &changed.to_string()),
-                            ("total", &preview.items.len().to_string()),
-                        ],
-                        cx,
-                    )))
-                    .child(self.host.t_args(
-                        "properties.batch.previewSummary",
-                        &[
-                            ("changed", &changed.to_string()),
-                            ("total", &preview.items.len().to_string()),
-                        ],
-                        cx,
-                    )),
+                    .aria_label(SharedString::from(summary.clone()))
+                    .child(summary),
             );
             if !preview.warnings.is_empty() {
                 column = column.child(StatusBadge::new(

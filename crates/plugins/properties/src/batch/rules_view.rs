@@ -38,8 +38,6 @@ impl BatchView {
                         format!("multi-add-{id}-{tab_id}"),
                         self.host.t(label, cx),
                         rule.enabled,
-                        theme,
-                        cx,
                         move |this, cx| {
                             let rule = &mut this.draft.rules[uid as usize - 1];
                             rule.enabled = !rule.enabled;
@@ -61,6 +59,8 @@ impl BatchView {
         cx: &mut Context<Self>,
     ) -> gpui_kit::AnyElement {
         let uid = rule.uid;
+        let pane = cx.entity();
+        let t = |key: &str| self.host.t(key, cx);
         match &rule.draft {
             RuleDraft::Auto {
                 start,
@@ -73,42 +73,50 @@ impl BatchView {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(self.host.t("properties.batch.rule.autoNumber", cx))
+                    .child(t("properties.batch.rule.autoNumber"))
                     .child(self.rule_field(
                         uid,
                         "start",
-                        &self.host.t("properties.batch.rule.autoNumberStart", cx),
+                        &t("properties.batch.rule.autoNumberStart"),
                         theme,
                     ))
                     .child(self.rule_field(
                         uid,
                         "pad",
-                        &self.host.t("properties.batch.rule.autoNumberPad", cx),
+                        &t("properties.batch.rule.autoNumberPad"),
                         theme,
                     ))
                     .child(toggle_line(
-                        &cx.entity(),
+                        &pane,
                         format!("multi-auto-total-{tab_id}-{uid}"),
-                        self.host.t("properties.batch.rule.autoNumberTotal", cx),
+                        t("properties.batch.rule.autoNumberTotal"),
                         *write_total,
-                        theme,
-                        cx,
-                        move |this, cx| this.toggle_auto(uid, true, cx),
+                        move |this, cx| {
+                            this.edit_rule(uid, cx, |draft| {
+                                if let RuleDraft::Auto { write_total, .. } = draft {
+                                    *write_total = !*write_total;
+                                }
+                            });
+                        },
                     ))
                     .child(toggle_line(
-                        &cx.entity(),
+                        &pane,
                         format!("multi-auto-disc-{tab_id}-{uid}"),
-                        self.host.t("properties.batch.rule.autoNumberResetDisc", cx),
+                        t("properties.batch.rule.autoNumberResetDisc"),
                         *reset_per_disc,
-                        theme,
-                        cx,
-                        move |this, cx| this.toggle_auto(uid, false, cx),
+                        move |this, cx| {
+                            this.edit_rule(uid, cx, |draft| {
+                                if let RuleDraft::Auto { reset_per_disc, .. } = draft {
+                                    *reset_per_disc = !*reset_per_disc;
+                                }
+                            });
+                        },
                     ))
                     .when(!valid, |this| {
                         this.child(AlertBanner::new(
                             SharedString::from(format!("multi-auto-error-{tab_id}-{uid}")),
                             AlertTone::Err,
-                            self.host.t("properties.batch.rule.autoNumberInvalid", cx),
+                            t("properties.batch.rule.autoNumberInvalid"),
                             "",
                             theme,
                         ))
@@ -124,37 +132,45 @@ impl BatchView {
                 .flex()
                 .flex_col()
                 .gap_1()
-                .child(self.host.t("properties.batch.rule.findReplace", cx))
-                .child(self.field_toggles(uid, fields, "find", theme, cx))
+                .child(t("properties.batch.rule.findReplace"))
+                .child(self.field_toggles(&pane, uid, fields, "find", cx))
                 .child(self.rule_field(
                     uid,
                     "pattern",
-                    &self.host.t("properties.batch.rule.findPattern", cx),
+                    &t("properties.batch.rule.findPattern"),
                     theme,
                 ))
                 .child(self.rule_field(
                     uid,
                     "replacement",
-                    &self.host.t("properties.batch.rule.replaceWith", cx),
+                    &t("properties.batch.rule.replaceWith"),
                     theme,
                 ))
                 .child(toggle_line(
-                    &cx.entity(),
+                    &pane,
                     format!("multi-find-regex-{tab_id}-{uid}"),
-                    self.host.t("properties.batch.rule.regex", cx),
+                    t("properties.batch.rule.regex"),
                     *regex,
-                    theme,
-                    cx,
-                    move |this, cx| this.toggle_find(uid, true, cx),
+                    move |this, cx| {
+                        this.edit_rule(uid, cx, |draft| {
+                            if let RuleDraft::Find { regex, .. } = draft {
+                                *regex = !*regex;
+                            }
+                        });
+                    },
                 ))
                 .child(toggle_line(
-                    &cx.entity(),
+                    &pane,
                     format!("multi-find-case-{tab_id}-{uid}"),
-                    self.host.t("properties.batch.rule.caseSensitive", cx),
+                    t("properties.batch.rule.caseSensitive"),
                     *case_sensitive,
-                    theme,
-                    cx,
-                    move |this, cx| this.toggle_find(uid, false, cx),
+                    move |this, cx| {
+                        this.edit_rule(uid, cx, |draft| {
+                            if let RuleDraft::Find { case_sensitive, .. } = draft {
+                                *case_sensitive = !*case_sensitive;
+                            }
+                        });
+                    },
                 ))
                 .into_any_element(),
             RuleDraft::Clean {
@@ -166,54 +182,57 @@ impl BatchView {
                 .flex()
                 .flex_col()
                 .gap_1()
-                .child(self.host.t("properties.batch.rule.textClean", cx))
-                .child(self.field_toggles(uid, fields, "clean", theme, cx))
+                .child(t("properties.batch.rule.textClean"))
+                .child(self.field_toggles(&pane, uid, fields, "clean", cx))
                 .child(toggle_line(
-                    &cx.entity(),
+                    &pane,
                     format!("multi-clean-trim-{tab_id}-{uid}"),
-                    self.host.t("properties.batch.rule.trimWhitespace", cx),
+                    t("properties.batch.rule.trimWhitespace"),
                     *trim && *collapse,
-                    theme,
-                    cx,
-                    move |this, cx| this.toggle_clean(uid, cx),
+                    move |this, cx| {
+                        this.edit_rule(uid, cx, |draft| {
+                            if let RuleDraft::Clean { trim, collapse, .. } = draft {
+                                *trim = !(*trim && *collapse);
+                                *collapse = *trim;
+                            }
+                        });
+                    },
                 ))
                 .child(self.case_modes(tab_id, uid, *case_mode, theme, cx))
                 .into_any_element(),
-            RuleDraft::Extract { .. } => {
-                let pane = cx.entity();
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(self.host.t("properties.batch.rule.filenameToTags", cx))
-                    .child(self.rule_field(
-                        uid,
-                        "pattern",
-                        &self.host.t("properties.batch.rule.template", cx),
-                        theme,
-                    ))
-                    .child(div().flex_row_dir(cx).gap_1().flex_wrap().children(
-                        FILENAME_TOKENS.iter().map(|token| {
-                            let pane = pane.clone();
-                            let token = (*token).to_owned();
-                            MonoButton::new(
-                                SharedString::from(format!(
-                                    "multi-token-{tab_id}-{uid}-{}",
-                                    token.trim_matches('%')
-                                )),
-                                token.clone(),
-                            )
-                            .variant(MonoButtonVariant::Ghost)
-                            .size(MonoButtonSize::Xs)
-                            .build(&theme, cx)
-                            .on_click(move |_e, _w, cx| {
-                                let token = token.clone();
-                                pane.update(cx, |this, cx| this.append_extract(uid, &token, cx));
-                            })
-                        }),
-                    ))
-                    .into_any_element()
-            }
+            RuleDraft::Extract { .. } => div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(t("properties.batch.rule.filenameToTags"))
+                .child(self.rule_field(uid, "pattern", &t("properties.batch.rule.template"), theme))
+                .child(div().flex_row_dir(cx).gap_1().flex_wrap().children(
+                    FILENAME_TOKENS.iter().map(|token| {
+                        let pane = pane.clone();
+                        let token = (*token).to_owned();
+                        MonoButton::new(
+                            SharedString::from(format!(
+                                "multi-token-{tab_id}-{uid}-{}",
+                                token.trim_matches('%')
+                            )),
+                            token.clone(),
+                        )
+                        .variant(MonoButtonVariant::Ghost)
+                        .size(MonoButtonSize::Xs)
+                        .build(&theme, cx)
+                        .on_click(move |_e, _w, cx| {
+                            let token = token.clone();
+                            pane.update(cx, |this, cx| {
+                                this.edit_rule(uid, cx, |draft| {
+                                    if let RuleDraft::Extract { pattern } = draft {
+                                        pattern.push_str(&token);
+                                    }
+                                });
+                            });
+                        })
+                    }),
+                ))
+                .into_any_element(),
         }
     }
 
@@ -250,13 +269,12 @@ impl BatchView {
 
     fn field_toggles(
         &self,
+        pane: &Entity<Self>,
         uid: u64,
         selected: &[String],
-        kind: &str,
-        _theme: rv_ui_kit::theme::MonoTheme,
-        cx: &mut Context<Self>,
+        kind: &'static str,
+        cx: &App,
     ) -> gpui_kit::AnyElement {
-        let pane = cx.entity();
         div()
             .flex_row_dir(cx)
             .gap_1()
@@ -265,24 +283,29 @@ impl BatchView {
                 BATCH_FIELDS
                     .iter()
                     .filter(|(field, _, _)| *field != "DATE")
-                    .map(|(field, _, label_key)| {
-                        let pane = pane.clone();
-                        let field_owned = (*field).to_owned();
-                        let kind_owned = kind.to_owned();
-                        let active = selected.iter().any(|item| item == field);
-                        let label = self.host.t(label_key, cx);
-                        MonoCheckbox::new(SharedString::from(format!("multi-{kind}-{uid}-{field}")))
-                            .xsmall()
-                            .checked(active)
-                            .accessibility_label(label.clone())
-                            .child(observed_text(label))
-                            .on_change(move |_, _w, cx| {
-                                let field_owned = field_owned.clone();
-                                let kind_owned = kind_owned.clone();
-                                pane.update(cx, |this, cx| {
-                                    this.toggle_target(uid, &kind_owned, &field_owned, cx)
+                    .map(|&(field, _, label_key)| {
+                        toggle_line(
+                            pane,
+                            format!("multi-{kind}-{uid}-{field}"),
+                            self.host.t(label_key, cx),
+                            selected.iter().any(|item| item == field),
+                            move |this, cx| {
+                                this.edit_rule(uid, cx, |draft| {
+                                    let fields = match draft {
+                                        RuleDraft::Find { fields, .. } if kind == "find" => fields,
+                                        RuleDraft::Clean { fields, .. } if kind == "clean" => {
+                                            fields
+                                        }
+                                        _ => return,
+                                    };
+                                    if let Some(i) = fields.iter().position(|item| item == field) {
+                                        fields.remove(i);
+                                    } else {
+                                        fields.push(field.to_owned());
+                                    }
                                 });
-                            })
+                            },
+                        )
                     }),
             )
             .into_any_element()
@@ -297,146 +320,45 @@ impl BatchView {
         cx: &mut Context<Self>,
     ) -> gpui_kit::AnyElement {
         let modes = [
-            (
-                CaseMode::None,
-                "none",
-                self.host.t("properties.batch.rule.caseKeep", cx),
-            ),
-            (
-                CaseMode::Title,
-                "title",
-                self.host.t("properties.batch.rule.caseTitle", cx),
-            ),
-            (
-                CaseMode::Upper,
-                "upper",
-                self.host.t("properties.batch.rule.caseUpper", cx),
-            ),
-            (
-                CaseMode::Lower,
-                "lower",
-                self.host.t("properties.batch.rule.caseLower", cx),
-            ),
+            (CaseMode::None, "none", "properties.batch.rule.caseKeep"),
+            (CaseMode::Title, "title", "properties.batch.rule.caseTitle"),
+            (CaseMode::Upper, "upper", "properties.batch.rule.caseUpper"),
+            (CaseMode::Lower, "lower", "properties.batch.rule.caseLower"),
         ];
         let pane = cx.entity();
         dock_segmented_tabs(
             format!("multi-case-{tab_id}-{uid}"),
             None,
-            modes.map(|(mode, id, label)| {
+            modes.map(|(mode, id, key)| {
                 (
                     format!("multi-case-{tab_id}-{uid}-{id}").into(),
-                    label,
+                    self.host.t(key, cx),
                     mode,
                 )
             }),
             current,
             theme,
-            move |mode, cx| pane.update(cx, |this, cx| this.set_case(uid, mode, cx)),
+            move |mode, cx| {
+                pane.update(cx, |this, cx| {
+                    this.edit_rule(uid, cx, |draft| {
+                        if let RuleDraft::Clean { case_mode, .. } = draft {
+                            *case_mode = mode;
+                        }
+                    });
+                });
+            },
         )
         .into_any_element()
     }
 
-    fn toggle_auto(&mut self, uid: u64, total: bool, cx: &mut Context<Self>) {
-        if let Some(rule) = self
-            .draft
-            .rules
-            .iter_mut()
-            .find(|rule| rule.enabled && rule.uid == uid)
-            && let RuleDraft::Auto {
-                write_total,
-                reset_per_disc,
-                ..
-            } = &mut rule.draft
-        {
-            if total {
-                *write_total = !*write_total;
-            } else {
-                *reset_per_disc = !*reset_per_disc;
-            }
-        }
-        self.note_edit(cx);
-    }
-
-    fn toggle_find(&mut self, uid: u64, regex: bool, cx: &mut Context<Self>) {
-        if let Some(rule) = self
-            .draft
-            .rules
-            .iter_mut()
-            .find(|rule| rule.enabled && rule.uid == uid)
-            && let RuleDraft::Find {
-                regex: flag,
-                case_sensitive,
-                ..
-            } = &mut rule.draft
-        {
-            if regex {
-                *flag = !*flag;
-            } else {
-                *case_sensitive = !*case_sensitive;
-            }
-        }
-        self.note_edit(cx);
-    }
-
-    fn toggle_clean(&mut self, uid: u64, cx: &mut Context<Self>) {
-        if let Some(rule) = self
-            .draft
-            .rules
-            .iter_mut()
-            .find(|rule| rule.enabled && rule.uid == uid)
-            && let RuleDraft::Clean { trim, collapse, .. } = &mut rule.draft
-        {
-            *trim = !(*trim && *collapse);
-            *collapse = *trim;
-        }
-        self.note_edit(cx);
-    }
-
-    fn set_case(&mut self, uid: u64, mode: CaseMode, cx: &mut Context<Self>) {
-        if let Some(rule) = self
-            .draft
-            .rules
-            .iter_mut()
-            .find(|rule| rule.enabled && rule.uid == uid)
-            && let RuleDraft::Clean { case_mode, .. } = &mut rule.draft
-        {
-            *case_mode = mode;
-        }
-        self.note_edit(cx);
-    }
-
-    fn toggle_target(&mut self, uid: u64, kind: &str, field: &str, cx: &mut Context<Self>) {
+    fn edit_rule(&mut self, uid: u64, cx: &mut Context<Self>, edit: impl FnOnce(&mut RuleDraft)) {
         if let Some(rule) = self
             .draft
             .rules
             .iter_mut()
             .find(|rule| rule.enabled && rule.uid == uid)
         {
-            let fields = match &mut rule.draft {
-                RuleDraft::Find { fields, .. } if kind == "find" => Some(fields),
-                RuleDraft::Clean { fields, .. } if kind == "clean" => Some(fields),
-                _ => None,
-            };
-            if let Some(fields) = fields {
-                if let Some(index) = fields.iter().position(|item| item == field) {
-                    fields.remove(index);
-                } else {
-                    fields.push(field.to_owned());
-                }
-            }
-        }
-        self.note_edit(cx);
-    }
-
-    fn append_extract(&mut self, uid: u64, token: &str, cx: &mut Context<Self>) {
-        if let Some(rule) = self
-            .draft
-            .rules
-            .iter_mut()
-            .find(|rule| rule.enabled && rule.uid == uid)
-            && let RuleDraft::Extract { pattern } = &mut rule.draft
-        {
-            pattern.push_str(token);
+            edit(&mut rule.draft);
         }
         self.note_edit(cx);
     }

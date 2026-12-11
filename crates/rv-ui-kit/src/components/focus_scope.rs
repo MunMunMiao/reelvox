@@ -1,18 +1,13 @@
 use gpui_kit::base::ObservedElement;
 use gpui_kit::prelude::*;
 use gpui_kit::{App, Div, FocusHandle, Keystroke, Stateful, WeakFocusHandle, Window};
-use std::fmt;
 
 #[derive(Clone)]
 pub struct FocusScope {
     pub root: FocusHandle,
 }
 
-impl fmt::Debug for FocusScope {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.debug_struct("FocusScope").finish_non_exhaustive()
-    }
-}
+rv_core::impl_debug_non_exhaustive!(FocusScope);
 
 impl FocusScope {
     pub fn new(cx: &App) -> Self {

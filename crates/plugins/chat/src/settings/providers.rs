@@ -1,11 +1,9 @@
 //! Providers workbench: list, presets, add form, and detail pane.
 
 use rv_ui_kit::components::MonoSwitch;
-use rv_ui_kit::components::{MonoInput, MonoInputSize};
 use rv_ui_kit::theme::metrics;
 use std::collections::{BTreeMap, HashMap};
 
-use gpui_kit::FontWeight;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{LogicalStyledExt as _, TestSupportExt, TestTextExt};
 use gpui_kit::component::Disableable;
@@ -48,7 +46,8 @@ use super::provider_helpers::{
     pick_api_dialect, reasoning_preview, supports_api_dialect, validate_base_url_input,
 };
 use crate::settings::{
-    clear_masked_input, debug_non_exhaustive, err_banner, input_field, input_text,
+    clear_inputs, clear_masked_input, clear_masked_inputs, debug_non_exhaustive, detail_heading,
+    err_banner, form_action_row, input_field, input_text, labeled_input, list_pane_shell,
     master_detail_workbench, set_input_text, sync_input_placeholders,
 };
 use rv_plugin_api::settings::{
@@ -276,17 +275,17 @@ pub(super) fn begin_add(
     view.providers.dialect = ApiDialect::ChatCompletions;
     view.providers.allow_insecure = false;
     view.providers.make_default = false;
-    for input in [
-        &view.providers.add_name,
-        &view.providers.add_url,
-        &view.providers.add_model,
-        &view.providers.model_filter,
-    ] {
-        set_input_text(input, "", window, cx);
-    }
-    for input in [&view.providers.add_key, &view.providers.key] {
-        clear_masked_input(input, window, cx);
-    }
+    clear_inputs(
+        [
+            &view.providers.add_name,
+            &view.providers.add_url,
+            &view.providers.add_model,
+            &view.providers.model_filter,
+        ],
+        window,
+        cx,
+    );
+    clear_masked_inputs([&view.providers.add_key, &view.providers.key], window, cx);
 }
 
 pub(super) fn apply_preset(
@@ -491,24 +490,16 @@ fn list_pane(
             .into_any_element(),
         );
     }
-    div()
-        .id("providers-list")
-        .min_w(px(0.))
-        .role(Role::Group)
-        .aria_label(text("providers.list.label"))
-        .when(narrow, |list| list.flex_1())
-        .when(!narrow, |list| {
-            list.w(LIST_PANE_W).flex_shrink_0().border_e(px(1.), cx)
-        })
-        .h_full()
-        .flex()
-        .flex_col()
-        .border_color(theme.border)
-        .overflow_y_scroll()
-        .track_scroll(&view.navigation.scroll)
-        .children(children)
-        .test_support()
-        .into_any_element()
+    list_pane_shell(
+        "providers-list",
+        text("providers.list.label"),
+        LIST_PANE_W,
+        narrow,
+        &view.navigation.scroll,
+        children,
+        theme,
+        cx,
+    )
 }
 
 fn provider_badges(
@@ -759,33 +750,20 @@ fn add_form(
                 .child(text("providers.form.description")),
         )
         .child(kind_chips(kind, state.services().locale(cx), theme, cx))
-        .child(FieldLabel::new(text("providers.form.name.label"), *theme))
-        .child(
-            MonoInput::new(&name, *theme)
-                .size(MonoInputSize::Lg)
-                .id("provider-add-name")
-                .error(view.providers.add_errors[0].is_some())
-                .aria_label(text("providers.form.name.label")),
-        )
-        .children(field_error(
-            "provider-add-name-error",
-            &view.providers.add_errors[0],
+        .child(labeled_input(
+            "provider-add-name",
+            text("providers.form.name.label"),
+            &name,
+            false,
+            Some(("provider-add-name-error", &view.providers.add_errors[0])),
             theme,
         ))
-        .child(FieldLabel::new(
+        .child(labeled_input(
+            "provider-add-url",
             text("providers.form.baseUrl.label"),
-            *theme,
-        ))
-        .child(
-            MonoInput::new(&url, *theme)
-                .size(MonoInputSize::Lg)
-                .id("provider-add-url")
-                .error(view.providers.add_errors[1].is_some())
-                .aria_label(text("providers.form.baseUrl.label")),
-        )
-        .children(field_error(
-            "provider-add-url-error",
-            &view.providers.add_errors[1],
+            &url,
+            false,
+            Some(("provider-add-url-error", &view.providers.add_errors[1])),
             theme,
         ))
         .child(
@@ -799,17 +777,12 @@ fn add_form(
                     None => text("providers.form.baseUrl.hintRequired"),
                 }),
         )
-        .child(FieldLabel::new(text("providers.form.model.label"), *theme))
-        .child(
-            MonoInput::new(&model, *theme)
-                .size(MonoInputSize::Lg)
-                .id("provider-add-model")
-                .error(view.providers.add_errors[2].is_some())
-                .aria_label(text("providers.form.model.label")),
-        )
-        .children(field_error(
-            "provider-add-model-error",
-            &view.providers.add_errors[2],
+        .child(labeled_input(
+            "provider-add-model",
+            text("providers.form.model.label"),
+            &model,
+            false,
+            Some(("provider-add-model-error", &view.providers.add_errors[2])),
             theme,
         ))
         .child(suggestion_chips(
@@ -839,14 +812,14 @@ fn add_form(
                     cx.notify();
                 })),
         )
-        .child(FieldLabel::new(text("providers.form.key.label"), *theme))
-        .child(
-            MonoInput::new(&key, *theme)
-                .size(MonoInputSize::Lg)
-                .id("provider-add-key")
-                .aria_label(text("providers.form.key.label"))
-                .mask_toggle(),
-        )
+        .child(labeled_input(
+            "provider-add-key",
+            text("providers.form.key.label"),
+            &key,
+            true,
+            None,
+            theme,
+        ))
         .child(
             MonoSwitch::new("provider-is-default", *theme)
                 .checked(make_default)
@@ -861,53 +834,32 @@ fn add_form(
                 .as_ref()
                 .map(|error| err_banner("provider-add-error", error.clone(), theme)),
         )
-        .child(
-            div()
-                .flex_row_dir(cx)
-                .gap_2()
-                .child(
-                    MonoButton::new(
-                        "provider-add-save",
-                        text(if view.providers.saving {
-                            "providers.form.saving"
-                        } else {
-                            "providers.form.save"
-                        }),
-                    )
-                    .variant(MonoButtonVariant::Primary)
-                    .build(theme, cx)
-                    .disabled(view.providers.busy())
-                    .on_click(cx.listener(move |this, _event, window, cx| {
-                        save_provider(this, &state, window, cx);
-                    })),
-                )
-                .child(
-                    MonoButton::new("provider-add-cancel", text("providers.cancel"))
-                        .variant(MonoButtonVariant::Ghost)
-                        .build(theme, cx)
-                        .on_click(cx.listener(|this, _event, window, cx| {
-                            this.providers.adding = false;
-                            this.providers.reset_view();
-                            clear_masked_input(&this.providers.add_key, window, cx);
-                            this.navigation.focus.focus(window, cx);
-                            cx.notify();
-                        })),
-                ),
-        )
+        .child(form_action_row(
+            (
+                "provider-add-save",
+                text(if view.providers.saving {
+                    "providers.form.saving"
+                } else {
+                    "providers.form.save"
+                }),
+                view.providers.busy(),
+            ),
+            ("provider-add-cancel", text("providers.cancel")),
+            theme,
+            cx,
+            cx.listener(move |this, _event, window, cx| {
+                save_provider(this, &state, window, cx);
+            }),
+            cx.listener(|this, _event, window, cx| {
+                this.providers.adding = false;
+                this.providers.reset_view();
+                clear_masked_input(&this.providers.add_key, window, cx);
+                this.navigation.focus.focus(window, cx);
+                cx.notify();
+            }),
+        ))
         .test_support()
         .into_any_element()
-}
-
-fn field_error(id: &'static str, error: &Option<String>, theme: &MonoTheme) -> Option<AnyElement> {
-    error.as_ref().map(|error| {
-        div()
-            .id(id)
-            .test_support()
-            .text_size(metrics::FONT_SIZE_SM)
-            .text_color(theme.err)
-            .child(error.clone().test_text(error.clone()))
-            .into_any_element()
-    })
 }
 
 pub(super) fn validate_add_url(view: &mut ProvidersPage, cx: &Context<ProvidersPage>) {

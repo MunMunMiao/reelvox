@@ -530,13 +530,7 @@ pub struct SecretStore {
 }
 
 // Prints no fields: the store decrypts every stored secret.
-impl std::fmt::Debug for SecretStore {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("SecretStore")
-            .finish_non_exhaustive()
-    }
-}
+rv_core::impl_debug_non_exhaustive!(SecretStore);
 
 impl SecretStore {
     pub fn new(conn: Arc<Mutex<rusqlite::Connection>>, cipher: Arc<dyn SecretCipher>) -> Self {

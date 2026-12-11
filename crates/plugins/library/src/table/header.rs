@@ -242,32 +242,9 @@ pub(super) fn render_header_row(
         .text_size(metrics::FONT_SIZE_XS)
         .text_color(theme.fg_2)
         .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
-            if ev.modifiers.shift
-                || ev.modifiers.platform
-                || ev.modifiers.control
-                || rv_ui_kit::components::has_active_popup(window, cx)
-                || rv_ui_kit::components::has_active_modal(window, cx)
-            {
-                return;
-            }
             view_header_clear.update(cx, |this, cx| {
-                if this.row_menu.is_some()
-                    || this.header_menu.is_some()
-                    || this.canvas_menu.is_some()
-                    || this.resize.is_some()
-                    || this.column_drag.is_some()
-                    || this.inline_edit.is_some()
-                {
-                    return;
-                }
-                this.focus.focus(window, cx);
-                this.state.update(cx, |s, cx| {
-                    if s.worklist_actions_menu().is_none() && !s.selected_track_ids().is_empty() {
-                        s.clear_selection(cx);
-                    }
-                });
+                this.handle_clear_selection_click(ev, window, cx);
             });
-            cx.stop_propagation();
         })
         .child(leading_num);
 

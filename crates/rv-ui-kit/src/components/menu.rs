@@ -92,6 +92,42 @@ impl From<MonoSubmenu> for MonoMenuEntry {
     }
 }
 
+macro_rules! menu_entry_builders {
+    () => {
+        pub fn item(mut self, entry: impl Into<MonoMenuEntry>) -> Self {
+            self.items.push(entry.into());
+            self
+        }
+
+        pub fn items(mut self, entries: impl IntoIterator<Item = MonoMenuEntry>) -> Self {
+            self.items.extend(entries);
+            self
+        }
+
+        pub fn separator(mut self) -> Self {
+            self.items.push(MonoMenuEntry::Separator);
+            self
+        }
+
+        pub fn section_label(
+            mut self,
+            id: impl Into<ElementId>,
+            label: impl Into<SharedString>,
+        ) -> Self {
+            self.items.push(MonoMenuEntry::SectionLabel {
+                id: id.into(),
+                label: label.into(),
+            });
+            self
+        }
+
+        pub fn submenu(mut self, submenu: MonoSubmenu) -> Self {
+            self.items.push(MonoMenuEntry::Submenu(submenu));
+            self
+        }
+    };
+}
+
 /// Submenu trigger and child menu definition hosted inside [`MonoMenu`].
 pub struct MonoSubmenu {
     label: SharedString,
@@ -133,37 +169,7 @@ impl MonoSubmenu {
         check_side: Side;
     }
 
-    pub fn item(mut self, entry: impl Into<MonoMenuEntry>) -> Self {
-        self.items.push(entry.into());
-        self
-    }
-
-    pub fn items(mut self, entries: impl IntoIterator<Item = MonoMenuEntry>) -> Self {
-        self.items.extend(entries);
-        self
-    }
-
-    pub fn separator(mut self) -> Self {
-        self.items.push(MonoMenuEntry::Separator);
-        self
-    }
-
-    pub fn section_label(
-        mut self,
-        id: impl Into<ElementId>,
-        label: impl Into<SharedString>,
-    ) -> Self {
-        self.items.push(MonoMenuEntry::SectionLabel {
-            id: id.into(),
-            label: label.into(),
-        });
-        self
-    }
-
-    pub fn submenu(mut self, submenu: MonoSubmenu) -> Self {
-        self.items.push(MonoMenuEntry::Submenu(submenu));
-        self
-    }
+    menu_entry_builders!();
 }
 
 struct ContextPopupHost {
@@ -262,37 +268,7 @@ impl MonoMenu {
         self
     }
 
-    pub fn item(mut self, entry: impl Into<MonoMenuEntry>) -> Self {
-        self.items.push(entry.into());
-        self
-    }
-
-    pub fn items(mut self, entries: impl IntoIterator<Item = MonoMenuEntry>) -> Self {
-        self.items.extend(entries);
-        self
-    }
-
-    pub fn separator(mut self) -> Self {
-        self.items.push(MonoMenuEntry::Separator);
-        self
-    }
-
-    pub fn section_label(
-        mut self,
-        id: impl Into<ElementId>,
-        label: impl Into<SharedString>,
-    ) -> Self {
-        self.items.push(MonoMenuEntry::SectionLabel {
-            id: id.into(),
-            label: label.into(),
-        });
-        self
-    }
-
-    pub fn submenu(mut self, submenu: MonoSubmenu) -> Self {
-        self.items.push(MonoMenuEntry::Submenu(submenu));
-        self
-    }
+    menu_entry_builders!();
 }
 
 fn viewport_clamped_max_h(requested: Option<Pixels>, window: &Window) -> Pixels {

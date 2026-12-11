@@ -1,6 +1,5 @@
 //! Scrubbable playback progress bar with 60fps virtual-clock interpolation.
 
-use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -101,16 +100,13 @@ pub struct PlaybackProgressView {
     _seek_sub: Subscription,
 }
 
-impl fmt::Debug for PlaybackProgressView {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PlaybackProgressView")
-            .field("track_id", &self.track_id)
-            .field("playing", &self.playing)
-            .field("duration_s", &self.duration_s)
-            .field("scrubbing", &self.scrubbing)
-            .finish_non_exhaustive()
-    }
-}
+rv_core::impl_debug_non_exhaustive!(
+    PlaybackProgressView,
+    track_id,
+    playing,
+    duration_s,
+    scrubbing
+);
 
 impl EventEmitter<PlaybackProgressEvent> for PlaybackProgressView {}
 

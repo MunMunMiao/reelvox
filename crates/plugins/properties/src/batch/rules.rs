@@ -154,38 +154,18 @@ impl RuleDraft {
     }
 
     pub(super) fn set_text(&mut self, field: &str, value: String) -> bool {
-        match self {
-            Self::Auto { start, pad, .. } => match field {
-                "start" if start != &value => {
-                    *start = value;
-                    true
-                }
-                "pad" if pad != &value => {
-                    *pad = value;
-                    true
-                }
-                _ => false,
-            },
-            Self::Find {
-                pattern,
-                replacement,
-                ..
-            } => match field {
-                "pattern" if pattern != &value => {
-                    *pattern = value;
-                    true
-                }
-                "replacement" if replacement != &value => {
-                    *replacement = value;
-                    true
-                }
-                _ => false,
-            },
-            Self::Extract { pattern } if field == "pattern" && pattern != &value => {
-                *pattern = value;
-                true
-            }
-            _ => false,
+        let slot = match (self, field) {
+            (Self::Auto { start, .. }, "start") => start,
+            (Self::Auto { pad, .. }, "pad") => pad,
+            (Self::Find { pattern, .. }, "pattern") => pattern,
+            (Self::Find { replacement, .. }, "replacement") => replacement,
+            (Self::Extract { pattern }, "pattern") => pattern,
+            _ => return false,
+        };
+        if *slot == value {
+            return false;
         }
+        *slot = value;
+        true
     }
 }

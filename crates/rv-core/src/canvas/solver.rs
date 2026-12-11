@@ -287,6 +287,37 @@ fn forward_axis_dp_sorted(
     p[n]
 }
 
+fn forward_axis_dp_with_slope(
+    n: usize,
+    base_cell: f64,
+    by_end: &[(usize, usize, f64)],
+    p: &mut [f64],
+    m: &mut [u16],
+) -> (f64, u16) {
+    p[0] = 0.0;
+    m[0] = 0;
+    let mut ci = 0;
+    for end in 1..=n {
+        let mut best = p[end - 1] + base_cell;
+        let mut best_m = m[end - 1] + 1;
+        while ci < by_end.len() && by_end[ci].1 < end {
+            ci += 1;
+        }
+        while ci < by_end.len() && by_end[ci].1 == end {
+            let cand = p[by_end[ci].0] + by_end[ci].2;
+            let cand_m = m[by_end[ci].0];
+            if cand > best || (cand == best && cand_m < best_m) {
+                best = cand;
+                best_m = cand_m;
+            }
+            ci += 1;
+        }
+        p[end] = best;
+        m[end] = best_m;
+    }
+    (p[n], m[n])
+}
+
 fn backward_axis_dp_sorted(
     n: usize,
     base_cell: f64,
@@ -332,40 +363,78 @@ fn solve_axis_prefix_into(
     let min_cell = f64::from(MIN_CELL_PX);
     let mut p_stack = [0.0f64; STACK_AXIS_LEN];
     let mut q_stack = [0.0f64; STACK_AXIS_LEN];
+    let mut m_stack = [0u16; STACK_AXIS_LEN];
     let mut p_heap = Vec::new();
     let mut q_heap = Vec::new();
-    let (p, q): (&mut [f64], &mut [f64]) = if n < STACK_AXIS_LEN {
-        (&mut p_stack[..=n], &mut q_stack[..=n])
+    let mut m_heap = Vec::new();
+    let (p, q, m): (&mut [f64], &mut [f64], &mut [u16]) = if n < STACK_AXIS_LEN {
+        (&mut p_stack[..=n], &mut q_stack[..=n], &mut m_stack[..=n])
     } else {
         p_heap.resize(n + 1, 0.0);
         q_heap.resize(n + 1, 0.0);
-        (&mut p_heap, &mut q_heap)
+        m_heap.resize(n + 1, 0);
+        (&mut p_heap, &mut q_heap, &mut m_heap)
     };
 
     let p_min_n = forward_axis_dp_sorted(n, min_cell, constraints, p);
     let target = avail.max(p_min_n);
     let uniform = (target / n as f64).max(min_cell);
-    if forward_axis_dp_sorted(n, uniform, constraints, p) <= target + 1e-6 {
+    let (mut val, mut slope) = forward_axis_dp_with_slope(n, uniform, constraints, p, m);
+    if val <= target + 1e-6 {
         for (k, slot) in out[..=n].iter_mut().enumerate() {
             *slot = k as f64 * uniform;
         }
         return p_min_n;
     }
 
-    let (mut lo, mut hi) = (min_cell, uniform);
-    for _ in 0..40 {
-        if hi - lo <= 1e-9 {
+    // `f(b)` is convex piecewise-linear (`max_k (k*b + C_k)`), so exact Newton steps from `uniform`
+    // descend monotonically onto the root `f(b*) = target` in 2-4 evaluations without overshooting.
+    let mut lo = min_cell;
+    let mut hi = uniform;
+    let mut b = uniform;
+    let mut p_matches_lo = false;
+    for _ in 0..8 {
+        if val <= target {
+            lo = lo.max(b);
+            p_matches_lo = lo == b;
             break;
         }
-        let mid = 0.5 * (lo + hi);
-        if forward_axis_dp_sorted(n, mid, constraints, p) <= target {
-            lo = mid;
-        } else {
-            hi = mid;
+        hi = hi.min(b);
+        if slope == 0 {
+            break;
         }
+        let next_b = (b - (val - target) / f64::from(slope)).clamp(lo, hi);
+        if b - next_b <= 1e-10 {
+            if forward_axis_dp_sorted(n, next_b, constraints, p) <= target {
+                lo = next_b;
+                p_matches_lo = true;
+            } else {
+                hi = next_b;
+            }
+            break;
+        }
+        b = next_b;
+        (val, slope) = forward_axis_dp_with_slope(n, b, constraints, p, m);
     }
 
-    forward_axis_dp_sorted(n, lo, constraints, p);
+    if !p_matches_lo && hi - lo > 1e-9 {
+        for _ in 0..40 {
+            if hi - lo <= 1e-9 {
+                break;
+            }
+            let mid = 0.5 * (lo + hi);
+            if forward_axis_dp_sorted(n, mid, constraints, p) <= target {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        p_matches_lo = false;
+    }
+
+    if !p_matches_lo {
+        forward_axis_dp_sorted(n, lo, constraints, p);
+    }
     constraints.sort_unstable_by_key(|c| c.0);
     backward_axis_dp_sorted(n, lo, target, constraints, q);
     out[0] = 0.0;
@@ -406,46 +475,76 @@ pub fn solve_stage_tracks_bounded<F: Fn(&str, (u16, u16)) -> ItemSizeBounds>(
         return StageTrackLayout::uniform(stage_px);
     }
 
+    const STACK_ITEMS: usize = 32;
     let (cols, rows) = (usize::from(GRID_COLS), usize::from(GRID_ROWS));
-    let mut x_c = Vec::with_capacity(items.len());
-    let mut y_c = Vec::with_capacity(items.len());
-    let mut band_items = Vec::with_capacity(items.len());
+    let use_stack = items.len() <= STACK_ITEMS;
+    let mut x_stack = [(0usize, 0usize, 0.0f64); STACK_ITEMS];
+    let mut y_stack = [(0usize, 0usize, 0.0f64); STACK_ITEMS];
+    let mut b_stack = [(0usize, 0usize, None::<i32>); STACK_ITEMS];
+    let mut x_heap = Vec::new();
+    let mut y_heap = Vec::new();
+    let mut b_heap = Vec::new();
+    if !use_stack {
+        x_heap.reserve(items.len());
+        y_heap.reserve(items.len());
+        b_heap.reserve(items.len());
+    }
+    let mut count = 0usize;
     for item in items {
         let rect = item.rect();
         if !rect.fits_in(GRID_COLS, GRID_ROWS) {
             continue;
         }
         let b = item_size_bounds(item, tabs, rect.span(), &bounds_fn);
-        x_c.push((
+        let xc = (
             usize::from(rect.col),
             usize::from(rect.right()),
             req_cells_i64(b.min_w, rect.col_span) as f64,
-        ));
-        y_c.push((
+        );
+        let yc = (
             usize::from(rect.row),
             usize::from(rect.bottom()),
             req_cells_i64(b.min_h, rect.row_span) as f64,
-        ));
-        band_items.push((
+        );
+        let bi = (
             usize::from(rect.row),
             usize::from(rect.bottom()),
             b.preferred_max_h,
-        ));
+        );
+        if use_stack {
+            x_stack[count] = xc;
+            y_stack[count] = yc;
+            b_stack[count] = bi;
+            count += 1;
+        } else {
+            x_heap.push(xc);
+            y_heap.push(yc);
+            b_heap.push(bi);
+        }
     }
+    let (xs, ys, bis) = if use_stack {
+        (
+            &mut x_stack[..count],
+            &mut y_stack[..count],
+            &b_stack[..count],
+        )
+    } else {
+        (
+            x_heap.as_mut_slice(),
+            y_heap.as_mut_slice(),
+            b_heap.as_slice(),
+        )
+    };
 
     let mut col_prefix = vec![0.0f64; cols + 1];
     solve_axis_prefix_into(
         cols,
         f64::from(stage_px.width - H_CHROME_PX),
-        &mut x_c,
+        xs,
         &mut col_prefix,
     );
-    let row_prefix = solve_row_prefix_bounded(
-        rows,
-        f64::from(stage_px.height - V_CHROME_PX),
-        &band_items,
-        &mut y_c,
-    );
+    let row_prefix =
+        solve_row_prefix_bounded(rows, f64::from(stage_px.height - V_CHROME_PX), bis, ys);
     StageTrackLayout {
         stage_px,
         col_prefix,
@@ -453,6 +552,7 @@ pub fn solve_stage_tracks_bounded<F: Fn(&str, (u16, u16)) -> ItemSizeBounds>(
     }
 }
 
+#[derive(Clone, Copy)]
 struct RowBand {
     start: usize,
     end: usize,
@@ -461,26 +561,53 @@ struct RowBand {
     base_h: f64,
 }
 
+#[inline]
+fn fill_band_constraints<'a>(
+    constraints: &[(usize, usize, f64)],
+    start: usize,
+    end: usize,
+    stack: &'a mut [(usize, usize, f64)],
+    heap: &'a mut Vec<(usize, usize, f64)>,
+) -> &'a mut [(usize, usize, f64)] {
+    if constraints.len() <= stack.len() {
+        let mut sc = 0;
+        for &(s, e, req) in constraints {
+            if s >= start && e <= end {
+                stack[sc] = (s - start, e - start, req);
+                sc += 1;
+            }
+        }
+        &mut stack[..sc]
+    } else {
+        heap.clear();
+        heap.extend(
+            constraints
+                .iter()
+                .filter(|&&(s, e, _)| s >= start && e <= end)
+                .map(|&(s, e, req)| (s - start, e - start, req)),
+        );
+        heap.as_mut_slice()
+    }
+}
+
 fn solve_row_prefix_bounded(
     rows: usize,
     avail: f64,
     items: &[(usize, usize, Option<i32>)],
     constraints: &mut [(usize, usize, f64)],
 ) -> Vec<f64> {
-    let mut base = vec![0.0f64; rows + 1];
+    let mut base = [0.0f64; STACK_AXIS_LEN];
     let min_total = solve_axis_prefix_into(rows, avail, constraints, &mut base);
 
     // Fast path: if no item declares a comfort ceiling, row bands cannot change anything.
     if !items.iter().any(|(_, _, cap)| cap.is_some()) {
-        return base;
+        return base[..=rows].to_vec();
     }
 
     let mut cut_mask = 0u64;
     for &(row, bottom, _) in items {
-        if row + 1 < bottom {
-            for b in (row + 1)..bottom {
-                cut_mask |= 1u64 << b;
-            }
+        for b in (row + 1)..bottom {
+            cut_mask |= 1u64 << b;
         }
     }
     let mut bands = [(0usize, 0usize); STACK_AXIS_LEN];
@@ -496,14 +623,22 @@ fn solve_row_prefix_bounded(
     bands[band_count] = (start, rows);
     band_count += 1;
     if band_count < 2 {
-        return base;
+        return base[..=rows].to_vec();
     }
 
+    const STACK_ITEMS: usize = 32;
     let gap = f64::from(GRID_GAP_PX);
-    let mut row_bands: Vec<RowBand> = Vec::with_capacity(band_count);
-    let mut shifted = Vec::with_capacity(constraints.len());
+    let mut row_bands = [RowBand {
+        start: 0,
+        end: 0,
+        capped: false,
+        cap_cells: 0.0,
+        base_h: 0.0,
+    }; STACK_AXIS_LEN];
+    let mut shifted_stack = [(0usize, 0usize, 0.0f64); STACK_ITEMS];
+    let mut shifted_heap = Vec::new();
     let (mut has_capped, mut has_elastic) = (false, false);
-    for &(start, end) in &bands[..band_count] {
+    for (bi, &(start, end)) in bands[..band_count].iter().enumerate() {
         let (mut count, mut all_capped, mut max_cap) = (0usize, true, f64::NEG_INFINITY);
         for &(row, bottom, cap) in items {
             if row >= start && bottom <= end {
@@ -518,40 +653,41 @@ fn solve_row_prefix_bounded(
         let internal_gaps = (end - start).saturating_sub(1) as f64 * gap;
         let cap_cells = if capped {
             has_capped = true;
-            shifted.clear();
-            shifted.extend(
-                constraints
-                    .iter()
-                    .filter(|&&(s, e, _)| s >= start && e <= end)
-                    .map(|&(s, e, req)| (s - start, e - start, req)),
+            let shifted = fill_band_constraints(
+                constraints,
+                start,
+                end,
+                &mut shifted_stack,
+                &mut shifted_heap,
             );
-            let min_cells = forward_axis_total(end - start, f64::from(MIN_CELL_PX), &mut shifted);
+            let min_cells = forward_axis_total(end - start, f64::from(MIN_CELL_PX), shifted);
             (max_cap.max(min_cells + internal_gaps) - internal_gaps).max(min_cells)
         } else {
             has_elastic = true;
             f64::INFINITY
         };
-        row_bands.push(RowBand {
+        row_bands[bi] = RowBand {
             start,
             end,
             capped,
             cap_cells,
             base_h: base[end] - base[start],
-        });
+        };
     }
     if !has_capped || !has_elastic {
-        return base;
+        return base[..=rows].to_vec();
     }
 
+    let row_bands = &mut row_bands[..band_count];
     let mut surplus = 0.0f64;
-    for band in &mut row_bands {
+    for band in row_bands.iter_mut() {
         if band.capped && band.base_h > band.cap_cells + BAND_EPSILON {
             surplus += band.base_h - band.cap_cells;
             band.base_h = band.cap_cells;
         }
     }
     if surplus <= BAND_EPSILON {
-        return base;
+        return base[..=rows].to_vec();
     }
 
     let elastic_rows: usize = row_bands
@@ -560,26 +696,26 @@ fn solve_row_prefix_bounded(
         .map(|b| b.end - b.start)
         .sum();
     if elastic_rows == 0 {
-        return base;
+        return base[..=rows].to_vec();
     }
-    for band in &mut row_bands {
+    for band in row_bands.iter_mut() {
         if !band.capped {
             band.base_h += surplus * ((band.end - band.start) as f64 / elastic_rows as f64);
         }
     }
 
-    let mut prefix = vec![0.0f64; rows + 1];
+    let mut prefix = [0.0f64; STACK_AXIS_LEN];
     let mut sub_buf = [0.0f64; STACK_AXIS_LEN];
-    for band in &row_bands {
+    for band in row_bands.iter() {
         let band_rows = band.end - band.start;
-        shifted.clear();
-        shifted.extend(
-            constraints
-                .iter()
-                .filter(|&&(s, e, _)| s >= band.start && e <= band.end)
-                .map(|&(s, e, req)| (s - band.start, e - band.start, req)),
+        let shifted = fill_band_constraints(
+            constraints,
+            band.start,
+            band.end,
+            &mut shifted_stack,
+            &mut shifted_heap,
         );
-        solve_axis_prefix_into(band_rows, band.base_h, &mut shifted, &mut sub_buf);
+        solve_axis_prefix_into(band_rows, band.base_h, shifted, &mut sub_buf);
         let offset = prefix[band.start];
         for i in 0..=band_rows {
             prefix[band.start + i] = offset + sub_buf[i];
@@ -588,9 +724,9 @@ fn solve_row_prefix_bounded(
 
     let target = avail.max(min_total);
     if (prefix[rows] - target).abs() > BAND_EPSILON {
-        return base;
+        return base[..=rows].to_vec();
     }
-    prefix
+    prefix[..=rows].to_vec()
 }
 
 /// Computes the exact minimum stage pixel dimensions required to host `items` without overflow.
@@ -1957,4 +2093,147 @@ pub fn compact_to_follow_grid<F: Fn(&str, (u16, u16)) -> (i32, i32)>(
     settled.sort_by_key(|(idx, _)| *idx);
     let result: Vec<CanvasItem> = settled.into_iter().map(|(_, item)| item).collect();
     layout_fits(&result, tabs, mode, live_stage_px, &min_size_fn).then_some(result)
+}
+
+#[cfg(test)]
+mod newton_parity_tests {
+    use super::*;
+
+    fn solve_axis_binary_ref(
+        n: usize,
+        avail: f64,
+        constraints: &mut [(usize, usize, f64)],
+        out: &mut [f64],
+    ) -> f64 {
+        constraints.sort_unstable_by_key(|c| c.1);
+        let min_cell = f64::from(MIN_CELL_PX);
+        let mut p = vec![0.0f64; n + 1];
+        let mut q = vec![0.0f64; n + 1];
+        let p_min_n = forward_axis_dp_sorted(n, min_cell, constraints, &mut p);
+        let target = avail.max(p_min_n);
+        let uniform = (target / n as f64).max(min_cell);
+        if forward_axis_dp_sorted(n, uniform, constraints, &mut p) <= target + 1e-6 {
+            for (k, slot) in out[..=n].iter_mut().enumerate() {
+                *slot = k as f64 * uniform;
+            }
+            return p_min_n;
+        }
+        let (mut lo, mut hi) = (min_cell, uniform);
+        for _ in 0..40 {
+            if hi - lo <= 1e-9 {
+                break;
+            }
+            let mid = 0.5 * (lo + hi);
+            if forward_axis_dp_sorted(n, mid, constraints, &mut p) <= target {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        forward_axis_dp_sorted(n, lo, constraints, &mut p);
+        constraints.sort_unstable_by_key(|c| c.0);
+        backward_axis_dp_sorted(n, lo, target, constraints, &mut q);
+        out[0] = 0.0;
+        out[n] = target;
+        for k in 1..n {
+            out[k] = 0.5 * (p[k] + q[k]);
+        }
+        p_min_n
+    }
+
+    #[test]
+    fn newton_matches_binary_search_on_random_and_degenerate_inputs() {
+        let mut seed: u64 = 0x1234_5678_9abc_def0;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        let mut max_diff = 0.0f64;
+        for case_idx in 0..5_000 {
+            let n = match case_idx % 7 {
+                0 => 1,
+                1 => 2,
+                2 => 4,
+                3 => 12,
+                4 => 32,
+                5 => 48,
+                _ => ((next() % 48) + 1) as usize,
+            };
+            let count = (next() % 24) as usize;
+            let mut constraints = Vec::with_capacity(count);
+            for _ in 0..count {
+                let a = (next() as usize) % n;
+                let b = a + 1 + ((next() as usize) % (n - a));
+                let req = match next() % 6 {
+                    0 => 0.0,
+                    1 => ((next() % 50) as f64) * 1.0,
+                    2 => ((next() % 1_000) as f64) * 0.37,
+                    3 => 1e5 + ((next() % 10_000) as f64),
+                    4 => ((b - a) as f64) * 4.0 + 1e-7,
+                    _ => ((next() % 5_000) as f64) / 7.0,
+                };
+                constraints.push((a, b, req));
+            }
+            // Add degenerate all-fixed case
+            if case_idx % 20 == 0 {
+                constraints.clear();
+                for i in 0..n {
+                    constraints.push((i, i + 1, 20.0 + (i as f64) * 3.0));
+                }
+            }
+            // Add staircase with >10 kinks
+            if case_idx % 25 == 0 && n >= 16 {
+                constraints.clear();
+                for i in 0..16 {
+                    constraints.push((i, i + 1, (i as f64 + 1.0) * 17.3));
+                }
+            }
+
+            let avail = match case_idx % 9 {
+                0 => -100.0,
+                1 => 0.0,
+                2 => 10.0,
+                3 => 1e9,
+                4 => f64::NAN,
+                _ => ((next() % 4_000) as f64) * 0.5,
+            };
+
+            let mut c_new = constraints.clone();
+            let mut c_ref = constraints.clone();
+            let mut out_new = vec![0.0f64; n + 1];
+            let mut out_ref = vec![0.0f64; n + 1];
+            let min_new = solve_axis_prefix_into(n, avail, &mut c_new, &mut out_new);
+            let min_ref = solve_axis_binary_ref(n, avail, &mut c_ref, &mut out_ref);
+            assert_eq!(min_new, min_ref, "min mismatch on case {case_idx}");
+            for k in 0..=n {
+                assert!(
+                    out_new[k].is_finite(),
+                    "non-finite output on case {case_idx}, k={k}, avail={avail}"
+                );
+                let d = (out_new[k] - out_ref[k]).abs();
+                if d > max_diff {
+                    max_diff = d;
+                }
+                let tol = 1e-5 * out_ref[n].abs().max(1.0);
+                assert!(
+                    d <= tol,
+                    "case {case_idx} (n={n}, avail={avail}) k={k}: new={} ref={} diff={d}",
+                    out_new[k],
+                    out_ref[k]
+                );
+            }
+            // Verify every constraint is satisfied
+            for &(s, e, req) in &constraints {
+                let span = out_new[e] - out_new[s];
+                assert!(
+                    span + 1e-4 >= req,
+                    "case {case_idx} violated constraint ({s},{e},{req}): got span={span}"
+                );
+            }
+        }
+        assert!(max_diff < 1e-2, "unexpectedly large max_diff={max_diff}");
+    }
 }

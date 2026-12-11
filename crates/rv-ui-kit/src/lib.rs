@@ -123,17 +123,8 @@ macro_rules! delegate_inner {
     };
 }
 
-/// Implements non-exhaustive `Debug` printing selected fields.
 macro_rules! impl_debug_non_exhaustive {
-    ($ty:ident $(, $field:ident)* $(,)?) => {
-        impl std::fmt::Debug for $ty {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.debug_struct(stringify!($ty))
-                    $(.field(stringify!($field), &self.$field))*
-                    .finish_non_exhaustive()
-            }
-        }
-    };
+    ($($tt:tt)*) => { rv_core::impl_debug_non_exhaustive!($($tt)*); };
 }
 
 /// Implements `gpui_kit::Styled` delegating to `self.style`.

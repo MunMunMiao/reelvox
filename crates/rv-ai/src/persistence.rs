@@ -1124,75 +1124,113 @@ fn is_cjk_supplementary_cp(cp: u32) -> bool {
     matches!(cp, 0x20000..=0x323AF)
 }
 
+#[cfg(test)]
 #[inline]
 fn is_json_structural(byte: u8) -> bool {
     matches!(byte, b'{' | b'}' | b'[' | b']' | b':' | b',' | b'"')
 }
 
+const ASCII_TOKEN_CLASS: [u8; 128] = {
+    let mut lut = [0u8; 128];
+    let mut i = 0;
+    while i < 128 {
+        let b = i as u8;
+        lut[i] = if matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
+            2
+        } else if b.is_ascii_digit() {
+            1
+        } else if matches!(b, b'{' | b'}' | b'[' | b']' | b':' | b',' | b'"') {
+            3
+        } else {
+            0
+        };
+        i += 1;
+    }
+    lut
+};
+
 #[inline]
 fn estimate_text_tokens_inner<const JSON_LIKE: bool>(bytes: &[u8]) -> i64 {
-    let mut units = 0.0_f64;
-    let mut ws_run = 0_u32;
+    // Exact integer weights scaled by 300:
+    // 0.25=75, 1/12=25, 0.14=42, 0.22=66, 0.34=102, 1.0=300, 1.5=450, 2.0=600, 3.0=900.
+    let mut units_x300 = 0_u64;
+    if bytes.is_ascii() {
+        if JSON_LIKE {
+            // state: 0 = other, 1 = prev_ws, 2 = prev_struct
+            const WEIGHT: [u64; 12] = [
+                75, 102, 75, 66, // state 0
+                75, 102, 25, 66, // state 1 (prev_ws)
+                75, 102, 75, 42, // state 2 (prev_struct)
+            ];
+            const NEXT: [usize; 4] = [0, 0, 1, 2];
+            let mut state = 0_usize;
+            for &b in bytes {
+                let cls = ASCII_TOKEN_CLASS[b as usize] as usize;
+                units_x300 += WEIGHT[state * 4 + cls];
+                state = NEXT[cls];
+            }
+        } else {
+            let mut prev_ws = 0_u64;
+            for &b in bytes {
+                let cls = ASCII_TOKEN_CLASS[b as usize];
+                let is_ws = u64::from(cls == 2);
+                let base = if cls == 1 { 102_u64 } else { 75_u64 };
+                units_x300 += base - (is_ws & prev_ws) * 50;
+                prev_ws = is_ws;
+            }
+        }
+        return units_x300.div_ceil(300).max(1) as i64;
+    }
+
+    let mut prev_ws = false;
     let mut prev_structural = false;
     let mut i = 0_usize;
-
     while i < bytes.len() {
         let b0 = bytes[i];
         if b0 < 0x80 {
-            if matches!(b0, b' ' | b'\t' | b'\n' | b'\r') {
-                ws_run += 1;
-                // BPE merges runs of spaces/indentation (up to 16 spaces per token).
-                units += if ws_run == 1 { 0.25 } else { 1.0 / 12.0 };
+            let cls = ASCII_TOKEN_CLASS[b0 as usize];
+            if cls == 2 {
+                units_x300 += if prev_ws { 25 } else { 75 };
+                prev_ws = true;
                 prev_structural = false;
             } else {
-                ws_run = 0;
-                if JSON_LIKE && is_json_structural(b0) {
-                    // Adjacent JSON structural pairs (`{"`, `":`, `","`, `"}`) merge in BPE.
-                    units += if prev_structural { 0.14 } else { 0.22 };
+                prev_ws = false;
+                if JSON_LIKE && cls == 3 {
+                    units_x300 += if prev_structural { 42 } else { 66 };
                     prev_structural = true;
-                } else if b0.is_ascii_digit() {
-                    // Digits tokenize in 1-3 digit BPE chunks (~0.34 tokens/digit).
-                    units += 0.34;
-                    prev_structural = false;
                 } else {
-                    units += 0.25;
+                    units_x300 += if cls == 1 { 102 } else { 75 };
                     prev_structural = false;
                 }
             }
             i += 1;
         } else {
-            ws_run = 0;
+            prev_ws = false;
             prev_structural = false;
             if b0 < 0xE0 {
-                // 2-byte UTF-8 sequence (0x0080..=0x07FF): always non-CJK BMP.
-                units += 1.0;
+                units_x300 += 300;
                 i += 2;
             } else if b0 < 0xF0 {
-                let b1 = bytes[i + 1];
-                let b2 = bytes[i + 2];
-                let cp =
-                    ((b0 as u32 & 0x0F) << 12) | ((b1 as u32 & 0x3F) << 6) | (b2 as u32 & 0x3F);
-                units += if is_cjk_bmp_cp(cp) { 1.5 } else { 1.0 };
+                let cp = ((b0 as u32 & 0x0F) << 12)
+                    | ((bytes[i + 1] as u32 & 0x3F) << 6)
+                    | (bytes[i + 2] as u32 & 0x3F);
+                units_x300 += if is_cjk_bmp_cp(cp) { 450 } else { 300 };
                 i += 3;
             } else {
-                let b1 = bytes[i + 1];
-                let b2 = bytes[i + 2];
-                let b3 = bytes[i + 3];
                 let cp = ((b0 as u32 & 0x07) << 18)
-                    | ((b1 as u32 & 0x3F) << 12)
-                    | ((b2 as u32 & 0x3F) << 6)
-                    | (b3 as u32 & 0x3F);
-                units += if is_cjk_supplementary_cp(cp) {
-                    2.0
+                    | ((bytes[i + 1] as u32 & 0x3F) << 12)
+                    | ((bytes[i + 2] as u32 & 0x3F) << 6)
+                    | (bytes[i + 3] as u32 & 0x3F);
+                units_x300 += if is_cjk_supplementary_cp(cp) {
+                    600
                 } else {
-                    3.0
+                    900
                 };
                 i += 4;
             }
         }
     }
-
-    units.ceil().max(1.0) as i64
+    units_x300.div_ceil(300).max(1) as i64
 }
 
 /// Fast, zero-allocation hybrid token estimator calibrated for mixed CJK,

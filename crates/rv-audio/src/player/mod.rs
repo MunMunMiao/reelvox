@@ -350,13 +350,7 @@ pub struct AudioPlayer {
     _shutdown: Arc<Shutdown>,
 }
 
-impl std::fmt::Debug for AudioPlayer {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("AudioPlayer")
-            .finish_non_exhaustive()
-    }
-}
+rv_core::impl_debug_non_exhaustive!(AudioPlayer);
 
 impl AudioPlayer {
     /// Opens the default output device. FFmpeg-only formats fail without a configured sidecar;

@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use gpui_kit::{App, Context, Pixels, Point, SharedString, Subscription, Task};
+use gpui_kit::{App, Context, SharedString, Subscription, Task};
 use rv_app::{AppService, PlaybackUiSnapshot};
 use rv_core::{
     AppSettings, ColumnId, LibraryFilters, LibraryPage, LibraryQuery, LibrarySettings, MenuAction,
@@ -529,16 +529,6 @@ impl LibraryState {
                 .services()
                 .set_tab_state(&self.tab_id, encoded, cx);
         }
-    }
-
-    pub fn set_worklist_actions_menu_anchor(
-        &mut self,
-        worklist_id: Option<i64>,
-        anchor: Option<Point<Pixels>>,
-        focus_first: bool,
-        cx: &mut Context<Self>,
-    ) {
-        self.open_worklist_actions_menu(worklist_id, anchor, focus_first, cx);
     }
 
     pub fn is_valid_worklist_id(&self, id: i64) -> bool {

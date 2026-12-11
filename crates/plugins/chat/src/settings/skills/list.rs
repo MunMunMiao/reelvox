@@ -141,21 +141,14 @@ pub(super) fn list_pane(
             .into_any_element(),
         );
     }
-    div()
-        .id("skills-list")
-        .role(Role::Group)
-        .aria_label(text("skills.list.label"))
-        .when(narrow, |list| list.flex_1())
-        .when(!narrow, |list| {
-            list.w(LIST_PANE_W).flex_shrink_0().border_e(px(1.), cx)
-        })
-        .h_full()
-        .flex()
-        .flex_col()
-        .overflow_y_scroll()
-        .track_scroll(&view.navigation.scroll)
-        .border_color(theme.border)
-        .children(rows)
-        .test_support()
-        .into_any_element()
+    list_pane_shell(
+        "skills-list",
+        text("skills.list.label"),
+        LIST_PANE_W,
+        narrow,
+        &view.navigation.scroll,
+        rows,
+        theme,
+        cx,
+    )
 }

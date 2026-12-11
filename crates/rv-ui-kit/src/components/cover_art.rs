@@ -13,7 +13,6 @@ use gpui_kit::{
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::fmt;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -119,15 +118,7 @@ pub struct CoverArt {
     theme: MonoTheme,
 }
 
-impl fmt::Debug for CoverArt {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("CoverArt")
-            .field("track_id", &self.track_id)
-            .field("size", &self.size)
-            .finish_non_exhaustive()
-    }
-}
+rv_core::impl_debug_non_exhaustive!(CoverArt, track_id, size);
 
 impl CoverArt {
     pub fn new(

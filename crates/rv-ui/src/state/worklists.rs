@@ -6,8 +6,6 @@
 //! the `_now` variants, which run the same write and completion on the calling thread.
 
 use super::*;
-use rv_core::MenuAction;
-use rv_plugin_api::HostEvent;
 
 /// A worklist write's result with the worklist list read back after it (`None` if that read
 /// failed; the completion re-reads it then).
@@ -50,34 +48,13 @@ impl WorkbenchState {
         self.worklists.iter().find(|worklist| worklist.id == id)
     }
 
-    pub fn worklist_draft_request(&self) -> Option<WorklistDraftRequest> {
-        self.worklist_draft
-    }
-
-    pub fn request_worklist_draft(&mut self, cx: &mut Context<Self>) {
-        let Some(worklist_id) = self.active_worklist_id() else {
-            return;
-        };
-        self.request_worklist_rename(worklist_id, cx);
-    }
-
+    #[cfg(test)]
     pub(crate) fn request_worklist_rename(&mut self, worklist_id: i64, cx: &mut Context<Self>) {
         self.select_worklist(worklist_id, cx);
-        self.draft_revision = self.draft_revision.wrapping_add(1);
-        self.worklist_draft = Some(WorklistDraftRequest {
-            worklist_id,
-            revision: self.draft_revision,
-        });
-        self.plugin_services
-            .emit(HostEvent::MenuAction(MenuAction::WorklistRename), cx);
-        cx.notify();
-    }
-
-    pub fn clear_worklist_draft_request(&mut self, cx: &mut Context<Self>) {
-        if self.worklist_draft.is_none() {
-            return;
-        }
-        self.worklist_draft = None;
+        self.plugin_services.emit(
+            rv_plugin_api::HostEvent::MenuAction(rv_core::MenuAction::WorklistRename),
+            cx,
+        );
         cx.notify();
     }
 
@@ -251,7 +228,6 @@ impl WorkbenchState {
     ) -> impl FnOnce(&mut Self, WorklistWrite<()>, &mut Context<Self>) -> bool + 'static {
         move |state, result, cx| match result {
             Ok(((), worklists)) => {
-                state.worklist_draft = None;
                 state.install_written_worklists(worklists, cx);
                 state.switch_worklist(worklist_id, cx)
             }
@@ -355,10 +331,9 @@ impl WorkbenchState {
         }
     }
 
-    /// Removes every track from a worklist off the GPUI thread. The confirmation closes and
-    /// the table empties at once; the write's own change reloads it.
+    /// Removes every track from a worklist off the GPUI thread. The table empties at once;
+    /// the write's own change reloads it.
     pub fn clear_worklist(&mut self, worklist_id: i64, cx: &mut Context<Self>) {
-        self.clear_confirm_worklist_id = None;
         let params = rv_core::WorklistIdOnlyParams { worklist_id };
         self.spawn_library_write(
             move |app| app.clear_worklist(&params),
@@ -405,23 +380,6 @@ impl WorkbenchState {
             _ => "shell.worklists.error.generic",
         };
         self.push_toast(self.t(key), ToastTone::Err, cx);
-    }
-
-    pub fn request_clear_worklist(&mut self, worklist_id: i64, cx: &mut Context<Self>) {
-        if !self.allows_modal(Modal::ClearWorklist) {
-            return;
-        }
-        self.clear_confirm_worklist_id = Some(worklist_id);
-        cx.notify();
-    }
-
-    pub fn clear_confirm_worklist_id(&self) -> Option<i64> {
-        self.clear_confirm_worklist_id
-    }
-
-    pub fn cancel_clear_worklist(&mut self, cx: &mut Context<Self>) {
-        self.clear_confirm_worklist_id = None;
-        cx.notify();
     }
 
     /// Reorders the worklist tabs: shown at once, written off the GPUI thread, and put back
@@ -538,6 +496,22 @@ impl WorkbenchState {
         }
     }
 
+    fn toast_write_completion<T: Send + 'static, E: std::fmt::Display + Send + 'static>(
+        success: Option<String>,
+    ) -> impl FnOnce(&mut Self, Result<T, E>, &mut Context<Self>) -> bool + 'static {
+        move |state, result, cx| {
+            match result {
+                Ok(_) => {
+                    if let Some(message) = success {
+                        state.push_toast(message, ToastTone::Ok, cx);
+                    }
+                }
+                Err(error) => state.push_toast(error.to_string(), ToastTone::Err, cx),
+            }
+            false
+        }
+    }
+
     /// [`Self::add_tracks_to_worklist`], showing `success` once the write lands.
     pub fn add_tracks_to_worklist_with_toast(
         &mut self,
@@ -555,17 +529,7 @@ impl WorkbenchState {
         };
         self.spawn_library_write(
             move |app| app.add_tracks(&params),
-            move |state, result, cx| {
-                match result {
-                    Ok(_) => {
-                        if let Some(message) = success {
-                            state.push_toast(message, ToastTone::Ok, cx);
-                        }
-                    }
-                    Err(error) => state.push_toast(error.to_string(), ToastTone::Err, cx),
-                }
-                false
-            },
+            Self::toast_write_completion(success),
             cx,
         );
         true
@@ -607,17 +571,7 @@ impl WorkbenchState {
         };
         self.spawn_library_write(
             move |app| app.move_tracks(&params),
-            move |state, result, cx| {
-                match result {
-                    Ok(_) => {
-                        if let Some(message) = success {
-                            state.push_toast(message, ToastTone::Ok, cx);
-                        }
-                    }
-                    Err(error) => state.push_toast(error.to_string(), ToastTone::Err, cx),
-                }
-                false
-            },
+            Self::toast_write_completion(success),
             cx,
         );
         true
@@ -683,56 +637,5 @@ impl WorkbenchState {
             },
             cx,
         );
-    }
-
-    pub fn worklist_actions_for(&self) -> Option<i64> {
-        self.worklist_actions_for
-    }
-
-    pub fn set_worklist_actions_for(&mut self, worklist_id: Option<i64>, cx: &mut Context<Self>) {
-        if worklist_id.is_some() && !self.allows_modal(Modal::WorklistMenu) {
-            return;
-        }
-        if worklist_id.is_none()
-            && self.worklist_actions_for.is_none()
-            && !self.worklist_actions_empty
-            && self.worklist_actions_at.is_none()
-        {
-            return;
-        }
-        self.worklist_actions_for = worklist_id;
-        if worklist_id.is_none() {
-            self.worklist_actions_empty = false;
-            self.worklist_actions_at = None;
-        }
-        cx.notify();
-    }
-
-    /// Opens the worklist menu at a pointer position. `None` is the empty-bar menu.
-    pub fn open_worklist_actions(
-        &mut self,
-        worklist_id: Option<i64>,
-        at: Point<Pixels>,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.allows_modal(Modal::WorklistMenu) {
-            return;
-        }
-        self.worklist_actions_for = worklist_id;
-        self.worklist_actions_empty = worklist_id.is_none();
-        self.worklist_actions_at = Some(at);
-        cx.notify();
-    }
-
-    pub fn worklist_actions_at(&self) -> Option<Point<Pixels>> {
-        self.worklist_actions_at
-    }
-
-    pub fn worklist_actions_empty(&self) -> bool {
-        self.worklist_actions_empty
-    }
-
-    pub fn worklist_menu_open(&self) -> bool {
-        self.worklist_actions_for.is_some() || self.worklist_actions_empty
     }
 }

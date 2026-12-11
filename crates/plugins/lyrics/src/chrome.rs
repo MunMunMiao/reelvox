@@ -97,9 +97,15 @@ impl LyricsViewerState {
             .and_then(|snapshot| snapshot.resolve(read_source))
     }
 
+    pub(crate) fn clear_loaded(&mut self) {
+        self.snapshot = None;
+        self.groups.clear();
+        self.doc_offset_ms = 0;
+        self.active_line = None;
+    }
+
     pub(crate) fn rebuild_groups(&mut self, show_bilingual: bool) {
-        let doc = self.loaded().map(|loaded| parse_lyrics(&loaded.text));
-        match doc {
+        match self.loaded().map(|loaded| parse_lyrics(&loaded.text)) {
             Some(doc) => {
                 self.doc_offset_ms = doc.offset_ms;
                 self.groups = build_display_groups(&doc, show_bilingual);
@@ -158,22 +164,16 @@ pub(crate) fn is_narrow(
 
 pub(crate) fn load_track<V: LyricsViewerHost>(view: &mut V, cx: &mut Context<V>) {
     let target_track = view.viewer_track_id();
-    let host = {
+    let (generation, track_id, host) = {
         let viewer = view.viewer_mut();
         viewer.load_generation = viewer.load_generation.wrapping_add(1);
         if target_track != viewer.snapshot.as_ref().map(|snapshot| snapshot.track_id) {
-            viewer.snapshot = None;
-            viewer.groups.clear();
-            viewer.doc_offset_ms = 0;
-            viewer.active_line = None;
+            viewer.clear_loaded();
             viewer.manual_scroll_until = None;
             viewer.scroll_handle.set_offset(point(px(0.), px(0.)));
         }
         let Some(track_id) = target_track else {
-            viewer.snapshot = None;
-            viewer.groups.clear();
-            viewer.doc_offset_ms = 0;
-            viewer.active_line = None;
+            viewer.clear_loaded();
             viewer.loading = false;
             viewer.load_error = None;
             viewer.playhead_task = None;
@@ -185,7 +185,6 @@ pub(crate) fn load_track<V: LyricsViewerHost>(view: &mut V, cx: &mut Context<V>)
         cx.notify();
         (viewer.load_generation, track_id, viewer.host.clone())
     };
-    let (generation, track_id, host) = host;
     let app = host.services().app(cx);
     spawn_task(
         &host,
@@ -193,6 +192,11 @@ pub(crate) fn load_track<V: LyricsViewerHost>(view: &mut V, cx: &mut Context<V>)
         async move { app.load_track_lyrics(track_id).await },
         move |view, result, cx| finish_load(view, generation, track_id, result, cx),
     );
+}
+
+fn rebuild_groups<V: LyricsViewerHost>(view: &mut V) {
+    let show_bilingual = view.viewer_config().show_bilingual;
+    view.viewer_mut().rebuild_groups(show_bilingual);
 }
 
 fn finish_load<V: LyricsViewerHost>(
@@ -216,23 +220,19 @@ fn finish_load<V: LyricsViewerHost>(
                 .filter(|title| !title.is_empty())
                 .map(str::to_owned)
                 .unwrap_or(untitled);
-            let show_bilingual = view.viewer_config().show_bilingual;
             {
                 let viewer = view.viewer_mut();
                 viewer.load_error = None;
                 viewer.track_title = title;
                 viewer.snapshot = Some(snapshot);
-                viewer.rebuild_groups(show_bilingual);
             }
+            rebuild_groups(view);
             view.on_track_loaded(track_id, true, cx);
         }
         Err(error) => {
             {
                 let viewer = view.viewer_mut();
-                viewer.snapshot = None;
-                viewer.groups.clear();
-                viewer.doc_offset_ms = 0;
-                viewer.active_line = None;
+                viewer.clear_loaded();
                 viewer.load_error = Some(error.message);
             }
             view.on_track_loaded(track_id, false, cx);
@@ -347,8 +347,7 @@ fn edit_config<V: LyricsViewerHost>(
     }
     view.persist_viewer_state(cx);
     if view.is_viewing_mode() {
-        let show_bilingual = view.viewer_config().show_bilingual;
-        view.viewer_mut().rebuild_groups(show_bilingual);
+        rebuild_groups(view);
     }
     cx.notify();
 }
@@ -383,39 +382,25 @@ fn finish_plugin_settings_load<V: LyricsViewerHost>(
     {
         return;
     }
-    let show_bilingual = view.viewer_config().show_bilingual;
-    view.viewer_mut().rebuild_groups(show_bilingual);
+    rebuild_groups(view);
     view.on_plugin_settings_reloaded(cx);
     cx.notify();
 }
 
-fn apply_read_source<V: LyricsViewerHost>(
+fn update_plugin_settings<V: LyricsViewerHost>(
     view: &mut V,
-    source: LyricsReadSource,
     cx: &mut Context<V>,
+    rebuild: bool,
+    update: impl FnOnce(&mut LyricsPluginSettings) -> bool,
 ) {
     let mut next = view.viewer().plugin_settings();
-    if next.read_source == source {
+    if !update(&mut next) {
         return;
     }
-    next.read_source = source;
     enqueue_plugin_settings(view, next, cx);
-    let show_bilingual = view.viewer_config().show_bilingual;
-    view.viewer_mut().rebuild_groups(show_bilingual);
-    cx.notify();
-}
-
-fn apply_save_target<V: LyricsViewerHost>(
-    view: &mut V,
-    target: LyricsSaveTarget,
-    cx: &mut Context<V>,
-) {
-    let mut next = view.viewer().plugin_settings();
-    if next.save_target == target {
-        return;
+    if rebuild {
+        rebuild_groups(view);
     }
-    next.save_target = target;
-    enqueue_plugin_settings(view, next, cx);
     cx.notify();
 }
 
@@ -423,8 +408,7 @@ fn reset_defaults<V: LyricsViewerHost>(view: &mut V, cx: &mut Context<V>) {
     *view.viewer_config_mut() = LyricsConfig::default();
     view.persist_viewer_state(cx);
     enqueue_plugin_settings(view, LyricsPluginSettings::default(), cx);
-    let show_bilingual = view.viewer_config().show_bilingual;
-    view.viewer_mut().rebuild_groups(show_bilingual);
+    rebuild_groups(view);
     cx.notify();
 }
 
@@ -475,8 +459,7 @@ fn finish_plugin_settings_write<V: LyricsViewerHost>(
             if let Some((next_gen, next_settings)) = outcome.next_write {
                 flush_plugin_settings_write(view, next_gen, next_settings, cx);
             } else if outcome.changed {
-                let show_bilingual = view.viewer_config().show_bilingual;
-                view.viewer_mut().rebuild_groups(show_bilingual);
+                rebuild_groups(view);
                 cx.notify();
             }
         }
@@ -495,8 +478,7 @@ fn finish_plugin_settings_write<V: LyricsViewerHost>(
                 );
                 host.services().push_toast(message, ToastTone::Err, cx);
                 if outcome.changed {
-                    let show_bilingual = view.viewer_config().show_bilingual;
-                    view.viewer_mut().rebuild_groups(show_bilingual);
+                    rebuild_groups(view);
                 }
                 cx.notify();
             }
@@ -739,7 +721,11 @@ fn render_config_sections<V: LyricsViewerHost>(
             READ_SOURCE_ENTRIES,
             plugin_settings.read_source,
             str::to_owned,
-            apply_read_source,
+            |v, source, cx| {
+                update_plugin_settings(v, cx, true, |s| {
+                    std::mem::replace(&mut s.read_source, source) != source
+                })
+            },
         ))
         .row(rows.drill_table(
             ("lyrics-config-save-target".to_owned(), "save-target"),
@@ -747,7 +733,11 @@ fn render_config_sections<V: LyricsViewerHost>(
             SAVE_TARGET_ENTRIES,
             plugin_settings.save_target,
             str::to_owned,
-            apply_save_target,
+            |v, target, cx| {
+                update_plugin_settings(v, cx, false, |s| {
+                    std::mem::replace(&mut s.save_target, target) != target
+                })
+            },
         ));
 
     vec![display_section, storage_section]

@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use super::state::{PropertiesMode, PropertiesTabState, SingleSubTab, TrackDraftVersion};
-use crate::shared::{cover_art, encode_cover, read_cover_file, spawn_write};
+use crate::shared::{
+    cover_art, encode_cover, finish_undo_result, pick_cover_file, read_cover_file, spawn_write,
+};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{Disableable, LogicalStyledExt, TestSupportExt};
 use gpui_kit::component::Icon;
@@ -144,7 +146,7 @@ impl TrackDraft {
     not(feature = "test-support"),
     expect(
         unreachable_pub,
-        reason = "The view is exported for plugin integration tests"
+        reason = "The pane is exposed to plugin integration tests"
     )
 )]
 pub struct SingleView {
@@ -170,11 +172,7 @@ pub struct SingleView {
     load_gen: u64,
 }
 
-impl std::fmt::Debug for SingleView {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.debug_struct("SingleView").finish_non_exhaustive()
-    }
-}
+rv_core::impl_debug_non_exhaustive!(SingleView);
 
 impl SingleView {
     pub(crate) fn new(

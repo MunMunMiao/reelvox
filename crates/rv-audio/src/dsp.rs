@@ -149,10 +149,6 @@ impl SmoothedGain {
         }
     }
 
-    pub fn from_db(gain_db: f64, smooth_frames: u32) -> Self {
-        Self::new(db_to_linear_f32(gain_db), smooth_frames)
-    }
-
     #[inline]
     pub fn current(&self) -> f32 {
         self.current
@@ -195,10 +191,6 @@ impl SmoothedGain {
         }
         self.frames_left = self.smooth_frames;
         self.step = (clean - self.current) / (self.smooth_frames as f32);
-    }
-
-    pub fn set_target_db(&mut self, gain_db: f64) {
-        self.set_target(db_to_linear_f32(gain_db));
     }
 
     #[inline]
@@ -878,6 +870,24 @@ impl BiquadEqBank {
         if frames.is_empty() {
             return;
         }
+        if frames.len() == 1 {
+            let mut xl = sanitize_input_f64(frames[0][0]);
+            let mut xr = sanitize_input_f64(frames[0][1]);
+            for stage in &mut self.stages {
+                let c = stage.coeffs;
+                let (z1, z2) = stage.state.slices_mut();
+                let yl = c.b0.mul_add(xl, z1[0]);
+                let yr = c.b0.mul_add(xr, z1[1]);
+                z1[0] = sanitize_state((-c.a1).mul_add(yl, c.b1.mul_add(xl, z2[0])));
+                z1[1] = sanitize_state((-c.a1).mul_add(yr, c.b1.mul_add(xr, z2[1])));
+                z2[0] = sanitize_state((-c.a2).mul_add(yl, c.b2 * xl));
+                z2[1] = sanitize_state((-c.a2).mul_add(yr, c.b2 * xr));
+                xl = yl;
+                xr = yr;
+            }
+            frames[0] = [sanitize_output_f32(xl), sanitize_output_f32(xr)];
+            return;
+        }
         let mut tile = [[0.0f64; 2]; STEREO_TILE_FRAMES];
         for chunk in frames.chunks_mut(STEREO_TILE_FRAMES) {
             let n = chunk.len();
@@ -1452,5 +1462,31 @@ mod tests {
                 );
             }
         }
+
+        // Stereo 1-frame fast path must match multi-frame tiled processing bit-for-bit,
+        // including NaN/Inf/subnormal sanitization.
+        let mut multi_eq = BiquadEqBank::new(48_000.0, 2, &bands).unwrap();
+        let mut single_eq = BiquadEqBank::new(48_000.0, 2, &bands).unwrap();
+        let mut stereo: Vec<[f32; 2]> = (0..128)
+            .map(|f| {
+                if f == 10 {
+                    [f32::NAN, f32::INFINITY]
+                } else if f == 20 {
+                    [1e-38, -1e-38]
+                } else {
+                    let t = f as f64 / 48_000.0;
+                    [
+                        ((t * 440.0 * std::f64::consts::TAU).sin() * 0.4) as f32,
+                        ((t * 880.0 * std::f64::consts::TAU).cos() * 0.4) as f32,
+                    ]
+                }
+            })
+            .collect();
+        let mut single_out = stereo.clone();
+        multi_eq.process_stereo_steady(stereo.as_flattened_mut());
+        for frame in &mut single_out {
+            single_eq.process_stereo_steady(frame);
+        }
+        assert_eq!(single_out, stereo, "1-frame stereo fast path diverged");
     }
 }

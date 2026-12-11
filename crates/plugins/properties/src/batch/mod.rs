@@ -13,7 +13,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use super::state::{BatchSubTab, PropertiesMode, PropertiesTabState};
-use crate::shared::{cover_art, encode_cover, read_cover_file, spawn_write};
+use crate::shared::{
+    cover_art, encode_cover, finish_undo_result, pick_cover_file, read_cover_file, spawn_write,
+};
 #[cfg(feature = "test-support")]
 pub use apply::PREVIEW_DEBOUNCE;
 use form_view::{shared_text, summary_key, toggle_line};
@@ -229,7 +231,7 @@ fn fixed_rules() -> [RuleEntry; 4] {
     not(feature = "test-support"),
     expect(
         unreachable_pub,
-        reason = "The view is exported for plugin integration tests"
+        reason = "The pane is exposed to plugin integration tests"
     )
 )]
 pub struct BatchView {
@@ -270,11 +272,7 @@ pub struct BatchView {
     subs: Vec<Subscription>,
 }
 
-impl std::fmt::Debug for BatchView {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.debug_struct("BatchView").finish_non_exhaustive()
-    }
-}
+rv_core::impl_debug_non_exhaustive!(BatchView);
 
 impl BatchView {
     pub(crate) fn new(

@@ -68,13 +68,6 @@ pub(crate) struct ImportRetry {
     pub(super) full: bool,
 }
 
-/// Inline rename request for the active worklist tab.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct WorklistDraftRequest {
-    pub worklist_id: i64,
-    pub revision: u64,
-}
-
 /// Quit dialog model. `request_id` is set only while the dialog is up.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QuitGuardUi {

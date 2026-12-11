@@ -70,6 +70,26 @@ pub use tokens::*;
 pub use wire::is_ecmascript_whitespace;
 pub use workspace::*;
 
+/// Implements [`std::fmt::Debug`] with `finish_non_exhaustive()`, optionally printing named fields.
+#[macro_export]
+macro_rules! impl_debug_non_exhaustive {
+    (opaque $($ty:ident),+ $(,)?) => {$(
+        $crate::impl_debug_non_exhaustive!($ty);
+    )+};
+    ($ty:ty => $name:expr $(, $field:ident)* $(,)?) => {
+        impl ::std::fmt::Debug for $ty {
+            fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+                let mut s = f.debug_struct($name);
+                $(s.field(stringify!($field), &self.$field);)*
+                s.finish_non_exhaustive()
+            }
+        }
+    };
+    ($ty:ident $(, $field:ident)* $(,)?) => {
+        $crate::impl_debug_non_exhaustive!($ty => stringify!($ty) $(, $field)*);
+    };
+}
+
 #[cfg(test)]
 mod contract_tests {
     use super::*;

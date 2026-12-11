@@ -57,11 +57,7 @@ pub struct WorklistTabsBar {
     _state_sub: Subscription,
 }
 
-impl std::fmt::Debug for WorklistTabsBar {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("WorklistTabsBar").finish_non_exhaustive()
-    }
-}
+rv_core::impl_debug_non_exhaustive!(WorklistTabsBar);
 
 impl WorklistTabsBar {
     pub fn new(state: Entity<LibraryState>, host: PluginHost, cx: &mut Context<Self>) -> Self {
@@ -705,99 +701,68 @@ impl WorklistActionsMenu {
             );
             let insert_left_idx = worklist_idx as i64;
             let insert_right_idx = insert_left_idx + 1;
-
-            let state_left = state.clone();
-            let state_right = state.clone();
-            let state_rename = state.clone();
-            let state_dup = state.clone();
-            let state_clear = state.clone();
-            let state_del = state.clone();
-
+            let wl_item = |item_id: &'static str,
+                           label_key: &'static str,
+                           icon: IconName,
+                           on_click: Box<dyn Fn(&mut LibraryState, &mut Context<LibraryState>)>| {
+                let s = state.clone();
+                MonoPopupMenuItem::new(item_id, t(locale, label_key), theme)
+                    .icon(icon)
+                    .on_click(move |_, _, cx| s.update(cx, |s, cx| on_click(s, cx)))
+            };
+            let mut del_row = wl_item(
+                "menu-worklist-delete",
+                "shell.worklists.action.delete",
+                IconName::Trash,
+                Box::new(move |s, cx| s.delete_worklist(id, cx)),
+            )
+            .destructive(true)
+            .disabled(only);
+            if only {
+                del_row = del_row.aria_label(format!(
+                    "{} — {}",
+                    t(locale, "shell.worklists.action.delete"),
+                    t(locale, "shell.worklists.lastListDisabled")
+                ));
+            }
             surface = surface
                 .section_label("worklist-menu-header", header)
-                .item(
-                    MonoPopupMenuItem::new(
-                        "menu-worklist-insert-left",
-                        t(locale, "shell.worklists.action.insertLeft"),
-                        theme,
-                    )
-                    .icon(IconName::Plus)
-                    .on_click(move |_, _, cx| {
-                        state_left.update(cx, |s, cx| {
-                            s.create_worklist(None, Some(insert_left_idx), cx);
-                        });
-                    }),
-                )
-                .item(
-                    MonoPopupMenuItem::new(
-                        "menu-worklist-insert-right",
-                        t(locale, "shell.worklists.action.insertRight"),
-                        theme,
-                    )
-                    .icon(IconName::Plus)
-                    .on_click(move |_, _, cx| {
-                        state_right.update(cx, |s, cx| {
-                            s.create_worklist(None, Some(insert_right_idx), cx);
-                        });
-                    }),
-                )
+                .item(wl_item(
+                    "menu-worklist-insert-left",
+                    "shell.worklists.action.insertLeft",
+                    IconName::Plus,
+                    Box::new(move |s, cx| s.create_worklist(None, Some(insert_left_idx), cx)),
+                ))
+                .item(wl_item(
+                    "menu-worklist-insert-right",
+                    "shell.worklists.action.insertRight",
+                    IconName::Plus,
+                    Box::new(move |s, cx| s.create_worklist(None, Some(insert_right_idx), cx)),
+                ))
+                .separator()
+                .item(wl_item(
+                    "menu-worklist-rename",
+                    "shell.worklists.action.rename",
+                    IconName::Pencil,
+                    Box::new(move |s, cx| s.start_rename_worklist(id, cx)),
+                ))
+                .item(wl_item(
+                    "menu-worklist-duplicate",
+                    "shell.worklists.action.duplicate",
+                    IconName::Copy,
+                    Box::new(move |s, cx| s.duplicate_worklist(id, cx)),
+                ))
                 .separator()
                 .item(
-                    MonoPopupMenuItem::new(
-                        "menu-worklist-rename",
-                        t(locale, "shell.worklists.action.rename"),
-                        theme,
-                    )
-                    .icon(IconName::Pencil)
-                    .on_click(move |_, _, cx| {
-                        state_rename.update(cx, |s, cx| s.start_rename_worklist(id, cx));
-                    }),
-                )
-                .item(
-                    MonoPopupMenuItem::new(
-                        "menu-worklist-duplicate",
-                        t(locale, "shell.worklists.action.duplicate"),
-                        theme,
-                    )
-                    .icon(IconName::Copy)
-                    .on_click(move |_, _, cx| {
-                        state_dup.update(cx, |s, cx| s.duplicate_worklist(id, cx));
-                    }),
-                )
-                .separator()
-                .item(
-                    MonoPopupMenuItem::new(
+                    wl_item(
                         "menu-worklist-clear",
-                        t(locale, "shell.worklists.action.clear"),
-                        theme,
+                        "shell.worklists.action.clear",
+                        IconName::Eraser,
+                        Box::new(move |s, cx| s.request_clear_worklist(id, cx)),
                     )
-                    .icon(IconName::Eraser)
-                    .destructive(true)
-                    .on_click(move |_, _, cx| {
-                        state_clear.update(cx, |s, cx| s.request_clear_worklist(id, cx));
-                    }),
+                    .destructive(true),
                 )
-                .item({
-                    let mut row = MonoPopupMenuItem::new(
-                        "menu-worklist-delete",
-                        t(locale, "shell.worklists.action.delete"),
-                        theme,
-                    )
-                    .icon(IconName::Trash)
-                    .destructive(true)
-                    .disabled(only)
-                    .on_click(move |_, _, cx| {
-                        state_del.update(cx, |s, cx| s.delete_worklist(id, cx));
-                    });
-                    if only {
-                        row = row.aria_label(format!(
-                            "{} — {}",
-                            t(locale, "shell.worklists.action.delete"),
-                            t(locale, "shell.worklists.lastListDisabled")
-                        ));
-                    }
-                    row
-                });
+                .item(del_row);
         }
 
         Some(surface.into_any_element())

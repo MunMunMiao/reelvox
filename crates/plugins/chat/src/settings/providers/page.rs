@@ -1,5 +1,8 @@
 use super::*;
-use crate::settings::{Navigation, focused_input, submit_on_enter};
+use crate::settings::{
+    Navigation, add_icon_button, clear_masked_inputs, focused_input, submit_on_enter,
+    subscribe_input_changes,
+};
 use gpui_kit::component::input::InputEvent;
 use gpui_kit::{Render, Subscription};
 use rv_plugin_api::settings::{SettingsPageChrome, SettingsPageView};
@@ -25,26 +28,17 @@ impl ProvidersPage {
         cx: &mut Context<Self>,
     ) -> Self {
         let providers = ProviderPane::new(host.services().locale(cx), window, cx);
-        let mut inputs = Vec::new();
-        for input in [&providers.model_filter, &providers.key] {
-            inputs.push(cx.subscribe(input, |_, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    cx.notify();
-                }
-            }));
-        }
-        for input in [
-            &providers.edit_name,
-            &providers.edit_url,
-            &providers.edit_model,
-        ] {
-            inputs.push(cx.subscribe(input, |this, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    this.providers.error = None;
-                    cx.notify();
-                }
-            }));
-        }
+        let mut inputs =
+            subscribe_input_changes([&providers.model_filter, &providers.key], |_| {}, cx);
+        inputs.extend(subscribe_input_changes(
+            [
+                &providers.edit_name,
+                &providers.edit_url,
+                &providers.edit_model,
+            ],
+            |this: &mut Self| this.providers.error = None,
+            cx,
+        ));
         for (index, input) in [
             &providers.add_name,
             &providers.add_url,
@@ -112,15 +106,17 @@ impl SettingsPageView for ProvidersPage {
         };
         let theme = self.host.services().theme(cx);
         let actions = self.providers.selected.map(|_| {
-            MonoButton::icon_only("providers-add-btn", IconName::Plus, label.clone())
-                .variant(MonoButtonVariant::Ghost)
-                .build(&theme, cx)
-                .accessibility_label(label)
-                .on_click(cx.listener(|this, _, window, cx| {
+            add_icon_button(
+                "providers-add-btn",
+                label,
+                &theme,
+                cx,
+                cx.listener(|this, _, window, cx| {
                     begin_add(this, window, cx);
                     cx.notify();
-                }))
-                .into_any_element()
+                }),
+            )
+            .into_any_element()
         });
         SettingsPageChrome {
             breadcrumb,
@@ -142,9 +138,7 @@ impl SettingsPageView for ProvidersPage {
             self.providers.selected = None;
             self.providers.adding = false;
             self.providers.editing = false;
-            for input in [&self.providers.add_key, &self.providers.key] {
-                clear_masked_input(input, window, cx);
-            }
+            clear_masked_inputs([&self.providers.add_key, &self.providers.key], window, cx);
             set_input_text(&self.providers.model_filter, "", window, cx);
         }
         cx.notify();

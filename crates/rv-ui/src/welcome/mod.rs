@@ -337,80 +337,62 @@ fn render_step_one(
     Panel::new(*theme)
         .p(metrics::SPACE_16)
         .gap(metrics::SPACE_16)
-        .child(
+        .child(step_header(step_title, step_desc, theme))
+        .child(step_section(mode_label, mode_tabs, theme))
+        .child(step_section(
+            theme_label,
             div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .text_size(metrics::FONT_SIZE_LG)
-                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .text_color(theme.fg)
-                        .child(step_title),
-                )
-                .child(
-                    div()
-                        .text_size(metrics::FONT_SIZE_SM)
-                        .text_color(theme.fg_2)
-                        .child(step_desc),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
+                .flex_row_dir(cx)
+                .flex_wrap()
                 .gap_2()
-                .child(
-                    div()
-                        .text_size(metrics::FONT_SIZE_SM)
-                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                        .text_color(theme.fg)
-                        .child(mode_label),
-                )
-                .child(mode_tabs),
-        )
-        .child(
+                .children(theme_cards),
+            theme,
+        ))
+        .child(step_section(
+            locale_label,
             div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(
-                    div()
-                        .text_size(metrics::FONT_SIZE_SM)
-                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                        .text_color(theme.fg)
-                        .child(theme_label),
-                )
-                .child(
-                    div()
-                        .flex_row_dir(cx)
-                        .flex_wrap()
-                        .gap_2()
-                        .children(theme_cards),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(
-                    div()
-                        .text_size(metrics::FONT_SIZE_SM)
-                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                        .text_color(theme.fg)
-                        .child(locale_label),
-                )
-                .child(
-                    div()
-                        .flex_row_dir(cx)
-                        .flex_wrap()
-                        .gap_1p5()
-                        .children(locale_buttons),
-                ),
-        )
+                .flex_row_dir(cx)
+                .flex_wrap()
+                .gap_1p5()
+                .children(locale_buttons),
+            theme,
+        ))
         .into_any_element()
+}
+
+fn step_header(title: String, desc: String, theme: &MonoTheme) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            div()
+                .text_size(metrics::FONT_SIZE_LG)
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .text_color(theme.fg)
+                .child(title),
+        )
+        .child(
+            div()
+                .text_size(metrics::FONT_SIZE_SM)
+                .text_color(theme.fg_2)
+                .child(desc),
+        )
+}
+
+fn step_section(label: String, content: impl IntoElement, theme: &MonoTheme) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .text_size(metrics::FONT_SIZE_SM)
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .text_color(theme.fg)
+                .child(label),
+        )
+        .child(content)
 }
 
 fn render_step_two(
@@ -452,25 +434,7 @@ fn render_step_two(
     Panel::new(*theme)
         .p(metrics::SPACE_16)
         .gap(metrics::SPACE_16)
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .text_size(metrics::FONT_SIZE_LG)
-                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .text_color(theme.fg)
-                        .child(step_title.clone()),
-                )
-                .child(
-                    div()
-                        .text_size(metrics::FONT_SIZE_SM)
-                        .text_color(theme.fg_2)
-                        .child(step_desc),
-                ),
-        )
+        .child(step_header(step_title.clone(), step_desc, theme))
         .child(
             RadioGroup::new("welcome-presets-group")
                 .aria_label(step_title)

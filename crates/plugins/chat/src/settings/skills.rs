@@ -13,7 +13,6 @@ use rv_ui_kit::theme::metrics;
 
 use std::path::Path;
 
-use gpui_kit::FontWeight;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{Disableable, LogicalStyledExt as _, SelectableText, TestSupportExt};
 use gpui_kit::component::input::{Enter, InputState};
@@ -38,7 +37,8 @@ use rv_ui_kit::components::{MonoButton, MonoButtonSize, MonoButtonVariant, Toast
 use rv_ui_kit::theme::{MonoTheme, mono_font_family};
 
 use crate::settings::{
-    debug_non_exhaustive, err_banner, input_field, set_input_text, sync_input_placeholders,
+    debug_non_exhaustive, detail_heading, err_banner, form_action_row, info_line, input_field,
+    list_pane_shell, set_input_text, sync_input_placeholders,
 };
 use rv_plugin_api::settings::{retry_banner, segmented_tabs_control, settings_empty_state};
 
@@ -596,28 +596,22 @@ fn install_form(
                 })),
         )
         .children(error.map(|error| err_banner("skill-install-error", error, theme)))
-        .child(
-            div()
-                .flex_row_dir(cx)
-                .gap_2()
-                .child(
-                    MonoButton::new("skill-install-submit", text("skills.install.submit"))
-                        .variant(MonoButtonVariant::Primary)
-                        .build(theme, cx)
-                        .disabled(busy || view.skills.picking_install)
-                        .on_click(cx.listener(|this, _event, _window, cx| install(this, cx))),
-                )
-                .child(
-                    MonoButton::new("skill-install-cancel", text("skills.install.cancel"))
-                        .variant(MonoButtonVariant::Ghost)
-                        .build(theme, cx)
-                        .on_click(cx.listener(|this, _event, window, cx| {
-                            this.skills.close_install();
-                            this.navigation.focus.focus(window, cx);
-                            cx.notify();
-                        })),
-                ),
-        )
+        .child(form_action_row(
+            (
+                "skill-install-submit",
+                text("skills.install.submit"),
+                busy || view.skills.picking_install,
+            ),
+            ("skill-install-cancel", text("skills.install.cancel")),
+            theme,
+            cx,
+            cx.listener(|this, _event, _window, cx| install(this, cx)),
+            cx.listener(|this, _event, window, cx| {
+                this.skills.close_install();
+                this.navigation.focus.focus(window, cx);
+                cx.notify();
+            }),
+        ))
         .test_support()
 }
 

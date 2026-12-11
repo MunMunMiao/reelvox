@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 
 use gpui_kit::base::test_support::{ElementSnapshot, TextSnapshot, snapshots, texts};
 use gpui_kit::test::TestWindowExt;
-use gpui_kit::{App, Bounds, ElementId, Pixels, SharedString, Window};
+use gpui_kit::{Bounds, ElementId, Pixels, SharedString, Window};
 use serde::{Deserialize, Serialize};
 
 /// Floating overlay/popover/modal scopes that render in separate paint layers
@@ -89,6 +89,16 @@ impl RectSnapshot {
         }
     }
 
+    pub fn from_viewport(window: &Window) -> Self {
+        let viewport_size = window.viewport_size();
+        Self {
+            x: 0.0,
+            y: 0.0,
+            width: round_px(viewport_size.width.as_f32()),
+            height: round_px(viewport_size.height.as_f32()),
+        }
+    }
+
     pub fn right(self) -> f32 {
         self.x + self.width
     }
@@ -143,17 +153,6 @@ pub struct UiNodeSnapshot {
     pub alternative: Option<bool>,
 }
 
-impl UiNodeSnapshot {
-    /// Last named/indexed identifier in `path`, ignoring anonymous `<view>` wrappers.
-    pub fn leaf_id(&self) -> Option<&str> {
-        self.path
-            .iter()
-            .rev()
-            .map(String::as_str)
-            .find(|segment| !segment.starts_with('<'))
-    }
-}
-
 /// Complete deterministic UI tree dump for a rendered GPUI window.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UiTreeSnapshot {
@@ -164,13 +163,7 @@ pub struct UiTreeSnapshot {
 impl UiTreeSnapshot {
     /// Capture observed elements and painted texts from the window's last drawn frame.
     pub fn capture(window: &Window) -> Self {
-        let viewport_size = window.viewport_size();
-        let viewport = RectSnapshot {
-            x: 0.0,
-            y: 0.0,
-            width: round_px(viewport_size.width.as_f32()),
-            height: round_px(viewport_size.height.as_f32()),
-        };
+        let viewport = RectSnapshot::from_viewport(window);
 
         let raw_elements = snapshots(window);
         let raw_texts = texts(window);
@@ -231,14 +224,6 @@ impl UiTreeSnapshot {
             (node.role.is_some() || node.alternative.is_none())
                 && node.path.last().map(String::as_str) == Some(id)
         })
-    }
-
-    /// Return all nodes strictly inside `scope_id` (or matching `scope_id` itself).
-    pub fn nodes_in_scope(&self, scope_id: &str) -> Vec<&UiNodeSnapshot> {
-        self.nodes
-            .iter()
-            .filter(|node| node.path.iter().any(|segment| segment == scope_id))
-            .collect()
     }
 }
 
@@ -308,12 +293,6 @@ pub fn dump_ui_tree_json(window: &Window) -> String {
     UiTreeSnapshot::capture(window).to_json_pretty()
 }
 
-/// Complete a fresh frame and export the deterministic UI tree JSON.
-pub fn render_and_dump_ui_tree_json(window: &mut Window, cx: &mut App) -> String {
-    window.render_frame(cx);
-    dump_ui_tree_json(window)
-}
-
 /// Details of two visible painted text runs colliding in the same paint layer.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextOverlapViolation {
@@ -344,46 +323,47 @@ fn is_duplicate_text_instrumentation(
     path_nested && text_nested
 }
 
+fn collect_invisible_paths(elems: &[ElementSnapshot]) -> HashSet<Vec<ElementId>> {
+    elems
+        .iter()
+        .filter(|e| !e.visible())
+        .map(|e| e.path().to_vec())
+        .collect()
+}
+
+fn has_invisible_ancestor(path: &[ElementId], invisible: &HashSet<Vec<ElementId>>) -> bool {
+    (1..=path.len()).any(|len| invisible.contains(&path[..len]))
+}
+
 /// Detect unexpected collisions among visible, non-alternative painted text runs.
 pub fn find_unexpected_text_overlaps(
     window: &Window,
     scope: Option<&str>,
 ) -> Vec<TextOverlapViolation> {
     let raw_elements = snapshots(window);
-    let mut invisible_paths: HashSet<Vec<ElementId>> = HashSet::new();
-    for elem in &raw_elements {
-        if !elem.visible() {
-            invisible_paths.insert(elem.path().to_vec());
-        }
-    }
+    let invisible_paths = collect_invisible_paths(&raw_elements);
 
     let candidates: Vec<(Vec<String>, String, RectSnapshot)> = texts(window)
         .into_iter()
-        .filter(|snap| {
-            if !snap.visible() || snap.is_alternative() || snap.text().trim().is_empty() {
-                return false;
-            }
-            let raw_path = snap.path();
-            if (1..=raw_path.len()).any(|len| invisible_paths.contains(&raw_path[..len])) {
-                return false;
+        .filter_map(|snap| {
+            if !snap.visible()
+                || snap.is_alternative()
+                || snap.text().trim().is_empty()
+                || has_invisible_ancestor(snap.path(), &invisible_paths)
+            {
+                return None;
             }
             let rect = RectSnapshot::from_bounds(snap.bounds());
             if rect.width <= 1.0 || rect.height <= 1.0 {
-                return false;
+                return None;
             }
-            let norm = normalize_path(raw_path);
-            if let Some(scope_id) = scope {
-                norm.iter().any(|segment| segment == scope_id)
-            } else {
-                true
+            let norm = normalize_path(snap.path());
+            if let Some(scope_id) = scope
+                && !norm.iter().any(|segment| segment == scope_id)
+            {
+                return None;
             }
-        })
-        .map(|snap| {
-            (
-                normalize_path(snap.path()),
-                snap.text().to_owned(),
-                RectSnapshot::from_bounds(snap.bounds()),
-            )
+            Some((norm, snap.text().to_owned(), rect))
         })
         .collect();
 
@@ -449,13 +429,7 @@ pub fn assert_no_unexpected_text_overlap(window: &Window, scope: Option<&str>) {
 /// completely inside the window viewport.
 #[track_caller]
 pub fn assert_within_viewport(window: &Window, ids: &[&str]) {
-    let viewport_size = window.viewport_size();
-    let viewport = RectSnapshot {
-        x: 0.0,
-        y: 0.0,
-        width: round_px(viewport_size.width.as_f32()),
-        height: round_px(viewport_size.height.as_f32()),
-    };
+    let viewport = RectSnapshot::from_viewport(window);
     for &id in ids {
         let snap = window.find(SharedString::from(id.to_owned()));
         let rect = RectSnapshot::from_bounds(snap.bounds());
@@ -499,13 +473,7 @@ fn is_horizontal_scroll_id(segment: &str) -> bool {
 ///   must still fit horizontally (`x` and `right`) inside `container_id` and the viewport.
 #[track_caller]
 pub fn assert_subtree_contained(window: &Window, container_id: &str) {
-    let viewport_size = window.viewport_size();
-    let viewport = RectSnapshot {
-        x: 0.0,
-        y: 0.0,
-        width: round_px(viewport_size.width.as_f32()),
-        height: round_px(viewport_size.height.as_f32()),
-    };
+    let viewport = RectSnapshot::from_viewport(window);
     let container_snap = window.find(SharedString::from(container_id.to_owned()));
     let container_rect = RectSnapshot::from_bounds(container_snap.bounds());
     assert!(
@@ -520,12 +488,7 @@ pub fn assert_subtree_contained(window: &Window, container_id: &str) {
     let container_layer = paint_layer(&container_norm);
 
     let all_elements = snapshots(window);
-    let mut invisible_paths: HashSet<Vec<ElementId>> = HashSet::new();
-    for entry in &all_elements {
-        if !entry.visible() {
-            invisible_paths.insert(entry.path().to_vec());
-        }
-    }
+    let invisible_paths = collect_invisible_paths(&all_elements);
 
     let check_descendant = |kind: &str, desc: &str, norm: &[String], rect: RectSnapshot| {
         let Some(pos) = norm.iter().position(|seg| seg == container_id) else {
@@ -562,29 +525,24 @@ pub fn assert_subtree_contained(window: &Window, container_id: &str) {
     };
 
     for elem in &all_elements {
-        if !elem.visible() {
-            continue;
-        }
-        let raw_path = elem.path();
-        if (1..=raw_path.len()).any(|len| invisible_paths.contains(&raw_path[..len])) {
+        if !elem.visible() || has_invisible_ancestor(elem.path(), &invisible_paths) {
             continue;
         }
         let rect = RectSnapshot::from_bounds(elem.bounds());
         if rect.width <= 0.5 || rect.height <= 0.5 {
             continue;
         }
-        let norm = normalize_path(raw_path);
+        let norm = normalize_path(elem.path());
         let label = norm.last().map(String::as_str).unwrap_or("<elem>");
         check_descendant("element", label, &norm, rect);
     }
 
     for text_snap in texts(window) {
-        if !text_snap.visible() || text_snap.is_alternative() || text_snap.text().trim().is_empty()
+        if !text_snap.visible()
+            || text_snap.is_alternative()
+            || text_snap.text().trim().is_empty()
+            || has_invisible_ancestor(text_snap.path(), &invisible_paths)
         {
-            continue;
-        }
-        let raw_path = text_snap.path();
-        if (1..=raw_path.len()).any(|len| invisible_paths.contains(&raw_path[..len])) {
             continue;
         }
         let mut rect = RectSnapshot::from_bounds(text_snap.bounds());
@@ -604,7 +562,7 @@ pub fn assert_subtree_contained(window: &Window, container_id: &str) {
                 rect.width = round_px((rect.width - hanging).max(0.0));
             }
         }
-        let norm = normalize_path(raw_path);
+        let norm = normalize_path(text_snap.path());
         check_descendant("text", raw_text, &norm, rect);
     }
 }
@@ -613,13 +571,7 @@ pub fn assert_subtree_contained(window: &Window, container_id: &str) {
 /// fits inside the viewport, and is not clipped by any non-scrolling observed ancestor.
 #[track_caller]
 pub fn assert_visible_not_clipped(window: &Window, ids: &[&str]) {
-    let viewport_size = window.viewport_size();
-    let viewport = RectSnapshot {
-        x: 0.0,
-        y: 0.0,
-        width: round_px(viewport_size.width.as_f32()),
-        height: round_px(viewport_size.height.as_f32()),
-    };
+    let viewport = RectSnapshot::from_viewport(window);
     let all = snapshots(window);
     let mut bounds_by_path: HashMap<Vec<ElementId>, RectSnapshot> =
         HashMap::with_capacity(all.len());

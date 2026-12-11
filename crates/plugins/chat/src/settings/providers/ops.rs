@@ -51,6 +51,17 @@ pub(in crate::settings) fn run_action<T: Send + 'static>(
     if view.providers.busy() {
         return;
     }
+    run_blocking_mutation(view, cx, None, work, |_, _| {});
+}
+
+fn run_blocking_mutation<T: Send + 'static>(
+    view: &mut ProvidersPage,
+    cx: &mut Context<ProvidersPage>,
+    toast_key: Option<&'static str>,
+    work: impl FnOnce() -> Result<T, RpcErrorPayload> + Send + 'static,
+    on_ok: impl FnOnce(&mut ProvidersPage, T) + 'static,
+) {
+    let state = view.host.clone();
     view.providers.saving = true;
     let generation = view.providers.generation;
     blocking_rpc(&view.host, cx, true, work, move |view, result, cx| {
@@ -60,7 +71,16 @@ pub(in crate::settings) fn run_action<T: Send + 'static>(
             reload(view, cx);
         }
         if view.providers.generation == generation {
-            view.providers.error = result.err().map(|error| provider_error(view, &error, cx));
+            match result {
+                Ok(value) => {
+                    on_ok(view, value);
+                    if let Some(key) = toast_key {
+                        let message = state.t(key, cx);
+                        state.services().push_toast(message, ToastTone::Ok, cx);
+                    }
+                }
+                Err(error) => view.providers.error = Some(provider_error(view, &error, cx)),
+            }
         }
         cx.notify();
     });
@@ -71,7 +91,7 @@ fn run_window_mutation<T: Send + 'static>(
     view: &mut ProvidersPage,
     window: &mut Window,
     cx: &mut Context<ProvidersPage>,
-    toast_key: &'static str,
+    toast_key: Option<&'static str>,
     work: impl FnOnce() -> Result<T, RpcErrorPayload> + Send + 'static,
     on_ok: impl FnOnce(&mut ProvidersPage, T, &mut Window, &mut Context<ProvidersPage>) + 'static,
 ) {
@@ -97,9 +117,11 @@ fn run_window_mutation<T: Send + 'static>(
                 Ok(value) => {
                     on_ok(view, value, window, cx);
                     reload(view, cx);
-                    let message = state.t(toast_key, cx);
                     state.services().bump_ai_catalog(cx);
-                    state.services().push_toast(message, ToastTone::Ok, cx);
+                    if let Some(key) = toast_key {
+                        let message = state.t(key, cx);
+                        state.services().push_toast(message, ToastTone::Ok, cx);
+                    }
                 }
                 Err(error) => view.providers.error = Some(provider_error(view, &error, cx)),
             }
@@ -145,35 +167,23 @@ pub(in crate::settings) fn save_provider(
     let input = CreateProviderInput {
         kind: view.providers.kind,
         name,
-        base_url: if url.trim().is_empty() {
-            None
-        } else {
-            Some(url.trim().to_owned())
-        },
+        base_url: (!url.trim().is_empty()).then(|| url.trim().to_owned()),
         default_model: model.clone(),
         visible_models: Some(vec![model]),
         options: Some(options),
         enabled: Some(true),
         is_default: Some(view.providers.make_default),
-        api_key: {
-            let trimmed = key.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed.to_owned())
-            }
-        },
+        api_key: (!key.trim().is_empty()).then(|| key.trim().to_owned()),
     };
     let app = view.host.services().app(cx);
     run_window_mutation(
         view,
         window,
         cx,
-        "providers.saved",
+        Some("providers.saved"),
         move || app.providers_create(input),
         |view, created, window, cx| {
-            set_input_text(&view.providers.add_key, "", window, cx);
-            set_input_text(&view.providers.key, "", window, cx);
+            clear_inputs([&view.providers.add_key, &view.providers.key], window, cx);
             view.providers.adding = false;
             view.providers.reset_view();
             view.providers.selected = Some(created.id);
@@ -226,13 +236,10 @@ pub(in crate::settings) fn save_edit(
         view.providers.allow_insecure,
     );
     let app = view.host.services().app(cx);
-    let state = view.host.clone();
-    let generation = view.providers.generation;
-    view.providers.saving = true;
-    blocking_rpc(
-        &view.host,
+    run_blocking_mutation(
+        view,
         cx,
-        true,
+        Some("providers.saved"),
         move || {
             app.providers_update(UpdateProviderInput {
                 id,
@@ -244,33 +251,11 @@ pub(in crate::settings) fn save_edit(
                 enabled: None,
             })
         },
-        move |view, result, cx| {
-            view.providers.saving = false;
-            if view.providers.generation != generation {
-                if result.is_ok() {
-                    view.host.services().bump_ai_catalog(cx);
-                    reload(view, cx);
-                }
-                cx.notify();
-                return;
-            }
-            match result {
-                Ok(_) => {
-                    view.providers.editing = false;
-                    view.providers.error = None;
-                    reload(view, cx);
-                    let message = state.t("providers.saved", cx);
-                    state.services().bump_ai_catalog(cx);
-                    state.services().push_toast(message, ToastTone::Ok, cx);
-                }
-                Err(error) => {
-                    view.providers.error = Some(provider_error(view, &error, cx));
-                }
-            }
-            cx.notify();
+        |view, _| {
+            view.providers.editing = false;
+            view.providers.error = None;
         },
     );
-    cx.notify();
 }
 
 pub(in crate::settings) fn save_api_key(
@@ -288,12 +273,37 @@ pub(in crate::settings) fn save_api_key(
         view,
         window,
         cx,
-        "providers.keySaved",
+        Some("providers.keySaved"),
         move || app.providers_set_api_key(&SetApiKeyParams { id, api_key }),
         |view, _, window, cx| {
             view.providers.error = None;
             view.providers.clear_key_armed = false;
             clear_masked_input(&view.providers.key, window, cx);
+        },
+    );
+}
+
+pub(super) fn clear_api_key(
+    view: &mut ProvidersPage,
+    state: &PluginHost,
+    id: i64,
+    window: &mut Window,
+    cx: &mut Context<ProvidersPage>,
+) {
+    if view.providers.busy() {
+        return;
+    }
+    let app = state.services().app(cx);
+    run_window_mutation(
+        view,
+        window,
+        cx,
+        None,
+        move || app.providers_clear_api_key(&IdParams { id }),
+        |view, _, window, cx| {
+            view.providers.error = None;
+            view.providers.clear_key_armed = false;
+            set_input_text(&view.providers.key, "", window, cx);
         },
     );
 }
@@ -313,7 +323,7 @@ pub(in crate::settings) fn delete_provider(
         view,
         window,
         cx,
-        "providers.deleted",
+        Some("providers.deleted"),
         move || app.providers_delete(&IdParams { id }),
         |view, _, window, cx| {
             view.providers.selected = None;

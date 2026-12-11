@@ -9,8 +9,6 @@ pub(crate) const SEARCH_DEBOUNCE: Duration = Duration::from_millis(150);
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Modal {
     CommandCenter,
-    WorklistMenu,
-    ClearWorklist,
     Import,
     Settings,
     ImageViewer,
@@ -41,11 +39,6 @@ impl WorkbenchState {
             ),
             (Modal::Settings, self.settings_open),
             (Modal::Import, self.import_dialog.open),
-            (
-                Modal::ClearWorklist,
-                self.clear_confirm_worklist_id.is_some(),
-            ),
-            (Modal::WorklistMenu, self.worklist_menu_open()),
             (Modal::CommandCenter, self.command_center_open),
         ]
         .into_iter()
@@ -64,8 +57,6 @@ impl WorkbenchState {
             Some(Modal::ImageViewer) => self.close_image_viewer(cx),
             Some(Modal::Settings) => self.close_settings(cx),
             Some(Modal::Import) => self.close_import_dialog(cx),
-            Some(Modal::ClearWorklist) => self.cancel_clear_worklist(cx),
-            Some(Modal::WorklistMenu) => self.set_worklist_actions_for(None, cx),
             Some(Modal::CommandCenter) => self.close_command_center(cx),
             None if self.block_palette_open || self.presets_popover_open => {
                 self.block_palette_open = false;
@@ -218,12 +209,6 @@ impl WorkbenchState {
         self.quit_confirmed = true;
         cx.notify();
         true
-    }
-
-    pub fn ack_quit(&mut self, request_id: &str, cx: &mut Context<Self>) -> bool {
-        let acked = self.app.quit_ack(request_id);
-        cx.notify();
-        acked
     }
 
     pub fn confirm_quit(&mut self, request_id: &str, allow: bool, cx: &mut Context<Self>) -> bool {

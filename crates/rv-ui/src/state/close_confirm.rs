@@ -12,10 +12,6 @@ pub(super) struct PendingTabClose {
 }
 
 impl WorkbenchState {
-    pub fn request_close_canvas_tab(&mut self, tab_id: String, cx: &mut Context<Self>) {
-        self.request_close_tab_anywhere(tab_id, cx);
-    }
-
     pub fn request_close_tab_anywhere(&mut self, tab_id: String, cx: &mut Context<Self>) {
         if let Some(window_id) = self.tool_window_id_for_tab(&tab_id) {
             self.request_close_tool_window(&window_id, false, cx);

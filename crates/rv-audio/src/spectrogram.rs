@@ -959,17 +959,16 @@ fn quantize_db(db: f32) -> i16 {
     (db.clamp(DB_FLOOR, 0.0) * 100.0).round() as i16
 }
 
-#[inline]
+#[inline(always)]
 fn power_to_quantized_db(re: f32, im: f32, scale_sq: f32) -> i16 {
     const HUNDRED_DB_PER_LOG2: f32 = 1000.0 * std::f32::consts::LOG10_2;
     let power = (re * re + im * im) * scale_sq;
-    if !power.is_finite() || power <= 1.0e-16 {
-        return -16_000;
-    }
-    if power >= 1.0 {
-        return 0;
-    }
-    ((HUNDRED_DB_PER_LOG2 * fast_log2_f32(power)).round() as i16).clamp(-16_000, 0)
+    let clamped = if power.is_finite() {
+        power.clamp(1.0e-16, 1.0)
+    } else {
+        1.0e-16
+    };
+    ((HUNDRED_DB_PER_LOG2 * fast_log2_f32(clamped)).round() as i16).clamp(-16_000, 0)
 }
 
 /// One streaming STFT pass: rolling windows -> quantised columns -> stats.
@@ -1096,34 +1095,38 @@ impl Accumulator {
         }
 
         const CLIP_THRESHOLD: f32 = 1.0 - 1.0e-6;
-        let (chunks, rem) = samples[..sample_end].as_chunks::<4>();
-        let (mut p0, mut p1, mut p2, mut p3) = (self.peak_abs, 0.0f32, 0.0f32, 0.0f32);
-        let (mut s0, mut s1, mut s2, mut s3) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
-        let (mut c0, mut c1, mut c2, mut c3) = (0u64, 0u64, 0u64, 0u64);
-        for &[x0, x1, x2, x3] in chunks {
-            let (a0, a1, a2, a3) = (x0.abs(), x1.abs(), x2.abs(), x3.abs());
-            p0 = p0.max(a0);
-            p1 = p1.max(a1);
-            p2 = p2.max(a2);
-            p3 = p3.max(a3);
-            let (d0, d1, d2, d3) = (f64::from(x0), f64::from(x1), f64::from(x2), f64::from(x3));
-            s0 += d0 * d0;
-            s1 += d1 * d1;
-            s2 += d2 * d2;
-            s3 += d3 * d3;
-            c0 += u64::from(a0 >= CLIP_THRESHOLD);
-            c1 += u64::from(a1 >= CLIP_THRESHOLD);
-            c2 += u64::from(a2 >= CLIP_THRESHOLD);
-            c3 += u64::from(a3 >= CLIP_THRESHOLD);
-        }
-        let mut peak_abs = p0.max(p1).max(p2.max(p3));
-        let mut sum_sq = self.sum_sq + (s0 + s1) + (s2 + s3);
-        let mut clipped = self.clipped + (c0 + c1) + (c2 + c3);
-        for &sample in rem {
-            let magnitude = sample.abs();
-            peak_abs = peak_abs.max(magnitude);
-            sum_sq += f64::from(sample) * f64::from(sample);
-            clipped += u64::from(magnitude >= CLIP_THRESHOLD);
+        let mut peak_abs = self.peak_abs;
+        let mut sum_sq = self.sum_sq;
+        let mut clipped = self.clipped;
+        for block in samples[..sample_end].chunks(512) {
+            let (chunks, rem) = block.as_chunks::<4>();
+            let (mut p0, mut p1, mut p2, mut p3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+            let (mut s0, mut s1, mut s2, mut s3) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+            for &[x0, x1, x2, x3] in chunks {
+                p0 = p0.max(x0.abs());
+                p1 = p1.max(x1.abs());
+                p2 = p2.max(x2.abs());
+                p3 = p3.max(x3.abs());
+                let (d0, d1, d2, d3) = (f64::from(x0), f64::from(x1), f64::from(x2), f64::from(x3));
+                s0 = d0.mul_add(d0, s0);
+                s1 = d1.mul_add(d1, s1);
+                s2 = d2.mul_add(d2, s2);
+                s3 = d3.mul_add(d3, s3);
+            }
+            let mut blk_peak = p0.max(p1).max(p2.max(p3));
+            let mut blk_sq = (s0 + s1) + (s2 + s3);
+            for &sample in rem {
+                blk_peak = blk_peak.max(sample.abs());
+                let d = f64::from(sample);
+                blk_sq = d.mul_add(d, blk_sq);
+            }
+            peak_abs = peak_abs.max(blk_peak);
+            sum_sq += blk_sq;
+            if blk_peak >= CLIP_THRESHOLD {
+                for &sample in block {
+                    clipped += u64::from(sample.abs() >= CLIP_THRESHOLD);
+                }
+            }
         }
         self.peak_abs = peak_abs;
         self.sum_sq = sum_sq;
@@ -1143,6 +1146,35 @@ impl Accumulator {
             let copy_frames = advance.min(n);
             let skip = advance - copy_frames;
             let start_frame = cursor + skip;
+
+            // Fast path: when a single advance covers the full FFT window and triggers an emit
+            // on stereo interleaved input, window directly into `re`/`im` without touching rings.
+            if self.analyzed == 2
+                && stride == 2
+                && self.hop >= n
+                && copy_frames == n
+                && self.since_column + advance >= self.hop
+            {
+                let base = start_frame * 2;
+                let pairs = samples[base..base + n * 2].as_chunks::<2>().0;
+                for (((&[l, r], &w), dst_r), dst_i) in pairs
+                    .iter()
+                    .zip(&self.window_coeffs)
+                    .zip(&mut self.re)
+                    .zip(&mut self.im)
+                {
+                    *dst_r = l * w;
+                    *dst_i = r * w;
+                }
+                self.ring_pos = (self.ring_pos + advance) & mask;
+                self.filled = n;
+                self.total_frames += advance as u64;
+                cursor += advance;
+                self.emit_stereo_from_windowed();
+                self.since_column = 0;
+                continue;
+            }
+
             let write_start = (self.ring_pos + skip) & mask;
             let first_part = copy_frames.min(n - write_start);
             let second_part = copy_frames - first_part;
@@ -1214,6 +1246,86 @@ impl Accumulator {
         write_seg(start_frame + first_part, 0, second_part);
     }
 
+    /// Emits a stereo column from `self.re`/`self.im` already windowed.
+    fn emit_stereo_from_windowed(&mut self) {
+        if let Some(fft_full) = self.fft_full.as_ref() {
+            fft_full.transform(&mut self.re, &mut self.im);
+            self.store_pair_spectrum(0);
+        }
+        self.columns += 1;
+        if self.columns >= self.effective_max_columns {
+            self.merge_columns();
+        }
+    }
+
+    fn store_pair_spectrum(&mut self, pair_idx: usize) {
+        let n = self.fft_size;
+        let half = n / 2;
+        let bins = self.bins;
+        let scale_sq = self.scale_sq;
+        let ch_a = pair_idx * 2;
+        let ch_b = ch_a + 1;
+        let (head, tail) = self.grids.split_at_mut(ch_b);
+        let grid_a = &mut head[ch_a];
+        let grid_b = &mut tail[0];
+        let old_a = grid_a.len();
+        let old_b = grid_b.len();
+        grid_a.resize(old_a + bins, 0);
+        grid_b.resize(old_b + bins, 0);
+        let out_a = &mut grid_a[old_a..old_a + bins];
+        let out_b = &mut grid_b[old_b..old_b + bins];
+
+        let pair_scale_sq = 0.25 * scale_sq;
+        let ms_scale_sq = 0.0625 * scale_sq;
+        let re_s = &self.re[..n];
+        let im_s = &self.im[..n];
+
+        if pair_idx == 0
+            && let (Some(mid), Some(side)) = (self.mid_grid.as_mut(), self.side_grid.as_mut())
+        {
+            let old_m = mid.len();
+            let old_s = side.len();
+            mid.resize(old_m + bins, 0);
+            side.resize(old_s + bins, 0);
+            let out_m = &mut mid[old_m..old_m + bins];
+            let out_s = &mut side[old_s..old_s + bins];
+
+            let (r0, i0) = (re_s[0], im_s[0]);
+            out_a[0] = power_to_quantized_db(r0, 0.0, scale_sq);
+            out_b[0] = power_to_quantized_db(i0, 0.0, scale_sq);
+            out_m[0] = power_to_quantized_db(r0 + i0, 0.0, pair_scale_sq);
+            out_s[0] = power_to_quantized_db(r0 - i0, 0.0, pair_scale_sq);
+
+            for k in 1..half {
+                let m = n - k;
+                let (zr_k, zi_k, zr_m, zi_m) = (re_s[k], im_s[k], re_s[m], im_s[m]);
+                let (a_re, a_im, b_re, b_im) = (zr_k + zr_m, zi_k - zi_m, zi_k + zi_m, zr_m - zr_k);
+                out_a[k] = power_to_quantized_db(a_re, a_im, pair_scale_sq);
+                out_b[k] = power_to_quantized_db(b_re, b_im, pair_scale_sq);
+                out_m[k] = power_to_quantized_db(a_re + b_re, a_im + b_im, ms_scale_sq);
+                out_s[k] = power_to_quantized_db(a_re - b_re, a_im - b_im, ms_scale_sq);
+            }
+
+            let (rh, ih) = (re_s[half], im_s[half]);
+            out_a[half] = power_to_quantized_db(rh, 0.0, scale_sq);
+            out_b[half] = power_to_quantized_db(ih, 0.0, scale_sq);
+            out_m[half] = power_to_quantized_db(rh + ih, 0.0, pair_scale_sq);
+            out_s[half] = power_to_quantized_db(rh - ih, 0.0, pair_scale_sq);
+        } else {
+            out_a[0] = power_to_quantized_db(re_s[0], 0.0, scale_sq);
+            out_b[0] = power_to_quantized_db(im_s[0], 0.0, scale_sq);
+            for k in 1..half {
+                let m = n - k;
+                let (zr_k, zi_k, zr_m, zi_m) = (re_s[k], im_s[k], re_s[m], im_s[m]);
+                let (a_re, a_im, b_re, b_im) = (zr_k + zr_m, zi_k - zi_m, zi_k + zi_m, zr_m - zr_k);
+                out_a[k] = power_to_quantized_db(a_re, a_im, pair_scale_sq);
+                out_b[k] = power_to_quantized_db(b_re, b_im, pair_scale_sq);
+            }
+            out_a[half] = power_to_quantized_db(re_s[half], 0.0, scale_sq);
+            out_b[half] = power_to_quantized_db(im_s[half], 0.0, scale_sq);
+        }
+    }
+
     /// Computes one column for every lane and merges 2:1 when the adaptive ceiling is reached.
     fn emit_column(&mut self) {
         let n = self.fft_size;
@@ -1225,7 +1337,7 @@ impl Accumulator {
         let scale_sq = self.scale_sq;
 
         let pair_count = self.analyzed / 2;
-        if let Some(fft_full) = self.fft_full.as_ref() {
+        if self.fft_full.is_some() {
             for pair_idx in 0..pair_count {
                 let ch_a = pair_idx * 2;
                 let ch_b = ch_a + 1;
@@ -1239,52 +1351,10 @@ impl Accumulator {
                     &mut self.re,
                     &mut self.im,
                 );
-                fft_full.transform(&mut self.re, &mut self.im);
-
-                let (head, tail) = self.grids.split_at_mut(ch_b);
-                let grid_a = &mut head[ch_a];
-                let grid_b = &mut tail[0];
-                grid_a.reserve(bins);
-                grid_b.reserve(bins);
-
-                let pair_scale_sq = 0.25 * scale_sq;
-                let ms_scale_sq = 0.0625 * scale_sq;
-                let mut ms = if pair_idx == 0 {
-                    self.mid_grid.as_mut().zip(self.side_grid.as_mut())
-                } else {
-                    None
-                };
-                if let Some((mid, side)) = ms.as_mut() {
-                    mid.reserve(bins);
-                    side.reserve(bins);
+                if let Some(fft_full) = self.fft_full.as_ref() {
+                    fft_full.transform(&mut self.re, &mut self.im);
                 }
-                let push_real_bin =
-                    |a: f32,
-                     b: f32,
-                     ga: &mut Vec<i16>,
-                     gb: &mut Vec<i16>,
-                     ms: &mut Option<(&mut Vec<i16>, &mut Vec<i16>)>| {
-                        ga.push(power_to_quantized_db(a, 0.0, scale_sq));
-                        gb.push(power_to_quantized_db(b, 0.0, scale_sq));
-                        if let Some((mid, side)) = ms.as_mut() {
-                            mid.push(power_to_quantized_db(a + b, 0.0, pair_scale_sq));
-                            side.push(power_to_quantized_db(a - b, 0.0, pair_scale_sq));
-                        }
-                    };
-                push_real_bin(self.re[0], self.im[0], grid_a, grid_b, &mut ms);
-                for k in 1..half {
-                    let m = n - k;
-                    let (zr_k, zi_k, zr_m, zi_m) = (self.re[k], self.im[k], self.re[m], self.im[m]);
-                    let (a_re, a_im, b_re, b_im) =
-                        (zr_k + zr_m, zi_k - zi_m, zi_k + zi_m, zr_m - zr_k);
-                    grid_a.push(power_to_quantized_db(a_re, a_im, pair_scale_sq));
-                    grid_b.push(power_to_quantized_db(b_re, b_im, pair_scale_sq));
-                    if let Some((mid, side)) = ms.as_mut() {
-                        mid.push(power_to_quantized_db(a_re + b_re, a_im + b_im, ms_scale_sq));
-                        side.push(power_to_quantized_db(a_re - b_re, a_im - b_im, ms_scale_sq));
-                    }
-                }
-                push_real_bin(self.re[half], self.im[half], grid_a, grid_b, &mut ms);
+                self.store_pair_spectrum(pair_idx);
             }
         }
 
@@ -2791,5 +2861,116 @@ mod tests {
             spec8192_us as f64 / 500.0,
             scope_us as f64 / 10000.0,
         );
+    }
+
+    #[test]
+    fn power_to_quantized_db_and_streaming_fast_path_exact_parity() {
+        fn ref_power_to_quantized_db(re: f32, im: f32, scale_sq: f32) -> i16 {
+            const HUNDRED_DB_PER_LOG2: f32 = 1000.0 * std::f32::consts::LOG10_2;
+            let power = (re * re + im * im) * scale_sq;
+            if !power.is_finite() || power <= 1.0e-16 {
+                return -16_000;
+            }
+            if power >= 1.0 {
+                return 0;
+            }
+            ((HUNDRED_DB_PER_LOG2 * fast_log2_f32(power)).round() as i16).clamp(-16_000, 0)
+        }
+        let edge_vals: &[f32] = &[
+            0.0,
+            -0.0,
+            1e-38,
+            1e-20,
+            1e-9,
+            1e-8,
+            1e-8 * 0.999999,
+            1e-8 * 1.000001,
+            1e-4,
+            0.5,
+            0.999999,
+            1.0,
+            1.000001,
+            10.0,
+            1e20,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            f32::MIN_POSITIVE,
+        ];
+        for &re in edge_vals {
+            for &im in &[0.0f32, 1e-8, 0.5, f32::NAN, f32::INFINITY] {
+                for &scale_sq in &[1.0f32, 0.25, 0.0625, 1e-4] {
+                    let got = power_to_quantized_db(re, im, scale_sq);
+                    let exp = ref_power_to_quantized_db(re, im, scale_sq);
+                    assert_eq!(
+                        got, exp,
+                        "power_to_quantized_db mismatch for re={re} im={im} scale_sq={scale_sq}"
+                    );
+                }
+            }
+        }
+
+        let frames = 44_100 * 6;
+        let mut pcm = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let t = i as f32 * 0.017;
+            let l = (t.sin() * 0.7 + (t * 7.3).cos() * 0.35).clamp(-1.0, 1.0);
+            let r = ((t * 1.3).cos() * 0.8 + (t * 5.1).sin() * 0.25).clamp(-1.0, 1.0);
+            pcm.push(l);
+            pcm.push(r);
+        }
+        for &(fft_size, max_cols) in &[(2048, 32), (4096, 32), (2048, 256), (4096, 512)] {
+            let mut whole = Accumulator::new(
+                44_100,
+                2,
+                fft_size,
+                WindowKind::Hann,
+                max_cols,
+                Some(frames as f64),
+            );
+            whole.push_interleaved(&pcm);
+            let ref_data = whole.finish();
+
+            let chunk_pattern = [17, 511, 512, 1024, 4095, 4096, 4097, 8192, 1500, 16384, 3];
+            let mut chunked = Accumulator::new(
+                44_100,
+                2,
+                fft_size,
+                WindowKind::Hann,
+                max_cols,
+                Some(frames as f64),
+            );
+            let mut frame_off = 0usize;
+            let mut pat_idx = 0usize;
+            while frame_off < frames {
+                let take = chunk_pattern[pat_idx % chunk_pattern.len()].min(frames - frame_off);
+                chunked.push_interleaved(&pcm[frame_off * 2..(frame_off + take) * 2]);
+                frame_off += take;
+                pat_idx += 1;
+            }
+            let got_data = chunked.finish();
+            assert_eq!(
+                got_data.columns, ref_data.columns,
+                "columns mismatch fft={fft_size} max={max_cols}"
+            );
+            assert_eq!(
+                got_data.grids, ref_data.grids,
+                "grids mismatch fft={fft_size} max={max_cols}"
+            );
+            assert_eq!(
+                got_data.mid_grid, ref_data.mid_grid,
+                "mid_grid mismatch fft={fft_size} max={max_cols}"
+            );
+            assert_eq!(
+                got_data.side_grid, ref_data.side_grid,
+                "side_grid mismatch fft={fft_size} max={max_cols}"
+            );
+            assert_eq!(
+                got_data.stats.clipped_samples,
+                ref_data.stats.clipped_samples
+            );
+            assert!((got_data.stats.peak_dbfs - ref_data.stats.peak_dbfs).abs() < 1e-4);
+            assert!((got_data.stats.rms_dbfs - ref_data.stats.rms_dbfs).abs() < 1e-4);
+        }
     }
 }

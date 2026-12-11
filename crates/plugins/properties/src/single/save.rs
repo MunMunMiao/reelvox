@@ -212,24 +212,14 @@ impl SingleView {
             cx,
             async move { app.undo_batch(&UndoBatchParams { batch_id }).await },
             move |host, result, tab_is_live, cx| {
-                let services = host.services();
                 let success = result.is_ok();
-                if success {
-                    if services.last_edit_batch_id(cx) == Some(batch_id) {
-                        services.set_last_edit_batch_id(None, cx);
-                    }
-                    if tab_is_live && let Some(submitted) = submitted.as_ref() {
-                        clear_dock_draft(host, &tab_id, submitted, None, cx);
-                    }
-                    services.push_toast(host.t("library.bulk.undoDone", cx), ToastTone::Ok, cx);
-                    services.reload_after_write(cx);
-                } else {
-                    services.push_toast(
-                        host.t("inspector.status.undoFailed", cx),
-                        ToastTone::Err,
-                        cx,
-                    );
+                if success
+                    && tab_is_live
+                    && let Some(submitted) = submitted.as_ref()
+                {
+                    clear_dock_draft(host, &tab_id, submitted, None, cx);
                 }
+                finish_undo_result(host, batch_id, success, cx);
                 if tab_is_live {
                     finish_track_write(&drafts, &tab_id, success, None, cx);
                 }
@@ -302,11 +292,7 @@ impl SingleView {
         spawn_blocking(
             &self.host,
             cx,
-            move || {
-                rfd::FileDialog::new()
-                    .add_filter(&filter_name, &["jpg", "jpeg", "png", "webp"])
-                    .pick_file()
-            },
+            move || pick_cover_file(&filter_name),
             |this, path, cx| {
                 if let Some(path) = path {
                     this.stage_cover(path, cx);

@@ -63,25 +63,33 @@ impl PlaybackPane {
     }
 }
 
-fn mode_key(mode: PlaybackMode) -> &'static str {
-    match mode {
-        PlaybackMode::Sequential => "player.mode.sequential",
-        PlaybackMode::RepeatAll => "player.mode.repeatAll",
-        PlaybackMode::RepeatOne => "player.mode.repeatOne",
-        PlaybackMode::Random => "player.mode.random",
-        PlaybackMode::Shuffle => "player.mode.shuffle",
-    }
-}
-
-fn mode_id(mode: PlaybackMode) -> &'static str {
-    match mode {
-        PlaybackMode::Sequential => "settings-playback-mode-sequential",
-        PlaybackMode::RepeatAll => "settings-playback-mode-repeat-all",
-        PlaybackMode::RepeatOne => "settings-playback-mode-repeat-one",
-        PlaybackMode::Random => "settings-playback-mode-random",
-        PlaybackMode::Shuffle => "settings-playback-mode-shuffle",
-    }
-}
+const PLAYBACK_MODES: [(PlaybackMode, &str, &str); 5] = [
+    (
+        PlaybackMode::Sequential,
+        "settings-playback-mode-sequential",
+        "player.mode.sequential",
+    ),
+    (
+        PlaybackMode::RepeatAll,
+        "settings-playback-mode-repeat-all",
+        "player.mode.repeatAll",
+    ),
+    (
+        PlaybackMode::RepeatOne,
+        "settings-playback-mode-repeat-one",
+        "player.mode.repeatOne",
+    ),
+    (
+        PlaybackMode::Random,
+        "settings-playback-mode-random",
+        "player.mode.random",
+    ),
+    (
+        PlaybackMode::Shuffle,
+        "settings-playback-mode-shuffle",
+        "player.mode.shuffle",
+    ),
+];
 
 const CACHE_PRESETS: [(&str, &str, Option<i64>); 5] = [
     (
@@ -204,14 +212,7 @@ pub(super) fn render_rows(
             "settings-playback-mode-options",
             text("settings.playback.mode"),
         ),
-        [
-            PlaybackMode::Sequential,
-            PlaybackMode::RepeatAll,
-            PlaybackMode::RepeatOne,
-            PlaybackMode::Random,
-            PlaybackMode::Shuffle,
-        ]
-        .map(|mode| (mode_id(mode), text(mode_key(mode)), mode)),
+        PLAYBACK_MODES.map(|(mode, id, key)| (id, text(key), mode)),
         playback.mode,
         &theme,
         move |mode, cx| mode_state.update(cx, |state, cx| state.set_playback_mode(mode, cx)),
@@ -275,18 +276,9 @@ pub(super) fn render_rows(
                     .checked(playback.transcode_fallback)
                     .accessibility_label(text("settings.playback.transcode"))
                     .on_click(move |checked, _window, cx| {
-                        let checked = *checked;
-                        transcode_state.update(cx, |state, cx| {
-                            let mut playback = state.settings().playback;
-                            playback.transcode_fallback = checked;
-                            state.patch_settings(
-                                SettingsPatch {
-                                    playback: Some(Some(playback)),
-                                    ..SettingsPatch::default()
-                                },
-                                cx,
-                            );
-                        });
+                        let mut next = transcode_state.read(cx).settings().playback;
+                        next.transcode_fallback = *checked;
+                        patch_playback(&transcode_state, next, cx);
                     }),
             )
             .into_any_element(),
@@ -377,7 +369,7 @@ pub(super) fn render_rows(
             ))
             .child(clear_cache_button(
                 "settings-clear-cover-cache",
-                rv_i18n::t(locale, "settings.playback.coverCacheClear").to_owned(),
+                text("settings.playback.coverCacheClear"),
                 clearing_cover,
                 true,
                 state,
@@ -541,27 +533,34 @@ fn cache_status_row(
     } else {
         1.0
     };
+    let workbench = state.read(cx);
     let size_label = format_bytes(bytes);
     let files_label = files.to_string();
     let limit_label = format_bytes(limit);
     let limit_text = if limit > 0 {
-        state.read(cx).t_args(
+        workbench.t_args(
             "settings.playback.cacheLimit",
             &[("size", limit_label.as_str())],
         )
     } else {
-        state.read(cx).t("settings.playback.cacheNoLimit")
+        workbench.t("settings.playback.cacheNoLimit")
     };
-    let size_text = state.read(cx).t_args(
+    let size_text = workbench.t_args(
         "settings.playback.cacheBytes",
         &[("size", size_label.as_str())],
     );
-    let files_text = state.read(cx).t_args(
+    let files_text = workbench.t_args(
         "settings.playback.cacheFiles",
         &[("count", files_label.as_str())],
     );
-    let usage_label = state.read(cx).t("settings.playback.cacheUsageBar");
+    let usage_label = workbench.t("settings.playback.cacheUsageBar");
     let summary = format!("{size_text}; {files_text}; {limit_text}");
+    let line = |text: String, size, color| {
+        div()
+            .text_size(size)
+            .text_color(color)
+            .child(text.clone().test_text(text))
+    };
     div()
         .id("settings-cache-status")
         .font_features(tabular_font_features())
@@ -569,24 +568,9 @@ fn cache_status_row(
         .flex_col()
         .gap_1()
         .aria_label(summary)
-        .child(
-            div()
-                .text_size(metrics::FONT_SIZE_SM)
-                .text_color(theme.fg)
-                .child(size_text.clone().test_text(size_text)),
-        )
-        .child(
-            div()
-                .text_size(metrics::FONT_SIZE_XS)
-                .text_color(theme.fg_2)
-                .child(files_text.clone().test_text(files_text)),
-        )
-        .child(
-            div()
-                .text_size(metrics::FONT_SIZE_XS)
-                .text_color(theme.fg_2)
-                .child(limit_text.clone().test_text(limit_text)),
-        )
+        .child(line(size_text, metrics::FONT_SIZE_SM, theme.fg))
+        .child(line(files_text, metrics::FONT_SIZE_XS, theme.fg_2))
+        .child(line(limit_text, metrics::FONT_SIZE_XS, theme.fg_2))
         .child(
             MonoProgress::new("settings-cache-usage", *theme)
                 .size(MonoProgressSize::Xs)

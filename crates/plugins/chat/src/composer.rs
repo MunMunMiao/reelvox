@@ -367,13 +367,28 @@ fn queued_list(pane: &ChatView, cx: &mut Context<ChatView>) -> AnyElement {
         .p(metrics::SPACE_6)
         .aria_label(SharedString::from(pane.t(cx, "agent.composer.queueLabel")));
     for item in pane.conversation.queued.clone() {
-        let edit_id = item.id;
-        let send_id = item.id;
-        let cancel_id = item.id;
+        let id = item.id;
         let can_send = !pane.is_streaming() && !pane.busy_action;
+        let queue_btn =
+            |prefix: &str,
+             icon: IconName,
+             label_key: &str,
+             disabled: bool,
+             cx: &mut Context<ChatView>,
+             on_click: fn(&mut ChatView, u64, &mut Context<ChatView>)| {
+                MonoButton::icon_only(format!("{prefix}-{id}"), icon, pane.t(cx, label_key))
+                    .variant(MonoButtonVariant::Subtle)
+                    .size(MonoButtonSize::Xs)
+                    .build_base(&theme)
+                    .disabled(disabled)
+                    .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation()
+                    })
+                    .on_click(cx.listener(move |pane, _, _, cx| on_click(pane, id, cx)))
+            };
         list = list.child(
             div()
-                .id(SharedString::from(format!("chat-queued-{}", item.id)))
+                .id(SharedString::from(format!("chat-queued-{id}")))
                 .test_support()
                 .role(Role::ListItem)
                 .flex_row_dir(cx)
@@ -401,49 +416,30 @@ fn queued_list(pane: &ChatView, cx: &mut Context<ChatView>) -> AnyElement {
                         .text_size(metrics::FONT_SIZE_SM)
                         .child(item.text.clone().test_text(item.text.clone())),
                 )
-                .child(
-                    MonoButton::icon_only(
-                        format!("chat-queue-edit-{}", item.id),
-                        IconName::Pencil,
-                        pane.t(cx, "agent.menu.rename"),
-                    )
-                    .variant(MonoButtonVariant::Subtle)
-                    .size(MonoButtonSize::Xs)
-                    .build_base(&theme)
-                    .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation()
-                    })
-                    .on_click(cx.listener(move |pane, _, _, cx| pane.edit_queued(edit_id, cx))),
-                )
-                .child(
-                    MonoButton::icon_only(
-                        format!("chat-queue-send-{}", item.id),
-                        IconName::ArrowUp,
-                        pane.t(cx, "agent.composer.send"),
-                    )
-                    .variant(MonoButtonVariant::Subtle)
-                    .size(MonoButtonSize::Xs)
-                    .build_base(&theme)
-                    .disabled(!can_send)
-                    .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation()
-                    })
-                    .on_click(cx.listener(move |pane, _, _, cx| pane.send_queued_now(send_id, cx))),
-                )
-                .child(
-                    MonoButton::icon_only(
-                        format!("chat-queue-cancel-{}", item.id),
-                        IconName::X,
-                        pane.t(cx, "agent.composer.queueCancel"),
-                    )
-                    .variant(MonoButtonVariant::Subtle)
-                    .size(MonoButtonSize::Xs)
-                    .build_base(&theme)
-                    .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation()
-                    })
-                    .on_click(cx.listener(move |pane, _, _, cx| pane.cancel_queued(cancel_id, cx))),
-                ),
+                .child(queue_btn(
+                    "chat-queue-edit",
+                    IconName::Pencil,
+                    "agent.menu.rename",
+                    false,
+                    cx,
+                    ChatView::edit_queued,
+                ))
+                .child(queue_btn(
+                    "chat-queue-send",
+                    IconName::ArrowUp,
+                    "agent.composer.send",
+                    !can_send,
+                    cx,
+                    ChatView::send_queued_now,
+                ))
+                .child(queue_btn(
+                    "chat-queue-cancel",
+                    IconName::X,
+                    "agent.composer.queueCancel",
+                    false,
+                    cx,
+                    ChatView::cancel_queued,
+                )),
         );
     }
     list.into_any_element()

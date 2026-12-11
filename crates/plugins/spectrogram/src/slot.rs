@@ -65,6 +65,21 @@ impl TrackSlot {
         }
     }
 
+    pub(crate) fn advance_partial_reveal(&mut self) {
+        if self.is_partial
+            && let Some(data) = &self.data
+        {
+            let expected = self.expected_duration_sec();
+            let raw_cov = if expected > 0.0 {
+                (data.stats().duration_secs / expected) as f32
+            } else {
+                1.0
+            }
+            .clamp(0.0, 1.0);
+            self.target_reveal = self.target_reveal.max(raw_cov);
+        }
+    }
+
     pub(crate) fn display_title(&self, host: &PluginHost, cx: &App) -> String {
         if let Some(title) = self
             .row

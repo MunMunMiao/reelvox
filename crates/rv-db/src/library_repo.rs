@@ -348,12 +348,30 @@ impl LibraryRepository {
         })
     }
 
+    fn summarize_selection_scoped(
+        &self,
+        worklist_id: Option<i64>,
+        track_ids: &[i64],
+    ) -> DbResult<SelectionSummary> {
+        let revision = self.handle.data_revision();
+        let key = (
+            worklist_id,
+            track_ids.len(),
+            rv_core::hash::blake3_i64_slice(track_ids),
+        );
+        let t = self.handle.telemetry();
+        self.handle
+            .stats_cache()
+            .get_or_compute_selection_summary(revision, key, || {
+                self.handle
+                    .with_read(|c| summarize_selection_on_conn(c, t, worklist_id, track_ids))
+            })
+    }
+
     /// Count, duration, containers, cover and shared tag fields of `track_ids` (repeats count
     /// once; unknown ids are ignored), without decoding `tags` JSON. See `selection_summary`.
     pub fn summarize_selection(&self, track_ids: &[i64]) -> DbResult<SelectionSummary> {
-        let t = self.handle.telemetry();
-        self.handle
-            .with_read(|c| summarize_selection_on_conn(c, t, None, track_ids))
+        self.summarize_selection_scoped(None, track_ids)
     }
 
     /// [`Self::summarize_selection`] restricted to members of `worklist_id`. `NotFound` for an
@@ -363,9 +381,7 @@ impl LibraryRepository {
         worklist_id: i64,
         track_ids: &[i64],
     ) -> DbResult<SelectionSummary> {
-        let t = self.handle.telemetry();
-        self.handle
-            .with_read(|c| summarize_selection_on_conn(c, t, Some(worklist_id), track_ids))
+        self.summarize_selection_scoped(Some(worklist_id), track_ids)
     }
 
     pub fn mark_missing_paths(&self, paths: &[String]) -> DbResult<usize> {
@@ -1636,19 +1652,13 @@ fn get_tracks_on_conn(
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let mut seen = HashSet::with_capacity(ids.len());
-    let mut unique = Vec::with_capacity(ids.len());
-    for &id in ids {
-        if seen.insert(id) {
-            unique.push(id);
-        }
-    }
+    let unique = rv_core::dedup_ids(ids);
     let select = if options.include_tags {
         TRACK_DETAIL_SELECT
     } else {
         TRACK_DETAIL_LIGHTWEIGHT_SELECT
     };
-    let mut by_id = HashMap::with_capacity(unique.len());
+    let mut by_id = rv_core::i64_map_with_capacity(unique.len());
     for chunk in unique.chunks(400) {
         let sql = format!(
             "SELECT {select} FROM \"tracks\" WHERE \"tracks\".\"id\" IN ({})",

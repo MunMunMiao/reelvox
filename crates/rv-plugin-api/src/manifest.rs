@@ -111,17 +111,7 @@ pub struct MenuContribution {
     pub action: MenuItemAction,
 }
 
-impl fmt::Debug for MenuContribution {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("MenuContribution")
-            .field("id", &self.id)
-            .field("group", &self.group)
-            .field("order", &self.order)
-            .field("action", &self.action)
-            .finish_non_exhaustive()
-    }
-}
+rv_core::impl_debug_non_exhaustive!(MenuContribution, id, group, order, action);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum MenuGroup {

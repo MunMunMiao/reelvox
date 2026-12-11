@@ -15,6 +15,11 @@ pub fn blake3_parts(parts: &[&[u8]]) -> [u8; 32] {
     digest_parts(parts)
 }
 
+/// 32-byte BLAKE3 digest of a slice of `i64` values encoded in little-endian order.
+pub fn blake3_i64_slice(values: &[i64]) -> [u8; 32] {
+    digest_i64_slice(values)
+}
+
 /// Lowercase hexadecimal form of `bytes`.
 pub fn to_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -39,6 +44,19 @@ fn digest_parts(parts: &[&[u8]]) -> [u8; 32] {
     let mut hasher = ::blake3::Hasher::new();
     for part in parts {
         hasher.update(part);
+    }
+    *hasher.finalize().as_bytes()
+}
+
+fn digest_i64_slice(values: &[i64]) -> [u8; 32] {
+    let mut hasher = ::blake3::Hasher::new();
+    let mut buf = [0_u8; 4096];
+    for chunk in values.chunks(512) {
+        let bytes = &mut buf[..chunk.len() * 8];
+        for (slot, &val) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(chunk) {
+            *slot = val.to_le_bytes();
+        }
+        hasher.update(bytes);
     }
     *hasher.finalize().as_bytes()
 }
@@ -89,5 +107,14 @@ mod tests {
         assert_eq!(blake3_parts(&[b"album", &[0], b"artist"]), whole);
         assert_eq!(blake3_parts(&[]), blake3(b""));
         assert_eq!(to_hex(&[0x00, 0x0f, 0xa5, 0xff]), "000fa5ff");
+    }
+
+    #[test]
+    fn blake3_i64_slice_matches_byte_digest_and_preserves_order() {
+        let values: Vec<i64> = (-5..600).collect();
+        let raw: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_eq!(blake3_i64_slice(&values), blake3(&raw));
+        assert_eq!(blake3_i64_slice(&[]), blake3(b""));
+        assert_ne!(blake3_i64_slice(&[1, 2]), blake3_i64_slice(&[2, 1]));
     }
 }

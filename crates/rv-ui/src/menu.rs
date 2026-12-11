@@ -5,7 +5,7 @@ use crate::plugins::PluginRegistry;
 use crate::state::WorkbenchState;
 use gpui_kit::component::input::{Copy, Cut, Paste, Redo, SelectAll, Undo};
 use gpui_kit::{App, Menu, MenuItem, OsAction, SharedString, SystemMenuType};
-use rv_core::{MenuAction, current_platform};
+use rv_core::MenuAction;
 use rv_i18n::{
     ApplicationMenuState, MenuRole, MenuTemplateEntry, build_application_menu_template, menu_copy,
     t,
@@ -123,11 +123,6 @@ pub(crate) fn in_window_menu(
         .test_support()
 }
 
-/// Menu snapshot the shell uses for the current platform.
-pub fn menu_state_for(state: &WorkbenchState) -> ApplicationMenuState<'_> {
-    state.menu_state()
-}
-
 fn menu_item(entry: MenuTemplateEntry) -> MenuItem {
     match entry {
         MenuTemplateEntry::Separator => MenuItem::separator(),
@@ -202,9 +197,4 @@ fn collect_items(items: &[MenuItem], found: &mut Vec<MenuAction>) {
             }
         }
     }
-}
-
-/// Platform the menu builder should use when the caller does not override it.
-pub fn host_platform() -> rv_core::SupportedPlatform {
-    current_platform()
 }

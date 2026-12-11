@@ -3,7 +3,6 @@
 use super::ChatView;
 use super::code_block::CodeBlockData;
 use super::message_actions::{assistant_footer, error_banner, track_actions_hover, user_bubble};
-use super::message_parts::MessagePart;
 use super::thinking_trace::render_activity;
 use super::transcript_cache::{
     CachedCodeBlock, CachedMessage, CachedSegment, ResolvedMarkdownLink,
@@ -270,7 +269,6 @@ fn render_message(
         }
         CachedMessage::Assistant {
             id,
-            parts,
             segments,
             plain_text,
             streaming,
@@ -283,7 +281,6 @@ fn render_message(
             index,
             AssistantBits {
                 id,
-                parts,
                 segments,
                 plain_text: plain_text.clone(),
                 streaming: *streaming,
@@ -356,7 +353,6 @@ fn compaction(
 
 pub(super) struct AssistantBits<'a> {
     pub(super) id: &'a str,
-    pub(super) parts: &'a [MessagePart],
     pub(super) segments: &'a [CachedSegment],
     pub(super) plain_text: SharedString,
     pub(super) streaming: bool,
@@ -373,23 +369,13 @@ fn assistant_message(
     window: &mut gpui_kit::Window,
     cx: &mut App,
 ) -> AnyElement {
-    let AssistantBits {
-        id,
-        parts,
-        segments,
-        plain_text,
-        streaming,
-        usage,
-        latency_ms,
-        tps,
-        is_last,
-    } = message;
     let actions_hover = window.use_keyed_state(
-        SharedString::from(format!("chat-reply-actions-hover-{id}")),
+        SharedString::from(format!("chat-reply-actions-hover-{}", message.id)),
         cx,
         |_, _| false,
     );
-    let last_activity = segments
+    let last_activity = message
+        .segments
         .iter()
         .rposition(|segment| matches!(segment, CachedSegment::ActivityGroup { .. }));
     let role_label = pane_entity.read(cx).t(cx, "agent.role.assistant");
@@ -406,7 +392,7 @@ fn assistant_message(
         .gap(metrics::SPACE_10)
         .aria_label(SharedString::from(role_label));
     let mut next_code_index = 0;
-    for (idx, segment) in segments.iter().enumerate() {
+    for (idx, segment) in message.segments.iter().enumerate() {
         body = body.child(match segment {
             CachedSegment::ActivityGroup {
                 id: group_id,
@@ -414,10 +400,10 @@ fn assistant_message(
             } => render_activity(
                 pane_entity,
                 pane_entity.read(cx),
-                id,
+                message.id,
                 group_id,
                 items,
-                streaming,
+                message.streaming,
                 last_activity == Some(idx),
                 cx,
             ),
@@ -432,7 +418,7 @@ fn assistant_message(
                 code_blocks,
             } => markdown(
                 pane_entity,
-                id,
+                message.id,
                 text_id,
                 content,
                 code_offsets,
@@ -444,23 +430,8 @@ fn assistant_message(
             ),
         });
     }
-    if !streaming {
-        body = body.child(assistant_footer(
-            pane_entity,
-            AssistantBits {
-                id,
-                parts,
-                segments,
-                plain_text,
-                streaming,
-                usage,
-                latency_ms,
-                tps,
-                is_last,
-            },
-            window,
-            cx,
-        ));
+    if !message.streaming {
+        body = body.child(assistant_footer(pane_entity, message, window, cx));
     }
     body.into_any_element()
 }

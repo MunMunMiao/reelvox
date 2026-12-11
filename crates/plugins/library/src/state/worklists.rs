@@ -79,9 +79,7 @@ impl LibraryState {
                 let _ = this.update(cx, |state, cx| {
                     state.worklists = worklists;
                     if state.reconcile_active_worklist(cx) {
-                        state.tracks_page = None;
-                        state.track_row_ids.clear();
-                        state.track_row_index.clear();
+                        state.clear_tracks_cache();
                         state.reload(cx);
                     } else {
                         cx.notify();
@@ -134,21 +132,12 @@ impl LibraryState {
 
         if changed {
             self.clear_selection_internal(cx);
-            self.tracks_page = None;
-            self.track_row_ids.clear();
-            self.track_row_index.clear();
+            self.clear_tracks_cache();
             self.tracks_loading = true;
             self.sync_tab_state(cx);
             self.reload(cx);
         } else {
             cx.notify();
-        }
-    }
-
-    pub fn select_worklist_by_index(&mut self, idx: usize, cx: &mut Context<Self>) {
-        if let Some(worklist) = self.worklists.get(idx) {
-            let id = worklist.id;
-            self.select_worklist(id, cx);
         }
     }
 
@@ -178,14 +167,24 @@ impl LibraryState {
         }
     }
 
+    fn clear_tracks_cache(&mut self) {
+        self.tracks_page = None;
+        self.track_row_ids.clear();
+        self.track_row_index.clear();
+    }
+
+    fn push_err_toast(&mut self, err: RpcErrorPayload, cx: &mut Context<Self>) {
+        self.host
+            .services()
+            .push_toast(err.message, ToastTone::Err, cx);
+    }
+
     fn reset_active_worklist_view(&mut self, next: Option<i64>, cx: &mut Context<Self>) {
         self.active_worklist_id = next;
         self.query.worklist_id = next;
         self.query.offset = None;
         self.clear_selection_internal(cx);
-        self.tracks_page = None;
-        self.track_row_ids.clear();
-        self.track_row_index.clear();
+        self.clear_tracks_cache();
         self.sync_tab_state(cx);
     }
 
@@ -384,9 +383,7 @@ impl LibraryState {
                 let cleared_active = state.active_worklist_id == Some(id);
                 if cleared_active {
                     state.clear_selection_internal(cx);
-                    state.tracks_page = None;
-                    state.track_row_ids.clear();
-                    state.track_row_index.clear();
+                    state.clear_tracks_cache();
                 }
                 state.finish_background_write(rev, cleared_active, cx);
             },
@@ -508,12 +505,7 @@ impl LibraryState {
                 let force = state.active_worklist_id == Some(worklist_id);
                 state.finish_background_write(rev, force, cx);
             },
-            |state, err, cx| {
-                state
-                    .host
-                    .services()
-                    .push_toast(err.message, ToastTone::Err, cx)
-            },
+            Self::push_err_toast,
         );
     }
 
@@ -546,12 +538,7 @@ impl LibraryState {
                 }
                 state.finish_background_write(rev, switch_to, cx);
             },
-            |state, err, cx| {
-                state
-                    .host
-                    .services()
-                    .push_toast(err.message, ToastTone::Err, cx)
-            },
+            Self::push_err_toast,
         );
     }
 
@@ -584,12 +571,7 @@ impl LibraryState {
                 );
                 state.finish_background_write(rev, force, cx);
             },
-            |state, err, cx| {
-                state
-                    .host
-                    .services()
-                    .push_toast(err.message, ToastTone::Err, cx)
-            },
+            Self::push_err_toast,
         );
     }
 

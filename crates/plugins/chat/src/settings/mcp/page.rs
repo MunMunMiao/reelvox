@@ -1,5 +1,8 @@
 use super::*;
-use crate::settings::{Navigation, focused_input, submit_on_enter};
+use crate::settings::{
+    Navigation, add_icon_button, cancel_confirm, clear_masked_inputs, focused_input,
+    submit_on_enter,
+};
 use gpui_kit::component::input::InputEvent;
 use gpui_kit::{Focusable, Render, Subscription};
 use rv_plugin_api::HostEvent;
@@ -124,16 +127,16 @@ impl SettingsPageView for McpPage {
             .flex_row_dir(cx)
             .gap_1()
             .when(self.mcp.selected.is_some(), |bar| {
-                bar.child(
-                    MonoButton::icon_only("mcp-add-btn", IconName::Plus, label.clone())
-                        .variant(MonoButtonVariant::Ghost)
-                        .build(&theme, cx)
-                        .accessibility_label(label)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            open_add(this, window, cx);
-                            cx.notify();
-                        })),
-                )
+                bar.child(add_icon_button(
+                    "mcp-add-btn",
+                    label,
+                    &theme,
+                    cx,
+                    cx.listener(|this, _, window, cx| {
+                        open_add(this, window, cx);
+                        cx.notify();
+                    }),
+                ))
             })
             .child(
                 MonoButton::icon_only("mcp-import-json-btn", IconName::FileText, import)
@@ -173,15 +176,17 @@ impl SettingsPageView for McpPage {
             self.mcp.clear_import_preview();
             self.mcp.import_error = None;
             self.mcp.headers.clear();
-            for input in [
-                &self.mcp.add_token,
-                &self.mcp.edit_token,
-                &self.mcp.client_secret,
-                &self.mcp.edit_client_secret,
-                &self.mcp.header_value,
-            ] {
-                clear_masked_input(input, window, cx);
-            }
+            clear_masked_inputs(
+                [
+                    &self.mcp.add_token,
+                    &self.mcp.edit_token,
+                    &self.mcp.client_secret,
+                    &self.mcp.edit_client_secret,
+                    &self.mcp.header_value,
+                ],
+                window,
+                cx,
+            );
             self.mcp
                 .import_text
                 .update(cx, |input, cx| input.set_value("", window, cx));
@@ -212,11 +217,11 @@ impl SettingsPageView for McpPage {
     }
 
     fn cancel_confirmation(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let armed = std::mem::take(&mut self.mcp.delete_armed);
-        if armed {
-            self.mcp.delete_focus.focus(window, cx);
-            cx.notify();
-        }
-        armed
+        cancel_confirm(
+            &mut self.mcp.delete_armed,
+            &self.mcp.delete_focus,
+            window,
+            cx,
+        )
     }
 }

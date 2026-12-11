@@ -528,15 +528,7 @@ pub struct RealtimeTapDriver {
     startup_pump: StartupPump,
 }
 
-impl std::fmt::Debug for RealtimeTapDriver {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("RealtimeTapDriver")
-            .field("tab_id", &self.tab_id)
-            .field("visible", &self.visible)
-            .finish_non_exhaustive()
-    }
-}
+rv_core::impl_debug_non_exhaustive!(RealtimeTapDriver, tab_id, visible);
 
 impl RealtimeTapDriver {
     pub fn new(tab_id: SharedString, host: &PluginHost, cx: &App) -> Self {

@@ -167,6 +167,16 @@ fn line_terminator(unit: u16) -> bool {
     matches!(unit, 0x0a | 0x0d | 0x2028 | 0x2029)
 }
 
+#[inline]
+fn has_js_line_terminator(s: &str) -> bool {
+    if s.is_ascii() {
+        s.as_bytes().iter().any(|&b| b == b'\n' || b == b'\r')
+    } else {
+        s.chars()
+            .any(|c| matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}'))
+    }
+}
+
 fn word(unit: u16) -> bool {
     matches!(unit, 0x30..=0x39 | 0x41..=0x5a | 0x5f | 0x61..=0x7a)
 }
@@ -688,6 +698,15 @@ fn builtin_class_bits(kind: u16) -> &'static [u64; 1024] {
     }
 }
 
+struct AnchoredDotSplit {
+    delim: String,
+    dot_all: bool,
+    prefix_lazy: bool,
+    prefix_cap: Option<usize>,
+    suffix_cap: Option<usize>,
+    end_anchored: bool,
+}
+
 enum FastPlan {
     /// Non-empty case-sensitive literal (valid UTF-8, no surrogates).
     LiteralUtf8(String),
@@ -700,11 +719,83 @@ enum FastPlan {
     },
     /// Compiled Rust `regex::Regex` whose behavior matches ECMAScript bit-for-bit on pure ASCII
     /// inputs (and when `!has_multiline_cr_risk || !value.contains('\r')`).
+    /// When `dot_split` is `Some`, anchored `^.*<delim>.*$` runs directly via `find`/`rfind`
+    /// across full UTF-8 without invoking the regex capture VM.
     NativeAscii {
         re: regex::Regex,
         has_multiline_cr_risk: bool,
+        dot_split: Option<AnchoredDotSplit>,
     },
     None,
+}
+
+fn match_dot_star(expr: &Expr) -> Option<(bool, bool, Option<usize>)> {
+    fn unwrap_seq(e: &Expr) -> &Expr {
+        match e {
+            Expr::Sequence(s) if s.len() == 1 => unwrap_seq(&s[0]),
+            other => other,
+        }
+    }
+    let (cap, inner) = match unwrap_seq(expr) {
+        Expr::Capture(idx, body) => (Some(*idx), unwrap_seq(body)),
+        other => (None, other),
+    };
+    match inner {
+        Expr::Repeat {
+            atom,
+            min: 0,
+            max: usize::MAX,
+            lazy,
+            captures,
+        } if captures.is_empty() => match **atom {
+            Expr::Dot(dot_all) => Some((dot_all, *lazy, cap)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn extract_anchored_dot_split(expr: &Expr) -> Option<AnchoredDotSplit> {
+    let Expr::Sequence(seq) = expr else {
+        return None;
+    };
+    if seq.len() < 3 || !matches!(seq[0], Expr::Start(false)) {
+        return None;
+    }
+    let (dot_all, prefix_lazy, prefix_cap) = match_dot_star(&seq[1])?;
+    let mut i = 2;
+    let mut units = Vec::new();
+    while i < seq.len() {
+        if let Expr::Unit(u, false) = seq[i] {
+            units.push(u);
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if units.is_empty() {
+        return None;
+    }
+    let delim = String::from_utf16(&units).ok()?;
+    let (end_anchored, suffix_cap) = match &seq[i..] {
+        [] => (false, None),
+        [tail, Expr::End(false)] => {
+            let (tail_dot_all, _, cap) = match_dot_star(tail)?;
+            if tail_dot_all != dot_all {
+                return None;
+            }
+            (true, cap)
+        }
+        _ => return None,
+    };
+    Some(AnchoredDotSplit {
+        delim,
+        dot_all,
+        prefix_lazy,
+        prefix_cap,
+        suffix_cap,
+        end_anchored,
+    })
 }
 
 fn extract_literal_plan(expr: &Expr) -> Option<FastPlan> {
@@ -944,6 +1035,7 @@ fn build_fast_plan(expr: &Expr) -> FastPlan {
     if let Some(lit) = extract_literal_plan(expr) {
         return lit;
     }
+    let dot_split = extract_anchored_dot_split(expr);
     let mut src = String::from("(?-u)");
     let mut has_multiline_cr_risk = false;
     if translate_expr_to_ascii_regex(expr, &mut src, &mut has_multiline_cr_risk, false)
@@ -952,6 +1044,7 @@ fn build_fast_plan(expr: &Expr) -> FastPlan {
         return FastPlan::NativeAscii {
             re,
             has_multiline_cr_risk,
+            dot_split,
         };
     }
     FastPlan::None
@@ -1089,10 +1182,51 @@ impl Regex {
                 FastPlan::NativeAscii {
                     re,
                     has_multiline_cr_risk,
-                } if value.is_ascii()
-                    && (!*has_multiline_cr_risk || !value.as_bytes().contains(&b'\r')) =>
-                {
-                    return self.replace_native_ascii(value, re, replacement, budget);
+                    dot_split,
+                } => {
+                    if let Some(split) = dot_split
+                        && (split.dot_all || !has_js_line_terminator(value))
+                    {
+                        let pos = if split.prefix_lazy {
+                            value.find(split.delim.as_str())
+                        } else {
+                            value.rfind(split.delim.as_str())
+                        };
+                        let dlen = split.delim.len();
+                        return self.replace_fast_utf8(
+                            value,
+                            replacement,
+                            budget,
+                            true,
+                            |_| {
+                                pos.map(|p| {
+                                    (
+                                        0,
+                                        if split.end_anchored {
+                                            value.len()
+                                        } else {
+                                            p + dlen
+                                        },
+                                    )
+                                })
+                            },
+                            |idx| {
+                                let p = pos?;
+                                if Some(idx) == split.prefix_cap {
+                                    Some((0, p))
+                                } else if Some(idx) == split.suffix_cap {
+                                    Some((p + dlen, value.len()))
+                                } else {
+                                    None
+                                }
+                            },
+                        );
+                    }
+                    if value.is_ascii()
+                        && (!*has_multiline_cr_risk || !value.as_bytes().contains(&b'\r'))
+                    {
+                        return self.replace_native_ascii(value, re, replacement, budget);
+                    }
                 }
                 _ => {}
             }
@@ -2236,6 +2370,58 @@ mod tests {
                 );
             } else {
                 println!("{name}: {us} us (steps={})", budget.steps());
+            }
+        }
+    }
+
+    #[test]
+    fn anchored_dot_split_matches_vm_on_adversarial_cases() {
+        let patterns = [
+            (r"^.* - (.*)$", true, "$1"),
+            (r"^.*? - (.*)$", true, "$1"),
+            (r"^(.*) - (.*)$", true, "$2 / $1 / $& / $$ / $` / $'"),
+            (r"^(.*?) - (.*?)$", true, "$1|$2"),
+            (r"^(.*) - (.*?)$", true, "$1|$2"),
+            (r"^(?<a>.*) - (?<b>.*)$", true, "$<b>::$<a>"),
+            (r"^.* - ", true, ""),
+            (r"^.*? - ", true, "X"),
+            (r"^(.*?) - ", true, "[$1]"),
+            (r"^(.*) - ", true, "[$1]"),
+            (r"^.*-", true, "Z"),
+            (r"^.*?-", true, "Z"),
+            (r"^(?:.*) - (?:.*)$", true, "MATCH"),
+            (r"^.* - (.*)$", false, "$1"),
+            (r"^(.*)\n(.*)$", true, "$2|$1"),
+        ];
+        let inputs = [
+            "",
+            " - ",
+            "a - b",
+            "a - b - c",
+            " - a - b - ",
+            "no delimiter here",
+            "Artist - Title\nLine2 - More",
+            "Artist - Title\rLine2 - More",
+            "Artist - Title\u{2028}Line2 - More",
+            "Artist - Title\u{2029}Line2 - More",
+            "🎵 Artist - 日本語 - 🎶 Title",
+            "---",
+            "-",
+            "foo-bar-baz",
+            "A - B",
+            "a - b",
+        ];
+        for (pat, cs, repl) in patterns {
+            let re_fast = Regex::new(pat, true, cs).unwrap();
+            let mut re_vm = Regex::new(pat, true, cs).unwrap();
+            re_vm.fast = FastPlan::None;
+            for input in inputs {
+                let fast = re_fast.replace(input, repl).unwrap();
+                let vm = re_vm.replace(input, repl).unwrap();
+                assert_eq!(
+                    fast, vm,
+                    "AnchoredDotSplit mismatch on pat={pat:?} cs={cs} repl={repl:?} input={input:?}"
+                );
             }
         }
     }

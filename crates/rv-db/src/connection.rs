@@ -302,14 +302,7 @@ pub struct LibraryDatabase {
 
 pub type LibraryDatabaseHandle = LibraryDatabase;
 
-impl std::fmt::Debug for LibraryDatabase {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LibraryDatabase")
-            .field("default_worklist_id", &self.default_worklist_id)
-            .field("is_memory", &self.is_memory)
-            .finish_non_exhaustive()
-    }
-}
+rv_core::impl_debug_non_exhaustive!(LibraryDatabase, default_worklist_id, is_memory);
 
 impl LibraryDatabase {
     pub fn sqlite_version(&self) -> &'static str {
@@ -318,10 +311,6 @@ impl LibraryDatabase {
 
     pub fn default_worklist_id(&self) -> i64 {
         self.default_worklist_id
-    }
-
-    pub fn is_in_memory(&self) -> bool {
-        self.is_memory
     }
 
     pub fn connection(&self) -> &Arc<Mutex<Connection>> {

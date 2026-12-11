@@ -115,13 +115,7 @@ pub(super) fn provider_detail(
         .w_full()
         .gap_3()
         .p(metrics::SPACE_24)
-        .child(
-            div()
-                .text_size(metrics::FONT_SIZE_2XL)
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.fg)
-                .child(provider.name.clone()),
-        )
+        .child(detail_heading(provider.name.clone(), theme))
         .child(
             div()
                 .flex_row_dir(cx)
@@ -322,30 +316,30 @@ fn edit_form(
         .flex()
         .flex_col()
         .gap_2()
-        .child(FieldLabel::new(text("providers.form.name.label"), *theme))
-        .child(
-            MonoInput::new(&name, *theme)
-                .size(MonoInputSize::Lg)
-                .id("provider-edit-name")
-                .aria_label(text("providers.form.name.label")),
-        )
-        .child(FieldLabel::new(
-            text("providers.form.baseUrl.label"),
-            *theme,
+        .child(labeled_input(
+            "provider-edit-name",
+            text("providers.form.name.label"),
+            &name,
+            false,
+            None,
+            theme,
         ))
-        .child(
-            MonoInput::new(&url, *theme)
-                .size(MonoInputSize::Lg)
-                .id("provider-edit-url")
-                .aria_label(text("providers.form.baseUrl.label")),
-        )
-        .child(FieldLabel::new(text("providers.form.model.label"), *theme))
-        .child(
-            MonoInput::new(&model, *theme)
-                .size(MonoInputSize::Lg)
-                .id("provider-edit-model")
-                .aria_label(text("providers.form.model.label")),
-        )
+        .child(labeled_input(
+            "provider-edit-url",
+            text("providers.form.baseUrl.label"),
+            &url,
+            false,
+            None,
+            theme,
+        ))
+        .child(labeled_input(
+            "provider-edit-model",
+            text("providers.form.model.label"),
+            &model,
+            false,
+            None,
+            theme,
+        ))
         .child(suggestion_chips(suggestions, model.clone(), theme, cx))
         .when(supports_api_dialect(kind), |this| {
             this.child(dialect_chips(dialect, text, theme, cx))
@@ -406,30 +400,24 @@ fn edit_form(
                 add_custom_model(this, window, cx);
             })),
         )
-        .child(
-            div()
-                .flex_row_dir(cx)
-                .gap_2()
-                .child(
-                    MonoButton::new("provider-edit-save", text("providers.edit.save"))
-                        .variant(MonoButtonVariant::Primary)
-                        .build(theme, cx)
-                        .disabled(view.providers.busy())
-                        .on_click(cx.listener(move |this, _event, _window, cx| {
-                            save_edit(this, &state, id, kind, cx);
-                        })),
-                )
-                .child(
-                    MonoButton::new("provider-edit-cancel", text("providers.cancel"))
-                        .variant(MonoButtonVariant::Ghost)
-                        .build(theme, cx)
-                        .on_click(cx.listener(|this, _event, _window, cx| {
-                            this.providers.editing = false;
-                            this.providers.error = None;
-                            cx.notify();
-                        })),
-                ),
-        )
+        .child(form_action_row(
+            (
+                "provider-edit-save",
+                text("providers.edit.save"),
+                view.providers.busy(),
+            ),
+            ("provider-edit-cancel", text("providers.cancel")),
+            theme,
+            cx,
+            cx.listener(move |this, _event, _window, cx| {
+                save_edit(this, &state, id, kind, cx);
+            }),
+            cx.listener(|this, _event, _window, cx| {
+                this.providers.editing = false;
+                this.providers.error = None;
+                cx.notify();
+            }),
+        ))
         .test_support()
         .into_any_element()
 }
@@ -525,40 +513,7 @@ fn key_section(
                             cx.notify();
                         }))
                         .on_confirm(cx.listener(move |this, _event, window, cx| {
-                            if this.providers.busy() {
-                                return;
-                            }
-                            let app = state_clear.services().app(cx);
-                            let generation = this.providers.generation;
-                            this.providers.saving = true;
-                            crate::settings::blocking_rpc_in(
-                                &this.host,
-                                window,
-                                cx,
-                                move || app.providers_clear_api_key(&IdParams { id }),
-                                move |this, result, window, cx| {
-                                    this.providers.saving = false;
-                                    if result.is_ok() {
-                                        reload(this, cx);
-                                        this.host.services().bump_ai_catalog(cx);
-                                    }
-                                    if this.providers.generation == generation {
-                                        match result {
-                                            Ok(_) => {
-                                                this.providers.error = None;
-                                                this.providers.clear_key_armed = false;
-                                                set_input_text(&this.providers.key, "", window, cx);
-                                            }
-                                            Err(error) => {
-                                                this.providers.error =
-                                                    Some(provider_error(this, &error, cx))
-                                            }
-                                        }
-                                    }
-                                    cx.notify();
-                                },
-                            );
-                            cx.notify();
+                            clear_api_key(this, &state_clear, id, window, cx);
                         }))
                         .on_cancel(cx.listener(
                             |this, _event, _window, cx| {

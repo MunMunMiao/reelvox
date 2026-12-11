@@ -6,6 +6,7 @@
 //! Moved here from `rv-app` so the SQL lives with the crate that owns `tracks`
 //! (`docs/project-decisions.md` #28).
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
@@ -600,14 +601,21 @@ pub(crate) fn summarize_selection_on_conn(
     if track_ids.is_empty() {
         return Ok(empty_selection_summary());
     }
-    let unique = rv_core::dedup_ids(track_ids);
+    let (unique, already_sorted): (Cow<'_, [i64]>, bool) =
+        if track_ids.windows(2).all(|w| w[0] < w[1]) {
+            (Cow::Borrowed(track_ids), true)
+        } else if track_ids.windows(2).all(|w| w[0] > w[1]) {
+            (Cow::Borrowed(track_ids), false)
+        } else {
+            (Cow::Owned(rv_core::dedup_ids(track_ids)), false)
+        };
     if unique.len() <= SMALL_SELECTION_THRESHOLD {
         let mut acc = SelectionSummaryAcc::default();
         let rows_read = acc.observe_ref_batch(conn, worklist_id, &unique)?;
         telemetry.record_db_query(rows_read);
         Ok(acc.finish())
     } else {
-        summarize_large_grouped_pass(conn, telemetry, worklist_id, &unique)
+        summarize_large_grouped_pass(conn, telemetry, worklist_id, &unique, already_sorted)
     }
 }
 
@@ -616,6 +624,7 @@ fn summarize_large_grouped_pass(
     telemetry: &InvocationMetricsRegistry,
     worklist_id: Option<i64>,
     unique: &[i64],
+    already_sorted: bool,
 ) -> DbResult<SelectionSummary> {
     let mut acc = SelectionSummaryAcc::default();
     let mut offset = 0_usize;
@@ -633,9 +642,13 @@ fn summarize_large_grouped_pass(
         // When IDs form one contiguous interval `[lo, hi]`, avoid JSON serialization, `json_each`,
         // and per-ID B-tree root-to-leaf probes via a single sequential range scan.
         let ids_json = if range.is_none() {
-            let mut sorted = remaining.to_vec();
-            sorted.sort_unstable();
-            json_id_array(&sorted)
+            if already_sorted {
+                json_id_array(remaining)
+            } else {
+                let mut sorted = remaining.to_vec();
+                sorted.sort_unstable();
+                json_id_array(&sorted)
+            }
         } else {
             String::new()
         };
@@ -1290,5 +1303,19 @@ mod tests {
             s012.shared_fields.get("year"),
             Some(&SelectionSharedField::Same { value: "0".into() })
         );
+
+        // Verify cached selection summaries invalidate on worklist/track mutations and never cache NotFound.
+        let cached_before = worklist_selection_summary(&repo, other_wl, &[ids[1], ids[2]]).unwrap();
+        assert_eq!(cached_before.count, 2);
+        repo.remove_tracks_from_worklist(other_wl, &[ids[2]])
+            .unwrap();
+        let after_remove = worklist_selection_summary(&repo, other_wl, &[ids[1], ids[2]]).unwrap();
+        assert_eq!(after_remove.count, 1);
+        assert_eq!(
+            after_remove,
+            reference_summary(&repo, Some(other_wl), &[ids[1], ids[2]])
+        );
+        repo.delete_worklist(other_wl).unwrap();
+        assert!(worklist_selection_summary(&repo, other_wl, &[ids[1]]).is_err());
     }
 }

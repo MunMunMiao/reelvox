@@ -143,17 +143,72 @@ fn cached_static_specs(agent_wire: bool) -> &'static [StaticToolSpec; 14] {
     cell.get_or_init(|| build_static_specs(agent_wire))
 }
 
+impl LibraryToolsDeps {
+    fn repo(&self) -> LibraryRepository {
+        LibraryRepository::new(self.db.clone())
+    }
+
+    fn worklist_or_default(&self, args: &Value) -> Result<Option<i64>, ToolExecutionError> {
+        Ok(optional_worklist(args)?.or(self.default_worklist_id))
+    }
+
+    fn required_worklist(&self, args: &Value) -> Result<i64, ToolExecutionError> {
+        Ok(self
+            .worklist_or_default(args)?
+            .unwrap_or_else(|| self.db.default_worklist_id()))
+    }
+}
+
+fn db_err(error: rv_db::DatabaseError) -> ToolExecutionError {
+    ToolExecutionError::other(error.to_string())
+}
+
+fn opt_bool(args: &Value, key: &str) -> bool {
+    args.get(key).and_then(Value::as_bool).unwrap_or(false)
+}
+
+async fn apply_and_emit_edits(
+    deps: &LibraryToolsDeps,
+    tool: &str,
+    summary: &str,
+    edits: &[TrackEditPlan],
+) -> Result<ToolOutput, ToolExecutionError> {
+    let result = deps
+        .media
+        .apply_track_edits(summary, edits)
+        .await
+        .map_err(ToolExecutionError::other)?;
+    emit_edit(
+        deps,
+        tool,
+        Some(result.batch_id),
+        result.updated_track_ids.clone(),
+        LibraryChangeReason::Edit,
+    );
+    Ok(mutation_output(&result))
+}
+
 fn build_library_tools(deps: LibraryToolsDeps, agent_wire: bool) -> Vec<DynamicTool> {
     let deps = Arc::new(deps);
-    let specs = cached_static_specs(agent_wire);
-    let mut out = Vec::with_capacity(specs.len());
-    for spec in specs {
-        out.push(spec.build(deps.clone()));
-    }
-    out
+    cached_static_specs(agent_wire)
+        .iter()
+        .map(|spec| spec.build(deps.clone()))
+        .collect()
 }
 
 fn build_static_specs(agent_wire: bool) -> [StaticToolSpec; 14] {
+    macro_rules! tool {
+        ($name:expr, $desc:expr, $schema:expr, |$deps:ident, $args:ident| $body:block) => {
+            StaticToolSpec::new($name, $desc, $schema, |$deps, $args| {
+                Box::pin(async move $body)
+            })
+        };
+        ($name:expr, $desc:expr, $schema:expr, |$deps:ident, mut $args:ident| $body:block) => {
+            StaticToolSpec::new($name, $desc, $schema, |$deps, mut $args| {
+                Box::pin(async move $body)
+            })
+        };
+    }
     let (update_schema, cover_schema) = if agent_wire {
         (
             tag_write_schema(rpc_cover_edit_schema()),
@@ -169,51 +224,40 @@ fn build_static_specs(agent_wire: bool) -> [StaticToolSpec; 14] {
         StaticToolSpec::empty(
             tool_name::LIST_WORKLISTS,
             "List worklists/playlists (id, name, position, trackCount).",
-            |deps, _| {
-                Box::pin(async move {
-                    json_repo(LibraryRepository::new(deps.db.clone()).list_worklists())
-                })
-            },
+            |deps, _| Box::pin(async move { json_repo(deps.repo().list_worklists()) }),
         ),
-        StaticToolSpec::new(
+        tool!(
             tool_name::LIBRARY_OVERVIEW,
             "Library summary: totalTracks, byFormat, missing counts, totalDurationMs, totalSize.",
             json!({"type":"object","properties":{"worklistId":{"type":"integer","exclusiveMinimum":0}}}),
             |deps, args| {
-                Box::pin(async move {
-                    reject_snake_case_keys(&args, &[("worklist_id", "worklistId")])?;
-                    let worklist = optional_worklist(&args)?.or(deps.default_worklist_id);
-                    json_repo(LibraryRepository::new(deps.db.clone()).overview(worklist))
-                })
-            },
+                reject_snake_case_keys(&args, &[("worklist_id", "worklistId")])?;
+                json_repo(deps.repo().overview(deps.worklist_or_default(&args)?))
+            }
         ),
-        StaticToolSpec::new(
+        tool!(
             tool_name::SEARCH_TRACKS,
             "Search/filter tracks (paged, max 500; optional fields projection).",
             library_query_schema().clone(),
             |deps, mut args| {
-                Box::pin(async move {
-                    let projection = optional_projection(&args, "fields")?;
-                    if let Some(obj) = args.as_object_mut() {
-                        obj.remove("fields");
-                    }
-                    let mut query = to_library_query_owned(args, deps.default_worklist_id)?;
-                    let offset = query.offset.unwrap_or(0);
-                    if query.limit.is_none() {
-                        query.limit = Some(DEFAULT_SEARCH_LIMIT);
-                    }
-                    let page = LibraryRepository::new(deps.db.clone())
-                        .query_tracks(&query)
-                        .map_err(|error| ToolExecutionError::other(error.to_string()))?;
-                    Ok(ToolOutput::json(cap_search_page(
-                        page,
-                        offset,
-                        projection.as_ref(),
-                    )))
-                })
-            },
+                let projection = optional_projection(&args, "fields")?;
+                if let Some(obj) = args.as_object_mut() {
+                    obj.remove("fields");
+                }
+                let mut query = to_library_query_owned(args, deps.default_worklist_id)?;
+                let offset = query.offset.unwrap_or(0);
+                if query.limit.is_none() {
+                    query.limit = Some(DEFAULT_SEARCH_LIMIT);
+                }
+                let page = deps.repo().query_tracks(&query).map_err(db_err)?;
+                Ok(ToolOutput::json(cap_search_page(
+                    page,
+                    offset,
+                    projection.as_ref(),
+                )))
+            }
         ),
-        StaticToolSpec::new(
+        tool!(
             tool_name::GET_TRACKS,
             "Read track details and raw tags by IDs (1..200; optional fields/includeFullTags).",
             json!({
@@ -227,33 +271,26 @@ fn build_static_specs(agent_wire: bool) -> [StaticToolSpec; 14] {
                 "additionalProperties":false
             }),
             |deps, args| {
-                Box::pin(async move {
-                    reject_snake_case_keys(
-                        &args,
-                        &[
-                            ("track_ids", "ids"),
-                            ("trackIds", "ids"),
-                            ("include_full_tags", "includeFullTags"),
-                        ],
-                    )?;
-                    let ids = rv_core::dedup_ids(&positive_ids(&args, "ids", 1, 200)?);
-                    let projection = optional_projection(&args, "fields")?;
-                    let include_full = args
-                        .get("includeFullTags")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    let tracks = LibraryRepository::new(deps.db.clone())
-                        .get_tracks(&ids)
-                        .map_err(|error| ToolExecutionError::other(error.to_string()))?;
-                    Ok(ToolOutput::json(cap_track_details(
-                        tracks,
-                        projection.as_ref(),
-                        include_full,
-                    )))
-                })
-            },
+                reject_snake_case_keys(
+                    &args,
+                    &[
+                        ("track_ids", "ids"),
+                        ("trackIds", "ids"),
+                        ("include_full_tags", "includeFullTags"),
+                    ],
+                )?;
+                let ids = rv_core::dedup_ids(&positive_ids(&args, "ids", 1, 200)?);
+                let projection = optional_projection(&args, "fields")?;
+                let include_full = opt_bool(&args, "includeFullTags");
+                let tracks = deps.repo().get_tracks(&ids).map_err(db_err)?;
+                Ok(ToolOutput::json(cap_track_details(
+                    tracks,
+                    projection.as_ref(),
+                    include_full,
+                )))
+            }
         ),
-        StaticToolSpec::new(
+        tool!(
             tool_name::LIST_ALBUMS,
             "List grouped albums (key, title, artist, year, trackCount, hasCover).",
             json!({
@@ -267,43 +304,34 @@ fn build_static_specs(agent_wire: bool) -> [StaticToolSpec; 14] {
                 }
             }),
             |deps, args| {
-                Box::pin(async move {
-                    reject_snake_case_keys(
-                        &args,
-                        &[
-                            ("worklist_id", "worklistId"),
-                            ("missing_cover_only", "missingCoverOnly"),
-                        ],
-                    )?;
-                    let worklist = optional_worklist(&args)?.or(deps.default_worklist_id);
-                    let (offset, limit, explicit_page) = optional_page_window(&args)?;
-                    let needle = optional_filter_text(&args);
-                    let missing_cover = args
-                        .get("missingCoverOnly")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    let mut albums = LibraryRepository::new(deps.db.clone())
-                        .list_albums(worklist)
-                        .map_err(|error| ToolExecutionError::other(error.to_string()))?;
-                    if missing_cover {
-                        albums.retain(|album| !album.has_cover);
-                    }
-                    if let Some(needle) = &needle {
-                        albums.retain(|album| {
-                            contains_fold(&album.title, needle)
-                                || contains_fold(&album.artist, needle)
-                        });
-                    }
-                    Ok(ToolOutput::json(cap_collection(
-                        albums,
-                        offset,
-                        limit,
-                        explicit_page,
-                    )))
-                })
-            },
+                reject_snake_case_keys(
+                    &args,
+                    &[
+                        ("worklist_id", "worklistId"),
+                        ("missing_cover_only", "missingCoverOnly"),
+                    ],
+                )?;
+                let worklist = deps.worklist_or_default(&args)?;
+                let (offset, limit, explicit_page) = optional_page_window(&args)?;
+                let needle = optional_filter_text(&args);
+                let mut albums = deps.repo().list_albums(worklist).map_err(db_err)?;
+                if opt_bool(&args, "missingCoverOnly") {
+                    albums.retain(|album| !album.has_cover);
+                }
+                if let Some(needle) = &needle {
+                    albums.retain(|album| {
+                        contains_fold(&album.title, needle) || contains_fold(&album.artist, needle)
+                    });
+                }
+                Ok(ToolOutput::json(cap_collection(
+                    albums,
+                    offset,
+                    limit,
+                    explicit_page,
+                )))
+            }
         ),
-        StaticToolSpec::new(
+        tool!(
             tool_name::ALBUM_TRACKS,
             "List tracks in an album by exact albumKey from list_albums.",
             json!({
@@ -317,36 +345,31 @@ fn build_static_specs(agent_wire: bool) -> [StaticToolSpec; 14] {
                 "required":["albumKey"]
             }),
             |deps, args| {
-                Box::pin(async move {
-                    reject_snake_case_keys(
-                        &args,
-                        &[("album_key", "albumKey"), ("worklist_id", "worklistId")],
-                    )?;
-                    let key = args
-                        .get("albumKey")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned();
-                    if key.is_empty() {
-                        return Err(ToolExecutionError::invalid_args(
+                reject_snake_case_keys(
+                    &args,
+                    &[("album_key", "albumKey"), ("worklist_id", "worklistId")],
+                )?;
+                let key = args
+                    .get("albumKey")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        ToolExecutionError::invalid_args(
                             "albumKey is required (copy exact \"key\" from list_albums)",
-                        ));
-                    }
-                    let worklist = optional_worklist(&args)?.or(deps.default_worklist_id);
-                    let (offset, limit, explicit_page) = optional_page_window(&args)?;
-                    let tracks = LibraryRepository::new(deps.db.clone())
-                        .album_tracks(&key, worklist)
-                        .map_err(|error| ToolExecutionError::other(error.to_string()))?;
-                    Ok(ToolOutput::json(cap_collection(
-                        tracks,
-                        offset,
-                        limit,
-                        explicit_page,
-                    )))
-                })
-            },
+                        )
+                    })?;
+                let worklist = deps.worklist_or_default(&args)?;
+                let (offset, limit, explicit_page) = optional_page_window(&args)?;
+                let tracks = deps.repo().album_tracks(key, worklist).map_err(db_err)?;
+                Ok(ToolOutput::json(cap_collection(
+                    tracks,
+                    offset,
+                    limit,
+                    explicit_page,
+                )))
+            }
         ),
-        StaticToolSpec::new(
+        tool!(
             tool_name::LIST_VALUES,
             "List distinct values and track counts for artist, album, album_artist, genre, year, or format.",
             json!({
@@ -361,41 +384,40 @@ fn build_static_specs(agent_wire: bool) -> [StaticToolSpec; 14] {
                 "required":["field"]
             }),
             |deps, args| {
-                Box::pin(async move {
-                    reject_snake_case_keys(&args, &[("worklist_id", "worklistId")])?;
-                    let raw_field = args.get("field").and_then(Value::as_str).unwrap_or("");
-                    let field = match raw_field {
-                        "artist" => ListField::Artist,
-                        "album" => ListField::Album,
-                        "album_artist" => ListField::AlbumArtist,
-                        "genre" => ListField::Genre,
-                        "year" => ListField::Year,
-                        "format" => ListField::Format,
-                        _ => {
-                            return Err(ToolExecutionError::invalid_args(format!(
-                                "Invalid list_values.field=\"{raw_field}\": expected one of [\"artist\", \"album\", \"album_artist\", \"genre\", \"year\", \"format\"]"
-                            )));
-                        }
-                    };
-                    let worklist = optional_worklist(&args)?.or(deps.default_worklist_id);
-                    let (offset, limit, explicit_page) = optional_page_window(&args)?;
-                    let needle = optional_filter_text(&args);
-                    let mut values = LibraryRepository::new(deps.db.clone())
-                        .list_field_values(field, worklist)
-                        .map_err(|error| ToolExecutionError::other(error.to_string()))?;
-                    if let Some(needle) = &needle {
-                        values.retain(|entry| contains_fold(&entry.value, needle));
+                reject_snake_case_keys(&args, &[("worklist_id", "worklistId")])?;
+                let raw_field = args.get("field").and_then(Value::as_str).unwrap_or("");
+                let field = match raw_field {
+                    "artist" => ListField::Artist,
+                    "album" => ListField::Album,
+                    "album_artist" => ListField::AlbumArtist,
+                    "genre" => ListField::Genre,
+                    "year" => ListField::Year,
+                    "format" => ListField::Format,
+                    _ => {
+                        return Err(ToolExecutionError::invalid_args(format!(
+                            "Invalid list_values.field=\"{raw_field}\": expected one of [\"artist\", \"album\", \"album_artist\", \"genre\", \"year\", \"format\"]"
+                        )));
                     }
-                    Ok(ToolOutput::json(cap_collection(
-                        values,
-                        offset,
-                        limit,
-                        explicit_page,
-                    )))
-                })
-            },
+                };
+                let worklist = deps.worklist_or_default(&args)?;
+                let (offset, limit, explicit_page) = optional_page_window(&args)?;
+                let needle = optional_filter_text(&args);
+                let mut values = deps
+                    .repo()
+                    .list_field_values(field, worklist)
+                    .map_err(db_err)?;
+                if let Some(needle) = &needle {
+                    values.retain(|entry| contains_fold(&entry.value, needle));
+                }
+                Ok(ToolOutput::json(cap_collection(
+                    values,
+                    offset,
+                    limit,
+                    explicit_page,
+                )))
+            }
         ),
-        StaticToolSpec::new(
+        tool!(
             tool_name::LIST_ARTIST_VARIANTS,
             "List grouped artists with spelling/casing variants and track counts.",
             json!({
@@ -409,252 +431,200 @@ fn build_static_specs(agent_wire: bool) -> [StaticToolSpec; 14] {
                 }
             }),
             |deps, args| {
-                Box::pin(async move {
-                    reject_snake_case_keys(
-                        &args,
-                        &[
-                            ("worklist_id", "worklistId"),
-                            ("only_with_variants", "onlyWithVariants"),
-                        ],
-                    )?;
-                    let worklist = optional_worklist(&args)?.or(deps.default_worklist_id);
-                    let (offset, limit, explicit_page) = optional_page_window(&args)?;
-                    let needle = optional_filter_text(&args);
-                    let only_variants = args
-                        .get("onlyWithVariants")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    let mut artists = LibraryRepository::new(deps.db.clone())
-                        .list_artists(worklist)
-                        .map_err(|error| ToolExecutionError::other(error.to_string()))?;
-                    if only_variants {
-                        artists.retain(|group| group.variants.len() > 1);
-                    }
-                    if let Some(needle) = &needle {
-                        artists.retain(|group| {
-                            contains_fold(&group.name, needle)
-                                || group
-                                    .variants
-                                    .iter()
-                                    .any(|v| contains_fold(&v.value, needle))
-                        });
-                    }
-                    Ok(ToolOutput::json(cap_collection(
-                        artists,
-                        offset,
-                        limit,
-                        explicit_page,
-                    )))
-                })
-            },
+                reject_snake_case_keys(
+                    &args,
+                    &[
+                        ("worklist_id", "worklistId"),
+                        ("only_with_variants", "onlyWithVariants"),
+                    ],
+                )?;
+                let worklist = deps.worklist_or_default(&args)?;
+                let (offset, limit, explicit_page) = optional_page_window(&args)?;
+                let needle = optional_filter_text(&args);
+                let mut artists = deps.repo().list_artists(worklist).map_err(db_err)?;
+                if opt_bool(&args, "onlyWithVariants") {
+                    artists.retain(|group| group.variants.len() > 1);
+                }
+                if let Some(needle) = &needle {
+                    artists.retain(|group| {
+                        contains_fold(&group.name, needle)
+                            || group
+                                .variants
+                                .iter()
+                                .any(|v| contains_fold(&v.value, needle))
+                    });
+                }
+                Ok(ToolOutput::json(cap_collection(
+                    artists,
+                    offset,
+                    limit,
+                    explicit_page,
+                )))
+            }
         ),
-        StaticToolSpec::new(
+        tool!(
             tool_name::UPDATE_TAGS,
             "Write tag/cover edits to tracks with automatic undo batchId recording.",
             update_schema,
             |deps, args| {
-                Box::pin(async move {
-                    if args.get("target").is_some() || args.get("changes").is_some() {
-                        return Err(ToolExecutionError::invalid_args(
-                            "update_tags expects {\"summary\": \"...\", \"edits\": [{\"trackId\": 1, \"fields\": {\"ARTIST\": {\"kind\": \"set\", \"values\": [\"Name\"]}}}]} (not target/changes)",
-                        ));
-                    }
-                    if args.get("dry_run").is_some() || args.get("dryRun").is_some() {
-                        return Err(ToolExecutionError::invalid_args(
-                            "update_tags does not take dry_run/dryRun; inspect via get_tracks first, then pass {\"summary\": \"...\", \"edits\": [...]}",
-                        ));
-                    }
-                    let summary = required_string(&args, "summary")?;
-                    let edits = coalesce_track_edits(parse_edits(args.get("edits"))?);
-                    let result = deps
-                        .media
-                        .apply_track_edits(&summary, &edits)
-                        .await
-                        .map_err(ToolExecutionError::other)?;
-                    emit_edit(
-                        &deps,
-                        tool_name::UPDATE_TAGS,
-                        Some(result.batch_id),
-                        result.updated_track_ids.clone(),
-                        LibraryChangeReason::Edit,
-                    );
-                    Ok(mutation_output(&result))
-                })
-            },
+                if args.get("target").is_some() || args.get("changes").is_some() {
+                    return Err(ToolExecutionError::invalid_args(
+                        "update_tags expects {\"summary\": \"...\", \"edits\": [{\"trackId\": 1, \"fields\": {\"ARTIST\": {\"kind\": \"set\", \"values\": [\"Name\"]}}}]} (not target/changes)",
+                    ));
+                }
+                if args.get("dry_run").is_some() || args.get("dryRun").is_some() {
+                    return Err(ToolExecutionError::invalid_args(
+                        "update_tags does not take dry_run/dryRun; inspect via get_tracks first, then pass {\"summary\": \"...\", \"edits\": [...]}",
+                    ));
+                }
+                let summary = required_string(&args, "summary")?;
+                let edits = coalesce_track_edits(parse_edits(args.get("edits"))?);
+                apply_and_emit_edits(&deps, tool_name::UPDATE_TAGS, &summary, &edits).await
+            }
         ),
-        StaticToolSpec::new(
+        tool!(
             tool_name::SET_COVER,
             "Set, copy, or clear embedded album cover artwork on tracks (undoable).",
             cover_schema,
             |deps, args| {
-                Box::pin(async move {
-                    reject_snake_case_keys(
-                        &args,
-                        &[("track_ids", "trackIds"), ("source", "cover")],
-                    )?;
-                    let summary = required_string(&args, "summary")?;
-                    let ids =
-                        rv_core::dedup_ids(&positive_ids(&args, "trackIds", 1, i64::MAX as usize)?);
-                    let mut raw_cover = args.get("cover").cloned().ok_or_else(|| {
-                        ToolExecutionError::invalid_args(
-                            "cover is required (e.g. {\"kind\":\"copy_from_track\",\"sourceTrackId\":1} or {\"kind\":\"set_file\",\"path\":\"/abs/cover.jpg\"})",
-                        )
-                    })?;
-                    normalize_cover(&mut raw_cover)?;
-                    let cover: CoverEdit = serde_json::from_value(raw_cover).map_err(|error| {
-                        ToolExecutionError::invalid_args(format!(
-                            "Invalid cover object ({error}); expected kind in [\"keep\", \"clear\", \"set_base64\", \"set_file\", \"copy_from_track\"]"
-                        ))
-                    })?;
-                    validate_cover(&cover)?;
-                    let edits = ids
-                        .iter()
-                        .map(|track_id| TrackEditPlan {
-                            track_id: *track_id,
-                            fields: Default::default(),
-                            cover: Some(cover.clone()),
-                        })
-                        .collect::<Vec<_>>();
-                    let result = deps
-                        .media
-                        .apply_track_edits(&summary, &edits)
-                        .await
-                        .map_err(ToolExecutionError::other)?;
-                    emit_edit(
-                        &deps,
-                        tool_name::SET_COVER,
-                        Some(result.batch_id),
-                        result.updated_track_ids.clone(),
-                        LibraryChangeReason::Edit,
-                    );
-                    Ok(mutation_output(&result))
-                })
-            },
+                reject_snake_case_keys(&args, &[("track_ids", "trackIds"), ("source", "cover")])?;
+                let summary = required_string(&args, "summary")?;
+                let ids =
+                    rv_core::dedup_ids(&positive_ids(&args, "trackIds", 1, i64::MAX as usize)?);
+                let mut raw_cover = args.get("cover").cloned().ok_or_else(|| {
+                    ToolExecutionError::invalid_args(
+                        "cover is required (e.g. {\"kind\":\"copy_from_track\",\"sourceTrackId\":1} or {\"kind\":\"set_file\",\"path\":\"/abs/cover.jpg\"})",
+                    )
+                })?;
+                normalize_cover(&mut raw_cover)?;
+                let cover: CoverEdit = serde_json::from_value(raw_cover).map_err(|error| {
+                    ToolExecutionError::invalid_args(format!(
+                        "Invalid cover object ({error}); expected kind in [\"keep\", \"clear\", \"set_base64\", \"set_file\", \"copy_from_track\"]"
+                    ))
+                })?;
+                validate_cover(&cover)?;
+                let edits = ids
+                    .into_iter()
+                    .map(|track_id| TrackEditPlan {
+                        track_id,
+                        fields: Default::default(),
+                        cover: Some(cover.clone()),
+                    })
+                    .collect::<Vec<_>>();
+                apply_and_emit_edits(&deps, tool_name::SET_COVER, &summary, &edits).await
+            }
         ),
-        StaticToolSpec::new(
+        tool!(
             tool_name::UNDO_EDIT,
             "Undo a previous update_tags or set_cover batch by batchId.",
             json!({"type":"object","properties":{"batchId":{"type":"integer","exclusiveMinimum":0}},"required":["batchId"]}),
             |deps, args| {
-                Box::pin(async move {
-                    reject_snake_case_keys(&args, &[("batch_id", "batchId")])?;
-                    let batch_id = args.get("batchId").and_then(positive_id).ok_or_else(|| {
-                        ToolExecutionError::invalid_args(
-                            "batchId must be a positive integer (e.g. {\"batchId\": 1})",
-                        )
-                    })?;
-                    let result = deps
-                        .media
-                        .undo_edit_batch(batch_id)
-                        .await
-                        .map_err(ToolExecutionError::other)?;
-                    emit_edit(
-                        &deps,
-                        tool_name::UNDO_EDIT,
-                        Some(result.batch_id),
-                        result.restored_track_ids.clone(),
-                        LibraryChangeReason::Undo,
-                    );
-                    Ok(mutation_output(&result))
-                })
-            },
+                reject_snake_case_keys(&args, &[("batch_id", "batchId")])?;
+                let batch_id = args.get("batchId").and_then(positive_id).ok_or_else(|| {
+                    ToolExecutionError::invalid_args(
+                        "batchId must be a positive integer (e.g. {\"batchId\": 1})",
+                    )
+                })?;
+                let result = deps
+                    .media
+                    .undo_edit_batch(batch_id)
+                    .await
+                    .map_err(ToolExecutionError::other)?;
+                emit_edit(
+                    &deps,
+                    tool_name::UNDO_EDIT,
+                    Some(result.batch_id),
+                    result.restored_track_ids.clone(),
+                    LibraryChangeReason::Undo,
+                );
+                Ok(mutation_output(&result))
+            }
         ),
-        StaticToolSpec::new(
+        tool!(
             tool_name::IMPORT_PATHS,
             "Scan audio files, folders, or .cue sheets on disk into a worklist.",
             json!({"type":"object","properties":{"worklistId":{"type":"integer","exclusiveMinimum":0},"paths":{"type":"array","minItems":1,"items":{"type":"string","minLength":1}}},"required":["paths"]}),
             |deps, args| {
-                Box::pin(async move {
-                    reject_snake_case_keys(&args, &[("worklist_id", "worklistId")])?;
-                    let paths = string_list(&args, "paths")?;
-                    let worklist = optional_worklist(&args)?
-                        .or(deps.default_worklist_id)
-                        .unwrap_or_else(|| deps.db.default_worklist_id());
-                    let report = deps
-                        .media
-                        .import_library_paths(&paths, worklist)
-                        .await
-                        .map_err(ToolExecutionError::other)?;
-                    (deps.emit)(BackendEvent::LibraryChanged(LibraryChangedPayload {
-                        reason: LibraryChangeReason::Import,
-                        track_ids: Vec::new(),
-                    }));
-                    Ok(mutation_output(&report))
-                })
-            },
+                reject_snake_case_keys(&args, &[("worklist_id", "worklistId")])?;
+                let paths = string_list(&args, "paths")?;
+                let worklist = deps.required_worklist(&args)?;
+                let report = deps
+                    .media
+                    .import_library_paths(&paths, worklist)
+                    .await
+                    .map_err(ToolExecutionError::other)?;
+                (deps.emit)(BackendEvent::LibraryChanged(LibraryChangedPayload {
+                    reason: LibraryChangeReason::Import,
+                    track_ids: Vec::new(),
+                }));
+                Ok(mutation_output(&report))
+            }
         ),
-        StaticToolSpec::new(
+        tool!(
             tool_name::REMOVE_FROM_WORKLIST,
             "Remove tracks from a worklist without deleting files on disk.",
             json!({"type":"object","properties":{"worklistId":{"type":"integer","exclusiveMinimum":0},"trackIds":{"type":"array","minItems":1,"items":{"type":"integer","exclusiveMinimum":0}}},"required":["trackIds"]}),
             |deps, args| {
-                Box::pin(async move {
-                    reject_snake_case_keys(
-                        &args,
-                        &[("track_ids", "trackIds"), ("worklist_id", "worklistId")],
-                    )?;
-                    let ids = rv_core::dedup_ids(&positive_ids(&args, "trackIds", 1, usize::MAX)?);
-                    let worklist = optional_worklist(&args)?
-                        .or(deps.default_worklist_id)
-                        .unwrap_or_else(|| deps.db.default_worklist_id());
-                    let count = LibraryRepository::new(deps.db.clone())
-                        .remove_tracks_from_worklist(worklist, &ids)
-                        .map_err(|error| ToolExecutionError::other(error.to_string()))?;
-                    (deps.emit)(BackendEvent::LibraryChanged(LibraryChangedPayload {
-                        reason: LibraryChangeReason::Worklists,
-                        track_ids: ids.clone(),
-                    }));
-                    Ok(ToolOutput::json(json!({ "count": count })))
-                })
-            },
+                reject_snake_case_keys(
+                    &args,
+                    &[("track_ids", "trackIds"), ("worklist_id", "worklistId")],
+                )?;
+                let ids = rv_core::dedup_ids(&positive_ids(&args, "trackIds", 1, usize::MAX)?);
+                let worklist = deps.required_worklist(&args)?;
+                let count = deps
+                    .repo()
+                    .remove_tracks_from_worklist(worklist, &ids)
+                    .map_err(db_err)?;
+                (deps.emit)(BackendEvent::LibraryChanged(LibraryChangedPayload {
+                    reason: LibraryChangeReason::Worklists,
+                    track_ids: ids,
+                }));
+                Ok(ToolOutput::json(json!({ "count": count })))
+            }
         ),
-        StaticToolSpec::new(
+        tool!(
             tool_name::TRANSCODE_TRACKS,
             "Transcode tracks to presetId (mp3-cbr-320|mp3-vbr-0|aac-256|alac|flac|opus-160|wav) in destDir.",
             json!({"type":"object","properties":{"worklistId":{"type":"integer","exclusiveMinimum":0},"trackIds":{"type":"array","minItems":1,"items":{"type":"integer","exclusiveMinimum":0}},"presetId":{"type":"string","enum":["mp3-cbr-320","mp3-vbr-0","aac-256","alac","flac","opus-160","wav"]},"destDir":{"type":"string","minLength":1}},"required":["trackIds","presetId"]}),
             |deps, args| {
-                Box::pin(async move {
-                    reject_snake_case_keys(
-                        &args,
-                        &[
-                            ("track_ids", "trackIds"),
-                            ("preset", "presetId"),
-                            ("preset_id", "presetId"),
-                            ("output_dir", "destDir"),
-                            ("dest_dir", "destDir"),
-                            ("worklist_id", "worklistId"),
-                        ],
-                    )?;
-                    let ids = rv_core::dedup_ids(&positive_ids(&args, "trackIds", 1, usize::MAX)?);
-                    let worklist = optional_worklist(&args)?
-                        .or(deps.default_worklist_id)
-                        .unwrap_or_else(|| deps.db.default_worklist_id());
-                    let preset = args.get("presetId").cloned().ok_or_else(|| {
-                        ToolExecutionError::invalid_args(
-                            "presetId is required: choose one of [\"mp3-cbr-320\", \"mp3-vbr-0\", \"aac-256\", \"alac\", \"flac\", \"opus-160\", \"wav\"]",
-                        )
-                    })?;
-                    let mut params = serde_json::from_value::<TranscodeStartParams>(json!({
-                        "worklistId": worklist,
-                        "trackIds": ids,
-                        "presetId": preset,
-                    }))
-                    .map_err(|error| {
-                        ToolExecutionError::invalid_args(format!(
-                            "Invalid transcode_tracks arguments ({error}); presetId must be one of [\"mp3-cbr-320\", \"mp3-vbr-0\", \"aac-256\", \"alac\", \"flac\", \"opus-160\", \"wav\"]"
-                        ))
-                    })?;
-                    if args.get("destDir").is_some() {
-                        params.dest_dir = Some(required_string(&args, "destDir")?);
-                    }
-                    let result = deps
-                        .media
-                        .transcode_tracks(&params)
-                        .await
-                        .map_err(ToolExecutionError::other)?;
-                    Ok(mutation_output(&result))
-                })
-            },
+                reject_snake_case_keys(
+                    &args,
+                    &[
+                        ("track_ids", "trackIds"),
+                        ("preset", "presetId"),
+                        ("preset_id", "presetId"),
+                        ("output_dir", "destDir"),
+                        ("dest_dir", "destDir"),
+                        ("worklist_id", "worklistId"),
+                    ],
+                )?;
+                let ids = rv_core::dedup_ids(&positive_ids(&args, "trackIds", 1, usize::MAX)?);
+                let worklist = deps.required_worklist(&args)?;
+                let preset = args.get("presetId").cloned().ok_or_else(|| {
+                    ToolExecutionError::invalid_args(
+                        "presetId is required: choose one of [\"mp3-cbr-320\", \"mp3-vbr-0\", \"aac-256\", \"alac\", \"flac\", \"opus-160\", \"wav\"]",
+                    )
+                })?;
+                let mut params = serde_json::from_value::<TranscodeStartParams>(json!({
+                    "worklistId": worklist,
+                    "trackIds": ids,
+                    "presetId": preset,
+                }))
+                .map_err(|error| {
+                    ToolExecutionError::invalid_args(format!(
+                        "Invalid transcode_tracks arguments ({error}); presetId must be one of [\"mp3-cbr-320\", \"mp3-vbr-0\", \"aac-256\", \"alac\", \"flac\", \"opus-160\", \"wav\"]"
+                    ))
+                })?;
+                if args.get("destDir").is_some() {
+                    params.dest_dir = Some(required_string(&args, "destDir")?);
+                }
+                let result = deps
+                    .media
+                    .transcode_tracks(&params)
+                    .await
+                    .map_err(ToolExecutionError::other)?;
+                Ok(mutation_output(&result))
+            }
         ),
     ]
 }
@@ -673,7 +643,7 @@ fn mutation_output<T: serde::Serialize>(result: &T) -> ToolOutput {
 fn json_repo<T: serde::Serialize>(
     result: Result<T, rv_db::DatabaseError>,
 ) -> Result<ToolOutput, ToolExecutionError> {
-    let value = result.map_err(|error| ToolExecutionError::other(error.to_string()))?;
+    let value = result.map_err(db_err)?;
     Ok(ToolOutput::json(
         serde_json::to_value(value).unwrap_or(Value::Null),
     ))

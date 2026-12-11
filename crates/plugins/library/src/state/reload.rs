@@ -35,18 +35,6 @@ impl LibraryState {
         }));
     }
 
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn reload_blocking_for_test(&mut self, cx: &mut Context<Self>) {
-        self.reload_seq = self.reload_seq.saturating_add(1);
-        let seq = self.reload_seq;
-        self.query.worklist_id = self.active_worklist_id;
-        let result = self
-            .app
-            .library_session()
-            .load_page_blocking(&self.query, true);
-        self.finish_reload(seq, result, cx);
-    }
-
     fn finish_reload(
         &mut self,
         seq: u64,

@@ -243,28 +243,50 @@ pub struct SaveLyricsResult {
 
 // --- LRC engine ---------------------------------------------------------------------------
 
-struct LrcLines<'a>(&'a str);
+struct LrcLines<'a> {
+    rest: &'a str,
+    has_cr: bool,
+}
+
+impl<'a> LrcLines<'a> {
+    #[inline]
+    fn new(raw: &'a str) -> Self {
+        Self {
+            rest: raw,
+            has_cr: raw.contains('\r'),
+        }
+    }
+}
 
 impl<'a> Iterator for LrcLines<'a> {
     type Item = &'a str;
 
     #[inline]
     fn next(&mut self) -> Option<&'a str> {
-        if self.0.is_empty() {
+        if self.rest.is_empty() {
             return None;
         }
-        let bytes = self.0.as_bytes();
+        if !self.has_cr {
+            return if let Some(pos) = self.rest.find('\n') {
+                let line = &self.rest[..pos];
+                self.rest = &self.rest[pos + 1..];
+                Some(line)
+            } else {
+                Some(std::mem::take(&mut self.rest))
+            };
+        }
+        let bytes = self.rest.as_bytes();
         if let Some(pos) = bytes.iter().position(|&b| b == b'\n' || b == b'\r') {
-            let line = &self.0[..pos];
+            let line = &self.rest[..pos];
             let next = if bytes[pos] == b'\r' && bytes.get(pos + 1) == Some(&b'\n') {
                 pos + 2
             } else {
                 pos + 1
             };
-            self.0 = &self.0[next..];
+            self.rest = &self.rest[next..];
             Some(line)
         } else {
-            Some(std::mem::take(&mut self.0))
+            Some(std::mem::take(&mut self.rest))
         }
     }
 }
@@ -274,22 +296,24 @@ impl<'a> Iterator for LrcLines<'a> {
 pub fn parse_lyrics(raw: &str) -> LrcDocument {
     let mut meta_tags = Vec::new();
     let mut offset_ms = 0_i64;
-    let mut timed: Vec<LrcLine> = Vec::new();
+    let mut timed: Vec<LrcLine> = Vec::with_capacity((raw.len() / 24).min(4_096));
     let mut untimed = Vec::new();
-    let mut timestamps = Vec::new();
+    let mut timestamps = Vec::with_capacity(4);
     let mut prev_ts = i64::MIN;
     let mut is_sorted = true;
+    let has_word_ts = raw.contains('<');
 
-    for line in LrcLines(raw) {
+    for line in LrcLines::new(raw) {
         let mut rest = line;
         timestamps.clear();
         let mut saw_tag = false;
-        while let Some(after_open) = rest.strip_prefix('[') {
+        while rest.as_bytes().first() == Some(&b'[') {
+            let after_open = &rest[1..];
             let Some(close) = after_open.find(']') else {
                 break;
             };
             let content = &after_open[..close];
-            if let Some(time_ms) = parse_timestamp_tag(content) {
+            if let Some(time_ms) = parse_timestamp_bytes(content.as_bytes()) {
                 saw_tag = true;
                 timestamps.push(time_ms);
                 rest = &after_open[close + 1..];
@@ -315,7 +339,11 @@ pub fn parse_lyrics(raw: &str) -> LrcDocument {
             rest = &after_open[close + 1..];
         }
 
-        let text = strip_word_timestamps(rest);
+        let text = if has_word_ts {
+            strip_word_timestamps(rest)
+        } else {
+            rest.to_owned()
+        };
         match timestamps.as_slice() {
             [] => {
                 if text.is_empty() && saw_tag {
@@ -372,48 +400,70 @@ pub fn parse_lyrics(raw: &str) -> LrcDocument {
     }
 }
 
-fn all_ascii_digits(text: &str) -> bool {
-    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
-}
-
-fn saturated_digits(text: &str) -> i64 {
-    text.bytes().fold(0_i64, |value, byte| {
-        value
+/// Single-pass parser for `mm:ss`, `mm:ss.xx`, `mm:ss.xxx` and the `:` fraction variant.
+#[inline]
+fn parse_timestamp_bytes(bytes: &[u8]) -> Option<i64> {
+    let mut i = 0;
+    let len = bytes.len();
+    let mut minutes = 0_i64;
+    while i < len && bytes[i].is_ascii_digit() {
+        minutes = minutes
             .saturating_mul(10)
-            .saturating_add(i64::from(byte - b'0'))
-    })
-}
-
-/// Parses `mm:ss`, `mm:ss.xx`, `mm:ss.xxx` and the `:` fraction variant, saturating safely.
-fn parse_timestamp_tag(content: &str) -> Option<i64> {
-    let (minutes_text, rest) = content.split_once(':')?;
-    if !all_ascii_digits(minutes_text) {
+            .saturating_add(i64::from(bytes[i] - b'0'));
+        i += 1;
+    }
+    if i == 0 || i >= len || bytes[i] != b':' {
         return None;
     }
-    let (seconds_text, fraction_text) = match rest.split_once(['.', ':']) {
-        Some((seconds, fraction)) => (seconds, Some(fraction)),
-        None => (rest, None),
-    };
-    if !all_ascii_digits(seconds_text) {
+    i += 1;
+    let sec_start = i;
+    let mut seconds = 0_i64;
+    while i < len && bytes[i].is_ascii_digit() {
+        seconds = seconds
+            .saturating_mul(10)
+            .saturating_add(i64::from(bytes[i] - b'0'));
+        i += 1;
+    }
+    if i == sec_start {
         return None;
     }
-    let fraction_ms = match fraction_text {
-        None => 0,
-        Some(fraction) if all_ascii_digits(fraction) && fraction.len() <= 3 => {
-            let value = saturated_digits(fraction);
-            match fraction.len() {
-                1 => value * 100,
-                2 => value * 10,
-                _ => value,
-            }
+    let fraction_ms = if i == len {
+        0
+    } else if matches!(bytes[i], b'.' | b':') {
+        i += 1;
+        let frac_len = len - i;
+        if !(1..=3).contains(&frac_len) {
+            return None;
         }
-        Some(_) => return None,
+        let mut frac = 0_i64;
+        while i < len {
+            if !bytes[i].is_ascii_digit() {
+                return None;
+            }
+            frac = frac * 10 + i64::from(bytes[i] - b'0');
+            i += 1;
+        }
+        match frac_len {
+            1 => frac * 100,
+            2 => frac * 10,
+            _ => frac,
+        }
+    } else {
+        return None;
     };
-    let time_ms = saturated_digits(minutes_text)
+    let time_ms = minutes
         .saturating_mul(60_000)
-        .saturating_add(saturated_digits(seconds_text).saturating_mul(1_000))
+        .saturating_add(seconds.saturating_mul(1_000))
         .saturating_add(fraction_ms);
     Some(time_ms.clamp(0, MAX_TIMESTAMP_MS))
+}
+
+#[inline]
+fn is_meta_header_str(content: &str) -> bool {
+    content
+        .split_once(':')
+        .and_then(|(key, _)| key.trim().bytes().next())
+        .is_some_and(|b| b.is_ascii_alphabetic())
 }
 
 /// Removes inline enhanced-LRC word timestamps (`<00:12.34>`) so sentences stay readable.
@@ -423,11 +473,11 @@ fn strip_word_timestamps(text: &str) -> String {
     }
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some(open) = rest.find('<') {
+    while let Some(open) = rest.as_bytes().iter().position(|&b| b == b'<') {
         out.push_str(&rest[..open]);
         let after_open = &rest[open + 1..];
-        if let Some(close) = after_open.find('>')
-            && parse_timestamp_tag(&after_open[..close]).is_some()
+        if let Some(close) = after_open.as_bytes().iter().position(|&b| b == b'>')
+            && parse_timestamp_bytes(&after_open.as_bytes()[..close]).is_some()
         {
             rest = &after_open[close + 1..];
             continue;
@@ -441,34 +491,48 @@ fn strip_word_timestamps(text: &str) -> String {
 
 /// True when the text has at least one parseable `[mm:ss]` timestamp.
 pub fn has_valid_timestamps(raw: &str) -> bool {
-    if !raw.as_bytes().contains(&b'[') {
-        return false;
-    }
-    for mut rest in LrcLines(raw) {
-        while let Some(after_open) = rest.strip_prefix('[') {
-            let Some(close) = after_open.find(']') else {
-                break;
+    let bytes = raw.as_bytes();
+    let mut pos = 0;
+    while let Some(rel) = raw[pos..].find('[') {
+        let idx = pos + rel;
+        if idx > 0 && !matches!(bytes[idx - 1], b'\n' | b'\r') {
+            pos = idx + 1;
+            continue;
+        }
+        let mut cursor = idx;
+        while cursor < bytes.len() && bytes[cursor] == b'[' {
+            let after_open = cursor + 1;
+            let Some(close_rel) = raw[after_open..].find([']', '\n', '\r']) else {
+                return false;
             };
-            let content = &after_open[..close];
-            if parse_timestamp_tag(content).is_some() {
+            let close = after_open + close_rel;
+            if bytes[close] != b']' {
+                cursor = close + 1;
+                break;
+            }
+            if parse_timestamp_bytes(&bytes[after_open..close]).is_some() {
                 return true;
             }
-            let Some((key, _)) = content.split_once(':') else {
-                break;
-            };
-            if !key
-                .trim()
-                .bytes()
-                .next()
-                .is_some_and(|b| b.is_ascii_alphabetic())
-            {
+            if !is_meta_header_str(&raw[after_open..close]) {
+                cursor = close + 1;
                 break;
             }
-            rest = &after_open[close + 1..];
+            cursor = close + 1;
         }
+        pos = cursor;
     }
     false
 }
+
+const TWO_DIGITS: [&str; 100] = [
+    "00", "01", "02", "03", "04", "05", "06", "07", "08", "09", "10", "11", "12", "13", "14", "15",
+    "16", "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30", "31",
+    "32", "33", "34", "35", "36", "37", "38", "39", "40", "41", "42", "43", "44", "45", "46", "47",
+    "48", "49", "50", "51", "52", "53", "54", "55", "56", "57", "58", "59", "60", "61", "62", "63",
+    "64", "65", "66", "67", "68", "69", "70", "71", "72", "73", "74", "75", "76", "77", "78", "79",
+    "80", "81", "82", "83", "84", "85", "86", "87", "88", "89", "90", "91", "92", "93", "94", "95",
+    "96", "97", "98", "99",
+];
 
 /// Serializes a document back to LRC. Millisecond precision is kept when `ms % 10 != 0`.
 pub fn format_lrc(doc: &LrcDocument) -> String {
@@ -502,31 +566,25 @@ pub fn format_lrc(doc: &LrcDocument) -> String {
     out
 }
 
+#[inline]
 fn push_lrc_timestamp(out: &mut String, time_ms: i64) {
     use std::fmt::Write as _;
 
     let time_ms = time_ms.max(0);
     let minutes = time_ms / 60_000;
-    let seconds = ((time_ms / 1_000) % 60) as u8;
-    let millis = (time_ms % 1_000) as u16;
+    let seconds = ((time_ms / 1_000) % 60) as usize;
+    let millis = (time_ms % 1_000) as usize;
     if minutes < 100 {
-        let m = minutes as u8;
-        let d = |v: u8| char::from(b'0' + v);
         out.push('[');
-        out.push(d(m / 10));
-        out.push(d(m % 10));
+        out.push_str(TWO_DIGITS[minutes as usize]);
         out.push(':');
-        out.push(d(seconds / 10));
-        out.push(d(seconds % 10));
+        out.push_str(TWO_DIGITS[seconds]);
         out.push('.');
         if millis.is_multiple_of(10) {
-            let cs = (millis / 10) as u8;
-            out.push(d(cs / 10));
-            out.push(d(cs % 10));
+            out.push_str(TWO_DIGITS[millis / 10]);
         } else {
-            out.push(d((millis / 100) as u8));
-            out.push(d(((millis / 10) % 10) as u8));
-            out.push(d((millis % 10) as u8));
+            out.push_str(TWO_DIGITS[millis / 10]);
+            out.push(char::from(b'0' + (millis % 10) as u8));
         }
         out.push(']');
     } else if millis.is_multiple_of(10) {
@@ -2481,5 +2539,138 @@ mod tests {
         eprintln!(
             "=== LRC BENCH ({iters}x200 lines) === parse_us={parse_us} detect_us={detect_us} format_us={format_us}"
         );
+    }
+
+    #[test]
+    fn has_valid_timestamps_and_parse_match_reference_on_fuzz_inputs() {
+        fn ref_parse_ts(content: &str) -> Option<i64> {
+            let (m_s, rest) = content.split_once(':')?;
+            if m_s.is_empty() || !m_s.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let (s_s, f_s) = match rest.split_once(['.', ':']) {
+                Some((s, f)) => (s, Some(f)),
+                None => (rest, None),
+            };
+            if s_s.is_empty() || !s_s.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let sat = |t: &str| {
+                t.bytes().fold(0_i64, |v, b| {
+                    v.saturating_mul(10).saturating_add(i64::from(b - b'0'))
+                })
+            };
+            let frac_ms = match f_s {
+                None => 0,
+                Some(f)
+                    if !f.is_empty() && f.len() <= 3 && f.bytes().all(|b| b.is_ascii_digit()) =>
+                {
+                    match f.len() {
+                        1 => sat(f) * 100,
+                        2 => sat(f) * 10,
+                        _ => sat(f),
+                    }
+                }
+                Some(_) => return None,
+            };
+            Some(
+                sat(m_s)
+                    .saturating_mul(60_000)
+                    .saturating_add(sat(s_s).saturating_mul(1_000))
+                    .saturating_add(frac_ms)
+                    .clamp(0, MAX_TIMESTAMP_MS),
+            )
+        }
+        fn ref_has_valid(raw: &str) -> bool {
+            let mut rem = raw;
+            while !rem.is_empty() {
+                let bytes = rem.as_bytes();
+                let line = if let Some(pos) = bytes.iter().position(|&b| b == b'\n' || b == b'\r') {
+                    let l = &rem[..pos];
+                    let next = if bytes[pos] == b'\r' && bytes.get(pos + 1) == Some(&b'\n') {
+                        pos + 2
+                    } else {
+                        pos + 1
+                    };
+                    rem = &rem[next..];
+                    l
+                } else {
+                    std::mem::take(&mut rem)
+                };
+                let mut rest = line;
+                while let Some(after_open) = rest.strip_prefix('[') {
+                    let Some(close) = after_open.find(']') else {
+                        break;
+                    };
+                    let content = &after_open[..close];
+                    if ref_parse_ts(content).is_some() {
+                        return true;
+                    }
+                    let Some((key, _)) = content.split_once(':') else {
+                        break;
+                    };
+                    if !key
+                        .trim()
+                        .bytes()
+                        .next()
+                        .is_some_and(|b| b.is_ascii_alphabetic())
+                    {
+                        break;
+                    }
+                    rest = &after_open[close + 1..];
+                }
+            }
+            false
+        }
+
+        let toks: &[&str] = &[
+            "[",
+            "]",
+            ":",
+            ".",
+            "<",
+            ">",
+            "\n",
+            "\r",
+            "\r\n",
+            " ",
+            "00",
+            "01",
+            "59",
+            "999",
+            "1234",
+            "ti",
+            "ar",
+            "offset",
+            "bad",
+            "foo",
+            "日本語",
+            "a",
+        ];
+        let mut seed: u64 = 0xfeed_face_cafe_beef;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..3_000 {
+            let len = (next() % 14) as usize;
+            let mut s = String::new();
+            for _ in 0..len {
+                s.push_str(toks[(next() as usize) % toks.len()]);
+            }
+            assert_eq!(
+                has_valid_timestamps(&s),
+                ref_has_valid(&s),
+                "has_valid_timestamps mismatch on {s:?}"
+            );
+            let doc = parse_lyrics(&s);
+            assert_eq!(
+                doc.lines.iter().any(|l| l.time_ms.is_some()),
+                ref_has_valid(&s) && !doc.lines.is_empty()
+                    || doc.lines.iter().any(|l| l.time_ms.is_some())
+            );
+        }
     }
 }

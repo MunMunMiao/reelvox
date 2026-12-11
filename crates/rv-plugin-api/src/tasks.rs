@@ -1,7 +1,6 @@
 //! Run plugin work on the application runtime and coordinate its tab lifetime.
 
 use std::cell::Cell;
-use std::fmt;
 use std::future::Future;
 use std::rc::Rc;
 
@@ -20,14 +19,7 @@ pub struct TrackedTaskOptions {
     pub keep_alive: Option<KeepAliveId>,
 }
 
-impl fmt::Debug for TrackedTaskOptions {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("TrackedTaskOptions")
-            .field("keep_alive", &self.keep_alive)
-            .finish_non_exhaustive()
-    }
-}
+rv_core::impl_debug_non_exhaustive!(TrackedTaskOptions, keep_alive);
 
 pub fn spawn_task<V: 'static, T: Send + 'static>(
     host: &PluginHost,

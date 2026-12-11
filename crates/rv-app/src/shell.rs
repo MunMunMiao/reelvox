@@ -277,18 +277,6 @@ pub struct ProductionDesktopShellHooks {
     locate_track: Mutex<Option<LocateCb>>,
 }
 
-macro_rules! debug_non_exhaustive {
-    ($($ty:ty),+ $(,)?) => {
-        $(
-            impl std::fmt::Debug for $ty {
-                fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                    formatter.debug_struct(stringify!($ty)).finish_non_exhaustive()
-                }
-            }
-        )+
-    };
-}
-
 macro_rules! hook_setters {
     ($($method:ident($field:ident: $($sig:tt)+);)+) => {
         $(
@@ -300,7 +288,8 @@ macro_rules! hook_setters {
     };
 }
 
-debug_non_exhaustive!(
+rv_core::impl_debug_non_exhaustive!(
+    opaque
     ProductionDesktopShellHooks,
     QuitGuard,
     ToolWindowHandle,

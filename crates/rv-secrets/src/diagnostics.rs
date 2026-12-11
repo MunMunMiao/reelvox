@@ -32,7 +32,7 @@ static HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
     ))
     .expect("header regex")
 });
-// Match only the key so another parameter can start inside a non-sensitive value.
+#[cfg(test)]
 static QUERY_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"[?&#]([^=?&#\s"'<>]+)="#).expect("query regex"));
 static AUTH_SCHEME_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -53,6 +53,335 @@ static VAULT_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 static LOG_FILE_NAME_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^app-(\d{4})-(\d{2})-(\d{2})\.jsonl$").expect("log file regex"));
+
+const TRIGGER_LUT: [u8; 256] = {
+    let mut lut = [0u8; 256];
+    lut[b':' as usize] = 1;
+    lut[b'=' as usize] = 1;
+    lut[b'{' as usize] = 1;
+    lut[b'[' as usize] = 1;
+    lut[b'-' as usize] = 2; // sk-
+    lut[b'I' as usize] = 3; // AIza
+    lut[b'b' as usize] = 4; // bearer
+    lut[b'B' as usize] = 4;
+    lut
+};
+
+#[inline]
+fn is_ascii_word(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+#[inline]
+fn is_regex_ascii_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
+}
+
+#[inline]
+fn swar_has_byte(word: u64, byte: u8) -> u64 {
+    let x = word ^ u64::from_ne_bytes([byte; 8]);
+    x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080
+}
+
+#[inline]
+fn find_ascii_trigger(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start;
+    while i + 8 <= bytes.len() {
+        let w = u64::from_le_bytes(bytes[i..i + 8].try_into().expect("8 bytes"));
+        let w_lo = w | 0x2020_2020_2020_2020;
+        let b_mask = swar_has_byte(w_lo, b'b');
+        let e_mask = swar_has_byte(w_lo, b'e');
+        let hit = swar_has_byte(w, b':')
+            | swar_has_byte(w, b'=')
+            | swar_has_byte(w_lo, b'{')
+            | swar_has_byte(w, b'-')
+            | swar_has_byte(w, b'I')
+            | (b_mask & (e_mask >> 8))
+            | (b_mask & 0x8000_0000_0000_0000);
+        if hit != 0 {
+            let end = i + 8;
+            while i < end {
+                if let Some(found) = check_ascii_trigger_at(bytes, i) {
+                    return Some(found);
+                }
+                i += 1;
+            }
+            continue;
+        }
+        i += 8;
+    }
+    while i < bytes.len() {
+        if let Some(found) = check_ascii_trigger_at(bytes, i) {
+            return Some(found);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[inline]
+fn check_ascii_trigger_at(bytes: &[u8], i: usize) -> Option<usize> {
+    match TRIGGER_LUT[bytes[i] as usize] {
+        1 => Some(i),
+        2 if i >= 2 && bytes[i - 2] == b's' && bytes[i - 1] == b'k' => Some(i),
+        3 if i >= 1 && bytes[i - 1] == b'A' && bytes.get(i + 1..i + 3) == Some(b"za") => Some(i),
+        4 if bytes
+            .get(i + 1..i + 6)
+            .is_some_and(|s| s.eq_ignore_ascii_case(b"earer")) =>
+        {
+            Some(i)
+        }
+        _ => None,
+    }
+}
+
+fn redact_bearer_ascii(input: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    let bytes = input.as_bytes();
+    let mut out = String::new();
+    let mut copied = 0usize;
+    let mut i = 0usize;
+    while i + 7 < bytes.len() {
+        if matches!(bytes[i], b'b' | b'B')
+            && (i == 0 || !is_ascii_word(bytes[i - 1]))
+            && bytes[i + 1..i + 6].eq_ignore_ascii_case(b"earer")
+            && is_regex_ascii_space(bytes[i + 6])
+        {
+            let mut j = i + 7;
+            while j < bytes.len() && is_regex_ascii_space(bytes[j]) {
+                j += 1;
+            }
+            let tok_start = j;
+            while j < bytes.len()
+                && (bytes[j].is_ascii_alphanumeric()
+                    || matches!(bytes[j], b'.' | b'_' | b'-' | b'~' | b'+' | b'/'))
+            {
+                j += 1;
+            }
+            if j > tok_start {
+                while j < bytes.len() && bytes[j] == b'=' {
+                    j += 1;
+                }
+                if &input[i..j] != "Bearer [REDACTED]" {
+                    out.push_str(&input[copied..i]);
+                    out.push_str("Bearer [REDACTED]");
+                    copied = j;
+                }
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if copied == 0 {
+        Cow::Borrowed(input)
+    } else {
+        out.push_str(&input[copied..]);
+        Cow::Owned(out)
+    }
+}
+
+fn prefix_matches_segments(prefix: &[u8], start_is_word_boundary: bool, whole: bool) -> bool {
+    if prefix.is_empty() {
+        return start_is_word_boundary;
+    }
+    let mut end = prefix.len();
+    loop {
+        let sep = prefix[end - 1];
+        if !matches!(sep, b'_' | b'-') {
+            return false;
+        }
+        if !whole && sep == b'-' {
+            // `-` is a non-word character, so `(?-u:\b)` matches right after `-`.
+            return true;
+        }
+        let seg_end = end - 1;
+        let mut seg_start = seg_end;
+        while seg_start > 0 && prefix[seg_start - 1].is_ascii_alphanumeric() {
+            seg_start -= 1;
+        }
+        if seg_start == seg_end {
+            return false;
+        }
+        if seg_start == 0 {
+            return start_is_word_boundary;
+        }
+        end = seg_start;
+    }
+}
+
+fn matches_header_key_ascii(word: &[u8], start_is_word_boundary: bool, whole: bool) -> bool {
+    // `access_token`, `proxy_authorization`, `x-api-key`, etc. are subsumed by their base
+    // suffix (`token`, `authorization`, `api-key`) via `prefix_matches_segments`.
+    const SUFFIXES: &[&[u8]] = &[
+        b"authorization",
+        b"proxyauthorization",
+        b"api_key",
+        b"api-key",
+        b"apikey",
+        b"password",
+        b"token",
+        b"accesstoken",
+        b"refreshtoken",
+        b"idtoken",
+        b"sessiontoken",
+        b"authtoken",
+        b"client_secret",
+        b"client-secret",
+        b"clientsecret",
+        b"private_key",
+        b"private-key",
+        b"privatekey",
+        b"secret_key",
+        b"secret-key",
+        b"secretkey",
+    ];
+    SUFFIXES.iter().any(|&suffix| {
+        word.len() >= suffix.len()
+            && word[word.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+            && prefix_matches_segments(
+                &word[..word.len() - suffix.len()],
+                start_is_word_boundary,
+                whole,
+            )
+    })
+}
+
+fn scan_header_value_ascii(bytes: &[u8], start: usize, stop_on_hash: bool) -> Option<usize> {
+    let &first = bytes.get(start)?;
+    if matches!(first, b'"' | b'\'') {
+        let mut j = start + 1;
+        while j < bytes.len() {
+            if bytes[j] == b'\\' {
+                if bytes.get(j + 1) == Some(&b'\n') {
+                    return None;
+                }
+                j += 2;
+                continue;
+            }
+            if bytes[j] == first {
+                return Some(j + 1);
+            }
+            j += 1;
+        }
+        return None;
+    }
+    let is_val = |b: u8| {
+        !is_regex_ascii_space(b)
+            && !matches!(b, b',' | b';' | b'&' | b'"' | b'\'')
+            && !(stop_on_hash && b == b'#')
+    };
+    let mut v = start;
+    // Optional `(?:Basic|Bearer)[ \t]+` prefix if followed by a non-delim value char.
+    let scheme_len = [b"basic".as_slice(), b"bearer".as_slice()]
+        .into_iter()
+        .find(|s| {
+            bytes
+                .get(v..v + s.len())
+                .is_some_and(|w| w.eq_ignore_ascii_case(s))
+        })
+        .map(<[u8]>::len);
+    if let Some(slen) = scheme_len {
+        let mut after = v + slen;
+        if matches!(bytes.get(after), Some(b' ' | b'\t')) {
+            while matches!(bytes.get(after), Some(b' ' | b'\t')) {
+                after += 1;
+            }
+            if bytes.get(after).is_some_and(|&b| is_val(b)) {
+                v = after;
+            }
+        }
+    }
+    let val_start = v;
+    while v < bytes.len() && is_val(bytes[v]) {
+        v += 1;
+    }
+    (v > val_start).then_some(v)
+}
+
+#[inline]
+fn scan_key_word_back(bytes: &[u8], mut k: usize, floor: usize) -> usize {
+    while k > floor && (bytes[k - 1].is_ascii_alphanumeric() || matches!(bytes[k - 1], b'_' | b'-'))
+    {
+        k -= 1;
+    }
+    k
+}
+
+fn redact_header_ascii(input: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    let bytes = input.as_bytes();
+    let mut out = String::new();
+    let mut copied = 0usize;
+    let mut scan_pos = 0usize;
+    let mut sep = 0usize;
+    while sep < bytes.len() {
+        let b = bytes[sep];
+        if b != b':' && b != b'=' {
+            sep += 1;
+            continue;
+        }
+        // Branch 1: `[?&#]{key}=`
+        let mut matched: Option<(usize, usize)> = None;
+        if b == b'=' {
+            let k = scan_key_word_back(bytes, sep, scan_pos);
+            if k > scan_pos
+                && matches!(bytes[k - 1], b'?' | b'&' | b'#')
+                && k < sep
+                && matches_header_key_ascii(&bytes[k..sep], true, true)
+                && let Some(val_end) = scan_header_value_ascii(bytes, sep + 1, true)
+            {
+                matched = Some((sep + 1, val_end));
+            }
+        }
+        // Branch 2: `{key}\s*["']?\s*[:=]\s*`
+        if matched.is_none() {
+            let mut k_end = sep;
+            while k_end > scan_pos && is_regex_ascii_space(bytes[k_end - 1]) {
+                k_end -= 1;
+            }
+            if k_end > scan_pos && matches!(bytes[k_end - 1], b'"' | b'\'') {
+                k_end -= 1;
+                while k_end > scan_pos && is_regex_ascii_space(bytes[k_end - 1]) {
+                    k_end -= 1;
+                }
+            }
+            let k_start = scan_key_word_back(bytes, k_end, scan_pos);
+            if k_start < k_end
+                && matches_header_key_ascii(
+                    &bytes[k_start..k_end],
+                    k_start == 0 || !is_ascii_word(bytes[k_start - 1]),
+                    false,
+                )
+            {
+                let mut val_start = sep + 1;
+                while val_start < bytes.len() && is_regex_ascii_space(bytes[val_start]) {
+                    val_start += 1;
+                }
+                if let Some(val_end) = scan_header_value_ascii(bytes, val_start, false) {
+                    matched = Some((val_start, val_end));
+                }
+            }
+        }
+        if let Some((val_start, val_end)) = matched {
+            if &input[val_start..val_end] != REDACTED {
+                out.push_str(&input[copied..val_start]);
+                out.push_str(REDACTED);
+                copied = val_end;
+            }
+            scan_pos = val_end;
+            sep = val_end;
+            continue;
+        }
+        sep += 1;
+    }
+    if copied == 0 {
+        Cow::Borrowed(input)
+    } else {
+        out.push_str(&input[copied..]);
+        Cow::Owned(out)
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum DiagnosticsError {
@@ -79,13 +408,25 @@ const REDACTED: &str = "[REDACTED]";
 
 /// Redact credentials in text and structured diagnostics records.
 pub fn redact_sensitive_text(input: &str) -> String {
+    redact_sensitive_cow(input).into_owned()
+}
+
+fn redact_sensitive_cow(input: &str) -> std::borrow::Cow<'_, str> {
+    redact_sensitive_cow_inner(input, input.is_ascii(), false)
+}
+
+fn redact_sensitive_cow_inner(
+    input: &str,
+    is_ascii: bool,
+    known_triggered: bool,
+) -> std::borrow::Cow<'_, str> {
     if matches!(input.trim_start().as_bytes().first(), Some(b'{' | b'['))
         && let Ok(mut value) = serde_json::from_str(input)
     {
         redact_value(&mut value);
-        return value.to_string();
+        return std::borrow::Cow::Owned(value.to_string());
     }
-    redact_plain_text(input)
+    redact_plain_cow(input, is_ascii, known_triggered)
 }
 
 fn contains_ascii_icase(haystack: &str, needle_lower: &[u8]) -> bool {
@@ -110,26 +451,38 @@ fn contains_ascii_icase(haystack: &str, needle_lower: &[u8]) -> bool {
 }
 
 fn redact_plain_text(input: &str) -> String {
+    redact_plain_cow(input, input.is_ascii(), false).into_owned()
+}
+
+fn redact_plain_cow(
+    input: &str,
+    is_ascii: bool,
+    known_triggered: bool,
+) -> std::borrow::Cow<'_, str> {
     use std::borrow::Cow;
     let bytes = input.as_bytes();
-    let mut has_colon = false;
-    let mut has_eq = false;
-    let mut has_at = false;
-    let mut has_qmark_amp_hash = false;
-    for &b in bytes {
-        match b {
-            b':' => has_colon = true,
-            b'=' => has_eq = true,
-            b'@' => has_at = true,
-            b'?' | b'&' | b'#' => has_qmark_amp_hash = true,
-            _ => {}
-        }
+    if is_ascii && !known_triggered && find_ascii_trigger(bytes, 0).is_none() {
+        return Cow::Borrowed(input);
     }
+    let mut mask = 0u8;
+    for &b in bytes {
+        mask |= match b {
+            b':' => 1,
+            b'=' => 2,
+            b'@' => 4,
+            b'?' | b'&' | b'#' => 8,
+            b'b' | b'B' => 16,
+            b'-' | b'I' => 32,
+            _ => 0,
+        };
+    }
+    let (has_colon, has_eq, has_at, has_qmark_amp_hash) =
+        (mask & 1 != 0, mask & 2 != 0, mask & 4 != 0, mask & 8 != 0);
     let has_kv = has_colon || has_eq;
-    let has_bearer = contains_ascii_icase(input, b"bearer");
-    let has_key_prefix = input.contains("sk-") || input.contains("AIza");
+    let has_bearer = mask & 16 != 0 && contains_ascii_icase(input, b"bearer");
+    let has_key_prefix = mask & 32 != 0 && (input.contains("sk-") || input.contains("AIza"));
     if !has_kv && !has_bearer && !has_key_prefix {
-        return input.to_owned();
+        return Cow::Borrowed(input);
     }
 
     let apply_re = |cond: bool, cur: &mut Cow<'_, str>, re: &Regex, rep: &str| {
@@ -137,49 +490,108 @@ fn redact_plain_text(input: &str) -> String {
             *cur = Cow::Owned(replaced);
         }
     };
+    let apply_noexp = |cond: bool, cur: &mut Cow<'_, str>, re: &Regex, rep: &str| {
+        if cond && let Cow::Owned(replaced) = re.replace_all(cur, regex::NoExpand(rep)) {
+            *cur = Cow::Owned(replaced);
+        }
+    };
     let mut cur: Cow<'_, str> = Cow::Borrowed(input);
     apply_re(
-        has_kv && contains_ascii_icase(&cur, b"authorization"),
+        has_kv
+            && contains_ascii_icase(&cur, b"authorization")
+            && (!is_ascii
+                || contains_ascii_icase(&cur, b"digest")
+                || contains_ascii_icase(&cur, b"oauth")),
         &mut cur,
         &AUTH_SCHEME_RE,
         "${1}[REDACTED]",
     );
-    apply_re(has_bearer, &mut cur, &BEARER_RE, "Bearer [REDACTED]");
-    apply_re(has_key_prefix, &mut cur, &KEY_RE, "[REDACTED_KEY]");
-    apply_re(has_kv, &mut cur, &HEADER_RE, "${1}${2}[REDACTED]");
+    if has_bearer {
+        if is_ascii {
+            if let Cow::Owned(r) = redact_bearer_ascii(&cur) {
+                cur = Cow::Owned(r);
+            }
+        } else {
+            apply_noexp(true, &mut cur, &BEARER_RE, "Bearer [REDACTED]");
+        }
+    }
+    apply_noexp(has_key_prefix, &mut cur, &KEY_RE, "[REDACTED_KEY]");
+    if has_kv {
+        if is_ascii {
+            if let Cow::Owned(r) = redact_header_ascii(&cur) {
+                cur = Cow::Owned(r);
+            }
+        } else {
+            apply_re(true, &mut cur, &HEADER_RE, "${1}${2}[REDACTED]");
+        }
+    }
     if has_eq && has_qmark_amp_hash {
         let mut without_query = String::new();
         let mut copied_through = 0;
-        for captures in QUERY_RE.captures_iter(&cur) {
-            let parameter = captures.get(0).expect("query match");
-            if parameter.start() < copied_through {
+        let cur_bytes = cur.as_bytes();
+        let mut idx = 0;
+        while idx < cur_bytes.len() {
+            if matches!(cur_bytes[idx], b'?' | b'&' | b'#') {
+                let key_start = idx + 1;
+                let mut key_end = key_start;
+                while key_end < cur_bytes.len() {
+                    let b = cur_bytes[key_end];
+                    if b < 0x80 {
+                        if b == b'='
+                            || matches!(b, b'?' | b'&' | b'#' | b'"' | b'\'' | b'<' | b'>')
+                            || is_regex_ascii_space(b)
+                        {
+                            break;
+                        }
+                        key_end += 1;
+                    } else {
+                        let Some(ch) = cur[key_end..].chars().next() else {
+                            break;
+                        };
+                        if ch.is_whitespace() {
+                            break;
+                        }
+                        key_end += ch.len_utf8();
+                    }
+                }
+                if key_end > key_start && cur_bytes.get(key_end) == Some(&b'=') {
+                    let param_end = key_end + 1;
+                    let raw_key = &cur[key_start..key_end];
+                    let key = decode_query_key_cow(raw_key);
+                    if sensitive_key(&key)
+                        || [
+                            "code",
+                            "signature",
+                            "sig",
+                            "x-amz-signature",
+                            "x-amz-credential",
+                            "x-amz-security-token",
+                        ]
+                        .iter()
+                        .any(|candidate| key.eq_ignore_ascii_case(candidate))
+                    {
+                        let value = &cur[param_end..];
+                        let len = value
+                            .find(|ch: char| {
+                                ch.is_whitespace()
+                                    || matches!(ch, '&' | '#' | '"' | '\'' | '<' | '>')
+                            })
+                            .unwrap_or(value.len());
+                        if len > 0 && &value[..len] != REDACTED {
+                            without_query.push_str(&cur[copied_through..param_end]);
+                            without_query.push_str(REDACTED);
+                            copied_through = param_end + len;
+                        }
+                        idx = param_end + len;
+                        continue;
+                    }
+                    idx = param_end;
+                    continue;
+                }
+                idx = key_end.max(idx + 1);
                 continue;
             }
-            let key = decode_query_key(&captures[1]);
-            if sensitive_key(&key)
-                || [
-                    "code",
-                    "signature",
-                    "sig",
-                    "x-amz-signature",
-                    "x-amz-credential",
-                    "x-amz-security-token",
-                ]
-                .iter()
-                .any(|candidate| key.eq_ignore_ascii_case(candidate))
-            {
-                let value = &cur[parameter.end()..];
-                let len = value
-                    .find(|ch: char| {
-                        ch.is_whitespace() || matches!(ch, '&' | '#' | '"' | '\'' | '<' | '>')
-                    })
-                    .unwrap_or(value.len());
-                if len > 0 {
-                    without_query.push_str(&cur[copied_through..parameter.end()]);
-                    without_query.push_str(REDACTED);
-                    copied_through = parameter.end() + len;
-                }
-            }
+            idx += 1;
         }
         if copied_through > 0 {
             without_query.push_str(&cur[copied_through..]);
@@ -193,21 +605,29 @@ fn redact_plain_text(input: &str) -> String {
         "${1}[REDACTED]@",
     );
     apply_re(
-        has_colon && (contains_ascii_icase(&cur, b"cookie") || !cur.is_ascii()),
+        has_colon && (!is_ascii || contains_ascii_icase(&cur, b"cookie")),
         &mut cur,
         &COOKIE_RE,
         "${1}[REDACTED]",
     );
-    apply_re(
+    apply_noexp(
         has_colon && (cur.contains("v1:") || cur.contains("v2:")),
         &mut cur,
         &VAULT_RE,
         REDACTED,
     );
-    cur.into_owned()
+    cur
 }
 
+#[cfg(test)]
 fn decode_query_key(key: &str) -> String {
+    decode_query_key_cow(key).into_owned()
+}
+
+fn decode_query_key_cow(key: &str) -> std::borrow::Cow<'_, str> {
+    if !key.as_bytes().contains(&b'%') {
+        return std::borrow::Cow::Borrowed(key);
+    }
     let mut decoded = Vec::with_capacity(key.len());
     let mut input = key.as_bytes();
     while let Some((&byte, rest)) = input.split_first() {
@@ -222,17 +642,33 @@ fn decode_query_key(key: &str) -> String {
             input = rest;
         }
     }
-    String::from_utf8_lossy(&decoded).into_owned()
+    std::borrow::Cow::Owned(String::from_utf8_lossy(&decoded).into_owned())
 }
 
 fn sensitive_key(key: &str) -> bool {
-    let key: String = key
-        .bytes()
-        .filter(u8::is_ascii_alphanumeric)
-        .map(|byte| char::from(byte.to_ascii_lowercase()))
-        .collect();
+    let mut stack = [0u8; 64];
+    let mut len = 0usize;
+    let mut heap = None::<String>;
+    for byte in key.bytes().filter(u8::is_ascii_alphanumeric) {
+        let lower = byte.to_ascii_lowercase();
+        if let Some(buf) = &mut heap {
+            buf.push(char::from(lower));
+        } else if len < stack.len() {
+            stack[len] = lower;
+            len += 1;
+        } else {
+            let mut s = String::with_capacity(key.len());
+            s.push_str(std::str::from_utf8(&stack[..len]).expect("ascii"));
+            s.push(char::from(lower));
+            heap = Some(s);
+        }
+    }
+    let normalized = match &heap {
+        Some(s) => s.as_str(),
+        None => std::str::from_utf8(&stack[..len]).expect("ascii"),
+    };
     matches!(
-        key.as_str(),
+        normalized,
         "headers"
             | "requestheaders"
             | "responseheaders"
@@ -270,7 +706,7 @@ fn sensitive_key(key: &str) -> bool {
         "secretkey",
     ]
     .iter()
-    .any(|suffix| key.ends_with(suffix))
+    .any(|suffix| normalized.ends_with(suffix))
 }
 
 fn redact_value(value: &mut Value) {
@@ -292,10 +728,35 @@ fn redact_value(value: &mut Value) {
 }
 
 fn redact_log_lines(text: &str) -> String {
+    if text.is_ascii() {
+        let bytes = text.as_bytes();
+        let mut output = String::with_capacity(text.len());
+        let mut copied = 0usize;
+        while let Some(pos) = find_ascii_trigger(bytes, copied) {
+            let line_start = text[copied..pos]
+                .rfind('\n')
+                .map_or(copied, |rel| copied + rel + 1);
+            let line_end = text[pos..]
+                .find('\n')
+                .map_or(text.len(), |rel| pos + rel + 1);
+            if line_start > copied {
+                output.push_str(&text[copied..line_start]);
+            }
+            let line = &text[line_start..line_end];
+            let content = line.trim_end_matches(['\r', '\n']);
+            output.push_str(&redact_sensitive_cow_inner(content, true, true));
+            output.push_str(&line[content.len()..]);
+            copied = line_end;
+        }
+        if copied < text.len() {
+            output.push_str(&text[copied..]);
+        }
+        return output;
+    }
     let mut output = String::with_capacity(text.len());
     for line in text.split_inclusive('\n') {
         let content = line.trim_end_matches(['\r', '\n']);
-        output.push_str(&redact_sensitive_text(content));
+        output.push_str(&redact_sensitive_cow(content));
         output.push_str(&line[content.len()..]);
     }
     output
@@ -417,11 +878,6 @@ impl AppLogger {
     /// remove error is returned.
     pub fn try_prune_logs(&self, now: DateTime<Utc>) -> Result<usize, DiagnosticsError> {
         self.prune_expired(now, true)
-    }
-
-    /// [`Self::try_prune_logs`] using the current time.
-    pub fn try_prune_logs_now(&self) -> Result<usize, DiagnosticsError> {
-        self.try_prune_logs(Utc::now())
     }
 
     fn prune_expired(&self, now: DateTime<Utc>, strict: bool) -> Result<usize, DiagnosticsError> {
@@ -1403,6 +1859,348 @@ mod tests {
     fn redact_plain_text_handles_unicode_case_folded_cookie() {
         let input = "Coo\u{212a}ie: session=secret_token_123";
         assert_eq!(redact_sensitive_text(input), "Coo\u{212a}ie: [REDACTED]");
+    }
+
+    #[test]
+    fn ascii_fast_paths_match_regex_on_adversarial_inputs() {
+        let cases = [
+            "Authorization: Bearer tok_1234567890",
+            "authorization: Basic dXNlcjpwYXNz",
+            "Proxy-Authorization: Bearer abc.def_ghi-jkl~+/==",
+            "x-api-key: secret_val",
+            "_x-api-key: keep_me",
+            "foo-x-api-key: secret_val",
+            "foo_api_key=\"escaped \\\"quote\\\" value\" ok=1",
+            "foo__token: keep_me",
+            "foo--token: secret_val",
+            "monkey: keep_me",
+            "mytoken: keep_me",
+            "accesstoken=abc123",
+            "session_token='single quoted' & next=2",
+            "unclosed token=\"abc",
+            "Authorization: Bearer ",
+            "GET https://api.example.com/v1?api_key=secret#frag&token=t2",
+            "GET https://api.example.com/v1?foo--api_key=secret#frag",
+            "Bearer tok1 and bearer\ttok2== and notBearer tok3",
+            "\"api_key\" : \"secret_json_style\"",
+            "client-secret=abc; private_key=def, secretkey=ghi",
+        ];
+        for case in cases {
+            let re_bearer = BEARER_RE.replace_all(case, "Bearer [REDACTED]");
+            assert_eq!(
+                redact_bearer_ascii(case).as_ref(),
+                re_bearer.as_ref(),
+                "bearer mismatch on {case:?}"
+            );
+            let re_header = HEADER_RE.replace_all(case, "${1}${2}[REDACTED]");
+            assert_eq!(
+                redact_header_ascii(case).as_ref(),
+                re_header.as_ref(),
+                "header mismatch on {case:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fuzz_and_adversarial_redaction_parity() {
+        fn redact_plain_ref(input: &str) -> String {
+            let a = AUTH_SCHEME_RE.replace_all(input, "${1}[REDACTED]");
+            let b = BEARER_RE.replace_all(&a, "Bearer [REDACTED]");
+            let c = KEY_RE.replace_all(&b, "[REDACTED_KEY]");
+            let d = HEADER_RE.replace_all(&c, "${1}${2}[REDACTED]");
+            let mut e = String::new();
+            let mut copied = 0;
+            for cap in QUERY_RE.captures_iter(&d) {
+                let p = cap.get(0).expect("query match");
+                if p.start() < copied {
+                    continue;
+                }
+                let key = decode_query_key(&cap[1]);
+                if sensitive_key(&key)
+                    || [
+                        "code",
+                        "signature",
+                        "sig",
+                        "x-amz-signature",
+                        "x-amz-credential",
+                        "x-amz-security-token",
+                    ]
+                    .iter()
+                    .any(|cand| key.eq_ignore_ascii_case(cand))
+                {
+                    let val = &d[p.end()..];
+                    let len = val
+                        .find(|ch: char| {
+                            ch.is_whitespace() || matches!(ch, '&' | '#' | '"' | '\'' | '<' | '>')
+                        })
+                        .unwrap_or(val.len());
+                    if len > 0 {
+                        e.push_str(&d[copied..p.end()]);
+                        e.push_str(REDACTED);
+                        copied = p.end() + len;
+                    }
+                }
+            }
+            e.push_str(&d[copied..]);
+            let f = URL_CREDENTIALS_RE.replace_all(&e, "${1}[REDACTED]@");
+            let g = COOKIE_RE.replace_all(&f, "${1}[REDACTED]");
+            VAULT_RE.replace_all(&g, REDACTED).into_owned()
+        }
+
+        let targeted = [
+            "https://example.com/?caf\u{00e9}=1",
+            "https://example.com/?\u{65e5}\u{672c}\u{8a9e}=abc&token=secret",
+            "https://example.com/?a\u{00a0}token=secret",
+            "Authorization: Dige\u{017f}t username=foo, realm=bar",
+            "Proxy-Authorization: Dige\u{017f}t realm=x",
+            "?x\x0btoken=secret",
+            "?x\x0bcode=secret",
+            "?x\x0bsig=secret",
+            "api_key=\"a\\\nb\" ok=1",
+            "api_key='a\\\nb' ok=1",
+            "api_key=\"a\nb\" ok=1",
+            "token=\"a\\\\\" ok=1",
+            "token=\"a\\\"b\" ok=1",
+            "token=\"\" ok=1",
+            "?token=Basic #frag",
+            "?token=Basic#frag",
+            "?token=#secret",
+            "?token=  secret",
+            "?foo--bar_token=secret#frag",
+            "?foo__bar_token=secret#frag",
+            "?a_x-api-key=secret#frag",
+            "?a-x-api-key=secret#frag",
+            "?_x-api-key=secret#frag",
+            "?a_proxyauthorization=secret#frag",
+            "?a_proxy_authorization=secret#frag",
+            "Bearer\x0btok123",
+            "token\x0b=\x0bsecret",
+            "token=\"a\"password=secret",
+            "token: \"unclosed=api_key=secret",
+            "token:=secret",
+            "token==secret",
+            "?code=[REDACTED]&sig=abc",
+            "sk-123456789012",
+            "AIza0123456789abcdef",
+            "https://user:pass@host/path",
+            "v1:safe:abc+def/ghi==",
+            "v2:aes:a:b:c",
+        ];
+        let mut failures = Vec::new();
+        for case in targeted {
+            let expected = redact_plain_ref(case);
+            let actual = std::panic::catch_unwind(|| redact_plain_text(case));
+            match actual {
+                Err(_) => failures.push(format!("PANIC on {case:?}")),
+                Ok(act) if act != expected => {
+                    failures.push(format!(
+                        "MISMATCH on {case:?}:\n  expected: {expected:?}\n  actual:   {act:?}"
+                    ));
+                }
+                Ok(_) => {}
+            }
+        }
+        // Deterministic pseudo-random fuzzing over ASCII + Unicode adversarial tokens
+        let tokens: &[&str] = &[
+            "a",
+            "x",
+            "0",
+            "-",
+            "_",
+            "--",
+            "__",
+            ":",
+            "=",
+            "?",
+            "&",
+            "#",
+            "\"",
+            "'",
+            "\\",
+            "\n",
+            "\r",
+            "\t",
+            "\x0b",
+            "\x0c",
+            " ",
+            ",",
+            ";",
+            "@",
+            "/",
+            "{",
+            "[",
+            "]",
+            "}",
+            "Bearer",
+            "bearer",
+            "Basic",
+            "Digest",
+            "Dige\u{017f}t",
+            "OAuth",
+            "token",
+            "api_key",
+            "api-key",
+            "x-api-key",
+            "authorization",
+            "proxy",
+            "password",
+            "code",
+            "sig",
+            "cookie",
+            "Coo\u{212a}ie",
+            "sk-123456789012",
+            "AIza0123456789abcdef",
+            "v1:safe:abc",
+            "[REDACTED]",
+            "secret",
+            "caf\u{00e9}",
+            "%20",
+            "://",
+        ];
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..4_000 {
+            let len = (next_u64() % 10 + 1) as usize;
+            let mut s = String::new();
+            for _ in 0..len {
+                let tok = tokens[(next_u64() as usize) % tokens.len()];
+                s.push_str(tok);
+            }
+            let expected = redact_plain_ref(&s);
+            let actual = std::panic::catch_unwind(|| redact_plain_text(&s));
+            match actual {
+                Err(_) => {
+                    failures.push(format!("FUZZ PANIC on {s:?}"));
+                    if failures.len() >= 20 {
+                        break;
+                    }
+                }
+                Ok(act) if act != expected => {
+                    failures.push(format!(
+                        "FUZZ MISMATCH on {s:?}:\n  expected: {expected:?}\n  actual:   {act:?}"
+                    ));
+                    if failures.len() >= 20 {
+                        break;
+                    }
+                }
+                Ok(_) => {}
+            }
+        }
+        // Pure-ASCII fuzzing (exercises ASCII fast paths without non-ASCII panic short-circuiting)
+        let ascii_tokens: &[&str] = &[
+            "a",
+            "x",
+            "0",
+            "-",
+            "_",
+            "--",
+            "__",
+            ":",
+            "=",
+            "?",
+            "&",
+            "#",
+            "\"",
+            "'",
+            "\\",
+            "\n",
+            "\r",
+            "\t",
+            "\x0b",
+            "\x0c",
+            " ",
+            ",",
+            ";",
+            "@",
+            "/",
+            "{",
+            "[",
+            "]",
+            "}",
+            "Bearer",
+            "bearer",
+            "Basic",
+            "Digest",
+            "OAuth",
+            "token",
+            "api_key",
+            "api-key",
+            "x-api-key",
+            "authorization",
+            "proxy",
+            "password",
+            "code",
+            "sig",
+            "cookie",
+            "sk-123456789012",
+            "AIza0123456789abcdef",
+            "v1:safe:abc",
+            "[REDACTED]",
+            "secret",
+            "%20",
+            "://",
+            "key",
+            "client",
+            "access",
+        ];
+        for _ in 0..10_000 {
+            let len = (next_u64() % 12 + 1) as usize;
+            let mut s = String::new();
+            for _ in 0..len {
+                let tok = ascii_tokens[(next_u64() as usize) % ascii_tokens.len()];
+                s.push_str(tok);
+            }
+            let expected = redact_plain_ref(&s);
+            let actual = redact_plain_text(&s);
+            if actual != expected {
+                failures.push(format!(
+                    "ASCII FUZZ MISMATCH on {s:?}:\n  expected: {expected:?}\n  actual:   {actual:?}"
+                ));
+                if failures.len() >= 30 {
+                    break;
+                }
+            }
+            // Also check redact_log_lines parity on multi-line ASCII input
+            let expected_lines: String = s
+                .split_inclusive('\n')
+                .map(|line| {
+                    let content = line.trim_end_matches(['\r', '\n']);
+                    format!(
+                        "{}{}",
+                        if matches!(content.trim_start().as_bytes().first(), Some(b'{' | b'['))
+                            && serde_json::from_str::<Value>(content).is_ok()
+                        {
+                            let mut v: Value = serde_json::from_str(content).unwrap();
+                            redact_value(&mut v);
+                            v.to_string()
+                        } else {
+                            redact_plain_ref(content)
+                        },
+                        &line[content.len()..]
+                    )
+                })
+                .collect();
+            let actual_lines = redact_log_lines(&s);
+            if actual_lines != expected_lines {
+                failures.push(format!(
+                    "LOG_LINES MISMATCH on {s:?}:\n  expected: {expected_lines:?}\n  actual:   {actual_lines:?}"
+                ));
+                if failures.len() >= 30 {
+                    break;
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "Found {} redaction parity failures:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
     }
 
     #[test]

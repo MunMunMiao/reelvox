@@ -28,26 +28,30 @@ impl BatchView {
         } else {
             sub
         };
-        let tabs = [
-            (
-                SharedString::from(format!("multi-sub-common-{tab_id}")),
-                self.host.t("properties.batch.segment.common", cx),
-                BatchSubTab::Common,
-            ),
-            (
-                SharedString::from(format!("multi-sub-cover-{tab_id}")),
-                self.host.t("properties.batch.segment.cover", cx),
-                BatchSubTab::Cover,
-            ),
-        ];
+        let common = (
+            SharedString::from(format!("multi-sub-common-{tab_id}")),
+            self.host.t("properties.batch.segment.common", cx),
+            BatchSubTab::Common,
+        );
+        let cover = (
+            SharedString::from(format!("multi-sub-cover-{tab_id}")),
+            self.host.t("properties.batch.segment.cover", cx),
+            BatchSubTab::Cover,
+        );
         let pane = cx.entity();
         let on_select =
             move |target, cx: &mut App| pane.update(cx, |this, cx| this.set_sub_tab(target, cx));
         let tabs = if viewing {
-            dock_segmented_tabs("multi-properties-tabs", None, tabs, sub, theme, on_select)
-                .into_any_element()
+            dock_segmented_tabs(
+                "multi-properties-tabs",
+                None,
+                [common, cover],
+                sub,
+                theme,
+                on_select,
+            )
+            .into_any_element()
         } else {
-            let [common, cover] = tabs;
             let rules = (
                 SharedString::from(format!("multi-sub-rules-{tab_id}")),
                 self.host.t("properties.batch.segment.rules", cx),
@@ -366,11 +370,7 @@ impl BatchView {
                             spawn_blocking(
                                 &this.host,
                                 cx,
-                                move || {
-                                    rfd::FileDialog::new()
-                                        .add_filter(&filter_name, &["jpg", "jpeg", "png", "webp"])
-                                        .pick_file()
-                                },
+                                move || pick_cover_file(&filter_name),
                                 |this, path, cx| {
                                     if let Some(path) = path {
                                         this.stage_cover(path, cx);
@@ -450,8 +450,6 @@ pub(super) fn toggle_line(
     id: String,
     label: String,
     on: bool,
-    _theme: rv_ui_kit::theme::MonoTheme,
-    _cx: &App,
     toggle: impl Fn(&mut BatchView, &mut Context<BatchView>) + 'static,
 ) -> MonoCheckbox {
     let pane = pane.clone();

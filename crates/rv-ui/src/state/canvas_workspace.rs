@@ -17,6 +17,52 @@ use super::{ShellRoute, WorkbenchState};
 use crate::canvas::{CanvasLayoutSlice, plugin_min_size_in_map};
 use crate::plugins::PluginRegistry;
 
+fn filter_canvas_items(
+    items: Vec<CanvasItem>,
+    mut keep: impl FnMut(&str) -> bool,
+) -> Vec<CanvasItem> {
+    let mut kept = Vec::with_capacity(items.len());
+    for item in items {
+        match item {
+            CanvasItem::Block { id, tab_id, rect } => {
+                if keep(&tab_id) {
+                    kept.push(CanvasItem::Block { id, tab_id, rect });
+                }
+            }
+            CanvasItem::Group {
+                id,
+                tab_ids,
+                active_tab_id,
+                rect,
+            } => {
+                let remaining: Vec<String> = tab_ids.into_iter().filter(|t| keep(t)).collect();
+                match remaining.len() {
+                    0 => {}
+                    1 => kept.push(CanvasItem::Block {
+                        id,
+                        tab_id: remaining.into_iter().next().unwrap_or_default(),
+                        rect,
+                    }),
+                    _ => {
+                        let active = if remaining.contains(&active_tab_id) {
+                            active_tab_id
+                        } else {
+                            remaining[0].clone()
+                        };
+                        kept.push(CanvasItem::Group {
+                            id,
+                            tab_ids: remaining,
+                            active_tab_id: active,
+                            rect,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    kept
+}
+
 pub(crate) fn sanitize_workspace(
     mut workspace: WorkspaceState,
     registry: &PluginRegistry,
@@ -48,99 +94,17 @@ pub(crate) fn sanitize_workspace(
     workspace.tabs = kept_tabs;
 
     let mut assigned = HashSet::new();
-    let mut cleaned_items = Vec::with_capacity(workspace.items.len());
-    for item in std::mem::take(&mut workspace.items) {
-        match item {
-            CanvasItem::Block { id, tab_id, rect } => {
-                if workspace.tabs.contains_key(&tab_id) && assigned.insert(tab_id.clone()) {
-                    cleaned_items.push(CanvasItem::Block { id, tab_id, rect });
-                }
-            }
-            CanvasItem::Group {
-                id,
-                tab_ids,
-                active_tab_id,
-                rect,
-            } => {
-                let remaining: Vec<String> = tab_ids
-                    .into_iter()
-                    .filter(|tab_id| {
-                        workspace.tabs.contains_key(tab_id) && assigned.insert(tab_id.clone())
-                    })
-                    .collect();
-                match remaining.len() {
-                    0 => {}
-                    1 => cleaned_items.push(CanvasItem::Block {
-                        id,
-                        tab_id: remaining[0].clone(),
-                        rect,
-                    }),
-                    _ => {
-                        let active = if remaining.contains(&active_tab_id) {
-                            active_tab_id
-                        } else {
-                            remaining[0].clone()
-                        };
-                        cleaned_items.push(CanvasItem::Group {
-                            id,
-                            tab_ids: remaining,
-                            active_tab_id: active,
-                            rect,
-                        });
-                    }
-                }
-            }
-        }
-    }
-    workspace.items = cleaned_items;
+    let tabs = &workspace.tabs;
+    let items = std::mem::take(&mut workspace.items);
+    workspace.items = filter_canvas_items(items, |tab_id| {
+        tabs.contains_key(tab_id) && assigned.insert(tab_id.to_owned())
+    });
     workspace.normalize();
     workspace
 }
 
 fn strip_tabs_from_items(items: Vec<CanvasItem>, targets: &[String]) -> Vec<CanvasItem> {
-    let mut kept = Vec::with_capacity(items.len());
-    for item in items {
-        match item {
-            CanvasItem::Block { id, tab_id, rect } => {
-                if !targets.iter().any(|t| t == &tab_id) {
-                    kept.push(CanvasItem::Block { id, tab_id, rect });
-                }
-            }
-            CanvasItem::Group {
-                id,
-                tab_ids,
-                active_tab_id,
-                rect,
-            } => {
-                let remaining: Vec<String> = tab_ids
-                    .into_iter()
-                    .filter(|tab_id| !targets.iter().any(|t| t == tab_id))
-                    .collect();
-                match remaining.len() {
-                    0 => {}
-                    1 => kept.push(CanvasItem::Block {
-                        id,
-                        tab_id: remaining[0].clone(),
-                        rect,
-                    }),
-                    _ => {
-                        let active = if remaining.contains(&active_tab_id) {
-                            active_tab_id
-                        } else {
-                            remaining[0].clone()
-                        };
-                        kept.push(CanvasItem::Group {
-                            id,
-                            tab_ids: remaining,
-                            active_tab_id: active,
-                            rect,
-                        });
-                    }
-                }
-            }
-        }
-    }
-    kept
+    filter_canvas_items(items, |tab_id| !targets.iter().any(|t| t == tab_id))
 }
 
 impl WorkbenchState {

@@ -1,4 +1,3 @@
-use std::fmt;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -254,14 +253,7 @@ pub struct PluginHost {
     tab_id: Option<SharedString>,
 }
 
-impl fmt::Debug for PluginHost {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("PluginHost")
-            .field("tab_id", &self.tab_id)
-            .finish_non_exhaustive()
-    }
-}
+rv_core::impl_debug_non_exhaustive!(PluginHost, tab_id);
 
 impl PluginHost {
     pub fn new(services: Rc<dyn HostServices>, tab_id: Option<SharedString>) -> Self {

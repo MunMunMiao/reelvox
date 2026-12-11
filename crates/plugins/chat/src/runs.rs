@@ -36,11 +36,7 @@ pub struct LocalRun {
     pub(super) submitted_draft: Option<String>,
 }
 
-impl std::fmt::Debug for LocalRun {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.debug_struct("LocalRun").finish_non_exhaustive()
-    }
-}
+rv_core::impl_debug_non_exhaustive!(LocalRun);
 
 fn request_stop(app: &AppService, stop: &AtomicBool, stream_id: &Mutex<Option<String>>) {
     stop.store(true, Ordering::Relaxed);
