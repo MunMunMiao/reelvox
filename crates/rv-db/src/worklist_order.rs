@@ -77,6 +77,31 @@ pub(crate) fn require_worklist(
         .ok_or_else(|| DatabaseError::not_found(format!("Worklist {worklist_id} not found")))
 }
 
+pub(crate) fn require_custom_worklist(
+    conn: &Connection,
+    telemetry: &InvocationMetricsRegistry,
+    worklist_id: i64,
+) -> DbResult<()> {
+    let mut stmt = conn.prepare_cached(
+        r#"SELECT "kind", "watched_root_path" FROM "worklists" WHERE "id" = ?1 LIMIT 1"#,
+    )?;
+    let found: Option<(String, Option<String>)> = stmt
+        .query_row([worklist_id], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?;
+    telemetry.record_db_query(usize::from(found.is_some()));
+    let Some((kind, watched_path)) = found else {
+        return Err(DatabaseError::not_found(format!(
+            "Worklist {worklist_id} not found"
+        )));
+    };
+    if kind == "watched-folder" || watched_path.is_some() {
+        return Err(DatabaseError::constraint(
+            "Watched-folder playlists mirror disk directories automatically and do not accept manual track changes",
+        ));
+    }
+    Ok(())
+}
+
 fn load_order(
     conn: &Connection,
     telemetry: &InvocationMetricsRegistry,
@@ -219,10 +244,10 @@ pub(crate) fn paste_worklist_tracks_on_conn(
     params: &PasteTracksParams,
 ) -> DbResult<PasteTracksResult> {
     let target = params.target_worklist_id;
-    require_worklist(conn, telemetry, target)?;
+    require_custom_worklist(conn, telemetry, target)?;
     let cut = params.mode == PasteMode::Cut && params.source_worklist_id != target;
     if cut {
-        require_worklist(conn, telemetry, params.source_worklist_id)?;
+        require_custom_worklist(conn, telemetry, params.source_worklist_id)?;
     }
     let pasted = dedup_ids(&params.track_ids);
     let pasted_json = json_id_array(&pasted);

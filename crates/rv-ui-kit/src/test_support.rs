@@ -12,6 +12,7 @@ pub fn open_test_window<V: Render>(
     size: Option<Size<Pixels>>,
     build: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
 ) -> (AnyWindowHandle, Entity<V>) {
+    cx.update(crate::theme::ensure_shell_root_plugin);
     let mut content = None;
     let build = |window: &mut Window, cx: &mut Context<Root>| {
         let view = build(window, cx);

@@ -1,8 +1,8 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::{Anchor, AnyElement, Context, IntoElement, Pixels, Point, px};
+use rv_components::{MonoMenu, MonoPopupMenuItem};
 use rv_core::{CORE_COLUMN_IDS, ColumnId, OPTIONAL_COLUMN_IDS, SortDir, SortField, column_meta};
 use rv_i18n::{column_label, t};
-use rv_ui_kit::components::{MonoMenu, MonoPopupMenuItem};
 
 use super::TrackTableView;
 use super::sorting::{column_sort_direction, set_explicit_column_sort, sort_selected_subset};

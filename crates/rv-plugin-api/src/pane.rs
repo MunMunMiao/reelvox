@@ -1,24 +1,17 @@
 //! Shared dock pane layout and input helpers.
 
-use std::ops::Range;
-
 use gpui_kit::base::{LogicalStyledExt, TestSupportExt, TestTextExt};
-use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::component::scroll::{ScrollableElement, Scrollbar};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, ElementId, Entity, IntoElement, ParentElement, Pixels, SharedString,
-    Styled, Subscription, UniformListScrollHandle, Window, div, px, uniform_list,
+    App, Context, Entity, IntoElement, ParentElement, SharedString, Styled, Subscription, Window,
+    div, px,
 };
-use rv_ui_kit::components::{MonoButtonSize, MonoSegmentedTab, MonoSegmentedTabs, SurfaceCard};
+use rv_components::{
+    ControlSize, InputEvent, InputState, MonoSegmentedTab, MonoSegmentedTabs, PaneHeader,
+};
 use rv_ui_kit::theme::{MonoTheme, metrics};
 
 use crate::PluginHost;
-
-/// Tallest a dock-tool preview viewport grows before it scrolls.
-const PREVIEW_VIEWPORT_MAX_H: gpui_kit::Pixels = px(240.);
-/// Minimum height of a dock-tool toolbar row (a 28 px control plus 3 px above and below).
-const TOOLBAR_MIN_H: gpui_kit::Rems = gpui_kit::rems(34. / rv_core::REM_BASE_PX);
 
 pub fn form_grid_cols(width: f32) -> u16 {
     match width {
@@ -42,86 +35,12 @@ pub fn grid_cell(index: usize, columns: u16, cx: &App) -> gpui_kit::Div {
         .text_start(cx)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "virtualized preview table keeps table identity, sticky headings, scroll handle, and row builder explicit"
-)]
-pub fn preview_table<const COLS: usize>(
-    id: String,
-    caption: String,
-    headings: [String; COLS],
-    row_count: usize,
-    row_height: Pixels,
-    scroll_handle: &UniformListScrollHandle,
-    render_rows: impl Fn(Range<usize>, &mut Window, &mut App) -> Vec<AnyElement> + 'static,
-    theme: MonoTheme,
-    cx: &App,
-) -> impl IntoElement {
-    let id = SharedString::from(id);
-    let body_h = (row_height * row_count as f32).min(PREVIEW_VIEWPORT_MAX_H);
-    let mut list = uniform_list(
-        (ElementId::from(id.clone()), "scroll"),
-        row_count,
-        render_rows,
-    );
-    list.style().restrict_scroll_to_axis = Some(true);
-    div()
-        .id(id.clone())
-        .test_support()
-        .role(gpui_kit::Role::Table)
-        .aria_label(caption)
-        .min_w(px(0.))
-        .child(
-            SurfaceCard::recessed(theme)
-                .flex()
-                .flex_col()
-                .rounded(metrics::RADIUS_SM)
-                .overflow_hidden()
-                .child(
-                    div()
-                        .id("headings")
-                        .role(gpui_kit::Role::Row)
-                        .test_support()
-                        .grid()
-                        .grid_cols(COLS as u16)
-                        .gap_2()
-                        .p_2()
-                        .bg(theme.bg_subtle)
-                        .text_color(theme.fg_2)
-                        .children(headings.into_iter().enumerate().map(|(index, heading)| {
-                            grid_cell(index, COLS as u16, cx)
-                                .id(index)
-                                .role(gpui_kit::Role::ColumnHeader)
-                                .test_support()
-                                .min_w(px(0.))
-                                .text_ellipsis()
-                                .child(observed_text(heading))
-                        })),
-                )
-                .child(
-                    div()
-                        .relative()
-                        .w_full()
-                        .h(body_h)
-                        .overflow_hidden()
-                        .child(list.track_scroll(scroll_handle).size_full().test_support())
-                        .child(
-                            div().absolute().inset_0().child(
-                                Scrollbar::vertical(scroll_handle)
-                                    .id((ElementId::from(id), "vscroll"))
-                                    .viewport_from_layout(),
-                            ),
-                        ),
-                ),
-        )
-}
-
 pub fn observed_text(text: impl Into<SharedString>) -> impl IntoElement {
     let text = text.into();
     text.clone().test_text(text)
 }
 
-/// Toolbar plus scrollable body for a dock pane.
+/// Toolbar plus scrollable body for a dock pane, built on [`PaneHeader`].
 pub fn pane_shell(
     scroll_id: impl Into<SharedString>,
     theme: MonoTheme,
@@ -142,56 +61,19 @@ pub fn pane_shell(
         .text_size(metrics::FONT_SIZE_SM)
         .text_start(cx)
         .child(
-            div()
-                .id("dock-tool-toolbar")
-                .test_support()
-                .min_h(TOOLBAR_MIN_H)
-                .flex_shrink_0()
-                .flex_row_dir(cx)
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .px(metrics::SPACE_10)
-                .py_1()
-                .bg(theme.bg)
-                .border_b(px(1.))
-                .border_color(theme.divider_subtle)
-                .child(
-                    div()
-                        .flex_row_dir(cx)
-                        .flex_wrap()
-                        .items_center()
-                        .gap(metrics::SPACE_6)
-                        .min_w(px(0.))
-                        .flex_grow(1.)
-                        .child(toolbar_leading),
-                )
-                .child(
-                    div()
-                        .flex_row_dir(cx)
-                        .flex_wrap()
-                        .items_center()
-                        .justify_flex_end()
-                        .gap_1()
-                        .min_w(px(0.))
-                        .max_w_full()
-                        .child(toolbar_actions),
-                ),
+            PaneHeader::new("dock-tool-toolbar", theme)
+                .leading(toolbar_leading)
+                .trailing(toolbar_actions),
         )
         .child(
-            // `Observed::new` (`.test_support()`) requires a non-empty element id, and
-            // `Scrollable` does not implement `TestSupportExt`; `Scrollable::render`
-            // keeps observation intact under `(scroll_id, "content")`.
             div()
                 .id((scroll_id.clone(), "content"))
                 .test_support()
                 .flex_1()
                 .min_h(px(0.))
                 .w_full()
-                .overflow_y_scrollbar()
-                .id(scroll_id)
-                .p_3()
+                .overflow_y_scroll()
+                .p(metrics::SPACE_12)
                 .bg(theme.bg)
                 .child(body),
         )
@@ -209,7 +91,7 @@ pub fn dock_segmented_tabs<T: Copy + PartialEq + 'static, const N: usize>(
     let selected_index = options.iter().position(|(_, _, value)| *value == selected);
     let values = options.each_ref().map(|(_, _, value)| *value);
     MonoSegmentedTabs::new(id, theme)
-        .size(MonoButtonSize::Xs)
+        .size(ControlSize::Compact)
         .when_some(aria_label, |tabs, label| tabs.accessibility_label(label))
         .when_some(selected_index, |tabs, index| tabs.selected_index(index))
         .tabs(

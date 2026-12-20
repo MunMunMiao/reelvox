@@ -103,6 +103,15 @@ impl WorkbenchState {
     }
 
     pub fn open_settings(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
+        self.open_settings_with_item(tab, None, cx);
+    }
+
+    pub fn open_settings_with_item(
+        &mut self,
+        tab: SettingsTab,
+        item: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         if !self.allows_modal(Modal::Settings) {
             return;
         }
@@ -113,12 +122,20 @@ impl WorkbenchState {
         {
             return;
         }
-        if self.settings_open && self.settings_tab == tab {
+        if let Some(item) = item {
+            self.pending_settings_item = Some(item);
+        } else if !self.settings_open || self.settings_tab != tab {
+            self.pending_settings_item = None;
+        } else {
             return;
         }
         self.settings_tab = tab;
         self.settings_open = true;
         cx.notify();
+    }
+
+    pub(crate) fn take_pending_settings_item(&mut self) -> Option<String> {
+        self.pending_settings_item.take()
     }
 
     pub fn close_settings(&mut self, cx: &mut Context<Self>) {

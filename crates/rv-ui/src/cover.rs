@@ -5,7 +5,7 @@ use crate::state::WorkbenchState;
 #[cfg(test)]
 use gpui_kit::{App, Entity, SharedString};
 #[cfg(test)]
-use rv_ui_kit::components::{CoverArt, CoverSize};
+use rv_components::{CoverArt, CoverSize};
 
 #[cfg(test)]
 #[derive(Debug)]

@@ -7,9 +7,11 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use rv_core::{
     BackendEvent, InvocationMetricsRegistry, MetricOp, RpcErrorCode, RpcErrorPayload,
-    TranscodePresetId, TranscodeQueueChangedPayload, TranscodeTracksResult, dedup_ids,
+    TranscodeConflictPolicy, TranscodeDspSelection, TranscodeMasteringOptions,
+    TranscodeOutputDirPolicy, TranscodePresetConfig, TranscodePresetId,
+    TranscodeQueueChangedPayload, TranscodeTracksResult, dedup_ids,
 };
-use rv_db::LibraryDatabase;
+use rv_db::{LibraryDatabase, SettingsService};
 use rv_media::{
     ScopeError, TranscodeTracksRequest, load_tracks_by_ids, load_tracks_in_worklist,
     transcode_loaded_tracks_with_progress,
@@ -24,13 +26,79 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poison| poison.into_inner())
 }
 
+pub(crate) fn output_dir_from_policy(policy: &TranscodeOutputDirPolicy) -> Option<PathBuf> {
+    match policy {
+        TranscodeOutputDirPolicy::SameAsSource => None,
+        TranscodeOutputDirPolicy::CustomDir { path } => Some(PathBuf::from(path)),
+    }
+}
+
 /// Request parameters for queueing a background batch transcode job on [`crate::AppService`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct EnqueueTranscodeInput {
     pub preset_id: TranscodePresetId,
+    pub preset_config: Option<TranscodePresetConfig>,
+    pub conflict_policy: TranscodeConflictPolicy,
     pub dest_dir: Option<PathBuf>,
     pub worklist_id: Option<i64>,
     pub track_ids: Vec<i64>,
+    pub mastering: TranscodeMasteringOptions,
+}
+
+impl Default for EnqueueTranscodeInput {
+    fn default() -> Self {
+        Self {
+            preset_id: TranscodePresetId::Flac,
+            preset_config: None,
+            conflict_policy: TranscodeConflictPolicy::default(),
+            dest_dir: None,
+            worklist_id: None,
+            track_ids: Vec::new(),
+            mastering: TranscodeMasteringOptions::default(),
+        }
+    }
+}
+
+impl EnqueueTranscodeInput {
+    /// Builds a queue job driven by a full user-configurable [`TranscodePresetConfig`].
+    pub fn from_preset(
+        preset: TranscodePresetConfig,
+        track_ids: Vec<i64>,
+        worklist_id: Option<i64>,
+        dest_dir_override: Option<PathBuf>,
+        conflict_policy: Option<TranscodeConflictPolicy>,
+    ) -> Self {
+        let dest_dir = dest_dir_override.or_else(|| output_dir_from_policy(&preset.output_dir));
+        let conflict_policy = conflict_policy.unwrap_or(preset.conflict_policy);
+        Self {
+            preset_id: TranscodePresetId::Flac,
+            preset_config: Some(preset),
+            conflict_policy,
+            dest_dir,
+            worklist_id,
+            track_ids,
+            mastering: TranscodeMasteringOptions::default(),
+        }
+    }
+
+    /// Builds a queue job using one of the built-in [`TranscodePresetId`] identifiers.
+    pub fn from_builtin(
+        preset_id: TranscodePresetId,
+        dest_dir: Option<PathBuf>,
+        worklist_id: Option<i64>,
+        track_ids: Vec<i64>,
+        mastering: TranscodeMasteringOptions,
+    ) -> Self {
+        Self {
+            preset_id,
+            preset_config: None,
+            conflict_policy: TranscodeConflictPolicy::default(),
+            dest_dir,
+            worklist_id,
+            track_ids,
+            mastering,
+        }
+    }
 }
 
 /// Execution lifecycle state of a queued transcode job.
@@ -62,9 +130,12 @@ impl TranscodeJobPhase {
 pub struct TranscodeJobRecord {
     pub job_id: u64,
     pub preset_id: TranscodePresetId,
+    pub preset_config: Option<TranscodePresetConfig>,
+    pub conflict_policy: TranscodeConflictPolicy,
     pub dest_dir: Option<PathBuf>,
     pub worklist_id: Option<i64>,
     pub track_ids: Vec<i64>,
+    pub mastering: TranscodeMasteringOptions,
     pub phase: TranscodeJobPhase,
 }
 
@@ -112,7 +183,7 @@ struct QueueInner {
 
 impl QueueInner {
     fn sync_quit_guard(&self, active_count: usize) {
-        self.quit_guard.set_media_active_count(active_count);
+        self.quit_guard.set_transcode_active_count(active_count);
     }
 
     fn emit_changed(&self) {
@@ -159,7 +230,7 @@ impl TranscodeQueueService {
     }
 
     pub(crate) fn enqueue(&self, input: EnqueueTranscodeInput) -> Result<u64, RpcErrorPayload> {
-        validate_input(&input)?;
+        validate_input(&self.inner.db, &input)?;
         let track_ids = dedup_ids(&input.track_ids);
         if track_ids.is_empty() {
             return Err(invalid_argument("trackIds: must not be empty"));
@@ -180,9 +251,12 @@ impl TranscodeQueueService {
                 record: TranscodeJobRecord {
                     job_id,
                     preset_id: input.preset_id,
+                    preset_config: input.preset_config,
+                    conflict_policy: input.conflict_policy,
                     dest_dir: input.dest_dir,
                     worklist_id: input.worklist_id,
                     track_ids,
+                    mastering: input.mastering,
                     phase: TranscodeJobPhase::Queued,
                 },
                 cancel: Arc::new(AtomicBool::new(false)),
@@ -201,8 +275,6 @@ impl TranscodeQueueService {
                 }
                 state.worker_running = true;
             }
-            // Hold `state` across `sync_quit_guard` (order: state -> quit_guard.inner) so the
-            // active count can never race ahead of or behind concurrent transitions.
             self.inner.sync_quit_guard(state.active_count());
             job_id
         };
@@ -346,7 +418,6 @@ impl TranscodeQueueService {
 
 impl Drop for TranscodeQueueService {
     fn drop(&mut self) {
-        // Cancel any active jobs if the service is dropped synchronously without `dispose().await`.
         if Arc::strong_count(&self.inner) > 2 {
             return;
         }
@@ -364,9 +435,12 @@ impl Drop for TranscodeQueueService {
 struct NextJob {
     job_id: u64,
     preset_id: TranscodePresetId,
+    preset_config: Option<TranscodePresetConfig>,
+    conflict_policy: TranscodeConflictPolicy,
     dest_dir: Option<PathBuf>,
     worklist_id: Option<i64>,
     track_ids: Vec<i64>,
+    mastering: TranscodeMasteringOptions,
     cancel: Arc<AtomicBool>,
 }
 
@@ -410,9 +484,12 @@ fn dequeue_or_finish(inner: &QueueInner) -> Option<NextJob> {
         let next = NextJob {
             job_id: job.record.job_id,
             preset_id: job.record.preset_id,
+            preset_config: job.record.preset_config.clone(),
+            conflict_policy: job.record.conflict_policy,
             dest_dir: job.record.dest_dir.clone(),
             worklist_id: job.record.worklist_id,
             track_ids: job.record.track_ids.clone(),
+            mastering: job.record.mastering,
             cancel: Arc::clone(&job.cancel),
         };
         inner.sync_quit_guard(state.active_count());
@@ -464,13 +541,17 @@ async fn execute_job(
     let db = inner.db.clone();
     let worklist_id = job.worklist_id;
     let track_ids = job.track_ids.clone();
-    let loaded = tokio::task::spawn_blocking(move || match worklist_id {
-        Some(wl) => load_tracks_in_worklist(&db, wl, &track_ids),
-        None => load_tracks_by_ids(&db, &track_ids),
+    let (loaded, playback) = tokio::task::spawn_blocking(move || {
+        let loaded = match worklist_id {
+            Some(wl) => load_tracks_in_worklist(&db, wl, &track_ids),
+            None => load_tracks_by_ids(&db, &track_ids),
+        };
+        let playback = SettingsService::new(db).get_playback().unwrap_or_default();
+        (loaded, playback)
     })
     .await
-    .map_err(|error| format!("Transcode track lookup task failed: {error}"))?
-    .map_err(format_scope_error)?;
+    .map_err(|error| format!("Transcode track lookup task failed: {error}"))?;
+    let loaded = loaded.map_err(format_scope_error)?;
 
     if job.cancel.load(Ordering::SeqCst) {
         return Ok((
@@ -484,13 +565,40 @@ async fn execute_job(
         ));
     }
 
+    if let Some(preset) = &job.preset_config
+        && let TranscodeDspSelection::Preset { preset_id } = &preset.dsp_selection
+        && !playback.dsp.presets.iter().any(|p| &p.id == preset_id)
+    {
+        return Err(format!("Referenced DSP preset '{preset_id}' was not found"));
+    }
+
+    let dsp_nodes = if playback.dsp.enabled {
+        playback.dsp.nodes
+    } else {
+        Vec::new()
+    };
+    let effective_dest_dir = job.dest_dir.clone().or_else(|| {
+        job.preset_config
+            .as_ref()
+            .and_then(|preset| output_dir_from_policy(&preset.output_dir))
+    });
+
     let request = TranscodeTracksRequest {
         taglib: inner.taglib.clone(),
         worklist_id: job.worklist_id.unwrap_or(0),
         track_ids: job.track_ids.clone(),
-        dest_dir: job.dest_dir.clone(),
+        dest_dir: effective_dest_dir,
         preset_id: job.preset_id,
+        preset_config: job.preset_config.clone(),
+        conflict_policy: job.conflict_policy,
         cancel: Some(Arc::clone(&job.cancel)),
+        mastering: job.mastering,
+        encoder_preferences: playback.encoder_preferences,
+        decoder_preferences: playback.decoder_preferences,
+        dsp_nodes,
+        dsp_presets: playback.dsp.presets,
+        unknown_artist_fallback: None,
+        unknown_album_fallback: None,
     };
     let metric = inner.telemetry.begin_op(MetricOp::MediaTranscode);
     let total = job.track_ids.len();
@@ -538,7 +646,10 @@ fn finish_job(
     inner.sync_quit_guard(state.active_count());
 }
 
-fn validate_input(input: &EnqueueTranscodeInput) -> Result<(), RpcErrorPayload> {
+fn validate_input(
+    db: &LibraryDatabase,
+    input: &EnqueueTranscodeInput,
+) -> Result<(), RpcErrorPayload> {
     if input.track_ids.is_empty() {
         return Err(invalid_argument("trackIds: must not be empty"));
     }
@@ -561,6 +672,32 @@ fn validate_input(input: &EnqueueTranscodeInput) -> Result<(), RpcErrorPayload> 
     {
         return Err(invalid_argument("destDir: must not be empty"));
     }
+    if let Some(preset) = &input.preset_config {
+        if preset.name.trim().is_empty() {
+            return Err(invalid_argument("presetConfig.name: must not be empty"));
+        }
+        if preset.naming_template.trim().is_empty() {
+            return Err(invalid_argument(
+                "presetConfig.namingTemplate: must not be empty",
+            ));
+        }
+        if let TranscodeDspSelection::Preset { preset_id } = &preset.dsp_selection {
+            if preset_id.trim().is_empty() {
+                return Err(invalid_argument(
+                    "presetConfig.dspSelection.presetId: must not be empty",
+                ));
+            }
+            let playback = SettingsService::new(db.clone())
+                .get_playback()
+                .unwrap_or_default();
+            if !playback.dsp.presets.iter().any(|p| &p.id == preset_id) {
+                return Err(invalid_argument(format!(
+                    "Referenced DSP preset '{preset_id}' was not found"
+                )));
+            }
+        }
+    }
+    crate::validate::validate_transcode_mastering(&input.mastering)?;
     Ok(())
 }
 

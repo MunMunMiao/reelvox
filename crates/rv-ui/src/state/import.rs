@@ -155,7 +155,13 @@ impl WorkbenchState {
                 if state.import_revision == request_id
                     && let Some(paths) = paths
                 {
-                    append_import_paths(&mut state.import_dialog.paths_text, &paths);
+                    if state.import_dialog.mode == ImportDialogMode::WatchedFolder {
+                        state.import_dialog.paths_text =
+                            paths.into_iter().next().unwrap_or_default();
+                    } else {
+                        append_import_paths(&mut state.import_dialog.paths_text, &paths);
+                    }
+                    state.import_dialog.error = None;
                     cx.notify();
                 }
             },
@@ -175,11 +181,32 @@ impl WorkbenchState {
         if self.import_dialog.scanning || !self.allows_modal(Modal::Import) {
             return;
         }
+        let target_worklist_id = if mode == ImportDialogMode::WatchedFolder {
+            None
+        } else {
+            worklist_id
+                .filter(|id| {
+                    self.worklists
+                        .iter()
+                        .any(|w| w.id == *id && !w.is_watched_folder())
+                })
+                .or_else(|| {
+                    self.active_worklist()
+                        .filter(|w| !w.is_watched_folder())
+                        .map(|w| w.id)
+                })
+                .or_else(|| {
+                    self.worklists
+                        .iter()
+                        .find(|w| !w.is_watched_folder())
+                        .map(|w| w.id)
+                })
+        };
         self.import_revision = self.import_revision.wrapping_add(1);
         self.import_dialog = ImportDialogModel {
             open: true,
             mode,
-            target_worklist_id: worklist_id.or_else(|| self.active_worklist_id()),
+            target_worklist_id,
             ..ImportDialogModel::default()
         };
         cx.notify();
@@ -225,7 +252,28 @@ impl WorkbenchState {
             return;
         }
         self.import_dialog.paths_text = text;
+        self.import_dialog.error = None;
         cx.notify();
+    }
+
+    pub fn remove_import_path_at(&mut self, index: usize, cx: &mut Context<Self>) {
+        let mut paths = crate::dialogs::split_import_paths(&self.import_dialog.paths_text);
+        if index < paths.len() {
+            paths.remove(index);
+            self.import_dialog.paths_text = paths.join("\n");
+            cx.notify();
+        }
+    }
+
+    pub fn submit_watched_import_dialog(&mut self, cx: &mut Context<Self>) {
+        let paths = crate::dialogs::split_import_paths(&self.import_dialog.paths_text);
+        let Some(root_path) = paths.into_iter().next() else {
+            self.import_dialog.error = Some(self.t("library.import.picker.invalid"));
+            cx.notify();
+            return;
+        };
+        self.close_import_dialog(cx);
+        self.create_watched_worklist_from_path(root_path, cx);
     }
 
     pub fn set_import_full_rescan(&mut self, full: bool, cx: &mut Context<Self>) {
@@ -276,7 +324,9 @@ fn append_import_paths(existing: &mut String, paths: &[String]) {
 fn pick_paths_with_rfd(mode: ImportDialogMode, audio_filter: String) -> Option<Vec<String>> {
     let audio_exts = rv_media::SUPPORTED_AUDIO_EXTENSIONS;
     let paths = match mode {
-        ImportDialogMode::Folder => rfd::FileDialog::new().pick_folder().map(|path| vec![path]),
+        ImportDialogMode::Folder | ImportDialogMode::WatchedFolder => {
+            rfd::FileDialog::new().pick_folder().map(|path| vec![path])
+        }
         ImportDialogMode::Cue => rfd::FileDialog::new()
             .add_filter("CUE", &["cue"])
             .pick_file()

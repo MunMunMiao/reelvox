@@ -19,6 +19,7 @@ rv-core.workspace = true
 rv-db.workspace = true
 rv-plugin-api.workspace = true
 rv-ui-kit.workspace = true
+rv-components.workspace = true
 rfd.workspace = true
 serde.workspace = true
 tokio.workspace = true

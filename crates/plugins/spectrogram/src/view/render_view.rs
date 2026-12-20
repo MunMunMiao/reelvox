@@ -20,70 +20,62 @@ impl Render for SpectrogramView {
                 .as_f32()
         };
         let compact = pane_width < render::COMPACT_HEADER_W;
-        let readout = self.header_readout(compact, cx);
+        let readout = SharedString::from(self.header_readout(compact, cx));
         let view = cx.entity().downgrade();
-        let compare = self.slots.len() >= 2;
-        let compare_pair = compare
-            && matches!(
-                self.config.compare_layout,
-                CompareLayout::Wipe | CompareLayout::Diff
-            );
-
-        let mut trailing: Vec<AnyElement> = Vec::new();
-        if self.viewport.is_zoomed() {
-            let reset_view = view.clone();
-            trailing.push(
-                MonoButton::new(
-                    SharedString::from(format!("spectrogram-{}-reset-zoom", self.tab_id)),
-                    self.host.t("spectrogram.header.resetZoom", cx),
+        let overflow = self.overflow_menu(&theme, &view, cx);
+        let status_color = if self.slots.iter().any(|slot| slot.error.is_some()) {
+            theme.err
+        } else if self.is_loading() {
+            theme.accent
+        } else if self.slots.iter().any(|slot| slot.data.is_some()) {
+            theme.ok
+        } else {
+            theme.fg_3
+        };
+        let header = PaneHeader::new(format!("spectrogram-{}-header", self.tab_id), theme)
+            .density(PaneHeaderDensity::Compact)
+            .leading(
+                StatusDot::new(
+                    format!("spectrogram-{}-status-dot", self.tab_id),
+                    status_color,
                 )
-                .size(MonoButtonSize::Xs)
-                .variant(MonoButtonVariant::Ghost)
-                .build(&theme, cx)
-                .on_click(move |_, _, cx| {
-                    let _ = reset_view.update(cx, |this, cx| {
-                        this.viewport.reset();
-                        cx.notify();
-                    });
-                })
-                .into_any_element(),
-            );
-        }
-        if compare_pair {
-            let swap_view = view.clone();
-            trailing.push(
-                MonoButton::icon_only(
-                    format!("spectrogram-{}-swap-ab", self.tab_id),
-                    IconName::ArrowLeftRight,
-                    self.host.t("spectrogram.header.swapAb", cx),
-                )
-                .size(MonoButtonSize::Xs)
-                .variant(MonoButtonVariant::Ghost)
-                .build(&theme, cx)
-                .on_click(move |_, _, cx| {
-                    let _ = swap_view.update(cx, |this, cx| this.swap_ab(cx));
-                })
-                .into_any_element(),
-            );
-        }
+                .size(StatusDotSize::Sm)
+                .pulse(self.is_loading()),
+            )
+            .leading(
+                div()
+                    .id(format!("spectrogram-{}-readout", self.tab_id))
+                    .test_support()
+                    .min_w_0()
+                    .flex_1()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .font_family(mono_font_family(cx))
+                    .text_size(metrics::FONT_SIZE_XS)
+                    .text_color(theme.fg_2)
+                    .text_start(cx)
+                    .test_text(readout.clone())
+                    .child(readout),
+            )
+            .trailing(overflow);
 
-        let trailing = (!trailing.is_empty()).then(|| {
+        let footer_text = SharedString::from(format!(
+            "FFT {} · {}..{} dB",
+            self.config.fft_size, self.config.floor_db, self.config.ceiling_db,
+        ));
+        let footer = PaneFooter::new(format!("spectrogram-{}-footer", self.tab_id), theme).leading(
             div()
-                .flex_row_dir(cx)
-                .items_center()
-                .gap(metrics::SPACE_4)
-                .children(trailing)
-                .into_any_element()
-        });
-        let config_popover = self.config_popover(cx, &theme, &view);
-        let header = analyzer_header(
-            format!("spectrogram-{}-header", self.tab_id),
-            readout,
-            format!("spectrogram-{}-readout", self.tab_id),
-            trailing,
-            config_popover,
-            &theme,
-            cx,
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .font_family(mono_font_family(cx))
+                .text_size(metrics::FONT_SIZE_2XS)
+                .text_color(theme.fg_3)
+                .text_start(cx)
+                .test_text(footer_text.clone())
+                .child(footer_text),
         );
 
         let mut stack = div()
@@ -91,8 +83,8 @@ impl Render for SpectrogramView {
             .flex_col()
             .flex_1()
             .w_full()
-            .min_w(px(0.))
-            .min_h(px(0.))
+            .min_w_0()
+            .min_h_0()
             .overflow_hidden();
         if let Some(error_slot) = self.slots.iter().find(|slot| slot.error.is_some()) {
             let retry_view = view.clone();
@@ -100,7 +92,7 @@ impl Render for SpectrogramView {
                 format!("spectrogram-{}-retry", self.tab_id),
                 self.host.t("spectrogram.error.retry", cx),
             )
-            .size(MonoButtonSize::Xs)
+            .size(ControlSize::Compact)
             .build(&theme, cx)
             .on_click(move |_, _, cx| {
                 let _ = retry_view.update(cx, |this, cx| this.restart_analysis(cx));
@@ -126,7 +118,7 @@ impl Render for SpectrogramView {
                 self.host.t("spectrogram.empty.body", cx),
                 theme,
             );
-            stack = stack.child(div().flex_1().min_h(px(0.)).child(empty));
+            stack = stack.child(div().flex_1().min_h_0().child(empty));
         } else {
             let frame = Rc::new(self.build_frame(cx));
             let canvas_bg = frame.overlay.bg;
@@ -166,8 +158,8 @@ impl Render for SpectrogramView {
                 div()
                     .flex_1()
                     .w_full()
-                    .min_w(px(0.))
-                    .min_h(px(0.))
+                    .min_w_0()
+                    .min_h_0()
                     .overflow_hidden()
                     .relative()
                     .child(canvas),
@@ -188,5 +180,6 @@ impl Render for SpectrogramView {
             .text_size(metrics::FONT_SIZE_XS)
             .child(header)
             .child(stack)
+            .child(footer)
     }
 }

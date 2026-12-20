@@ -4,7 +4,6 @@ use rv_plugin_api::Invocation;
 
 use super::TrackTableView;
 use super::clipboard;
-use super::inline_edit::inline_field_for_column;
 use super::order::move_selected_tracks_by;
 use super::playback;
 use super::selection::{move_selection_with_mode, select_track_with_mode};
@@ -28,11 +27,8 @@ impl TrackTableView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.inline_edit.is_some() {
-            return;
-        }
         let mods = ev.keystroke.modifiers;
-        let cmd = mods.platform || mods.control;
+        let cmd = mods.secondary(cx);
         let key = ev.keystroke.key.as_str();
 
         if key == "escape" {
@@ -227,16 +223,6 @@ impl TrackTableView {
             "enter" if !mods.modified() => {
                 if let Some(id) = self.state.read(cx).active_track_id() {
                     playback::play_or_toggle_track_by_id(self.state.read(cx), id);
-                }
-                cx.stop_propagation();
-            }
-            "f2" if !mods.modified() => {
-                if let Some(id) = self.state.read(cx).active_track_id() {
-                    let col = self
-                        .focused_column
-                        .filter(|c| inline_field_for_column(*c).is_some())
-                        .unwrap_or(ColumnId::Title);
-                    self.start_inline_edit(id, col, window, cx);
                 }
                 cx.stop_propagation();
             }

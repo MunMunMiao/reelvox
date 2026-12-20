@@ -5,7 +5,10 @@ use aes_gcm::{Aes256Gcm, Key, KeyInit, Nonce, Tag};
 use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, STANDARD};
 use base64::{Engine, alphabet, engine::DecodePaddingMode};
 use rusqlite::OptionalExtension;
-use rv_core::{InvocationMetricsRegistry, RpcErrorCode, RpcErrorPayload, is_ecmascript_whitespace};
+use rv_core::{
+    InvocationMetricsRegistry, RpcErrorCode, RpcErrorPayload, SecretBackendCapabilities,
+    SecretBackendKind, current_platform, is_ecmascript_whitespace,
+};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -131,6 +134,22 @@ pub trait SecretCipher: Send + Sync {
     fn encrypt(&self, plaintext: &str) -> Result<String, KeyringError>;
     fn decrypt(&self, ciphertext: &str) -> Result<SecretDecryptResult, KeyringError>;
 
+    /// Whether this cipher uses in-process / SQLite AES-256-GCM fallback encryption rather than
+    /// an OS credential vault (`MacOsKeychain` / `WindowsCredentialManager` / `LinuxSecretService`).
+    fn uses_sqlite_fallback(&self) -> bool {
+        false
+    }
+
+    /// Non-destructively probes runtime secret backend reachability without overwriting secrets.
+    fn probe_capabilities(&self) -> SecretBackendCapabilities {
+        let available = self.is_available();
+        SecretBackendCapabilities {
+            backend: SecretBackendKind::for_platform(current_platform()),
+            available,
+            status_detail: (!available).then(|| "secret store unavailable".to_owned()),
+        }
+    }
+
     /// Encrypt `plaintext` binding optional associated data (`aad`).
     /// Implementations that do not support AAD fall back to [`Self::encrypt`].
     fn encrypt_with_aad(&self, plaintext: &str, _aad: &[u8]) -> Result<String, KeyringError> {
@@ -198,6 +217,25 @@ impl AesGcmCipher {
 impl SecretCipher for AesGcmCipher {
     fn is_available(&self) -> bool {
         true
+    }
+
+    fn uses_sqlite_fallback(&self) -> bool {
+        true
+    }
+
+    fn probe_capabilities(&self) -> SecretBackendCapabilities {
+        let os_caps = probe_os_keyring_capabilities();
+        let status_detail = match os_caps.status_detail {
+            Some(detail) => Some(format!(
+                "encrypted SQLite AES-256-GCM fallback active ({detail})"
+            )),
+            None => Some("encrypted SQLite AES-256-GCM fallback active".to_owned()),
+        };
+        SecretBackendCapabilities {
+            backend: os_caps.backend,
+            available: os_caps.available,
+            status_detail,
+        }
     }
 
     fn encrypt(&self, plaintext: &str) -> Result<String, KeyringError> {
@@ -314,6 +352,7 @@ fn decode_envelope_part(part: &str) -> Result<Vec<u8>, KeyringError> {
 
 pub const DEFAULT_KEYRING_SERVICE: &str = "reelvox";
 pub const DEFAULT_KEYRING_USER: &str = "master-key";
+const CAPABILITY_PROBE_USER: &str = "__reelvox_capability_probe__";
 
 fn legacy_safe_storage_error() -> KeyringError {
     KeyringError::keyring(
@@ -329,6 +368,17 @@ enum BackendSecretError {
 trait KeyringBackend: Send + Sync {
     fn store_status_ok(&self) -> bool;
     fn entry_ok(&self) -> bool;
+    /// Non-destructively verifies that the OS keyring / Secret Service D-Bus daemon is reachable
+    /// using a read-only probe entry without reading or overwriting real credentials.
+    fn probe_reachability(&self) -> Result<(), String> {
+        if !self.store_status_ok() {
+            return Err("OS keyring store status unavailable".to_owned());
+        }
+        if !self.entry_ok() {
+            return Err("OS keyring entry initialization failed".to_owned());
+        }
+        Ok(())
+    }
     fn get_secret(&self) -> Result<Vec<u8>, BackendSecretError>;
     fn set_secret(&self, secret: &[u8]) -> Result<(), String>;
 }
@@ -345,6 +395,22 @@ impl KeyringBackend for SystemKeyring {
 
     fn entry_ok(&self) -> bool {
         keyring::Entry::new(&self.service, &self.user).is_ok()
+    }
+
+    fn probe_reachability(&self) -> Result<(), String> {
+        keyring::Entry::store_status()
+            .as_ref()
+            .map_err(|err| err.to_string())?;
+        let probe = keyring::Entry::new(&self.service, CAPABILITY_PROBE_USER)
+            .map_err(|err| err.to_string())?;
+        match probe.get_secret() {
+            Ok(mut bytes) => {
+                bytes.fill(0);
+                Ok(())
+            }
+            Err(keyring::Error::NoEntry) => Ok(()),
+            Err(err) => Err(err.to_string()),
+        }
     }
 
     fn get_secret(&self) -> Result<Vec<u8>, BackendSecretError> {
@@ -479,7 +545,30 @@ impl SecretCipher for OsKeyringCipher {
         if self.lock_cache().is_some() {
             return true;
         }
-        self.backend.store_status_ok() && self.backend.entry_ok()
+        self.backend.probe_reachability().is_ok()
+    }
+
+    fn probe_capabilities(&self) -> SecretBackendCapabilities {
+        let backend = SecretBackendKind::for_platform(current_platform());
+        if self.lock_cache().is_some() {
+            return SecretBackendCapabilities {
+                backend,
+                available: true,
+                status_detail: None,
+            };
+        }
+        match self.backend.probe_reachability() {
+            Ok(()) => SecretBackendCapabilities {
+                backend,
+                available: true,
+                status_detail: None,
+            },
+            Err(detail) => SecretBackendCapabilities {
+                backend,
+                available: false,
+                status_detail: Some(crate::diagnostics::redact_sensitive_text(&detail)),
+            },
+        }
     }
 
     fn encrypt(&self, plaintext: &str) -> Result<String, KeyringError> {
@@ -557,6 +646,18 @@ impl SecretStore {
 
     pub fn is_available(&self) -> bool {
         self.cipher.is_available()
+    }
+
+    /// Whether encrypted SQLite AES-256-GCM fallback is active instead of the OS credential vault.
+    pub fn uses_sqlite_fallback(&self) -> bool {
+        self.cipher.uses_sqlite_fallback()
+    }
+
+    /// Non-destructively probes whether the OS keyring (macOS Keychain / Windows Credential
+    /// Manager / Linux Secret Service D-Bus) is reachable without overwriting real secrets, and
+    /// reports whether encrypted SQLite AES-256-GCM fallback is active.
+    pub fn probe_secret_backend_capabilities(&self) -> SecretBackendCapabilities {
+        self.cipher.probe_capabilities()
     }
 
     pub fn ensure_schema(&self) -> Result<(), KeyringError> {
@@ -758,6 +859,28 @@ pub fn delete_namespace_on(
 pub fn init_encrypted_secrets_table(conn: &rusqlite::Connection) -> Result<(), KeyringError> {
     conn.execute(ENCRYPTED_SECRETS_DDL, [])?;
     Ok(())
+}
+
+/// Non-destructively checks whether the host OS keyring (macOS Keychain / Windows Credential
+/// Manager / Linux Secret Service D-Bus) is reachable without reading or overwriting real secrets.
+pub fn probe_os_keyring_capabilities() -> SecretBackendCapabilities {
+    let backend = SecretBackendKind::for_platform(current_platform());
+    let keyring = SystemKeyring {
+        service: DEFAULT_KEYRING_SERVICE.to_owned(),
+        user: DEFAULT_KEYRING_USER.to_owned(),
+    };
+    match keyring.probe_reachability() {
+        Ok(()) => SecretBackendCapabilities {
+            backend,
+            available: true,
+            status_detail: None,
+        },
+        Err(detail) => SecretBackendCapabilities {
+            backend,
+            available: false,
+            status_detail: Some(crate::diagnostics::redact_sensitive_text(&detail)),
+        },
+    }
 }
 
 #[cfg(test)]
@@ -1581,5 +1704,91 @@ mod tests {
         assert_eq!(snap.sqlite.rows_read, 3);
         assert_eq!(snap.sqlite.write_count, 2);
         assert_eq!(snap.sqlite.rows_written, 2);
+    }
+
+    #[test]
+    fn probe_secret_backend_capabilities_is_non_destructive_and_reports_fallback() {
+        struct UnreachableDbusKeyring {
+            secret: Mutex<Vec<u8>>,
+            writes: AtomicUsize,
+        }
+        impl KeyringBackend for UnreachableDbusKeyring {
+            fn store_status_ok(&self) -> bool {
+                true
+            }
+            fn entry_ok(&self) -> bool {
+                true
+            }
+            fn probe_reachability(&self) -> Result<(), String> {
+                Err("org.freedesktop.secrets unavailable on D-Bus session".to_owned())
+            }
+            fn get_secret(&self) -> Result<Vec<u8>, BackendSecretError> {
+                Ok(self.secret.lock().unwrap().clone())
+            }
+            fn set_secret(&self, _secret: &[u8]) -> Result<(), String> {
+                self.writes.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let expected_backend = SecretBackendKind::for_platform(current_platform());
+
+        // 1. Reachable OS keyring: reports available = true, no fallback, zero writes/overwrites.
+        let healthy_mock = Arc::new(MockKeyring::ready(vec![0x55; AES_KEY_BYTES]));
+        let os_store = memory_store(Arc::new(OsKeyringCipher::with_backend(
+            healthy_mock.clone(),
+        )));
+        assert!(!os_store.uses_sqlite_fallback());
+        let caps = os_store.probe_secret_backend_capabilities();
+        assert_eq!(caps.backend, expected_backend);
+        assert!(caps.available);
+        assert_eq!(caps.status_detail, None);
+        assert_eq!(healthy_mock.gets.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            *healthy_mock.secret.lock().unwrap(),
+            vec![0x55; AES_KEY_BYTES]
+        );
+
+        // 2. Unreachable Linux Secret Service / D-Bus keyring: reports available = false + detail.
+        let unreachable = Arc::new(UnreachableDbusKeyring {
+            secret: Mutex::new(vec![0x99; AES_KEY_BYTES]),
+            writes: AtomicUsize::new(0),
+        });
+        let dbus_store = memory_store(Arc::new(OsKeyringCipher::with_backend(unreachable.clone())));
+        let dbus_caps = dbus_store.probe_secret_backend_capabilities();
+        assert_eq!(dbus_caps.backend, expected_backend);
+        assert!(!dbus_caps.available);
+        assert!(
+            dbus_caps
+                .status_detail
+                .as_deref()
+                .is_some_and(|d| d.contains("org.freedesktop.secrets unavailable")),
+            "{dbus_caps:?}"
+        );
+        assert_eq!(unreachable.writes.load(Ordering::SeqCst), 0);
+
+        // 3. Encrypted SQLite AES-256-GCM fallback store: preserves existing secrets and reports fallback active.
+        let fallback_store =
+            memory_store(Arc::new(AesGcmCipher::from_bytes([0x33; AES_KEY_BYTES])));
+        fallback_store
+            .set_secret("provider", "1", "sk-preserved-secret")
+            .unwrap();
+        assert!(fallback_store.uses_sqlite_fallback());
+        let fallback_caps = fallback_store.probe_secret_backend_capabilities();
+        assert_eq!(fallback_caps.backend, expected_backend);
+        assert!(
+            fallback_caps
+                .status_detail
+                .as_deref()
+                .is_some_and(|d| d.contains("encrypted SQLite AES-256-GCM fallback active")),
+            "{fallback_caps:?}"
+        );
+        assert_eq!(
+            fallback_store
+                .get_secret("provider", "1")
+                .unwrap()
+                .as_deref(),
+            Some("sk-preserved-secret")
+        );
     }
 }

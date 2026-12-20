@@ -6,7 +6,7 @@ use gpui_kit::accesskit::{Node, NodeId, Role};
 use rv_core::SkillSummary;
 
 #[cfg(feature = "test-support")]
-pub use crate::view::{ChatView, QueuedPrompt};
+pub use crate::view::{AttachedFile, ChatView, QueuedPrompt};
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TranscriptPerfStats {

@@ -1,11 +1,10 @@
-//! Native audio playback, PCM decode, EQ, and cover cache.
+//! Native audio playback, 64-bit DSP, and cover/playback caches.
 
 #![forbid(unsafe_code)]
 
 pub mod analysis;
 pub mod cache;
 pub mod decoder;
-pub mod dsp;
 pub mod player;
 pub mod spectrogram;
 
@@ -22,27 +21,20 @@ mod test_support;
 static ALLOCATIONS: assert_no_alloc::AllocDisabler = assert_no_alloc::AllocDisabler;
 
 pub use cache::{
-    AudioCacheError, CachedCoverFile, CachedCoverResult, CoverCache, CoverCacheStatus,
-    CoverCacheTelemetry, DEFAULT_COVER_CACHE_MAX_BYTES, DEFAULT_COVER_CACHE_MAX_ENTRIES,
-    PlaybackCache, SharedCachedCover, cover_hash,
+    AudioCacheError, CachedCoverFile, CachedCoverResult, CoverArtCache, CoverCache,
+    CoverCacheStatus, CoverCacheTelemetry, DEFAULT_COVER_CACHE_MAX_BYTES,
+    DEFAULT_COVER_CACHE_MAX_ENTRIES, PlaybackCache, SharedCachedCover, cover_hash,
+    find_disc_folder_artwork,
 };
-pub use decoder::{
-    AudioDecodeError, AudioDecodeErrorCode, DecodeCancelToken, DecodeOptions, DecodedAudio,
-    DecoderTelemetry, StreamSummary, build_ffmpeg_pcm_args, decode_audio_to_pcm, decoder_telemetry,
-    stream_audio_pcm,
-};
-pub use dsp::{
-    BiquadEqBank, DEFAULT_SMOOTH_FRAMES, DENORMAL_FLUSH_THRESHOLD, DspError, EqBand, EqPlan,
-    IDENTITY_GAIN_EPSILON_DB, MAX_EQ_BANDS, ReplayGainMode, ReplayGainSettings, SmoothedGain,
-    compute_pcm_rms,
-};
+pub use decoder::{AudioDecodeError, AudioDecodeErrorCode};
 #[doc(hidden)]
 pub use player::bench_native_dsp_source_msps;
 pub use player::{
     AudioPlayer, AudioPlayerConfig, AudioTelemetrySnapshot, AudioTrackSource, PlayerQueueItem,
     PlayerStateSnapshot, PlayerStatus, TrackResolveError, TrackResolver, global_audio_telemetry,
-    is_native_rodio_format,
 };
+pub use rv_codec::{DecodeCancelToken, DecoderTelemetry, decoder_telemetry};
+pub use rv_dsp::*;
 pub use spectrogram::{
     ProgressiveSpectrogramBuilder, SpectrogramChannelMode, SpectrogramColumnBatch, SpectrogramData,
     SpectrogramDataParts, SpectrogramFreqScale, SpectrogramRequest, SpectrogramStats,

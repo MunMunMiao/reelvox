@@ -9,8 +9,8 @@
 //! Usage:
 //!   cargo run -p rv-ui --example playground --features devtools,test-support -- \
 //!     [--scene welcome|shell|edit-layout|player-card|track-properties|transcode-queue|ai-chat|settings|realtime-analyzers|spectrogram|lyrics] \
-//!     [--theme dark|light] [--color-theme studio-stone|...] [--font-size compact|default|large|extra-large] [--locale en-US|zh-Hans|ar|...] [--size WxH] \
-//!     [--tab general|appearance|playback|about|providers|skills|mcp] \
+//!     [--theme dark|light] [--color-theme archival-stone|...] [--font-size compact|default|large|extra-large] [--locale en-US|zh-Hans|ar|...] [--size WxH] \
+//!     [--tab appearance|playback-control|decoding|output-device|proxy|about|presets|lyrics|transcode|providers|skills|mcp] \
 //!     [--snap <out.png>] [--tree [<out.json>]]
 
 use std::path::{Path, PathBuf};
@@ -29,10 +29,11 @@ use gpui_kit::{
 use image::{Frame, RgbaImage};
 use rv_app::{AppService, AppServiceConfig};
 use rv_audio::PlayerStatus;
+use rv_components::SurfaceCard;
 use rv_core::{
     AgentStreamWireEvent, CanvasItem, ColorThemeId, CreateConversationInput, CreateProviderInput,
-    LayoutPresetId, Locale, PlaybackMode, ProviderKind, ReasoningEffort, SettingsPatch,
-    ThemePreference, UiFontSize, WorkspaceState,
+    LayoutPresetId, Locale, ModelSource, PlaybackMode, ProviderKind, ProviderModelEntry,
+    ReasoningEffort, SettingsPatch, ThemePreference, UiFontSize, WorkspaceState,
 };
 use rv_db::NewTrack;
 use rv_plugin_api::LaunchPlan;
@@ -49,7 +50,6 @@ use rv_ui::state::{SettingsTab, WorkbenchState};
 use rv_ui::test_support::{create_plugin_pane, plugin_host, write_wav};
 use rv_ui::{AppRootView, actions};
 use rv_ui_kit::assets::ReelvoxAssets;
-use rv_ui_kit::components::SurfaceCard;
 use rv_ui_kit::theme;
 use serde_json::json;
 
@@ -66,6 +66,7 @@ enum Scene {
     RealtimeAnalyzers,
     Spectrogram,
     Lyrics,
+    Dsp,
 }
 
 impl Scene {
@@ -82,8 +83,9 @@ impl Scene {
             "analyzers" | "realtime-analyzers" => Ok(Self::RealtimeAnalyzers),
             "spectrogram" => Ok(Self::Spectrogram),
             "lyrics" => Ok(Self::Lyrics),
+            "dsp" | "dsp-studio" => Ok(Self::Dsp),
             other => Err(format!(
-                "unknown scene {other:?}; expected one of: welcome, shell, edit-layout, player-card, track-properties, transcode-queue, ai-chat, settings, realtime-analyzers, spectrogram, lyrics"
+                "unknown scene {other:?}; expected one of: welcome, shell, edit-layout, player-card, track-properties, transcode-queue, ai-chat, settings, realtime-analyzers, spectrogram, lyrics, dsp"
             )),
         }
     }
@@ -101,6 +103,7 @@ impl Scene {
             Self::RealtimeAnalyzers => "realtime-analyzers",
             Self::Spectrogram => "spectrogram",
             Self::Lyrics => "lyrics",
+            Self::Dsp => "dsp",
         }
     }
 
@@ -117,6 +120,7 @@ impl Scene {
             Self::RealtimeAnalyzers => (1120.0, 520.0),
             Self::Spectrogram => (1180.0, 660.0),
             Self::Lyrics => (820.0, 720.0),
+            Self::Dsp => (720.0, 520.0),
         }
     }
 }
@@ -139,6 +143,14 @@ struct CliArgs {
         )
     )]
     tree: Option<Option<PathBuf>>,
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "linux")),
+        expect(
+            dead_code,
+            reason = "read only by the offscreen-render platforms' `maybe_write_css`"
+        )
+    )]
+    css: Option<PathBuf>,
 }
 
 impl CliArgs {
@@ -149,12 +161,13 @@ impl CliArgs {
             page: "providers",
         };
         let mut theme_pref = ThemePreference::Dark;
-        let mut color_theme = ColorThemeId::StudioStone;
+        let mut color_theme = ColorThemeId::ArchivalStone;
         let mut font_size = UiFontSize::Default;
         let mut locale = Locale::EnUs;
         let mut explicit_size: Option<(f32, f32)> = None;
         let mut snap: Option<PathBuf> = None;
         let mut tree: Option<Option<PathBuf>> = None;
+        let mut css: Option<PathBuf> = None;
 
         let mut args = std::env::args().skip(1).peekable();
         while let Some(arg) = args.next() {
@@ -241,6 +254,12 @@ impl CliArgs {
                     };
                     tree = Some(out);
                 }
+                "--css" => {
+                    let val = args
+                        .next()
+                        .unwrap_or_else(|| fatal("--css requires an output path"));
+                    css = Some(PathBuf::from(val));
+                }
                 other => fatal(&format!("unrecognized argument {other:?} (try --help)")),
             }
         }
@@ -255,6 +274,7 @@ impl CliArgs {
             size: explicit_size.unwrap_or_else(|| scene.default_size()),
             snap,
             tree,
+            css,
         }
     }
 }
@@ -271,10 +291,10 @@ fn print_help() {
            cargo run -p rv-ui --example playground --features devtools,test-support -- [OPTIONS]\n\n\
          OPTIONS:\n  \
            --scene <name>      Scene: welcome | shell | edit-layout | player-card | track-properties | transcode-queue | ai-chat | settings | realtime-analyzers | spectrogram | lyrics\n  \
-           --settings-tab <tab> Settings: general | appearance | playback | about | providers | skills | mcp (default: providers)\n  \
+           --settings-tab <tab> Settings: appearance | playback-control | decoding | output-device | proxy | about | presets | lyrics | transcode | providers | skills | mcp (default: providers)\n  \
            --tab <tab>         Alias for --settings-tab\n  \
            --theme <mode>      Theme: dark | light (default: dark)\n  \
-           --color-theme <id>  Color theme: studio-stone | mineral-slate | graphite-cobalt | vinyl-gold | phosphor-jade | nordic-fjord | tokyo-violet | sakura-rose | kyoto-matcha | obsidian-mono\n  \
+           --color-theme <id>  Color theme: archival-stone | silver-gelatin | walnut-brass | prussian-titanium\n  \
            --font-size <size>  UI font size: compact | default | large | extra-large (default: default)\n  \
            --locale <code>     Locale: en-US | zh-Hans | zh-Hant-HK | zh-Hant-TW | ja | ko | ar | es | fr | ru\n  \
            --size <WxH>        Window size in logical pixels, e.g. 1440x900\n  \
@@ -287,10 +307,24 @@ fn print_help() {
 
 fn parse_settings_tab(name: &str) -> Result<SettingsTab, String> {
     match name.trim().to_ascii_lowercase().as_str() {
-        "general" => Ok(SettingsTab::General),
         "appearance" => Ok(SettingsTab::Appearance),
-        "playback" => Ok(SettingsTab::Playback),
+        "playback-control" | "playback" => Ok(SettingsTab::PlaybackControl),
+        "decoding" => Ok(SettingsTab::Decoding),
+        "output-device" | "output-devices" => Ok(SettingsTab::OutputDevice),
+        "proxy" => Ok(SettingsTab::Proxy),
         "about" => Ok(SettingsTab::About),
+        "presets" | "column-presets" => Ok(SettingsTab::Plugin {
+            plugin: "library",
+            page: "presets",
+        }),
+        "lyrics" => Ok(SettingsTab::Plugin {
+            plugin: "lyrics",
+            page: "general",
+        }),
+        "transcode" | "transcode-presets" => Ok(SettingsTab::Plugin {
+            plugin: "transcode",
+            page: "presets",
+        }),
         "providers" => Ok(SettingsTab::Plugin {
             plugin: "chat",
             page: "providers",
@@ -304,7 +338,7 @@ fn parse_settings_tab(name: &str) -> Result<SettingsTab, String> {
             page: "mcp",
         }),
         other => Err(format!(
-            "unknown --settings-tab {other:?}; expected general, appearance, playback, about, providers, skills, or mcp"
+            "unknown --settings-tab {other:?}; expected appearance, playback-control, decoding, output-device, proxy, about, presets, lyrics, transcode, providers, skills, or mcp"
         )),
     }
 }
@@ -508,12 +542,31 @@ fn seed_app_fixtures(app: &AppService) -> (Vec<i64>, i64) {
         .providers_create(CreateProviderInput {
             kind: ProviderKind::Anthropic,
             name: "Anthropic Studio".into(),
-            base_url: Some("https://api.anthropic.com/v1".into()),
-            default_model: "claude-sonnet-4-5".into(),
-            visible_models: Some(vec!["claude-sonnet-4-5".into(), "claude-opus-4-5".into()]),
+            api_url: Some("https://api.anthropic.com".into()),
+            models_url: None,
+            openai_api_mode: None,
+            models: Some(vec![
+                ProviderModelEntry {
+                    id: "claude-sonnet-4-5".into(),
+                    display_name: Some("Claude Sonnet 4.5".into()),
+                    source: ModelSource::Manual,
+                    supported_reasoning_efforts: vec![
+                        ReasoningEffort::Low,
+                        ReasoningEffort::Medium,
+                        ReasoningEffort::High,
+                    ],
+                    enabled: true,
+                },
+                ProviderModelEntry {
+                    id: "claude-opus-4-5".into(),
+                    display_name: Some("Claude Opus 4.5".into()),
+                    source: ModelSource::Manual,
+                    supported_reasoning_efforts: vec![ReasoningEffort::High],
+                    enabled: true,
+                },
+            ]),
             options: None,
             enabled: Some(true),
-            is_default: Some(true),
             api_key: Some("sk-ant-playground-fixture".into()),
         })
         .expect("seed Anthropic provider");
@@ -521,12 +574,31 @@ fn seed_app_fixtures(app: &AppService) -> (Vec<i64>, i64) {
         .providers_create(CreateProviderInput {
             kind: ProviderKind::Openai,
             name: "OpenAI Mastering".into(),
-            base_url: Some("https://api.openai.com/v1".into()),
-            default_model: "gpt-4o".into(),
-            visible_models: Some(vec!["gpt-4o".into(), "o3-mini".into()]),
+            api_url: Some("https://api.openai.com/v1".into()),
+            models_url: None,
+            openai_api_mode: None,
+            models: Some(vec![
+                ProviderModelEntry {
+                    id: "gpt-4o".into(),
+                    display_name: Some("GPT-4o".into()),
+                    source: ModelSource::Manual,
+                    supported_reasoning_efforts: vec![],
+                    enabled: true,
+                },
+                ProviderModelEntry {
+                    id: "o3-mini".into(),
+                    display_name: Some("o3-mini".into()),
+                    source: ModelSource::Manual,
+                    supported_reasoning_efforts: vec![
+                        ReasoningEffort::Low,
+                        ReasoningEffort::Medium,
+                        ReasoningEffort::High,
+                    ],
+                    enabled: true,
+                },
+            ]),
             options: None,
             enabled: Some(true),
-            is_default: Some(false),
             api_key: Some("sk-openai-playground-fixture".into()),
         })
         .expect("seed OpenAI provider");
@@ -872,6 +944,8 @@ fn build_workbench_state(
             app.create_worklist(&rv_core::CreateWorklistParams {
                 name: name.into(),
                 insert_at: None,
+                watched_root_path: None,
+                column_preset_id: None,
             })
             .expect("create playground worklist")
             .id
@@ -920,7 +994,8 @@ fn build_workbench_state(
             | Scene::AiChat
             | Scene::RealtimeAnalyzers
             | Scene::Spectrogram
-            | Scene::Lyrics => {}
+            | Scene::Lyrics
+            | Scene::Dsp => {}
             Scene::Shell | Scene::EditLayout => {
                 let conv = app
                     .agent_conversation_create(CreateConversationInput {
@@ -1295,6 +1370,25 @@ fn mount_scene_root(
                 None,
             )
         }
+        Scene::Dsp => {
+            let tab_id = state.update(cx, |state, cx| {
+                state
+                    .add_canvas_block("dsp.studio", cx)
+                    .expect("mount dsp studio block")
+            });
+            let pane = create_plugin_pane(&state, tab_id, window, cx);
+            (
+                cx.new(|_| SceneFrame {
+                    state,
+                    title: "Reelvox · DSP Studio Scene".into(),
+                    subtitle,
+                    body: pane,
+                    padded: false,
+                })
+                .into(),
+                None,
+            )
+        }
     }
 }
 
@@ -1357,7 +1451,7 @@ fn run_headless_snap(
         gpui_kit::platform::current_headless_renderer,
     );
     let state = cx.update(|cx| {
-        gpui_kit::init(cx);
+        rv_components::init(cx);
         rv_ui::init_devtools(cx);
         let state = build_workbench_state(app, rt_handle, cli, &track_ids, provider_id, false, cx);
         let is_dark = matches!(cli.theme, ThemePreference::Dark);
@@ -1414,6 +1508,7 @@ fn run_headless_snap(
     }
 
     maybe_write_tree(cli, &mut cx, handle);
+    maybe_write_css(cli, &mut cx, handle);
 
     if let Some(parent) = snap_path.parent()
         && !parent.as_os_str().is_empty()
@@ -1476,6 +1571,28 @@ fn maybe_write_tree(
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn maybe_write_css(
+    cli: &CliArgs,
+    cx: &mut gpui_kit::HeadlessAppContext,
+    handle: gpui_kit::AnyWindowHandle,
+) {
+    let Some(path) = &cli.css else {
+        return;
+    };
+    let json = cx
+        .update_window(handle, |_, window, _| {
+            rv_ui::ui_tree_audit::dump_css_audit_json(window)
+        })
+        .expect("dump CSS audit JSON");
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).expect("create parent directory for --css");
+    }
+    std::fs::write(path, json).expect("write --css JSON");
+}
+
 fn main() {
     tracing_subscriber::fmt::try_init().ok();
     let started = Instant::now();
@@ -1511,7 +1628,7 @@ fn main() {
 
     let desktop = gpui_kit::application().with_assets(ReelvoxAssets);
     desktop.run(move |cx| {
-        gpui_kit::init(cx);
+        rv_components::init(cx);
         rv_ui::init_devtools(cx);
         let state = build_workbench_state(
             Arc::clone(&app),
@@ -1575,10 +1692,33 @@ mod tests {
     #[test]
     fn settings_tab_flag_accepts_all_tabs_and_rejects_unknown_names() {
         for (name, expected) in [
-            ("general", SettingsTab::General),
             ("appearance", SettingsTab::Appearance),
-            ("playback", SettingsTab::Playback),
+            ("playback-control", SettingsTab::PlaybackControl),
+            ("decoding", SettingsTab::Decoding),
+            ("output-device", SettingsTab::OutputDevice),
+            ("proxy", SettingsTab::Proxy),
             ("about", SettingsTab::About),
+            (
+                "presets",
+                SettingsTab::Plugin {
+                    plugin: "library",
+                    page: "presets",
+                },
+            ),
+            (
+                "lyrics",
+                SettingsTab::Plugin {
+                    plugin: "lyrics",
+                    page: "general",
+                },
+            ),
+            (
+                "transcode",
+                SettingsTab::Plugin {
+                    plugin: "transcode",
+                    page: "presets",
+                },
+            ),
             (
                 "providers",
                 SettingsTab::Plugin {

@@ -8,13 +8,15 @@
 use super::settings_writes::SettingsOp;
 use super::*;
 
-/// Inputs of the native menu bar: locale, theme, playback mode, visible columns, edit mode,
-/// mounted library flag, and welcome mode.
+/// Inputs of the native menu bar: locale, theme, playback mode, DSP master flag, platform,
+/// edit mode, mounted library flag, watched active worklist flag, and welcome mode.
 pub(super) type MenuInputs = (
     rv_core::Locale,
     ThemePreference,
     PlaybackMode,
-    Vec<ColumnId>,
+    bool,
+    rv_core::SupportedPlatform,
+    bool,
     bool,
     bool,
     bool,
@@ -97,13 +99,22 @@ impl WorkbenchState {
         self.native_dialogs
     }
 
+    pub fn in_window_menu_height(&self) -> f32 {
+        if self.app.app_capabilities().uses_in_window_menu_bar() {
+            crate::menu::IN_WINDOW_MENU_BAR_HEIGHT_PX
+        } else {
+            0.0
+        }
+    }
+
     pub fn note_viewport(&mut self, width: f64, height: f64) {
         if width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0 {
             self.viewport = (width, height);
+            let menu_h = self.in_window_menu_height();
             if let Ok(mut guard) = self.shared_viewport.lock() {
                 *guard = gpui_kit::size(
                     gpui_kit::px(width as f32),
-                    gpui_kit::px(height as f32 + crate::menu::IN_WINDOW_MENU_HEIGHT),
+                    gpui_kit::px(height as f32 + menu_h),
                 );
             }
         }
@@ -124,12 +135,13 @@ impl WorkbenchState {
             self.note_viewport(width, height);
             let workspace = self.workspace.clone();
             let entries = PluginRegistry::global(cx).entry_map();
+            let menu_h = self.in_window_menu_height();
             let vp = gpui_kit::size(
                 gpui_kit::px(width as f32),
-                gpui_kit::px(height as f32 + crate::menu::IN_WINDOW_MENU_HEIGHT),
+                gpui_kit::px(height as f32 + menu_h),
             );
             let stage_changed = self.canvas_layout.update(cx, |layout, cx| {
-                let changed = layout.note_viewport_size(vp, &workspace, Some(&entries));
+                let changed = layout.note_viewport_size(vp, menu_h, &workspace, Some(&entries));
                 if changed {
                     cx.notify();
                 }
@@ -240,7 +252,7 @@ impl WorkbenchState {
             complete(Ok(()), cx);
             return;
         }
-        if let Some(Some(playback)) = patch.playback {
+        if let Some(Some(playback)) = &patch.playback {
             self.playback_snapshot.player_state.mode = playback.mode;
         }
         self.enqueue_settings_write(

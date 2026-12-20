@@ -1,39 +1,34 @@
-//! Composer, queued follow-ups, slash skills, and the quick-attach menu.
+//! Grok × ChatGPT unified `ChatComposerBar`, inner context chips, `/` `MonoCommand`, and `+` menu.
 
-use rv_ui_kit::components::MonoTextarea;
-use rv_ui_kit::theme::metrics;
 use std::{cell::Cell, rc::Rc};
 
 use gpui_kit::assets::IconName;
-use gpui_kit::base::{LogicalStyledExt, TestSupportExt, TestTextExt};
-use gpui_kit::component::Icon;
-use gpui_kit::component::input::{
-    Enter, IndentInline, InputEvent, MoveDown, MoveUp, OutdentInline,
-};
+use gpui_kit::base::input::{Enter, IndentInline, InputEvent, MoveDown, MoveUp, OutdentInline};
+use gpui_kit::base::{LogicalStyledExt as _, TestSupportExt as _, TestTextExt as _};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    A11ySubtreeBuilder, AnyElement, App, AvailableSpace, Bounds, ClickEvent, Element, ElementId,
-    EntityInputHandler, Focusable, GlobalElementId, InspectorElementId, IntoElement, LayoutId,
-    Pixels, Role, SharedString, TextAlign, Window, accesskit, canvas, div, px, size,
+    A11ySubtreeBuilder, Anchor, AnyElement, App, AvailableSpace, Bounds, Element, ElementId,
+    Focusable, GlobalElementId, InspectorElementId, IntoElement, LayoutId, MouseButton, Pixels,
+    Role, SharedString, TextAlign, Window, accesskit, canvas, div, px, size,
 };
+use rv_components::anchored_popover::PopoverBackdrop;
+use rv_components::{
+    AnchoredPopover, BadgeVariant, ChatComposerActionState, ChatComposerBar, ChatContextChip,
+    CommandState, ControlSize, MonoButton, MonoButtonVariant, MonoCommand, MonoCommandGroup,
+    MonoCommandItem, MonoPopupMenuItem, MonoTextarea, SurfaceCard, is_ime_composing,
+};
+use rv_ui_kit::theme::metrics;
 
 use super::ChatView;
+use super::input_events::{SlashCommandKind, SlashEntry};
 use super::model_effort::render_model_effort;
-use rv_ui_kit::components::{
-    AnchoredPopover, BadgeVariant, MonoButton, MonoButtonSize, MonoButtonVariant, MonoMenu,
-    MonoMenuRow, MonoPopupMenuItem, MonoTagChip, StatusBadge, SurfaceCard, disclosure_chevron,
-    mono_menu_separator,
-};
 
-/// Tallest the "+" attachment menu may grow before it scrolls.
-const PLUS_MENU_MAX_HEIGHT: gpui_kit::Pixels = px(210.);
-/// Tallest the slash-command skill picker may grow before its inner list scrolls
-/// (fits all 7 bundled skills plus the pinned description bar and settings footer).
-const SKILL_PICKER_MAX_HEIGHT: gpui_kit::Pixels = px(300.);
+const PLUS_MENU_MIN_W: gpui_kit::Pixels = px(208.);
+const SLASH_PICKER_MAX_HEIGHT: gpui_kit::Pixels = px(320.);
 
 pub(crate) fn render_composer(
     pane: &ChatView,
-    window: &mut gpui_kit::Window,
+    window: &mut Window,
     cx: &mut Context<ChatView>,
 ) -> AnyElement {
     let theme = pane.theme(cx);
@@ -41,6 +36,43 @@ pub(crate) fn render_composer(
     let focused = pane.composer.read(cx).focus_handle(cx).is_focused(window);
     let slash_open = pane.skill_popup_open();
     let picker_anchor = Rc::new(Cell::new(None));
+
+    let action_state = if streaming {
+        ChatComposerActionState::StreamingStop
+    } else if pane.can_send() {
+        ChatComposerActionState::ReadyToSend
+    } else {
+        ChatComposerActionState::Disabled
+    };
+    let action_id = if streaming {
+        "chat-stop-btn"
+    } else {
+        "chat-send-btn"
+    };
+
+    let chips = build_inner_chips(pane, cx);
+    let editor = composer_editor(pane, window, cx, picker_anchor.clone());
+    let attach = plus_menu(pane, cx);
+    let model = render_model_effort(pane, window, cx);
+
+    let bar = ChatComposerBar::new("chat-composer-pill", theme)
+        .focused(focused)
+        .aria_label(pane.t(cx, "agent.composer.label"))
+        .chips(chips)
+        .editor(editor)
+        .attach_slot(attach)
+        .model_selector(model)
+        .action_id(action_id)
+        .action_state(action_state)
+        .send_label(pane.t(cx, "agent.composer.send"))
+        .stop_label(pane.t(cx, "agent.composer.stop"))
+        .on_send(cx.listener(|pane, _, _, cx| pane.submit_composer(cx)))
+        .on_stop(cx.listener(|pane, _, _, cx| {
+            if pane.can_stop() {
+                pane.stop_run(cx);
+            }
+        }));
+
     div()
         .id("chat-composer")
         .test_support()
@@ -48,11 +80,11 @@ pub(crate) fn render_composer(
         .w_full()
         .flex()
         .flex_col()
-        .gap_2()
+        .gap(metrics::SPACE_8)
         .key_context("Input")
         .capture_action(cx.listener(|pane, _: &Enter, window, cx| {
             if pane.composer.read(cx).focus_handle(cx).is_focused(window)
-                && (composer_is_composing(pane, window, cx)
+                && (is_ime_composing(&pane.composer, cx)
                     || pane
                         .composer_ime
                         .intercept_enter(cx.background_executor().now()))
@@ -61,25 +93,27 @@ pub(crate) fn render_composer(
             }
         }))
         .capture_action(cx.listener(|pane, _: &MoveUp, window, cx| {
-            handle_skill_key(pane, "up", window, cx);
+            handle_slash_nav(pane, -1, window, cx);
         }))
         .capture_action(cx.listener(|pane, _: &MoveDown, window, cx| {
-            handle_skill_key(pane, "down", window, cx);
+            handle_slash_nav(pane, 1, window, cx);
         }))
         .capture_action(cx.listener(|pane, _: &IndentInline, window, cx| {
             if pane.composer.read(cx).focus_handle(cx).is_focused(window) {
-                if composer_is_composing(pane, window, cx) {
+                if is_ime_composing(&pane.composer, cx) {
                     cx.stop_propagation();
                     return;
                 }
-                if pane.skill_popup_open()
-                    && !pane.busy_action
-                    && let Some(skill) = pane.filtered_skills().get(pane.skill_cursor).cloned()
-                {
-                    pane.pick_skill(skill.name, cx);
-                } else {
-                    window.focus_next(cx);
+                if pane.skill_popup_open() && !pane.busy_action {
+                    let entries = pane.filtered_slash_entries(cx);
+                    let idx = pane.skill_cursor.min(entries.len().saturating_sub(1));
+                    if let Some(entry) = entries.get(idx).cloned() {
+                        pane.execute_slash_entry(entry, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
                 }
+                window.focus_next(cx);
                 cx.stop_propagation();
             }
         }))
@@ -90,7 +124,6 @@ pub(crate) fn render_composer(
             }
         }))
         .child(queued_list(pane, cx))
-        .child(attachment_row(pane, cx))
         .child(
             div()
                 .id("chat-composer-slash-editor")
@@ -98,7 +131,7 @@ pub(crate) fn render_composer(
                 .relative()
                 .w_full()
                 .when(slash_open, |this| {
-                    let anchor = picker_anchor.clone();
+                    let anchor = picker_anchor;
                     this.child(
                         canvas(
                             move |bounds, _, _| anchor.set(Some(bounds)),
@@ -108,56 +141,187 @@ pub(crate) fn render_composer(
                         .inset_0(),
                     )
                 })
-                .child(
-                    SurfaceCard::composer("chat-composer-pill", theme)
-                        .focused(focused)
-                        .w_full()
-                        .pt(metrics::SPACE_12)
-                        .pb(metrics::SPACE_10)
-                        .flex()
-                        .flex_col()
-                        .gap(metrics::SPACE_2)
-                        .child(
-                            div()
-                                .id("chat-composer-input")
-                                .test_support()
-                                .w_full()
-                                .min_w_0()
-                                .px(metrics::SPACE_14)
-                                .pb(metrics::SPACE_6)
-                                .on_mouse_down(
-                                    gpui_kit::MouseButton::Left,
-                                    cx.listener(|pane, _, window, cx| {
-                                        pane.composer
-                                            .update(cx, |input, cx| input.focus(window, cx));
-                                    }),
-                                )
-                                .child(composer_editor(pane, window, cx, picker_anchor)),
-                        )
-                        .child(
-                            div()
-                                .id("chat-composer-model-row")
-                                .test_support()
-                                .w_full()
-                                .px(metrics::SPACE_10)
-                                .h(metrics::CONTROL_H_MD)
-                                .flex_row_dir(cx)
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .child(plus_menu(pane, window, cx))
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .flex_row_dir(cx)
-                                        .items_center()
-                                        .gap(metrics::SPACE_6)
-                                        .child(render_model_effort(pane, window, cx))
-                                        .child(send_or_stop(pane, streaming, cx)),
-                                ),
-                        ),
-                ),
+                .child(bar),
         )
+        .into_any_element()
+}
+
+fn build_inner_chips(pane: &ChatView, cx: &mut Context<ChatView>) -> Vec<ChatContextChip> {
+    let theme = pane.theme(cx);
+    let mut chips = Vec::new();
+
+    if pane.attach_selected_tracks {
+        let count = pane.selected_track_count(cx);
+        if count > 0 {
+            let label = if count == 1 {
+                pane.t(cx, "agent.composer.selectionCountOne")
+            } else {
+                pane.t_args(
+                    cx,
+                    "agent.composer.selectionCount",
+                    &[("count", &count.to_string())],
+                )
+            };
+            let remove_label = pane.t_args(cx, "agent.chip.remove", &[("name", &label)]);
+            chips.push(
+                ChatContextChip::new("chat-tracks-chip", label, theme)
+                    .icon(IconName::Music)
+                    .on_remove(
+                        "chat-tracks-chip-remove",
+                        remove_label,
+                        cx.listener(|pane, _, _, cx| pane.clear_track_attachment(cx)),
+                    ),
+            );
+        }
+    }
+
+    if pane.attach_playing_track {
+        let title = pane
+            .host
+            .services()
+            .active_track_id(cx)
+            .and_then(|id| pane.host.services().cached_track_title(id, cx))
+            .unwrap_or_else(|| "—".to_owned());
+        let label = pane.t_args(cx, "agent.chip.playingTrack", &[("title", &title)]);
+        let remove_label = pane.t_args(cx, "agent.chip.remove", &[("name", &label)]);
+        chips.push(
+            ChatContextChip::new("chat-playing-chip", label, theme)
+                .icon(IconName::Disc)
+                .on_remove(
+                    "chat-playing-chip-remove",
+                    remove_label,
+                    cx.listener(|pane, _, _, cx| pane.clear_playing_attachment(cx)),
+                ),
+        );
+    }
+
+    if pane.attach_worklist_summary {
+        let name = pane
+            .host
+            .services()
+            .active_worklist_id(cx)
+            .and_then(|id| pane.worklist_label(id, cx))
+            .unwrap_or_else(|| "—".to_owned());
+        let label = pane.t_args(cx, "agent.chip.worklist", &[("name", &name)]);
+        let remove_label = pane.t_args(cx, "agent.chip.remove", &[("name", &label)]);
+        chips.push(
+            ChatContextChip::new("chat-worklist-chip", label, theme)
+                .icon(IconName::ListMusic)
+                .on_remove(
+                    "chat-worklist-chip-remove",
+                    remove_label,
+                    cx.listener(|pane, _, _, cx| pane.clear_worklist_attachment(cx)),
+                ),
+        );
+    }
+
+    for (index, file) in pane.attached_files.iter().enumerate() {
+        let remove_label = pane.t_args(cx, "agent.chip.remove", &[("name", &file.name)]);
+        let icon = if file.is_image {
+            IconName::Image
+        } else {
+            IconName::FileText
+        };
+        chips.push(
+            ChatContextChip::new(format!("chat-file-chip-{index}"), file.name.clone(), theme)
+                .icon(icon)
+                .on_remove(
+                    format!("chat-file-chip-remove-{index}"),
+                    remove_label,
+                    cx.listener(move |pane, _, _, cx| pane.remove_attached_file(index, cx)),
+                ),
+        );
+    }
+
+    for skill in pane.chat.attached_skills.clone() {
+        let remove_name = skill.clone();
+        let label = format!("/{skill}");
+        let remove_aria = pane.t_args(
+            cx,
+            "agent.composer.skillRemove",
+            &[("name", remove_name.as_str())],
+        );
+        chips.push(
+            ChatContextChip::new(format!("chat-skill-pill-{skill}"), label, theme)
+                .icon(IconName::Sparkles)
+                .variant(BadgeVariant::Cue)
+                .on_remove(
+                    format!("chat-skill-remove-{skill}"),
+                    remove_aria,
+                    cx.listener(move |pane, _, _, cx| pane.remove_skill(&remove_name, cx)),
+                ),
+        );
+    }
+
+    chips
+}
+
+fn plus_menu(pane: &ChatView, cx: &mut Context<ChatView>) -> AnyElement {
+    let theme = pane.theme(cx);
+    let plus_aria = pane.t(cx, "agent.composer.plusAria");
+    let count = pane.selected_track_count(cx);
+    let selected_label = if count > 0 {
+        format!("{} ({count})", pane.t(cx, "agent.plus.attachSelected"))
+    } else {
+        pane.t(cx, "agent.plus.attachSelected")
+    };
+    let playing_label = pane.t(cx, "agent.plus.attachPlaying");
+    let worklist_label = pane.t(cx, "agent.plus.attachWorklist");
+    let file_label = pane.t(cx, "agent.plus.attachFile");
+
+    let tracks_checked = pane.attach_selected_tracks;
+    let playing_checked = pane.attach_playing_track;
+    let worklist_checked = pane.attach_worklist_summary;
+    let pane_entity = cx.entity();
+
+    MonoButton::icon_only("chat-plus-trigger", IconName::Plus, plus_aria)
+        .variant(MonoButtonVariant::Secondary)
+        .size(ControlSize::Default)
+        .build(&theme, cx)
+        .rounded(metrics::RADIUS_MD)
+        .track_focus(&pane.plus_focus)
+        .disabled(pane.busy_action)
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
+            let for_tracks = pane_entity.clone();
+            let for_playing = pane_entity.clone();
+            let for_worklist = pane_entity.clone();
+            let for_file = pane_entity.clone();
+            menu.min_w(PLUS_MENU_MIN_W)
+                .item(
+                    MonoPopupMenuItem::new("chat-plus-tracks", selected_label.clone(), theme)
+                        .icon(IconName::Music)
+                        .checked(tracks_checked)
+                        .disabled(count == 0)
+                        .on_click(move |_, window, cx| {
+                            for_tracks.update(cx, |pane, cx| pane.toggle_attach_tracks(window, cx));
+                        }),
+                )
+                .item(
+                    MonoPopupMenuItem::new("chat-plus-playing", playing_label.clone(), theme)
+                        .icon(IconName::Disc)
+                        .checked(playing_checked)
+                        .on_click(move |_, _, cx| {
+                            for_playing.update(cx, |pane, cx| pane.toggle_attach_playing(cx));
+                        }),
+                )
+                .item(
+                    MonoPopupMenuItem::new("chat-plus-worklist", worklist_label.clone(), theme)
+                        .icon(IconName::ListMusic)
+                        .checked(worklist_checked)
+                        .on_click(move |_, _, cx| {
+                            for_worklist.update(cx, |pane, cx| pane.toggle_attach_worklist(cx));
+                        }),
+                )
+                .separator()
+                .item(
+                    MonoPopupMenuItem::new("chat-plus-file", file_label.clone(), theme)
+                        .icon(IconName::Paperclip)
+                        .on_click(move |_, _, cx| {
+                            for_file.update(cx, |pane, cx| pane.pick_attachment_files(cx));
+                        }),
+                )
+        })
         .into_any_element()
 }
 
@@ -167,20 +331,39 @@ fn composer_editor(
     cx: &mut Context<ChatView>,
     anchor: Rc<Cell<Option<Bounds<Pixels>>>>,
 ) -> AnyElement {
+    let theme = pane.theme(cx);
     let placeholder = pane.t(cx, "agent.composer.placeholderGlobal");
-    let editor = MonoTextarea::unframed(&pane.composer).disabled(pane.busy_action);
+    let label = pane.t(cx, "agent.composer.label");
     if !pane.skill_popup_open() {
-        return editor
-            .accessibility_id("chat-composer-editor")
-            .aria_label(pane.t(cx, "agent.composer.label"))
-            .into_any_element();
+        pane.composer.update(cx, |input, cx| {
+            input.set_disabled(pane.busy_action, cx);
+            input.set_accessibility(
+                gpui_kit::base::input::InputAccessibility::new(None)
+                    .with_accessibility_id(Some("chat-composer-editor".into()))
+                    .with_label(Some(label.into()))
+                    .with_placeholder(Some(placeholder.into())),
+            );
+        });
+        return MonoTextarea::unframed(&pane.composer, &theme, cx).into_any_element();
     }
 
+    let entries = pane.filtered_slash_entries(cx);
     let skills = pane.filtered_skills();
-    let cursor = pane.skill_cursor.min(skills.len().saturating_sub(1));
+    let cursor = pane.skill_cursor.min(entries.len().saturating_sub(1));
     let active_option = Rc::new(Cell::new(None));
-    let picker = skill_popover(pane, &skills, window, cx, active_option.clone(), anchor);
-    let label = pane.t(cx, "agent.composer.label");
+    let picker = slash_command_popover(
+        pane,
+        &entries,
+        &skills,
+        window,
+        cx,
+        active_option.clone(),
+        anchor,
+    );
+    let active_desc = entries.get(cursor).map(|entry| match entry {
+        SlashEntry::Command { slash, .. } => (*slash).to_owned(),
+        SlashEntry::Skill(skill) => skill.name.clone(),
+    });
     let editor = pane.composer.update(cx, |input, cx| {
         input.set_disabled(pane.busy_action, cx);
         input.set_accessibility(
@@ -193,7 +376,7 @@ fn composer_editor(
             editor: input.render(window, cx).into_element(),
             picker,
             active_option,
-            description: skills.get(cursor).map(|skill| skill.name.clone()),
+            description: active_desc,
         }
         .into_any_element()
     });
@@ -211,7 +394,6 @@ fn composer_editor(
         .into_any_element()
 }
 
-// Prepaint the picker under the native editor so GPUI can report its active descendant.
 struct ComboboxEditor<E> {
     editor: E,
     picker: AnyElement,
@@ -264,7 +446,7 @@ impl<E: Element> Element for ComboboxEditor<E> {
         );
         #[cfg(any(test, feature = "test-support"))]
         super::test_support::record_slash_editor(
-            self.a11y_role().expect("composer role"),
+            self.a11y_role().unwrap_or(Role::EditableComboBox),
             |node| {
                 self.write_a11y_info(node);
                 self.write_active_descendant(node);
@@ -318,38 +500,209 @@ impl<E> ComboboxEditor<E> {
     }
 }
 
-fn composer_is_composing(
-    pane: &ChatView,
-    window: &mut gpui_kit::Window,
-    cx: &mut Context<ChatView>,
-) -> bool {
-    pane.composer.update(cx, |input, cx| {
-        input.marked_text_range(window, cx).is_some()
-    })
-}
-
-fn handle_skill_key(
+fn handle_slash_nav(
     pane: &mut ChatView,
-    key: &str,
-    window: &mut gpui_kit::Window,
+    delta: isize,
+    window: &mut Window,
     cx: &mut Context<ChatView>,
 ) {
     if !pane.composer.read(cx).focus_handle(cx).is_focused(window) {
         return;
     }
-    if composer_is_composing(pane, window, cx) {
+    if is_ime_composing(&pane.composer, cx) {
         return;
     }
     if !pane.skill_popup_open() || pane.busy_action {
         return;
     }
-    let skills = pane.filtered_skills();
-    match key {
-        "up" if !skills.is_empty() => pane.move_skill_cursor(-1, cx),
-        "down" if !skills.is_empty() => pane.move_skill_cursor(1, cx),
-        _ => return,
+    if !pane.filtered_slash_entries(cx).is_empty() {
+        pane.move_skill_cursor(delta, cx);
+        cx.stop_propagation();
     }
-    cx.stop_propagation();
+}
+
+fn slash_command_popover(
+    pane: &ChatView,
+    entries: &[SlashEntry],
+    skills_only: &[rv_core::SkillSummary],
+    window: &mut Window,
+    cx: &mut Context<ChatView>,
+    active_option: Rc<Cell<Option<accesskit::NodeId>>>,
+    anchor: Rc<Cell<Option<Bounds<Pixels>>>>,
+) -> AnyElement {
+    let theme = pane.theme(cx);
+    let width = pane.clamped_popover_width(300.0, 16.0, window, cx);
+    let cursor = pane.skill_cursor.min(entries.len().saturating_sub(1));
+    #[cfg(not(any(test, feature = "test-support")))]
+    let _ = (&active_option, skills_only);
+
+    let command_state = window.use_keyed_state("chat-slash-command-state", cx, |window, cx| {
+        CommandState::new(window, cx)
+    });
+
+    let pop = AnchoredPopover::new("chat-skill-popover", theme)
+        .backdrop(PopoverBackdrop::None)
+        .open(true)
+        .auto_focus(false)
+        .trap_tab(false)
+        .restore_focus_on_close(false)
+        .close_on_escape(false)
+        .close_on_outside_press(true)
+        .ignore_anchor_outside_press(true)
+        .on_close({
+            let view = cx.entity();
+            move |_, cx| {
+                view.update(cx, |pane, cx| pane.dismiss_skill_picker(cx));
+            }
+        })
+        .prefer_above(true)
+        .max_height(SLASH_PICKER_MAX_HEIGHT)
+        .scrollable(true)
+        .scroll_handle(pane.skill_scroll.clone())
+        .w(px(width))
+        .role(Role::ListBox)
+        .accessibility_label(pane.t(cx, "agent.composer.slashLabel"))
+        .resolve_anchor(move |fallback| anchor.get().unwrap_or(fallback));
+
+    let mut cmd_group = MonoCommandGroup::new().label(pane.t(cx, "agent.slash.groupCommands"));
+    let mut skill_group = MonoCommandGroup::new().label(pane.t(cx, "agent.slash.groupSkills"));
+    let mut cmd_actions: Vec<SlashCommandKind> = Vec::new();
+    let mut skill_actions: Vec<String> = Vec::new();
+    let mut active_path = None;
+
+    for (index, entry) in entries.iter().enumerate() {
+        let is_cursor = index == cursor;
+        match entry {
+            SlashEntry::Command {
+                kind,
+                slash,
+                description,
+            } => {
+                let id_suffix = match *kind {
+                    SlashCommandKind::Compact => "compact",
+                    SlashCommandKind::New => "new",
+                    SlashCommandKind::Undo => "undo",
+                    SlashCommandKind::Clear => "clear",
+                };
+                let item_label = if description.is_empty() {
+                    (*slash).to_owned()
+                } else {
+                    format!("{slash} — {description}")
+                };
+                if is_cursor {
+                    active_path =
+                        Some(gpui_kit::base::IndexPath::new(cmd_actions.len()).section(0));
+                }
+                cmd_actions.push(*kind);
+                cmd_group = cmd_group.item(MonoCommandItem::new(
+                    format!("chat-slash-cmd-{id_suffix}"),
+                    item_label,
+                ));
+            }
+            SlashEntry::Skill(skill) => {
+                let item_label = if skill.description.is_empty() {
+                    skill.name.clone()
+                } else {
+                    format!("{} — {}", skill.name, skill.description)
+                };
+                let display_name = format!("/{}", skill.name);
+                let display_desc = skill.description.clone();
+                let key = crate::skill_key(skill);
+                if is_cursor {
+                    let skill_section = usize::from(!cmd_actions.is_empty());
+                    active_path = Some(
+                        gpui_kit::base::IndexPath::new(skill_actions.len()).section(skill_section),
+                    );
+                }
+                skill_actions.push(skill.name.clone());
+                skill_group = skill_group.item(
+                    MonoCommandItem::new(format!("chat-skill-item-{key}"), item_label).child(
+                        move |_, cx| {
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex_row_dir(cx)
+                                .items_center()
+                                .gap(metrics::SPACE_6)
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(metrics::FONT_SIZE_SM)
+                                        .text_color(theme.fg)
+                                        .child(display_name.clone()),
+                                )
+                                .when(!display_desc.is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .text_size(metrics::FONT_SIZE_XS)
+                                            .text_color(theme.fg_3)
+                                            .child(display_desc.clone()),
+                                    )
+                                })
+                        },
+                    ),
+                );
+            }
+        }
+    }
+
+    let has_cmd = !cmd_actions.is_empty();
+    let has_skill = !skill_actions.is_empty();
+    let cmd_count = cmd_actions.len();
+    let skill_section = usize::from(has_cmd);
+    let confirm_entity = cx.entity();
+    let mut command = MonoCommand::new(&command_state)
+        .searchable(false)
+        .filterable(false)
+        .bordered(false)
+        .list_box(false)
+        .controlled_selected(active_path)
+        .on_confirm(move |ix, window, cx| {
+            let chosen_cmd = if has_cmd && ix.section == 0 {
+                cmd_actions.get(ix.row).copied()
+            } else {
+                None
+            };
+            let chosen_skill = if has_skill && ix.section == skill_section {
+                skill_actions.get(ix.row).cloned()
+            } else {
+                None
+            };
+            confirm_entity.update(cx, |pane, cx| {
+                if let Some(kind) = chosen_cmd {
+                    pane.execute_slash_command(kind, cx);
+                } else if let Some(skill_name) = chosen_skill {
+                    pane.pick_skill(skill_name, cx);
+                }
+                pane.composer
+                    .update(cx, |input, cx| input.focus(window, cx));
+            });
+        });
+    if has_cmd {
+        command = command.group(cmd_group);
+    }
+    if has_skill {
+        command = command.group(skill_group);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        let skill_cursor = cursor.saturating_sub(cmd_count);
+        active_option.set(super::test_support::record_slash_list(
+            skills_only,
+            skill_cursor,
+        ));
+    }
+    #[cfg(not(any(test, feature = "test-support")))]
+    let _ = cmd_count;
+
+    pop.child(command).into_any_element()
 }
 
 fn queued_list(pane: &ChatView, cx: &mut Context<ChatView>) -> AnyElement {
@@ -363,7 +716,7 @@ fn queued_list(pane: &ChatView, cx: &mut Context<ChatView>) -> AnyElement {
         .rounded(metrics::RADIUS_LG)
         .flex()
         .flex_col()
-        .gap_1()
+        .gap(metrics::SPACE_4)
         .p(metrics::SPACE_6)
         .aria_label(SharedString::from(pane.t(cx, "agent.composer.queueLabel")));
     for item in pane.conversation.queued.clone() {
@@ -378,26 +731,22 @@ fn queued_list(pane: &ChatView, cx: &mut Context<ChatView>) -> AnyElement {
              on_click: fn(&mut ChatView, u64, &mut Context<ChatView>)| {
                 MonoButton::icon_only(format!("{prefix}-{id}"), icon, pane.t(cx, label_key))
                     .variant(MonoButtonVariant::Subtle)
-                    .size(MonoButtonSize::Xs)
-                    .build_base(&theme)
+                    .size(ControlSize::Compact)
+                    .build(&theme, cx)
                     .disabled(disabled)
-                    .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation()
-                    })
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |pane, _, _, cx| on_click(pane, id, cx)))
             };
         list = list.child(
-            div()
+            SurfaceCard::stage(theme)
                 .id(SharedString::from(format!("chat-queued-{id}")))
-                .test_support()
                 .role(Role::ListItem)
                 .flex_row_dir(cx)
                 .items_center()
-                .gap_2()
-                .px_2()
+                .gap(metrics::SPACE_8)
+                .px(metrics::SPACE_8)
                 .h(metrics::CONTROL_H_MD)
                 .rounded(metrics::RADIUS_SM)
-                .bg(theme.bg)
                 .child(
                     div()
                         .flex_shrink_0()
@@ -445,458 +794,6 @@ fn queued_list(pane: &ChatView, cx: &mut Context<ChatView>) -> AnyElement {
     list.into_any_element()
 }
 
-fn attachment_row(pane: &ChatView, cx: &mut Context<ChatView>) -> AnyElement {
-    let theme = pane.theme(cx);
-    let mut row = div().flex_row_dir(cx).flex_wrap().gap_1();
-    let mut any = false;
-    for skill in pane.chat.attached_skills.clone() {
-        any = true;
-        let remove_name = skill.clone();
-        let label = pane.t_args(cx, "agent.composer.skill", &[("name", skill.as_str())]);
-        let remove_aria = pane.t_args(
-            cx,
-            "agent.composer.skillRemove",
-            &[("name", remove_name.as_str())],
-        );
-        row = row.child(
-            MonoTagChip::new(format!("chat-skill-pill-{skill}"), label, theme)
-                .rounded_full(true)
-                .on_close(
-                    format!("chat-skill-remove-{skill}"),
-                    remove_aria,
-                    cx.listener(move |pane, _, _, cx| pane.remove_skill(&remove_name, cx)),
-                ),
-        );
-    }
-    if pane.attach_selected_tracks {
-        let count = pane.selected_track_count(cx);
-        if count > 0 {
-            any = true;
-            let label = if count == 1 {
-                pane.t(cx, "agent.composer.selectionCountOne")
-            } else {
-                pane.t_args(
-                    cx,
-                    "agent.composer.selectionCount",
-                    &[("count", &count.to_string())],
-                )
-            };
-            row = row.child(
-                MonoTagChip::new("chat-tracks-chip", label, theme)
-                    .rounded_full(true)
-                    .on_close(
-                        "chat-tracks-chip-remove",
-                        pane.t(cx, "agent.menu.deleteCancel"),
-                        cx.listener(|pane, _, _, cx| pane.clear_track_attachment(cx)),
-                    ),
-            );
-        }
-    }
-    if any {
-        row.into_any_element()
-    } else {
-        div().into_any_element()
-    }
-}
-
-#[derive(Default)]
-struct PlusMenuToggleState {
-    suppress_next_open: bool,
-    was_open: bool,
-    session: u64,
-}
-
-fn plus_menu(
-    pane: &ChatView,
-    window: &mut gpui_kit::Window,
-    cx: &mut Context<ChatView>,
-) -> AnyElement {
-    let theme = pane.theme(cx);
-    let is_open = pane.plus_open;
-    let toggle_state = window.use_keyed_state("chat-plus-menu-toggle", cx, |_, _| {
-        PlusMenuToggleState::default()
-    });
-    let session = toggle_state.update(cx, |s, _| {
-        if is_open && !s.was_open {
-            s.session = s.session.wrapping_add(1);
-        }
-        s.was_open = is_open;
-        s.session
-    });
-    let mouse_state = toggle_state.clone();
-    let click_state = toggle_state;
-
-    let trigger = MonoButton::icon_only(
-        "chat-plus-trigger",
-        IconName::Plus,
-        pane.t(cx, "agent.composer.plusAria"),
-    )
-    .variant(MonoButtonVariant::Subtle)
-    .build_base(&theme)
-    .track_focus(&pane.plus_focus)
-    .disabled(pane.busy_action)
-    .aria_expanded(is_open)
-    .on_mouse_down(gpui_kit::MouseButton::Left, move |_, _, cx| {
-        mouse_state.update(cx, |s, _| {
-            s.suppress_next_open = is_open;
-        });
-        cx.stop_propagation()
-    })
-    .on_click(cx.listener(move |pane, event: &ClickEvent, window, cx| {
-        let suppressed = click_state.update(cx, |s, _| std::mem::take(&mut s.suppress_next_open));
-        if !matches!(event, ClickEvent::Keyboard(_)) && suppressed {
-            if pane.plus_open {
-                pane.dismiss_popovers(window, cx);
-            }
-            return;
-        }
-        pane.toggle_plus(window, cx);
-    }));
-
-    let width = if is_open {
-        pane.clamped_popover_width(230.0, 24.0, window, cx)
-    } else {
-        230.0
-    };
-    let view = cx.entity();
-    let mut popover = AnchoredPopover::popup_menu("chat-plus-menu", trigger, theme)
-        .open(is_open)
-        .prefer_above(true)
-        .max_height(PLUS_MENU_MAX_HEIGHT)
-        .w(px(width))
-        .on_close(move |_, cx| {
-            view.update(cx, |pane, cx| pane.close_popovers_without_focus(cx));
-        });
-
-    if is_open {
-        popover = popover.child(plus_menu_body(pane, session, width, &theme, cx));
-    }
-
-    popover.into_any_element()
-}
-
-fn plus_menu_body(
-    pane: &ChatView,
-    session: u64,
-    width: f32,
-    theme: &rv_ui_kit::theme::MonoTheme,
-    cx: &mut Context<ChatView>,
-) -> AnyElement {
-    let count = pane.selected_track_count(cx);
-    let mcp = pane.connected_mcp_count();
-    let manage = format!("{}…", pane.t(cx, "skills.section"));
-    let skill_count = pane.enabled_skills_count();
-    let skill_badge_theme = *theme;
-    let mcp_dot_theme = *theme;
-    let view_dismiss = cx.entity();
-
-    let mut menu = MonoMenu::new("chat-plus-menu-body", *theme)
-        .session(session)
-        .w(px(width))
-        .max_h(PLUS_MENU_MAX_HEIGHT)
-        .accessibility_label(pane.t(cx, "agent.composer.plusAria"))
-        .on_dismiss(move |_, cx| {
-            view_dismiss.update(cx, |pane, cx| pane.close_popovers_without_focus(cx));
-        })
-        .item(
-            MonoPopupMenuItem::new(
-                "chat-plus-tracks",
-                format!("{} ({count})", pane.t(cx, "library.transcode.addSelected")),
-                *theme,
-            )
-            .icon(IconName::Plus)
-            .checked(pane.attach_selected_tracks)
-            .disabled(count == 0)
-            .on_click(cx.listener(|pane, _, window, cx| pane.toggle_attach_tracks(window, cx))),
-        )
-        .separator()
-        .item(
-            MonoPopupMenuItem::new(
-                "chat-plus-skill",
-                pane.t(cx, "agent.composer.attachSkill"),
-                *theme,
-            )
-            .icon(IconName::Sparkles)
-            .disabled(skill_count == 0)
-            .trailing(move |_, cx| {
-                let badge = StatusBadge::new(
-                    "chat-plus-skill-count",
-                    skill_count.to_string(),
-                    BadgeVariant::Neutral,
-                    skill_badge_theme,
-                );
-                div()
-                    .flex_row_dir(cx)
-                    .items_center()
-                    .gap_2()
-                    .child(badge)
-                    .child(
-                        Icon::new(disclosure_chevron(false, cx))
-                            .size(metrics::ICON_SIZE_SM)
-                            .text_color(skill_badge_theme.fg_3),
-                    )
-                    .into_any_element()
-            })
-            .on_click(cx.listener(|pane, _, window, cx| pane.open_skill_picker(window, cx))),
-        )
-        .item(
-            MonoPopupMenuItem::new("chat-plus-manage-skills", manage, *theme)
-                .icon(IconName::SlidersHorizontal)
-                .on_click(cx.listener(|pane, _, window, cx| {
-                    pane.dismiss_popovers(window, cx);
-                    pane.open_settings_tab("skills", cx);
-                })),
-        )
-        .item(
-            MonoPopupMenuItem::new(
-                "chat-plus-mcp",
-                pane.t_args(
-                    cx,
-                    "agent.composer.mcpStatus",
-                    &[("count", &mcp.to_string())],
-                ),
-                *theme,
-            )
-            .icon(IconName::Plug)
-            .trailing(move |_, cx| {
-                let dot = div()
-                    .size(metrics::ICON_SIZE_3XS)
-                    .rounded_full()
-                    .bg(if mcp > 0 {
-                        mcp_dot_theme.ok
-                    } else {
-                        mcp_dot_theme.fg_3
-                    });
-                div()
-                    .flex_row_dir(cx)
-                    .items_center()
-                    .gap_2()
-                    .child(dot)
-                    .child(
-                        Icon::new(disclosure_chevron(false, cx))
-                            .size(metrics::ICON_SIZE_SM)
-                            .text_color(mcp_dot_theme.fg_3),
-                    )
-                    .into_any_element()
-            })
-            .on_click(cx.listener(|pane, _, window, cx| {
-                pane.dismiss_popovers(window, cx);
-                pane.open_settings_tab("mcp", cx);
-            })),
-        );
-    if pane.chat.conversation_id.is_some() {
-        menu = menu.separator().item(
-            MonoPopupMenuItem::new(
-                "chat-plus-compact",
-                pane.t(cx, "agent.compaction.action"),
-                *theme,
-            )
-            .icon(IconName::Minimize2)
-            .disabled(pane.is_streaming() || pane.busy_action)
-            .on_click(cx.listener(|pane, _, window, cx| {
-                pane.dismiss_popovers(window, cx);
-                pane.compact_active(cx);
-            })),
-        );
-    }
-    menu.into_any_element()
-}
-
-fn skill_popover(
-    pane: &ChatView,
-    skills: &[rv_core::SkillSummary],
-    window: &gpui_kit::Window,
-    cx: &mut Context<ChatView>,
-    active_option: Rc<Cell<Option<accesskit::NodeId>>>,
-    anchor: Rc<Cell<Option<Bounds<Pixels>>>>,
-) -> AnyElement {
-    let theme = pane.theme(cx);
-    let width = pane.clamped_popover_width(280.0, 16.0, window, cx);
-    let cursor = pane.skill_cursor.min(skills.len().saturating_sub(1));
-    #[cfg(not(any(test, feature = "test-support")))]
-    let _ = &active_option;
-    let pop = AnchoredPopover::new("chat-skill-popover", theme)
-        .open(true)
-        .auto_focus(false)
-        .trap_tab(false)
-        .restore_focus_on_close(false)
-        .close_on_escape(false)
-        .close_on_outside_press(true)
-        .ignore_anchor_outside_press(true)
-        .on_close({
-            let view = cx.entity();
-            move |_, cx| {
-                view.update(cx, |pane, cx| pane.dismiss_skill_picker(cx));
-            }
-        })
-        .prefer_above(true)
-        .max_height(SKILL_PICKER_MAX_HEIGHT)
-        .scrollable(false)
-        .w(px(width))
-        .role(Role::ListBox)
-        .accessibility_label(pane.t(cx, "agent.composer.slashLabel"))
-        .resolve_anchor(move |fallback| anchor.get().unwrap_or(fallback));
-    let mut list = div()
-        .id("chat-skill-list")
-        .w_full()
-        .min_w_0()
-        .min_h(px(0.))
-        .flex_shrink_1()
-        .overflow_y_scroll()
-        .track_scroll(&pane.skill_scroll)
-        .flex()
-        .flex_col()
-        .gap(metrics::SPACE_2);
-    if pane.skills.is_empty() && !pane.catalog_loaded {
-        list = list.child(
-            div()
-                .px_2()
-                .py_1()
-                .text_size(metrics::FONT_SIZE_SM)
-                .child(pane.t(cx, "agent.composer.slashLoading")),
-        );
-    } else if skills.is_empty() {
-        list = list.child(
-            div()
-                .px_2()
-                .py_1()
-                .text_size(metrics::FONT_SIZE_SM)
-                .text_color(theme.fg_3)
-                .child(pane.t(cx, "agent.composer.slashEmpty")),
-        );
-    } else {
-        for (index, skill) in skills.iter().enumerate() {
-            let name = skill.name.clone();
-            let description = skill.description.clone();
-            let label = if description.is_empty() {
-                name.clone()
-            } else {
-                format!("{name} — {description}")
-            };
-            list = list.child(
-                MonoMenuRow::new(
-                    format!("chat-skill-item-{}", super::skill_key(skill)),
-                    name.clone(),
-                    theme,
-                )
-                .aria_label(label)
-                .h(metrics::CONTROL_H_MD)
-                .icon(IconName::Sparkles)
-                .trailing(
-                    div()
-                        .min_w_0()
-                        .max_w(px(width * 0.48))
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .text_size(metrics::FONT_SIZE_XS)
-                        .text_color(theme.fg_3)
-                        .child(description),
-                )
-                .role(Role::ListBoxOption)
-                .selected(index == cursor)
-                .aria_active_descendant(index == cursor)
-                .tab_stop(false)
-                .on_click(cx.listener(move |pane, _, window, cx| {
-                    pane.pick_skill(name.clone(), cx);
-                    pane.composer
-                        .update(cx, |input, cx| input.focus(window, cx));
-                })),
-            );
-        }
-    }
-    let mut footer = div()
-        .w_full()
-        .min_w_0()
-        .flex_shrink_0()
-        .flex()
-        .flex_col()
-        .gap(metrics::SPACE_2);
-    if let Some(skill) = skills
-        .get(cursor)
-        .filter(|skill| !skill.description.trim().is_empty())
-    {
-        footer = footer.child(
-            div()
-                .w_full()
-                .min_w_0()
-                .flex_shrink_0()
-                .border_t(px(1.))
-                .border_color(theme.border)
-                .px(metrics::SPACE_8)
-                .py(metrics::SPACE_6)
-                .text_size(metrics::FONT_SIZE_XS)
-                .line_height(metrics::LINE_HEIGHT_XS)
-                .text_color(theme.fg_3)
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .child(skill.description.clone()),
-        );
-    }
-    footer = footer.child(mono_menu_separator(&theme)).child(
-        MonoMenuRow::new(
-            "chat-open-skills-settings",
-            format!("{}…", pane.t(cx, "skills.section")),
-            theme,
-        )
-        .icon(IconName::SlidersHorizontal)
-        .tab_stop(false)
-        .on_click(cx.listener(|pane, _, _, cx| pane.open_settings_tab("skills", cx))),
-    );
-    let pop = pop.child(list).child(footer);
-    // Headless snapshots omit synthetic properties; exercise the same annotation with fixture IDs.
-    #[cfg(any(test, feature = "test-support"))]
-    active_option.set(super::test_support::record_slash_list(skills, cursor));
-    pop.into_any_element()
-}
-
-fn send_or_stop(pane: &ChatView, streaming: bool, cx: &mut Context<ChatView>) -> AnyElement {
-    if streaming {
-        let mut actions = div().flex_row_dir(cx).items_center().gap_1();
-        if !pane.chat.draft.trim().is_empty() {
-            actions = actions.child(round_send(pane, pane.can_send(), cx));
-        }
-        actions.child(round_stop(pane, cx)).into_any_element()
-    } else {
-        round_send(pane, pane.can_send(), cx)
-    }
-}
-
-fn round_send(pane: &ChatView, enabled: bool, cx: &mut Context<ChatView>) -> AnyElement {
-    let theme = pane.theme(cx);
-    MonoButton::icon_only(
-        "chat-send-btn",
-        IconName::ArrowUp,
-        pane.t(cx, "agent.composer.send"),
-    )
-    .variant(MonoButtonVariant::Accent)
-    .icon_size(metrics::ICON_SIZE_MD.to_pixels(metrics::app_rem_size(cx)))
-    .build_base(&theme)
-    .disabled(!enabled)
-    .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
-        cx.stop_propagation()
-    })
-    .on_click(cx.listener(|pane, _, _, cx| pane.submit_composer(cx)))
-    .into_any_element()
-}
-
-fn round_stop(pane: &ChatView, cx: &mut Context<ChatView>) -> AnyElement {
-    let theme = pane.theme(cx);
-    let label = pane.t(cx, "agent.composer.stop");
-    MonoButton::icon_only("chat-stop-btn", IconName::Square, label)
-        .variant(MonoButtonVariant::Primary)
-        .icon_size(metrics::ICON_SIZE_SM.to_pixels(metrics::app_rem_size(cx)))
-        .build_base(&theme)
-        .disabled(!pane.can_stop())
-        .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
-            cx.stop_propagation()
-        })
-        .on_click(cx.listener(|pane, _, _, cx| pane.stop_run(cx)))
-        .into_any_element()
-}
-
-/// Re-export so focus/blur handlers stay next to the composer events.
 pub(crate) fn is_submit(event: &InputEvent) -> bool {
     matches!(event, InputEvent::PressEnter { shift: false, .. })
 }

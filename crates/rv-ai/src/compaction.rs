@@ -20,13 +20,13 @@ use std::sync::Arc;
 
 use rig::completion::message::{AssistantContent, Message, ToolResultContent, UserContent};
 use rig::message::ToolResult;
-use rv_core::{ProviderKind, ProviderSummary};
+use rv_core::{OpenaiApiMode, ProviderKind, ProviderSummary};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::adapter::build_agent;
+use crate::adapter::{build_agent_with_client, effective_openai_mode};
 use crate::error::{ServiceError, ServiceResult};
 use crate::persistence::{
     ChatPersistence, StoredMessage, estimate_json_object_tokens, estimate_json_tokens,
@@ -124,26 +124,27 @@ fn ts_checkpoint_key_matches_the_pinned_adapter_and_model() {
         id: 1,
         kind: ProviderKind::Anthropic,
         name: "Fixture".into(),
-        base_url: String::new(),
-        default_model: "model-a".into(),
-        visible_models: vec![],
+        api_url: None,
+        models_url: None,
+        openai_api_mode: OpenaiApiMode::Responses,
+        models: vec![],
         options: Default::default(),
         enabled: true,
-        is_default: false,
         has_api_key: false,
         created_at: None,
     };
-    for (kind, api, native) in [
-        (ProviderKind::Anthropic, "chat-completions", true),
-        (ProviderKind::Openai, "responses", true),
-        (ProviderKind::OpenaiCompatible, "responses", true),
-        (ProviderKind::Openai, "chat-completions", false),
-        (ProviderKind::OpenaiCompatible, "chat-completions", false),
-        (ProviderKind::Gemini, "chat-completions", false),
-        (ProviderKind::Ollama, "chat-completions", false),
+    for (kind, mode, native) in [
+        (
+            ProviderKind::Anthropic,
+            OpenaiApiMode::ChatCompletions,
+            true,
+        ),
+        (ProviderKind::Openai, OpenaiApiMode::Responses, true),
+        (ProviderKind::Openai, OpenaiApiMode::ChatCompletions, false),
+        (ProviderKind::Google, OpenaiApiMode::ChatCompletions, false),
     ] {
         provider.kind = kind;
-        provider.options.insert("api".to_owned(), json!(api));
+        provider.openai_api_mode = mode;
         assert_eq!(
             TsCheckpoint::strategy_key(&provider, "model-a", 400),
             if native {
@@ -151,7 +152,7 @@ fn ts_checkpoint_key_matches_the_pinned_adapter_and_model() {
             } else {
                 "reelvox:compaction:v2-cjk:maxTokens=400"
             },
-            "{kind:?}/{api}"
+            "{kind:?}/{mode:?}"
         );
         assert_eq!(
             TsCheckpoint::strategy_key(&provider, "model-a", 400)
@@ -178,10 +179,8 @@ impl TsCheckpoint {
     pub(crate) fn strategy_key(provider: &ProviderSummary, model: &str, budget: i64) -> String {
         // TanStack 1.1.0 appends the model when the adapter implements compact().
         let native = provider.kind == ProviderKind::Anthropic
-            || (matches!(
-                provider.kind,
-                ProviderKind::Openai | ProviderKind::OpenaiCompatible
-            ) && provider.options.get("api").and_then(Value::as_str) == Some("responses"));
+            || (provider.kind == ProviderKind::Openai
+                && effective_openai_mode(provider) == OpenaiApiMode::Responses);
         if native {
             format!("reelvox:compaction:v2-cjk:{model}:maxTokens={budget}")
         } else {
@@ -633,6 +632,7 @@ pub(crate) struct Summarizer {
     pub provider: ProviderSummary,
     pub api_key: String,
     pub model: String,
+    pub http_client: Option<reqwest::Client>,
 }
 
 pub(crate) async fn compact_stored(
@@ -1817,7 +1817,7 @@ fn summary_message_with_body(body: String) -> StoredMessage {
 }
 
 async fn summarize_text(source: &str, summarizer: &Summarizer) -> ServiceResult<String> {
-    let agent = build_agent(
+    let agent = build_agent_with_client(
         &summarizer.provider,
         &summarizer.api_key,
         &summarizer.model,
@@ -1825,6 +1825,7 @@ async fn summarize_text(source: &str, summarizer: &Summarizer) -> ServiceResult<
         "Summarize the conversation faithfully and briefly. Preserve user intent, chosen conventions, track IDs in scope, and any edit batchId numbers.",
         Vec::new(),
         None,
+        summarizer.http_client.clone(),
     )?;
     let summary = agent
         .prompt(format!("Summarize the earlier turns:\n{source}"))

@@ -1,4 +1,4 @@
-//! Background operations and guarded UI completion.
+//! Background RPC operations for the 4-level Providers settings page.
 
 use super::*;
 use crate::settings::blocking_rpc;
@@ -31,6 +31,20 @@ pub(in crate::settings) fn reload(view: &mut ProvidersPage, cx: &mut Context<Pro
     );
 }
 
+pub(in crate::settings) fn validate_add_url(
+    view: &mut ProvidersPage,
+    cx: &mut Context<ProvidersPage>,
+) {
+    let locale = view.host.services().locale(cx);
+    let url = input_text(&view.providers.add_url, cx);
+    view.providers.add_errors[1] = validate_base_url_input(
+        view.providers.kind,
+        &url,
+        view.providers.allow_insecure,
+        |key| rv_i18n::t(locale, key).to_owned(),
+    );
+}
+
 pub(in crate::settings) fn update_provider(
     view: &mut ProvidersPage,
     input: UpdateProviderInput,
@@ -40,18 +54,13 @@ pub(in crate::settings) fn update_provider(
         return;
     }
     let app = view.host.services().app(cx);
-    run_action(view, move || app.providers_update(input), cx);
-}
-
-pub(in crate::settings) fn run_action<T: Send + 'static>(
-    view: &mut ProvidersPage,
-    work: impl FnOnce() -> Result<T, RpcErrorPayload> + Send + 'static,
-    cx: &mut Context<ProvidersPage>,
-) {
-    if view.providers.busy() {
-        return;
-    }
-    run_blocking_mutation(view, cx, None, work, |_, _| {});
+    run_blocking_mutation(
+        view,
+        cx,
+        None,
+        move || app.providers_update(input),
+        |_, _| {},
+    );
 }
 
 fn run_blocking_mutation<T: Send + 'static>(
@@ -143,36 +152,29 @@ pub(in crate::settings) fn save_provider(
     let locale = state.services().locale(cx);
     let text = move |key: &str| rv_i18n::t(locale, key).to_owned();
     let name = input_text(&view.providers.add_name, cx).trim().to_owned();
-    let model = input_text(&view.providers.add_model, cx).trim().to_owned();
     let url = input_text(&view.providers.add_url, cx);
     let key = input_text(&view.providers.add_key, cx);
     view.providers.error = None;
     view.providers.add_errors[0] = name
         .is_empty()
         .then(|| text("providers.form.name.required"));
-    view.providers.add_errors[2] = model
-        .is_empty()
-        .then(|| text("providers.form.model.required"));
     validate_add_url(view, cx);
     if view.providers.add_errors.iter().any(Option::is_some) {
         cx.notify();
         return;
     }
-    let options = with_options(
-        &BTreeMap::new(),
-        view.providers.kind,
-        view.providers.dialect,
-        view.providers.allow_insecure,
-    );
+    let options = with_options(&BTreeMap::new(), view.providers.allow_insecure);
+    let openai_api_mode =
+        (view.providers.kind == ProviderKind::Openai).then_some(view.providers.add_openai_mode);
     let input = CreateProviderInput {
         kind: view.providers.kind,
         name,
-        base_url: (!url.trim().is_empty()).then(|| url.trim().to_owned()),
-        default_model: model.clone(),
-        visible_models: Some(vec![model]),
+        api_url: (!url.trim().is_empty()).then(|| url.trim().to_owned()),
+        models_url: None,
+        openai_api_mode,
+        models: None,
         options: Some(options),
         enabled: Some(true),
-        is_default: Some(view.providers.make_default),
         api_key: (!key.trim().is_empty()).then(|| key.trim().to_owned()),
     };
     let app = view.host.services().app(cx);
@@ -183,58 +185,61 @@ pub(in crate::settings) fn save_provider(
         Some("providers.saved"),
         move || app.providers_create(input),
         |view, created, window, cx| {
-            clear_inputs([&view.providers.add_key, &view.providers.key], window, cx);
+            clear_masked_inputs([&view.providers.add_key, &view.providers.key], window, cx);
             view.providers.adding = false;
             view.providers.reset_view();
+            view.providers.detail_tab = ProviderDetailTab::Overview;
             view.providers.selected = Some(created.id);
+            seed_overview_fields(&mut view.providers, &created, window, cx);
+            view.providers.placeholders_for = None;
             view.navigation.focus.focus(window, cx);
         },
     );
 }
 
-pub(in crate::settings) fn save_edit(
+pub(in crate::settings) fn save_overview(
     view: &mut ProvidersPage,
     state: &PluginHost,
     id: i64,
     kind: ProviderKind,
     cx: &mut Context<ProvidersPage>,
 ) {
-    if !view.providers.editing || view.providers.selected != Some(id) || view.providers.busy() {
+    if view.providers.selected != Some(id) || view.providers.busy() {
         return;
     }
     let locale = state.services().locale(cx);
     let text = move |key: &str| rv_i18n::t(locale, key).to_owned();
     let name = input_text(&view.providers.edit_name, cx).trim().to_owned();
-    let url = input_text(&view.providers.edit_url, cx);
-    let model = input_text(&view.providers.edit_model, cx).trim().to_owned();
+    let api_url_raw = input_text(&view.providers.edit_api_url, cx);
+    let models_url_raw = input_text(&view.providers.edit_models_url, cx);
     if name.is_empty() {
         view.providers.error = Some(text("providers.form.name.required"));
         cx.notify();
         return;
     }
-    if model.is_empty() {
-        view.providers.error = Some(text("providers.form.model.required"));
-        cx.notify();
-        return;
-    }
-    if let Some(error) = validate_base_url_input(kind, &url, view.providers.allow_insecure, text) {
+    if let Some(error) =
+        validate_base_url_input(kind, &api_url_raw, view.providers.allow_insecure, text)
+    {
         view.providers.error = Some(error);
         cx.notify();
         return;
     }
-    let mut visible = view.providers.edit_visible.clone();
-    if !visible.iter().any(|item| item == &model) {
-        visible.insert(0, model.clone());
+    if let Some(error) =
+        validate_base_url_input(kind, &models_url_raw, view.providers.allow_insecure, text)
+    {
+        view.providers.error = Some(error);
+        cx.notify();
+        return;
     }
     let base = provider_by_id(&view.providers.items, id)
         .map(|item| item.options.clone())
         .unwrap_or_default();
-    let options = with_options(
-        &base,
-        kind,
-        view.providers.dialect,
-        view.providers.allow_insecure,
-    );
+    let options = with_options(&base, view.providers.allow_insecure);
+    let api_url_patch =
+        Some((!api_url_raw.trim().is_empty()).then(|| api_url_raw.trim().to_owned()));
+    let models_url_patch =
+        Some((!models_url_raw.trim().is_empty()).then(|| models_url_raw.trim().to_owned()));
+    let openai_api_mode = (kind == ProviderKind::Openai).then_some(view.providers.edit_openai_mode);
     let app = view.host.services().app(cx);
     run_blocking_mutation(
         view,
@@ -244,15 +249,14 @@ pub(in crate::settings) fn save_edit(
             app.providers_update(UpdateProviderInput {
                 id,
                 name: Some(name),
-                base_url: Some(url.trim().to_owned()),
-                default_model: Some(model),
-                visible_models: Some(visible),
+                api_url: api_url_patch,
+                models_url: models_url_patch,
+                openai_api_mode,
                 options: Some(options),
                 enabled: None,
             })
         },
         |view, _| {
-            view.providers.editing = false;
             view.providers.error = None;
         },
     );
@@ -328,7 +332,6 @@ pub(in crate::settings) fn delete_provider(
         |view, _, window, cx| {
             view.providers.selected = None;
             view.providers.reset_view();
-            view.providers.editing = false;
             set_input_text(&view.providers.key, "", window, cx);
             view.navigation.focus.focus(window, cx);
         },
@@ -380,7 +383,7 @@ pub(in crate::settings) fn test_connection(
     cx.notify();
 }
 
-pub(in crate::settings) fn fetch_models(
+pub(in crate::settings) fn auto_fetch_models(
     view: &mut ProvidersPage,
     id: i64,
     cx: &mut Context<ProvidersPage>,
@@ -393,17 +396,18 @@ pub(in crate::settings) fn fetch_models(
         .probes
         .insert(id, (generation, ProviderProbe::FetchModels));
     view.providers.error = None;
-    if matches!(view.providers.test_message, Some(Err(_))) {
-        view.providers.test_message = None;
-    }
     view.providers.fetched_empty = false;
     let app = view.host.services().app(cx);
     spawn_task(
         &view.host,
         cx,
-        async move { app.providers_list_models(&IdParams { id }).await },
+        async move { app.fetch_provider_models(id).await },
         move |view, result, cx| {
             let current = view.providers.finish_probe(id, generation);
+            if result.is_ok() {
+                view.host.services().bump_ai_catalog(cx);
+                reload(view, cx);
+            }
             if !current {
                 cx.notify();
                 return;
@@ -411,7 +415,6 @@ pub(in crate::settings) fn fetch_models(
             match result {
                 Ok(models) => {
                     view.providers.fetched_empty = models.is_empty();
-                    view.providers.discovered = models;
                     view.providers.error = None;
                 }
                 Err(error) => {
@@ -423,4 +426,147 @@ pub(in crate::settings) fn fetch_models(
         },
     );
     cx.notify();
+}
+
+pub(in crate::settings) fn save_manual_model(
+    view: &mut ProvidersPage,
+    window: &mut Window,
+    cx: &mut Context<ProvidersPage>,
+) {
+    let Some(provider_id) = view.providers.selected else {
+        return;
+    };
+    if !view.providers.manual_modal_open || view.providers.busy() {
+        return;
+    }
+    let model_id = input_text(&view.providers.manual_model_id, cx)
+        .trim()
+        .to_owned();
+    if model_id.is_empty() {
+        view.providers.manual_error = Some(view.host.t("providers.models.modelIdRequired", cx));
+        cx.notify();
+        return;
+    }
+    let original_id = view.providers.manual_original_id.clone();
+    let duplicate = provider_by_id(&view.providers.items, provider_id).is_some_and(|provider| {
+        provider.models.iter().any(|existing| {
+            existing.id == model_id && original_id.as_deref() != Some(existing.id.as_str())
+        })
+    });
+    if duplicate {
+        view.providers.manual_error = Some(view.host.t("providers.models.modelIdConflict", cx));
+        cx.notify();
+        return;
+    }
+    let display_raw = input_text(&view.providers.manual_display_name, cx)
+        .trim()
+        .to_owned();
+    let original_for_apply = original_id.clone();
+    let input = UpsertProviderModelInput {
+        provider_id,
+        original_model_id: original_id,
+        id: model_id,
+        display_name: (!display_raw.is_empty()).then_some(display_raw),
+        supported_reasoning_efforts: view.providers.manual_efforts.clone(),
+        enabled: view.providers.manual_enabled,
+    };
+    let app = view.host.services().app(cx);
+    let state = view.host.clone();
+    let generation = view.providers.generation;
+    view.providers.saving = true;
+    crate::settings::blocking_rpc_in(
+        &view.host,
+        window,
+        cx,
+        move || app.upsert_provider_model_blocking(input),
+        move |view, result, window, cx| {
+            view.providers.saving = false;
+            if let Ok(saved) = &result {
+                if let Some(provider) = view
+                    .providers
+                    .items
+                    .iter_mut()
+                    .find(|item| item.id == provider_id)
+                {
+                    let match_id = original_for_apply.as_deref().unwrap_or(saved.id.as_str());
+                    if let Some(slot) = provider.models.iter_mut().find(|m| m.id == match_id) {
+                        *slot = saved.clone();
+                    } else {
+                        provider.models.push(saved.clone());
+                    }
+                }
+                state.services().bump_ai_catalog(cx);
+                reload(view, cx);
+            }
+            if view.providers.generation != generation {
+                cx.notify();
+                return;
+            }
+            match result {
+                Ok(_) => {
+                    close_manual_model_modal(view, window, cx);
+                }
+                Err(error) => {
+                    view.providers.manual_error = if error.code == RpcErrorCode::AlreadyExists {
+                        Some(state.t("providers.models.modelIdConflict", cx))
+                    } else {
+                        Some(provider_error(view, &error, cx))
+                    };
+                }
+            }
+            cx.notify();
+        },
+    );
+    cx.notify();
+}
+
+pub(in crate::settings) fn toggle_model_enabled(
+    view: &mut ProvidersPage,
+    provider_id: i64,
+    entry: &ProviderModelEntry,
+    enabled: bool,
+    cx: &mut Context<ProvidersPage>,
+) {
+    if view.providers.busy() {
+        return;
+    }
+    let input = UpsertProviderModelInput {
+        provider_id,
+        original_model_id: Some(entry.id.clone()),
+        id: entry.id.clone(),
+        display_name: entry.display_name.clone(),
+        supported_reasoning_efforts: entry.supported_reasoning_efforts.clone(),
+        enabled,
+    };
+    let app = view.host.services().app(cx);
+    run_blocking_mutation(
+        view,
+        cx,
+        None,
+        move || app.upsert_provider_model_blocking(input),
+        |_, _| {},
+    );
+}
+
+pub(in crate::settings) fn delete_manual_model(
+    view: &mut ProvidersPage,
+    provider_id: i64,
+    model_id: String,
+    cx: &mut Context<ProvidersPage>,
+) {
+    if view.providers.busy() {
+        return;
+    }
+    let params = DeleteProviderModelParams {
+        provider_id,
+        model_id,
+    };
+    let app = view.host.services().app(cx);
+    run_blocking_mutation(
+        view,
+        cx,
+        None,
+        move || app.delete_provider_model_blocking(&params),
+        |_, _| {},
+    );
 }

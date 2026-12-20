@@ -4,10 +4,13 @@
   "coverViewer.empty": "Нет обложки",
   "coverViewer.live.name": "Текущая обложка",
   "coverViewer.loading": "Загрузка обложки…",
+  "coverViewer.menu.actualSize": "Исходный размер 1:1",
+  "coverViewer.menu.fitWindow": "По размеру окна",
+  "coverViewer.menu.openInWindow": "Открыть обложку в отдельном окне",
   "coverViewer.menu.view": "Посмотреть обложку",
   "coverViewer.name": "Просмотр обложек",
   "coverViewer.tab.count": "Треков: {count}",
-  "coverViewer.tab.following": "♪ Обложка",
+  "coverViewer.tab.following": "Обложка",
   "coverViewer.track.name": "Просмотр обложек",
   "coverViewer.untitled": "Без названия"
 }

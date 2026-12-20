@@ -36,7 +36,13 @@ pub(crate) fn render_split_card(
         metrics::SPACE_12
     };
     let pad_px = pad.to_pixels(ctx.rem_size);
-    let budget = compute_deck_budget(height, pad, &ctx.plan, ctx.rem_size);
+    let budget = compute_deck_budget(
+        height,
+        pad,
+        &ctx.plan,
+        ctx.display.volume_locked,
+        ctx.rem_size,
+    );
     let stage_w = ctx.pane_size.width.min(SPLIT_STAGE_MAX_W);
     let right_w = (stage_w - ctx.plan.cover_size.side_px() - pad_px * 3.0).min(SPLIT_DECK_MAX_W);
     let trigger_w = match ctx.plan.volume_placement {
@@ -49,9 +55,17 @@ pub(crate) fn render_split_card(
                 metrics::CONTROL_H_MD
             }
             .to_pixels(ctx.rem_size);
+            let pill_pad_x = if ctx.plan.compact_buttons {
+                metrics::SPACE_4
+            } else {
+                metrics::SPACE_6
+            }
+            .to_pixels(ctx.rem_size);
             mute_btn_w
-                + metrics::SPACE_4.to_pixels(ctx.rem_size)
+                + pill_pad_x * 2.0
+                + metrics::SPACE_4.to_pixels(ctx.rem_size) * 2.0
                 + ctx.plan.inline_volume_width.unwrap_or(px(0.))
+                + volume::VOLUME_READOUT_MIN_W
         }
     };
     let trailing_gap = if matches!(
@@ -87,23 +101,33 @@ pub(crate) fn render_split_card(
                 .child(render_info_body(&ctx, info, title_size, false, cx)),
         );
     header = match ctx.plan.volume_placement {
-        VolumePlacement::HeaderInline => {
-            header.child(div().id("player-split-volume").flex_shrink_0().child(
-                volume::render_inline_volume(
+        VolumePlacement::HeaderInline => header.child(
+            div()
+                .id("player-split-volume")
+                .flex_shrink_0()
+                .flex_row_dir(cx)
+                .items_center()
+                .gap(metrics::SPACE_4)
+                .child(volume::render_inline_volume(
                     ctx.display,
                     ctx.volume_slider,
+                    ctx.volume_dragging,
                     ctx.mute_tooltip_suppressed,
                     ctx.plan.inline_volume_width,
                     None,
                     ctx.plan.compact_buttons,
                     ctx.theme,
                     cx,
-                ),
-            ))
-        }
-        VolumePlacement::Popover => {
-            header.child(div().id("player-split-volume").flex_shrink_0().child(
-                volume::render_popover_volume(
+                )),
+        ),
+        VolumePlacement::Popover => header.child(
+            div()
+                .id("player-split-volume")
+                .flex_shrink_0()
+                .flex_row_dir(cx)
+                .items_center()
+                .gap(metrics::SPACE_4)
+                .child(volume::render_popover_volume(
                     ctx.display,
                     ctx.volume_slider,
                     ctx.volume_popover_open,
@@ -111,9 +135,8 @@ pub(crate) fn render_split_card(
                     ctx.plan.compact_buttons,
                     ctx.theme,
                     cx,
-                ),
-            ))
-        }
+                )),
+        ),
         VolumePlacement::BottomInline => header,
     };
 
@@ -129,8 +152,6 @@ pub(crate) fn render_split_card(
         .child(div().w_full().min_w_0().child(ctx.progress.clone()))
         .child(render_centered_transport(&ctx, cx))
         .when(budget.bottom_volume, |this| {
-            // The bottom row is budgeted at exactly `CONTROL_H_SM` (Spec §5.4), so the
-            // mute button must be the matching `Xs` (24px) size, not `Sm` (28px).
             this.child(render_centered_bottom_volume(
                 &ctx,
                 BOTTOM_VOLUME_MAX_W,

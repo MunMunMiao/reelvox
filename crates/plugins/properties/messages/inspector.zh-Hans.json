@@ -71,7 +71,7 @@
   "inspector.technical.writableValue": "是",
   "inspector.toast.saved": "已保存曲目更改。",
   "inspector.track.errorTitle": "无法载入曲目",
-  "inspector.track.missingBody": "该曲目已不在曲库中，可能在扫描时被移除或文件已消失。",
+  "inspector.track.missingBody": "该曲目已不在播放列表中，可能在扫描时被移除或文件已消失。",
   "inspector.track.missingTitle": "曲目不可用",
   "inspector.unit.kbps": "kbps",
   "inspector.unit.kilohertz": "kHz",

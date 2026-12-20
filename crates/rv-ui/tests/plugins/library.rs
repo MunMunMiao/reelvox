@@ -98,7 +98,7 @@ fn library_singleton_canvas_block_syncs_worklists_selection_and_palette_lifecycl
         window.render_frame(cx);
         window
             .within("worklist-actions-surface")
-            .click("menu-worklist-insert-right", cx);
+            .click("menu-worklist-new", cx);
     })
     .unwrap();
     until(cx, |cx| {
@@ -117,7 +117,9 @@ fn library_singleton_canvas_block_syncs_worklists_selection_and_palette_lifecycl
     // Closing the library CanvasBlock restores "library" in Edit Mode Add Block; adding re-mounts it.
     cx.update(|cx| {
         state.update(cx, |state, cx| {
+            state.set_editing_layout(true, cx);
             state.close_canvas_tabs_by_id(&["tab-library-main".to_owned()], cx);
+            state.set_editing_layout(false, cx);
         });
     });
     render(cx, window);
@@ -182,23 +184,32 @@ fn library_context_menu_lists_unified_plugin_contributions_and_opens_tool_window
             "ctx-plugin-lyrics.track-view",
             "ctx-plugin-lyrics.track-edit",
             "ctx-plugin-spectrogram.track-inspect",
+            "ctx-plugin-forensics.inspector-audit",
             "ctx-plugin-properties-view",
             "ctx-plugin-properties-edit",
-            "ctx-plugin-transcode.dispatch-add",
         ] {
             assert!(menu.find(expected).visible(), "missing {expected}");
         }
         assert!(
-            menu.find_by_label(rv_i18n::t(
-                rv_core::Locale::EnUs,
-                "transcode.menu.transcodeAs"
-            ))
-            .visible(),
-            "missing transcode-as submenu"
+            menu.try_find("ctx-plugin-transcode.dispatch-add").is_none(),
+            "retired transcode.dispatch-add row item must not exist"
         );
         assert_eq!(
             menu.find("ctx-plugin-cover-viewer.track-view").disabled(),
             Some(true)
+        );
+        let menu_text = gpui_kit::base::test_support::texts(window)
+            .into_iter()
+            .filter(|node| {
+                node.visible() && node.path().contains(&"library-row-context-menu".into())
+            })
+            .map(|node| node.text().to_owned())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            menu_text.contains(rv_i18n::t(rv_core::Locale::EnUs, "plugin.transcode.name"))
+                || menu_text.contains("Transcode"),
+            "missing Transcode cascading submenu in {menu_text:?}"
         );
         window.click("ctx-plugin-properties-edit", cx);
     })
@@ -325,7 +336,7 @@ fn library_list_hides_health_wraps_no_format_pill_disables_dblclick_edit_and_cle
             "Format cell should render plain mono text instead of a StatusBadge pill"
         );
 
-        // 2. Double-clicking an editable cell does NOT open inline edit; F2 still opens it.
+        // 2. UI v2 removed inline table cell editing: neither double-click nor F2 opens an inline editor.
         let title_cell = window
             .find(format!("cell-title-{}", ids[0]))
             .bounds()
@@ -343,16 +354,9 @@ fn library_list_hides_health_wraps_no_format_pill_disables_dblclick_edit_and_cle
         window.render_frame(cx);
         assert!(
             window
-                .find(format!("track-inline-title-{}", ids[0]))
-                .visible(),
-            "F2 must still start inline edit"
-        );
-        window.press("escape", cx);
-        window.render_frame(cx);
-        assert!(
-            window
                 .try_find(format!("track-inline-title-{}", ids[0]))
-                .is_none()
+                .is_none(),
+            "F2 must not mount retired inline cell editor in UI v2"
         );
     })
     .unwrap();
@@ -425,12 +429,18 @@ fn library_list_hides_health_wraps_no_format_pill_disables_dblclick_edit_and_cle
                 .providers_create(CreateProviderInput {
                     kind: ProviderKind::Openai,
                     name: "Test Provider".into(),
-                    base_url: Some("http://127.0.0.1:9/v1".into()),
-                    default_model: "gpt-4o-mini".into(),
-                    visible_models: None,
+                    api_url: Some("http://127.0.0.1:9/v1".into()),
+                    models_url: None,
+                    openai_api_mode: None,
+                    models: Some(vec![rv_core::ProviderModelEntry {
+                        id: "gpt-4o-mini".into(),
+                        display_name: None,
+                        source: rv_core::ModelSource::Manual,
+                        supported_reasoning_efforts: Vec::new(),
+                        enabled: true,
+                    }]),
                     options: None,
                     enabled: Some(true),
-                    is_default: Some(true),
                     api_key: Some("fixture-key".into()),
                 })
                 .unwrap();
@@ -463,7 +473,7 @@ fn library_list_hides_health_wraps_no_format_pill_disables_dblclick_edit_and_cle
         });
     });
     render(cx, window);
-    wait_for_element(cx, window, "lyrics-edit-toggle".into());
+    wait_for_element(cx, window, "lyrics-overflow-menu".into());
     cx.update_window(window, |_, window, cx| {
         let lyrics_center = window
             .find("canvas-group-preset-classic-right")
@@ -481,111 +491,51 @@ fn library_list_hides_health_wraps_no_format_pill_disables_dblclick_edit_and_cle
 }
 
 #[gpui_kit::test]
-fn library_block_settings_popover_manages_width_mode_and_columns_across_locales(
+fn library_column_picker_and_worklist_columns_menu_across_locales(
     cx: &mut gpui_kit::TestAppContext,
 ) {
     let Boot { window, state, .. } = boot(cx);
     let _ids = seed_tracks(&state, cx);
     render(cx, window);
 
-    // 1. Gear trigger sits at the trailing end of WorklistTabsBar and toggles cleanly.
+    // 1. UI v2 permanently removes `library-config-btn` / `library-config-popover` from WorklistTabsBar
+    //    and places `#` (`column-picker-trigger`) in `library-table-header` + `menu-worklist-columns` in tab context menu.
+    let active_wl = cx.read(|cx| {
+        state
+            .read(cx)
+            .active_worklist_id()
+            .expect("active worklist")
+    });
     cx.update_window(window, |_, window, cx| {
-        assert!(window.find("library-config-btn").visible());
+        assert!(window.try_find("library-config-btn").is_none());
         assert!(window.try_find("library-config-popover").is_none());
+        assert!(window.try_find("worklist-create").is_none());
+        assert!(window.find("column-picker-trigger").visible());
 
-        window.click("library-config-btn", cx);
+        // Right-clicking the `#` header or clicking `column-picker-trigger` opens column picker menu.
+        window.click("column-picker-trigger", cx);
         window.render_frame(cx);
-        assert!(window.find("library-config-popover").visible());
-
-        // Second click on the gear closes cleanly with zero reopen flicker.
-        window.click("library-config-btn", cx);
-        window.render_frame(cx);
-        assert!(window.try_find("library-config-popover").is_none());
-
-        // Reopen for configuration session.
-        window.click("library-config-btn", cx);
-        window.render_frame(cx);
-        assert!(window.find("library-config-popover").visible());
-
-        // 2. Switching between Auto-fit and Fixed column width updates live and keeps popover open.
-        window.click("library-config-width-fixed", cx);
-        window.render_frame(cx);
-        assert!(window.find("library-config-popover").visible());
-        assert!(
-            !state
-                .read(cx)
-                .app()
-                .get_settings()
-                .unwrap()
-                .library
-                .auto_size_columns
-                || window.find("library-config-width-fixed").selected() == Some(true),
-            "fixed width segment must select immediately"
-        );
     })
     .unwrap();
-    until(cx, |cx| {
-        !cx.read(|cx| {
-            state
-                .read(cx)
-                .app()
-                .get_settings()
-                .unwrap()
-                .library
-                .auto_size_columns
-        })
-    });
 
-    // 3. Multi-toggling columns stays open and updates visible table headers in real time.
+    // Close any open header popup via Escape, then verify worklist tab context menu `menu-worklist-columns`.
     cx.update_window(window, |_, window, cx| {
-        window.click("library-config-col-genre", cx);
-        window.click("library-config-col-year", cx);
-        window.click("library-config-col-album", cx);
+        window.press("escape", cx);
+        window.render_frame(cx);
+        window.right_click(format!("worklist-tab-{active_wl}"), cx);
         window.render_frame(cx);
         assert!(
-            window.find("library-config-popover").visible(),
-            "toggling multiple columns must never close the block settings popover"
+            window
+                .within("worklist-actions-surface")
+                .find("menu-worklist-columns")
+                .visible()
         );
-        assert!(window.find("col-header-genre").visible());
-        assert!(window.find("col-header-year").visible());
-        assert!(window.try_find("col-header-album").is_none());
+        window.press("escape", cx);
+        window.render_frame(cx);
     })
     .unwrap();
-    until(cx, |cx| {
-        let cols = cx.read(|cx| state.read(cx).app().get_settings().unwrap().library.columns);
-        cols.contains(&rv_core::ColumnId::Genre)
-            && cols.contains(&rv_core::ColumnId::Year)
-            && !cols.contains(&rv_core::ColumnId::Album)
-    });
 
-    // 4. Unchecking down to 1 visible column disables the last remaining checkbox.
-    cx.update_window(window, |_, window, cx| {
-        for key in ["cover", "artist", "format", "duration", "genre", "year"] {
-            window.click(format!("library-config-col-{key}"), cx);
-        }
-        window.render_frame(cx);
-        assert!(window.find("library-config-popover").visible());
-        assert_eq!(
-            window.find("library-config-col-title").disabled(),
-            Some(true),
-            "last remaining visible column must be disabled"
-        );
-        window.click("library-config-col-title", cx);
-        window.render_frame(cx);
-        assert!(window.find("col-header-title").visible());
-
-        // 5. Reset restores default 6 columns + auto-size mode while keeping popover open.
-        window.click("library-config-reset", cx);
-        window.render_frame(cx);
-        assert!(window.find("library-config-popover").visible());
-    })
-    .unwrap();
-    until(cx, |cx| {
-        let lib = cx.read(|cx| state.read(cx).app().get_settings().unwrap().library);
-        lib.auto_size_columns && lib.columns == rv_core::CORE_COLUMN_IDS.to_vec()
-    });
-
-    // 6. Clean layout audit across LTR (en-US, zh-Hans) and RTL (ar) with popover open.
+    // 2. Clean layout audit across LTR (`en-US`, `zh-Hans`) and RTL (`ar`).
     for locale in [Locale::EnUs, Locale::ZhHans, Locale::Ar] {
         cx.update(|cx| {
             state.update(cx, |s, cx| {
@@ -599,12 +549,199 @@ fn library_block_settings_popover_manages_width_mode_and_columns_across_locales(
             });
         });
         render(cx, window);
-        cx.update_window(window, |_, window, cx| {
-            window.render_frame(cx);
-            assert!(window.find("library-config-popover").visible());
-            assert_within_viewport(window, &["library-config-btn", "library-config-popover"]);
-            assert_no_unexpected_text_overlap(window, Some("library-config-popover"));
+        cx.update_window(window, |_, window, _| {
+            assert_within_viewport(
+                window,
+                &[
+                    "library-plugin-root",
+                    "worklist-tabs-bar",
+                    "library-table-header",
+                    "column-picker-trigger",
+                ],
+            );
+            assert_no_unexpected_text_overlap(window, Some("library-plugin-root"));
         })
         .unwrap();
     }
+}
+
+#[gpui_kit::test]
+fn covers_changed_during_library_scroll_does_not_churn_library_state(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use gpui_kit::base::test_support::sized_image_source;
+    use gpui_kit::{ImageSource, ScrollDelta, size};
+    use rv_plugin_library::test_support::LibraryPluginView;
+    use rv_ui::test_support::{open_pane, sample_track, seed_one_track};
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    let Boot { window, state, .. } = boot(cx);
+    let ids: Vec<i64> = cx
+        .update_window(window, |_, window, cx| {
+            let source = sized_image_source(64, 64);
+            let ImageSource::Custom(load) = source(&"library-scroll-cover".into()) else {
+                unreachable!("sized test image source");
+            };
+            let image = load(window, cx)
+                .expect("sized image")
+                .expect("render image");
+            state.update(cx, |s, cx| {
+                (1..=45)
+                    .map(|idx| {
+                        let mut track = sample_track(idx, &format!("ScrollTrack {idx:02}"));
+                        track.has_cover = true;
+                        track.cover_hash = Some("lib-scroll-hash".to_owned());
+                        let id = seed_one_track(s, cx, track);
+                        s.seed_cover_image(id, Some("lib-scroll-hash"), image.clone(), cx);
+                        id
+                    })
+                    .collect()
+            })
+        })
+        .expect("seed library tracks");
+
+    let (pane_win, pane) = open_pane::<LibraryPluginView>(cx, &state, "tab-library-main");
+    cx.simulate_window_resize(pane_win, size(px(1000.), px(420.)));
+    wait_for_element(cx, pane_win, format!("track-row-{}", ids[0]));
+
+    let lib_notifies = Rc::new(Cell::new(0usize));
+    let table_notifies = Rc::new(Cell::new(0usize));
+    let (_lib_sub, _table_sub) = cx.update(|cx| {
+        let lib_state = pane.read(cx).state().clone();
+        let table_view = pane.read(cx).table_view().clone();
+        let lib_counter = Rc::clone(&lib_notifies);
+        let table_counter = Rc::clone(&table_notifies);
+        let lib_sub = cx.observe(&lib_state, move |_, _| {
+            lib_counter.set(lib_counter.get() + 1);
+        });
+        let table_sub = cx.observe(&table_view, move |_, _| {
+            table_counter.set(table_counter.get() + 1);
+        });
+        (lib_sub, table_sub)
+    });
+
+    // 1. Scroll through rows whose covers are already cached, let scroll effects flush, then
+    //    burst `CoversChanged`: neither `LibraryState`, `LibraryPluginView`, nor `TrackTableView`
+    //    should churn.
+    cx.update_window(pane_win, |_, window, cx| {
+        window.render_frame(cx);
+        for _ in 0..4 {
+            window.scroll(
+                "library-table-body",
+                ScrollDelta::Pixels(point(px(0.), px(-80.))),
+                cx,
+            );
+            window.render_frame(cx);
+        }
+        window.draw(cx).clear(cx);
+    })
+    .expect("scroll library table");
+    cx.run_until_parked();
+    cx.update_window(pane_win, |_, window, cx| {
+        window.render_frame(cx);
+        window.draw(cx).clear(cx);
+    })
+    .expect("settle post-scroll frame");
+
+    lib_notifies.set(0);
+    table_notifies.set(0);
+    let renders_before = cx.read(|cx| pane.read(cx).render_count_for_test());
+    cx.update_window(pane_win, |_, window, cx| {
+        for _ in 0..10 {
+            emit_host_event(&state, HostEvent::CoversChanged, cx);
+        }
+        window.draw(cx).clear(cx);
+    })
+    .expect("burst CoversChanged on settled table");
+    cx.run_until_parked();
+
+    let renders_after = cx.read(|cx| pane.read(cx).render_count_for_test());
+    assert_eq!(
+        lib_notifies.get(),
+        0,
+        "HostEvent::CoversChanged must not notify LibraryState"
+    );
+    if gpui_kit::GPUI_FAST {
+        assert_eq!(
+            renders_after, renders_before,
+            "HostEvent::CoversChanged must not re-render LibraryPluginView chrome"
+        );
+    }
+    assert_eq!(
+        table_notifies.get(),
+        0,
+        "HostEvent::CoversChanged must not notify TrackTableView when visible covers are settled"
+    );
+
+    // 2. Add a visible row with an uncached cover (`has_cover = true`, no seeded image) and verify
+    //    `TrackTableView` DOES notify on `CoversChanged` while `LibraryState` still stays quiet.
+    let uncached_id = cx.update(|cx| {
+        state.update(cx, |s, cx| {
+            let mut track = sample_track(100, "UncachedCover");
+            track.has_cover = true;
+            track.cover_hash = Some("uncached-scroll-hash".to_owned());
+            seed_one_track(s, cx, track)
+        })
+    });
+    until(cx, |cx| {
+        cx.read(|cx| {
+            pane.read(cx)
+                .state()
+                .read(cx)
+                .tracks()
+                .iter()
+                .any(|row| row.id == uncached_id)
+        })
+    });
+    cx.update_window(pane_win, |_, window, cx| {
+        window.render_frame(cx);
+        for _ in 0..16 {
+            window.scroll(
+                "library-table-body",
+                ScrollDelta::Pixels(point(px(0.), px(-120.))),
+                cx,
+            );
+            window.render_frame(cx);
+        }
+        assert!(
+            window.find(format!("track-row-{uncached_id}")).visible(),
+            "scrolling to bottom must bring the uncached-cover track into view"
+        );
+        window.draw(cx).clear(cx);
+    })
+    .expect("scroll to uncached cover");
+    cx.run_until_parked();
+
+    // Render once more after any background miss settles so `pending_covers` reflects the live
+    // visible placeholder, then verify `CoversChanged` wakes `TrackTableView` but not `LibraryState`.
+    cx.update_window(pane_win, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .expect("render uncached placeholder");
+    cx.run_until_parked();
+    cx.update_window(pane_win, |_, window, cx| {
+        window.render_frame(cx);
+        window.draw(cx).clear(cx);
+    })
+    .expect("settle post-scroll frame");
+
+    lib_notifies.set(0);
+    table_notifies.set(0);
+    cx.update_window(pane_win, |_, window, cx| {
+        emit_host_event(&state, HostEvent::CoversChanged, cx);
+        window.draw(cx).clear(cx);
+    })
+    .expect("emit CoversChanged for uncached cover");
+    cx.run_until_parked();
+
+    assert_eq!(
+        lib_notifies.get(),
+        0,
+        "HostEvent::CoversChanged must still never notify LibraryState"
+    );
+    assert!(
+        table_notifies.get() >= 1,
+        "TrackTableView must notify on CoversChanged when a visible row is awaiting its thumbnail"
+    );
 }

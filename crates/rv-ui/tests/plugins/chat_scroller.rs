@@ -12,7 +12,7 @@ use serde_json::json;
 
 use super::chat::{boot, interact, render, stored, until_loaded};
 use rv_plugin_chat::test_support::{ChatView, TranscriptPerfStats, session_run_id};
-use rv_ui::test_support::{Boot, UI_WAIT, boot as boot_workbench};
+use rv_ui::test_support::{Boot, UI_WAIT, boot as boot_workbench, open_pane};
 use rv_ui::ui_tree_audit::assert_within_viewport;
 
 fn chat_item_scope(state: &rv_ui::WorkbenchState, tab_id: &str) -> String {
@@ -64,14 +64,20 @@ fn seed_rich_messages(count: usize, tag: &str) -> Vec<StoredMessage> {
 fn create_test_provider(app: &rv_app::AppService, worklist: Option<i64>) -> (i64, i64) {
     let provider = app
         .providers_create(CreateProviderInput {
-            kind: ProviderKind::Ollama,
+            kind: ProviderKind::Openai,
             name: "Local".into(),
-            base_url: Some("http://127.0.0.1:9".into()),
-            default_model: "llama3.2".into(),
-            visible_models: None,
+            api_url: Some("http://127.0.0.1:9/v1".into()),
+            models_url: None,
+            openai_api_mode: None,
+            models: Some(vec![rv_core::ProviderModelEntry {
+                id: "llama3.2".into(),
+                display_name: None,
+                source: rv_core::ModelSource::Manual,
+                supported_reasoning_efforts: Vec::new(),
+                enabled: true,
+            }]),
             options: None,
             enabled: Some(true),
-            is_default: Some(true),
             api_key: Some("local".into()),
         })
         .expect("create scroller provider");
@@ -519,61 +525,47 @@ async fn scroller_session_switch_new_chat_and_rtl_layout_remain_clean(cx: &mut T
     })
     .unwrap();
 
-    // Selecting Beta from Alpha opens a separate session tab and mounts Beta's tail-following scroller.
+    // Selecting Beta from Alpha opens Beta's standalone ToolWindow with its tail-following scroller.
     cx.update(|cx| {
         alpha_pane.update(cx, |pane, cx| pane.select_conversation(beta.id, cx));
     });
     cx.wait_for(window, UI_WAIT, |_, cx| {
         state
             .read(cx)
-            .active_canvas_tab_for_plugin("chat", cx)
-            .is_some_and(|tab| tab.run_id == session_run_id(beta.id))
+            .tool_windows()
+            .values()
+            .any(|tw| tw.entry_id == "chat" && tw.tab.run_id == session_run_id(beta.id))
     })
     .await;
-    render(cx, window);
     let beta_tab_id = cx.read(|cx| {
         state
             .read(cx)
-            .active_canvas_tab_for_plugin("chat", cx)
-            .expect("active beta tab")
+            .tool_windows()
+            .values()
+            .find(|tw| tw.entry_id == "chat" && tw.tab.run_id == session_run_id(beta.id))
+            .expect("active beta tool window tab")
+            .tab
             .id
             .clone()
     });
     assert_ne!(beta_tab_id, alpha_tab_id);
-    let beta_pane = cx.read(|cx| {
-        view.read(cx)
-            .mounted_view_for_test(&beta_tab_id)
-            .expect("mounted beta chat pane")
-            .downcast::<ChatView>()
-            .expect("chat view")
-    });
+    let (beta_win, beta_pane) = open_pane::<ChatView>(cx, &state, &beta_tab_id);
     assert_ne!(beta_pane, alpha_pane);
-    cx.wait_for(window, UI_WAIT, |_, cx| {
+    cx.wait_for(beta_win, UI_WAIT, |_, cx| {
         let pane = beta_pane.read(cx);
         pane.test_conversation_id() == Some(beta.id)
             && !pane.conversation.loading_latest
             && pane.conversation.rows.len() == 10
     })
     .await;
-    render(cx, window);
-    let beta_scope = cx.read(|cx| chat_item_scope(state.read(cx), &beta_tab_id));
-    cx.update_window(window, |_, window, cx| {
+    render(cx, beta_win);
+    cx.update_window(beta_win, |_, window, cx| {
         let view = beta_pane.read(cx);
         assert_eq!(view.scroller_item_count(cx), 10);
         assert!(view.scroller_is_following_tail(cx));
         assert!(!view.scroller_is_scrolled_up(cx));
-        assert!(
-            window
-                .within(beta_scope.clone())
-                .try_find("chat-jump-to-bottom")
-                .is_none()
-        );
-        assert!(
-            window
-                .within(beta_scope.clone())
-                .try_find("agent-message-assistant-9")
-                .is_some()
-        );
+        assert!(window.try_find("chat-jump-to-bottom").is_none());
+        assert!(window.try_find("agent-message-assistant-9").is_some());
         let painted = texts(window);
         assert!(
             painted
@@ -641,40 +633,37 @@ async fn scroller_session_switch_new_chat_and_rtl_layout_remain_clean(cx: &mut T
     })
     .unwrap();
 
-    // Starting a new chat opens a fresh "new" tab with 0 items without clearing Alpha's session.
+    // Starting a new chat opens a fresh "new" ToolWindow with 0 items without clearing Alpha's session.
     cx.update(|cx| alpha_pane.update(cx, |pane, cx| pane.new_chat(cx)));
     cx.wait_for(window, UI_WAIT, |_, cx| {
         state
             .read(cx)
-            .active_canvas_tab_for_plugin("chat", cx)
-            .is_some_and(|tab| tab.run_id == "new")
+            .tool_windows()
+            .values()
+            .any(|tw| tw.entry_id == "chat" && tw.tab.run_id == "new")
     })
     .await;
-    render(cx, window);
-    cx.update_window(window, |_, window, cx| {
-        let new_tab = state
+    let new_tab_id = cx.read(|cx| {
+        state
             .read(cx)
-            .active_canvas_tab_for_plugin("chat", cx)
-            .expect("new chat tab");
-        let new_scope = chat_item_scope(state.read(cx), &new_tab.id);
-        let new_pane = view
-            .read(cx)
-            .mounted_view_for_test(&new_tab.id)
-            .expect("mounted new chat pane")
-            .downcast::<ChatView>()
-            .expect("chat view");
+            .tool_windows()
+            .values()
+            .find(|tw| tw.entry_id == "chat" && tw.tab.run_id == "new")
+            .expect("new chat tool window")
+            .tab
+            .id
+            .clone()
+    });
+    let (new_win, new_pane) = open_pane::<ChatView>(cx, &state, &new_tab_id);
+    cx.update_window(new_win, |_, window, cx| {
         assert_ne!(new_pane, alpha_pane);
         assert_eq!(new_pane.read(cx).test_conversation_id(), None);
         assert_eq!(new_pane.read(cx).scroller_item_count(cx), 0);
         assert!(!new_pane.read(cx).scroller_is_scrolled_up(cx));
-        assert!(
-            window
-                .within(new_scope)
-                .try_find("chat-jump-to-bottom")
-                .is_none()
-        );
+        assert!(window.try_find("chat-jump-to-bottom").is_none());
         assert_eq!(alpha_pane.read(cx).test_conversation_id(), Some(alpha_id));
         assert_eq!(alpha_pane.read(cx).scroller_item_count(cx), 44);
     })
     .unwrap();
+    let _ = &view;
 }

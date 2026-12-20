@@ -3,33 +3,37 @@ use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::LogicalStyledExt;
-use gpui_kit::component::Disableable;
-use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     Anchor, AnyElement, App, Context, ElementId, Entity, FocusHandle, IntoElement, KeyDownEvent,
     MouseButton, ParentElement, Point, Render, ScrollHandle, SharedString, Styled, Subscription,
     Window, div, px,
 };
-use rv_core::{ALL_COLUMN_IDS, CORE_COLUMN_IDS, ColumnId, OPTIONAL_COLUMN_IDS, WorklistSummary};
+use rv_components::tabs::HorizontalTabStripState;
+use rv_components::{
+    AlertBanner, AlertTone, ConfirmDialog, ControlSize, FieldLabel, FieldRow, HorizontalTabStrip,
+    InputEvent, InputState, ModalDialog, ModalFooter, ModalHeader, MonoButton, MonoButtonVariant,
+    MonoCheckbox, MonoDropdownSelect, MonoInput, MonoMenu, MonoPopupMenuItem, MonoSegmentedTab,
+    MonoSegmentedTabs, SelectOption, SettingsCard, SurfaceCard, strip_tab_with_folder,
+    tab_strip_bar,
+};
+use rv_core::{ALL_COLUMN_IDS, WorklistMode, WorklistSummary};
 use rv_i18n::{column_label, t, t_args};
 use rv_plugin_api::PluginHost;
-use rv_ui_kit::components::tabs::HorizontalTabStripState;
-use rv_ui_kit::components::{
-    AlertBanner, AlertTone, BlockSettingsCheckItem, BlockSettingsPopover, BlockSettingsRow,
-    BlockSettingsSection, BlockSettingsSegment, ConfirmDialog, HorizontalTabStrip, MonoButton,
-    MonoButtonSize, MonoButtonVariant, MonoInput, MonoInputSize, MonoMenu, MonoPopupMenuItem,
-    SurfaceCard, strip_tab, tab_strip_bar,
-};
+use rv_plugin_api::pane::observed_text;
 use rv_ui_kit::theme::{MonoTheme, metrics};
 
 use crate::state::{LibraryState, WorklistDraft};
+use crate::worklist_overflow::render_worklist_overflow_button;
 
 const RENAME_INPUT_WIDTH_PX: f32 = 128.;
-const ACTIONS_MENU_WIDTH_PX: f32 = 200.;
+const ACTIONS_MENU_WIDTH_PX: f32 = 224.;
 const ACTIONS_MENU_FALLBACK_X_PX: f32 = 16.;
 const ACTIONS_MENU_FALLBACK_Y_PX: f32 = 34.;
 const POPUP_GAP_PX: f32 = 4.;
+const COLUMN_MODAL_WIDTH_PX: f32 = 460.;
+const COLUMN_MODAL_MAX_H_PX: f32 = 420.;
+const COLUMN_MODAL_CHECK_WIDTH_PX: f32 = 188.;
 
 /// Payload carried when dragging one or more track rows onto a worklist tab.
 #[derive(Debug, Clone)]
@@ -45,6 +49,12 @@ pub struct WorklistTabDragPayload {
 }
 
 /// Horizontal 34px worklist tab strip mounted directly above the track table.
+///
+/// Follows the v2 header/tab-strip contract:
+/// - Zero trailing `+` add-playlist button and zero block-level gear popover.
+/// - `WatchedFolder` tabs show a leading `12px` folder icon via [`strip_tab_with_folder`];
+///   `Custom` tabs display text only.
+/// - Right-clicking any tab or empty strip space opens `WorklistActionsMenu`.
 pub struct WorklistTabsBar {
     state: Entity<LibraryState>,
     host: PluginHost,
@@ -52,7 +62,7 @@ pub struct WorklistTabsBar {
     focus: FocusHandle,
     tab_focus: HashMap<i64, FocusHandle>,
     draft_input: Option<(i64, Entity<InputState>)>,
-    settings_open: bool,
+    render_count_for_test: usize,
     _draft_sub: Option<Subscription>,
     _state_sub: Subscription,
 }
@@ -71,10 +81,15 @@ impl WorklistTabsBar {
             focus: cx.focus_handle(),
             tab_focus: HashMap::new(),
             draft_input: None,
-            settings_open: false,
+            render_count_for_test: 0,
             _draft_sub: None,
             _state_sub: state_sub,
         }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn render_count_for_test(&self) -> usize {
+        self.render_count_for_test
     }
 
     pub fn scroll_handle(&self) -> &ScrollHandle {
@@ -172,7 +187,7 @@ impl WorklistTabsBar {
                 confirm_label,
             )
             .variant(MonoButtonVariant::Ghost)
-            .size(MonoButtonSize::Xs)
+            .size(ControlSize::Compact)
             .build(theme, cx)
             .disabled(!rename_valid)
             .on_click(move |_, _, cx| {
@@ -185,7 +200,7 @@ impl WorklistTabsBar {
                 cancel_label,
             )
             .variant(MonoButtonVariant::Ghost)
-            .size(MonoButtonSize::Xs)
+            .size(ControlSize::Compact)
             .build(theme, cx)
             .on_click(move |_, _, cx| {
                 cx.stop_propagation();
@@ -207,7 +222,7 @@ impl WorklistTabsBar {
                 })
                 .child(
                     MonoInput::new(input, *theme)
-                        .size(MonoInputSize::Sm)
+                        .size(ControlSize::Compact)
                         .id(SharedString::from(format!("worklist-rename-{id}")))
                         .aria_label(rename_label)
                         .cleanable(false)
@@ -221,6 +236,8 @@ impl WorklistTabsBar {
         let label = Self::worklist_display_name(worklist);
         let focus_handle = self.focus_for_tab(id, cx);
         let is_drop_target = self.state.read(cx).drop_target_worklist_id() == Some(id);
+        let is_watched =
+            worklist.kind == WorklistMode::WatchedFolder || worklist.is_watched_folder();
         let state_click = self.state.clone();
         let state_right = self.state.clone();
         let state_dbl = self.state.clone();
@@ -237,10 +254,11 @@ impl WorklistTabsBar {
         let ghost_name = label.clone();
         let ghost_theme = *theme;
 
-        strip_tab(
+        strip_tab_with_folder(
             tab_id,
             label.clone(),
             is_active,
+            is_watched,
             Some(&focus_handle),
             theme,
             cx,
@@ -267,7 +285,7 @@ impl WorklistTabsBar {
         })
         .on_key_down(move |ev: &KeyDownEvent, window, cx| {
             let mods = ev.keystroke.modifiers;
-            if mods.platform || mods.control {
+            if mods.secondary(cx) {
                 return;
             }
             let key = ev.keystroke.key.as_str();
@@ -350,6 +368,10 @@ impl WorklistTabsBar {
             let from_id = payload.source_worklist_id;
             state_drop_track.update(cx, |s, cx| {
                 s.set_drop_target_worklist(None, cx);
+                if s.is_worklist_watched(id) {
+                    s.push_watched_locked_toast(cx);
+                    return;
+                }
                 let target_name = s
                     .worklists()
                     .iter()
@@ -366,7 +388,7 @@ impl WorklistTabsBar {
                     "library.contextMenu.movedToWorklist",
                     &[("name", target_name)],
                 );
-                if alt {
+                if alt || from_id.is_some_and(|from| s.is_worklist_watched(from)) {
                     s.add_tracks_to_worklist_with_toast(id, track_ids, Some(copied), cx);
                     return;
                 }
@@ -406,119 +428,6 @@ impl WorklistTabsBar {
         })
         .into_any_element()
     }
-    fn render_settings_popover(
-        &self,
-        locale: rv_core::Locale,
-        theme: &MonoTheme,
-        cx: &mut Context<Self>,
-    ) -> BlockSettingsPopover {
-        let view = cx.entity();
-        let state_reset = self.state.clone();
-        let mut popover = BlockSettingsPopover::new(
-            "library-config-popover",
-            "library-config-btn",
-            t(locale, "library.settings.open"),
-            t(locale, "library.settings.title"),
-            *theme,
-        )
-        .open(self.settings_open)
-        .back_label(t(locale, "shell.blockSettings.back"))
-        .reset(
-            "library-config-reset",
-            t(locale, "library.columns.resetDefaults"),
-            move |_, cx| {
-                state_reset.update(cx, LibraryState::reset_columns);
-            },
-        )
-        .on_open_change(move |open, _, cx| {
-            view.update(cx, |this, cx| {
-                this.settings_open = open;
-                cx.notify();
-            });
-        });
-
-        if self.settings_open {
-            let (auto_size, visible_cols) = {
-                let s = self.state.read(cx);
-                (s.auto_size_columns(), s.library_columns().to_vec())
-            };
-            let last_column = visible_cols.len() <= 1;
-            let state_width = self.state.clone();
-            let width_section =
-                BlockSettingsSection::titled(t(locale, "library.settings.widthModeSection")).row(
-                    BlockSettingsRow::segmented_with_hint(
-                        "library-config-width-mode",
-                        t(locale, "library.settings.widthMode"),
-                        vec![
-                            BlockSettingsSegment::new(
-                                "library-config-width-auto",
-                                t(locale, "library.settings.widthAuto"),
-                            ),
-                            BlockSettingsSegment::new(
-                                "library-config-width-fixed",
-                                t(locale, "library.settings.widthFixed"),
-                            ),
-                        ],
-                        usize::from(!auto_size),
-                        t(
-                            locale,
-                            if auto_size {
-                                "library.settings.widthAutoHint"
-                            } else {
-                                "library.settings.widthFixedHint"
-                            },
-                        ),
-                        move |ix, _, cx| {
-                            let next_auto = ix == 0;
-                            state_width.update(cx, |s, cx| {
-                                s.set_auto_size_columns(next_auto, cx);
-                            });
-                        },
-                    ),
-                );
-
-            let build_items = |cols: &[ColumnId]| -> Vec<BlockSettingsCheckItem> {
-                cols.iter()
-                    .copied()
-                    .map(|col| {
-                        let shown = visible_cols.contains(&col);
-                        let disabled = shown && last_column;
-                        let state_toggle = self.state.clone();
-                        BlockSettingsCheckItem::new(
-                            format!("library-config-col-{}", col.as_str()),
-                            column_label(locale, col),
-                            shown,
-                            move |_, _, cx| {
-                                state_toggle.update(cx, |s, cx| s.toggle_column(col, cx));
-                            },
-                        )
-                        .disabled(disabled)
-                        .tooltip(disabled.then(|| t(locale, "library.columns.keepOne").into()))
-                    })
-                    .collect()
-            };
-
-            let core_section =
-                BlockSettingsSection::titled(t(locale, "library.columns.defaultGroup"))
-                    .badge(format!("{}/{}", visible_cols.len(), ALL_COLUMN_IDS.len()))
-                    .row(BlockSettingsRow::checklist_grid(
-                        2,
-                        build_items(&CORE_COLUMN_IDS),
-                    ));
-
-            let optional_section =
-                BlockSettingsSection::titled(t(locale, "library.columns.optionalGroup")).row(
-                    BlockSettingsRow::checklist_grid(2, build_items(&OPTIONAL_COLUMN_IDS)),
-                );
-
-            popover = popover
-                .section(width_section)
-                .section(core_section)
-                .section(optional_section);
-        }
-
-        popover
-    }
 }
 
 struct WorklistDragGhost {
@@ -541,6 +450,7 @@ impl Render for WorklistDragGhost {
 
 impl Render for WorklistTabsBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.render_count_for_test = self.render_count_for_test.saturating_add(1);
         self.sync_draft_input(window, cx);
         let theme = self.host.services().theme(cx);
         let locale = self.host.services().locale(cx);
@@ -581,6 +491,9 @@ impl Render for WorklistTabsBar {
         })
         .children(tabs);
 
+        let overflow_btn =
+            render_worklist_overflow_button(&self.state, &self.host, locale, theme, cx);
+
         let state_bar_clear = self.state.clone();
         let mut bar = tab_strip_bar("worklist-tabs-bar", &theme, cx)
             .track_focus(&self.focus)
@@ -588,10 +501,9 @@ impl Render for WorklistTabsBar {
             .gap(metrics::SPACE_4)
             .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
                 if ev.modifiers.shift
-                    || ev.modifiers.platform
-                    || ev.modifiers.control
-                    || rv_ui_kit::components::has_active_popup(window, cx)
-                    || rv_ui_kit::components::has_active_modal(window, cx)
+                    || ev.modifiers.secondary(cx)
+                    || rv_components::has_active_popup(window, cx)
+                    || rv_components::has_active_modal(window, cx)
                 {
                     return;
                 }
@@ -619,14 +531,11 @@ impl Render for WorklistTabsBar {
             );
         }
 
-        let settings_popover = self.render_settings_popover(locale, &theme, cx);
-        bar = bar.child(div().flex_shrink_0().child(settings_popover));
-
-        bar
+        bar.child(overflow_btn)
     }
 }
 
-/// Overlay popup menu for creating, renaming, duplicating, clearing, or deleting a worklist.
+/// Overlay popup menu for creating, binding watched folders, renaming, configuring columns, or deleting a worklist.
 #[derive(Debug)]
 pub(crate) struct WorklistActionsMenu;
 
@@ -645,6 +554,36 @@ impl WorklistActionsMenu {
             y: px(ACTIONS_MENU_FALLBACK_Y_PX),
         });
 
+        let (target_worklist, target_idx, total_worklists) = {
+            let s = state.read(cx);
+            let worklists = s.worklists();
+            let found = if menu.empty {
+                None
+            } else {
+                menu.worklist_id.and_then(|id| {
+                    worklists
+                        .iter()
+                        .position(|w| w.id == id)
+                        .map(|idx| (worklists[idx].clone(), idx))
+                })
+            };
+            (
+                found.as_ref().map(|(w, _)| w.clone()),
+                found.map(|(_, idx)| idx),
+                worklists.len(),
+            )
+        };
+        if !menu.empty && target_worklist.is_none() {
+            return None;
+        }
+
+        let target_id = target_worklist.as_ref().map(|w| w.id);
+        let insert_idx = target_idx.map(|idx| (idx + 1) as i64);
+        let is_watched = target_worklist
+            .as_ref()
+            .is_some_and(|w| w.kind == WorklistMode::WatchedFolder || w.is_watched_folder());
+        let only = total_worklists <= 1;
+
         let state_dismiss = state.clone();
         let mut surface = MonoMenu::new("worklist-actions-surface", theme)
             .context_popup("worklist-actions-menu", anchor)
@@ -656,116 +595,319 @@ impl WorklistActionsMenu {
                 state_dismiss.update(cx, LibraryState::close_worklist_actions_menu);
             });
 
-        if menu.empty {
-            let can_paste = state.read(cx).active_worklist_id().is_some()
-                && state
-                    .read(cx)
-                    .track_clipboard()
-                    .is_some_and(|c| !c.track_ids.is_empty());
-            let state_new = state.clone();
-            let state_paste = state.clone();
-            surface = surface
-                .item(
-                    MonoPopupMenuItem::new(
-                        "menu-worklist-new",
-                        t(locale, "shell.worklists.action.newList"),
-                        theme,
-                    )
-                    .icon(IconName::Plus)
-                    .on_click(move |_, _, cx| {
-                        state_new.update(cx, |s, cx| s.create_worklist(None, None, cx));
-                    }),
+        let state_new = state.clone();
+        let state_new_watched = state.clone();
+        let host_new_watched = host.clone();
+        surface = surface
+            .item(
+                MonoPopupMenuItem::new(
+                    "menu-worklist-new",
+                    t(locale, "library.worklist.newCustom"),
+                    theme,
                 )
-                .item(
-                    MonoPopupMenuItem::new(
-                        "menu-worklist-paste",
-                        t(locale, "shell.worklists.action.pasteTracks"),
-                        theme,
-                    )
-                    .icon(IconName::ClipboardPaste)
-                    .disabled(!can_paste)
-                    .on_click(move |_, _, cx| {
-                        state_paste.update(cx, |s, cx| s.paste_tracks_after(None, cx));
-                    }),
-                );
-        } else {
-            let id = menu.worklist_id?;
-            let worklists = state.read(cx).worklists();
-            let worklist_idx = worklists.iter().position(|w| w.id == id)?;
-            let worklist = &worklists[worklist_idx];
-            let only = worklists.len() <= 1;
-            let header = t_args(
-                locale,
-                "shell.worklists.actionsFor",
-                &[("name", worklist.name.as_str())],
-            );
-            let insert_left_idx = worklist_idx as i64;
-            let insert_right_idx = insert_left_idx + 1;
-            let wl_item = |item_id: &'static str,
-                           label_key: &'static str,
-                           icon: IconName,
-                           on_click: Box<dyn Fn(&mut LibraryState, &mut Context<LibraryState>)>| {
-                let s = state.clone();
-                MonoPopupMenuItem::new(item_id, t(locale, label_key), theme)
-                    .icon(icon)
-                    .on_click(move |_, _, cx| s.update(cx, |s, cx| on_click(s, cx)))
-            };
-            let mut del_row = wl_item(
-                "menu-worklist-delete",
-                "shell.worklists.action.delete",
-                IconName::Trash,
-                Box::new(move |s, cx| s.delete_worklist(id, cx)),
+                .icon(IconName::Plus)
+                .on_click(move |_, _, cx| {
+                    state_new.update(cx, |s, cx| s.create_worklist(None, insert_idx, cx));
+                }),
             )
-            .destructive(true)
-            .disabled(only);
-            if only {
-                del_row = del_row.aria_label(format!(
-                    "{} — {}",
-                    t(locale, "shell.worklists.action.delete"),
-                    t(locale, "shell.worklists.lastListDisabled")
-                ));
-            }
-            surface = surface
-                .section_label("worklist-menu-header", header)
-                .item(wl_item(
-                    "menu-worklist-insert-left",
-                    "shell.worklists.action.insertLeft",
-                    IconName::Plus,
-                    Box::new(move |s, cx| s.create_worklist(None, Some(insert_left_idx), cx)),
-                ))
-                .item(wl_item(
-                    "menu-worklist-insert-right",
-                    "shell.worklists.action.insertRight",
-                    IconName::Plus,
-                    Box::new(move |s, cx| s.create_worklist(None, Some(insert_right_idx), cx)),
-                ))
-                .separator()
-                .item(wl_item(
-                    "menu-worklist-rename",
-                    "shell.worklists.action.rename",
-                    IconName::Pencil,
-                    Box::new(move |s, cx| s.start_rename_worklist(id, cx)),
-                ))
-                .item(wl_item(
-                    "menu-worklist-duplicate",
-                    "shell.worklists.action.duplicate",
-                    IconName::Copy,
-                    Box::new(move |s, cx| s.duplicate_worklist(id, cx)),
-                ))
-                .separator()
-                .item(
-                    wl_item(
-                        "menu-worklist-clear",
-                        "shell.worklists.action.clear",
-                        IconName::Eraser,
-                        Box::new(move |s, cx| s.request_clear_worklist(id, cx)),
-                    )
-                    .destructive(true),
+            .item(
+                MonoPopupMenuItem::new(
+                    "menu-worklist-new-watched",
+                    t(locale, "library.worklist.newWatched"),
+                    theme,
                 )
-                .item(del_row);
+                .icon(IconName::FolderOpen)
+                .on_click(move |_, _, cx| {
+                    state_new_watched.update(cx, LibraryState::close_worklist_actions_menu);
+                    host_new_watched.services().open_watched_folder_dialog(cx);
+                }),
+            );
+
+        if is_watched && let Some(wid) = target_id {
+            let state_refresh = state.clone();
+            surface = surface.item(
+                MonoPopupMenuItem::new(
+                    "menu-worklist-refresh-watched",
+                    t(locale, "library.watched.refreshNow"),
+                    theme,
+                )
+                .icon(IconName::RefreshCw)
+                .on_click(move |_, _, cx| {
+                    state_refresh.update(cx, |s, cx| s.refresh_watched_folder(wid, cx));
+                }),
+            );
         }
 
+        let state_rename = state.clone();
+        let state_columns = state.clone();
+        let host_columns = host.clone();
+        surface = surface
+            .separator()
+            .item(
+                MonoPopupMenuItem::new(
+                    "menu-worklist-rename",
+                    t(locale, "library.worklist.rename"),
+                    theme,
+                )
+                .icon(IconName::Pencil)
+                .disabled(target_id.is_none())
+                .on_click(move |_, _, cx| {
+                    if let Some(wid) = target_id {
+                        state_rename.update(cx, |s, cx| s.start_rename_worklist(wid, cx));
+                    }
+                }),
+            )
+            .item(
+                MonoPopupMenuItem::new(
+                    "menu-worklist-columns",
+                    t(locale, "library.worklist.columnSettings"),
+                    theme,
+                )
+                .icon(IconName::Columns3)
+                .on_click(move |_, _, cx| {
+                    if let Some(wid) = target_id {
+                        state_columns.update(cx, |s, cx| s.open_column_settings_dialog(wid, cx));
+                    } else {
+                        state_columns.update(cx, LibraryState::close_worklist_actions_menu);
+                        host_columns.services().open_settings_page(
+                            crate::ID,
+                            crate::SETTINGS_PAGE_PRESETS,
+                            cx,
+                        );
+                    }
+                }),
+            )
+            .separator();
+
+        let state_delete = state.clone();
+        let delete_disabled = target_id.is_none() || only;
+        let mut del_row = MonoPopupMenuItem::new(
+            "menu-worklist-delete",
+            t(locale, "library.worklist.delete"),
+            theme,
+        )
+        .icon(IconName::Trash)
+        .destructive(true)
+        .disabled(delete_disabled)
+        .on_click(move |_, _, cx| {
+            if let Some(wid) = target_id {
+                state_delete.update(cx, |s, cx| s.delete_worklist(wid, cx));
+            }
+        });
+        if only && target_id.is_some() {
+            del_row = del_row.aria_label(format!(
+                "{} — {}",
+                t(locale, "library.worklist.delete"),
+                t(locale, "shell.worklists.lastListDisabled")
+            ));
+        }
+        surface = surface.item(del_row);
+
         Some(surface.into_any_element())
+    }
+}
+
+/// Per-worklist column display dialog opened from `列表列显示设置…`.
+#[derive(Debug)]
+pub(crate) struct WorklistColumnSettingsDialog;
+
+impl WorklistColumnSettingsDialog {
+    pub(crate) fn render(
+        state: &Entity<LibraryState>,
+        host: &PluginHost,
+        cx: &mut App,
+    ) -> Option<AnyElement> {
+        let worklist_id = state.read(cx).column_settings_worklist_id()?;
+        let (worklist_name, presets, selected_preset_id, visible_cols, auto_size) = {
+            let s = state.read(cx);
+            let worklist = s.worklists().iter().find(|w| w.id == worklist_id)?;
+            (
+                worklist.name.clone(),
+                s.column_presets().to_vec(),
+                s.active_worklist_preset_id(),
+                s.library_columns().to_vec(),
+                s.auto_size_columns(),
+            )
+        };
+
+        let theme = host.services().theme(cx);
+        let locale = host.services().locale(cx);
+        let title = t_args(
+            locale,
+            "library.worklist.columnModalTitle",
+            &[("name", worklist_name.as_str())],
+        );
+
+        let current_preset_label = selected_preset_id
+            .and_then(|pid| presets.iter().find(|p| p.id == pid))
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| t(locale, "library.worklist.customOverride").to_owned());
+
+        let preset_options: Vec<_> = presets
+            .iter()
+            .map(|preset| {
+                SelectOption::new(
+                    format!("worklist-col-modal-preset-{}", preset.id),
+                    preset.name.clone(),
+                    preset.id,
+                    Some(preset.id) == selected_preset_id,
+                )
+            })
+            .collect();
+
+        let state_preset = state.clone();
+        let preset_picker = MonoDropdownSelect::new(
+            "worklist-col-modal-preset-trigger",
+            current_preset_label,
+            preset_options,
+            theme,
+        )
+        .icon(IconName::Columns3)
+        .on_select(move |preset_id, _, cx| {
+            state_preset.update(cx, |s, cx| s.select_worklist_column_preset(preset_id, cx));
+        });
+
+        let state_width = state.clone();
+        let width_tabs = MonoSegmentedTabs::new("worklist-col-modal-width-mode", theme)
+            .size(ControlSize::Compact)
+            .selected_index(usize::from(!auto_size))
+            .tabs(vec![
+                MonoSegmentedTab::new(t(locale, "library.presets.widthAdaptive")),
+                MonoSegmentedTab::new(t(locale, "library.presets.widthFixed")),
+            ])
+            .on_select(move |index, _, cx| {
+                state_width.update(cx, |s, cx| s.set_auto_size_columns(index == 0, cx));
+            });
+
+        let last_column = visible_cols.len() <= 1;
+        let mut checkboxes = div()
+            .id("worklist-col-modal-checklist")
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .gap(metrics::SPACE_8);
+        for &col in &ALL_COLUMN_IDS {
+            let shown = visible_cols.contains(&col);
+            let disabled = shown && last_column;
+            let col_text = column_label(locale, col).to_owned();
+            let state_toggle = state.clone();
+            checkboxes = checkboxes.child(
+                div().w(px(COLUMN_MODAL_CHECK_WIDTH_PX)).child(
+                    MonoCheckbox::new(SharedString::from(format!(
+                        "worklist-col-modal-chk-{}",
+                        col.as_str()
+                    )))
+                    .small()
+                    .checked(shown)
+                    .disabled(disabled)
+                    .accessibility_label(col_text.clone())
+                    .child(observed_text(col_text))
+                    .on_change(move |_, _, cx| {
+                        state_toggle.update(cx, |s, cx| s.toggle_column(col, cx));
+                    }),
+                ),
+            );
+        }
+
+        let state_close_hdr = state.clone();
+        let state_close_backdrop = state.clone();
+        let state_close_btn = state.clone();
+        let state_manage = state.clone();
+        let host_manage = host.clone();
+
+        let header = ModalHeader::new(title, theme).close_button(
+            "worklist-col-modal-close-x",
+            t(locale, "shell.close"),
+            move |_, cx| {
+                state_close_hdr.update(cx, LibraryState::close_column_settings_dialog);
+            },
+        );
+
+        let body = div()
+            .id("worklist-col-modal-body")
+            .max_h(px(COLUMN_MODAL_MAX_H_PX))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(metrics::SPACE_12)
+            .child(
+                SettingsCard::new("worklist-col-modal-settings", theme)
+                    .flush_margin()
+                    .field_row(
+                        FieldRow::new(
+                            "worklist-col-modal-preset-row",
+                            t(locale, "library.worklist.followPreset"),
+                            theme,
+                        )
+                        .control(preset_picker),
+                    )
+                    .field_row(
+                        FieldRow::new(
+                            "worklist-col-modal-width-row",
+                            t(locale, "library.settings.widthMode"),
+                            theme,
+                        )
+                        .control(width_tabs),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(metrics::SPACE_8)
+                    .child(FieldLabel::new(
+                        t(locale, "library.presets.availableColumns"),
+                        theme,
+                    ))
+                    .child(
+                        SurfaceCard::subtle(theme)
+                            .p(metrics::SPACE_12)
+                            .child(checkboxes),
+                    ),
+            );
+
+        let footer = ModalFooter::new()
+            .justify_between()
+            .child(
+                MonoButton::new(
+                    "worklist-col-modal-manage-presets",
+                    t(locale, "library.worklist.managePresets"),
+                )
+                .variant(MonoButtonVariant::Secondary)
+                .size(ControlSize::Default)
+                .icon(IconName::SlidersHorizontal)
+                .build(&theme, cx)
+                .on_click(move |_, _, cx| {
+                    state_manage.update(cx, LibraryState::close_column_settings_dialog);
+                    host_manage.services().open_settings_page(
+                        crate::ID,
+                        crate::SETTINGS_PAGE_PRESETS,
+                        cx,
+                    );
+                }),
+            )
+            .child(
+                MonoButton::new("worklist-col-modal-done", t(locale, "shell.close"))
+                    .variant(MonoButtonVariant::Primary)
+                    .size(ControlSize::Default)
+                    .build(&theme, cx)
+                    .on_click(move |_, _, cx| {
+                        state_close_btn.update(cx, LibraryState::close_column_settings_dialog);
+                    }),
+            );
+
+        Some(
+            ModalDialog::new("worklist-column-settings-dialog", theme)
+                .open(true)
+                .width(px(COLUMN_MODAL_WIDTH_PX))
+                .header(header)
+                .footer(footer)
+                .on_close(move |_, cx| {
+                    state_close_backdrop.update(cx, LibraryState::close_column_settings_dialog);
+                })
+                .child(body)
+                .into_any_element(),
+        )
     }
 }
 

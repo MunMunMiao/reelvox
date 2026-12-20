@@ -6,11 +6,17 @@ pub(super) fn handle_key(
     window: &mut Window,
     cx: &mut Context<SettingsDialogView>,
 ) {
-    // Input's Escape action runs first, including cancellation of marked text.
-    if event.keystroke.key == "escape" && view.focused_input(window, cx).is_none() {
-        handle_escape(view, window, cx);
+    if event.keystroke.key == "escape" {
+        if view.locale_select.read(cx).is_open() {
+            view.locale_select.update(cx, |select, cx| select.close(cx));
+            cx.stop_propagation();
+            return;
+        }
+        if view.focused_input(window, cx).is_none() {
+            handle_escape(view, window, cx);
+            cx.stop_propagation();
+        }
     }
-    // Up/Down/Home/End on the sidebar tabs belong to `NavTabs`.
 }
 
 pub(super) fn handle_escape(
@@ -21,9 +27,6 @@ pub(super) fn handle_escape(
     if !view.search_query.is_empty() {
         view.clear_search(window, cx);
         view.search.read(cx).focus_handle(cx).focus(window, cx);
-    } else if let Some((_, focus)) = view.armed_root.take() {
-        focus.focus(window, cx);
-        cx.notify();
     } else if !view
         .active_plugin_controls()
         .cloned()
@@ -33,7 +36,6 @@ pub(super) fn handle_escape(
     {
         view.state.update(cx, |state, cx| state.close_settings(cx));
     }
-    cx.stop_propagation();
 }
 
 pub(super) fn handle_search_key(
@@ -41,15 +43,15 @@ pub(super) fn handle_search_key(
     key: &str,
     window: &mut Window,
     cx: &mut Context<SettingsDialogView>,
-) {
+) -> bool {
     if view.search_query.is_empty() || !view.search.read(cx).focus_handle(cx).is_focused(window) {
-        return;
+        return false;
     }
     if view.search.update(cx, |input, cx| {
         input.marked_text_range(window, cx).is_some()
     }) {
         cx.stop_propagation();
-        return;
+        return true;
     }
     let hits = view.search_hits(cx, &view.search_query);
     if !hits.is_empty() {
@@ -65,4 +67,5 @@ pub(super) fn handle_search_key(
     }
     cx.stop_propagation();
     cx.notify();
+    true
 }

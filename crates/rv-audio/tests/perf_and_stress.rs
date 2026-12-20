@@ -3,10 +3,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rv_audio::{
-    AudioPlayer, AudioPlayerConfig, AudioTrackSource, BiquadEqBank, CoverCache, DecodeOptions,
-    EqBand, PlayerStatus, ReplayGainMode, ReplayGainSettings, cover_hash, decoder_telemetry,
-    global_audio_telemetry, stream_audio_pcm,
+    AudioPlayer, AudioPlayerConfig, AudioTrackSource, BiquadEqBank, CoverCache, EqBand,
+    PlayerStatus, ReplayGainMode, ReplayGainSettings, cover_hash, decoder_telemetry,
+    global_audio_telemetry,
 };
+use rv_core::{DecoderBackendId, DecoderEnginePreference, DecoderPreferences};
 use rv_taglib::{TaglibPictureInput, TaglibWriteOptions};
 
 /// The machine's `ffmpeg`, standing in for the sidecar path `rv-app` injects: `RV_FFMPEG_PATH`
@@ -39,6 +40,7 @@ fn test_player(headless: bool) -> AudioPlayer {
         taglib: None,
         headless,
         ffmpeg_path: Some(ffmpeg()),
+        ffprobe_path: None,
     })
 }
 
@@ -102,6 +104,8 @@ fn make_source(path: &Path, id: i64, seconds: f64, cue_start_ms: Option<i64>) ->
         cue_start_ms,
         cue_end_ms: None,
         replay_gain_db: None,
+        integrated_lufs: None,
+        subtrack: None,
     }
 }
 
@@ -222,7 +226,7 @@ fn rapid_track_switch_seek_stress_and_corrupted_fallback_benchmark() {
         preamp_db: 0.0,
         prevent_clipping: true,
     });
-    assert!(player.load_track(make_source(&wav, 1, 6.0, None), false));
+    assert!(player.load_track(make_source(&wav, 1, 6.0, None)));
 
     let mut seek_us = Vec::with_capacity(50);
     for i in 0..50 {
@@ -254,32 +258,74 @@ fn rapid_track_switch_seek_stress_and_corrupted_fallback_benchmark() {
 
     // 2. FFmpeg stream decode throughput (6.0 s stereo 48 kHz + 10-band EQ).
     let mut chunks = 0usize;
+    let mut total_frames = 0u64;
     let t0 = Instant::now();
-    let summary = stream_audio_pcm(
-        &wav,
-        |pcm| {
-            chunks += 1;
-            std::hint::black_box(pcm.len());
-        },
-        &DecodeOptions {
-            eq_bands: active_bands,
+    let logical = rv_codec::LogicalTrackSource {
+        path: wav.clone(),
+        container_hint: Some("wav".into()),
+        codec_hint: Some("pcm_s16le".into()),
+        cue_start_ms: None,
+        cue_end_ms: None,
+        subtrack: None,
+    };
+    let mut opened = rv_codec::DecoderRegistry::open(
+        &logical,
+        &rv_codec::CodecOpenOptions {
+            preferences: DecoderPreferences {
+                uncompressed_pcm: DecoderEnginePreference::FfmpegSidecar,
+                ..Default::default()
+            },
             ffmpeg_path: Some(ffmpeg()),
-            ..DecodeOptions::default()
+            ffprobe_path: None,
+            known_spec: None,
+            cancel: None,
         },
     )
     .unwrap();
+    let spec = opened.decoder.spec();
+    let mut bank = BiquadEqBank::new(
+        f64::from(spec.sample_rate),
+        usize::from(spec.channels),
+        &active_bands,
+    )
+    .unwrap();
+    let mut raw = rv_codec::SampleBuffer::S16(Vec::new());
+    let mut f64_buf = Vec::new();
+    loop {
+        let frames = opened.decoder.read_chunk(&mut raw).unwrap();
+        if frames == 0 {
+            break;
+        }
+        chunks += 1;
+        total_frames += frames as u64;
+        let slice = match &raw {
+            rv_codec::SampleBuffer::S16(v) => rv_dsp::SampleSlice::S16(v),
+            rv_codec::SampleBuffer::S24(v) => rv_dsp::SampleSlice::S24(v),
+            rv_codec::SampleBuffer::S32(v) => rv_dsp::SampleSlice::S32(v),
+            rv_codec::SampleBuffer::F32(v) => rv_dsp::SampleSlice::F32(v),
+            rv_codec::SampleBuffer::F64(v) => rv_dsp::SampleSlice::F64(v),
+            rv_codec::SampleBuffer::Dsd(_) => rv_dsp::SampleSlice::F32(&[]),
+        };
+        rv_dsp::samples_to_f64(slice, &mut f64_buf);
+        bank.process_block_f64(&mut f64_buf);
+        std::hint::black_box(f64_buf.len());
+    }
+    drop(opened);
     let ffmpeg_decode_elapsed = t0.elapsed();
-    let ffmpeg_msps =
-        ((summary.total_frames * 2) as f64 / 1e6) / ffmpeg_decode_elapsed.as_secs_f64();
+    let ffmpeg_msps = ((total_frames * 2) as f64 / 1e6) / ffmpeg_decode_elapsed.as_secs_f64();
 
     // 3. Rapid FFmpeg fallback track-switch + seek stress with FD & zombie-process leak verification!
     #[cfg(unix)]
     let fds_before = count_open_fds();
 
+    player.set_decoder_preferences(DecoderPreferences {
+        uncompressed_pcm: DecoderEnginePreference::FfmpegSidecar,
+        ..Default::default()
+    });
     let t0 = Instant::now();
     for i in 0..15 {
         let src = make_source(&wav, 100 + i, 6.0, Some(50));
-        assert!(player.load_and_play(src, true));
+        assert!(player.load_and_play(src));
     }
     for i in 0..10 {
         player.seek(0.2 + f64::from(i) * 0.25);
@@ -291,10 +337,11 @@ fn rapid_track_switch_seek_stress_and_corrupted_fallback_benchmark() {
     let t0 = Instant::now();
     for i in 0..15 {
         let src = make_source(&wav, 200 + i, 6.0, Some(50));
-        assert!(player.load_and_play(src, true));
+        assert!(player.load_and_play(src));
     }
     player.stop();
     let switch_avg_ms = t0.elapsed().as_secs_f64() * 1000.0 / 15.0;
+    player.set_decoder_preferences(DecoderPreferences::default());
 
     // 4. Corrupted native header fallback recovery check.
     let ffmpeg = ffmpeg();
@@ -307,8 +354,10 @@ fn rapid_track_switch_seek_stress_and_corrupted_fallback_benchmark() {
         .status()
         .unwrap();
     assert!(status.success());
-    assert!(player.load_and_play(make_source(&corrupted_wav, 999, 0.4, None), true));
-    assert!(player.state().is_transcoded);
+    assert!(player.load_and_play(make_source(&corrupted_wav, 999, 0.4, None)));
+    assert!(player.state().signal_path.as_ref().is_some_and(|sp| {
+        sp.fallback_engaged && sp.decoder_backend == DecoderBackendId::FfmpegSidecar
+    }));
     assert!(player.telemetry().native_fallback_recoveries >= 1);
     player.stop();
     drop(player);
@@ -529,7 +578,7 @@ fn replay_gain_metadata_read_with_large_cover_benchmark() {
     let loads = 40usize;
     let t0 = Instant::now();
     for i in 0..loads {
-        assert!(player.load_track(flacs[i % 2].clone(), false));
+        assert!(player.load_track(flacs[i % 2].clone()));
     }
     let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
     println!(
@@ -595,7 +644,7 @@ fn active_playback_44k1_cpu_and_watch_cadence_benchmark() {
         });
     });
 
-    assert!(player.load_and_play(source, false));
+    assert!(player.load_and_play(source));
     std::thread::sleep(Duration::from_secs_f64(bench_secs));
     player.stop();
     stop_watch.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -644,7 +693,7 @@ fn headless_wake_and_resume_latency_benchmark() {
     player.set_pause_suspend_grace(Duration::from_millis(40));
 
     // 1. Resume of a loaded track from an idle, parked output thread.
-    assert!(player.load_track(make_source(&wav, 1, 4.0, None), false));
+    assert!(player.load_track(make_source(&wav, 1, 4.0, None)));
     std::thread::sleep(Duration::from_millis(250));
     let t0 = Instant::now();
     player.resume();
@@ -662,7 +711,7 @@ fn headless_wake_and_resume_latency_benchmark() {
     std::thread::sleep(Duration::from_millis(80));
     let stopped_callbacks = player.stream_callback_count() - cb_stopped;
     let t0 = Instant::now();
-    assert!(player.load_and_play(make_source(&wav, 2, 4.0, None), false));
+    assert!(player.load_and_play(make_source(&wav, 2, 4.0, None)));
     let stop_to_play = t0.elapsed();
     assert!(!player.is_stream_suspended());
 
@@ -743,7 +792,7 @@ fn native_dsp_pipeline_and_hardware_idle_benchmark() {
         preamp_db: -1.0,
         prevent_clipping: true,
     });
-    assert!(headless.load_and_play(source.clone(), false));
+    assert!(headless.load_and_play(source.clone()));
     let mut seek_us = Vec::with_capacity(40);
     for i in 0..40 {
         let pos_secs = 0.2 + (i % 10) as f64 * 0.45;
@@ -764,7 +813,7 @@ fn native_dsp_pipeline_and_hardware_idle_benchmark() {
     player.set_volume(0.0);
     player.set_eq_bands(active_bands).unwrap();
     player.set_pause_suspend_grace(Duration::from_millis(40));
-    assert!(player.load_and_play(source.clone(), false));
+    assert!(player.load_and_play(source.clone()));
 
     let (
         hw_available,
@@ -790,7 +839,7 @@ fn native_dsp_pipeline_and_hardware_idle_benchmark() {
         let stop_cb = player.stream_callback_count() - cb0;
 
         let t_play = Instant::now();
-        assert!(player.load_and_play(source, false));
+        assert!(player.load_and_play(source));
         let stop_res_ms = t_play.elapsed().as_secs_f64() * 1000.0;
         assert!(!player.is_stream_suspended());
 

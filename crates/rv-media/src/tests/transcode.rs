@@ -56,11 +56,8 @@ printf 'finished encode' > "$output"
         dest_dir: Some(dest.clone()),
         preset_id: TranscodePresetId::Mp3Cbr320,
         stem: Some("song".into()),
-        id3v2_version: None,
-        time_range: None,
-        tag_overrides: None,
-        cancel: None,
         ffmpeg_path: Some(ffmpeg),
+        ..Default::default()
     })
     .await
     .unwrap();
@@ -82,11 +79,7 @@ async fn transcode_concurrent_jobs_publish_distinct_outputs_and_preserve_source(
         dest_dir: Some(scratch.dir.path().to_owned()),
         preset_id: TranscodePresetId::Wav,
         stem: Some("song".into()),
-        id3v2_version: None,
-        time_range: None,
-        tag_overrides: None,
-        cancel: None,
-        ffmpeg_path: None,
+        ..Default::default()
     };
     let second = TranscodeFileRequest {
         stem: Some(if case_insensitive { "Song" } else { "song" }.into()),
@@ -118,6 +111,10 @@ async fn transcodes_presets_collision_cancel_and_batch() {
             TranscodePresetId::Flac,
             TranscodePresetId::Opus160,
             TranscodePresetId::Wav,
+            TranscodePresetId::WavPack,
+            TranscodePresetId::Dsf,
+            TranscodePresetId::Aiff,
+            TranscodePresetId::W64,
         ]
     );
     assert!(get_transcode_preset(TranscodePresetId::Flac).lossless);
@@ -164,37 +161,100 @@ async fn transcodes_presets_collision_cancel_and_batch() {
     )
     .unwrap();
     for preset in presets {
+        if preset.id == TranscodePresetId::Dsf {
+            let err = transcode_file(&TranscodeFileRequest {
+                source_path: scratch.path("master-24.flac"),
+                dest_dir: Some(dest.clone()),
+                preset_id: preset.id,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(err.code, TranscodeErrorCode::InvalidInput);
+            continue;
+        }
+        if preset.id == TranscodePresetId::WavPack {
+            let default_supports_wv = crate::resolve_ffmpeg_binary()
+                .ok()
+                .and_then(|p| crate::probe_ffmpeg_capabilities(Some(&p)))
+                .is_some_and(|c| c.muxers.contains("wv") && c.encoders.contains("wavpack"));
+            let path_ffmpeg_with_wv = if default_supports_wv {
+                None
+            } else {
+                std::env::var_os("PATH").and_then(|paths| {
+                    let bin_name = if cfg!(windows) {
+                        "ffmpeg.exe"
+                    } else {
+                        "ffmpeg"
+                    };
+                    std::env::split_paths(&paths)
+                        .map(|dir| dir.join(bin_name))
+                        .find(|cand| {
+                            cand.is_file()
+                                && crate::probe_ffmpeg_capabilities(Some(cand)).is_some_and(|c| {
+                                    c.muxers.contains("wv") && c.encoders.contains("wavpack")
+                                })
+                        })
+                })
+            };
+            if !default_supports_wv && path_ffmpeg_with_wv.is_none() {
+                let err = transcode_file(&TranscodeFileRequest {
+                    source_path: scratch.path("master-24.flac"),
+                    dest_dir: Some(dest.clone()),
+                    preset_id: preset.id,
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err();
+                assert_eq!(err.code, TranscodeErrorCode::TranscodeFailed);
+                continue;
+            }
+            let output = transcode_file(&TranscodeFileRequest {
+                source_path: scratch.path("master-24.flac"),
+                dest_dir: Some(dest.clone()),
+                preset_id: preset.id,
+                ffmpeg_path: path_ffmpeg_with_wv,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            assert!(output.output_path.is_file(), "{}", preset.id.as_str());
+            let probed = probe_audio_file(&output.output_path, None).await.unwrap();
+            assert_eq!(probed.container, preset.container, "{}", preset.id.as_str());
+            continue;
+        }
         let output = transcode_file(&TranscodeFileRequest {
             source_path: scratch.path("master-24.flac"),
             dest_dir: Some(dest.clone()),
             preset_id: preset.id,
-            stem: None,
             id3v2_version: (preset.id == TranscodePresetId::Mp3Cbr320).then_some(3),
-            time_range: None,
-            tag_overrides: None,
-            cancel: None,
-            ffmpeg_path: None,
+            ..Default::default()
         })
         .await
         .unwrap();
         assert!(output.output_path.is_file(), "{}", preset.id.as_str());
-        assert!(output.tags_carried, "{}", preset.id.as_str());
+        let expects_tags = preset.id != TranscodePresetId::W64;
+        assert_eq!(output.tags_carried, expects_tags, "{}", preset.id.as_str());
         assert_eq!(
             output.cover_carried,
-            preset.carries_cover,
+            preset.carries_cover && expects_tags,
             "{}",
             preset.id.as_str()
         );
         let probed = probe_audio_file(&output.output_path, None).await.unwrap();
         assert_eq!(probed.container, preset.container, "{}", preset.id.as_str());
-        let tags = read_audio_metadata(&output.output_path).unwrap();
-        assert_eq!(
-            tags.properties
-                .get("TITLE")
-                .and_then(|values| values.first())
-                .map(String::as_str),
-            Some("七里香 24bit")
-        );
+        if expects_tags {
+            let tags = read_audio_metadata(&output.output_path).unwrap();
+            assert_eq!(
+                tags.properties
+                    .get("TITLE")
+                    .and_then(|values| values.first())
+                    .map(String::as_str),
+                Some("七里香 24bit"),
+                "{}",
+                preset.id.as_str()
+            );
+        }
         if preset.id == TranscodePresetId::Wav {
             assert_eq!(probed.codec, "pcm_s24le");
             assert_eq!(probed.bit_depth, Some(24));
@@ -207,15 +267,11 @@ async fn transcodes_presets_collision_cancel_and_batch() {
         source_path: scratch.path("master-24.flac"),
         dest_dir: Some(dest.clone()),
         preset_id: TranscodePresetId::Flac,
-        stem: None,
-        id3v2_version: None,
-        time_range: None,
         tag_overrides: Some(std::collections::BTreeMap::from([(
             "EMPTY_UNSAVED".into(),
             vec![],
         )])),
-        cancel: None,
-        ffmpeg_path: None,
+        ..Default::default()
     })
     .await
     .unwrap();
@@ -228,14 +284,8 @@ async fn transcodes_presets_collision_cancel_and_batch() {
     );
     let default_dir = transcode_file(&TranscodeFileRequest {
         source_path: scratch.path("master-24.flac"),
-        dest_dir: None,
         preset_id: TranscodePresetId::Flac,
-        stem: None,
-        id3v2_version: None,
-        time_range: None,
-        tag_overrides: None,
-        cancel: None,
-        ffmpeg_path: None,
+        ..Default::default()
     })
     .await
     .unwrap();
@@ -249,14 +299,8 @@ async fn transcodes_presets_collision_cancel_and_batch() {
     assert_eq!(
         transcode_file(&TranscodeFileRequest {
             source_path: PathBuf::new(),
-            dest_dir: None,
             preset_id: TranscodePresetId::Flac,
-            stem: None,
-            id3v2_version: None,
-            time_range: None,
-            tag_overrides: None,
-            cancel: None,
-            ffmpeg_path: None
+            ..Default::default()
         })
         .await
         .unwrap_err()
@@ -269,12 +313,8 @@ async fn transcodes_presets_collision_cancel_and_batch() {
             source_path: scratch.path("master-24.flac"),
             dest_dir: Some(dest.clone()),
             preset_id: TranscodePresetId::Flac,
-            stem: None,
-            id3v2_version: None,
-            time_range: None,
-            tag_overrides: None,
             cancel: Some(cancel),
-            ffmpeg_path: None,
+            ..Default::default()
         })
         .await
         .unwrap_err()
@@ -298,11 +338,13 @@ async fn transcodes_presets_collision_cancel_and_batch() {
             dest_dir: Some(dest.clone()),
             preset_id: TranscodePresetId::Flac,
             stem: Some("slow".into()),
-            id3v2_version: None,
-            time_range: None,
-            tag_overrides: None,
             cancel: Some(mid),
             ffmpeg_path: Some(sleepy),
+            encoder_preferences: rv_core::EncoderPreferences {
+                flac_encoder: rv_core::FlacEncoderPreference::Ffmpeg,
+                ..Default::default()
+            },
+            ..Default::default()
         })
         .await;
         task.abort();
@@ -372,6 +414,7 @@ async fn transcodes_presets_collision_cancel_and_batch() {
             dest_dir: Some(scratch.path("batch-out")),
             preset_id: TranscodePresetId::Flac,
             cancel: None,
+            ..Default::default()
         },
     )
     .await
@@ -421,6 +464,7 @@ async fn worker_tag_write_errors_only_publish_best_effort_failures() {
                 preset_id: TranscodePresetId::Wav,
                 cancel: None,
                 taglib: Some(taglib.clone()),
+                ..Default::default()
             },
             |_| {},
         )

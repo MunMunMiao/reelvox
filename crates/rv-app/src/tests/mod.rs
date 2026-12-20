@@ -13,4 +13,5 @@ mod settings;
 mod shell;
 mod support;
 mod transcode_queue;
+mod v2_services;
 mod worklists;

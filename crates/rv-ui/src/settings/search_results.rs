@@ -1,14 +1,13 @@
-use super::search_index::{
-    filter_settings_search_entries, plugin_search_entry, root_search_entries,
-};
+use super::search_index::{filter_settings_search_entries, plugin_search_entry};
 use super::*;
-use rv_ui_kit::components::MonoButton;
+use rv_components::InteractiveSurface;
 use rv_ui_kit::theme::metrics;
 
 impl SettingsDialogView {
     pub(super) fn search_hits(&self, cx: &gpui_kit::App, query: &str) -> Vec<SettingsSearchEntry> {
         let state = self.state.read(cx);
-        let mut dynamic = root_search_entries(state.locale(), state.library_roots());
+        let caps = state.app().app_capabilities();
+        let mut dynamic = Vec::new();
         let host = state.plugin_host(None);
         for module in PluginRegistry::global(cx).settings_modules() {
             let module_id = module.id();
@@ -38,7 +37,7 @@ impl SettingsDialogView {
                     .map(|entry| plugin_search_entry(module_id, entry)),
             );
         }
-        filter_settings_search_entries(query, state.locale(), &dynamic)
+        filter_settings_search_entries(query, state.locale(), &caps, &dynamic)
     }
 
     pub(super) fn search_results(
@@ -56,12 +55,12 @@ impl SettingsDialogView {
             .flex_1()
             .flex()
             .flex_col()
-            .gap_1()
+            .gap(metrics::SPACE_4)
             .overflow_y_scroll()
             .track_scroll(&self.search_scroll)
             .child(
                 div()
-                    .px_2()
+                    .px(metrics::SPACE_8)
                     .text_size(metrics::FONT_SIZE_XS)
                     .text_color(theme.fg_3)
                     .child(heading),
@@ -71,7 +70,7 @@ impl SettingsDialogView {
                     div()
                         .id("settings-search-empty")
                         .test_support()
-                        .px_2()
+                        .px(metrics::SPACE_8)
                         .text_size(metrics::FONT_SIZE_SM)
                         .text_color(theme.fg_2)
                         .aria_label(empty.clone())
@@ -86,9 +85,7 @@ impl SettingsDialogView {
                         let id = format!("settings-search-result-{}", entry.id);
                         let title = entry.title.clone();
                         let subtitle = entry.subtitle.clone();
-                        MonoButton::bare(id)
-                            .focus_ring()
-                            .build_base(theme)
+                        InteractiveSurface::new(id, *theme)
                             .accessibility_label(title.clone())
                             .flex_col()
                             .when(rtl, |this| this.items_end())
@@ -100,7 +97,7 @@ impl SettingsDialogView {
                                 gpui_kit::transparent_black()
                             })
                             .px(metrics::SPACE_10)
-                            .py_1p5()
+                            .py(metrics::SPACE_6)
                             .rounded(metrics::RADIUS_MD)
                             .when(index != cursor, |row| {
                                 row.hover(|style| style.bg(theme.tab_hover_bg))

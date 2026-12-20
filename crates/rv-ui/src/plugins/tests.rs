@@ -3,12 +3,13 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::base::test_support::texts;
-use gpui_kit::component::label::Label;
+use gpui_kit::prelude::*;
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{
     AnyView, AnyWindowHandle, App, AppContext, ElementId, Entity, MenuItem, Render, SharedString,
-    Subscription, TestAppContext, Window, size,
+    Subscription, TestAppContext, Window, div, size,
 };
 use rv_audio::PlayerStatus;
 use rv_core::{MenuAction, SettingsPatch, WorkspaceState};
@@ -34,7 +35,10 @@ impl Render for ProbeSettingsView {
         _: &mut Window,
         _: &mut gpui_kit::Context<Self>,
     ) -> impl gpui_kit::IntoElement {
-        Label::new("Probe Settings").id("probe-settings-body")
+        div()
+            .id("probe-settings-body")
+            .test_support()
+            .child("Probe Settings")
     }
 }
 
@@ -206,10 +210,14 @@ impl Render for ProbeView {
         _: &mut Window,
         _: &mut gpui_kit::Context<Self>,
     ) -> impl gpui_kit::IntoElement {
+        use gpui_kit::base::TestTextExt as _;
         let track = self
             .track_id
             .map_or_else(|| "—".into(), |id| id.to_string());
-        Label::new(track).id("probe-track")
+        gpui_kit::div()
+            .id("probe-track")
+            .test_support()
+            .child(track.clone().test_text(track))
     }
 }
 
@@ -308,7 +316,6 @@ fn row_menu_groups_plugin_items_by_group_and_order(cx: &mut TestAppContext) {
         window.render_frame(cx);
         window.right_click(format!("track-row-{}", ids[0]), cx);
         let menu = window.within("library-row-menu-surface");
-        let transcode_as_label = rv_i18n::t(rv_core::Locale::EnUs, "transcode.menu.transcodeAs");
         let order = [
             "ctx-row-play",
             "ctx-plugin-probe.item-look",
@@ -318,10 +325,8 @@ fn row_menu_groups_plugin_items_by_group_and_order(cx: &mut TestAppContext) {
             "ctx-plugin-probe.item-fix",
             "ctx-plugin-properties-edit",
             "ctx-plugin-lyrics.track-edit",
-            "ctx-plugin-transcode.dispatch-add",
             "ctx-row-copy",
             "ctx-row-remove-worklist",
-            "ctx-undo-edit",
         ];
         for [first, second] in order.array_windows() {
             assert!(
@@ -329,22 +334,39 @@ fn row_menu_groups_plugin_items_by_group_and_order(cx: &mut TestAppContext) {
                 "{first} should appear above {second}"
             );
         }
+        let inspect_top = menu.find("ctx-plugin-probe.item-look").bounds().top();
+        let edit_top = menu.find("ctx-plugin-probe.item-fix").bounds().top();
+        for inspect_id in [
+            "ctx-plugin-properties-view",
+            "ctx-plugin-forensics.inspector-audit",
+        ] {
+            let y = menu.find(inspect_id).bounds().top();
+            assert!(
+                inspect_top < y && y < edit_top,
+                "{inspect_id} ({y:?}) should sit inside Inspect group ({inspect_top:?}..{edit_top:?})"
+            );
+        }
+        let transcode_sub = menu
+            .find_all_by_role(gpui_kit::Role::MenuItem)
+            .into_iter()
+            .find(|item| item.label().is_some_and(|l| l.contains("Transcode")))
+            .expect("transcode submenu item");
+        let transcode_label = transcode_sub.label().unwrap().to_owned();
         assert!(
-            menu.find("ctx-plugin-transcode.dispatch-add")
-                .bounds()
-                .top()
-                < menu.find_by_label(transcode_as_label).bounds().top()
-                && menu.find_by_label(transcode_as_label).bounds().top()
-                    < menu.find("ctx-row-copy").bounds().top(),
-            "transcode-as submenu should sit between transcode add and copy"
+            menu.find("ctx-row-play").bounds().top() < transcode_sub.bounds().top()
+                && transcode_sub.bounds().top()
+                    < menu.find("ctx-row-remove-worklist").bounds().top(),
+            "transcode submenu should sit inside row menu plugin actions"
         );
         window.press("escape", cx);
         PluginRegistry::install(cx, vec![probe]);
         window.right_click(format!("track-row-{}", ids[0]), cx);
         assert!(
             window
-                .try_find("ctx-plugin-transcode.dispatch-add")
-                .is_none()
+                .within("library-row-menu-surface")
+                .find_all_by_role(gpui_kit::Role::MenuItem)
+                .into_iter()
+                .all(|item| item.label() != Some(transcode_label.as_str()))
         );
     })
     .unwrap();
@@ -373,8 +395,19 @@ fn single_only_item_omitted_for_multi_selection_and_kept_for_single_selection(
                 .find("ctx-plugin-spectrogram.track-inspect")
                 .visible()
         );
+        assert!(
+            window
+                .find("ctx-plugin-forensics.inspector-audit")
+                .visible()
+        );
         assert!(window.find("ctx-plugin-properties-edit").visible());
-        assert!(window.find("ctx-plugin-transcode.dispatch-add").visible());
+        assert!(
+            window
+                .within("library-row-menu-surface")
+                .find_all_by_role(gpui_kit::Role::MenuItem)
+                .into_iter()
+                .any(|item| item.label().is_some_and(|l| l.contains("Transcode")) && item.visible())
+        );
         window.press("escape", cx);
         window.right_click(format!("track-row-{}", ids[2]), cx);
         assert!(window.find("ctx-plugin-probe.item-fix").visible());
@@ -597,28 +630,28 @@ fn plugin_tab_store_keeps_entries_until_their_tabs_close(cx: &mut TestAppContext
     let (store, first, second) = cx.update(|cx| {
         let host = state.read(cx).plugin_host(None);
         let (first, second) = state.update(cx, |state, cx| {
-            (
-                SharedString::from(
-                    state
-                        .add_canvas_block("cover-viewer.live", cx)
-                        .expect("cover-viewer.live"),
-                ),
-                SharedString::from(
-                    state
-                        .run_plugin_command(
-                            "cover-viewer.track",
-                            "view",
-                            Invocation {
-                                track_ids: vec![1],
-                                worklist_id: None,
-                                arg: None,
-                            },
-                            None,
-                            cx,
-                        )
-                        .expect("cover-viewer.track"),
-                ),
-            )
+            state.set_editing_layout(true, cx);
+            let first = SharedString::from(
+                state
+                    .add_canvas_block("cover-viewer.live", cx)
+                    .expect("cover-viewer.live"),
+            );
+            let second = SharedString::from(
+                state
+                    .run_plugin_command(
+                        "cover-viewer.track",
+                        "view",
+                        Invocation {
+                            track_ids: vec![1],
+                            worklist_id: None,
+                            arg: None,
+                        },
+                        None,
+                        cx,
+                    )
+                    .expect("cover-viewer.track"),
+            );
+            (first, second)
         });
         let store = tab_store::<u8>(&host, cx);
         assert_eq!(store.entity_id(), tab_store::<u8>(&host, cx).entity_id());
@@ -632,7 +665,8 @@ fn plugin_tab_store_keeps_entries_until_their_tabs_close(cx: &mut TestAppContext
                 .extend([(first.clone(), 1), (second.clone(), 2)])
         });
         state.update(cx, |state, cx| {
-            state.close_canvas_tabs_by_id(&[first.to_string()], cx)
+            state.close_canvas_tabs_by_id(&[first.to_string()], cx);
+            state.set_editing_layout(false, cx);
         });
         (store, first, second)
     });
@@ -707,6 +741,7 @@ fn explicit_tab_ignores_player_changed(cx: &mut TestAppContext) {
     let [a, b] = seed_playable_tracks(&state, cx);
     let host = cx.read(|cx| state.read(cx).plugin_host(None));
     let (playing_ids, _sub) = cx.update(|cx| record_playing_ids(&host, cx));
+    let canvas_tabs_before = cx.read(|cx| state.read(cx).workspace().tabs.len());
     wait_for_element(cx, window, format!("track-row-{a}"));
     for _ in 0..2 {
         cx.update_window(window, |_, window, cx| {
@@ -716,32 +751,39 @@ fn explicit_tab_ignores_player_changed(cx: &mut TestAppContext) {
         })
         .unwrap();
     }
-    cx.read(|cx| {
-        let tabs: Vec<_> = state
-            .read(cx)
-            .workspace()
-            .tabs
+    let (wid, windows_len) = cx.read(|cx| {
+        let s = state.read(cx);
+        assert_eq!(s.workspace().tabs.len(), canvas_tabs_before);
+        let windows: Vec<_> = s
+            .tool_windows()
             .values()
-            .filter(|tab| tab.plugin == "probe.item")
+            .filter(|rec| rec.entry_id == "probe.item")
             .collect();
-        assert_eq!(tabs.len(), 1);
-        let tab = decode_state::<ProbeTabState>(&tabs[0].state);
+        let tab = decode_state::<ProbeTabState>(&windows[0].tab.state);
         assert_eq!(tab.track_ids, [a]);
+        (windows[0].window_id.clone(), windows.len())
     });
-    assert_probe_track(window, a, cx);
+    assert_eq!(windows_len, 1);
+    let tool_window = crate::app::open_tool_window_sync_for_test(
+        cx,
+        state.clone(),
+        wid,
+        size(gpui_kit::px(640.), gpui_kit::px(480.)),
+    )
+    .expect("probe.item standalone tool window");
+    assert_probe_track(tool_window, a, cx);
 
     play_probe_track(window, &state, b, cx);
     assert_eq!(*playing_ids.borrow(), [Some(b)]);
-    assert_probe_track(window, a, cx);
+    assert_probe_track(tool_window, a, cx);
     cx.read(|cx| {
         assert!(
             state
                 .read(cx)
-                .workspace()
-                .tabs
+                .tool_windows()
                 .values()
-                .filter(|tab| tab.plugin == "probe.item")
-                .all(|tab| tab.title.is_none())
+                .filter(|rec| rec.entry_id == "probe.item")
+                .all(|rec| rec.tab.title.is_none())
         )
     });
 }
@@ -992,28 +1034,35 @@ fn workspace_tab_close_for_synced_and_settings_removals(cx: &mut TestAppContext)
     install_probe(cx);
     let Boot { state, .. } = boot(cx);
     let host = cx.read(|cx| state.read(cx).plugin_host(None));
-    let (closed, _sub) = cx.update(|cx| record_closed_tabs(&host, cx));
     let [synced, patched, kept] = cx.update(|cx| {
         state.update(cx, |state, cx| {
-            [1_i64, 2, 3].map(|track_id| {
-                SharedString::from(
-                    state
-                        .run_plugin_command(
-                            "probe.item",
-                            "look",
-                            Invocation {
-                                track_ids: vec![track_id],
-                                worklist_id: None,
-                                arg: None,
-                            },
-                            None,
-                            cx,
-                        )
-                        .unwrap(),
-                )
-            })
+            let mut workspace = WorkspaceState::from_preset(rv_core::LayoutPresetId::Blank);
+            let ids = [1_i64, 2, 3].map(|track_id| {
+                let tab_id = format!("probe-item-{track_id}");
+                workspace.tabs.insert(
+                    tab_id.clone(),
+                    rv_core::TabRecord {
+                        id: tab_id.clone(),
+                        plugin: "probe.item".into(),
+                        run_id: format!("look:{track_id}"),
+                        title: None,
+                        state: serde_json::json!({ "track_ids": [track_id] }),
+                    },
+                );
+                let col = u16::try_from((track_id - 1) * 8).unwrap();
+                workspace.items.push(rv_core::CanvasItem::Block {
+                    id: format!("probe-block-{track_id}"),
+                    tab_id: tab_id.clone(),
+                    rect: rv_core::GridRect::new(col, 0, 8, 8),
+                });
+                SharedString::from(tab_id)
+            });
+            workspace.normalize();
+            state.apply_synced_workspace(workspace, "seed", cx);
+            ids
         })
     });
+    let (closed, _sub) = cx.update(|cx| record_closed_tabs(&host, cx));
     cx.update(|cx| {
         state.update(cx, |state, cx| {
             let mut workspace = state.workspace().clone();
@@ -1052,26 +1101,31 @@ fn workspace_tab_close_for_sanitized_unknown_plugin(cx: &mut TestAppContext) {
     install_probe(cx);
     let Boot { state, .. } = boot(cx);
     let host = cx.read(|cx| state.read(cx).plugin_host(None));
-    let (closed, _sub) = cx.update(|cx| record_closed_tabs(&host, cx));
     let id = cx.update(|cx| {
         state.update(cx, |state, cx| {
-            SharedString::from(
-                state
-                    .run_plugin_command(
-                        "probe.item",
-                        "look",
-                        Invocation {
-                            track_ids: vec![1],
-                            worklist_id: None,
-                            arg: None,
-                        },
-                        None,
-                        cx,
-                    )
-                    .unwrap(),
-            )
+            let mut workspace = WorkspaceState::from_preset(rv_core::LayoutPresetId::Blank);
+            let tab_id = "probe-item-sanitize".to_owned();
+            workspace.tabs.insert(
+                tab_id.clone(),
+                rv_core::TabRecord {
+                    id: tab_id.clone(),
+                    plugin: "probe.item".into(),
+                    run_id: "look:1".into(),
+                    title: None,
+                    state: serde_json::json!({ "track_ids": [1_i64] }),
+                },
+            );
+            workspace.items.push(rv_core::CanvasItem::Block {
+                id: "probe-block-sanitize".into(),
+                tab_id: tab_id.clone(),
+                rect: rv_core::GridRect::new(0, 0, 8, 8),
+            });
+            workspace.normalize();
+            state.apply_synced_workspace(workspace, "seed", cx);
+            SharedString::from(tab_id)
         })
     });
+    let (closed, _sub) = cx.update(|cx| record_closed_tabs(&host, cx));
     cx.update(|cx| {
         PluginRegistry::install(cx, builtin_modules());
         state.update(cx, |state, cx| {
@@ -1091,8 +1145,11 @@ fn rebind_tab_run_id_rejects_empty_and_collisions_and_preserves_view_identity(
     let Boot { window, state, .. } = boot(cx);
     let chat_new = cx.update(|cx| {
         state.update(cx, |state, cx| {
+            state.set_editing_layout(true, cx);
             state.apply_layout_preset(rv_core::LayoutPresetId::Blank, cx);
-            state.add_canvas_block("chat", cx).unwrap()
+            let tab = state.add_canvas_block("chat", cx).unwrap();
+            state.set_editing_layout(false, cx);
+            tab
         })
     });
     let session_42 = cx.update(|cx| {
@@ -1219,10 +1276,14 @@ fn open_plugin_tab_dedups_and_sanitizes_invalid_workspace_run_ids(cx: &mut TestA
                     .unwrap(),
                 first
             );
+            state.set_editing_layout(true, cx);
             let popped = state.add_canvas_block("lyrics.live", cx).unwrap();
+            assert_eq!(state.add_canvas_block("lyrics.live", cx).unwrap(), popped);
+            state.set_editing_layout(false, cx);
+            let tool_lyrics = state.launch_default_entry("lyrics.live", None, cx).unwrap();
             assert_eq!(
                 state.launch_default_entry("lyrics.live", None, cx).unwrap(),
-                popped
+                tool_lyrics
             );
             (first, popped)
         })
@@ -1479,7 +1540,7 @@ fn dirty_plugin_tab_still_guards_close_and_quit(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn removed_menu_actions_are_gone(cx: &mut TestAppContext) {
-    assert_eq!(MenuAction::ALL.len(), 70);
+    assert_eq!(MenuAction::ALL.len(), 41);
     let Boot { window, state, .. } = boot(cx);
     let open_meter = cx.read(|cx| {
         let state = state.read(cx);
@@ -1508,11 +1569,12 @@ fn removed_menu_actions_are_gone(cx: &mut TestAppContext) {
             .iter()
             .find(|menu| menu.name.as_ref() == copy.view)
             .unwrap();
+        let plugins_title = rv_i18n::t(locale, "shell.dock.emptyHint");
         let plugins = view
             .items
             .iter()
             .find_map(|item| match item {
-                MenuItem::Submenu(menu) if menu.name.as_ref() == copy.plugins => Some(menu),
+                MenuItem::Submenu(menu) if menu.name.as_ref() == plugins_title => Some(menu),
                 _ => None,
             })
             .unwrap();
@@ -1540,8 +1602,10 @@ fn removed_menu_actions_are_gone(cx: &mut TestAppContext) {
                 "spectrum",
                 "oscilloscope",
                 "spectrogram.live",
+                "forensics.inspector",
                 "chat",
                 "transcode.queue",
+                "dsp.studio",
             ]
         );
         commands
@@ -1555,7 +1619,15 @@ fn removed_menu_actions_are_gone(cx: &mut TestAppContext) {
         window.dispatch_action(Box::new(open_meter), cx);
     })
     .unwrap();
-    cx.read(|cx| assert!(state.read(cx).is_entry_mounted("peak-meter")));
+    cx.read(|cx| {
+        let s = state.read(cx);
+        assert!(!s.is_entry_mounted("peak-meter"));
+        assert!(
+            s.tool_windows()
+                .values()
+                .any(|tw| tw.entry_id == "peak-meter")
+        );
+    });
     cx.update_window(window, |_, window, cx| {
         state.update(cx, |state, cx| state.select_tracks(ids[..2].to_vec(), cx));
         window.press(

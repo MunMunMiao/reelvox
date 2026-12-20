@@ -1,0 +1,24 @@
+[package]
+name = "rv-components"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+description = "Archival matte styled GPUI components built on rv-ui-kit and gpui-base."
+
+[features]
+gpui-fast = ["gpui-kit/gpui-fast", "rv-ui-kit/gpui-fast"]
+test-support = ["gpui-kit/test-support", "rv-ui-kit/test-support"]
+
+[dependencies]
+rv-core.workspace = true
+rv-ui-kit.workspace = true
+gpui-kit.workspace = true
+
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }
+rv-ui-kit = { workspace = true, features = ["test-support"] }
+
+[lints]
+workspace = true

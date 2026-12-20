@@ -1,13 +1,14 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{LogicalStyledExt, TestSupportExt, TestTextExt};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Entity, IntoElement, ParentElement, Styled, div};
-use rv_core::{LibraryQuery, LibraryView};
-use rv_i18n::t;
-use rv_plugin_api::PluginHost;
-use rv_ui_kit::components::{
-    EmptyDensity, EmptyState, MonoButton, MonoButtonSize, MonoButtonVariant,
+use gpui_kit::{AnyElement, App, Entity, IntoElement, ParentElement, Styled, div};
+use rv_components::{
+    ControlSize, EmptyDensity, EmptyState, MonoButton, MonoButtonVariant, MonoDropdownSelect,
+    SelectOption,
 };
+use rv_core::{LibraryQuery, LibraryView, WorklistMode};
+use rv_i18n::{t, t_args};
+use rv_plugin_api::PluginHost;
 use rv_ui_kit::theme::{MonoTheme, metrics};
 
 use crate::state::LibraryState;
@@ -25,7 +26,7 @@ pub(super) struct EmptyOverlayPaint<'a> {
 
 pub(super) fn render_empty_or_state_overlay(
     paint: EmptyOverlayPaint<'_>,
-    cx: &gpui_kit::App,
+    cx: &mut App,
 ) -> AnyElement {
     let EmptyOverlayPaint {
         state,
@@ -73,8 +74,8 @@ pub(super) fn render_empty_or_state_overlay(
                 .action(
                     MonoButton::new("library-retry-btn", t(locale, "library.error.retry"))
                         .variant(MonoButtonVariant::Secondary)
-                        .size(MonoButtonSize::Xs)
-                        .build_base(theme)
+                        .size(ControlSize::Compact)
+                        .build(theme, cx)
                         .on_click(move |_, _, cx| {
                             state_retry.update(cx, LibraryState::reload);
                         }),
@@ -133,8 +134,8 @@ pub(super) fn render_empty_or_state_overlay(
                     t(locale, "library.empty.clearSearch"),
                 )
                 .variant(MonoButtonVariant::Secondary)
-                .size(MonoButtonSize::Xs)
-                .build_base(theme)
+                .size(ControlSize::Compact)
+                .build(theme, cx)
                 .on_click(move |_, _, cx| {
                     host_search.services().set_search_query(None, cx);
                     state_search.update(cx, LibraryState::clear_filters);
@@ -150,8 +151,8 @@ pub(super) fn render_empty_or_state_overlay(
                     t(locale, "library.empty.clearFilters"),
                 )
                 .variant(MonoButtonVariant::Secondary)
-                .size(MonoButtonSize::Xs)
-                .build_base(theme)
+                .size(ControlSize::Compact)
+                .build(theme, cx)
                 .on_click(move |_, _, cx| {
                     state_clear.update(cx, LibraryState::clear_filters);
                 })
@@ -193,43 +194,177 @@ pub(super) fn render_empty_or_state_overlay(
             .into_any_element();
     }
 
+    let (watched_worklist, presets, selected_preset_id) = {
+        let s = state.read(cx);
+        let watched = s
+            .active_worklist()
+            .filter(|w| w.kind == WorklistMode::WatchedFolder || w.is_watched_folder())
+            .cloned();
+        (
+            watched,
+            s.column_presets().to_vec(),
+            s.active_worklist_preset_id(),
+        )
+    };
+
+    let preset_row = (!presets.is_empty()).then(|| {
+        let current_label = selected_preset_id
+            .and_then(|pid| presets.iter().find(|p| p.id == pid))
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| t(locale, "library.worklist.customOverride").to_owned());
+        let options: Vec<_> = presets
+            .iter()
+            .map(|preset| {
+                SelectOption::new(
+                    format!("library-empty-preset-opt-{}", preset.id),
+                    preset.name.clone(),
+                    preset.id,
+                    Some(preset.id) == selected_preset_id,
+                )
+            })
+            .collect();
+        let state_preset = state.clone();
+        let picker = MonoDropdownSelect::new(
+            "library-empty-preset-select",
+            current_label,
+            options,
+            *theme,
+        )
+        .size(ControlSize::Compact)
+        .icon(IconName::Columns3)
+        .on_select(move |preset_id, _, cx| {
+            state_preset.update(cx, |s, cx| s.select_worklist_column_preset(preset_id, cx));
+        });
+        div()
+            .id("library-empty-preset-row")
+            .flex_row_dir(cx)
+            .items_center()
+            .justify_center()
+            .gap(metrics::SPACE_6)
+            .text_size(metrics::FONT_SIZE_XS)
+            .text_color(theme.fg_2)
+            .child(t(locale, "library.empty.columnPreset"))
+            .child(picker)
+    });
+
+    if let Some(watched) = watched_worklist {
+        let watched_path = watched.watched_root_path.as_deref().unwrap_or("—");
+        let body = t_args(
+            locale,
+            "library.watched.emptyBody",
+            &[("path", watched_path)],
+        );
+        let state_refresh = state.clone();
+        let actions = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(metrics::SPACE_10)
+            .child(
+                div()
+                    .w_full()
+                    .flex_row_dir(cx)
+                    .flex_wrap()
+                    .items_center()
+                    .justify_center()
+                    .gap(metrics::SPACE_8)
+                    .child(
+                        MonoButton::new(
+                            "library-refresh-watched-btn",
+                            t(locale, "library.watched.refreshNow"),
+                        )
+                        .variant(MonoButtonVariant::Primary)
+                        .size(ControlSize::Compact)
+                        .icon(IconName::RefreshCw)
+                        .build(theme, cx)
+                        .on_click(move |_, _, cx| {
+                            state_refresh.update(cx, LibraryState::refresh_active_watched_folder);
+                        }),
+                    ),
+            )
+            .children(preset_row);
+
+        return div()
+            .id("library-empty-state")
+            .size_full()
+            .flex_row_dir(cx)
+            .items_center()
+            .justify_center()
+            .child(
+                EmptyState::new(
+                    "library-empty-watched-view",
+                    IconName::FolderOpen,
+                    t(locale, "library.watched.emptyTitle"),
+                    body,
+                    *theme,
+                )
+                .action(actions),
+            )
+            .test_support()
+            .into_any_element();
+    }
+
     let host_files = host.clone();
     let host_folder = host.clone();
+    let host_watched = host.clone();
     let actions = div()
         .w_full()
-        .flex_row_dir(cx)
-        .flex_wrap()
+        .flex()
+        .flex_col()
         .items_center()
-        .justify_center()
-        .gap(metrics::SPACE_8)
+        .gap(metrics::SPACE_10)
         .child(
-            MonoButton::new(
-                "library-import-files-btn",
-                t(locale, "library.import.addFiles"),
-            )
-            .variant(MonoButtonVariant::Primary)
-            .size(MonoButtonSize::Xs)
-            .build_base(theme)
-            .on_click(move |_, _, cx| {
-                host_files
-                    .services()
-                    .open_import_files_dialog(active_worklist_id, cx);
-            }),
+            div()
+                .w_full()
+                .flex_row_dir(cx)
+                .flex_wrap()
+                .items_center()
+                .justify_center()
+                .gap(metrics::SPACE_8)
+                .child(
+                    MonoButton::new(
+                        "library-import-files-btn",
+                        t(locale, "library.import.addMusicFiles"),
+                    )
+                    .variant(MonoButtonVariant::Primary)
+                    .size(ControlSize::Compact)
+                    .build(theme, cx)
+                    .on_click(move |_, _, cx| {
+                        host_files
+                            .services()
+                            .open_import_files_dialog(active_worklist_id, cx);
+                    }),
+                )
+                .child(
+                    MonoButton::new(
+                        "library-import-folder-btn",
+                        t(locale, "library.import.addFolderEllipsis"),
+                    )
+                    .variant(MonoButtonVariant::Secondary)
+                    .size(ControlSize::Compact)
+                    .build(theme, cx)
+                    .on_click(move |_, _, cx| {
+                        host_folder
+                            .services()
+                            .open_import_folder_dialog(active_worklist_id, cx);
+                    }),
+                )
+                .child(
+                    MonoButton::new(
+                        "library-bind-watched-btn",
+                        t(locale, "library.empty.bindWatchedFolder"),
+                    )
+                    .variant(MonoButtonVariant::Secondary)
+                    .size(ControlSize::Compact)
+                    .icon(IconName::FolderOpen)
+                    .build(theme, cx)
+                    .on_click(move |_, _, cx| {
+                        host_watched.services().open_watched_folder_dialog(cx);
+                    }),
+                ),
         )
-        .child(
-            MonoButton::new(
-                "library-import-folder-btn",
-                t(locale, "library.import.addFolder"),
-            )
-            .variant(MonoButtonVariant::Secondary)
-            .size(MonoButtonSize::Xs)
-            .build_base(theme)
-            .on_click(move |_, _, cx| {
-                host_folder
-                    .services()
-                    .open_import_folder_dialog(active_worklist_id, cx);
-            }),
-        );
+        .children(preset_row);
 
     div()
         .id("library-empty-state")

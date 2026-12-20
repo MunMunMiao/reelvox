@@ -25,8 +25,9 @@ fail-fast = false
 filter = '''
     (package(=rv-audio) & (
         binary(=perf_and_stress)
-        | test(/^(decoder::ffmpeg|cache::cover)::|^player::tests::(seek|transport)::|real_device/)
+        | test(/^cache::cover::|^player::tests::(seek|transport)::|real_device/)
     ))
+    | (package(=rv-codec) & test(/^(ffmpeg|encoder::wavpack_dsd_enc)::/))
     | (package(=rv-media) & test(/^(binaries|lyrics|transcoder)::tests::|^tests::(cue_scan|edit_batch|perf_bench|probe_binaries|scan_stream|transcode)::/))
     | (package(=rv-app) & test(/^tests::(coverage|e2e|perf_benchmarks|settings)::/))
     | (package(=rv-app) & binary(=worker_isolation) & test(/^transcode_/))

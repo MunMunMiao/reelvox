@@ -16,6 +16,11 @@ use crate::support::{
     require_regular_file, year_in_text,
 };
 
+pub use crate::flac_cuesheet::{
+    FlacBinaryCueSheet, FlacBinaryCueTrack, read_flac_binary_cuesheet,
+    synthesize_cue_text_from_flac_block5,
+};
+
 fn is_windows_drive_prefix(s: &str) -> bool {
     let b = s.as_bytes();
     b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
@@ -127,6 +132,23 @@ pub struct CueSheet {
 pub struct DecodedCueText {
     pub text: String,
     pub encoding: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmbeddedCueAudioMeta {
+    pub duration_ms: i64,
+    pub container: String,
+    pub codec: String,
+    pub bitrate: Option<i64>,
+    pub sample_rate: Option<i64>,
+    pub channels: Option<i64>,
+    pub bit_depth: Option<i64>,
+    pub has_cover: bool,
+    pub cover_hash: Option<String>,
+}
+
+pub fn is_embedded_cue_row(path: &str, cue_path: Option<&str>) -> bool {
+    cue_path == Some(path)
 }
 
 #[derive(Debug, Clone)]
@@ -376,11 +398,169 @@ pub(crate) async fn parse_cue_sheet_with_cache(
         .parent()
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
     let decoded = decode_cue_buffer(&raw_bytes)?;
-    let body = decoded
-        .text
-        .strip_prefix('\u{feff}')
-        .unwrap_or(&decoded.text);
+    let cue_label = path_to_string(&canonical_cue);
+    let parsed = parse_cue_text_body(&decoded.text, &cue_label, true)?;
 
+    let mut distinct_refs = Vec::new();
+    let mut seen_refs: HashSet<&str> = HashSet::new();
+    for raw_track in &parsed.raw_tracks {
+        if seen_refs.insert(raw_track.backing_rel_path.as_str()) {
+            distinct_refs.push(raw_track.backing_rel_path.clone());
+        }
+    }
+    drop(seen_refs);
+
+    // Every TRACK under one FILE shares its reference: resolve (canonicalize) and stat each
+    // distinct reference once on the blocking pool instead of stalling a Tokio worker.
+    let resolved_backing = tokio::task::spawn_blocking(move || {
+        let mut out = Vec::with_capacity(distinct_refs.len());
+        for rel in distinct_refs {
+            let resolved = resolve_safe_backing_path(&cue_dir, &rel)?;
+            let stat = fs::symlink_metadata(&resolved)
+                .and_then(require_regular_file)
+                .map_err(|error| {
+                    CueError::new(
+                        CueErrorCode::Io,
+                        format!(
+                            "Cannot stat CUE backing file ({}): {error}",
+                            path_to_string(&resolved)
+                        ),
+                    )
+                })?;
+            let size = i64::try_from(stat.len()).unwrap_or(i64::MAX);
+            let mtime = crate::support::mtime_unix_secs(&stat);
+            out.push((rel, resolved, size, mtime));
+        }
+        Ok::<_, CueError>(out)
+    })
+    .await
+    .map_err(|error| {
+        CueError::new(
+            CueErrorCode::Io,
+            format!("CUE backing resolve worker failed: {error}"),
+        )
+    })??;
+
+    let mut meta_cache: HashMap<String, BackingMeta> = HashMap::new();
+    let mut ordered_backing_paths = Vec::new();
+    let mut resolved_refs: HashMap<String, String> = HashMap::with_capacity(resolved_backing.len());
+    for (rel, resolved, size, mtime) in resolved_backing {
+        let key = path_to_string(&resolved);
+        if !meta_cache.contains_key(&key) {
+            let meta = read_backing_audio_meta(
+                &resolved,
+                size,
+                mtime,
+                cached_backing,
+                Arc::clone(&taglib),
+            )
+            .await?;
+            meta_cache.insert(key.clone(), meta);
+            ordered_backing_paths.push(key.clone());
+        }
+        resolved_refs.insert(rel, key);
+    }
+    let mut track_backing_keys = Vec::with_capacity(parsed.raw_tracks.len());
+    for raw_track in &parsed.raw_tracks {
+        if let Some(key) = resolved_refs.get(&raw_track.backing_rel_path) {
+            track_backing_keys.push(key.clone());
+        }
+    }
+    drop(resolved_refs);
+
+    let mut tracks_by_file: HashMap<String, Vec<ParsedRawTrack>> = HashMap::new();
+    for (raw_track, key) in parsed.raw_tracks.into_iter().zip(track_backing_keys) {
+        tracks_by_file.entry(key).or_default().push(raw_track);
+    }
+
+    let mut finalized = Vec::new();
+    for backing_path in &ordered_backing_paths {
+        let Some(meta) = meta_cache.get(backing_path) else {
+            continue;
+        };
+        let Some(group) = tracks_by_file.remove(backing_path) else {
+            continue;
+        };
+        finalize_tracks_for_backing(group, meta, parsed.album_artist.as_deref(), &mut finalized);
+    }
+    finalized.sort_by_key(|track| track.track_no);
+
+    Ok(CueSheet {
+        cue_path: cue_label,
+        encoding: decoded.encoding,
+        album: parsed.album,
+        album_artist: parsed.album_artist,
+        genre: parsed.genre,
+        date: parsed.date.clone(),
+        year: parsed.date.as_deref().and_then(year_in_text),
+        comment: parsed.comment,
+        tracks: finalized,
+        backing_paths: ordered_backing_paths,
+    })
+}
+
+/// Parses an embedded `CUESHEET` text block against the single parent audio file's metadata.
+pub fn parse_embedded_cue_sheet(
+    audio_path: &Path,
+    audio_size: i64,
+    audio_mtime: i64,
+    audio_meta: &EmbeddedCueAudioMeta,
+    cue_text: &str,
+) -> Result<CueSheet, CueError> {
+    let path_str = path_to_string(audio_path);
+    let parsed = parse_cue_text_body(cue_text, &path_str, false)?;
+    let meta = BackingMeta {
+        path: path_str.clone(),
+        size: audio_size,
+        mtime: audio_mtime,
+        duration_ms: audio_meta.duration_ms.max(0),
+        container: audio_meta.container.clone(),
+        codec: audio_meta.codec.clone(),
+        bitrate: audio_meta.bitrate,
+        sample_rate: audio_meta.sample_rate,
+        channels: audio_meta.channels,
+        bit_depth: audio_meta.bit_depth,
+        has_cover: audio_meta.has_cover,
+        cover_hash: audio_meta.cover_hash.clone(),
+    };
+    let mut finalized = Vec::with_capacity(parsed.raw_tracks.len());
+    finalize_tracks_for_backing(
+        parsed.raw_tracks,
+        &meta,
+        parsed.album_artist.as_deref(),
+        &mut finalized,
+    );
+    finalized.sort_by_key(|track| track.track_no);
+
+    Ok(CueSheet {
+        cue_path: path_str.clone(),
+        encoding: "utf-8".to_owned(),
+        album: parsed.album,
+        album_artist: parsed.album_artist,
+        genre: parsed.genre,
+        date: parsed.date.clone(),
+        year: parsed.date.as_deref().and_then(year_in_text),
+        comment: parsed.comment,
+        tracks: finalized,
+        backing_paths: vec![path_str],
+    })
+}
+
+struct ParsedCueBody {
+    album: Option<String>,
+    album_artist: Option<String>,
+    genre: Option<String>,
+    date: Option<String>,
+    comment: Option<String>,
+    raw_tracks: Vec<ParsedRawTrack>,
+}
+
+fn parse_cue_text_body(
+    raw_text: &str,
+    cue_label: &str,
+    require_file_before_track: bool,
+) -> Result<ParsedCueBody, CueError> {
+    let body = raw_text.strip_prefix('\u{feff}').unwrap_or(raw_text);
     let (mut album, mut album_artist, mut genre, mut date, mut comment) =
         (None, None, None, None, None);
     let mut current_file_ref: Option<String> = None;
@@ -399,11 +579,15 @@ pub(crate) async fn parse_cue_sheet_with_cache(
             continue;
         }
         if keyword == "TRACK" {
-            let Some(file_ref) = current_file_ref.clone() else {
-                return Err(CueError::new(
-                    CueErrorCode::Parse,
-                    "TRACK encountered before FILE directive in CUE sheet",
-                ));
+            let file_ref = match current_file_ref.clone() {
+                Some(file_ref) => file_ref,
+                None if !require_file_before_track => String::new(),
+                None => {
+                    return Err(CueError::new(
+                        CueErrorCode::Parse,
+                        "TRACK encountered before FILE directive in CUE sheet",
+                    ));
+                }
             };
             raw_tracks.extend(current_track.take());
             let Some((num_s, mode_s)) =
@@ -483,15 +667,9 @@ pub(crate) async fn parse_cue_sheet_with_cache(
     if raw_tracks.is_empty() {
         return Err(CueError::new(
             CueErrorCode::Parse,
-            format!(
-                "CUE sheet contains no AUDIO tracks: {}",
-                path_to_string(&canonical_cue)
-            ),
+            format!("CUE sheet contains no AUDIO tracks: {cue_label}"),
         ));
     }
-
-    let mut distinct_refs = Vec::new();
-    let mut seen_refs: HashSet<&str> = HashSet::new();
     for raw_track in &raw_tracks {
         if raw_track.index01_ms.is_none() {
             return Err(CueError::new(
@@ -499,136 +677,62 @@ pub(crate) async fn parse_cue_sheet_with_cache(
                 format!("Track {} is missing INDEX 01", raw_track.track_no),
             ));
         }
-        if seen_refs.insert(raw_track.backing_rel_path.as_str()) {
-            distinct_refs.push(raw_track.backing_rel_path.clone());
-        }
-    }
-    drop(seen_refs);
-
-    // Every TRACK under one FILE shares its reference: resolve (canonicalize) and stat each
-    // distinct reference once on the blocking pool instead of stalling a Tokio worker.
-    let resolved_backing = tokio::task::spawn_blocking(move || {
-        let mut out = Vec::with_capacity(distinct_refs.len());
-        for rel in distinct_refs {
-            let resolved = resolve_safe_backing_path(&cue_dir, &rel)?;
-            let stat = fs::symlink_metadata(&resolved)
-                .and_then(require_regular_file)
-                .map_err(|error| {
-                    CueError::new(
-                        CueErrorCode::Io,
-                        format!(
-                            "Cannot stat CUE backing file ({}): {error}",
-                            path_to_string(&resolved)
-                        ),
-                    )
-                })?;
-            let size = i64::try_from(stat.len()).unwrap_or(i64::MAX);
-            let mtime = crate::support::mtime_unix_secs(&stat);
-            out.push((rel, resolved, size, mtime));
-        }
-        Ok::<_, CueError>(out)
-    })
-    .await
-    .map_err(|error| {
-        CueError::new(
-            CueErrorCode::Io,
-            format!("CUE backing resolve worker failed: {error}"),
-        )
-    })??;
-
-    let mut meta_cache: HashMap<String, BackingMeta> = HashMap::new();
-    let mut ordered_backing_paths = Vec::new();
-    let mut resolved_refs: HashMap<String, String> = HashMap::with_capacity(resolved_backing.len());
-    for (rel, resolved, size, mtime) in resolved_backing {
-        let key = path_to_string(&resolved);
-        if !meta_cache.contains_key(&key) {
-            let meta = read_backing_audio_meta(
-                &resolved,
-                size,
-                mtime,
-                cached_backing,
-                Arc::clone(&taglib),
-            )
-            .await?;
-            meta_cache.insert(key.clone(), meta);
-            ordered_backing_paths.push(key.clone());
-        }
-        resolved_refs.insert(rel, key);
-    }
-    let mut track_backing_keys = Vec::with_capacity(raw_tracks.len());
-    for raw_track in &raw_tracks {
-        if let Some(key) = resolved_refs.get(&raw_track.backing_rel_path) {
-            track_backing_keys.push(key.clone());
-        }
-    }
-    drop(resolved_refs);
-
-    let mut tracks_by_file: HashMap<String, Vec<ParsedRawTrack>> = HashMap::new();
-    for (raw_track, key) in raw_tracks.into_iter().zip(track_backing_keys) {
-        tracks_by_file.entry(key).or_default().push(raw_track);
     }
 
-    let mut finalized = Vec::new();
-    for backing_path in &ordered_backing_paths {
-        let Some(meta) = meta_cache.get(backing_path) else {
-            continue;
-        };
-        let Some(group) = tracks_by_file.remove(backing_path) else {
-            continue;
-        };
-        let next_starts = group
-            .iter()
-            .skip(1)
-            .map(|next| next.index01_ms)
-            .chain([None])
-            .collect::<Vec<_>>();
-        for (current, next_start) in group.into_iter().zip(next_starts) {
-            let Some(index01) = current.index01_ms else {
-                continue;
-            };
-            let start_ms = index01.min(meta.duration_ms);
-            let raw_end = next_start.unwrap_or(meta.duration_ms);
-            let end_ms = start_ms.max(raw_end.min(meta.duration_ms));
-            finalized.push(CueTrack {
-                track_no: current.track_no,
-                backing_path: meta.path.clone(),
-                backing_size: meta.size,
-                backing_mtime: meta.mtime,
-                container: meta.container.clone(),
-                codec: meta.codec.clone(),
-                duration_ms: (end_ms - start_ms).max(0),
-                bitrate: meta.bitrate,
-                sample_rate: meta.sample_rate,
-                channels: meta.channels,
-                bit_depth: meta.bit_depth,
-                has_cover: meta.has_cover,
-                cover_hash: meta.cover_hash.clone(),
-                artist: current
-                    .track_performer
-                    .clone()
-                    .or_else(|| album_artist.clone()),
-                title: current.title,
-                track_performer: current.track_performer,
-                isrc: current.isrc,
-                start_ms,
-                end_ms,
-            });
-        }
-    }
-    finalized.sort_by_key(|track| track.track_no);
-
-    Ok(CueSheet {
-        cue_path: path_to_string(&canonical_cue),
-        encoding: decoded.encoding,
+    Ok(ParsedCueBody {
         album,
         album_artist,
         genre,
-        date: date.clone(),
-        year: date.as_deref().and_then(year_in_text),
+        date,
         comment,
-        tracks: finalized,
-        backing_paths: ordered_backing_paths,
+        raw_tracks,
     })
+}
+
+fn finalize_tracks_for_backing(
+    group: Vec<ParsedRawTrack>,
+    meta: &BackingMeta,
+    album_artist: Option<&str>,
+    finalized: &mut Vec<CueTrack>,
+) {
+    let next_starts = group
+        .iter()
+        .skip(1)
+        .map(|next| next.index01_ms)
+        .chain([None])
+        .collect::<Vec<_>>();
+    for (current, next_start) in group.into_iter().zip(next_starts) {
+        let Some(index01) = current.index01_ms else {
+            continue;
+        };
+        let start_ms = index01.min(meta.duration_ms);
+        let raw_end = next_start.unwrap_or(meta.duration_ms);
+        let end_ms = start_ms.max(raw_end.min(meta.duration_ms));
+        finalized.push(CueTrack {
+            track_no: current.track_no,
+            backing_path: meta.path.clone(),
+            backing_size: meta.size,
+            backing_mtime: meta.mtime,
+            container: meta.container.clone(),
+            codec: meta.codec.clone(),
+            duration_ms: (end_ms - start_ms).max(0),
+            bitrate: meta.bitrate,
+            sample_rate: meta.sample_rate,
+            channels: meta.channels,
+            bit_depth: meta.bit_depth,
+            has_cover: meta.has_cover,
+            cover_hash: meta.cover_hash.clone(),
+            artist: current
+                .track_performer
+                .clone()
+                .or_else(|| album_artist.map(str::to_owned)),
+            title: current.title,
+            track_performer: current.track_performer,
+            isrc: current.isrc,
+            start_ms,
+            end_ms,
+        });
+    }
 }
 
 pub fn cue_sheet_to_new_tracks(sheet: &CueSheet) -> Vec<NewTrack> {

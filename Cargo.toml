@@ -7,11 +7,14 @@ members = [
     "crates/rv-taglib",
     "crates/rv-db",
     "crates/rv-secrets",
+    "crates/rv-codec",
+    "crates/rv-dsp",
     "crates/rv-media",
     "crates/rv-audio",
     "crates/rv-ai",
     "crates/rv-app",
     "crates/rv-ui-kit",
+    "crates/rv-components",
     "crates/rv-plugin-api",
     "crates/plugins/*",
     "crates/rv-ui",
@@ -22,11 +25,14 @@ default-members = [
     "crates/rv-taglib",
     "crates/rv-db",
     "crates/rv-secrets",
+    "crates/rv-codec",
+    "crates/rv-dsp",
     "crates/rv-media",
     "crates/rv-audio",
     "crates/rv-ai",
     "crates/rv-app",
     "crates/rv-ui-kit",
+    "crates/rv-components",
     "crates/rv-plugin-api",
     "crates/plugins/*",
     "crates/rv-ui",
@@ -47,14 +53,19 @@ rv-i18n = { path = "crates/rv-i18n", version = "=0.1.0" }
 rv-taglib = { path = "crates/rv-taglib", version = "=0.1.0" }
 rv-db = { path = "crates/rv-db", version = "=0.1.0" }
 rv-secrets = { path = "crates/rv-secrets", version = "=0.1.0" }
+rv-codec = { path = "crates/rv-codec", version = "=0.1.0" }
+rv-dsp = { path = "crates/rv-dsp", version = "=0.1.0" }
 rv-media = { path = "crates/rv-media", version = "=0.1.0" }
 rv-audio = { path = "crates/rv-audio", version = "=0.1.0" }
 rv-ai = { path = "crates/rv-ai", version = "=0.1.0" }
 rv-app = { path = "crates/rv-app", version = "=0.1.0" }
 rv-ui-kit = { path = "crates/rv-ui-kit", version = "=0.1.0" }
+rv-components = { path = "crates/rv-components", version = "=0.1.0" }
 rv-plugin-api = { path = "crates/rv-plugin-api", version = "=0.1.0" }
 rv-plugin-chat = { path = "crates/plugins/chat", version = "=0.1.0" }
 rv-plugin-cover-viewer = { path = "crates/plugins/cover-viewer", version = "=0.1.0" }
+rv-plugin-dsp = { path = "crates/plugins/dsp", version = "=0.1.0" }
+rv-plugin-forensics = { path = "crates/plugins/forensics", version = "=0.1.0" }
 rv-plugin-library = { path = "crates/plugins/library", version = "=0.1.0" }
 rv-plugin-lyrics = { path = "crates/plugins/lyrics", version = "=0.1.0" }
 rv-plugin-oscilloscope = { path = "crates/plugins/oscilloscope", version = "=0.1.0" }
@@ -65,29 +76,42 @@ rv-plugin-spectrogram = { path = "crates/plugins/spectrogram", version = "=0.1.0
 rv-plugin-spectrum = { path = "crates/plugins/spectrum", version = "=0.1.0" }
 rv-plugin-transcode = { path = "crates/plugins/transcode", version = "=0.1.0" }
 
-gpui-kit = "0.13.0"
-gpui-devtools = "0.7.0"
+gpui-kit = { version = "1.0.0", default-features = false, features = ["gpui-pre", "assets", "x11", "web-threads"] }
+gpui-devtools = "0.8.0"
 rig = { version = "0.47.2", default-features = false, features = ["reqwest", "agent", "derive", "rustls", "rmcp", "memory"] }
 rig-rmcp = "0.47.2"
+# Pinned to 0.43.0 (`libsqlite3-sys 0.40.0`) because `rig 0.47.2`'s optional `rig-postgres -> sqlx 0.9.1`
+# resolves `sqlx-sqlite 0.9.1` (`libsqlite3-sys <0.41.0`, `links = "sqlite3"`), conflicting with 0.44.0's `^0.41.0`.
 rusqlite = { version = "0.43.0", features = ["bundled-full"] }
-rodio = "0.23.0"
+symphonia = { version = "0.6.1", default-features = false, features = ["aac", "adpcm", "aiff", "alac", "all-meta", "caf", "flac", "isomp4", "mkv", "mp3", "ogg", "pcm", "vorbis", "wav", "opt-simd"] }
+rubato = { version = "5.1.1", default-features = false, features = ["fft_resampler"] }
+realfft = "3.5.1"
+rustfft = "6.4.1"
 cpal = "0.18.2"
+scarletbook = { version = "1.3.4", default-features = false }
+flacenc = { version = "0.5.1", default-features = false }
+coreaudio-rs = "0.14.2"
+wasapi = "0.28.0"
+# Pinned to 0.11 to share `alsa-sys` (`links = "alsa"`) with `cpal 0.18.2`.
+alsa = "0.11"
+md-5 = "0.11"
 keyring = "4.2.0"
 # Only the diagnostics bundle needs zip, and it writes deflate. The default feature set pulls
 # lzma/xz/zstd/bzip2/aes and, through lzma-rust2, a yanked `sha2 0.11.2`.
-zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
+zip = { version = "9.10.0", default-features = false, features = ["deflate"] }
 rfd = "0.18.0"
 open = "5.4.5"
+notify = "9.0.1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "process", "net"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "stream"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "stream", "socks", "system-proxy"] }
 aes-gcm = "0.11.1"
 base64 = "0.23.1"
 rand = "0.10.5"
 sha2 = "0.11.3"
 blake3 = "1.8.9"
-# Lock-free SPSC ring for the real-time audio path; already in the graph through rodio.
+# Lock-free SPSC ring for the real-time audio path.
 rtrb = "0.4.1"
 chrono = "0.4"
 uuid = { version = "1", features = ["v4", "serde"] }

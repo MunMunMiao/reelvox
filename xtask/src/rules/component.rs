@@ -3,50 +3,117 @@ use std::path::Path;
 
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
 
-use super::ui_roots::{KIT_COMPONENTS_DIR, THEME_FILE, production_files, ui_source_roots};
+use super::ui_roots::{
+    CDK_DIR, KIT_COMPONENTS_DIR, RETIRED_KIT_COMPONENTS_DIR, THEME_FILE, is_business_ui_path,
+    production_files, ui_source_roots,
+};
 use crate::Report;
 use crate::token::{Source, Sources, ident, punct};
 
 const BANS: &[(&str, &str)] = &[
     (
-        "deferred(",
-        "use `rv_ui_kit::components::{ModalDialog, AnchoredPopover, ContextPopup}` or `gpui_kit::component::popover::Popover` instead of raw `deferred(...)`",
-    ),
-    (
         "MODAL_SCRIM",
-        "use `rv_ui_kit::components::{ModalDialog, ConfirmDialog}` instead of raw `MODAL_SCRIM` overlays",
+        "use `rv_components::{ModalDialog, ConfirmDialog}` instead of raw `MODAL_SCRIM` overlays",
     ),
     (
         "bounded_popover",
-        "use `rv_ui_kit::components::AnchoredPopover` instead of legacy `bounded_popover`",
+        "use `rv_components::AnchoredPopover` instead of legacy `bounded_popover`",
     ),
     (
         "checkbox_button",
-        "use `rv_ui_kit::components::MonoCheckbox` instead of legacy `checkbox_button`",
+        "use `rv_components::MonoCheckbox` instead of legacy `checkbox_button`",
     ),
     (
         "status_tag",
-        "use `rv_ui_kit::components::StatusBadge` instead of legacy `status_tag`",
+        "use `rv_components::StatusBadge` instead of legacy `status_tag`",
     ),
     (
         "chat_button",
-        "use `rv_ui_kit::components::MonoButton` instead of legacy `chat_button`",
+        "use `rv_components::MonoButton` instead of legacy `chat_button`",
     ),
     (
         "confirm_danger_action(",
-        "use `rv_ui_kit::components::InlineConfirm` instead of a hand-rolled inline confirmation",
+        "use `rv_components::InlineConfirm` instead of a hand-rolled inline confirmation",
     ),
     (
         "modal_scrim(",
-        "use `rv_ui_kit::components::{ModalDialog, ConfirmDialog}` instead of painting a scrim colour",
+        "use `rv_components::{ModalDialog, ConfirmDialog}` instead of painting a scrim colour",
     ),
     (
         "analyzer_config_popover",
-        "use `rv_ui_kit::components::BlockSettingsPopover` instead of retired `analyzer_config_popover`",
+        "use cascading `rv_components::{MonoMenu, MonoSubmenu, MonoPopupMenuItem}` instead of retired `analyzer_config_popover`",
+    ),
+    (
+        "BlockSettingsPopover",
+        "use cascading `rv_components::{MonoMenu, MonoSubmenu, MonoPopupMenuItem}` instead of retired `BlockSettingsPopover`",
+    ),
+    (
+        "settings_entity_row(",
+        "use `rv_components::EntityListRow` instead of retired `rv-plugin-api::settings::settings_entity_row`",
+    ),
+    (
+        "settings_collection_header(",
+        "use `rv_components::CollectionToolbar` instead of retired `rv-plugin-api::settings::settings_collection_header`",
+    ),
+    (
+        "settings_detail_back_bar(",
+        "use `rv_components::DetailPageScaffold` instead of retired `rv-plugin-api::settings::settings_detail_back_bar`",
+    ),
+    (
+        "settings_loading_row(",
+        "use `rv_components::LoadingRow` instead of retired `rv-plugin-api::settings::settings_loading_row`",
+    ),
+    (
+        "analyzer_header(",
+        "use `rv_components::PaneHeader` instead of retired `rv-plugin-api::realtime::analyzer_header`",
+    ),
+    (
+        "analyzer_overflow_button(",
+        "use `rv_components::OverflowMenuButton` instead of retired `rv-plugin-api::realtime::analyzer_overflow_button`",
+    ),
+    (
+        "preview_table(",
+        "use `rv_components::{DataTable, KeyValueTable}` instead of retired `rv-plugin-api::pane::preview_table`",
+    ),
+    (
+        "MonoButtonSize",
+        "use unified `rv_components::ControlSize` instead of retired `MonoButtonSize`",
+    ),
+    (
+        "MonoInputSize",
+        "use unified `rv_components::ControlSize` instead of retired `MonoInputSize`",
     ),
 ];
 
-/// The retired `mono_*` button helpers; every button is now `rv_ui_kit::components::MonoButton`.
+/// The sole module allowed to call `gpui_kit::deferred(...)`.
+const PORTAL_FILE: &str = "crates/rv-ui-kit/src/cdk/portal.rs";
+
+/// CDK submodules wrapped by `rv-components` that business UI crates may not import directly.
+const FORBIDDEN_CDK_MODULES: &[&str] = &["overlay", "dialog", "menu", "portal"];
+
+/// Headless WAI-ARIA roles owned by `crates/rv-ui-kit/src/cdk/` primitives (`CdkListbox`, `CdkMenu`, `CdkStepper`).
+const CDK_ALLOWED_ROLES: &[&str] = &["ListBox", "Menu", "TabList", "Tab"];
+
+/// Raw border methods banned outside `crates/rv-components/src/`.
+/// Business modules compose borders exclusively through `SurfaceCard`, `SettingsCard`,
+/// `Divider`, `PaneHeader`, `PaneFooter`, `CollectionCard`, `KeyValueTable`, and `DataTable`.
+const RAW_BORDER_METHODS: &[&str] = &[
+    "border",
+    "border_1",
+    "border_2",
+    "border_t",
+    "border_b",
+    "border_l",
+    "border_r",
+    "border_s",
+    "border_e",
+    "border_t_1",
+    "border_b_1",
+    "border_l_1",
+    "border_r_1",
+];
+
+/// The retired `mono_*` button helpers; every button is now `rv_components::MonoButton`.
 const LEGACY_BUTTONS: &[&str] = &[
     "mono_button",
     "mono_icon_button",
@@ -76,33 +143,16 @@ const RETIRED_SHADOWS: &[&str] = &[
     "mono_modal_shadow",
 ];
 
-/// Verified zero-growth caps for raw `.border_1()` outside the component layer.
+/// Verified zero-growth caps for raw `.border*()` outside the component layer.
 ///
 /// Every listed site sits below a `[DOMAIN_EXCEPTION]` comment in its source. Anything
-/// else belongs in `SurfaceCard`, `SelectableCard`, `MonoSelect`, `CodeCard`, or
-/// `MonoButtonVariant::Field`.
-const RAW_BORDER_EXCEPTION_CAPS: &[(&str, usize, &str)] = &[
-    (
-        "crates/rv-ui/src/dialogs/image_viewer_window.rs",
-        3,
-        "[DOMAIN_EXCEPTION] Full-bleed image viewer dark-chrome hairlines (toolbar pill, tool button, stage frame) that deliberately ignore the app surface palette.",
-    ),
-    (
-        "crates/rv-ui/src/settings/appearance.rs",
-        3,
-        "[DOMAIN_EXCEPTION] Miniature theme-preview swatch paints the previewed theme's own `card_border`, not the live theme's surface border.",
-    ),
-    (
-        "crates/rv-ui/src/welcome/presets.rs",
-        2,
-        "[DOMAIN_EXCEPTION] Miniature layout-preset preview draws wireframe room borders at thumbnail scale.",
-    ),
-    (
-        "crates/plugins/library/src/table/mod.rs",
-        1,
-        "[DOMAIN_EXCEPTION] `ExternalPaths` drag-over accent border is applied through `drag_over`'s style callback, which `SurfaceCard` cannot express.",
-    ),
-];
+/// else belongs in `SurfaceCard`, `SettingsCard`, `Divider`, `PaneHeader`, `PaneFooter`,
+/// `SelectableCard`, `MonoSelect`, `CodeCard`, or `MonoButtonVariant::Field`.
+const RAW_BORDER_EXCEPTION_CAPS: &[(&str, usize, &str)] = &[(
+    "crates/rv-ui/src/dialogs/image_viewer_window.rs",
+    2,
+    "[DOMAIN_EXCEPTION] Full-bleed image viewer dark-chrome hairlines (toolbar pill, stage frame) that deliberately ignore the app surface palette.",
+)];
 
 // Verified zero-growth caps; never raise counts or omit the domain rationale.
 const CANVAS_EXCEPTION_CAPS: &[(&str, usize, &str)] = &[
@@ -149,14 +199,19 @@ const LAYER2_ROLE_HOSTS: &[&str] = &[
     "ContextPopup",
     "AlertBanner",
     "MonoMenuRow",
+    "NavTabs",
+    "UnderlineTabs",
 ];
 
 #[derive(Default)]
 struct Sites {
     banned: Vec<(usize, usize)>,
+    gpui_component_refs: Vec<usize>,
     legacy_buttons: Vec<(usize, &'static str)>,
     scrims: Vec<(usize, &'static str)>,
     glyphs: Vec<(usize, char)>,
+    deferred: Vec<usize>,
+    forbidden_cdk_refs: Vec<(usize, String)>,
     canvas: Vec<usize>,
     roles: Vec<(usize, String)>,
     anchored: Vec<usize>,
@@ -169,6 +224,11 @@ struct Sites {
     upstream_neg_px_margin: Vec<(usize, &'static str, &'static str)>,
     uses_popover_host: bool,
     compact_select_calls: Vec<usize>,
+    build_base_calls: Vec<usize>,
+    mono_button_bare: Vec<usize>,
+    kit_style_overrides: Vec<(usize, &'static str, String)>,
+    settings_compact_forms: Vec<(usize, &'static str)>,
+    settings_small_switches: Vec<usize>,
 }
 
 fn call_args(token: Option<&TokenTree>) -> bool {
@@ -187,37 +247,41 @@ fn preceded_by_segment(tokens: &[TokenTree], i: usize, segment: &str) -> bool {
     i >= 3 && ident(&tokens[i - 3], segment) && path_separator(&tokens[i - 2..])
 }
 
-/// Upstream `gpui-component` interactive controls that MUST go through an `rv-ui-kit`
-/// wrapper outside `crates/rv-ui-kit/src/components/` so cursor, focus-halo and a11y
+/// Styled `gpui-base` wrappers that MUST be used via `rv-components`
+/// outside `crates/rv-components/src/` so cursor, focus-halo and a11y
 /// primitives stay guaranteed app-wide.
 const RAW_UPSTREAM_NEW_CONTROLS: &[(&str, &str)] = &[
     (
         "Command",
-        "use `rv_ui_kit::components::MonoCommand` instead of raw `Command::new(..)`",
+        "use `rv_components::MonoCommand` instead of raw `Command::new(..)`",
     ),
     (
         "CommandGroup",
-        "use `rv_ui_kit::components::MonoCommandGroup` instead of raw `CommandGroup::new(..)`",
+        "use `rv_components::MonoCommandGroup` instead of raw `CommandGroup::new(..)`",
     ),
     (
         "CommandItem",
-        "use `rv_ui_kit::components::MonoCommandItem` instead of raw `CommandItem::new(..)`",
+        "use `rv_components::MonoCommandItem` instead of raw `CommandItem::new(..)`",
     ),
     (
         "Checkbox",
-        "use `rv_ui_kit::components::MonoCheckbox` instead of raw `Checkbox::new(..)`",
+        "use `rv_components::MonoCheckbox` instead of raw `Checkbox::new(..)`",
     ),
     (
         "Switch",
-        "use `rv_ui_kit::components::MonoSwitch` instead of raw `Switch::new(..)`",
+        "use `rv_components::MonoSwitch` instead of raw `Switch::new(..)`",
     ),
     (
         "Progress",
-        "use `rv_ui_kit::components::MonoProgress` instead of raw `Progress::new(..)`",
+        "use `rv_components::MonoProgress` instead of raw `Progress::new(..)`",
     ),
     (
         "Select",
-        "use `rv_ui_kit::components::MonoSelect` instead of raw `Select::new(..)`",
+        "use `rv_components::MonoSelect` instead of raw `Select::new(..)`",
+    ),
+    (
+        "Button",
+        "use `rv_components::{MonoButton, InteractiveSurface, StatusBarTrigger, FocusRevealLink}` instead of raw `Button::new(..)`",
     ),
 ];
 /// `Type::method(..)` with a specific `method` name at `i` (the path may be qualified).
@@ -545,6 +609,13 @@ fn scan_primitives(stream: TokenStream, sites: &mut Sites) {
             TokenTree::Group(group) => scan_primitives(group.stream(), sites),
             TokenTree::Ident(name) => {
                 let line = name.span().start().line;
+                if name == "gpui_component"
+                    || (name == "gpui_kit"
+                        && path_separator(&tokens[i + 1..])
+                        && tokens.get(i + 3).is_some_and(|tok| ident(tok, "component")))
+                {
+                    sites.gpui_component_refs.push(line);
+                }
                 let direct_call =
                     call_args(tokens.get(i + 1)) && !(i > 0 && punct(&tokens[i - 1], '.'));
                 for (ban, &(pattern, _)) in BANS.iter().enumerate() {
@@ -557,13 +628,16 @@ fn scan_primitives(stream: TokenStream, sites: &mut Sites) {
                         sites.banned.push((line, ban));
                     }
                 }
+                if name == "deferred" && direct_call {
+                    sites.deferred.push(line);
+                }
                 if name == "canvas" && direct_call {
                     sites.canvas.push(line);
                 }
                 if name == "anchored" && direct_call {
                     sites.anchored.push(line);
                 }
-                if name == "border_1"
+                if RAW_BORDER_METHODS.iter().any(|m| name == m)
                     && call_args(tokens.get(i + 1))
                     && i > 0
                     && punct(&tokens[i - 1], '.')
@@ -587,8 +661,18 @@ fn scan_primitives(stream: TokenStream, sites: &mut Sites) {
                     sites.raw_upstream_controls.push((
                         line,
                         "PopupMenuItem",
-                        "use `rv_ui_kit::components::MonoPopupMenuItem` instead of raw `PopupMenuItem::*`",
+                        "use `rv_components::MonoPopupMenuItem` instead of raw `PopupMenuItem::*`",
                     ));
+                }
+                if i > 0
+                    && punct(&tokens[i - 1], '.')
+                    && name == "build_base"
+                    && call_args(tokens.get(i + 1))
+                {
+                    sites.build_base_calls.push(line);
+                }
+                if associated_call_named(&tokens, i, "MonoButton", "bare") {
+                    sites.mono_button_bare.push(line);
                 }
                 if name == "AnchoredPopover" || name == "BlockSettingsPopover" {
                     sites.uses_popover_host = true;
@@ -639,14 +723,13 @@ fn path_separator(tokens: &[TokenTree]) -> bool {
 
 fn host_path_len(tokens: &[TokenTree]) -> Option<usize> {
     let mut i = 0;
-    for names in [&["crate", "super", "rv_ui_kit"][..], &["components"][..]] {
-        if tokens
-            .get(i)
-            .is_some_and(|token| names.iter().any(|name| ident(token, name)))
-            && path_separator(&tokens[i + 1..])
-        {
-            i += 3;
-        }
+    if tokens.get(i).is_some_and(|token| {
+        ["crate", "super", "rv_components"]
+            .iter()
+            .any(|name| ident(token, name))
+    }) && path_separator(&tokens[i + 1..])
+    {
+        i += 3;
     }
     if let Some(TokenTree::Ident(module)) = tokens.get(i)
         && module
@@ -897,13 +980,76 @@ fn scan_roles(
     }
 }
 
-fn scan(source: &Source) -> Sites {
+fn check_cdk_tail(tokens: &[TokenTree], hits: &mut Vec<(usize, String)>) {
+    let Some(cdk_tok) = tokens.first() else {
+        return;
+    };
+    let line = cdk_tok.span().start().line;
+    if !path_separator(&tokens[1..]) {
+        hits.push((line, "cdk".to_owned()));
+        return;
+    }
+    match tokens.get(3) {
+        Some(TokenTree::Ident(seg)) if FORBIDDEN_CDK_MODULES.iter().any(|m| seg == m) => {
+            hits.push((seg.span().start().line, seg.to_string()));
+        }
+        Some(TokenTree::Punct(p)) if p.as_char() == '*' => {
+            hits.push((p.span().start().line, "*".to_owned()));
+        }
+        Some(TokenTree::Group(group)) if group.delimiter() == Delimiter::Brace => {
+            let inner: Vec<_> = group.stream().into_iter().collect();
+            for item in inner.split(|tok| punct(tok, ',')) {
+                match item.first() {
+                    Some(TokenTree::Ident(seg))
+                        if seg == "self" || FORBIDDEN_CDK_MODULES.iter().any(|m| seg == m) =>
+                    {
+                        hits.push((seg.span().start().line, seg.to_string()));
+                    }
+                    Some(TokenTree::Punct(p)) if p.as_char() == '*' => {
+                        hits.push((p.span().start().line, "*".to_owned()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn scan_forbidden_cdk_refs(stream: TokenStream, hits: &mut Vec<(usize, String)>) {
+    let tokens: Vec<_> = stream.into_iter().collect();
+    for (i, token) in tokens.iter().enumerate() {
+        if let TokenTree::Group(group) = token {
+            scan_forbidden_cdk_refs(group.stream(), hits);
+        }
+        if ident(token, "rv_ui_kit") && path_separator(&tokens[i + 1..]) {
+            match tokens.get(i + 3) {
+                Some(tok) if ident(tok, "cdk") => {
+                    check_cdk_tail(&tokens[i + 3..], hits);
+                }
+                Some(TokenTree::Group(group)) if group.delimiter() == Delimiter::Brace => {
+                    let inner: Vec<_> = group.stream().into_iter().collect();
+                    for item in inner.split(|tok| punct(tok, ',')) {
+                        if item.first().is_some_and(|tok| ident(tok, "cdk")) {
+                            check_cdk_tail(item, hits);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn scan(source: &Source, in_settings: bool) -> Sites {
     let tokens = source.production_tokens();
     let mut sites = Sites::default();
     let mut rem_consts = BTreeSet::new();
     collect_rem_consts(tokens.clone(), &mut rem_consts);
     scan_primitives(tokens.clone(), &mut sites);
+    scan_forbidden_cdk_refs(tokens.clone(), &mut sites.forbidden_cdk_refs);
     scan_upstream_rem_hosts(tokens.clone(), &rem_consts, &mut sites);
+    scan_kit_control_chains(tokens.clone(), in_settings, &BTreeMap::new(), &mut sites);
     scan_roles(
         &tokens.into_iter().collect::<Vec<_>>(),
         &BTreeMap::new(),
@@ -917,6 +1063,156 @@ fn scan(source: &Source) -> Sites {
     sites.upstream_neg_px_margin.sort_unstable();
     sites.upstream_neg_px_margin.dedup();
     sites
+}
+
+const KIT_CHAIN_ROOTS: &[&str] = &[
+    "MonoButton",
+    "MonoInput",
+    "MonoSelect",
+    "MonoDropdownSelect",
+    "MonoSegmentedTabs",
+    "MonoNumberInput",
+    "MonoToggleChip",
+    "MonoSwitch",
+];
+
+const KIT_STYLE_OVERRIDE_METHODS: &[&str] = &[
+    "h",
+    "min_h",
+    "max_h",
+    "h_full",
+    "py",
+    "pt",
+    "pb",
+    "text_size",
+    "text_xs",
+    "text_sm",
+    "text_base",
+    "text_lg",
+];
+
+const SETTINGS_FORM_CONTROLS: &[&str] = &[
+    "MonoInput",
+    "MonoSelect",
+    "MonoDropdownSelect",
+    "MonoSegmentedTabs",
+    "MonoNumberInput",
+];
+
+fn is_control_size_compact(stream: TokenStream) -> bool {
+    let tokens: Vec<_> = stream.into_iter().collect();
+    tokens.windows(4).any(|w| {
+        ident(&w[0], "ControlSize")
+            && punct(&w[1], ':')
+            && punct(&w[2], ':')
+            && ident(&w[3], "Compact")
+    })
+}
+
+fn kit_root_at(tokens: &[TokenTree], i: usize) -> Option<&'static str> {
+    KIT_CHAIN_ROOTS
+        .iter()
+        .copied()
+        .find(|root| associated_call(tokens, i, root))
+}
+
+fn scan_kit_chain(
+    tokens: &[TokenTree],
+    mut j: usize,
+    root: &'static str,
+    in_settings: bool,
+    sites: &mut Sites,
+) {
+    while j + 1 < tokens.len() && punct(&tokens[j], '.') {
+        let TokenTree::Ident(method_ident) = &tokens[j + 1] else {
+            break;
+        };
+        let mut next = j + 2;
+        if path_separator(&tokens[next..])
+            && tokens.get(next + 2).is_some_and(|tok| punct(tok, '<'))
+        {
+            next += 3;
+            let mut depth = 1usize;
+            while next < tokens.len() && depth > 0 {
+                if punct(&tokens[next], '<') {
+                    depth += 1;
+                } else if punct(&tokens[next], '>') {
+                    depth -= 1;
+                }
+                next += 1;
+            }
+        }
+        let Some(TokenTree::Group(args)) = tokens.get(next) else {
+            break;
+        };
+        if args.delimiter() != Delimiter::Parenthesis {
+            break;
+        }
+        let method_name = method_ident.to_string();
+        let line = method_ident.span().start().line;
+        if KIT_STYLE_OVERRIDE_METHODS.iter().any(|m| *m == method_name) {
+            sites.kit_style_overrides.push((line, root, method_name));
+        } else if in_settings {
+            if method_name == "size"
+                && SETTINGS_FORM_CONTROLS.contains(&root)
+                && is_control_size_compact(args.stream())
+            {
+                sites.settings_compact_forms.push((line, root));
+            } else if method_name == "small" && root == "MonoSwitch" {
+                sites.settings_small_switches.push(line);
+            }
+        }
+        j = next + 1;
+    }
+}
+
+fn scan_kit_control_chains(
+    stream: TokenStream,
+    in_settings: bool,
+    outer_vars: &BTreeMap<String, &'static str>,
+    sites: &mut Sites,
+) {
+    let tokens: Vec<_> = stream.into_iter().collect();
+    let mut vars = outer_vars.clone();
+    let mut stmt_start = 0;
+    for (i, token) in tokens.iter().enumerate() {
+        match token {
+            TokenTree::Group(group) => {
+                scan_kit_control_chains(group.stream(), in_settings, &vars, sites);
+                if group.delimiter() == Delimiter::Brace {
+                    stmt_start = i + 1;
+                }
+            }
+            TokenTree::Punct(_) if punct(token, ';') => {
+                let stmt = &tokens[stmt_start..i];
+                if stmt.first().is_some_and(|tok| ident(tok, "let"))
+                    && let Some((name, _)) = binding_name(&stmt[1..])
+                    && !stmt
+                        .iter()
+                        .enumerate()
+                        .any(|(k, _)| kit_root_at(stmt, k).is_some())
+                {
+                    vars.remove(&name.to_string());
+                }
+                stmt_start = i + 1;
+            }
+            TokenTree::Ident(name) => {
+                if let Some(root) = kit_root_at(&tokens, i) {
+                    scan_kit_chain(&tokens, i + 5, root, in_settings, sites);
+                    if let Some(var) = assigned_local_before(&tokens[stmt_start..i]) {
+                        vars.insert(var, root);
+                    }
+                } else if !(i > 0
+                    && (punct(&tokens[i - 1], '.') || (i >= 2 && path_separator(&tokens[i - 2..]))))
+                    && let Some(&root) = vars.get(&name.to_string())
+                    && tokens.get(i + 1).is_some_and(|tok| punct(tok, '.'))
+                {
+                    scan_kit_chain(&tokens, i + 1, root, in_settings, sites);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn check_caps(root: &Path, path: &Path, sites: &Sites, report: &mut Report) {
@@ -966,10 +1262,28 @@ fn check_caps(root: &Path, path: &Path, sites: &Sites, report: &mut Report) {
                 );
             }
         } else if is_canvas {
-            report.error(root, path, first, format!("unallowlisted raw `canvas(` call(s) (count={count}, {desc}); use `gpui-kit` / `rv_ui_kit::components` or document a `[DOMAIN_EXCEPTION]` if strictly impossible"));
+            report.error(root, path, first, format!("unallowlisted raw `canvas(` call(s) (count={count}, {desc}); use `gpui-kit` / `rv_components` or document a `[DOMAIN_EXCEPTION]` if strictly impossible"));
         } else {
-            report.error(root, path, first, format!("unallowlisted raw generic `Role::{}` ({desc}); use `rv_ui_kit::components::{{ModalDialog, ConfirmDialog, AlertBanner, ContextPopup, AnchoredPopover, MonoMenuRow, NavTabs, tab_strip, strip_tab, MonoSegmentedTabs}}` or gpui-kit `Switch`/`Checkbox`/`Slider`", sites.roles[0].1));
+            report.error(root, path, first, format!("unallowlisted raw generic `Role::{}` ({desc}); use `rv_components::{{ModalDialog, ConfirmDialog, AlertBanner, ContextPopup, AnchoredPopover, MonoMenuRow, NavTabs, tab_strip, strip_tab, MonoSegmentedTabs}}` or gpui-kit `Switch`/`Checkbox`/`Slider`", sites.roles[0].1));
         }
+    }
+}
+
+fn check_deferred(root: &Path, path: &Path, sites: &Sites, report: &mut Report) {
+    if sites.deferred.is_empty() {
+        return;
+    }
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    if rel == Path::new(PORTAL_FILE) {
+        return;
+    }
+    for &line in &sites.deferred {
+        report.error(
+            root,
+            path,
+            line,
+            "forbidden legacy/raw UI primitive `deferred(`; use `rv_ui_kit::cdk::portal::ElementPortal` (inside `rv-components`) or `rv_components::{ModalDialog, AnchoredPopover, ContextPopup}` instead of raw `deferred(...)`",
+        );
     }
 }
 
@@ -987,14 +1301,14 @@ fn check_border_caps(root: &Path, path: &Path, sites: &Sites, report: &mut Repor
             root,
             path,
             sites.borders[count - 1],
-            format!("raw `.border_1()` count {count} exceeds strict cap {cap} ({rationale})"),
+            format!("raw `.border*()` count {count} exceeds strict cap {cap} ({rationale})"),
         ),
         Some(_) => {}
         None => report.error(
             root,
             path,
             first,
-            format!("unallowlisted raw `.border_1()` (count={count}); use `SurfaceCard`, `SelectableCard`, `MonoSelect`, `CodeCard`, `MonoButtonVariant::Field`, or an `rv_ui_kit::elevation` rim, or document a `[DOMAIN_EXCEPTION]` cap"),
+            format!("unallowlisted raw `.border*()` (count={count}); use `SurfaceCard`, `SettingsCard`, `Divider`, `PaneHeader`, `PaneFooter`, `SelectableCard`, `MonoSelect`, `CodeCard`, or `MonoButtonVariant::Field`, or document a `[DOMAIN_EXCEPTION]` cap"),
         ),
     }
 }
@@ -1005,11 +1319,54 @@ pub(crate) fn check(sources: &Sources, report: &mut Report) {
     let Some(files) = production_files(sources, &ui_roots, "missing directory", report) else {
         return;
     };
+    let mut saw_retired_components = false;
     let mut counts = BTreeMap::new();
     for (path, source) in files {
         let rel = path.strip_prefix(root).unwrap_or(path);
+        if rel.starts_with(RETIRED_KIT_COMPONENTS_DIR) {
+            saw_retired_components = true;
+            report.error(
+                root,
+                path,
+                1,
+                "retired `crates/rv-ui-kit/src/components/` module; move styled components to `crates/rv-components/src/`",
+            );
+            continue;
+        }
         let in_components = rel.starts_with(KIT_COMPONENTS_DIR);
-        let sites = scan(source);
+        let in_cdk = rel.starts_with(CDK_DIR);
+        let rel_str = rel.to_string_lossy();
+        let in_settings = rel_str.starts_with("crates/rv-ui/src/settings/")
+            || (rel_str.starts_with("crates/plugins/") && rel_str.contains("/src/settings"));
+        let mut sites = scan(source, in_settings);
+        if in_cdk {
+            sites
+                .roles
+                .retain(|(_, role)| !CDK_ALLOWED_ROLES.contains(&role.as_str()));
+        }
+        for &line in &sites.gpui_component_refs {
+            report.error(
+                root,
+                path,
+                line,
+                "forbidden `gpui-component` (`gpui_component` / `gpui_kit::component`) reference; Reelvox UI v2 builds exclusively on `GPUI + gpui_kit::base + rv_ui_kit`",
+            );
+        }
+        if is_business_ui_path(&rel_str) {
+            for (line, module) in &sites.forbidden_cdk_refs {
+                let message = if matches!(module.as_str(), "cdk" | "self" | "*") {
+                    format!(
+                        "forbidden direct `rv_ui_kit::cdk` import (`{module}`) outside `rv-components`/`rv-ui-kit`; compose UI via `rv_components` instead of bypassing to `cdk::{{overlay, dialog, menu, portal}}`"
+                    )
+                } else {
+                    format!(
+                        "forbidden direct `rv_ui_kit::cdk::{module}` reference outside `rv-components`/`rv-ui-kit`; compose UI via `rv_components` instead"
+                    )
+                };
+                report.error(root, path, *line, message);
+            }
+        }
+        check_deferred(root, path, &sites, report);
         if !in_components {
             for &(line, ban) in &sites.banned {
                 let (pattern, guidance) = BANS[ban];
@@ -1025,7 +1382,7 @@ pub(crate) fn check(sources: &Sources, report: &mut Report) {
                     root,
                     path,
                     line,
-                    format!("retired button helper `{legacy}`; build every button with `rv_ui_kit::components::MonoButton`"),
+                    format!("retired button helper `{legacy}`; build every button with `rv_components::MonoButton`"),
                 );
             }
             if !SCRIM_OWNERS.iter().any(|owner| rel == Path::new(owner)) {
@@ -1034,12 +1391,12 @@ pub(crate) fn check(sources: &Sources, report: &mut Report) {
                         root,
                         path,
                         line,
-                        format!("scrim colour `{scrim}` outside the theme and Layer-2 overlays; use `rv_ui_kit::components::{{ModalDialog, ConfirmDialog}}`"),
+                        format!("scrim colour `{scrim}` outside the theme and Layer-2 overlays; use `rv_components::{{ModalDialog, ConfirmDialog}}`"),
                     );
                 }
             }
             for &(line, glyph) in &sites.glyphs {
-                report.error(root, path, line, format!("forbidden unicode checkbox glyph `'{glyph}'`; use `rv_ui_kit::components::MonoCheckbox`"));
+                report.error(root, path, line, format!("forbidden unicode checkbox glyph `'{glyph}'`; use `rv_components::MonoCheckbox`"));
             }
             check_caps(root, path, &sites, report);
             check_border_caps(root, path, &sites, report);
@@ -1049,7 +1406,7 @@ pub(crate) fn check(sources: &Sources, report: &mut Report) {
                 root,
                 path,
                 line,
-                "forbidden legacy/raw UI primitive `anchored(`; use `Positioner::corner` through `rv_ui_kit::components::{AnchoredPopover, ContextPopup, TrackSlider}`",
+                "forbidden legacy/raw UI primitive `anchored(`; use `Positioner::corner` through `rv_components::{AnchoredPopover, ContextPopup, TrackSlider}`",
             );
         }
         if rel != Path::new(ELEVATION_FILE) {
@@ -1068,7 +1425,7 @@ pub(crate) fn check(sources: &Sources, report: &mut Report) {
                     root,
                     path,
                     line,
-                    "raw `Radio::new(`; use `gpui_kit::base::RadioGroup` with `rv_ui_kit::components::SelectableCard`",
+                    "raw `Radio::new(`; use `gpui_kit::base::RadioGroup` with `rv_components::SelectableCard`",
                 );
             }
             for &(line, ty, guidance) in &sites.raw_upstream_controls {
@@ -1076,7 +1433,47 @@ pub(crate) fn check(sources: &Sources, report: &mut Report) {
                     root,
                     path,
                     line,
-                    format!("raw upstream `{ty}` outside `rv-ui-kit`; {guidance}"),
+                    format!("raw upstream `{ty}` outside `rv-components`; {guidance}"),
+                );
+            }
+            for &line in &sites.build_base_calls {
+                report.error(
+                    root,
+                    path,
+                    line,
+                    "forbidden `.build_base(` outside `rv-components`; use `.build(&theme, cx)`, `MonoToggleChip`, or `InteractiveSurface`",
+                );
+            }
+            for &line in &sites.mono_button_bare {
+                report.error(
+                    root,
+                    path,
+                    line,
+                    "forbidden `MonoButton::bare(` outside `rv-components`; use `InteractiveSurface`, `StatusBarTrigger`, or `MonoButton::new(..).custom_content()`",
+                );
+            }
+            for (line, root_ty, method) in &sites.kit_style_overrides {
+                report.error(
+                    root,
+                    path,
+                    *line,
+                    format!("forbidden sizing/typography override `.{method}(..)` directly on `{root_ty}` outside `rv-components`; use `ControlSize::{{Compact, Default, Large}}` or enhance the component primitive"),
+                );
+            }
+            for &(line, root_ty) in &sites.settings_compact_forms {
+                report.error(
+                    root,
+                    path,
+                    line,
+                    format!("forbidden `ControlSize::Compact` on Settings form control `{root_ty}`; Settings controls must match Sketch's canonical 28px `ControlSize::Default`"),
+                );
+            }
+            for &line in &sites.settings_small_switches {
+                report.error(
+                    root,
+                    path,
+                    line,
+                    "forbidden `.small()` on `MonoSwitch` in Settings; Settings switches must use the canonical 22px standard size",
                 );
             }
             if sites.uses_popover_host {
@@ -1123,6 +1520,14 @@ pub(crate) fn check(sources: &Sources, report: &mut Report) {
             (sites.canvas.len(), sites.roles.len(), sites.borders.len()),
         );
     }
+    if !saw_retired_components && root.join(RETIRED_KIT_COMPONENTS_DIR).exists() {
+        report.error(
+            root,
+            &root.join(RETIRED_KIT_COMPONENTS_DIR),
+            1,
+            "retired directory `crates/rv-ui-kit/src/components` must not exist; all styled components belong in `crates/rv-components/src/`",
+        );
+    }
     let mut tracked = [0, 0];
     for (i, caps) in [CANVAS_EXCEPTION_CAPS, RAW_ROLE_EXCEPTION_CAPS]
         .iter()
@@ -1154,14 +1559,15 @@ pub(crate) fn check(sources: &Sources, report: &mut Report) {
             continue;
         };
         if actual < cap {
-            report.warnings.push(format!("{name}: raw `.border_1()` count dropped to {actual} (cap={cap}); lower or remove from RAW_BORDER_EXCEPTION_CAPS"));
+            report.warnings.push(format!("{name}: raw `.border*()` count dropped to {actual} (cap={cap}); lower or remove from RAW_BORDER_EXCEPTION_CAPS"));
         } else if actual == cap {
             tracked_borders += 1;
         }
     }
     if tracked_borders > 0 {
-        report.warnings.push(format!("{tracked_borders} raw `.border_1()` [DOMAIN_EXCEPTION] site(s) tracked under zero-growth caps (all within cap)"));
+        report.warnings.push(format!("{tracked_borders} raw `.border*()` [DOMAIN_EXCEPTION] site(s) tracked under zero-growth caps (all within cap)"));
     }
+    super::kit_primitives::check(sources, report);
 }
 
 #[cfg(test)]
@@ -1177,14 +1583,16 @@ mod tests {
     }
 
     fn sites(text: &str) -> Sites {
-        scan(&Source::parse(text).expect("valid Rust tokens"))
+        scan(&Source::parse(text).expect("valid Rust tokens"), false)
     }
 
-    const WRAPPER: &str = r###"pub const MODAL_SCRIM: u8 = 1;
-pub fn build() { deferred().child(canvas(|_,_,_|{},|_,_,_,_|{})).role(Role::Dialog); let _ = "☑"; }
+    const WRAPPER: &str = r###"use gpui_kit::base::Dialog;
+pub const MODAL_SCRIM: u8 = 1;
+pub fn build() { ElementPortal::new("m", div().child(canvas(|_,_,_|{},|_,_,_,_|{})).role(Role::Dialog)); let _ = "☑"; }
 "###;
 
-    const TEST_FILE: &str = r###"fn verify() { deferred(); let _ = "☑ ☐"; canvas(|_,_,_|{},|_,_,_,_|{}); div().role(Role::Dialog); }
+    const TEST_FILE: &str = r###"use gpui_kit::base::Dialog;
+fn verify() { deferred(); let _ = "☑ ☐"; canvas(|_,_,_|{},|_,_,_,_|{}); div().role(Role::Dialog); }
 "###;
 
     const CLEAN: &str = r###"// Replaced old deferred(anchored()) + MODAL_SCRIM + bounded_popover
@@ -1260,45 +1668,72 @@ mod tests {
 "###;
 
     #[test]
-    fn plugin_source_cannot_hand_roll_deferred_but_kit_components_can() {
+    fn deferred_is_restricted_strictly_to_cdk_portal() {
         let report = report_for(&[
             (
                 "crates/plugins/demo/src/view.rs",
-                "fn view() { deferred(div()); rv_ui_kit::components::ModalDialog::new(\"m\", theme).role(Role::Dialog); }",
+                "fn view() { deferred(div()); rv_components::ModalDialog::new(\"m\", theme).role(Role::Dialog); }",
             ),
             (
-                "crates/rv-ui-kit/src/components/x.rs",
+                "crates/rv-components/src/x.rs",
+                "fn view() { deferred(div()); }",
+            ),
+            (
+                "crates/rv-components/src/modal_dialog.rs",
+                "fn view() { deferred(div()); }",
+            ),
+            (
+                "crates/rv-ui-kit/src/cdk/other.rs",
+                "fn view() { deferred(div()); }",
+            ),
+            (
+                "crates/rv-ui-kit/src/cdk/portal.rs",
                 "fn view() { deferred(div()); }",
             ),
         ]);
-        assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
-        assert!(report.errors[0].starts_with(
-            "crates/plugins/demo/src/view.rs:1: forbidden legacy/raw UI primitive `deferred(`"
-        ));
+        assert_eq!(report.errors.len(), 4, "{:?}", report.errors);
+        for prefix in [
+            "crates/plugins/demo/src/view.rs:1: forbidden legacy/raw UI primitive `deferred(`",
+            "crates/rv-components/src/x.rs:1: forbidden legacy/raw UI primitive `deferred(`",
+            "crates/rv-components/src/modal_dialog.rs:1: forbidden legacy/raw UI primitive `deferred(`",
+            "crates/rv-ui-kit/src/cdk/other.rs:1: forbidden legacy/raw UI primitive `deferred(`",
+        ] {
+            assert!(
+                report.errors.iter().any(|e| e.starts_with(prefix)),
+                "missing `{prefix}` in {:?}",
+                report.errors
+            );
+        }
     }
 
     #[test]
     fn original_clean_components_tests_and_layer2_builders() {
         let report = report_for(&[
-            ("crates/rv-ui-kit/src/components/modal_dialog.rs", WRAPPER),
+            ("crates/rv-components/src/modal_dialog.rs", WRAPPER),
             ("crates/rv-ui/src/tests.rs", TEST_FILE),
             ("crates/rv-ui/src/clean_pane.rs", CLEAN),
         ]);
         assert!(report.errors.is_empty(), "{:?}", report.errors);
-        for path in [
-            "crates/rv-ui-kit/src/components/mod.rs",
-            "crates/rv-ui-kit/src/components/nested/wrapper.rs",
-            "crates/rv-ui/src/tests.rs",
-            "crates/rv-ui/src/parity_tests.rs",
-            "crates/rv-ui/src/ui_tree_audit.rs",
-            "crates/rv-ui/src/feature_tests.rs",
-            "crates/rv-ui/src/test_support.rs",
-            "crates/rv-ui/src/tests/fixture.rs",
-            "crates/rv-ui/src/test_support/fixture.rs",
-            "crates/rv-ui/tests/rendering.rs",
-            "crates/rv-ui/examples/playground.rs",
+        for (path, body) in [
+            (
+                "crates/rv-components/src/lib.rs",
+                "use gpui_kit::base::Dialog;\nfn ok() { let _ = \"☑ ☐\"; canvas(|_,_,_|{},|_,_,_,_|{}); div().role(Role::Dialog); }\n",
+            ),
+            (
+                "crates/rv-components/src/nested/wrapper.rs",
+                "use gpui_kit::base::Dialog;\nfn ok() { let _ = \"☑ ☐\"; canvas(|_,_,_|{},|_,_,_,_|{}); div().role(Role::Dialog); }\n",
+            ),
+            ("crates/rv-ui/src/tests.rs", TEST_FILE),
+            ("crates/rv-ui/src/parity_tests.rs", TEST_FILE),
+            ("crates/rv-ui/src/ui_tree_audit.rs", TEST_FILE),
+            ("crates/rv-ui/src/feature_tests.rs", TEST_FILE),
+            ("crates/rv-ui/src/test_support.rs", TEST_FILE),
+            ("crates/rv-ui/src/tests/fixture.rs", TEST_FILE),
+            ("crates/rv-ui/src/test_support/fixture.rs", TEST_FILE),
+            ("crates/rv-ui/tests/rendering.rs", TEST_FILE),
+            ("crates/rv-ui/examples/playground.rs", TEST_FILE),
         ] {
-            assert!(report_for(&[(path, TEST_FILE)]).errors.is_empty(), "{path}");
+            assert!(report_for(&[(path, body)]).errors.is_empty(), "{path}");
         }
     }
 
@@ -1392,8 +1827,7 @@ mod tests {
             baseline.warnings,
             [
                 "2 raw `canvas(` and 1 raw generic `Role::*` [DOMAIN_EXCEPTION] site(s) tracked under zero-growth caps (all within cap)",
-                "crates/rv-ui/src/dialogs/image_viewer_window.rs: raw `.border_1()` count dropped to 0 (cap=3); lower or remove from RAW_BORDER_EXCEPTION_CAPS",
-                "crates/plugins/library/src/table/mod.rs: raw `.border_1()` count dropped to 0 (cap=1); lower or remove from RAW_BORDER_EXCEPTION_CAPS",
+                "crates/rv-ui/src/dialogs/image_viewer_window.rs: raw `.border*()` count dropped to 0 (cap=2); lower or remove from RAW_BORDER_EXCEPTION_CAPS",
             ]
         );
         for (caps, table, source) in [
@@ -1479,7 +1913,8 @@ struct Fields { #[cfg(test)] field: checkbox_button, live: u8 }
 #[cfg(not(test))] fn normal() { div().role(Role::Menu); }
 "#,
         );
-        assert_eq!(found.banned, [(7, 0)]);
+        assert!(found.banned.is_empty());
+        assert_eq!(found.deferred, [7]);
         assert!(found.glyphs.is_empty());
         assert_eq!(found.canvas, [10]);
         assert_eq!(found.roles, [(11, "Menu".to_owned())]);
@@ -1490,19 +1925,19 @@ struct Fields { #[cfg(test)] field: checkbox_button, live: u8 }
         for host in LAYER2_ROLE_HOSTS {
             for prefix in [
                 "",
-                "crate::components::",
-                "super::components::",
-                "components::modal::",
-                "rv_ui_kit::components::",
-                "rv_ui_kit::",
+                "crate::",
+                "super::",
+                "modal::",
+                "rv_components::modal::",
+                "rv_components::",
             ] {
                 let code = format!("{prefix}{host}::new().role(Role::Dialog)");
                 assert!(sites(&code).roles.is_empty(), "{code}");
             }
         }
         for code in [
-            "fn f(mut p: &crate::components::ModalDialog) { p.role(Role::Dialog); }",
-            "fn f(p: &rv_ui_kit::components::ModalDialog) { p.role(Role::Dialog); }",
+            "fn f(mut p: &crate::modal::ModalDialog) { p.role(Role::Dialog); }",
+            "fn f(p: &rv_components::ModalDialog) { p.role(Role::Dialog); }",
             "fn f<'a>(p: &'a mut ModalDialog<'a>) { p.open(true).role(Role::Dialog); }",
             "let p: ModalDialog = build(); p.role(Role::Dialog);",
             "let p: ModalDialog; p = build(); p.role(Role::Dialog);",
@@ -1608,7 +2043,7 @@ struct Fields { #[cfg(test)] field: checkbox_button, live: u8 }
         );
         assert!(
             report_for(&[(
-                "crates/rv-ui-kit/src/components/modal_dialog.rs",
+                "crates/rv-components/src/modal_dialog.rs",
                 "pub fn modal_scrim(theme: &MonoTheme) -> Hsla { theme.scrim }\npub fn mono_button() {}"
             )])
             .errors
@@ -1645,7 +2080,7 @@ struct Fields { #[cfg(test)] field: checkbox_button, live: u8 }
             (4, "retired shadow helper `mono_composer_shadow`"),
             (5, "retired shadow helper `mono_popover_shadow`"),
             (6, "retired shadow helper `mono_modal_shadow`"),
-            (7, "unallowlisted raw `.border_1()`"),
+            (7, "unallowlisted raw `.border*()`"),
         ] {
             assert!(
                 report
@@ -1673,7 +2108,7 @@ struct Fields { #[cfg(test)] field: checkbox_button, live: u8 }
         // `SelectableCard` owns the only `Radio::new`, and components own their borders.
         assert!(
             report_for(&[(
-                "crates/rv-ui-kit/src/components/selectable_card.rs",
+                "crates/rv-components/src/selectable_card.rs",
                 "fn f(id: &'static str) { let _ = Radio::new(id); div().border_1(); }"
             )])
             .errors
@@ -1681,7 +2116,7 @@ struct Fields { #[cfg(test)] field: checkbox_button, live: u8 }
         );
         // `anchored(` is now workspace-wide, the component layer included.
         let report = report_for(&[(
-            "crates/rv-ui-kit/src/components/custom.rs",
+            "crates/rv-components/src/custom.rs",
             "fn f() { anchored(); let _ = mono_modal_shadow(); }",
         )]);
         assert_eq!(report.errors.len(), 2, "{:?}", report.errors);
@@ -1696,7 +2131,7 @@ struct Fields { #[cfg(test)] field: checkbox_button, live: u8 }
 
     #[test]
     fn raw_borders_hold_at_their_caps_and_reject_new_sites() {
-        let at_cap = "fn f() { div().border_1(); div().border_1(); div().border_1(); }";
+        let at_cap = "fn f() { div().border_1(); div().border_1(); }";
         assert!(
             report_for(&[("crates/rv-ui/src/dialogs/image_viewer_window.rs", at_cap)])
                 .errors
@@ -1705,15 +2140,20 @@ struct Fields { #[cfg(test)] field: checkbox_button, live: u8 }
         let over = format!("{at_cap} div().border_1();");
         let report = report_for(&[("crates/rv-ui/src/dialogs/image_viewer_window.rs", &over)]);
         assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
-        assert!(report.errors[0].contains("raw `.border_1()` count 4 exceeds strict cap 3"));
+        assert!(report.errors[0].contains("raw `.border*()` count 3 exceeds strict cap 2"));
         assert!(report.errors[0].contains("[DOMAIN_EXCEPTION]"));
         let report = report_for(&[(
             "crates/rv-ui/src/library/rows.rs",
-            "fn f() { div().border_1(); }",
+            "fn f() { div().border_1(); div().border_b(px(1.)); div().border_t(px(1.)); }",
         )]);
         assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
-        assert!(report.errors[0].contains("unallowlisted raw `.border_1()`"));
+        assert!(report.errors[0].contains("unallowlisted raw `.border*()` (count=3)"));
         assert!(report.errors[0].contains("SurfaceCard"));
+        let retired = report_for(&[(
+            "crates/plugins/demo/src/view.rs",
+            "fn f() { settings_entity_row(); analyzer_overflow_button(); }",
+        )]);
+        assert_eq!(retired.errors.len(), 2, "{:?}", retired.errors);
         // `#[cfg(test)]` code never counts against the cap.
         assert!(
             report_for(&[(
@@ -1723,7 +2163,7 @@ struct Fields { #[cfg(test)] field: checkbox_button, live: u8 }
             .errors
             .is_empty()
         );
-        // Raw upstream interactive controls are rejected outside `rv-ui-kit/src/components/`,
+        // Raw upstream interactive controls are rejected outside `rv-components/src/`,
         // while `std::process::Command::new` remains allowed.
         let report = report_for(&[(
             "crates/rv-ui/src/layout/sample.rs",
@@ -1764,7 +2204,7 @@ fn build() {
     });
 }
 "#;
-        let report = report_for(&[("crates/rv-ui-kit/src/components/menu_row.rs", bad)]);
+        let report = report_for(&[("crates/rv-components/src/menu_row.rs", bad)]);
         assert_eq!(report.errors.len(), 7, "{:?}", report.errors);
         for (line, needle) in [
             (6, "`.min_h(..)`"),
@@ -1790,7 +2230,7 @@ fn build() {
         let clean = r#"
 const ROW_PAD_Y: gpui_kit::Rems = gpui_kit::rems(0.125);
 fn build() {
-    let _ = gpui_kit::component::menu::PopupMenuItem::element(move |_, _| {
+    let _ = PopupMenuItem::element(move |_, _| {
         div()
             .py_0p5()
             .py(ROW_PAD_Y)
@@ -1804,8 +2244,19 @@ fn test_only() {
     let _ = PopupMenuItem::element(|_, _| div().min_h(metrics::CONTROL_H_MD));
 }
 "#;
-        let clean_report = report_for(&[("crates/rv-ui-kit/src/components/menu_row.rs", clean)]);
+        let clean_report = report_for(&[("crates/rv-components/src/menu_row.rs", clean)]);
         assert!(clean_report.errors.is_empty(), "{:?}", clean_report.errors);
+
+        let forbidden_gpui_component = r#"
+use gpui_kit::component::menu::PopupMenu;
+use gpui_component::Icon;
+"#;
+        let banned_report = report_for(&[(
+            "crates/rv-components/src/menu_row.rs",
+            forbidden_gpui_component,
+        )]);
+        assert_eq!(banned_report.errors.len(), 2, "{:?}", banned_report.errors);
+        assert!(banned_report.errors[0].contains("forbidden `gpui-component`"));
     }
 
     #[test]
@@ -1823,7 +2274,7 @@ fn build() {
     let _ = item.child(|_, _| div().ml(-PAD_PX));
 }
 "#;
-        let report = report_for(&[("crates/rv-ui-kit/src/components/command.rs", bad_cmd)]);
+        let report = report_for(&[("crates/rv-components/src/command.rs", bad_cmd)]);
         assert_eq!(report.errors.len(), 4, "{:?}", report.errors);
         for (line, needle) in [
             (6, "`.mx(..)` inside `CommandItem::new(..)`"),
@@ -1841,7 +2292,7 @@ fn build() {
         }
 
         let bad_select = r#"
-impl<V: Clone> gpui_kit::component::select::SelectItem for MonoSelectItem<V> {
+impl<V: Clone> SelectItem for MonoSelectItem<V> {
     fn render(&self) {
         div()
             .my(-metrics::SPACE_4)
@@ -1849,7 +2300,7 @@ impl<V: Clone> gpui_kit::component::select::SelectItem for MonoSelectItem<V> {
     }
 }
 "#;
-        let report = report_for(&[("crates/rv-ui-kit/src/components/select.rs", bad_select)]);
+        let report = report_for(&[("crates/rv-components/src/select.rs", bad_select)]);
         assert_eq!(report.errors.len(), 2, "{:?}", report.errors);
         assert!(
             report.errors[0].contains("select.rs:5:")
@@ -1905,8 +2356,62 @@ where
     }
 }
 "#;
-        let clean_report = report_for(&[("crates/rv-ui-kit/src/components/select.rs", clean)]);
+        let clean_report = report_for(&[("crates/rv-components/src/select.rs", clean)]);
         assert!(clean_report.errors.is_empty(), "{:?}", clean_report.errors);
+    }
+
+    #[test]
+    fn business_crates_cannot_bypass_components_via_forbidden_cdk_modules() {
+        let bad = r#"
+use rv_ui_kit::cdk::overlay::OverlayLayer;
+use rv_ui_kit::cdk::{a11y::Announce, dialog::CdkDialog, menu::MenuStack};
+use rv_ui_kit::cdk::*;
+use rv_ui_kit::cdk;
+use rv_ui_kit::{theme::MonoTheme, cdk::{bidi, portal::ElementPortal}};
+fn render() {
+    let _ = rv_ui_kit::cdk::portal::ElementPortal::new();
+    let _ = rv_ui_kit::cdk::a11y::live_region();
+}
+"#;
+        for path in [
+            "crates/rv-ui/src/layout/bypass.rs",
+            "crates/rv-plugin-api/src/bypass.rs",
+            "crates/plugins/demo/src/bypass.rs",
+        ] {
+            let report = report_for(&[(path, bad)]);
+            assert_eq!(report.errors.len(), 7, "{path}: {:?}", report.errors);
+        }
+
+        // Non-bypassing CDK helpers (a11y, bidi, etc.) stay allowed in business crates.
+        let allowed_business = r#"
+use rv_ui_kit::cdk::a11y::live_region;
+use rv_ui_kit::cdk::{bidi::dir, scrolling};
+use rv_ui_kit::{theme::MonoTheme, cdk::table::TableColumn};
+"#;
+        assert!(
+            report_for(&[("crates/rv-ui/src/layout/ok.rs", allowed_business)])
+                .errors
+                .is_empty()
+        );
+
+        // `rv-components` itself IS allowed to build directly on `cdk::{overlay, dialog, menu, portal}`,
+        // and headless `Role::{ListBox, Menu, TabList, Tab}` stay allowed inside `cdk/`.
+        assert!(
+            report_for(&[
+                ("crates/rv-components/src/modal_dialog.rs", bad),
+                (
+                    "crates/rv-ui-kit/src/cdk/listbox.rs",
+                    "fn f() { div().role(Role::ListBox).role(Role::TabList); }"
+                ),
+            ])
+            .errors
+            .is_empty()
+        );
+
+        // Retired `crates/rv-ui-kit/src/components/` directory fails closed if reintroduced.
+        let retired = report_for(&[("crates/rv-ui-kit/src/components/rogue.rs", "pub fn f() {}")]);
+        assert_eq!(retired.errors.len(), 1, "{:?}", retired.errors);
+        assert!(retired.errors[0].contains("retired `crates/rv-ui-kit/src/components/`"));
     }
 
     #[test]
@@ -1962,6 +2467,68 @@ fn render() {
         assert_eq!(
             report.errors,
             ["crates/rv-ui-kit/src/probe.rs:2: cannot tokenize Rust"]
+        );
+    }
+
+    #[test]
+    fn enforces_kit_escape_hatch_locks_and_settings_size_uniformity() {
+        let bad_external = r#"
+fn render(theme: MonoTheme, cx: &App) {
+    let _ = gpui_kit::base::Button::new("raw-btn");
+    let _ = MonoButton::new("a", "A").size(MonoButtonSize::Md).build_base(&theme);
+    let _ = MonoButton::bare("b").h(px(20.));
+    let _ = MonoInput::new(&st, theme).size(MonoInputSize::Lg).text_size(metrics::FONT_SIZE_XS);
+    let _ = MonoTextarea::new(&ta, theme).height(px(96.)).h(px(96.));
+}
+"#;
+        let report = report_for(&[("crates/rv-ui/src/layout/demo.rs", bad_external)]);
+        for needle in [
+            "raw upstream `Button`",
+            "MonoButtonSize",
+            "`.build_base(`",
+            "`MonoButton::bare(`",
+            "`.h(..)` directly on `MonoButton`",
+            "MonoInputSize",
+            "`.text_size(..)` directly on `MonoInput`",
+        ] {
+            assert!(
+                report.errors.iter().any(|e| e.contains(needle)),
+                "missing expected error for `{needle}`: {:?}",
+                report.errors
+            );
+        }
+        assert!(
+            !report.errors.iter().any(|e| e.contains("MonoTextarea")),
+            "MonoTextarea must be exempt from kit_style_overrides: {:?}",
+            report.errors
+        );
+
+        let bad_settings = r#"
+fn render_settings(theme: MonoTheme, cx: &App) {
+    let _ = MonoInput::new(&s, theme).size(ControlSize::Compact);
+    let _ = MonoSelect::new(&sel, theme).size(ControlSize::Compact);
+    let _ = MonoDropdownSelect::new("d", "D", opts, theme).size(ControlSize::Compact);
+    let _ = MonoSegmentedTabs::new("t", theme).size(ControlSize::Compact);
+    let _ = MonoNumberInput::new(&n, theme).size(ControlSize::Compact);
+    let _ = MonoSwitch::new("sw", theme).small();
+    // Row icon button + textarea remain allowed:
+    let _ = MonoButton::icon_only("row-del", IconName::Trash, "Delete").size(ControlSize::Compact).build(&theme, cx);
+}
+"#;
+        let settings_report = report_for(&[("crates/rv-ui/src/settings/demo.rs", bad_settings)]);
+        assert_eq!(
+            settings_report.errors.len(),
+            6,
+            "{:?}",
+            settings_report.errors
+        );
+        let plugin_settings_report =
+            report_for(&[("crates/plugins/demo/src/settings_page.rs", bad_settings)]);
+        assert_eq!(
+            plugin_settings_report.errors.len(),
+            6,
+            "{:?}",
+            plugin_settings_report.errors
         );
     }
 }

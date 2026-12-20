@@ -45,10 +45,10 @@ macro_rules! define_locales {
 }
 
 define_locales! {
-    EnUs => ("en-US", "English (US)"),
+    EnUs => ("en-US", "English"),
     ZhHans => ("zh-Hans", "简体中文"),
-    ZhHantHk => ("zh-Hant-HK", "繁體中文（香港）"),
-    ZhHantTw => ("zh-Hant-TW", "繁體中文（台灣）"),
+    ZhHantHk => ("zh-Hant-HK", "繁體中文 · 香港"),
+    ZhHantTw => ("zh-Hant-TW", "繁體中文 · 台灣"),
     Ja => ("ja", "日本語"),
     Ko => ("ko", "한국어"),
     Ar => ("ar", "العربية"),

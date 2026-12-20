@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use gpui_kit::{Pixels, RenderImage};
 use rv_audio::{SpectrogramData, SpectrogramTimeAlign};
+use rv_components::{PlotPainter, PlotPoint, PlotRect, PlotTextAlign};
 use rv_core::SpectrogramPaletteChoice;
-use rv_ui_kit::components::{PlotPainter, PlotPoint, PlotRect, PlotTextAlign};
 use rv_ui_kit::theme::{SpectrogramOverlayPalette, metrics};
 
 use crate::colormap::rgba_to_render_image;
@@ -1199,7 +1199,7 @@ mod tests {
 
     fn test_overlay() -> SpectrogramOverlayPalette {
         rv_ui_kit::theme::MonoTheme::resolve(
-            rv_core::ColorThemeId::StudioStone,
+            rv_core::ColorThemeId::ArchivalStone,
             rv_core::ThemePreference::Dark,
             false,
         )

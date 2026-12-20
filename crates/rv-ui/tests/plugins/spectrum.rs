@@ -1,6 +1,6 @@
-use gpui_kit::test::TestWindowExt;
+use gpui_kit::test::{TestQueryExt, TestWindowExt};
 use gpui_kit::{AnyWindowHandle, AppContext, TestAppContext, px, size};
-use rv_core::{CanvasItem, GridRect, Locale};
+use rv_core::{CanvasItem, Locale};
 use rv_plugin_api::{decode_state, encode_state};
 use rv_plugin_spectrum::test_support::{SpectrumDisplayMode, SpectrumState, SpectrumView};
 use rv_ui::actions::OpenPlugin;
@@ -13,7 +13,9 @@ const LIVE_RUN_ID: &str = "live";
 fn open_spectrum(boot: &Boot, cx: &mut TestAppContext) -> String {
     cx.update(|cx| {
         boot.state.update(cx, |state, cx| {
-            state.launch_default_entry(PLUGIN, None, cx);
+            state.set_editing_layout(true, cx);
+            let _ = state.add_canvas_block(PLUGIN, cx);
+            state.set_editing_layout(false, cx);
         });
     });
     cx.run_until_parked();
@@ -76,24 +78,68 @@ fn click(window: AnyWindowHandle, id: String, cx: &mut TestAppContext) {
     .expect("workbench");
 }
 
-fn choose_option(
+fn is_spectrum_menu_open(window: &gpui_kit::Window) -> bool {
+    let seg = gpui_kit::ElementId::from("menu-scroll-body");
+    window.elements().iter().any(|el| el.path().contains(&seg))
+}
+
+fn click_spectrum_menu_item(
     window: AnyWindowHandle,
     tab: &str,
-    trigger: &str,
-    option: &str,
+    target_id: &str,
     cx: &mut TestAppContext,
 ) {
-    cx.update_window(window, |_, window, cx| {
-        window.render_frame(cx);
-        let opt_id = format!("spectrum-{tab}-opt-{option}");
-        if window.try_find(opt_id.clone()).is_none() {
-            window.click(format!("spectrum-{tab}-{trigger}"), cx);
+    let config_btn = format!("spectrum-{tab}-config-btn");
+    let in_root = cx
+        .update_window(window, |_, window, cx| {
             window.render_frame(cx);
+            if !is_spectrum_menu_open(window) {
+                window.click(config_btn.clone(), cx);
+                window.render_frame(cx);
+            }
+            window.try_find(target_id.to_owned()).is_some()
+        })
+        .expect("workbench");
+    if !in_root {
+        for idx in 0..20_usize {
+            let found = cx
+                .update_window(window, |_, window, cx| {
+                    let Some(sub) = window.try_find(("submenu-trigger", idx)) else {
+                        return false;
+                    };
+                    let center = sub.bounds().center();
+                    window.dispatch_event(
+                        gpui_kit::PlatformInput::MouseMove(gpui_kit::MouseMoveEvent {
+                            position: center,
+                            ..Default::default()
+                        }),
+                        cx,
+                    );
+                    window.click(("submenu-trigger", idx), cx);
+                    window.render_frame(cx);
+                    window.try_find(target_id.to_owned()).is_some()
+                })
+                .expect("workbench");
+            if found {
+                break;
+            }
         }
-        window.click(opt_id, cx);
+    }
+    cx.update_window(window, |_, window, cx| {
+        window.click(target_id.to_owned(), cx);
         window.render_frame(cx);
     })
     .expect("workbench");
+}
+
+fn choose_option(
+    window: AnyWindowHandle,
+    tab: &str,
+    _trigger: &str,
+    option: &str,
+    cx: &mut TestAppContext,
+) {
+    click_spectrum_menu_item(window, tab, &format!("spectrum-{tab}-opt-{option}"), cx);
 }
 
 #[gpui_kit::test]
@@ -127,11 +173,10 @@ fn spectrum_is_a_singleton_hides_from_add_menu_and_focuses_on_reopen(cx: &mut Te
 
     let (pane_window, pane) = open_pane::<SpectrumView>(cx, &boot.state, &tab);
     render(pane_window, cx);
-    click(pane_window, format!("spectrum-{tab}-config-btn"), cx);
-    choose_option(pane_window, &tab, "bands", "bands-16", cx);
     choose_option(pane_window, &tab, "mode", "mode-curve", cx);
+    choose_option(pane_window, &tab, "fft", "fft-4096", cx);
 
-    assert_eq!(tab_state(&boot, &tab, cx).band_count, 16);
+    assert_eq!(tab_state(&boot, &tab, cx).fft_size, 4096);
     assert_eq!(
         tab_state(&boot, &tab, cx).display_mode,
         SpectrumDisplayMode::Curve
@@ -157,6 +202,7 @@ fn spectrum_is_a_singleton_hides_from_add_menu_and_focuses_on_reopen(cx: &mut Te
         window.press("escape", cx);
 
         boot.state.update(cx, |state, cx| {
+            state.set_editing_layout(true, cx);
             let other = state
                 .add_canvas_block("oscilloscope", cx)
                 .expect("mount oscilloscope block");
@@ -173,14 +219,17 @@ fn spectrum_is_a_singleton_hides_from_add_menu_and_focuses_on_reopen(cx: &mut Te
                 id: "spec-scope-group".into(),
                 tab_ids: vec![tab.clone(), other.clone()],
                 active_tab_id: other.clone(),
-                rect: GridRect::new(
-                    spec_rect.col,
-                    spec_rect.row,
-                    spec_rect.col_span.max(20),
-                    spec_rect.row_span.max(8),
-                ),
+                rect: spec_rect,
             });
             state.apply_synced_workspace(ws, "test", cx);
+            assert!(
+                state
+                    .workspace()
+                    .items
+                    .iter()
+                    .any(|item| item.id() == "spec-scope-group")
+            );
+            state.set_editing_layout(false, cx);
         });
     })
     .expect("workbench");
@@ -208,18 +257,32 @@ fn spectrum_is_a_singleton_hides_from_add_menu_and_focuses_on_reopen(cx: &mut Te
     .expect("workbench");
     cx.run_until_parked();
     assert_eq!(spectrum_tab_count(&boot, cx), 1);
-    assert_eq!(active_spectrum(&boot, cx), tab);
-    assert_eq!(tab_state(&boot, &tab, cx).band_count, 16);
+    cx.read(|cx| {
+        let s = boot.state.read(cx);
+        let active = s
+            .workspace()
+            .items
+            .iter()
+            .find(|item| item.contains_tab(&tab))
+            .map(|item| item.active_tab_id());
+        assert_eq!(active, Some(other.as_str()));
+        assert!(s.tool_windows().values().any(|tw| tw.entry_id == PLUGIN));
+    });
+    assert_eq!(tab_state(&boot, &tab, cx).fft_size, 4096);
     assert_eq!(
         tab_state(&boot, &tab, cx).display_mode,
         SpectrumDisplayMode::Curve
     );
 
     cx.update(|cx| {
-        boot.state
-            .update(cx, |state, cx| state.activate_canvas_tab(&other, cx));
-        boot.state
-            .update(cx, |state, cx| state.launch_default_entry(PLUGIN, None, cx));
+        boot.state.update(cx, |state, cx| {
+            let tool_tab = state.launch_default_entry(PLUGIN, None, cx);
+            assert!(tool_tab.is_some());
+            state.set_editing_layout(true, cx);
+            let focused = state.add_canvas_block(PLUGIN, cx);
+            assert_eq!(focused.as_deref(), Some(tab.as_str()));
+            state.set_editing_layout(false, cx);
+        });
     });
     cx.run_until_parked();
     assert_eq!(spectrum_tab_count(&boot, cx), 1);
@@ -227,8 +290,8 @@ fn spectrum_is_a_singleton_hides_from_add_menu_and_focuses_on_reopen(cx: &mut Te
 
     cx.update_window(boot.window, |_, window, cx| {
         boot.state.update(cx, |state, cx| {
-            state.close_canvas_tabs_by_id(std::slice::from_ref(&tab), cx);
             state.set_editing_layout(true, cx);
+            state.close_canvas_tabs_by_id(std::slice::from_ref(&tab), cx);
         });
         window.render_frame(cx);
         window.click("titlebar-add-block", cx);
@@ -249,45 +312,35 @@ fn config_popover_updates_state_and_reset_restores_defaults(cx: &mut TestAppCont
     let (window, pane) = open_pane::<SpectrumView>(cx, &boot.state, &tab);
     render(window, cx);
 
-    let popover = format!("spectrum-{tab}-config-popover");
     assert!(
-        cx.update_window(window, |_, window, _| window
-            .try_find(popover.clone())
-            .is_none())
+        cx.update_window(window, |_, window, _| !is_spectrum_menu_open(window))
             .expect("workbench")
     );
 
     click(window, format!("spectrum-{tab}-config-btn"), cx);
+    render(window, cx);
     assert!(
-        cx.update_window(window, |_, window, _| window
-            .try_find(popover.clone())
-            .is_some())
+        cx.update_window(window, |_, window, _| is_spectrum_menu_open(window))
             .expect("workbench"),
-        "the gear opens the anchored popover"
+        "the ••• button opens the cascading menu"
     );
 
-    choose_option(window, &tab, "bands", "bands-128", cx);
     choose_option(window, &tab, "mode", "mode-curve", cx);
     choose_option(window, &tab, "fft", "fft-4096", cx);
-    choose_option(window, &tab, "range", "range-120", cx);
-    choose_option(window, &tab, "channels", "channels-stereoLr", cx);
-    choose_option(window, &tab, "peak", "peak-infinite", cx);
-    choose_option(window, &tab, "latchreset", "latchreset-manual", cx);
-    click(window, format!("spectrum-{tab}-toggle-grid"), cx);
+    choose_option(window, &tab, "palette", "palette-darkScope", cx);
+    click_spectrum_menu_item(window, &tab, &format!("spectrum-{tab}-toggle-grid"), cx);
 
     let changed = tab_state(&boot, &tab, cx);
-    assert_eq!(changed.band_count, 128);
     assert_eq!(changed.display_mode, SpectrumDisplayMode::Curve);
     assert_eq!(changed.fft_size, 4096);
-    assert_eq!(changed.range_db, 120);
-    assert_eq!(
-        changed.latch_reset,
-        rv_audio::analysis::LatchResetMode::Manual
-    );
     assert!(!changed.show_grid);
     assert_eq!(cx.read(|cx| pane.read(cx).state_snapshot(cx)), changed);
 
-    click(window, format!("spectrum-{tab}-reset"), cx);
+    // Restore defaults via menu options.
+    choose_option(window, &tab, "mode", "mode-bars", cx);
+    choose_option(window, &tab, "fft", "fft-2048", cx);
+    choose_option(window, &tab, "palette", "palette-monochrome", cx);
+    click_spectrum_menu_item(window, &tab, &format!("spectrum-{tab}-toggle-grid"), cx);
 
     let reset = tab_state(&boot, &tab, cx);
     assert_eq!(reset, SpectrumState::default());
@@ -353,6 +406,7 @@ fn spectrum_layout_holds_in_rtl_and_narrow_pane(cx: &mut TestAppContext) {
     let tab = cx.update(|cx| {
         boot.state.update(cx, |state, cx| {
             state.set_locale(Locale::Ar, cx);
+            state.set_editing_layout(true, cx);
             let tab = state
                 .add_canvas_block(PLUGIN, cx)
                 .expect("mount spectrum canvas block");
@@ -416,6 +470,7 @@ fn real_playback_spectrum_holds_caps_on_pause_and_seek_but_clears_on_next_and_st
     };
     let tab = cx.update(|cx| {
         boot.state.update(cx, |state, cx| {
+            state.set_editing_layout(true, cx);
             let tab = state
                 .add_canvas_block(PLUGIN, cx)
                 .expect("mount spectrum canvas block");
@@ -573,6 +628,7 @@ fn manual_latch_reset_keeps_spectrum_infinite_caps_across_next_and_stop_until_ca
     };
     let tab = cx.update(|cx| {
         boot.state.update(cx, |state, cx| {
+            state.set_editing_layout(true, cx);
             let tab = state
                 .add_canvas_block(PLUGIN, cx)
                 .expect("mount spectrum canvas block");

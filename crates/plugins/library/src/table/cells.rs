@@ -1,18 +1,19 @@
+use std::cell::Cell;
+
 use gpui_kit::base::{LogicalStyledExt, TestSupportExt, TestTextExt};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, ElementId, Entity, Hsla, IntoElement, MouseButton, ParentElement, Pixels, Rems,
     Role, SharedString, Styled, TextAlign, div, px, rems,
 };
+use rv_components::{CoverArt, CoverSize};
 use rv_core::{ColumnAlign, ColumnId, TrackRow, column_meta};
 use rv_i18n::t;
 use rv_plugin_api::PluginHost;
-use rv_ui_kit::components::{BadgeVariant, CoverArt, CoverSize, StatusBadge};
 use rv_ui_kit::theme::{MonoTheme, metrics, tabular_font_features};
 
 use super::TrackTableView;
 use super::columns::visual_align_name;
-use super::inline_edit::{InlineEditPaint, inline_field_for_column, render_inline_editor};
 
 /// 20px cover at the 16px rem. Scales with `rem_size` and stays inside the row.
 const COVER_THUMB_REMS: Rems = rems(20. / rv_core::REM_BASE_PX);
@@ -27,7 +28,7 @@ fn cover_thumb_size(rem_size: Pixels) -> CoverSize {
 pub(super) struct DataCellPaint<'a> {
     pub(super) view: &'a Entity<TrackTableView>,
     pub(super) host: &'a PluginHost,
-    pub(super) inline_edit: Option<&'a InlineEditPaint>,
+    pub(super) pending_covers: &'a Cell<bool>,
     pub(super) row: &'a TrackRow,
     pub(super) col: ColumnId,
     pub(super) width: f32,
@@ -59,7 +60,7 @@ pub(super) fn render_data_cell(paint: DataCellPaint<'_>, cx: &mut gpui_kit::App)
     let DataCellPaint {
         view,
         host,
-        inline_edit,
+        pending_covers,
         row,
         col,
         width,
@@ -75,7 +76,6 @@ pub(super) fn render_data_cell(paint: DataCellPaint<'_>, cx: &mut gpui_kit::App)
     let track_id = row.id;
     let meta = column_meta(col);
     let align_name = visual_align_name(meta.align, is_rtl);
-    let editable = inline_field_for_column(col).is_some();
 
     let fg: Hsla = if row.missing {
         theme.fg_3
@@ -88,20 +88,6 @@ pub(super) fn render_data_cell(paint: DataCellPaint<'_>, cx: &mut gpui_kit::App)
     };
 
     let cell_id = ElementId::Name(format!("cell-{}-{track_id}", col.as_str()).into());
-    if let Some(editor) = render_inline_editor(inline_edit, view.clone(), track_id, col, theme) {
-        return div()
-            .id(cell_id)
-            .test_support()
-            .w(px(width))
-            .flex_shrink_0()
-            .h_full()
-            .px(metrics::SPACE_8)
-            .flex_row_dir(cx)
-            .items_center()
-            .overflow_hidden()
-            .child(editor)
-            .into_any_element();
-    }
 
     let tabular = matches!(
         col,
@@ -140,7 +126,6 @@ pub(super) fn render_data_cell(paint: DataCellPaint<'_>, cx: &mut gpui_kit::App)
         .overflow_hidden()
         .text_size(metrics::FONT_SIZE_SM)
         .text_color(fg)
-        .when(editable, |d| d.aria_keyshortcuts("F2"))
         .when(tabular, |d| d.font_features(tabular_font_features()))
         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
             view_focus.update(cx, |this, _| {
@@ -156,8 +141,13 @@ pub(super) fn render_data_cell(paint: DataCellPaint<'_>, cx: &mut gpui_kit::App)
     match col {
         ColumnId::Cover => {
             let image = if row.has_cover {
-                host.services()
-                    .cover_thumbnail(row.id, row.cover_hash.as_deref(), cx)
+                let loaded = host
+                    .services()
+                    .cover_thumbnail(row.id, row.cover_hash.as_deref(), cx);
+                if loaded.is_none() {
+                    pending_covers.set(true);
+                }
+                loaded
             } else {
                 None
             };
@@ -192,54 +182,14 @@ pub(super) fn render_data_cell(paint: DataCellPaint<'_>, cx: &mut gpui_kit::App)
         }
         ColumnId::Title => {
             let shared_text: SharedString = text.into();
-            let cue_label = t(locale, "library.table.cue");
-            let ro_label = t(locale, "library.table.readOnly");
             cell = cell.child(
                 div()
                     .w_full()
                     .min_w(px(0.))
-                    .flex_row_dir(cx)
-                    .items_center()
-                    .gap(metrics::SPACE_4)
+                    .whitespace_nowrap()
+                    .text_ellipsis()
                     .overflow_hidden()
-                    .child(
-                        div()
-                            .min_w(px(0.))
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .overflow_hidden()
-                            .child(shared_text.clone().test_text(shared_text)),
-                    )
-                    .when(row.cue_path.is_some(), |d| {
-                        d.child(
-                            div()
-                                .id(ElementId::Name(format!("cue-badge-{track_id}").into()))
-                                .test_support()
-                                .aria_label(cue_label)
-                                .flex_shrink_0()
-                                .child(StatusBadge::new(
-                                    SharedString::from(format!("cue-badge-{track_id}-pill")),
-                                    cue_label,
-                                    BadgeVariant::Cue,
-                                    *theme,
-                                )),
-                        )
-                    })
-                    .when(!row.writable, |d| {
-                        d.child(
-                            div()
-                                .id(ElementId::Name(format!("readonly-badge-{track_id}").into()))
-                                .test_support()
-                                .aria_label(ro_label)
-                                .flex_shrink_0()
-                                .child(StatusBadge::new(
-                                    SharedString::from(format!("readonly-badge-{track_id}-pill")),
-                                    ro_label,
-                                    BadgeVariant::Neutral,
-                                    *theme,
-                                )),
-                        )
-                    }),
+                    .child(shared_text.clone().test_text(shared_text)),
             );
         }
         ColumnId::Format => {

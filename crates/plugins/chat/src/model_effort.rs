@@ -1,42 +1,26 @@
-//! Multi-level AI model and thinking-effort cascading menu (`PopupMenu`).
+//! 3-level AI model & thinking-effort cascading menu (`模型供应商 › 模型列表 › 思考等级`).
 
 use gpui_kit::assets::IconName;
-use gpui_kit::base::actions::Cancel;
-use gpui_kit::base::{FocusTrapElement as _, LogicalStyledExt, TestTextExt};
-use gpui_kit::component::Icon;
-use gpui_kit::component::menu::PopupMenu;
-use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::base::{LogicalStyledExt as _, TestTextExt as _};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, ClickEvent, Context, DismissEvent, Entity, Focusable as _, IntoElement,
-    MouseButton, Subscription, div, px,
+    Anchor, AnyElement, Context, FontWeight, IntoElement, MouseButton, Window, div, px,
+};
+use rv_components::{
+    ControlSize, Icon, MonoButton, MonoButtonVariant, MonoPopupMenuItem, MonoSubmenu,
+    mono_popup_menu_header,
 };
 use rv_core::{
-    ProviderKind, ProviderSummary, ReasoningEffort, clamp_reasoning_effort,
+    ProviderKind, ProviderModelEntry, ProviderSummary, ReasoningEffort, clamp_reasoning_effort,
     resolve_default_reasoning_effort, resolve_supported_reasoning_efforts,
 };
 use rv_ui_kit::theme::metrics;
 
 use super::ChatView;
-use super::message_parts::{effort_description, effort_label, short_model_name};
-use rv_ui_kit::components::{
-    AnchoredPopover, MonoButton, MonoButtonVariant, MonoPopupMenuItem, PopoverAlign,
-    mono_popup_menu_header,
-};
+use super::message_parts::effort_label;
 
-/// The model picker shrinks with the window but never below / above these heights.
-const PICKER_MIN_HEIGHT: gpui_kit::Pixels = px(120.);
-const PICKER_MAX_HEIGHT: gpui_kit::Pixels = px(360.);
-/// Width range of the model and effort submenus.
-const SUBMENU_MIN_W: gpui_kit::Pixels = px(180.);
-const SUBMENU_MAX_W: gpui_kit::Pixels = px(260.);
-
-#[derive(Default)]
-struct ModelMenuState {
-    menu: Option<Entity<PopupMenu>>,
-    _dismiss_sub: Option<Subscription>,
-    suppress_next_open: bool,
-}
+const MENU_MIN_W: gpui_kit::Pixels = px(200.);
+const MENU_MAX_W: gpui_kit::Pixels = px(280.);
 
 impl ChatView {
     #[cfg_attr(
@@ -57,8 +41,16 @@ impl ChatView {
         let changed =
             self.chat.provider_id != Some(provider_id) || self.chat.model.as_ref() != Some(&model);
         self.chat.provider_id = Some(provider_id);
-        self.chat.reasoning_effort =
-            effort.and_then(|requested| clamped_effort(kind, &model, Some(requested)));
+        let provider_entry = self
+            .providers
+            .iter()
+            .find(|p| p.id == provider_id)
+            .and_then(|p| p.models.iter().find(|m| m.id == model));
+        self.chat.reasoning_effort = if let Some(entry) = provider_entry {
+            clamp_effort_for_entry(kind, entry, effort)
+        } else {
+            effort.and_then(|requested| clamped_effort(kind, &model, Some(requested)))
+        };
         self.chat.model = Some(model);
         self.model_open = false;
         self.write_chat(cx);
@@ -71,96 +63,92 @@ impl ChatView {
     }
 }
 
+pub(crate) fn effective_effort_for_selection(
+    provider: &ProviderSummary,
+    model_id: &str,
+    requested: Option<ReasoningEffort>,
+) -> Option<ReasoningEffort> {
+    if let Some(entry) = provider.models.iter().find(|m| m.id == model_id) {
+        clamp_effort_for_entry(provider.kind, entry, requested)
+    } else {
+        clamped_effort(provider.kind, model_id, requested)
+    }
+}
+
+fn clamp_effort_for_entry(
+    kind: ProviderKind,
+    entry: &ProviderModelEntry,
+    requested: Option<ReasoningEffort>,
+) -> Option<ReasoningEffort> {
+    if entry.supported_reasoning_efforts.is_empty() {
+        return None;
+    }
+    clamp_reasoning_effort(
+        &entry.supported_reasoning_efforts,
+        requested
+            .or_else(|| resolve_default_reasoning_effort(kind, &entry.id))
+            .or_else(|| entry.supported_reasoning_efforts.first().copied()),
+    )
+}
+
 pub(crate) fn render_model_effort(
     pane: &ChatView,
-    window: &mut gpui_kit::Window,
+    _window: &mut Window,
     cx: &mut Context<ChatView>,
 ) -> AnyElement {
     let theme = pane.theme(cx);
+    let locale = pane.locale(cx);
     let selection = pane.effective_provider().map(|provider| {
-        let model = pane.effective_model(provider);
-        let effort = clamped_effort(provider.kind, model, pane.chat.reasoning_effort);
-        (provider, model, effort)
+        let model_id = pane.effective_model(provider).to_owned();
+        let display = pane.effective_model_label(provider);
+        let effort =
+            effective_effort_for_selection(provider, &model_id, pane.chat.reasoning_effort);
+        (provider.clone(), model_id, display, effort)
     });
     let placeholder = pane.t(cx, "agent.composer.modelPlaceholder");
-    let model = selection
-        .map(|(_, model, _)| model)
-        .filter(|model| !model.is_empty())
-        .unwrap_or(&placeholder);
-    let short = short_model_name(model);
-    let effort = selection.and_then(|(_, _, effort)| effort);
+    let display_label = selection
+        .as_ref()
+        .map(|(_, _, display, _)| display.as_str())
+        .filter(|label| !label.is_empty())
+        .unwrap_or(&placeholder)
+        .to_owned();
+    let effort = selection.as_ref().and_then(|(_, _, _, effort)| *effort);
     let streaming = pane.is_streaming();
-    let enabled = !streaming && !pane.busy_action && selection.is_some();
-    let is_open = enabled && pane.model_open;
-    let locked = pane.t(cx, "agent.composer.modelLockedWhileRunning");
+    let enabled = !streaming && !pane.busy_action && !pane.enabled_providers().is_empty();
     let aria = if let Some(effort) = effort {
         format!(
-            "{}, {}: {short} · {}",
+            "{}, {}: {} · {}",
             pane.t(cx, "agent.composer.modelPickerLabel"),
             pane.t(cx, "agent.effort.label"),
-            effort_label(pane.locale(cx), effort),
+            display_label,
+            effort_label(locale, effort),
         )
     } else {
-        format!("{}: {short}", pane.t(cx, "agent.composer.modelPickerLabel"))
+        format!(
+            "{}: {}",
+            pane.t(cx, "agent.composer.modelPickerLabel"),
+            display_label
+        )
     };
 
-    let menu_state = window.use_keyed_state("chat-model-effort-menu", cx, |_, _| {
-        ModelMenuState::default()
-    });
+    let providers = pane.enabled_providers();
+    let active_provider_id = selection.as_ref().map(|(p, _, _, _)| p.id);
+    let active_model_id = selection
+        .as_ref()
+        .map(|(_, m, _, _)| m.clone())
+        .unwrap_or_default();
+    let selected_effort = effort;
+    let effort_heading = pane.t(cx, "agent.effort.label");
+    let settings_label = pane.t(cx, "agent.composer.modelOpenSettings");
+    let pane_entity = cx.entity();
 
-    if !is_open && menu_state.read(cx).menu.is_some() {
-        menu_state.update(cx, |state, _| {
-            state.menu = None;
-            state._dismiss_sub = None;
-        });
-    }
-
-    let trigger_mouse_state = menu_state.clone();
-    let trigger_click_state = menu_state.clone();
-    let trigger = MonoButton::bare("chat-model-effort-trigger")
-        .variant(MonoButtonVariant::Subtle)
-        .build_base(&theme)
-        .track_focus(&pane.model_focus)
-        .disabled(!enabled)
-        .selected(is_open)
-        .aria_expanded(is_open)
-        .h(metrics::CONTROL_H_MD)
+    let button_content = div()
         .min_w_0()
         .max_w_full()
-        .rounded(metrics::RADIUS_MD)
-        .bg(if is_open {
-            theme.surface_button_hover
-        } else {
-            gpui_kit::transparent_black()
-        })
-        .hover(move |style| style.bg(theme.bg_hover))
-        .active(move |style| style.bg(theme.bg_sel))
-        .px(metrics::SPACE_8)
         .flex_row_dir(cx)
         .items_center()
-        .gap_1()
+        .gap(metrics::SPACE_4)
         .text_size(metrics::FONT_SIZE_SM)
-        .accessibility_label(aria)
-        .when(streaming, move |this| {
-            this.tooltip(move |window, cx| Tooltip::new(locked.clone()).build(window, cx))
-        })
-        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-            trigger_mouse_state.update(cx, |state, _| {
-                state.suppress_next_open = is_open;
-            });
-            cx.stop_propagation();
-        })
-        .on_click(cx.listener(move |pane, event: &ClickEvent, window, cx| {
-            let suppressed = trigger_click_state
-                .update(cx, |state, _| std::mem::take(&mut state.suppress_next_open));
-            if !matches!(event, ClickEvent::Keyboard(_)) && suppressed {
-                if pane.model_open {
-                    pane.dismiss_popovers(window, cx);
-                }
-                return;
-            }
-            pane.toggle_model_popover(window, cx);
-        }))
         .child(
             div()
                 .min_w_0()
@@ -168,15 +156,16 @@ pub(crate) fn render_model_effort(
                 .whitespace_nowrap()
                 .text_ellipsis()
                 .text_color(theme.fg)
-                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                .child(short.clone().test_text(short)),
+                .font_weight(FontWeight::MEDIUM)
+                .child(display_label.clone().test_text(display_label)),
         )
         .when_some(effort, |this, effort| {
-            let label = format!(" · {}", effort_label(pane.locale(cx), effort));
+            let suffix = format!(" · {}", effort_label(locale, effort));
             this.child(
                 div()
+                    .flex_shrink_0()
                     .text_color(theme.fg_3)
-                    .child(label.clone().test_text(label)),
+                    .child(suffix.clone().test_text(suffix)),
             )
         })
         .child(
@@ -185,125 +174,90 @@ pub(crate) fn render_model_effort(
                 .text_color(theme.fg_3),
         );
 
-    let active_menu = selection
-        .filter(|_| is_open)
-        .map(|sel| ensure_model_menu(pane, sel, &menu_state, window, cx));
+    MonoButton::new("chat-model-effort-trigger", "")
+        .variant(MonoButtonVariant::Ghost)
+        .size(ControlSize::Default)
+        .a11y_label(aria)
+        .custom_content()
+        .build(&theme, cx)
+        .track_focus(&pane.model_focus)
+        .disabled(!enabled)
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(button_content)
+        .dropdown_menu_with_anchor(Anchor::BottomRight, move |mut menu, _, _| {
+            menu = menu.min_w(MENU_MIN_W).max_w(MENU_MAX_W).scrollable(true);
 
-    let width = if is_open {
-        pane.clamped_popover_width(320.0, 16.0, window, cx)
-    } else {
-        320.0
-    };
-    let popover_focus = window
-        .use_keyed_state("chat-model-effort-popover-focus", cx, |_, cx| {
-            cx.focus_handle().tab_stop(false)
-        })
-        .read(cx)
-        .clone();
-    AnchoredPopover::popup_menu("chat-model-effort-popover", trigger, theme)
-        .open(is_open)
-        .prefer_above(true)
-        .align(PopoverAlign::End)
-        .max_w(px(width))
-        .max_height(PICKER_MAX_HEIGHT)
-        .focus_handle(popover_focus)
-        .trap_tab(true)
-        .close_on_escape(true)
-        .on_close({
-            let pane_for_close = cx.entity();
-            let state_for_close = menu_state.clone();
-            move |window, cx| {
-                state_for_close.update(cx, |state, _| {
-                    state.menu = None;
-                    state._dismiss_sub = None;
-                });
-                pane_for_close.update(cx, |pane, cx| {
-                    pane.dismiss_popovers(window, cx);
-                });
-            }
-        })
-        .when_some(active_menu, |this, menu| {
-            let state_for_cancel = menu_state.clone();
-            this.child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .capture_action(cx.listener(move |pane, _: &Cancel, window, cx| {
-                        state_for_cancel.update(cx, |state, _| {
-                            state.menu = None;
-                            state._dismiss_sub = None;
-                        });
-                        pane.dismiss_popovers(window, cx);
-                        cx.stop_propagation();
-                    }))
-                    .child(menu)
-                    .focus_trap("chat-model-effort-trap", &pane.model_menu_focus),
-            )
-        })
-        .into_any_element()
-}
+            for provider in &providers {
+                let provider_id = provider.id;
+                let kind = provider.kind;
+                let is_active_provider = active_provider_id == Some(provider_id);
+                let enabled_models: Vec<ProviderModelEntry> = provider
+                    .models
+                    .iter()
+                    .filter(|entry| entry.enabled && !entry.id.trim().is_empty())
+                    .cloned()
+                    .collect();
 
-fn ensure_model_menu(
-    pane: &ChatView,
-    (active_provider, active_model, selected_effort): (
-        &ProviderSummary,
-        &str,
-        Option<ReasoningEffort>,
-    ),
-    menu_state: &Entity<ModelMenuState>,
-    window: &mut gpui_kit::Window,
-    cx: &mut Context<ChatView>,
-) -> Entity<PopupMenu> {
-    if let Some(existing) = menu_state.read(cx).menu.clone() {
-        return existing;
-    }
+                let mut provider_sub =
+                    MonoSubmenu::new(provider.name.clone()).disabled(enabled_models.is_empty());
+                if is_active_provider {
+                    provider_sub = provider_sub.icon(IconName::Check);
+                }
 
-    let pane_entity = cx.entity();
-    let theme = pane.theme(cx);
-    let locale = pane.locale(cx);
-    let width = pane.clamped_popover_width(320.0, 16.0, window, cx);
-    let min_width = width.min(200.0);
-    let max_h = (window.viewport_size().height * 0.55).clamp(PICKER_MIN_HEIGHT, PICKER_MAX_HEIGHT);
-    let providers = pane.enabled_providers();
-    let effort_section_label = pane.t(cx, "agent.effort.label");
-    let settings_label = pane.t(cx, "agent.composer.modelOpenSettings");
-    let trigger_focus = pane.model_focus.clone();
-    let active_provider_id = active_provider.id;
-    let active_provider_kind = active_provider.kind;
-    let active_model_name = active_model.to_owned();
+                for entry in enabled_models {
+                    let model_id = entry.id.clone();
+                    let model_label = entry.effective_label().to_owned();
+                    let is_active_model = is_active_provider && active_model_id == model_id;
+                    let efforts = entry.supported_reasoning_efforts.clone();
 
-    let menu = PopupMenu::build(window, cx, move |mut menu, window, cx| {
-        menu = menu
-            .action_context(trigger_focus.clone())
-            .min_w(px(min_width))
-            .max_w(px(width))
-            .max_h(max_h)
-            .scrollable(true);
+                    if efforts.len() > 1 {
+                        let mut effort_sub = MonoSubmenu::new(model_label);
+                        if is_active_model {
+                            effort_sub = effort_sub.icon(IconName::Check);
+                        }
+                        effort_sub = effort_sub.item(mono_popup_menu_header(
+                            format!("chat-model-effort-header-{provider_id}-{model_id}"),
+                            effort_heading.clone(),
+                            theme,
+                        ));
 
-        for (provider_idx, provider) in providers.iter().enumerate() {
-            let provider_id = provider.id;
-            let kind = provider.kind;
-            if provider_idx > 0 {
-                menu = menu.separator();
-            }
-            menu = menu.item(mono_popup_menu_header(
-                format!("chat-model-provider-header-{provider_id}"),
-                provider.name.clone(),
-                theme,
-            ));
-
-            for model in provider_models(provider) {
-                let is_active_model =
-                    active_provider_id == provider_id && active_model_name == model;
-                let supported = resolve_supported_reasoning_efforts(kind, &model);
-
-                if supported.is_empty() {
-                    let item_id = format!("chat-model-item-{provider_id}-{model}");
-                    let model_for_click = model.clone();
-                    let pane_for_click = pane_entity.clone();
-                    menu = menu.item(
-                        MonoPopupMenuItem::new(item_id, model.clone(), theme)
-                            .subtitle(provider.name.clone())
+                        for level in efforts {
+                            let pane_for_click = pane_entity.clone();
+                            let model_for_click = model_id.clone();
+                            effort_sub = effort_sub.item(
+                                MonoPopupMenuItem::new(
+                                    format!(
+                                        "chat-model-effort-item-{provider_id}-{model_id}-{}",
+                                        level.as_str()
+                                    ),
+                                    effort_label(locale, level),
+                                    theme,
+                                )
+                                .checked(is_active_model && selected_effort == Some(level))
+                                .on_click(move |_, _, cx| {
+                                    pane_for_click.update(cx, |pane, cx| {
+                                        pane.choose_model_with_effort(
+                                            provider_id,
+                                            kind,
+                                            model_for_click.clone(),
+                                            Some(level),
+                                            cx,
+                                        );
+                                    });
+                                }),
+                            );
+                        }
+                        provider_sub = provider_sub.submenu(effort_sub);
+                    } else {
+                        let single_effort = efforts.first().copied();
+                        let pane_for_click = pane_entity.clone();
+                        let model_for_click = model_id.clone();
+                        provider_sub = provider_sub.item(
+                            MonoPopupMenuItem::new(
+                                format!("chat-model-item-{provider_id}-{model_id}"),
+                                model_label,
+                                theme,
+                            )
                             .checked(is_active_model)
                             .on_click(move |_, _, cx| {
                                 pane_for_click.update(cx, |pane, cx| {
@@ -311,164 +265,30 @@ fn ensure_model_menu(
                                         provider_id,
                                         kind,
                                         model_for_click.clone(),
-                                        None,
+                                        single_effort,
                                         cx,
                                     );
                                 });
                             }),
-                    );
-                } else {
-                    let supported_efforts = supported.to_vec();
-                    let effort_heading = effort_section_label.clone();
-                    let model_for_sub = model.clone();
-                    let pane_for_sub = pane_entity.clone();
-                    let submenu_max_h = max_h;
-                    menu = menu.submenu_with_icon(
-                        is_active_model.then(|| Icon::new(IconName::Check)),
-                        model.clone(),
-                        window,
-                        cx,
-                        move |sub, _, _| {
-                            populate_effort_submenu(
-                                sub,
-                                (
-                                    &format!(
-                                        "chat-model-effort-header-{provider_id}-{model_for_sub}"
-                                    ),
-                                    &format!(
-                                        "chat-model-effort-item-{provider_id}-{model_for_sub}"
-                                    ),
-                                ),
-                                effort_heading.clone(),
-                                &supported_efforts,
-                                is_active_model.then_some(selected_effort).flatten(),
-                                (provider_id, kind, model_for_sub.clone()),
-                                (locale, theme, submenu_max_h),
-                                pane_for_sub.clone(),
-                            )
-                        },
-                    );
+                        );
+                    }
                 }
+
+                menu = menu.submenu(provider_sub);
             }
-        }
 
-        if let Some(effort) = selected_effort {
-            let supported =
-                resolve_supported_reasoning_efforts(active_provider_kind, &active_model_name)
-                    .to_vec();
-            let model = active_model_name.clone();
-            let pane_for_effort = pane_entity.clone();
-            let heading = effort_section_label.clone();
-            menu = menu.separator().submenu_with_icon(
-                None,
-                format!("{} · {}", heading, effort_label(locale, effort)),
-                window,
-                cx,
-                move |sub, _, _| {
-                    populate_effort_submenu(
-                        sub,
-                        ("chat-active-effort-header", "chat-active-effort-item"),
-                        heading.clone(),
-                        &supported,
-                        Some(effort),
-                        (active_provider_id, active_provider_kind, model.clone()),
-                        (locale, theme, max_h),
-                        pane_for_effort.clone(),
-                    )
-                },
-            );
-        }
-        menu = menu.separator();
-        let pane_for_settings = pane_entity.clone();
-        menu.item(
-            MonoPopupMenuItem::new("chat-model-open-settings", settings_label, theme)
-                .icon(IconName::SlidersHorizontal)
-                .on_click(move |_, _, cx| {
-                    pane_for_settings.update(cx, |pane, cx| {
-                        pane.open_settings_tab("providers", cx);
-                    });
-                }),
-        )
-    });
-
-    menu.focus_handle(cx).focus(window, cx);
-
-    let state_weak = menu_state.downgrade();
-    let sub = cx.subscribe(&menu, move |pane, _, _: &DismissEvent, cx| {
-        _ = state_weak.update(cx, |state, _| {
-            state.menu = None;
-            state._dismiss_sub = None;
-        });
-        pane.model_open = false;
-        cx.notify();
-    });
-
-    menu_state.update(cx, |state, _| {
-        state.menu = Some(menu.clone());
-        state._dismiss_sub = Some(sub);
-    });
-
-    menu
-}
-
-pub(crate) fn provider_models(provider: &ProviderSummary) -> Vec<String> {
-    let mut models = Vec::new();
-    if !provider.default_model.trim().is_empty() {
-        models.push(provider.default_model.clone());
-    }
-    for model in &provider.visible_models {
-        if !model.trim().is_empty() && !models.iter().any(|existing| existing == model) {
-            models.push(model.clone());
-        }
-    }
-    models
-}
-
-fn populate_effort_submenu(
-    sub: PopupMenu,
-    (header_id, item_prefix): (&str, &str),
-    heading: String,
-    supported: &[ReasoningEffort],
-    selected: Option<ReasoningEffort>,
-    (provider_id, kind, model): (i64, ProviderKind, String),
-    (locale, theme, max_h): (
-        rv_core::Locale,
-        rv_ui_kit::theme::MonoTheme,
-        gpui_kit::Pixels,
-    ),
-    pane_entity: Entity<ChatView>,
-) -> PopupMenu {
-    let mut sub = sub
-        .min_w(SUBMENU_MIN_W)
-        .max_w(SUBMENU_MAX_W)
-        .max_h(max_h)
-        .scrollable(true)
-        .item(mono_popup_menu_header(header_id.to_owned(), heading, theme));
-    for &effort in supported {
-        let model = model.clone();
-        let pane = pane_entity.clone();
-        sub = sub.item(
-            MonoPopupMenuItem::new(
-                format!("{item_prefix}-{}", effort.as_str()),
-                effort_label(locale, effort),
-                theme,
+            let pane_for_settings = pane_entity.clone();
+            menu.separator().item(
+                MonoPopupMenuItem::new("chat-model-open-settings", settings_label.clone(), theme)
+                    .icon(IconName::SlidersHorizontal)
+                    .on_click(move |_, _, cx| {
+                        pane_for_settings.update(cx, |pane, cx| {
+                            pane.open_settings_tab("providers", cx);
+                        });
+                    }),
             )
-            .subtitle(effort_description(locale, effort))
-            .checked(selected == Some(effort))
-            .on_click(move |_, _, cx| {
-                pane.update(cx, |pane, cx| {
-                    pane.choose_model_with_effort(
-                        provider_id,
-                        kind,
-                        model.clone(),
-                        Some(effort),
-                        cx,
-                    );
-                });
-            }),
-        );
-    }
-    sub
+        })
+        .into_any_element()
 }
 
 #[cfg_attr(

@@ -10,12 +10,14 @@ use rv_audio::{
     SpectrogramChannelMode, SpectrogramData, SpectrogramFreqScale, SpectrogramTimeAlign,
     WindowKind, sanitize_spectrogram_fft_size,
 };
+use rv_components::PlotRect;
 use rv_core::SpectrogramPaletteChoice;
-use rv_ui_kit::components::PlotRect;
 use serde::{Deserialize, Serialize};
 
 /// Largest number of tracks one comparison tab holds.
 pub const MAX_COMPARE_TRACKS: usize = 6;
+/// Discrete dynamic-range spans (dB below 0 dBFS) exposed in the `•••` cascading menu.
+pub(crate) const DYNAMIC_RANGE_CHOICES: [i32; 4] = [60, 90, 120, 140];
 /// Maximum time-axis magnification.
 pub(crate) const MAX_TIME_ZOOM: f32 = 16.0;
 /// Maximum frequency-axis magnification.
@@ -58,6 +60,8 @@ pub struct SpectrogramConfig {
     pub compare_a: usize,
     pub compare_b: usize,
     pub time_align: SpectrogramTimeAlign,
+    /// Follow the active playback cursor on `"spectrogram.live"`.
+    pub follow_playhead: bool,
 }
 
 impl Default for SpectrogramConfig {
@@ -78,6 +82,7 @@ impl Default for SpectrogramConfig {
             compare_a: 0,
             compare_b: 1,
             time_align: SpectrogramTimeAlign::Seconds,
+            follow_playhead: true,
         }
     }
 }
@@ -194,6 +199,26 @@ impl ViewportState {
         };
         self.time_pan = clamp_pan(self.time_pan - dx / zt, zt);
         self.freq_pan = clamp_pan(self.freq_pan - dy / zf, zf);
+    }
+
+    /// Pans `time_pan` when zoomed so `t_norm` stays inside the visible time window.
+    pub(crate) fn follow_time_norm(&mut self, t_norm: f32) -> bool {
+        if self.time_zoom <= 1.001 || !t_norm.is_finite() {
+            return false;
+        }
+        let span = (1.0 / self.time_zoom.max(1.0)).clamp(1.0e-6, 1.0);
+        let t = t_norm.clamp(0.0, 1.0);
+        let (t0, t1) = self.visible_time_norm();
+        if t >= t0 && t <= t1 {
+            return false;
+        }
+        let next_pan = clamp_pan(t - span * 0.25, self.time_zoom);
+        if (next_pan - self.time_pan).abs() > 1.0e-5 {
+            self.time_pan = next_pan;
+            true
+        } else {
+            false
+        }
     }
 
     /// Visible time window as fractions of the full track.
@@ -357,6 +382,7 @@ mod tests {
         assert_eq!(config.time_align, SpectrogramTimeAlign::Seconds);
         assert!(config.show_grid && config.show_cutoff_guides && config.show_diagnostics);
         assert!(!config.cap_24khz);
+        assert!(config.follow_playhead);
 
         let live = LiveSpectrogramState { config };
         let live_json = serde_json::to_string(&live).expect("serialize live state");
@@ -468,6 +494,15 @@ mod tests {
 
         viewport.reset();
         assert_eq!(viewport, ViewportState::default());
+
+        // Follow-playhead time auto-pan stays inert at 1x and pans when zoomed past window.
+        assert!(!viewport.follow_time_norm(0.8));
+        viewport.zoom_time_at(0.0, 4.0);
+        assert_eq!(viewport.visible_time_norm(), (0.0, 0.25));
+        assert!(!viewport.follow_time_norm(0.20));
+        assert!(viewport.follow_time_norm(0.60));
+        let (t0, t1) = viewport.visible_time_norm();
+        assert!(0.60 >= t0 && 0.60 <= t1);
     }
 
     #[test]

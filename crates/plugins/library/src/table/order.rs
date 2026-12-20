@@ -29,6 +29,7 @@ fn move_selection(order: &[i64], selected: &[i64], delta: i32) -> Vec<i64> {
 
 pub(super) fn can_reorder_active_worklist(state: &LibraryState) -> bool {
     state.active_worklist_id().is_some()
+        && !state.is_active_worklist_watched()
         && !state.has_active_filters()
         && state
             .query()

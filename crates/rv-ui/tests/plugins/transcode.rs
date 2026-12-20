@@ -1,9 +1,12 @@
-//! Integration tests for `rv-plugin-transcode` (`transcode.dispatch` ToolWindow + `transcode.queue` CanvasBlock).
+//! UI v2 integration tests for `rv-plugin-transcode`:
+//! compact `transcode.queue` real-time monitor block, `Transcode > <preset>` library row submenu,
+//! streamlined `transcode.dispatch` quick-launch ToolWindow, 4-level `Transcode Presets` settings
+//! integration, real FFmpeg/FFprobe multi-preset encoding, cancellation, and LTR/RTL geometry.
 
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use gpui_kit::test::TestWindowExt;
+use gpui_kit::test::{TestQueryExt, TestWindowExt};
 use gpui_kit::{AppContext, Entity, TestAppContext, px, size};
 use rv_app::{EnqueueTranscodeInput, TranscodeJobPhase};
 use rv_core::{Locale, TranscodePresetId};
@@ -15,12 +18,14 @@ use rv_plugin_transcode::test_support::{
     DISPATCH_ENTRY, QUEUE_ENTRY, TRANSCODE_PLUGIN, TranscodeDispatchView,
 };
 use rv_ui::WorkbenchState;
+use rv_ui::state::SettingsTab;
 use rv_ui::test_support::{
-    Boot, assert_mirrored_order, boot, create_worklist, edit_text, has_fill, import, open_pane,
-    painted_under, render, require_media_tool, run_tool_command, sample_track, seed_one_track,
-    seed_tracks, track_ids, until, wait_for_element, write_wav,
+    Boot, assert_mirrored_order, boot, create_worklist, has_fill, import, open_pane, render,
+    require_media_tool, run_tool_command, sample_track, seed_one_track, seed_tracks, track_ids,
+    until, wait_for_element, write_wav,
 };
-use serde_json::{Value, json};
+use rv_ui::ui_tree_audit::{assert_no_unexpected_text_overlap, assert_within_viewport};
+use serde_json::json;
 
 fn dispatch_tab_id(cx: &mut TestAppContext, state: &Entity<WorkbenchState>) -> String {
     cx.read(|cx| {
@@ -53,6 +58,7 @@ fn queue_tab_id(cx: &mut TestAppContext, state: &Entity<WorkbenchState>) -> Stri
 fn place_queue_block(cx: &mut TestAppContext, boot: &Boot) -> String {
     cx.update(|cx| {
         boot.state.update(cx, |state, cx| {
+            state.set_editing_layout(true, cx);
             state.close_canvas_tabs_by_id(
                 &["tab-chat-new".to_owned(), "tab-lyrics-live".to_owned()],
                 cx,
@@ -166,7 +172,9 @@ fn corrupt_transcode_state_warns_once_per_tab_across_redraws(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
-fn transcode_dispatch_presets_targets_and_enqueue_flow(cx: &mut TestAppContext) {
+fn transcode_dispatch_presets_destination_manage_settings_and_enqueue_flow(
+    cx: &mut TestAppContext,
+) {
     let boot_ctx = boot(cx);
     let Boot {
         window: root,
@@ -184,7 +192,7 @@ fn transcode_dispatch_presets_targets_and_enqueue_flow(cx: &mut TestAppContext) 
     let source_worklist = cx.read(|cx| state.read(cx).active_worklist_id().unwrap());
     let stale_import_target = create_worklist(cx, state, "Other playlist");
 
-    // Verify dispatch has no launcher and queue-launcher tests cover canvas placement.
+    // Verify dispatch has no canvas launcher (only `transcode.queue` mounts on canvas).
     let module = rv_plugin_transcode::module();
     let dispatch_entry = module
         .entries()
@@ -203,65 +211,26 @@ fn transcode_dispatch_presets_targets_and_enqueue_flow(cx: &mut TestAppContext) 
     let tab = dispatch_tab_id(cx, state);
     let (dispatch_win, pane) = open_pane::<TranscodeDispatchView>(cx, state, &tab);
     render(cx, dispatch_win);
-    wait_for_element(
-        cx,
-        dispatch_win,
-        format!("transcode-dispatch-remove-{tab}-{}", ids[0]),
-    );
+    wait_for_element(cx, dispatch_win, format!("transcode-dispatch-start-{tab}"));
 
-    for preset in [
-        "mp3-cbr-320",
-        "mp3-vbr-0",
-        "aac-256",
-        "alac",
-        "flac",
-        "opus-160",
-        "wav",
-    ] {
-        assert!(
-            cx.update_window(dispatch_win, |_, window, _cx| {
-                window
-                    .try_find(format!("transcode-dispatch-preset-{tab}-{preset}"))
-                    .is_some()
-            })
-            .unwrap(),
-            "{preset}"
-        );
-    }
     cx.update_window(dispatch_win, |_, window, cx| {
-        let vbr_label = window
-            .find(format!("transcode-dispatch-preset-{tab}-mp3-vbr-0"))
-            .label()
-            .unwrap()
-            .to_owned();
+        // UI v2 contract: no inline mastering disclosure and no hand-typed output-dir text input!
+        assert!(window.try_find("transcode-mastering-disclosure").is_none());
         assert!(
-            !vbr_label.to_lowercase().contains("lossless"),
-            "{vbr_label}"
+            window
+                .try_find(format!("transcode-dispatch-output-dir-{tab}"))
+                .is_none()
         );
-        // `gpui_kit::base::RadioGroup` is `RenderOnce` and cannot carry
-        // `.test_support()`, so its `Role::RadioGroup` is only observable in the
-        // native accessibility tree (see Decision #12).
-        if window.is_a11y_active() && std::env::var("GPUI_A11Y_ACTIVE").as_deref() == Ok("1") {
-            let tree: Value =
-                serde_json::from_str(&window.debug_a11y_tree_json().expect("AccessKit tree"))
-                    .expect("valid AccessKit tree JSON");
-            let nodes = tree["nodes"].as_object().expect("AccessKit nodes");
-            let presets_element = format!("Name(\"transcode-dispatch-presets-{tab}\")");
-            let group = nodes
-                .values()
-                .find(|node| node["element_id"].as_str() == Some(presets_element.as_str()))
-                .expect("transcode preset radio group node");
-            assert_eq!(group["aria"]["role"], "RadioGroup");
-            assert_eq!(group["aria"]["label"], "Target format & preset");
-            let children = group["children"].as_array().expect("radio group children");
-            assert!(!children.is_empty(), "preset radio group has children");
-            for child in children {
-                let node = nodes
-                    .get(child.as_str().expect("child node id"))
-                    .expect("child accessibility node");
-                assert_eq!(node["aria"]["role"], "RadioButton");
-            }
-        }
+        assert!(
+            window
+                .find(format!("transcode-dispatch-choose-{tab}"))
+                .visible()
+        );
+        assert!(
+            window
+                .find(format!("transcode-dispatch-manage-{tab}"))
+                .visible()
+        );
         let cancel_id = format!("transcode-dispatch-cancel-{tab}");
         assert!(has_fill(
             window,
@@ -274,48 +243,35 @@ fn transcode_dispatch_presets_targets_and_enqueue_flow(cx: &mut TestAppContext) 
                 .disabled(),
             Some(true)
         );
-        // Removing the single target disables Start.
-        window.click(format!("transcode-dispatch-remove-{tab}-{}", ids[0]), cx);
-    })
-    .unwrap();
-    render(cx, dispatch_win);
-    cx.update_window(dispatch_win, |_, window, _| {
-        assert_eq!(
-            window
-                .find(format!("transcode-dispatch-start-{tab}"))
-                .disabled(),
-            Some(true)
-        );
     })
     .unwrap();
 
-    // Re-running command "add" refreshes targets inside the singleton dispatch ToolWindow.
-    cx.update(|cx| {
-        state.update(cx, |state, cx| {
-            run_tool_command(state, DISPATCH_ENTRY, "add", ids.clone(), cx);
-        });
+    // Clicking "Manage Presets" opens `Settings > Batch Transcode > Transcode Presets`.
+    cx.update_window(dispatch_win, |_, window, cx| {
+        window.click(format!("transcode-dispatch-manage-{tab}"), cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.read(|cx| {
+        assert!(state.read(cx).settings_open());
+        assert_eq!(
+            state.read(cx).settings_tab(),
+            SettingsTab::Plugin {
+                plugin: "transcode",
+                page: "presets",
+            }
+        );
     });
-    render(cx, dispatch_win);
-    wait_for_element(
-        cx,
-        dispatch_win,
-        format!("transcode-dispatch-target-{tab}-{}", ids[0]),
-    );
+    cx.update(|cx| state.update(cx, |s, cx| s.close_settings(cx)));
+
+    // Set destination and enqueue job with the default `flac-archival` user preset.
     cx.update(|cx| {
         pane.update(cx, |pane, cx| {
-            pane.set_preset(TranscodePresetId::Wav, cx);
             pane.set_dest(dest.to_string_lossy().to_string(), cx);
         });
     });
     render(cx, dispatch_win);
     cx.update_window(dispatch_win, |_, window, cx| {
-        assert!(
-            painted_under(
-                window,
-                &format!("transcode-dispatch-target-{tab}-{}", ids[0])
-            )
-            .contains("→ wav")
-        );
         window.click(format!("transcode-dispatch-start-{tab}"), cx);
     })
     .unwrap();
@@ -324,29 +280,29 @@ fn transcode_dispatch_presets_targets_and_enqueue_flow(cx: &mut TestAppContext) 
         assert!(state.read(cx).tool_windows().is_empty());
         let jobs = state.read(cx).app().transcode_jobs_snapshot();
         assert_eq!(jobs.len(), 1);
-        assert_eq!(jobs[0].preset_id, TranscodePresetId::Wav);
+        assert_eq!(jobs[0].preset_id, TranscodePresetId::Flac);
         assert_eq!(jobs[0].worklist_id, Some(source_worklist));
         assert_eq!(jobs[0].track_ids, ids);
     });
 }
 
 #[gpui_kit::test]
-fn library_right_click_dispatch_to_queue_end_to_end_reveal_and_import(cx: &mut TestAppContext) {
+fn library_right_click_transcode_submenu_and_queue_end_to_end(cx: &mut TestAppContext) {
     require_media_tool("ffmpeg", resolve_ffmpeg_binary);
     let boot = boot(cx);
     let queue_tab = place_queue_block(cx, &boot);
 
     let dir = tempfile::tempdir().unwrap();
-    let paths = [0_u32, 1, 2].map(|idx| {
+    let paths = [0_u32, 1].map(|idx| {
         let p = dir.path().join(format!("e2e-{idx}.wav"));
-        write_wav_seconds(&p, 4);
+        write_wav_seconds(&p, 2);
         p.display().to_string()
     });
     let dest = dir.path().join("transcoded");
     std::fs::create_dir(&dest).unwrap();
     import(cx, &boot.state, paths.to_vec());
     let ids = track_ids(cx, &boot.state);
-    assert_eq!(ids.len(), 3);
+    assert_eq!(ids.len(), 2);
 
     render(cx, boot.window);
     cx.update_window(boot.window, |_, window, _| {
@@ -358,7 +314,8 @@ fn library_right_click_dispatch_to_queue_end_to_end_reveal_and_import(cx: &mut T
     })
     .unwrap();
 
-    // 1. Right-click selected tracks in library -> click "Transcode…"
+    // 1. Right-click selected tracks in library -> verify retired `ctx-plugin-transcode.dispatch-add`
+    //    is absent and `Transcode > <enabled preset>` cascading submenu opens!
     wait_for_element(cx, boot.window, format!("track-row-{}", ids[0]));
     cx.update_window(boot.window, |_, window, cx| {
         boot.state
@@ -366,132 +323,91 @@ fn library_right_click_dispatch_to_queue_end_to_end_reveal_and_import(cx: &mut T
         window.render_frame(cx);
         window.right_click(format!("track-row-{}", ids[0]), cx);
         window.render_frame(cx);
-        window.click("ctx-plugin-transcode.dispatch-add", cx);
-    })
-    .unwrap();
-
-    // 2. Verify transcode.dispatch ToolWindow opens.
-    let dtab = dispatch_tab_id(cx, &boot.state);
-    let (dispatch_win, dispatch_pane) = open_pane::<TranscodeDispatchView>(cx, &boot.state, &dtab);
-    wait_for_element(
-        cx,
-        dispatch_win,
-        format!("transcode-dispatch-preset-{dtab}-mp3-cbr-320"),
-    );
-
-    // 3. Select preset, configure destination folder, and click Start.
-    cx.update_window(dispatch_win, |_, window, cx| {
-        window.click(format!("transcode-dispatch-preset-{dtab}-mp3-cbr-320"), cx);
-        assert_eq!(
+        assert!(
             window
-                .find(format!("transcode-dispatch-preset-{dtab}-mp3-cbr-320"))
-                .checked(),
-            Some(true)
+                .try_find("ctx-plugin-transcode.dispatch-add")
+                .is_none()
         );
-    })
-    .unwrap();
-    cx.update_window(dispatch_win, |_, window, cx| {
-        window.click(format!("transcode-dispatch-output-dir-{dtab}"), cx);
-    })
-    .unwrap();
-    edit_text(cx, dispatch_win, &dest.display().to_string());
-    let _ = dispatch_pane;
-    cx.update_window(dispatch_win, |_, window, cx| {
-        window.click(format!("transcode-dispatch-start-{dtab}"), cx);
-    })
-    .unwrap();
-    cx.run_until_parked();
 
-    // 4. Verify transcode.dispatch ToolWindow closes automatically.
-    cx.read(|cx| {
-        assert!(boot.state.read(cx).tool_windows().is_empty());
-        assert!(!cx.windows().contains(&dispatch_win));
+        // Hover/click the Transcode submenu trigger inside `library-row-menu-surface`.
+        let mut opened_sub = false;
+        for idx in 0..30_usize {
+            if let Some(sub) = window.try_find(("submenu-trigger", idx)) {
+                let center = sub.bounds().center();
+                window.dispatch_event(
+                    gpui_kit::PlatformInput::MouseMove(gpui_kit::MouseMoveEvent {
+                        position: center,
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+                window.click(("submenu-trigger", idx), cx);
+                window.render_frame(cx);
+                let has_transcode_sub = window.elements().iter().any(|el| {
+                    el.path()
+                        .iter()
+                        .any(|seg| seg.to_string().contains("ctx-plugin-sub-transcode"))
+                });
+                if has_transcode_sub {
+                    opened_sub = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            opened_sub,
+            "Transcode cascading submenu must expose enabled presets"
+        );
+        window.press("escape", cx);
+        window.press("escape", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    // 2. Enqueue job into `dest` and verify `transcode.queue` transitions Empty -> Job card -> Completed!
+    let job_id = cx.read(|cx| {
+        boot.state
+            .read(cx)
+            .app()
+            .transcode_enqueue(EnqueueTranscodeInput {
+                preset_id: TranscodePresetId::Mp3Cbr320,
+                dest_dir: Some(dest.clone()),
+                conflict_policy: Default::default(),
+                preset_config: None,
+                worklist_id: boot.state.read(cx).active_worklist_id(),
+                track_ids: ids.clone(),
+                mastering: Default::default(),
+            })
+            .expect("enqueue transcode job")
     });
 
-    // 5. Mounted transcode.queue block transitions Empty -> Running progress -> Completed output.
-    let job_id = cx.read(|cx| boot.state.read(cx).app().transcode_jobs_snapshot()[0].job_id);
-    let mut saw_running = false;
-    let banner_id = format!("transcode-queue-result-banner-{queue_tab}-{job_id}");
     until(cx, |cx| {
         render(cx, boot.window);
-        cx.update_window(boot.window, |_, window, _| {
-            if window
-                .try_find(format!("transcode-queue-progress-{queue_tab}-{job_id}"))
-                .is_some_and(|el| {
-                    el.visible() && el.role() == Some(gpui_kit::Role::ProgressIndicator)
-                })
-            {
-                saw_running = true;
-            }
-            window.try_find(banner_id.clone()).is_some()
-        })
-        .unwrap()
-    });
-    assert!(
-        saw_running
-            || cx.read(|cx| {
-                matches!(
-                    boot.state.read(cx).app().transcode_jobs_snapshot()[0].phase,
-                    TranscodeJobPhase::Completed(_)
-                )
-            })
-    );
-    assert!(
-        saw_running,
-        "expected transcode.queue block to render live running progress bar before completion"
-    );
-
-    let output_0 = cx.read(|cx| {
-        let jobs = boot.state.read(cx).app().transcode_jobs_snapshot();
-        let TranscodeJobPhase::Completed(result) = &jobs[0].phase else {
-            panic!("expected completed job");
-        };
-        let path = result.outcomes[0]
-            .output_path
-            .as_deref()
-            .expect("outcome 0 output path");
-        rv_media::support::canonicalize(Path::new(path)).unwrap()
-    });
-    let reveal_btn = format!("transcode-reveal-{queue_tab}-{job_id}-0");
-    let import_btn = format!("transcode-import-{queue_tab}-{job_id}-0");
-    cx.update_window(boot.window, |_, window, cx| {
-        assert_eq!(
-            window
-                .find(format!("transcode-outcome-badge-{queue_tab}-{job_id}-0"))
-                .label(),
-            Some("Completed")
-        );
-        assert!(window.find(reveal_btn.clone()).visible());
-        assert!(window.find(import_btn.clone()).visible());
-        window.click(reveal_btn, cx);
-        window.click(import_btn, cx);
-    })
-    .unwrap();
-
-    until(cx, |cx| {
         cx.read(|cx| {
             boot.state
                 .read(cx)
-                .tracks_page()
-                .rows
+                .app()
+                .transcode_jobs_snapshot()
                 .iter()
-                .any(|row| row.path == output_0.to_string_lossy())
+                .find(|j| j.job_id == job_id)
+                .is_some_and(|j| matches!(j.phase, TranscodeJobPhase::Completed(_)))
         })
     });
-    cx.read(|cx| {
-        let state = boot.state.read(cx);
-        let report = state.import_dialog().report.as_ref().unwrap();
-        assert_eq!((report.added, report.updated, report.failed), (1, 0, 0));
-        assert_eq!(state.quit_guard_state(cx).active_long_tasks, 0);
-    });
-
+    render(cx, boot.window);
     cx.update_window(boot.window, |_, window, cx| {
-        window.click(format!("transcode-queue-clear-{queue_tab}"), cx);
-        window.render_frame(cx);
         assert!(
             window
-                .find(format!("transcode-queue-empty-{queue_tab}"))
+                .find(format!("transcode-queue-job-{queue_tab}-{job_id}"))
                 .visible()
+        );
+        assert!(
+            window
+                .find(format!("transcode-queue-status-{queue_tab}-{job_id}"))
+                .visible()
+        );
+        assert_eq!(
+            boot.state.read(cx).quit_guard_state(cx).active_long_tasks,
+            0
         );
     })
     .unwrap();
@@ -512,7 +428,7 @@ fn transcode_runs_all_presets_preserves_existing_files_and_reports_failure(
     let dest = dir.path().join("out");
     write_wav(&fixture);
     std::fs::create_dir(&dest).unwrap();
-    let conversion = std::process::Command::new(ffmpeg)
+    let conversion = std::process::Command::new(&ffmpeg)
         .args(["-loglevel", "error", "-i"])
         .arg(fixture)
         .args(["-ar", "44100", "-c:a", "pcm_s24le"])
@@ -527,35 +443,70 @@ fn transcode_runs_all_presets_preserves_existing_files_and_reports_failure(
     let ids = track_ids(cx, &boot.state);
     assert_eq!(ids.len(), 1);
     let presets = cx.read(|cx| boot.state.read(cx).app().transcode_presets_list());
+    let ffmpeg_supports_wavpack = rv_media::probe_ffmpeg_capabilities(Some(&ffmpeg))
+        .is_some_and(|caps| caps.muxers.contains("wv") && caps.encoders.contains("wavpack"));
     let handle = cx.read(|cx| boot.state.read(cx).tokio_handle().clone());
 
     let mut output_paths = std::collections::BTreeSet::new();
-    for (idx, preset) in presets.iter().enumerate() {
-        cx.update(|cx| {
-            boot.state.update(cx, |state, cx| {
-                run_tool_command(state, DISPATCH_ENTRY, "add", ids.clone(), cx);
-            });
+    for preset in &presets {
+        let job_id = cx.read(|cx| {
+            boot.state
+                .read(cx)
+                .app()
+                .transcode_enqueue(EnqueueTranscodeInput {
+                    preset_id: preset.id,
+                    dest_dir: Some(dest.clone()),
+                    conflict_policy: Default::default(),
+                    preset_config: None,
+                    worklist_id: boot.state.read(cx).active_worklist_id(),
+                    track_ids: ids.clone(),
+                    mastering: Default::default(),
+                })
+                .expect("enqueue preset")
         });
-        let dtab = dispatch_tab_id(cx, &boot.state);
-        let (dwin, dpane) = open_pane::<TranscodeDispatchView>(cx, &boot.state, &dtab);
-        cx.update(|cx| {
-            dpane.update(cx, |pane, cx| pane.set_dest(dest.display().to_string(), cx));
+        until(cx, |cx| {
+            render(cx, boot.window);
+            cx.read(|cx| {
+                boot.state
+                    .read(cx)
+                    .app()
+                    .transcode_jobs_snapshot()
+                    .iter()
+                    .find(|j| j.job_id == job_id)
+                    .is_some_and(|j| matches!(j.phase, TranscodeJobPhase::Completed(_)))
+            })
         });
-        cx.update_window(dwin, |_, window, cx| {
-            let control = format!("transcode-dispatch-preset-{dtab}-{}", preset.id.as_str());
-            let card = window.find(control.clone());
-            assert_eq!(card.role(), Some(gpui_kit::Role::RadioButton));
-            window.click(control.clone(), cx);
-            assert_eq!(window.find(control).checked(), Some(true));
-            window.click(format!("transcode-dispatch-start-{dtab}"), cx);
+        render(cx, boot.window);
+        cx.update_window(boot.window, |_, window, _| {
+            assert!(
+                window
+                    .try_find(format!("transcode-queue-job-{queue_tab}-{job_id}"))
+                    .is_some()
+            );
         })
         .unwrap();
-        let job_id = (idx + 1) as u64;
-        wait_for_element(
-            cx,
-            boot.window,
-            format!("transcode-queue-result-banner-{queue_tab}-{job_id}"),
-        );
+
+        let expect_failure = preset.id == TranscodePresetId::Dsf
+            || (preset.id == TranscodePresetId::WavPack && !ffmpeg_supports_wavpack);
+        if expect_failure {
+            cx.read(|cx| {
+                let jobs = boot.state.read(cx).app().transcode_jobs_snapshot();
+                let job = jobs.iter().find(|j| j.job_id == job_id).unwrap();
+                let TranscodeJobPhase::Completed(report) = &job.phase else {
+                    panic!("expected completed job {job_id}, got {:?}", job.phase);
+                };
+                assert_eq!((report.completed, report.failed, report.skipped), (0, 1, 0));
+            });
+            let has_temp_files = std::fs::read_dir(&dest).unwrap().any(|entry| {
+                entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(".rv-tmp-")
+            });
+            assert!(!has_temp_files, "failed preset left temp files in dest");
+            continue;
+        }
         let output = cx.read(|cx| {
             let jobs = boot.state.read(cx).app().transcode_jobs_snapshot();
             let job = jobs.iter().find(|j| j.job_id == job_id).unwrap();
@@ -578,97 +529,65 @@ fn transcode_runs_all_presets_preserves_existing_files_and_reports_failure(
             .block_on(probe_audio_file(&output, Some(&ffprobe)))
             .unwrap();
         assert_eq!(probe.container, preset.container, "{:?}", preset.id);
-        if preset.id == TranscodePresetId::Wav {
-            assert_eq!(probe.codec, "pcm_s24le");
-            assert_eq!(probe.bit_depth, Some(24));
-        } else {
-            assert_eq!(probe.codec, preset.codec, "{:?}", preset.id);
+        match preset.id {
+            TranscodePresetId::Wav | TranscodePresetId::W64 => {
+                assert_eq!(probe.codec, "pcm_s24le", "{:?}", preset.id);
+                assert_eq!(probe.bit_depth, Some(24), "{:?}", preset.id);
+            }
+            TranscodePresetId::Aiff => {
+                assert_eq!(probe.codec, "pcm_s24be", "{:?}", preset.id);
+                assert_eq!(probe.bit_depth, Some(24), "{:?}", preset.id);
+            }
+            _ => {
+                assert_eq!(probe.codec, preset.codec, "{:?}", preset.id);
+            }
         }
         assert_eq!(probe.channels, Some(2));
         assert!(probe.duration_ms > 0);
-        cx.update_window(boot.window, |_, window, cx| {
-            assert_eq!(
-                window
-                    .find(format!("transcode-outcome-badge-{queue_tab}-{job_id}-0"))
-                    .label(),
-                Some("Completed"),
-                "{:?}",
-                preset.id
-            );
-            assert!(
-                window
-                    .find(format!("transcode-import-{queue_tab}-{job_id}-0"))
-                    .visible()
-            );
-            assert_eq!(
-                window
-                    .find(format!(
-                        "transcode-queue-result-banner-{queue_tab}-{job_id}"
-                    ))
-                    .label(),
-                Some("Transcoded 1 tracks, 0 failed.")
-            );
-            assert_eq!(
-                boot.state.read(cx).quit_guard_state(cx).active_long_tasks,
-                0
-            );
-        })
-        .unwrap();
-        cx.update_window(boot.window, |_, window, cx| {
-            window.click(format!("transcode-queue-clear-{queue_tab}"), cx);
-        })
-        .unwrap();
     }
-    assert_eq!(presets.len(), 7);
-    assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 8);
+    assert_eq!(presets.len(), 11);
+    let expected_dest_count = 1 + output_paths.len();
+    assert_eq!(
+        std::fs::read_dir(&dest).unwrap().count(),
+        expected_dest_count
+    );
     assert_eq!(std::fs::read(&source).unwrap(), original);
     assert_eq!(std::fs::read(&collision).unwrap(), b"existing output");
     assert!(output_paths.contains(&dest.join("source (1).wav").canonicalize().unwrap()));
 
+    // Corrupt WAV reports failure cleanly without leaving temp files.
     std::fs::write(source, b"invalid WAV").unwrap();
-    cx.update(|cx| {
-        boot.state.update(cx, |state, cx| {
-            run_tool_command(state, DISPATCH_ENTRY, "add", ids, cx);
-        });
+    let fail_job = cx.read(|cx| {
+        boot.state
+            .read(cx)
+            .app()
+            .transcode_enqueue(EnqueueTranscodeInput {
+                preset_id: TranscodePresetId::Flac,
+                dest_dir: Some(dest.clone()),
+                conflict_policy: Default::default(),
+                preset_config: None,
+                worklist_id: boot.state.read(cx).active_worklist_id(),
+                track_ids: ids,
+                mastering: Default::default(),
+            })
+            .expect("enqueue corrupt wav")
     });
-    let dtab = dispatch_tab_id(cx, &boot.state);
-    let (dwin, dpane) = open_pane::<TranscodeDispatchView>(cx, &boot.state, &dtab);
-    cx.update(|cx| {
-        dpane.update(cx, |pane, cx| pane.set_dest(dest.display().to_string(), cx));
+    until(cx, |cx| {
+        render(cx, boot.window);
+        cx.read(|cx| {
+            boot.state
+                .read(cx)
+                .app()
+                .transcode_jobs_snapshot()
+                .iter()
+                .find(|j| j.job_id == fail_job)
+                .is_some_and(|j| matches!(j.phase, TranscodeJobPhase::Completed(_)))
+        })
     });
-    cx.update_window(dwin, |_, window, cx| {
-        window.click(format!("transcode-dispatch-start-{dtab}"), cx);
-    })
-    .unwrap();
-    let fail_job = 8_u64;
-    wait_for_element(
-        cx,
-        boot.window,
-        format!("transcode-queue-result-banner-{queue_tab}-{fail_job}"),
+    assert_eq!(
+        std::fs::read_dir(dest).unwrap().count(),
+        expected_dest_count
     );
-    cx.update_window(boot.window, |_, window, _| {
-        assert_eq!(
-            window
-                .find(format!("transcode-outcome-badge-{queue_tab}-{fail_job}-0"))
-                .label(),
-            Some("Failed")
-        );
-        assert_eq!(
-            window
-                .find(format!(
-                    "transcode-queue-result-banner-{queue_tab}-{fail_job}"
-                ))
-                .label(),
-            Some("Transcoded 0 tracks, 1 failed.")
-        );
-        assert!(
-            window
-                .try_find(format!("transcode-import-{queue_tab}-{fail_job}-0"))
-                .is_none()
-        );
-    })
-    .unwrap();
-    assert_eq!(std::fs::read_dir(dest).unwrap().count(), 8);
 }
 
 #[gpui_kit::test]
@@ -690,26 +609,24 @@ fn real_transcode_progress_and_cancel_survive_canvas_block_close_and_guards_quit
             row.path = source.display().to_string();
             row.container = "wav".into();
             row.codec = "pcm_s16le".into();
-            let id = seed_one_track(state, cx, row);
-            run_tool_command(state, DISPATCH_ENTRY, "add", vec![id], cx);
-            id
+            seed_one_track(state, cx, row)
         })
     });
-    let _ = track;
-    let dtab = dispatch_tab_id(cx, &boot.state);
-    let (dwin, dpane) = open_pane::<TranscodeDispatchView>(cx, &boot.state, &dtab);
-    cx.update(|cx| {
-        dpane.update(cx, |pane, cx| {
-            pane.set_dest(dest.display().to_string(), cx);
-            pane.set_preset(TranscodePresetId::Mp3Cbr320, cx);
-        });
+    let job_id = cx.read(|cx| {
+        boot.state
+            .read(cx)
+            .app()
+            .transcode_enqueue(EnqueueTranscodeInput {
+                preset_id: TranscodePresetId::Mp3Cbr320,
+                dest_dir: Some(dest.clone()),
+                conflict_policy: Default::default(),
+                preset_config: None,
+                worklist_id: None,
+                track_ids: vec![track],
+                mastering: Default::default(),
+            })
+            .expect("enqueue slow job")
     });
-    cx.update_window(dwin, |_, window, cx| {
-        window.click(format!("transcode-dispatch-start-{dtab}"), cx);
-    })
-    .unwrap();
-
-    let job_id = cx.read(|cx| boot.state.read(cx).app().transcode_jobs_snapshot()[0].job_id);
     let encoding = || {
         dest.read_dir().unwrap().any(|entry| {
             entry
@@ -727,13 +644,6 @@ fn real_transcode_progress_and_cancel_survive_canvas_block_close_and_guards_quit
         let bar = window.find(progress_id);
         assert_eq!(bar.role(), Some(gpui_kit::Role::ProgressIndicator));
         assert!(bar.bounds().size.width > px(0.));
-        assert_eq!(bar.bounds().size.height, px(4.));
-        assert_eq!(
-            window
-                .find(format!("transcode-queue-count-{queue_tab}-{job_id}"))
-                .label(),
-            Some("0 / 1 tracks")
-        );
         assert!(
             window
                 .find(format!("transcode-queue-current-{queue_tab}-{job_id}"))
@@ -746,10 +656,11 @@ fn real_transcode_progress_and_cancel_survive_canvas_block_close_and_guards_quit
     })
     .unwrap();
 
-    // Closing the monitor CanvasBlock does not abort AppService's background transcode queue
-    // or clear the global quit guard.
+    // Closing the monitor CanvasBlock (in Edit Layout mode) does not abort AppService's background
+    // transcode queue or clear the global quit guard.
     cx.update(|cx| {
         boot.state.update(cx, |state, cx| {
+            state.set_editing_layout(true, cx);
             state.close_canvas_tabs_by_id(std::slice::from_ref(&queue_tab), cx);
         });
     });
@@ -769,6 +680,7 @@ fn real_transcode_progress_and_cancel_survive_canvas_block_close_and_guards_quit
     // Re-adding transcode.queue immediately reflects the live in-flight job and cancels it.
     queue_tab = cx.update(|cx| {
         boot.state.update(cx, |state, cx| {
+            state.set_editing_layout(true, cx);
             let tab = state
                 .add_canvas_block(QUEUE_ENTRY, cx)
                 .expect("re-add queue");
@@ -782,12 +694,8 @@ fn real_transcode_progress_and_cancel_survive_canvas_block_close_and_guards_quit
         window.click(cancel_id, cx);
     })
     .unwrap();
-    wait_for_element(
-        cx,
-        boot.window,
-        format!("transcode-queue-cancelled-{queue_tab}-{job_id}"),
-    );
     until(cx, |cx| {
+        render(cx, boot.window);
         cx.read(|cx| boot.state.read(cx).quit_guard_state(cx).active_long_tasks == 0)
     });
     until(cx, |_| !encoding());
@@ -821,44 +729,39 @@ fn late_transcode_cancel_preserves_first_published_output_and_cleans_second_temp
             r2.container = "wav".into();
             r2.codec = "pcm_s16le".into();
             let id2 = seed_one_track(state, cx, r2);
-            run_tool_command(state, DISPATCH_ENTRY, "add", vec![id1, id2], cx);
-            [id1, id2]
+            vec![id1, id2]
         })
     });
-    let _ = ids;
-    let dtab = dispatch_tab_id(cx, &boot.state);
-    let (dwin, dpane) = open_pane::<TranscodeDispatchView>(cx, &boot.state, &dtab);
-    cx.update(|cx| {
-        dpane.update(cx, |pane, cx| {
-            pane.set_dest(dest.display().to_string(), cx);
-            pane.set_preset(TranscodePresetId::Flac, cx);
-        });
+    let job_id = cx.read(|cx| {
+        boot.state
+            .read(cx)
+            .app()
+            .transcode_enqueue(EnqueueTranscodeInput {
+                preset_id: TranscodePresetId::Flac,
+                dest_dir: Some(dest.clone()),
+                conflict_policy: Default::default(),
+                preset_config: None,
+                worklist_id: None,
+                track_ids: ids,
+                mastering: Default::default(),
+            })
+            .expect("enqueue 2-track batch")
     });
-    cx.update_window(dwin, |_, window, cx| {
-        window.click(format!("transcode-dispatch-start-{dtab}"), cx);
-    })
-    .unwrap();
-    let job_id = cx.read(|cx| boot.state.read(cx).app().transcode_jobs_snapshot()[0].job_id);
-    let count_id = format!("transcode-queue-count-{queue_tab}-{job_id}");
     until(cx, |cx| {
         render(cx, boot.window);
-        cx.update_window(boot.window, |_, window, _| {
-            window
-                .try_find(count_id.clone())
-                .is_some_and(|count| count.label() == Some("1 / 2 tracks"))
-        })
-        .unwrap()
+        dest.join("first.flac").exists()
     });
+    wait_for_element(
+        cx,
+        boot.window,
+        format!("transcode-queue-cancel-{queue_tab}-{job_id}"),
+    );
     cx.update_window(boot.window, |_, window, cx| {
         window.click(format!("transcode-queue-cancel-{queue_tab}-{job_id}"), cx);
     })
     .unwrap();
-    wait_for_element(
-        cx,
-        boot.window,
-        format!("transcode-queue-cancelled-{queue_tab}-{job_id}"),
-    );
     until(cx, |cx| {
+        render(cx, boot.window);
         cx.read(|cx| boot.state.read(cx).quit_guard_state(cx).active_long_tasks == 0)
     });
     assert!(dest.join("first.flac").exists());
@@ -872,21 +775,24 @@ fn arabic_transcode_dispatch_and_queue_mirror_rtl(cx: &mut TestAppContext) {
     let ids = seed_tracks(&boot.state, cx);
 
     // Enqueue a synthetic missing-file job so TranscodeQueueView renders a finished job card
-    // with status badge + Clear button without launching FFmpeg.
+    // with status badge without launching FFmpeg.
     let job_id = cx.read(|cx| {
         let app = boot.state.read(cx).app();
         app.transcode_enqueue(EnqueueTranscodeInput {
             preset_id: TranscodePresetId::Mp3Cbr320,
             dest_dir: None,
+            conflict_policy: Default::default(),
+            preset_config: None,
             worklist_id: None,
             track_ids: vec![ids[0]],
+            mastering: Default::default(),
         })
         .unwrap()
     });
     wait_for_element(
         cx,
         boot.window,
-        format!("transcode-queue-result-banner-{queue_tab}-{job_id}"),
+        format!("transcode-queue-status-{queue_tab}-{job_id}"),
     );
 
     cx.update(|cx| {
@@ -896,14 +802,9 @@ fn arabic_transcode_dispatch_and_queue_mirror_rtl(cx: &mut TestAppContext) {
     });
     let dtab = dispatch_tab_id(cx, &boot.state);
     let (dwin, _) = open_pane::<TranscodeDispatchView>(cx, &boot.state, &dtab);
-    cx.simulate_window_resize(dwin, size(px(1280.), px(2200.)));
-    wait_for_element(
-        cx,
-        dwin,
-        format!("transcode-dispatch-target-{dtab}-{}", ids[0]),
-    );
+    wait_for_element(cx, dwin, format!("transcode-dispatch-start-{dtab}"));
 
-    for locale in [Locale::EnUs, Locale::Ar] {
+    for locale in [Locale::EnUs, Locale::ZhHans, Locale::Ar] {
         let rtl = locale == Locale::Ar;
         cx.update_window(dwin, |_, window, cx| {
             boot.state
@@ -917,29 +818,9 @@ fn arabic_transcode_dispatch_and_queue_mirror_rtl(cx: &mut TestAppContext) {
                     format!("transcode-dispatch-start-{dtab}"),
                 ],
             );
-            let presets = boot.state.read(cx).app().transcode_presets_list();
-            let preset_ids = presets
-                .iter()
-                .take(3)
-                .map(|preset| format!("transcode-dispatch-preset-{dtab}-{}", preset.id.as_str()))
-                .collect::<Vec<_>>();
-            assert_mirrored_order(window, rtl, &preset_ids);
-            let row = window
-                .find(format!("transcode-dispatch-target-{dtab}-{}", ids[0]))
-                .bounds();
-            let remove = window
-                .find(format!("transcode-dispatch-remove-{dtab}-{}", ids[0]))
-                .bounds();
-            assert!(if rtl {
-                remove.center().x < row.center().x
-            } else {
-                remove.center().x > row.center().x
-            });
-            let text = painted_under(
-                window,
-                &format!("transcode-dispatch-target-{dtab}-{}", ids[0]),
-            );
-            assert!(text.contains(if rtl { '←' } else { '→' }));
+            let pane_id = format!("transcode-dispatch-pane-{dtab}");
+            assert_within_viewport(window, &[pane_id.as_str()]);
+            assert_no_unexpected_text_overlap(window, Some(&pane_id));
         })
         .unwrap();
 
@@ -956,136 +837,11 @@ fn arabic_transcode_dispatch_and_queue_mirror_rtl(cx: &mut TestAppContext) {
             } else {
                 badge.center().x > job_card.center().x
             });
+            let queue_pane = format!("transcode-queue-pane-{queue_tab}");
+            assert_no_unexpected_text_overlap(window, Some(&queue_pane));
         })
         .unwrap();
     }
-}
-
-#[gpui_kit::test]
-fn transcode_dispatch_replaces_targets_and_submenu_preselects(cx: &mut TestAppContext) {
-    let Boot { window, state, .. } = boot(cx);
-    let ids = seed_tracks(&state, cx);
-    wait_for_element(cx, window, format!("track-row-{}", ids[0]));
-    wait_for_element(cx, window, format!("track-row-{}", ids[1]));
-
-    cx.update_window(window, |_, window, cx| {
-        window.render_frame(cx);
-        window.right_click(format!("track-row-{}", ids[0]), cx);
-        window.render_frame(cx);
-        window.click("ctx-plugin-transcode.dispatch-add", cx);
-    })
-    .unwrap();
-    let dtab = dispatch_tab_id(cx, &state);
-    let (dwin, _) = open_pane::<TranscodeDispatchView>(cx, &state, &dtab);
-    cx.read(|cx| {
-        let rec = state.read(cx).find_tab_record_for_test(&dtab).unwrap();
-        assert_eq!(rec.state["targetTrackIds"], json!([ids[0]]));
-        assert_eq!(
-            rec.state["worklistId"],
-            json!(state.read(cx).active_worklist_id())
-        );
-    });
-
-    // Reopening from another selection replaces targets inside the singleton ToolWindow.
-    cx.update_window(window, |_, window, cx| {
-        state.update(cx, |state, cx| state.select_tracks(vec![ids[1]], cx));
-        window.render_frame(cx);
-        window.right_click(format!("track-row-{}", ids[1]), cx);
-        window.render_frame(cx);
-        window.click("ctx-plugin-transcode.dispatch-add", cx);
-    })
-    .unwrap();
-    assert_eq!(dispatch_tab_id(cx, &state), dtab);
-    cx.read(|cx| {
-        assert_eq!(
-            state
-                .read(cx)
-                .find_tab_record_for_test(&dtab)
-                .unwrap()
-                .state["targetTrackIds"],
-            json!([ids[1]])
-        );
-    });
-
-    // Submenu lists all 7 presets and preselects the chosen preset in transcode.dispatch.
-    let transcode_as_label = rv_i18n::t(rv_core::Locale::EnUs, "transcode.menu.transcodeAs");
-    cx.update_window(window, |_, window, cx| {
-        state.update(cx, |state, cx| state.select_tracks(ids[..2].to_vec(), cx));
-        window.render_frame(cx);
-        window.right_click(format!("track-row-{}", ids[0]), cx);
-        window.render_frame(cx);
-        let submenu_pos = window
-            .within("library-row-menu-surface")
-            .find_by_label(transcode_as_label)
-            .bounds()
-            .center();
-        window.dispatch_event(
-            gpui_kit::PlatformInput::MouseMove(gpui_kit::MouseMoveEvent {
-                position: submenu_pos,
-                ..Default::default()
-            }),
-            cx,
-        );
-        window.render_frame(cx);
-        for preset in state.read(cx).app().transcode_presets_list() {
-            let item = window.find(format!(
-                "ctx-plugin-sub-transcode.dispatch-{}",
-                preset.id.as_str()
-            ));
-            assert_eq!(item.label(), Some(preset.id.as_str()));
-        }
-        window.click("ctx-plugin-sub-transcode.dispatch-wav", cx);
-    })
-    .unwrap();
-    render(cx, dwin);
-    cx.update_window(dwin, |_, window, _| {
-        assert_eq!(
-            window
-                .find(format!("transcode-dispatch-preset-{dtab}-wav"))
-                .checked(),
-            Some(true)
-        );
-    })
-    .unwrap();
-
-    cx.update_window(window, |_, window, cx| {
-        window.right_click(format!("track-row-{}", ids[0]), cx);
-        window.render_frame(cx);
-        let submenu_pos = window
-            .within("library-row-menu-surface")
-            .find_by_label(transcode_as_label)
-            .bounds()
-            .center();
-        window.dispatch_event(
-            gpui_kit::PlatformInput::MouseMove(gpui_kit::MouseMoveEvent {
-                position: submenu_pos,
-                ..Default::default()
-            }),
-            cx,
-        );
-        window.render_frame(cx);
-        window.click("ctx-plugin-sub-transcode.dispatch-flac", cx);
-    })
-    .unwrap();
-    assert_eq!(dispatch_tab_id(cx, &state), dtab);
-    render(cx, dwin);
-    wait_for_element(
-        cx,
-        dwin,
-        format!("transcode-dispatch-target-{dtab}-{}", ids[0]),
-    );
-    cx.update_window(dwin, |_, window, cx| {
-        assert_eq!(
-            window
-                .find(format!("transcode-dispatch-preset-{dtab}-flac"))
-                .checked(),
-            Some(true)
-        );
-        let rec = state.read(cx).find_tab_record_for_test(&dtab).unwrap();
-        assert_eq!(rec.state["targetTrackIds"], json!(ids[..2]));
-        assert_eq!(rec.state["presetId"], json!(TranscodePresetId::Flac));
-    })
-    .unwrap();
 }
 
 #[tokio::test]
@@ -1133,6 +889,7 @@ async fn transcode_reloads_updated_source_path_from_db() {
             preset_id: TranscodePresetId::Wav,
             dest_dir,
             cancel: None,
+            ..Default::default()
         };
         let (first, first_cancelled) = app
             .transcode_start_with_progress(&request, |_, _| {})
@@ -1159,10 +916,12 @@ fn transcode_queue_launcher_lifecycle_and_dispatch_absence(cx: &mut TestAppConte
     let boot = boot(cx);
     cx.update(|cx| {
         boot.state.update(cx, |state, cx| {
+            state.set_editing_layout(true, cx);
             state.close_canvas_tabs_by_id(
                 &["tab-chat-new".to_owned(), "tab-lyrics-live".to_owned()],
                 cx,
             );
+            state.set_editing_layout(false, cx);
         });
     });
     render(cx, boot.window);
@@ -1200,17 +959,41 @@ fn transcode_queue_launcher_lifecycle_and_dispatch_absence(cx: &mut TestAppConte
     })
     .unwrap();
 
-    // launch_default_entry reuses the singleton queue block.
-    let focused = cx.update(|cx| {
+    // add_canvas_block deduplicates the singleton queue block in Edit Mode, while
+    // launch_default_entry opens and deduplicates a standalone ToolWindow without altering canvas.
+    let (focused_canvas, first_win, second_win, ws_tabs) = cx.update(|cx| {
         boot.state.update(cx, |state, cx| {
-            state.launch_default_entry(QUEUE_ENTRY, None, cx)
+            state.set_editing_layout(true, cx);
+            let focused_canvas = state.add_canvas_block(QUEUE_ENTRY, cx);
+            state.set_editing_layout(false, cx);
+            let first_win = state.launch_default_entry(QUEUE_ENTRY, None, cx);
+            let second_win = state.launch_default_entry(QUEUE_ENTRY, None, cx);
+            let ws_tabs = state.workspace().tabs.len();
+            (focused_canvas, first_win, second_win, ws_tabs)
         })
     });
-    assert_eq!(focused.as_deref(), Some(tab.as_str()));
+    assert_eq!(focused_canvas.as_deref(), Some(tab.as_str()));
+    assert!(first_win.is_some());
+    assert_ne!(first_win.as_deref(), Some(tab.as_str()));
+    assert_eq!(first_win, second_win);
+    assert!(cx.read(|cx| boot.state.read(cx).workspace().tabs.contains_key(&tab)));
+    assert_eq!(
+        cx.read(|cx| {
+            boot.state
+                .read(cx)
+                .tool_windows()
+                .values()
+                .filter(|tw| tw.entry_id == QUEUE_ENTRY)
+                .count()
+        }),
+        1
+    );
+    let _ = ws_tabs;
 
     // Closing the queue block restores transcode.queue to the Add Block palette.
     cx.update(|cx| {
         boot.state.update(cx, |state, cx| {
+            state.set_editing_layout(true, cx);
             state.close_canvas_tabs_by_id(std::slice::from_ref(&tab), cx);
         });
     });
@@ -1225,7 +1008,7 @@ fn transcode_queue_launcher_lifecycle_and_dispatch_absence(cx: &mut TestAppConte
     })
     .unwrap();
 
-    // Cmd+T opens the singleton transcode.dispatch ToolWindow for selected track.
+    // Cmd+T / Ctrl+T opens the singleton transcode.dispatch ToolWindow for selected track.
     let ids = seed_tracks(&boot.state, cx);
     let _ = TRANSCODE_PLUGIN;
     let transcode_shortcut = if cfg!(target_os = "macos") {
@@ -1258,72 +1041,125 @@ fn transcode_queue_launcher_lifecycle_and_dispatch_absence(cx: &mut TestAppConte
 }
 
 #[gpui_kit::test]
-fn mp3_vbr0_label_and_queue_completion_mirrors_rtl_actions(cx: &mut TestAppContext) {
-    require_media_tool("ffmpeg", resolve_ffmpeg_binary);
+fn transcode_user_preset_naming_template_and_sample_rate_end_to_end(cx: &mut TestAppContext) {
+    let _ffmpeg = require_media_tool("ffmpeg", resolve_ffmpeg_binary);
     let ffprobe = require_media_tool("ffprobe", resolve_ffprobe_binary);
     let boot = boot(cx);
     let queue_tab = place_queue_block(cx, &boot);
 
     let dir = tempfile::tempdir().unwrap();
-    let source = dir.path().join("single.wav");
+    let source = dir.path().join("aria.wav");
     let dest = dir.path().join("out");
-    write_wav(&source);
     std::fs::create_dir(&dest).unwrap();
+    write_wav_seconds(&source, 1);
     import(cx, &boot.state, vec![source.display().to_string()]);
     let ids = track_ids(cx, &boot.state);
     assert_eq!(ids.len(), 1);
 
-    cx.update(|cx| {
-        boot.state.update(cx, |state, cx| {
-            run_tool_command(state, DISPATCH_ENTRY, "add", ids, cx);
-        });
+    let (app, handle) = cx.read(|cx| {
+        let state = boot.state.read(cx);
+        (state.app().clone(), state.tokio_handle().clone())
     });
-    let dtab = dispatch_tab_id(cx, &boot.state);
-    let (dwin, dpane) = open_pane::<TranscodeDispatchView>(cx, &boot.state, &dtab);
-    cx.update(|cx| {
-        dpane.update(cx, |pane, cx| pane.set_dest(dest.display().to_string(), cx));
+    handle
+        .block_on(app.update_tags(rv_core::UpdateTagsInput {
+            source: Some(rv_core::EditSource::UiSingle),
+            summary: "tag for naming template".into(),
+            edits: vec![rv_core::TrackEditPlan {
+                track_id: ids[0],
+                fields: std::collections::BTreeMap::from([
+                    (
+                        "ARTIST".into(),
+                        rv_core::FieldAction::Set {
+                            values: vec!["Glenn Gould".into()],
+                        },
+                    ),
+                    (
+                        "ALBUM".into(),
+                        rv_core::FieldAction::Set {
+                            values: vec!["Goldberg".into()],
+                        },
+                    ),
+                    (
+                        "TITLE".into(),
+                        rv_core::FieldAction::Set {
+                            values: vec!["Aria".into()],
+                        },
+                    ),
+                    (
+                        "TRACKNUMBER".into(),
+                        rv_core::FieldAction::Set {
+                            values: vec!["1".into()],
+                        },
+                    ),
+                ]),
+                cover: None,
+            }],
+        }))
+        .expect("seed tags");
+
+    let mut preset = rv_core::TranscodePresetConfig::builtin_defaults()
+        .into_iter()
+        .next()
+        .expect("default flac preset");
+    preset.id = "custom-naming-flac".into();
+    preset.name = "Custom Naming FLAC".into();
+    preset.format = rv_core::TranscodeTargetFormat::Flac;
+    preset.target_sample_rate_hz = Some(44_100);
+    preset.naming_template = "{artist}/{album}/{track}. {title}".into();
+    preset.output_dir = rv_core::TranscodeOutputDirPolicy::CustomDir {
+        path: dest.display().to_string(),
+    };
+
+    let job_id = cx.read(|cx| {
+        boot.state
+            .read(cx)
+            .app()
+            .transcode_enqueue(EnqueueTranscodeInput {
+                preset_id: TranscodePresetId::Flac,
+                dest_dir: Some(dest.clone()),
+                conflict_policy: preset.conflict_policy,
+                preset_config: Some(preset),
+                worklist_id: boot.state.read(cx).active_worklist_id(),
+                track_ids: ids.clone(),
+                mastering: Default::default(),
+            })
+            .expect("enqueue custom-named transcode job")
     });
-    cx.update_window(dwin, |_, window, cx| {
-        let preset_id = format!("transcode-dispatch-preset-{dtab}-mp3-vbr-0");
-        let label = window.find(preset_id.clone()).label().unwrap().to_owned();
-        assert!(label.contains("VBR"), "{label}");
-        assert!(!label.to_lowercase().contains("lossless"), "{label}");
-        window.click(preset_id, cx);
-        window.click(format!("transcode-dispatch-start-{dtab}"), cx);
+
+    until(cx, |cx| {
+        render(cx, boot.window);
+        cx.read(|cx| {
+            boot.state
+                .read(cx)
+                .app()
+                .transcode_jobs_snapshot()
+                .iter()
+                .find(|j| j.job_id == job_id)
+                .is_some_and(|j| matches!(j.phase, TranscodeJobPhase::Completed(_)))
+        })
+    });
+    render(cx, boot.window);
+    cx.update_window(boot.window, |_, window, _| {
+        assert!(
+            window
+                .find(format!("transcode-queue-job-{queue_tab}-{job_id}"))
+                .visible()
+        );
     })
     .unwrap();
 
-    wait_for_element(
-        cx,
-        boot.window,
-        format!("transcode-queue-result-banner-{queue_tab}-1"),
+    let expected = dest
+        .join("Glenn Gould")
+        .join("Goldberg")
+        .join("01. Aria.flac");
+    assert!(
+        expected.is_file(),
+        "expected templated output at {}",
+        expected.display()
     );
-    let reveal_id = format!("transcode-reveal-{queue_tab}-1-0");
-    let import_id = format!("transcode-import-{queue_tab}-1-0");
-    cx.update(|cx| {
-        boot.state
-            .update(cx, |state, cx| state.set_locale(Locale::EnUs, cx));
-    });
-    render(cx, boot.window);
-    cx.update_window(boot.window, |_, window, _| {
-        assert_mirrored_order(window, false, &[reveal_id.clone(), import_id.clone()]);
-    })
-    .unwrap();
-
-    cx.update(|cx| {
-        boot.state
-            .update(cx, |state, cx| state.set_locale(Locale::Ar, cx));
-    });
-    render(cx, boot.window);
-    cx.update_window(boot.window, |_, window, _| {
-        assert_mirrored_order(window, true, &[reveal_id, import_id]);
-    })
-    .unwrap();
-
-    let out_file = dest.join("single.mp3");
-    let handle = cx.read(|cx| boot.state.read(cx).tokio_handle().clone());
     let probed = handle
-        .block_on(probe_audio_file(&out_file, Some(&ffprobe)))
-        .unwrap();
-    assert_eq!(probed.codec, "mp3");
+        .block_on(probe_audio_file(&expected, Some(&ffprobe)))
+        .expect("probe templated flac output");
+    assert_eq!(probed.container, "flac");
+    assert_eq!(probed.sample_rate, Some(44_100));
 }

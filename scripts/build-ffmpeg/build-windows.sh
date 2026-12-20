@@ -97,10 +97,11 @@ CONFIGURE_ARGS=(
   --disable-version3
   --enable-libmp3lame
   --enable-libopus
+  --enable-mediafoundation
   --enable-protocol="$FFMPEG_PROTOCOLS"
   --enable-demuxer="$FFMPEG_DEMUXERS"
   --enable-decoder="$FFMPEG_DECODERS"
-  --enable-encoder="$FFMPEG_ENCODERS"
+  --enable-encoder="${FFMPEG_ENCODERS},aac_mf"
   --enable-muxer="$FFMPEG_MUXERS"
   --enable-parser="$FFMPEG_PARSERS"
   --enable-filter="$FFMPEG_FILTERS"

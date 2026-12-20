@@ -1,6 +1,5 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{LogicalStyledExt, TestSupportExt, TestTextExt};
-use gpui_kit::component::Icon;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, Context, Element, ElementId, FocusHandle, GlobalElementId, InspectorElementId,
@@ -8,6 +7,7 @@ use gpui_kit::{
     MouseDownEvent, ParentElement, Pixels, Point, Role, SharedString, Stateful, Styled, Window,
     accesskit, div, px,
 };
+use rv_components::Icon;
 use rv_core::{ColumnId, LibraryQuery, SortDir, SortField, SortSpec, column_meta};
 use rv_i18n::{column_label, t, t_args};
 use rv_ui_kit::elevation::focus_ring_shadows;
@@ -189,6 +189,7 @@ pub(super) fn render_header_row(
         .flex()
         .items_center()
         .justify_center()
+        .bg(theme.bg_chrome)
         .cursor_pointer()
         .focus_visible(move |s| s.shadow(picker_ring))
         .hover(|s| s.bg(theme.bg_hover))
@@ -231,14 +232,13 @@ pub(super) fn render_header_row(
         .id("library-table-header")
         .role(Role::Row)
         .test_support()
+        .relative()
         .h(px(header_h))
         .min_w_full()
         .flex_shrink_0()
         .flex_row_dir(cx)
         .items_center()
         .bg(theme.bg_chrome)
-        .border_b(px(1.))
-        .border_color(theme.border)
         .text_size(metrics::FONT_SIZE_XS)
         .text_color(theme.fg_2)
         .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
@@ -393,28 +393,34 @@ pub(super) fn render_header_row(
             .px(metrics::SPACE_8)
             .gap(metrics::SPACE_4)
             .justify_for(meta.align, is_rtl)
+            .bg(theme.bg_chrome)
             .cursor_pointer()
             .focus_visible(move |s| s.shadow(header_ring))
             .hover(move |s| s.bg(hover_bg))
             .when(show_drop_before, move |d| {
-                if is_rtl {
-                    d.border_r(px(DROP_INDICATOR_WIDTH_PX))
-                        .border_color(focus_col)
-                } else {
-                    d.border_l(px(DROP_INDICATOR_WIDTH_PX))
-                        .border_color(focus_col)
-                }
+                d.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .w(px(DROP_INDICATOR_WIDTH_PX))
+                        .bg(focus_col)
+                        .when(is_rtl, |bar| bar.right_0())
+                        .when(!is_rtl, |bar| bar.left_0()),
+                )
             })
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .w(px(1.))
-                    .bg(border_col)
-                    .when(is_rtl, |l| l.left_0())
-                    .when(!is_rtl, |l| l.right_0()),
-            )
+            .when(idx + 1 < total_cols, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .w(px(1.))
+                        .bg(border_col)
+                        .when(is_rtl, |l| l.left_0())
+                        .when(!is_rtl, |l| l.right_0()),
+                )
+            })
             .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
                 let pos = Point {
                     x: ev.position.x,
@@ -487,19 +493,23 @@ pub(super) fn render_header_row(
             .child(resize_handle);
 
         if idx + 1 == total_cols && drop_target == Some(total_cols) {
-            header_cell = if is_rtl {
-                header_cell
-                    .border_l(px(DROP_INDICATOR_WIDTH_PX))
-                    .border_color(focus_col)
-            } else {
-                header_cell
-                    .border_r(px(DROP_INDICATOR_WIDTH_PX))
-                    .border_color(focus_col)
-            };
+            header_cell = header_cell.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .w(px(DROP_INDICATOR_WIDTH_PX))
+                    .bg(focus_col)
+                    .when(is_rtl, |bar| bar.left_0())
+                    .when(!is_rtl, |bar| bar.right_0()),
+            );
         }
 
         row = row.child(header_cell);
     }
 
-    row.into_any_element()
+    row.child(div().absolute().left_0().right_0().bottom_0().child(
+        rv_components::Divider::horizontal(*theme).tone(rv_components::DividerTone::Default),
+    ))
+    .into_any_element()
 }

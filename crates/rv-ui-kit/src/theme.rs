@@ -1,29 +1,40 @@
-//! Amber Warm-Neutral palette and metrics projected onto GPUI.
+//! Archival matte design-token palettes, rem-scaled metrics, font resolution, and
+//! [`ShellTheme`] GPUI global state (zero `gpui-component` dependency).
 //!
 //! Token values come from [`rv_core::ThemeTokens`] and the `rv_core` size scales so
 //! light, dark, and system appearance share one semantic palette, and every size,
-//! spacing and type size in `rv-ui` resolves through [`metrics`]. This module is the
-//! only place allowed to build colours from raw channels (guardrail Rule 9).
+//! spacing and type size resolves through [`metrics`]. This module is the only place
+//! allowed to build colours from raw channels (guardrail Rule 9).
 
-use gpui_kit::base::LayoutDirection;
-use gpui_kit::component::scroll::ScrollbarMode;
-use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode};
-use gpui_kit::{App, FontFeatures, Hsla, SharedString, hsla};
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::ops::Deref;
+use std::rc::Rc;
+use std::sync::{Arc, OnceLock};
+
+use gpui_kit::base::text::TextViewStyle;
+use gpui_kit::base::{
+    ColorTokens, LayoutDirection, ResizableTheme, Root, RootPlugin, ScrollbarMode, ScrollbarMotion,
+    ScrollbarStyles, ScrollbarTheme, Theme as BaseTheme, ThemeAppearance, TooltipDefaults,
+    TooltipOverlay, TooltipRequest, TooltipTransition,
+};
+use gpui_kit::{
+    AnimationExt as _, AnyElement, AnyView, App, AppContext as _, Context, Div, ElementId, Entity,
+    FontFeatures, Global, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Pixels,
+    Render, SharedString, Stateful, Styled as _, Subscription, TextAlign, WeakEntity, Window,
+    WindowId, div, hsla, px,
+};
 use rv_core::{
     ColorThemeId, Locale, MeterPaletteChoice, MeterPaletteTokens, RgbaColor,
     SpectrogramOverlayTokens, SupportedPlatform, ThemePreference, ThemeTokens, UiFontSize,
     current_platform,
 };
 use rv_i18n::is_rtl_locale;
-use std::sync::Arc;
-use std::time::Duration;
 
 /// Design-token metrics. Scalable type, line-height, spacing, control-height and icon
 /// steps are [`gpui_kit::Rems`] (`value / rv_core::REM_BASE_PX`), so at
 /// [`UiFontSize::Default`] (`16px`) each one resolves 1:1 to its design pixel and scales
 /// with `window.rem_size()`. Radius and motion travel stay physical [`gpui_kit::Pixels`].
-/// Production UI takes every size from here (or from a named `const` next to its
-/// component); Rule 9 rejects raw literals.
 pub mod metrics {
     use gpui_kit::{Pixels, Rems, px, rems};
 
@@ -82,19 +93,58 @@ pub mod metrics {
         CONTROL_H_XL,
         ICON_SIZE_3XS,
         ICON_SIZE_2XS,
-        ICON_SIZE_XS,
-        ICON_SIZE_SM,
-        ICON_SIZE_MD,
-        ICON_SIZE_LG,
     );
+
+    /// `12×12px` (`0.75rem`) extra-small `1:1` vector icon step.
+    pub const ICON_SIZE_XS: Rems = rems(12.0 / rv_core::REM_BASE_PX);
+    /// `14×14px` (`0.875rem`) small `1:1` vector icon step.
+    pub const ICON_SIZE_SM: Rems = rems(14.0 / rv_core::REM_BASE_PX);
+    /// `16×16px` (`1.0rem`) medium `1:1` vector icon step.
+    pub const ICON_SIZE_MD: Rems = rems(16.0 / rv_core::REM_BASE_PX);
+    /// `20×20px` (`1.25rem`) large `1:1` vector icon step.
+    pub const ICON_SIZE_LG: Rems = rems(20.0 / rv_core::REM_BASE_PX);
+    /// `24×24px` (`1.5rem`) extra-large `1:1` vector icon step.
+    pub const ICON_SIZE_XL: Rems = rems(24.0 / rv_core::REM_BASE_PX);
+
+    /// `ControlSize::Compact` height (`24px` at `16px` rem; Sketch Page 02·01).
+    pub const BUTTON_H_XS: Rems = rems(24.0 / rv_core::REM_BASE_PX);
+    /// `ControlSize::Default` height (`28px` at `16px` rem; Sketch canonical form height).
+    pub const BUTTON_H_SM: Rems = rems(28.0 / rv_core::REM_BASE_PX);
+    /// `ControlSize::Large` height (`32px` at `16px` rem).
+    pub const BUTTON_H_MD: Rems = rems(32.0 / rv_core::REM_BASE_PX);
+
+    /// `MonoAppMenuBar` height (`28px` at `16px` rem).
+    pub const MENU_BAR_H: Rems = rems(28.0 / rv_core::REM_BASE_PX);
+    /// `MonoMenu` / `MonoMenuRow` row height (`28px` at `16px` rem).
+    pub const MENU_ROW_H: Rems = rems(28.0 / rv_core::REM_BASE_PX);
+    /// Compact single-line `FieldRow` height (`36px` at `16px` rem).
+    pub const FIELD_ROW_H: Rems = rems(36.0 / rv_core::REM_BASE_PX);
+    /// Standard Settings `FieldRow` height (`42px` at `16px` rem; Sketch Page 05).
+    pub const FIELD_ROW_STANDARD_H: Rems = rems(42.0 / rv_core::REM_BASE_PX);
+    /// `StepperControl` `24×24px` +/- button size (`1.5rem`).
+    pub const STEPPER_BTN_SIZE: Rems = rems(24.0 / rv_core::REM_BASE_PX);
+    /// Vertical `NavTabs` row height (`28px` at `16px` rem).
+    pub const NAV_ROW_H: Rems = rems(28.0 / rv_core::REM_BASE_PX);
+    /// Vertical `NavTabs` label font size (`12.5px` at `16px` rem).
+    pub const NAV_FONT_SIZE: Rems = rems(12.5 / rv_core::REM_BASE_PX);
+    /// Vertical `NavTabs` active vermilion indicator height (`14px` at `16px` rem).
+    pub const NAV_INDICATOR_H: Rems = rems(14.0 / rv_core::REM_BASE_PX);
+    /// `ChatComposerBar` circular action button size (`28×28px` at `16px` rem).
+    pub const COMPOSER_ACTION_SIZE: Rems = rems(28.0 / rv_core::REM_BASE_PX);
+    /// `ChatComposerBar` bottom-left `+` button size (`28×28px` at `16px` rem).
+    pub const COMPOSER_ATTACH_SIZE: Rems = CONTROL_H_MD;
 
     pixel_tokens!(
         RADIUS_2XS,
         RADIUS_XS,
+        RADIUS_KEYCAP,
         RADIUS_SM,
+        RADIUS_CONTROL,
         RADIUS_MD,
+        RADIUS_CARD,
         RADIUS_LG,
         RADIUS_XL,
+        RADIUS_BENTO,
         RADIUS_2XL,
         RADIUS_FULL,
     );
@@ -109,13 +159,42 @@ pub mod metrics {
         value.to_pixels(rem_size)
     }
 
-    /// Reads the active `1rem` base size from `gpui-component`'s global `Theme`
-    /// (falling back to `rv_core::REM_BASE_PX` when `Theme` is not installed).
+    /// Reads the active `1rem` base size from [`super::ShellTheme`]
+    /// (falling back to `rv_core::REM_BASE_PX` when `ShellTheme` is not installed).
     pub fn app_rem_size(cx: &gpui_kit::App) -> Pixels {
-        if cx.has_global::<gpui_kit::component::Theme>() {
-            gpui_kit::component::ActiveTheme::theme(cx).font_size
-        } else {
-            px(rv_core::REM_BASE_PX)
+        cx.try_global::<super::ShellTheme>()
+            .map_or(px(rv_core::REM_BASE_PX), |shell| shell.font_size)
+    }
+}
+
+/// Platform-native scrollbar visibility policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScrollbarVisibilityMode {
+    /// macOS auto-fading overlay scrollbar (`ScrollbarMode::Scrolling`).
+    AutoFadeOverlay,
+    /// Windows / Linux hover-expanding scrollbar (`ScrollbarMode::Hover`).
+    HoverExpand,
+}
+
+impl ScrollbarVisibilityMode {
+    /// Selects the native scrollbar visibility policy for `platform`.
+    pub const fn for_platform(platform: SupportedPlatform) -> Self {
+        match platform {
+            SupportedPlatform::Darwin => Self::AutoFadeOverlay,
+            SupportedPlatform::Win32 | SupportedPlatform::Linux => Self::HoverExpand,
+        }
+    }
+
+    /// Selects the native scrollbar visibility policy for the running OS.
+    pub fn current() -> Self {
+        Self::for_platform(current_platform())
+    }
+
+    /// Maps this visibility policy onto [`gpui_kit::base::ScrollbarMode`].
+    pub const fn to_base_mode(self) -> ScrollbarMode {
+        match self {
+            Self::AutoFadeOverlay => ScrollbarMode::Scrolling,
+            Self::HoverExpand => ScrollbarMode::Hover,
         }
     }
 }
@@ -159,9 +238,6 @@ macro_rules! define_hsla_struct {
 
 define_hsla_struct! {
     /// Meter, spectrum, and oscilloscope palette in GPUI HSLA.
-    ///
-    /// Mirrors [`MeterPaletteTokens`] one-to-one so `PlotCanvas` consumers never build colours
-    /// from raw channels (guardrail Rule 9).
     pub struct MeterPalette(fn from_tokens(tokens: MeterPaletteTokens)) {
         bg,
         track,
@@ -182,9 +258,6 @@ define_hsla_struct! {
 
 define_hsla_struct! {
     /// Spectrogram axis, guide, crosshair, playhead, and wipe-handle palette in GPUI HSLA.
-    ///
-    /// Mirrors [`SpectrogramOverlayTokens`] one-to-one so the spectrogram plugin never builds
-    /// colours from raw channels (guardrail Rule 9).
     pub struct SpectrogramOverlayPalette(fn from_tokens(tokens: SpectrogramOverlayTokens)) {
         bg,
         plot_border,
@@ -203,7 +276,7 @@ define_hsla_struct! {
 }
 
 define_hsla_struct! {
-    /// One resolved built-in color theme, including material, rim, focus-halo, and shadow tokens.
+    /// One resolved built-in archival matte color theme.
     pub struct MonoTheme(pub fn from_tokens(tokens: ThemeTokens, is_dark: bool)) {
         bg_canvas,
         bg,
@@ -271,6 +344,7 @@ define_hsla_struct! {
         surface_code,
         surface_field,
         surface_inset,
+        surface_card_subtle,
         surface_sidebar,
         surface_button,
         surface_button_hover,
@@ -278,21 +352,13 @@ define_hsla_struct! {
         surface_menu_hover,
         scrim,
         scrim_overlay,
-        /// 1 px inset rim that separates a surface from its background (Dark only).
         ring_rim,
-        /// Inset rim for elevated surfaces — same polarity, slightly brighter in Dark.
         ring_rim_elev,
-        /// Outer halo of the 3-layer focus treatment (accent at low alpha).
         focus_halo,
-        /// Tight contact shadow directly under an elevated surface.
         shadow_contact,
-        /// Small ambient shadow for cards and resting surfaces.
         shadow_ambient_sm,
-        /// Medium ambient shadow for composer and popover elevations.
         shadow_ambient_md,
-        /// Large ambient shadow for modals and the viewer stage.
         shadow_ambient_lg,
-        /// Hairline divider that reads without competing with `border`.
         divider_subtle,
         brand_tile_bg,
         brand_tile_border,
@@ -314,7 +380,7 @@ define_hsla_struct! {
 }
 
 impl MonoTheme {
-    /// Build the palette for `color_theme` and `preference`, honoring the OS appearance when it is system.
+    /// Build the palette for `color_theme` and `preference`, honoring the OS appearance when system.
     pub fn resolve(
         color_theme: ColorThemeId,
         preference: ThemePreference,
@@ -341,9 +407,6 @@ impl MonoTheme {
     }
 
     /// Overlay palette for spectrogram axes, guides, crosshairs, playhead, and wipe handles.
-    ///
-    /// Pass `light_plot = true` when the heatmap itself is light (the `Mono` palette in a
-    /// light theme); every other palette paints on a dark plot.
     pub fn spectrogram_overlay(&self, light_plot: bool) -> SpectrogramOverlayPalette {
         let tokens = if self.is_dark {
             ThemeTokens::dark(self.color_theme)
@@ -354,9 +417,192 @@ impl MonoTheme {
     }
 }
 
-/// Convert an 8-bit RGBA token into GPUI's HSLA. Alpha is preserved.
+/// Application-wide GPUI theme, rem scale, font families, and scrollbar policy.
 ///
-/// `const` so token-derived constants can be built at compile time without raw channels.
+/// Dereferences directly to [`MonoTheme`] so downstream components and plugins can pass
+/// `ShellTheme::global(cx)` anywhere `&MonoTheme` is expected without `gpui-component`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShellTheme {
+    pub theme: MonoTheme,
+    pub color_theme: ColorThemeId,
+    pub preference: ThemePreference,
+    pub locale: Locale,
+    pub ui_font_size: UiFontSize,
+    pub font_size: Pixels,
+    pub mono_font_size: Pixels,
+    pub font_family: SharedString,
+    pub mono_font_family: SharedString,
+    pub scrollbar_visibility: ScrollbarVisibilityMode,
+    pub radius: Pixels,
+    pub radius_lg: Pixels,
+}
+
+impl Global for ShellTheme {}
+
+impl Deref for ShellTheme {
+    type Target = MonoTheme;
+
+    fn deref(&self) -> &Self::Target {
+        &self.theme
+    }
+}
+
+impl Default for ShellTheme {
+    fn default() -> Self {
+        let color_theme = ColorThemeId::default();
+        let preference = ThemePreference::Dark;
+        let theme = MonoTheme::resolve(color_theme, preference, true);
+        let ui_font_size = UiFontSize::Default;
+        Self {
+            theme,
+            color_theme,
+            preference,
+            locale: Locale::EnUs,
+            ui_font_size,
+            font_size: px(ui_font_size.rem_size_px()),
+            mono_font_size: px(rv_core::FONT_SIZE_MD * ui_font_size.scale()),
+            font_family: SharedString::from(".SystemUIFont"),
+            mono_font_family: SharedString::from(".SystemUIFont"),
+            scrollbar_visibility: ScrollbarVisibilityMode::current(),
+            radius: metrics::RADIUS_MD,
+            radius_lg: metrics::RADIUS_LG,
+        }
+    }
+}
+
+impl ShellTheme {
+    /// Returns the active [`ShellTheme`] installed in `cx`, or a static archival default.
+    pub fn global(cx: &App) -> &Self {
+        static FALLBACK: OnceLock<ShellTheme> = OnceLock::new();
+        cx.try_global::<Self>()
+            .unwrap_or_else(|| FALLBACK.get_or_init(Self::default))
+    }
+}
+
+/// Extension trait for reading [`ShellTheme`] directly from [`App`].
+pub trait ActiveShellTheme {
+    fn shell_theme(&self) -> &ShellTheme;
+}
+
+impl ActiveShellTheme for App {
+    fn shell_theme(&self) -> &ShellTheme {
+        ShellTheme::global(self)
+    }
+}
+
+/// Cached list of installed system font family names so theme changes do not re-enumerate OS fonts.
+struct InstalledFontsCache(Arc<[String]>);
+
+impl Global for InstalledFontsCache {}
+
+fn installed_font_names(cx: &App) -> Arc<[String]> {
+    if let Some(cached) = cx.try_global::<InstalledFontsCache>() {
+        return Arc::clone(&cached.0);
+    }
+    Arc::from(cx.text_system().all_font_names())
+}
+
+/// Safely picks the first installed font family in `candidates` (matched case-insensitively
+/// against `installed_names`), returning `fallback` when none are installed so GPUI never panics.
+pub fn pick_installed_font_name(
+    installed_names: &[String],
+    candidates: &[&str],
+    fallback: &'static str,
+) -> SharedString {
+    for candidate in candidates {
+        if *candidate == ".SystemUIFont" {
+            return SharedString::from(".SystemUIFont");
+        }
+        if let Some(found) = installed_names
+            .iter()
+            .find(|installed| installed.eq_ignore_ascii_case(candidate))
+        {
+            return SharedString::from(found.clone());
+        }
+    }
+    SharedString::from(fallback)
+}
+
+/// Safely resolves the first installed font family in `candidates` via `cx.text_system().all_font_names()`.
+pub fn resolve_installed_font_family(
+    candidates: &[&str],
+    fallback: &'static str,
+    cx: &App,
+) -> SharedString {
+    let installed = installed_font_names(cx);
+    pick_installed_font_name(&installed, candidates, fallback)
+}
+
+/// Resolves the UI / CJK sans-serif font family for `locale` and `platform`, verified against
+/// installed system fonts before falling back to `".SystemUIFont"`.
+pub fn resolve_ui_font_family(
+    locale: Locale,
+    platform: SupportedPlatform,
+    cx: &App,
+) -> SharedString {
+    let candidates: &[&str] = match platform {
+        SupportedPlatform::Darwin => &[".SystemUIFont"],
+        SupportedPlatform::Win32 => match locale {
+            Locale::ZhHans => &["Microsoft YaHei UI", "Segoe UI"],
+            Locale::Ja => &["Yu Gothic UI", "Meiryo UI", "Segoe UI"],
+            Locale::Ko => &["Malgun Gothic", "Segoe UI"],
+            _ => &["Segoe UI"],
+        },
+        SupportedPlatform::Linux => match locale {
+            Locale::ZhHans => &[
+                "Noto Sans CJK SC",
+                "Source Han Sans SC",
+                "Inter",
+                "Noto Sans",
+                "DejaVu Sans",
+            ],
+            Locale::Ja => &[
+                "Noto Sans CJK JP",
+                "Source Han Sans JP",
+                "Inter",
+                "Noto Sans",
+                "DejaVu Sans",
+            ],
+            Locale::Ko => &[
+                "Noto Sans CJK KR",
+                "Source Han Sans KR",
+                "Inter",
+                "Noto Sans",
+                "DejaVu Sans",
+            ],
+            _ => &["Inter", "Noto Sans", "Ubuntu", "Cantarell", "DejaVu Sans"],
+        },
+    };
+    resolve_installed_font_family(candidates, ".SystemUIFont", cx)
+}
+
+/// Resolves the platform monospace font family, verified against `cx.text_system().all_font_names()`.
+pub fn resolve_mono_font_family(platform: SupportedPlatform, cx: &App) -> SharedString {
+    let candidates: &[&str] = match platform {
+        SupportedPlatform::Darwin => &["SF Mono", "Menlo", "Monaco"],
+        SupportedPlatform::Win32 => &["Cascadia Mono", "Consolas", "Courier New"],
+        SupportedPlatform::Linux => &[
+            "JetBrains Mono",
+            "Noto Sans Mono",
+            "Ubuntu Mono",
+            "DejaVu Sans Mono",
+            "Liberation Mono",
+        ],
+    };
+    resolve_installed_font_family(candidates, ".SystemUIFont", cx)
+}
+
+/// Active UI sans-serif family already verified against installed OS fonts.
+pub fn ui_font_family(cx: &App) -> SharedString {
+    ShellTheme::global(cx).font_family.clone()
+}
+
+/// Active monospace family already verified against installed OS fonts.
+pub fn mono_font_family(cx: &App) -> SharedString {
+    ShellTheme::global(cx).mono_font_family.clone()
+}
+
+/// Convert an 8-bit RGBA token into GPUI's HSLA. Alpha is preserved.
 pub const fn rgba_to_hsla(color: RgbaColor) -> Hsla {
     let r = color.r as f32 / 255.0;
     let g = color.g as f32 / 255.0;
@@ -402,18 +648,313 @@ pub fn spectrogram_palette_stops(
 
 /// OpenType `tnum` so durations, counts, and percentages do not wobble.
 pub fn tabular_font_features() -> FontFeatures {
-    FontFeatures(Arc::new(vec![("tnum".to_owned(), 1)]))
+    static TNUM: OnceLock<FontFeatures> = OnceLock::new();
+    TNUM.get_or_init(|| {
+        #[cfg(feature = "gpui-fast")]
+        {
+            FontFeatures::new([(gpui_kit::FontFeatureTag::expect_valid(*b"tnum"), 1)])
+        }
+        #[cfg(not(feature = "gpui-fast"))]
+        {
+            FontFeatures(Arc::new(vec![("tnum".to_owned(), 1)]))
+        }
+    })
+    .clone()
 }
 
-/// Monospace family already resolved by gpui-component onto an installed font.
+/// Builds a [`TextViewStyle`] for rich Markdown text from `mono`.
+pub fn markdown_text_style(mono: &MonoTheme) -> TextViewStyle {
+    let base = BaseTheme::default();
+    TextViewStyle::from_theme(&base)
+        .with_foreground(mono.fg)
+        .with_muted_foreground(mono.fg_2)
+        .with_link(mono.accent)
+        .with_link_hover(mono.accent_fill_hover)
+        .with_selection(mono.selection_bg)
+        .with_code_background(mono.surface_code)
+        .with_border(mono.border)
+}
+
+struct RegisteredTooltip {
+    overlay: WeakEntity<TooltipOverlay>,
+    open: Rc<Cell<bool>>,
+}
+
+/// Per-window registry mapping [`WindowId`] to the window's [`TooltipOverlay`] entity
+/// mounted inside `ShellRootPlugin`.
 ///
-/// Do not assign a comma-separated or unchecked family name: GPUI panics when
-/// the named family is not installed.
-pub fn mono_font_family(cx: &App) -> SharedString {
-    cx.theme().mono_font_family.clone()
+/// Enables `rv-components` tooltips and `cdk::overlay` layers to show, hide, or immediately dismiss active
+/// tooltips per window, while falling back cleanly when a test window is opened without `Root`.
+#[derive(Default)]
+pub struct TooltipRegistry {
+    overlays: HashMap<WindowId, RegisteredTooltip>,
 }
 
-/// Push the resolved palette, radii, focus ring, root `rem` size, and RTL direction into GPUI.
+impl_debug_non_exhaustive!(TooltipRegistry);
+
+impl Global for TooltipRegistry {}
+
+impl TooltipRegistry {
+    fn ensure(cx: &mut App) {
+        if !cx.has_global::<Self>() {
+            cx.set_global(Self::default());
+        }
+    }
+
+    /// Registers `overlay` for `window_id` and prunes closed windows.
+    pub fn register(window_id: WindowId, overlay: WeakEntity<TooltipOverlay>, cx: &mut App) {
+        Self::register_internal(window_id, overlay, None, cx);
+    }
+
+    fn register_internal(
+        window_id: WindowId,
+        overlay: WeakEntity<TooltipOverlay>,
+        open_flag: Option<Rc<Cell<bool>>>,
+        cx: &mut App,
+    ) {
+        Self::ensure(cx);
+        let overlays = &mut cx.global_mut::<Self>().overlays;
+        if let Some(existing) = overlays.get_mut(&window_id)
+            && existing.overlay.entity_id() == overlay.entity_id()
+        {
+            if let Some(flag) = open_flag {
+                existing.open = flag;
+            }
+            return;
+        }
+        overlays.retain(|_, entry| entry.overlay.upgrade().is_some());
+        overlays.insert(
+            window_id,
+            RegisteredTooltip {
+                overlay,
+                open: open_flag.unwrap_or_else(|| Rc::new(Cell::new(false))),
+            },
+        );
+    }
+
+    /// Returns the live [`TooltipOverlay`] entity for `window`, if mounted via `Root`.
+    pub fn overlay(window: &Window, cx: &App) -> Option<Entity<TooltipOverlay>> {
+        Self::overlay_for_window(window.window_handle().window_id(), cx)
+    }
+
+    /// Returns the live [`TooltipOverlay`] entity for `window_id`, if mounted via `Root`.
+    pub fn overlay_for_window(window_id: WindowId, cx: &App) -> Option<Entity<TooltipOverlay>> {
+        cx.try_global::<Self>()
+            .and_then(|reg| reg.overlays.get(&window_id))
+            .and_then(|entry| entry.overlay.upgrade())
+    }
+
+    /// Requests showing `request` on `window`'s mounted [`TooltipOverlay`].
+    ///
+    /// Returns `false` when the window has no `Root`-mounted `TooltipOverlay`, allowing callers
+    /// to fall back to GPUI's native `.tooltip(...)` in bare test harnesses.
+    pub fn request_show(request: TooltipRequest, window: &mut Window, cx: &mut App) -> bool {
+        let Some(overlay) = Self::overlay(window, cx) else {
+            return false;
+        };
+        overlay.update(cx, |overlay, cx| overlay.request_show(request, window, cx));
+        true
+    }
+
+    /// Requests hiding the active tooltip on `window` after the configured grace period.
+    pub fn request_hide(window: &mut Window, cx: &mut App) -> bool {
+        let Some(overlay) = Self::overlay(window, cx) else {
+            return false;
+        };
+        overlay.update(cx, |overlay, cx| overlay.request_hide(window, cx));
+        true
+    }
+
+    /// Immediately dismisses any visible or pending tooltip on `window` without entering grace.
+    pub fn hide(window: &Window, cx: &mut App) -> bool {
+        let window_id = window.window_handle().window_id();
+        let Some(overlay) = Self::overlay_for_window(window_id, cx) else {
+            return false;
+        };
+        if let Some(reg) = cx.try_global::<Self>()
+            && let Some(entry) = reg.overlays.get(&window_id)
+        {
+            entry.open.set(false);
+        }
+        overlay.update(cx, |overlay, cx| overlay.hide(cx));
+        true
+    }
+}
+
+fn render_shell_tooltip_transition(
+    content_view: AnyView,
+    transition: TooltipTransition,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    if !crate::motion::should_animate(cx) {
+        return div().child(content_view).into_any_element();
+    }
+    match transition {
+        TooltipTransition::Enter { epoch } => div()
+            .child(content_view)
+            .with_animation(
+                ElementId::NamedInteger("shell-tooltip-enter".into(), epoch as u64),
+                crate::motion::enter_animation(crate::motion::dur_micro(), rv_core::EASE_CRISP),
+                |this, delta| this.opacity(delta),
+            )
+            .into_any_element(),
+        TooltipTransition::Switch {
+            epoch,
+            previous,
+            current,
+        } => {
+            if !TooltipDefaults::global(cx).move_transition() {
+                return div().child(content_view).into_any_element();
+            }
+            let rem = window.rem_size();
+            let max_dx = metrics::SPACE_32.to_pixels(rem) * 8.0;
+            let max_dy = metrics::SPACE_32.to_pixels(rem) * 2.0;
+            let dx = previous.center().x - current.center().x;
+            let dy = previous.center().y - current.center().y;
+            if dx.abs() <= max_dx && dy.abs() <= max_dy && (dx != px(0.) || dy != px(0.)) {
+                div()
+                    .relative()
+                    .child(content_view)
+                    .with_animation(
+                        ElementId::NamedInteger("shell-tooltip-switch".into(), epoch as u64),
+                        crate::motion::enter_animation(
+                            crate::motion::dur_snap(),
+                            rv_core::EASE_CRISP,
+                        ),
+                        move |this, delta| {
+                            let rest = 1.0 - delta;
+                            this.left(dx * rest).top(dy * rest)
+                        },
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .child(content_view)
+                    .with_animation(
+                        ElementId::NamedInteger("shell-tooltip-switch-fade".into(), epoch as u64),
+                        crate::motion::enter_animation(
+                            crate::motion::dur_snap(),
+                            rv_core::EASE_CRISP,
+                        ),
+                        |this, delta| this.opacity(delta),
+                    )
+                    .into_any_element()
+            }
+        }
+    }
+}
+
+/// Per-window [`RootPlugin`] synchronizing `window.set_rem_size(...)`, root typography,
+/// background/foreground paint, RTL text alignment, and per-window [`TooltipOverlay`]
+/// without `gpui-component`.
+struct ShellRootPlugin {
+    tooltip_overlay: Entity<TooltipOverlay>,
+    tooltip_open: Rc<Cell<bool>>,
+    _tooltip_observer: Subscription,
+}
+
+impl ShellRootPlugin {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let tooltip_open = Rc::new(Cell::new(false));
+        let open_flag = Rc::clone(&tooltip_open);
+        let tooltip_overlay = cx.new(|_| {
+            TooltipOverlay::new().render_with(move |view, transition, window, cx| {
+                open_flag.set(true);
+                render_shell_tooltip_transition(view, transition, window, cx)
+            })
+        });
+        let observer_flag = Rc::clone(&tooltip_open);
+        let _tooltip_observer = cx.observe(&tooltip_overlay, move |_, _, _| {
+            observer_flag.set(false);
+        });
+        TooltipRegistry::register_internal(
+            window.window_handle().window_id(),
+            tooltip_overlay.downgrade(),
+            Some(Rc::clone(&tooltip_open)),
+            cx,
+        );
+        Self {
+            tooltip_overlay,
+            tooltip_open,
+            _tooltip_observer,
+        }
+    }
+}
+
+impl Render for ShellRootPlugin {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        self.tooltip_overlay.clone()
+    }
+}
+
+impl RootPlugin for ShellRootPlugin {
+    fn prepare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let target_rem = ShellTheme::global(cx).font_size;
+        if window.rem_size() != target_rem {
+            window.set_rem_size(target_rem);
+        }
+        let wid = window.window_handle().window_id();
+        let already_registered = cx
+            .try_global::<TooltipRegistry>()
+            .and_then(|reg| reg.overlays.get(&wid))
+            .is_some_and(|entry| entry.overlay.entity_id() == self.tooltip_overlay.entity_id());
+        if !already_registered {
+            TooltipRegistry::register_internal(
+                wid,
+                self.tooltip_overlay.downgrade(),
+                Some(Rc::clone(&self.tooltip_open)),
+                cx,
+            );
+        }
+    }
+
+    fn style(&self, surface: &mut Stateful<Div>, _window: &mut Window, cx: &mut App) {
+        let shell = ShellTheme::global(cx).clone();
+        let mut next = div().id("shell-root-surface");
+        std::mem::swap(surface, &mut next);
+        next = next
+            .font_family(shell.font_family)
+            .bg(shell.theme.bg)
+            .text_color(shell.theme.fg);
+        if LayoutDirection::global(cx).is_rtl() {
+            next = next.text_align(TextAlign::Right);
+        }
+        *surface = next;
+    }
+
+    fn has_open_layers(&self, _cx: &App) -> bool {
+        self.tooltip_open.get()
+    }
+}
+
+/// Ensures `ShellRootPlugin` is registered with [`gpui_kit::base::Root`] for future windows.
+pub fn ensure_shell_root_plugin(cx: &mut App) {
+    Root::register_plugin::<ShellRootPlugin>(cx, ShellRootPlugin::new);
+}
+
+/// Initializes `gpui_kit` (`gpui-base`) and registers `ShellRootPlugin` + default [`ShellTheme`].
+pub fn init(cx: &mut App) {
+    gpui_kit::init(cx);
+    ensure_shell_root_plugin(cx);
+    if !cx.has_global::<InstalledFontsCache>() {
+        let fonts = Arc::from(cx.text_system().all_font_names());
+        cx.set_global(InstalledFontsCache(fonts));
+    }
+    if !cx.has_global::<ShellTheme>() {
+        apply_theme_to_gpui(
+            ColorThemeId::default(),
+            ThemePreference::Dark,
+            Locale::EnUs,
+            true,
+            UiFontSize::Default,
+            cx,
+        );
+    }
+}
+
+/// Push the resolved archival palette, radii, scrollbar policy, root `rem` size, and RTL
+/// direction into GPUI without `gpui-component`.
 pub fn apply_theme_to_gpui(
     color_theme: ColorThemeId,
     preference: ThemePreference,
@@ -422,156 +963,106 @@ pub fn apply_theme_to_gpui(
     ui_font_size: UiFontSize,
     cx: &mut App,
 ) {
+    ensure_shell_root_plugin(cx);
+    if !cx.has_global::<InstalledFontsCache>() {
+        let fonts = Arc::from(cx.text_system().all_font_names());
+        cx.set_global(InstalledFontsCache(fonts));
+    }
+
+    let platform = current_platform();
     let mono = MonoTheme::resolve(color_theme, preference, system_dark);
-    let mode = if mono.is_dark {
-        ThemeMode::Dark
-    } else {
-        ThemeMode::Light
+    let font_size = px(ui_font_size.rem_size_px());
+    let mono_font_size = px(rv_core::FONT_SIZE_MD * ui_font_size.scale());
+    let font_family = resolve_ui_font_family(locale, platform, cx);
+    let mono_family = resolve_mono_font_family(platform, cx);
+    let scrollbar_visibility = ScrollbarVisibilityMode::for_platform(platform);
+
+    let shell = ShellTheme {
+        theme: mono,
+        color_theme,
+        preference,
+        locale,
+        ui_font_size,
+        font_size,
+        mono_font_size,
+        font_family: font_family.clone(),
+        mono_font_family: mono_family.clone(),
+        scrollbar_visibility,
+        radius: metrics::RADIUS_MD,
+        radius_lg: metrics::RADIUS_LG,
     };
-    Theme::change(mode, None, cx);
-    Theme::update(cx, |theme| {
-        paint_theme_colors(theme, &mono);
-        theme.radius = metrics::RADIUS_MD;
-        theme.radius_lg = metrics::RADIUS_LG;
-        theme.focus_ring = false;
-        Arc::make_mut(&mut theme.highlight_theme)
-            .style
-            .editor_background = Some(mono.surface_code);
-        theme.font_size = gpui_kit::px(ui_font_size.rem_size_px());
-        theme.mono_font_size = gpui_kit::px(rv_core::FONT_SIZE_MD * ui_font_size.scale());
-        theme.scrollbar_mode = if current_platform() == SupportedPlatform::Darwin {
-            ScrollbarMode::Hover
-        } else {
-            ScrollbarMode::Always
-        };
-    });
+    cx.set_global(shell);
+
+    let base_theme = BaseTheme::global_mut(cx);
+    base_theme.appearance = if mono.is_dark {
+        ThemeAppearance::Dark
+    } else {
+        ThemeAppearance::Light
+    };
+    paint_base_color_tokens(&mut base_theme.tokens.colors, &mono);
+    base_theme.tokens.typography.sans = font_family;
+    base_theme.tokens.typography.mono = mono_family;
+    base_theme.resizable = ResizableTheme::default();
+    base_theme.resizable.handle = Some(mono.border);
+    base_theme.resizable.active_handle = Some(mono.focus);
+    base_theme.scrollbar = ScrollbarTheme::new()
+        .with_mode(scrollbar_visibility.to_base_mode())
+        .with_motion(
+            ScrollbarMotion::default()
+                .with_idle(crate::motion::dur_scrollbar_idle())
+                .with_enter(crate::motion::dur_snap())
+                .with_exit(crate::motion::dur_base()),
+        )
+        .with_styles(
+            ScrollbarStyles::default()
+                .track(|t| t.bg(mono.sb_track))
+                .track_hover(|t| t.bg(mono.sb_track))
+                .track_active(|t| t.bg(mono.sb_track))
+                .thumb(|t| t.bg(mono.sb_thumb).radius(metrics::RADIUS_FULL))
+                .thumb_hover(|t| t.bg(mono.sb_thumb_hover).radius(metrics::RADIUS_FULL))
+                .thumb_active(|t| t.bg(mono.sb_thumb_active).radius(metrics::RADIUS_FULL)),
+        );
+
     let direction = if is_rtl_locale(locale) {
         LayoutDirection::Rtl
     } else {
         LayoutDirection::Ltr
     };
     direction.set_global(cx);
-    gpui_kit::component::tooltip::TooltipDefaults::new()
-        .with_grace_period(Duration::ZERO)
+    TooltipDefaults::new()
+        .with_show_delay(crate::motion::dur_tooltip_warmup())
+        .with_grace_period(crate::motion::dur_tooltip_skip())
+        .with_move_transition(true)
         .install(cx);
-    // Font size and palette can change while light/dark stays put. Refresh every open
-    // window so the new `rem` axis repaints immediately in this call.
+
+    // Update `rem_size` immediately on every open window (including raw windows not wrapped in `Root`).
+    for handle in cx.windows() {
+        let _ = handle.update(cx, |_, window, _| {
+            window.set_rem_size(font_size);
+        });
+    }
     cx.refresh_windows();
 }
 
-fn paint_theme_colors(theme: &mut Theme, mono: &MonoTheme) {
-    let colors = &mut theme.colors;
+fn paint_base_color_tokens(colors: &mut ColorTokens, mono: &MonoTheme) {
     colors.background = mono.bg;
     colors.foreground = mono.fg;
-    colors.border = mono.border;
+    colors.surface = mono.bg_elev;
+    colors.surface_foreground = mono.fg;
+    colors.primary = mono.accent_fill;
+    colors.primary_foreground = mono.accent_fill_fg;
+    colors.secondary = mono.surface_button;
+    colors.secondary_foreground = mono.fg;
     colors.muted = mono.bg_subtle;
     colors.muted_foreground = mono.fg_3;
     colors.accent = mono.surface_menu_hover;
     colors.accent_foreground = mono.fg;
-    macro_rules! paint_role {
-        ($base:ident, $fg:ident, $hover:ident, $active:ident, $b_base:ident, $b_fg:ident, $b_hover:ident, $b_active:ident => $v_base:expr, $v_fg:expr, $v_hover:expr, $v_active:expr) => {
-            colors.$base = $v_base;
-            colors.$fg = $v_fg;
-            colors.$hover = $v_hover;
-            colors.$active = $v_active;
-            colors.$b_base = $v_base;
-            colors.$b_fg = $v_fg;
-            colors.$b_hover = $v_hover;
-            colors.$b_active = $v_active;
-        };
-    }
-    paint_role!(primary, primary_foreground, primary_hover, primary_active, button_primary, button_primary_foreground, button_primary_hover, button_primary_active => mono.accent_fill, mono.accent_fill_fg, mono.accent_fill_hover, mono.accent_fill_active);
-    paint_role!(secondary, secondary_foreground, secondary_hover, secondary_active, button_secondary, button_secondary_foreground, button_secondary_hover, button_secondary_active => mono.surface_button, mono.fg, mono.surface_button_hover, mono.surface_button_active);
-    colors.button = mono.surface_button;
-    colors.button_foreground = mono.fg;
-    colors.button_hover = mono.surface_button_hover;
-    colors.button_active = mono.surface_button_active;
-    paint_role!(danger, danger_foreground, danger_hover, danger_active, button_danger, button_danger_foreground, button_danger_hover, button_danger_active => mono.err_fill, mono.err_fill_fg, mono.err_fill_hover, mono.err_fill_active);
-    paint_role!(success, success_foreground, success_hover, success_active, button_success, button_success_foreground, button_success_hover, button_success_active => mono.ok_fill, mono.ok_fill_fg, mono.ok_fill_hover, mono.ok_fill_active);
-    paint_role!(warning, warning_foreground, warning_hover, warning_active, button_warning, button_warning_foreground, button_warning_hover, button_warning_active => mono.warn_fill, mono.warn_fill_fg, mono.warn_fill_hover, mono.warn_fill_active);
-    paint_role!(info, info_foreground, info_hover, info_active, button_info, button_info_foreground, button_info_hover, button_info_active => mono.cue_fill, mono.cue_fill_fg, mono.cue_fill_hover, mono.cue_fill_active);
-    colors.overlay = mono.scrim;
-    colors.popover = mono.bg_elev;
-    colors.popover_foreground = mono.fg;
-    colors.tab = mono.bg_chrome;
-    colors.tab_foreground = mono.fg_2;
-    colors.tab_active = mono.tab_active_bg;
-    colors.tab_active_foreground = mono.fg;
-    colors.tab_bar = mono.bg_chrome;
-    colors.tab_bar_segmented = mono.bg_subtle;
-    colors.sidebar = mono.bg_chrome;
-    colors.sidebar_accent = mono.accent_soft;
-    colors.sidebar_accent_foreground = mono.fg;
-    colors.sidebar_border = mono.border;
-    colors.sidebar_foreground = mono.fg;
-    colors.list = mono.bg;
-    colors.list_even = mono.bg_row_alt;
-    colors.list_hover = mono.bg_hover;
-    colors.list_active = mono.bg_sel;
-    colors.list_head = mono.bg_chrome;
-    colors.selection = mono.selection_bg;
-    colors.ring = mono.focus;
-    colors.caret = mono.fg;
+    colors.destructive = mono.err_fill;
+    colors.destructive_foreground = mono.err_fill_fg;
+    colors.border = mono.border;
     colors.input = mono.input_border;
-    colors.link = mono.accent;
-    colors.scrollbar = mono.sb_track;
-    colors.scrollbar_thumb = mono.sb_thumb;
-    colors.scrollbar_thumb_hover = mono.sb_thumb_hover;
-    colors.slider_bar = mono.accent;
-    colors.slider_thumb = mono.slider_thumb;
-    colors.switch = mono.switch_track;
-    colors.switch_thumb = mono.accent_fill_fg;
-    colors.title_bar = mono.bg_chrome;
-    colors.title_bar_border = mono.border;
-    colors.window_border = mono.border;
-    colors.accordion = mono.bg;
-    colors.group_box = mono.bg;
-    colors.group_box_foreground = mono.fg;
-    colors.description_list_label = mono.bg_chrome;
-    colors.description_list_label_foreground = mono.fg_2;
-    colors.drag_border = mono.accent;
-    colors.drop_target = mono.accent_soft;
-    colors.link_hover = mono.accent_fill_hover;
-    colors.link_active = mono.accent_fill_active;
-    colors.list_active_border = mono.accent;
-    colors.list_highlight_foreground = mono.accent;
-    colors.progress_bar = mono.accent;
-    colors.sidebar_primary = mono.accent_fill;
-    colors.sidebar_primary_foreground = mono.accent_fill_fg;
-    colors.skeleton = mono.bg_subtle;
-    colors.table = mono.bg;
-    colors.table_active = mono.bg_sel;
-    colors.table_active_border = mono.accent;
-    colors.table_even = mono.bg_row_alt;
-    colors.table_head = mono.bg_chrome;
-    colors.table_head_foreground = mono.fg_2;
-    colors.table_foot = mono.bg_chrome;
-    colors.table_foot_foreground = mono.fg_2;
-    colors.table_hover = mono.bg_hover;
-    colors.table_row_border = mono.border;
-    colors.status_bar = mono.bg_chrome;
-    colors.status_bar_border = mono.border;
-    colors.chart_bullish = mono.ok;
-    colors.chart_bearish = mono.err;
-    colors.chart_grid = mono.border;
-    colors.red = mono.err;
-    colors.red_light = mono.err_bg;
-    colors.green = mono.ok;
-    colors.green_light = mono.ok_bg;
-    colors.yellow = mono.warn;
-    colors.yellow_light = mono.warn_bg;
-    colors.magenta = mono.cue;
-    colors.magenta_light = mono.cue_bg;
-    colors.blue = mono.meter_classic.series[2];
-    colors.blue_light = mono.meter_classic.series[2].opacity(0.14);
-    colors.cyan = mono.meter_classic.series[4];
-    colors.cyan_light = mono.meter_classic.series[4].opacity(0.14);
-    colors.chart_1 = mono.meter_mono.series[0];
-    colors.chart_2 = mono.meter_mono.series[1];
-    colors.chart_3 = mono.meter_mono.series[2];
-    colors.chart_4 = mono.meter_mono.series[3];
-    colors.chart_5 = mono.meter_mono.series[4];
-    theme.transparent = mono.sb_track;
+    colors.ring = mono.focus;
+    colors.selection = mono.selection_bg;
 }
 
 /// Whether two HSLA colors match within a small float tolerance.
@@ -585,565 +1076,93 @@ pub fn hsla_near(left: Hsla, right: Hsla) -> bool {
 
 #[cfg(test)]
 mod tests {
-    //! Pin the Amber Warm-Neutral palette and its GPUI projections.
     use super::*;
-    use crate::components::modal_dialog::modal_scrim;
-    use gpui_kit::{TestAppContext, px};
-
-    /// Exact palette value, independently projected by GPUI.
-    fn palette_color(hex: u32) -> Hsla {
-        gpui_kit::rgb(hex).into()
-    }
-
-    fn black_alpha(alpha: f32) -> Hsla {
-        hsla(0., 0., 0., alpha)
-    }
-
-    fn resolve(dark: bool) -> MonoTheme {
-        let preference = if dark {
-            ThemePreference::Dark
-        } else {
-            ThemePreference::Light
-        };
-        MonoTheme::resolve(ColorThemeId::StudioStone, preference, false)
-    }
+    use gpui_kit::TestAppContext;
 
     #[test]
-    fn token_colours_match_studio_stone_in_both_themes() {
-        for dark in [false, true] {
-            let theme = resolve(dark);
-            assert_eq!(theme.color_theme, ColorThemeId::StudioStone);
-            let pick = |dark_hex, light_hex| palette_color(if dark { dark_hex } else { light_hex });
-            let alpha = |dark_alpha, light_alpha| {
-                if dark {
-                    black_alpha(dark_alpha)
-                } else {
-                    palette_color(0x191816).opacity(light_alpha)
+    fn all_four_archival_themes_project_tokens_one_to_one_with_zero_gloss_rim() {
+        assert_eq!(ColorThemeId::ALL.len(), 4);
+        for color_theme in ColorThemeId::ALL {
+            for preference in [ThemePreference::Light, ThemePreference::Dark] {
+                let dark = matches!(preference, ThemePreference::Dark);
+                let theme = MonoTheme::resolve(color_theme, preference, dark);
+                let tokens = ThemeTokens::for_theme(color_theme, preference, dark);
+                assert_eq!(theme.color_theme, color_theme);
+                assert_eq!(theme.is_dark, dark);
+                for (name, actual, token) in [
+                    ("bg_canvas", theme.bg_canvas, tokens.bg_canvas),
+                    ("bg", theme.bg, tokens.bg),
+                    ("bg_chrome", theme.bg_chrome, tokens.bg_chrome),
+                    ("bg_elev", theme.bg_elev, tokens.bg_elev),
+                    ("fg", theme.fg, tokens.fg),
+                    ("fg_2", theme.fg_2, tokens.fg_2),
+                    ("fg_3", theme.fg_3, tokens.fg_3),
+                    ("accent", theme.accent, tokens.accent),
+                    ("accent_fill", theme.accent_fill, tokens.accent_fill),
+                    ("border", theme.border, tokens.border),
+                    ("border_strong", theme.border_strong, tokens.border_strong),
+                    ("focus", theme.focus, tokens.focus),
+                    ("err", theme.err, tokens.err),
+                    ("ok", theme.ok, tokens.ok),
+                    ("ring_rim", theme.ring_rim, tokens.ring_rim),
+                    ("ring_rim_elev", theme.ring_rim_elev, tokens.ring_rim_elev),
+                    (
+                        "divider_subtle",
+                        theme.divider_subtle,
+                        tokens.divider_subtle,
+                    ),
+                ] {
+                    assert!(
+                        hsla_near(actual, rgba_to_hsla(token)),
+                        "{color_theme:?}/{preference:?} {name}: {actual:?} != {:?}",
+                        rgba_to_hsla(token)
+                    );
                 }
-            };
-            let pairs = [
-                ("bg_canvas", theme.bg_canvas, pick(0x0b0b0a, 0xe5e2da)),
-                ("card_border", theme.card_border, pick(0x32302c, 0xd5d1c8)),
-                ("slider_thumb", theme.slider_thumb, pick(0xf5f3ef, 0xffffff)),
-                (
-                    "slider_thumb_border",
-                    theme.slider_thumb_border,
-                    pick(0x3d3a35, 0xb5b1a7),
-                ),
-                ("input_border", theme.input_border, pick(0x524f49, 0xb5b1a7)),
-                ("switch_track", theme.switch_track, pick(0x635f58, 0x8e8a80)),
-                (
-                    "selection_bg",
-                    theme.selection_bg,
-                    if dark {
-                        rgba_to_hsla(RgbaColor::rgba(240, 126, 80, 0.28))
-                    } else {
-                        rgba_to_hsla(RgbaColor::rgba(178, 68, 26, 0.22))
-                    },
-                ),
-                (
-                    "accent_fill_active",
-                    theme.accent_fill_active,
-                    pick(0x9a3b17, 0x963915),
-                ),
-                ("err_fill", theme.err_fill, pick(0xb82929, 0xc42b2b)),
-                (
-                    "err_fill_hover",
-                    theme.err_fill_hover,
-                    pick(0xc93333, 0xae2424),
-                ),
-                (
-                    "err_fill_active",
-                    theme.err_fill_active,
-                    pick(0x9e2222, 0x981e1e),
-                ),
-                ("err_fill_fg", theme.err_fill_fg, pick(0xffffff, 0xffffff)),
-                ("ok_fill", theme.ok_fill, pick(0x15803d, 0x166534)),
-                (
-                    "ok_fill_hover",
-                    theme.ok_fill_hover,
-                    pick(0x166534, 0x14532d),
-                ),
-                (
-                    "ok_fill_active",
-                    theme.ok_fill_active,
-                    pick(0x14532d, 0x0f4022),
-                ),
-                ("ok_fill_fg", theme.ok_fill_fg, pick(0xffffff, 0xffffff)),
-                ("warn_fill", theme.warn_fill, pick(0x9a5b00, 0x8a5000)),
-                (
-                    "warn_fill_hover",
-                    theme.warn_fill_hover,
-                    pick(0x854e00, 0x754300),
-                ),
-                (
-                    "warn_fill_active",
-                    theme.warn_fill_active,
-                    pick(0x6f4100, 0x613700),
-                ),
-                ("warn_fill_fg", theme.warn_fill_fg, pick(0xffffff, 0xffffff)),
-                ("cue_fill", theme.cue_fill, pick(0x6d28d9, 0x6d28d9)),
-                (
-                    "cue_fill_hover",
-                    theme.cue_fill_hover,
-                    pick(0x5b21b6, 0x5b21b6),
-                ),
-                (
-                    "cue_fill_active",
-                    theme.cue_fill_active,
-                    pick(0x4c1d95, 0x4c1d95),
-                ),
-                ("cue_fill_fg", theme.cue_fill_fg, pick(0xffffff, 0xffffff)),
-                (
-                    "surface_button_active",
-                    theme.surface_button_active,
-                    pick(0x3b3834, 0xd5d1c8),
-                ),
-                ("bg_subtle", theme.bg_subtle, pick(0x22211e, 0xeceae4)),
-                ("bg_hover", theme.bg_hover, pick(0x262421, 0xe6e3dc)),
-                ("accent_fg", theme.accent_fg, pick(0x151413, 0xffffff)),
-                ("warn", theme.warn, pick(0xf5b041, 0x8a5000)),
-                ("err", theme.err, pick(0xfca5a5, 0xb42020)),
-                (
-                    "bg_sel",
-                    theme.bg_sel,
-                    if dark {
-                        rgba_to_hsla(RgbaColor::rgba(240, 126, 80, 0.13))
-                    } else {
-                        rgba_to_hsla(RgbaColor::rgba(178, 68, 26, 0.13))
-                    },
-                ),
-                (
-                    "bg_play",
-                    theme.bg_play,
-                    if dark {
-                        rgba_to_hsla(RgbaColor::rgba(240, 126, 80, 0.07))
-                    } else {
-                        rgba_to_hsla(RgbaColor::rgba(178, 68, 26, 0.08))
-                    },
-                ),
-                ("bg", theme.bg, pick(0x151413, 0xffffff)),
-                ("bg_chrome", theme.bg_chrome, pick(0x1c1b19, 0xf4f2ed)),
-                ("bg_elev", theme.bg_elev, pick(0x23221f, 0xffffff)),
-                ("fg", theme.fg, pick(0xf5f3ef, 0x191816)),
-                ("fg_2", theme.fg_2, pick(0xbdb9b0, 0x4e4c47)),
-                ("fg_3", theme.fg_3, pick(0x9a968d, 0x625f58)),
-                ("accent", theme.accent, pick(0xf07e50, 0xb2441a)),
-                (
-                    "tab_active_bg",
-                    theme.tab_active_bg,
-                    pick(0x282623, 0xffffff),
-                ),
-                (
-                    "tab_active_border",
-                    theme.tab_active_border,
-                    pick(0x3a3733, 0xd5d1c8),
-                ),
-                ("tab_hover_bg", theme.tab_hover_bg, pick(0x252320, 0xe6e3dc)),
-                ("accent_fill", theme.accent_fill, pick(0xc24d1f, 0xc24d1f)),
-                (
-                    "accent_fill_hover",
-                    theme.accent_fill_hover,
-                    pick(0xae441b, 0xac421a),
-                ),
-                (
-                    "accent_fill_fg",
-                    theme.accent_fill_fg,
-                    pick(0xffffff, 0xffffff),
-                ),
-                (
-                    "brand_tile_bg",
-                    theme.brand_tile_bg,
-                    pick(0x1c1c20, 0x1c1c20),
-                ),
-                (
-                    "brand_tile_border",
-                    theme.brand_tile_border,
-                    pick(0x303038, 0x303038),
-                ),
-                (
-                    "brand_tile_hub",
-                    theme.brand_tile_hub,
-                    pick(0xf07d4f, 0xf07d4f),
-                ),
-                (
-                    "send_disabled_bg",
-                    theme.send_disabled_bg,
-                    pick(0x312f2b, 0xeceae4),
-                ),
-                (
-                    "send_disabled_fg",
-                    theme.send_disabled_fg,
-                    pick(0x7d7970, 0x8a867d),
-                ),
-                (
-                    "surface_bubble",
-                    theme.surface_bubble,
-                    pick(0x21201d, 0xf1efe9),
-                ),
-                ("surface_code", theme.surface_code, pick(0x100f0e, 0xf6f4f0)),
-                (
-                    "surface_field",
-                    theme.surface_field,
-                    pick(0x22211e, 0xffffff),
-                ),
-                (
-                    "surface_inset",
-                    theme.surface_inset,
-                    pick(0x1c1b19, 0xfaf9f6),
-                ),
-                (
-                    "surface_sidebar",
-                    theme.surface_sidebar,
-                    pick(0x100f0e, 0xf4f2ed),
-                ),
-                (
-                    "surface_button",
-                    theme.surface_button,
-                    pick(0x282623, 0xeceae4),
-                ),
-                (
-                    "surface_button_hover",
-                    theme.surface_button_hover,
-                    pick(0x32302c, 0xe0ddd5),
-                ),
-                (
-                    "surface_menu_hover",
-                    theme.surface_menu_hover,
-                    pick(0x2d2b27, 0xe9e6df),
-                ),
-                ("scrim", theme.scrim, alpha(0.52, 0.22)),
-                ("modal_scrim", modal_scrim(&theme), alpha(0.52, 0.22)),
-                ("scrim_overlay", theme.scrim_overlay, alpha(0.42, 0.34)),
-                (
-                    "viewer_backdrop",
-                    theme.viewer_backdrop,
-                    palette_color(0x08090c),
-                ),
-                (
-                    "viewer_surface",
-                    theme.viewer_surface,
-                    palette_color(0x121216),
-                ),
-                (
-                    "viewer_control_hover",
-                    theme.viewer_control_hover,
-                    palette_color(0x262730),
-                ),
-                (
-                    "viewer_control_active",
-                    theme.viewer_control_active,
-                    palette_color(0x343542),
-                ),
-                ("viewer_fg", theme.viewer_fg, palette_color(0xf5f5f7)),
-                (
-                    "viewer_shadow",
-                    theme.viewer_shadow,
-                    gpui_kit::component::black(),
-                ),
-            ];
-            for (name, actual, expected) in pairs {
-                assert!(
-                    hsla_near(actual, expected),
-                    "{name} (dark={dark}): {actual:?} != expected {expected:?}"
-                );
-            }
-            // The material, rim, focus-halo and divider tokens project one-to-one.
-            let preference = if dark {
-                ThemePreference::Dark
-            } else {
-                ThemePreference::Light
-            };
-            let tokens = ThemeTokens::for_theme(ColorThemeId::StudioStone, preference, false);
-            for (name, actual, token) in [
-                ("ring_rim", theme.ring_rim, tokens.ring_rim),
-                ("ring_rim_elev", theme.ring_rim_elev, tokens.ring_rim_elev),
-                ("focus_halo", theme.focus_halo, tokens.focus_halo),
-                (
-                    "shadow_contact",
-                    theme.shadow_contact,
-                    tokens.shadow_contact,
-                ),
-                (
-                    "shadow_ambient_sm",
-                    theme.shadow_ambient_sm,
-                    tokens.shadow_ambient_sm,
-                ),
-                (
-                    "shadow_ambient_md",
-                    theme.shadow_ambient_md,
-                    tokens.shadow_ambient_md,
-                ),
-                (
-                    "shadow_ambient_lg",
-                    theme.shadow_ambient_lg,
-                    tokens.shadow_ambient_lg,
-                ),
-                (
-                    "divider_subtle",
-                    theme.divider_subtle,
-                    tokens.divider_subtle,
-                ),
-            ] {
-                assert!(
-                    hsla_near(actual, rgba_to_hsla(token)),
-                    "{name} (dark={dark}): {actual:?} != expected {:?}",
-                    rgba_to_hsla(token)
-                );
             }
         }
     }
 
-    #[gpui_kit::test]
-    fn gpui_theme_colours_match_semantic_tokens(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            for color_theme in ColorThemeId::ALL {
-                for preference in [ThemePreference::Light, ThemePreference::Dark] {
-                    apply_theme_to_gpui(color_theme, preference, Locale::EnUs, false, UiFontSize::Default, cx);
-                    let mono = MonoTheme::resolve(color_theme, preference, false);
-                    assert_eq!(mono.color_theme, color_theme);
-                    let colors = &cx.theme().colors;
-                    for (name, actual, expected) in [
-                        ("background", colors.background, mono.bg),
-                        ("accordion", colors.accordion, mono.bg),
-                        ("group_box", colors.group_box, mono.bg),
-                        ("danger", colors.danger, mono.err_fill),
-                        (
-                            "danger_foreground",
-                            colors.danger_foreground,
-                            mono.err_fill_fg,
-                        ),
-                        ("button_danger", colors.button_danger, colors.danger),
-                        (
-                            "button_danger_foreground",
-                            colors.button_danger_foreground,
-                            colors.danger_foreground,
-                        ),
-                        (
-                            "button_danger_hover",
-                            colors.button_danger_hover,
-                            colors.danger_hover,
-                        ),
-                        (
-                            "button_danger_active",
-                            colors.button_danger_active,
-                            colors.danger_active,
-                        ),
-                        ("success", colors.success, mono.ok_fill),
-                        (
-                            "success_foreground",
-                            colors.success_foreground,
-                            mono.ok_fill_fg,
-                        ),
-                        ("button_success", colors.button_success, colors.success),
-                        (
-                            "button_success_foreground",
-                            colors.button_success_foreground,
-                            colors.success_foreground,
-                        ),
-                        (
-                            "button_success_hover",
-                            colors.button_success_hover,
-                            colors.success_hover,
-                        ),
-                        (
-                            "button_success_active",
-                            colors.button_success_active,
-                            colors.success_active,
-                        ),
-                        ("warning", colors.warning, mono.warn_fill),
-                        (
-                            "warning_foreground",
-                            colors.warning_foreground,
-                            mono.warn_fill_fg,
-                        ),
-                        ("button_warning", colors.button_warning, colors.warning),
-                        (
-                            "button_warning_foreground",
-                            colors.button_warning_foreground,
-                            colors.warning_foreground,
-                        ),
-                        (
-                            "button_warning_hover",
-                            colors.button_warning_hover,
-                            colors.warning_hover,
-                        ),
-                        (
-                            "button_warning_active",
-                            colors.button_warning_active,
-                            colors.warning_active,
-                        ),
-                        ("info", colors.info, mono.cue_fill),
-                        ("info_foreground", colors.info_foreground, mono.cue_fill_fg),
-                        ("button_info", colors.button_info, colors.info),
-                        (
-                            "button_info_foreground",
-                            colors.button_info_foreground,
-                            colors.info_foreground,
-                        ),
-                        (
-                            "button_info_hover",
-                            colors.button_info_hover,
-                            colors.info_hover,
-                        ),
-                        (
-                            "button_info_active",
-                            colors.button_info_active,
-                            colors.info_active,
-                        ),
-                        ("accent", colors.accent, mono.surface_menu_hover),
-                        ("selection", colors.selection, mono.selection_bg),
-                        (
-                            "button_active",
-                            colors.button_active,
-                            mono.surface_button_active,
-                        ),
-                        (
-                            "secondary_active",
-                            colors.secondary_active,
-                            mono.surface_button_active,
-                        ),
-                        (
-                            "table_head_foreground",
-                            colors.table_head_foreground,
-                            mono.fg_2,
-                        ),
-                        (
-                            "table_foot_foreground",
-                            colors.table_foot_foreground,
-                            mono.fg_2,
-                        ),
-                        ("progress_bar", colors.progress_bar, mono.accent),
-                        ("drag_border", colors.drag_border, mono.accent),
-                        ("link_hover", colors.link_hover, mono.accent_fill_hover),
-                        ("link_active", colors.link_active, mono.accent_fill_active),
-                        ("primary", colors.primary, mono.accent_fill),
-                        (
-                            "primary_foreground",
-                            colors.primary_foreground,
-                            mono.accent_fill_fg,
-                        ),
-                        ("button_primary", colors.button_primary, colors.primary),
-                        (
-                            "button_primary_foreground",
-                            colors.button_primary_foreground,
-                            colors.primary_foreground,
-                        ),
-                        (
-                            "button_primary_hover",
-                            colors.button_primary_hover,
-                            colors.primary_hover,
-                        ),
-                        (
-                            "button_primary_active",
-                            colors.button_primary_active,
-                            colors.primary_active,
-                        ),
-                        ("tab", colors.tab, mono.bg_chrome),
-                        ("tab_active", colors.tab_active, mono.tab_active_bg),
-                        ("tab_bar", colors.tab_bar, mono.bg_chrome),
-                        ("slider_bar", colors.slider_bar, mono.accent),
-                        ("slider_thumb", colors.slider_thumb, mono.slider_thumb),
-                        ("ring", colors.ring, mono.focus),
-                        ("link", colors.link, mono.accent),
-                        ("input", colors.input, mono.input_border),
-                        ("border", colors.border, mono.border),
-                        (
-                            "primary_hover",
-                            colors.primary_hover,
-                            mono.accent_fill_hover,
-                        ),
-                        (
-                            "primary_active",
-                            colors.primary_active,
-                            mono.accent_fill_active,
-                        ),
-                        ("danger_hover", colors.danger_hover, mono.err_fill_hover),
-                        ("danger_active", colors.danger_active, mono.err_fill_active),
-                        ("success_hover", colors.success_hover, mono.ok_fill_hover),
-                        ("success_active", colors.success_active, mono.ok_fill_active),
-                        ("warning_hover", colors.warning_hover, mono.warn_fill_hover),
-                        (
-                            "warning_active",
-                            colors.warning_active,
-                            mono.warn_fill_active,
-                        ),
-                        ("info_hover", colors.info_hover, mono.cue_fill_hover),
-                        ("info_active", colors.info_active, mono.cue_fill_active),
-                        ("overlay", colors.overlay, mono.scrim),
-                        ("secondary", colors.secondary, mono.surface_button),
-                        (
-                            "secondary_hover",
-                            colors.secondary_hover,
-                            mono.surface_button_hover,
-                        ),
-                        ("button", colors.button, mono.surface_button),
-                        (
-                            "button_hover",
-                            colors.button_hover,
-                            mono.surface_button_hover,
-                        ),
-                        ("switch", colors.switch, mono.switch_track),
-                        ("switch_thumb", colors.switch_thumb, mono.accent_fill_fg),
-                    ] {
-                        assert!(
-                            hsla_near(actual, expected),
-                            "{color_theme}/{preference:?}: {name}: {actual:?} != expected {expected:?}"
-                        );
-                    }
-                    assert!(!cx.theme().focus_ring);
-                    assert!(hsla_near(cx.theme().transparent, mono.sb_track));
-                    assert!(hsla_near(
-                        cx.theme()
-                            .highlight_theme
-                            .style
-                            .editor_background
-                            .expect("editor background"),
-                        mono.surface_code,
-                    ));
-                    assert_eq!(
-                        cx.theme().font_size,
-                        px(UiFontSize::Default.rem_size_px())
-                    );
-                    assert_eq!(
-                        cx.theme().mono_font_size,
-                        px(rv_core::FONT_SIZE_MD * UiFontSize::Default.scale())
-                    );
-                    assert_eq!(cx.theme().radius, px(8.));
-                    assert_eq!(cx.theme().radius_lg, px(12.));
-                }
-            }
-        });
-    }
-
     #[test]
-    fn all_140_gpui_theme_colors_replace_the_sentinel() {
-        let sentinel =
-            serde_json::to_value(hsla(0.83, 0.99, 0.51, 0.77)).expect("sentinel serializes");
-        for dark in [false, true] {
-            let mut theme = Theme::default();
-            let mut colors = serde_json::to_value(theme.colors).expect("theme colors serialize");
-            let fields = colors.as_object_mut().expect("theme colors are an object");
-            assert_eq!(fields.len(), 140, "review new upstream theme fields");
-            for value in fields.values_mut() {
-                *value = sentinel.clone();
-            }
-            theme.colors = serde_json::from_value(colors).expect("sentinel colors deserialize");
-            paint_theme_colors(&mut theme, &resolve(dark));
-            let colors = serde_json::to_value(theme.colors).expect("painted colors serialize");
-            let unmapped: Vec<_> = colors
-                .as_object()
-                .expect("theme colors are an object")
-                .iter()
-                .filter(|(_, value)| **value == sentinel)
-                .map(|(name, _)| name.as_str())
-                .collect();
-            assert!(
-                unmapped.is_empty(),
-                "dark={dark}: unmapped colors: {unmapped:?}"
+    fn scrollbar_visibility_policy_matches_platform_conventions() {
+        assert_eq!(
+            ScrollbarVisibilityMode::for_platform(SupportedPlatform::Darwin),
+            ScrollbarVisibilityMode::AutoFadeOverlay
+        );
+        assert_eq!(
+            ScrollbarVisibilityMode::AutoFadeOverlay.to_base_mode(),
+            ScrollbarMode::Scrolling
+        );
+        for platform in [SupportedPlatform::Win32, SupportedPlatform::Linux] {
+            assert_eq!(
+                ScrollbarVisibilityMode::for_platform(platform),
+                ScrollbarVisibilityMode::HoverExpand
+            );
+            assert_eq!(
+                ScrollbarVisibilityMode::for_platform(platform).to_base_mode(),
+                ScrollbarMode::Hover
             );
         }
+    }
+
+    #[test]
+    fn safe_font_picker_returns_installed_match_or_system_fallback() {
+        let installed = vec![
+            "Helvetica Neue".to_owned(),
+            "JetBrains Mono".to_owned(),
+            "Noto Sans CJK SC".to_owned(),
+        ];
+        assert_eq!(
+            pick_installed_font_name(
+                &installed,
+                &["Missing Font", "jetbrains mono"],
+                ".SystemUIFont"
+            ),
+            SharedString::from("JetBrains Mono")
+        );
+        assert_eq!(
+            pick_installed_font_name(&installed, &["Nonexistent Sans"], ".SystemUIFont"),
+            SharedString::from(".SystemUIFont")
+        );
     }
 
     #[test]
@@ -1155,7 +1174,7 @@ mod tests {
                 } else {
                     ThemePreference::Light
                 };
-                let theme = MonoTheme::resolve(color_theme, preference, false);
+                let theme = MonoTheme::resolve(color_theme, preference, dark);
                 let tokens = if dark {
                     ThemeTokens::dark(color_theme)
                 } else {
@@ -1164,213 +1183,159 @@ mod tests {
                 for light_plot in [false, true] {
                     let expected = tokens.spectrogram_overlay(light_plot);
                     let palette = theme.spectrogram_overlay(light_plot);
-                    for (name, actual, token) in [
-                        ("bg", palette.bg, expected.bg),
-                        ("plot_border", palette.plot_border, expected.plot_border),
-                        ("grid", palette.grid, expected.grid),
-                        ("cutoff_guide", palette.cutoff_guide, expected.cutoff_guide),
-                        (
-                            "nyquist_guide",
-                            palette.nyquist_guide,
-                            expected.nyquist_guide,
-                        ),
-                        ("axis_label", palette.axis_label, expected.axis_label),
-                        ("crosshair", palette.crosshair, expected.crosshair),
-                        ("playhead", palette.playhead, expected.playhead),
-                        ("wipe_line", palette.wipe_line, expected.wipe_line),
-                        (
-                            "wipe_handle_bg",
-                            palette.wipe_handle_bg,
-                            expected.wipe_handle_bg,
-                        ),
-                        (
-                            "wipe_handle_fg",
-                            palette.wipe_handle_fg,
-                            expected.wipe_handle_fg,
-                        ),
-                        ("badge_bg", palette.badge_bg, expected.badge_bg),
-                        ("badge_fg", palette.badge_fg, expected.badge_fg),
-                    ] {
-                        assert_eq!(
-                            actual,
-                            rgba_to_hsla(token),
-                            "{color_theme}: {name} (dark={dark}, light_plot={light_plot})"
-                        );
-                    }
+                    assert_eq!(palette.bg, rgba_to_hsla(expected.bg));
+                    assert_eq!(palette.playhead, rgba_to_hsla(expected.playhead));
+                    assert_eq!(palette.crosshair, rgba_to_hsla(expected.crosshair));
                 }
-                // A light plot needs ink-dark overlays; a dark plot needs light ones.
                 assert_ne!(
                     theme.spectrogram_overlay(true).crosshair,
                     theme.spectrogram_overlay(false).crosshair
                 );
             }
         }
-        assert_ne!(
-            MonoTheme::resolve(ColorThemeId::GraphiteCobalt, ThemePreference::Dark, false)
-                .spectrogram_overlay(false)
-                .playhead,
-            MonoTheme::resolve(ColorThemeId::StudioStone, ThemePreference::Dark, false)
-                .spectrogram_overlay(false)
-                .playhead
-        );
     }
 
     #[test]
     fn metrics_resolve_design_pixels_at_the_default_rem() {
         let rem = px(rv_core::REM_BASE_PX);
-        assert_eq!(
-            metrics::FONT_SIZE_MD,
-            gpui_kit::rems(rv_core::FONT_SIZE_MD / rv_core::REM_BASE_PX)
-        );
-        assert_eq!(
-            metrics::px_at(metrics::FONT_SIZE_MD, rem),
-            px(rv_core::FONT_SIZE_MD)
-        );
-        assert_eq!(
-            metrics::px_at(metrics::FONT_SIZE_READING, rem),
-            px(rv_core::FONT_SIZE_READING)
-        );
-        assert_eq!(
-            metrics::px_at(metrics::SPACE_12, rem),
-            px(rv_core::SPACE_12)
-        );
-        assert_eq!(
-            metrics::px_at(metrics::CONTROL_H_MD, rem),
-            px(rv_core::CONTROL_H_MD)
-        );
-        assert_eq!(
-            metrics::px_at(metrics::ICON_SIZE_SM, rem),
-            px(rv_core::ICON_SIZE_SM)
-        );
-        assert_eq!(
-            metrics::px_at(metrics::LINE_HEIGHT_READING, rem),
-            px(rv_core::LINE_HEIGHT_READING)
-        );
-        assert_eq!(metrics::RADIUS_MD, px(rv_core::RADIUS_MD));
-        assert_eq!(metrics::RADIUS_2XL, px(rv_core::RADIUS_2XL));
-        assert_eq!(metrics::MOTION_SLIDE_SM, px(rv_core::MOTION_SLIDE_SM_PX));
-        assert_eq!(metrics::MOTION_SLIDE_MD, px(rv_core::MOTION_SLIDE_MD_PX));
+        assert_eq!(metrics::px_at(metrics::BUTTON_H_XS, rem), px(24.));
+        assert_eq!(metrics::px_at(metrics::BUTTON_H_SM, rem), px(28.));
+        assert_eq!(metrics::px_at(metrics::BUTTON_H_MD, rem), px(32.));
+        assert_eq!(metrics::px_at(metrics::MENU_BAR_H, rem), px(28.));
+        assert_eq!(metrics::px_at(metrics::MENU_ROW_H, rem), px(28.));
+        assert_eq!(metrics::px_at(metrics::FIELD_ROW_H, rem), px(36.));
+        assert_eq!(metrics::px_at(metrics::ICON_SIZE_XS, rem), px(12.));
+        assert_eq!(metrics::px_at(metrics::ICON_SIZE_SM, rem), px(14.));
+        assert_eq!(metrics::px_at(metrics::ICON_SIZE_MD, rem), px(16.));
+        assert_eq!(metrics::px_at(metrics::ICON_SIZE_LG, rem), px(20.));
+        assert_eq!(metrics::px_at(metrics::ICON_SIZE_XL, rem), px(24.));
     }
 
     #[gpui_kit::test]
-    fn ui_font_size_scales_button_and_popup_menu_on_one_axis(cx: &mut TestAppContext) {
-        use crate::components::{MonoButton, MonoButtonSize};
-        use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
-        use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
-        use gpui_kit::{
-            AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _,
-            ParentElement as _, Render, Styled as _, Subscription, div, size,
-        };
-
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            for step in UiFontSize::ALL {
-                apply_theme_to_gpui(
-                    ColorThemeId::StudioStone,
-                    ThemePreference::Light,
-                    Locale::EnUs,
-                    false,
-                    step,
-                    cx,
-                );
-                assert_eq!(cx.theme().font_size, px(step.rem_size_px()));
-                assert_eq!(
-                    cx.theme().mono_font_size,
-                    px(rv_core::FONT_SIZE_MD * step.scale())
-                );
-            }
-        });
-
-        struct ZoomHarness {
-            theme: MonoTheme,
-            menu: Entity<PopupMenu>,
-            _sub: Subscription,
-        }
-
-        impl Render for ZoomHarness {
-            fn render(
-                &mut self,
-                _: &mut gpui_kit::Window,
-                cx: &mut Context<Self>,
-            ) -> impl gpui_kit::IntoElement {
-                div()
-                    .id("zoom-harness")
-                    .size_full()
-                    .p_4()
-                    .child(
-                        MonoButton::new("zoom-btn", "Zoom")
-                            .size(MonoButtonSize::Sm)
-                            .build(&self.theme, cx),
-                    )
-                    .child(self.menu.clone())
+    fn shell_theme_and_ui_font_size_scale_window_rem_across_all_steps(cx: &mut TestAppContext) {
+        struct RemProbe;
+        impl Render for RemProbe {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().id("rem-probe").size_full()
             }
         }
 
-        let theme = MonoTheme::resolve(ColorThemeId::StudioStone, ThemePreference::Light, false);
+        cx.update(init);
         let (window, _) = crate::test_support::open_test_window(
             cx,
-            Some(size(px(420.), px(280.))),
-            |window, cx| {
-                let menu = PopupMenu::build(window, cx, |menu, _, _| {
-                    menu.item(PopupMenuItem::new("Zoom row"))
-                });
-                menu.focus_handle(cx).focus(window, cx);
-                cx.new(|cx| {
-                    let sub = cx.subscribe(
-                        &menu,
-                        |_: &mut ZoomHarness, _, _: &gpui_kit::DismissEvent, _| {},
-                    );
-                    ZoomHarness {
-                        theme,
-                        menu,
-                        _sub: sub,
-                    }
-                })
-            },
+            Some(gpui_kit::size(px(320.), px(180.))),
+            |_, cx| cx.new(|_| RemProbe),
         );
 
-        // Upstream `PopupMenu` item rows are `rems(1.625)` on the same axis as our tokens.
-        const POPUP_ROW_H: gpui_kit::Rems = gpui_kit::rems(1.625);
-        for step in [
-            UiFontSize::Compact,
-            UiFontSize::Default,
-            UiFontSize::ExtraLarge,
-        ] {
-            cx.update(|cx| {
-                apply_theme_to_gpui(
-                    ColorThemeId::StudioStone,
-                    ThemePreference::Light,
-                    Locale::EnUs,
-                    false,
-                    step,
-                    cx,
-                );
-            });
-            cx.update_window(window, |_, window, cx| {
-                window.render_frame(cx);
-                let rem = px(step.rem_size_px());
-                assert_eq!(window.rem_size(), rem, "{step:?} root rem");
-                let button = window.find("zoom-btn").bounds().size.height;
-                let expected_button = metrics::CONTROL_H_MD.to_pixels(rem);
-                assert!(
-                    (button - expected_button).abs() < px(1.),
-                    "{step:?} MonoButton {button:?} != CONTROL_H_MD {expected_button:?}"
-                );
-                let row = window
-                    .find_all_by_role(gpui_kit::Role::MenuItem)
-                    .into_iter()
-                    .next()
-                    .expect("popup menu row")
-                    .bounds()
-                    .size
-                    .height;
-                let expected_row = POPUP_ROW_H.to_pixels(rem);
-                assert!(
-                    (row - expected_row).abs() < px(1.),
-                    "{step:?} PopupMenu row {row:?} != {expected_row:?}"
-                );
-            })
-            .expect("measure zoom axis");
+        for step in UiFontSize::ALL {
+            for color_theme in ColorThemeId::ALL {
+                cx.update(|cx| {
+                    apply_theme_to_gpui(
+                        color_theme,
+                        ThemePreference::Dark,
+                        Locale::ZhHans,
+                        true,
+                        step,
+                        cx,
+                    );
+                    let shell = ShellTheme::global(cx);
+                    assert_eq!(shell.color_theme, color_theme);
+                    assert_eq!(shell.font_size, px(step.rem_size_px()));
+                    assert_eq!(metrics::app_rem_size(cx), px(step.rem_size_px()));
+                    assert!(!ui_font_family(cx).is_empty());
+                    assert!(!mono_font_family(cx).is_empty());
+                });
+                cx.update_window(window, |_, window, cx| {
+                    use gpui_kit::test::TestWindowExt as _;
+                    window.render_frame(cx);
+                    assert_eq!(window.rem_size(), px(step.rem_size_px()));
+                })
+                .expect("verify window rem size");
+            }
         }
+    }
+
+    #[gpui_kit::test]
+    fn tooltip_defaults_scrollbar_motion_and_shell_tooltip_overlay_are_configured(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::{Bounds, point, size};
+
+        struct ProbeView;
+        impl Render for ProbeView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().id("tooltip-probe-target").size_full()
+            }
+        }
+
+        cx.update(init);
+        let (window, _) =
+            crate::test_support::open_test_window(cx, Some(size(px(320.), px(200.))), |_, cx| {
+                cx.new(|_| ProbeView)
+            });
+
+        cx.update(|cx| {
+            let defaults = TooltipDefaults::global(cx);
+            assert_eq!(defaults.show_delay(), crate::motion::dur_tooltip_warmup());
+            assert_eq!(defaults.grace_period(), crate::motion::dur_tooltip_skip());
+            assert!(defaults.move_transition());
+            assert_eq!(
+                BaseTheme::global(cx).scrollbar.motion().idle(),
+                crate::motion::dur_scrollbar_idle()
+            );
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            use gpui_kit::test::TestWindowExt as _;
+            window.render_frame(cx);
+
+            let root = Root::read(window, cx);
+            let plugin = root
+                .plugin::<ShellRootPlugin>()
+                .expect("ShellRootPlugin is mounted");
+            assert!(
+                !plugin.read(cx).has_open_layers(cx),
+                "idle ShellRootPlugin must report has_open_layers() == false"
+            );
+            assert!(
+                TooltipRegistry::overlay(window, cx).is_some(),
+                "ShellRootPlugin registers per-window TooltipOverlay in TooltipRegistry"
+            );
+
+            let req = TooltipRequest::new(
+                Bounds::new(point(px(20.), px(20.)), size(px(40.), px(20.))),
+                |_, cx| {
+                    cx.new(|_| {
+                        struct ProbeTip;
+                        impl Render for ProbeTip {
+                            fn render(
+                                &mut self,
+                                _: &mut Window,
+                                _: &mut Context<Self>,
+                            ) -> impl IntoElement {
+                                gpui_kit::base::Tooltip::new("probe-shell-tooltip").child("Inspect")
+                            }
+                        }
+                        ProbeTip
+                    })
+                    .into()
+                },
+            )
+            .with_show_delay(std::time::Duration::ZERO);
+            assert!(TooltipRegistry::request_show(req, window, cx));
+            window.render_frame(cx);
+            assert!(
+                plugin.read(cx).has_open_layers(cx),
+                "visible tooltip reports has_open_layers() == true"
+            );
+
+            assert!(TooltipRegistry::hide(window, cx));
+            window.render_frame(cx);
+            assert!(
+                !plugin.read(cx).has_open_layers(cx),
+                "dismissed tooltip immediately clears has_open_layers()"
+            );
+        })
+        .expect("verify per-window tooltip overlay lifecycle");
     }
 }

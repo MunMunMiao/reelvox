@@ -5,7 +5,6 @@ use std::path::Path;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{LogicalStyledExt, TestSupportExt};
-use gpui_kit::component::{Disableable as _, Icon};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, Entity, IntoElement, Role, SharedString, div, px};
 use rv_core::{EditBatchDiff, EditSource, Locale};
@@ -16,8 +15,8 @@ use super::message_parts::{
 };
 use super::tool_card::json_details;
 use super::{ChatView, DiffFetch};
-use rv_ui_kit::components::{
-    BadgeVariant, MonoButton, MonoButtonSize, StatusBadge, SurfaceCard, disclosure_chevron,
+use rv_components::{
+    BadgeVariant, ControlSize, Icon, MonoButton, StatusBadge, SurfaceCard, disclosure_chevron,
 };
 use rv_ui_kit::theme::mono_font_family;
 
@@ -122,7 +121,7 @@ pub(crate) fn render_write_card(
         .p(metrics::SPACE_12)
         .flex()
         .flex_col()
-        .gap_2()
+        .gap(metrics::SPACE_8)
         .aria_label(SharedString::from(label.clone()))
         .child(header_row(
             pane_entity,
@@ -182,7 +181,7 @@ fn structured_extra(
     cx: &App,
 ) -> AnyElement {
     let theme = pane.theme(cx);
-    let mut extra = div().flex().flex_col().gap_1();
+    let mut extra = div().flex().flex_col().gap(metrics::SPACE_4);
     if let Some(dir) = &details.output_dir {
         extra = extra.child(
             div()
@@ -192,7 +191,7 @@ fn structured_extra(
         );
     }
     if !details.outputs.is_empty() {
-        let mut outputs = div().flex().flex_col().gap_1().child(
+        let mut outputs = div().flex().flex_col().gap(metrics::SPACE_4).child(
             div()
                 .text_size(metrics::FONT_SIZE_2XS)
                 .text_color(theme.fg_3)
@@ -212,7 +211,7 @@ fn structured_extra(
         extra = extra.child(outputs);
     }
     if !details.errors.is_empty() {
-        let mut errors = div().flex().flex_col().gap_1().child(
+        let mut errors = div().flex().flex_col().gap(metrics::SPACE_4).child(
             div()
                 .text_size(metrics::FONT_SIZE_2XS)
                 .text_color(theme.err)
@@ -307,7 +306,7 @@ fn header_row(
         .min_w_0()
         .flex_wrap()
         .items_center()
-        .gap_2()
+        .gap(metrics::SPACE_8)
         .child(
             div()
                 .min_w_0()
@@ -330,13 +329,13 @@ fn header_row(
         .w_full()
         .flex_row_dir(cx)
         .items_center()
-        .gap_2()
+        .gap(metrics::SPACE_8)
         .child(group);
     let mut actions = div()
         .flex_row_dir(cx)
         .flex_shrink_0()
         .items_center()
-        .gap_1();
+        .gap(metrics::SPACE_4);
     if let Some(batch_id) = batch_id {
         let call_id = call.id.clone();
         let diff_open = pane.conversation.diff_open.contains(&call.id);
@@ -356,7 +355,7 @@ fn header_row(
                     format!("write-diff-toggle-{}", call.id),
                     pane.t(cx, "agent.write.diffToggle"),
                 )
-                .size(MonoButtonSize::Xs)
+                .size(ControlSize::Compact)
                 .build(&theme, cx)
                 .icon(Icon::new(disclosure_chevron(diff_open, cx)))
                 .aria_expanded(diff_open)
@@ -367,7 +366,7 @@ fn header_row(
             )
             .child(
                 MonoButton::new(format!("write-undo-{}", call.id), undo_label)
-                    .size(MonoButtonSize::Xs)
+                    .size(ControlSize::Compact)
                     .build(&theme, cx)
                     .icon(Icon::new(IconName::Undo2))
                     .disabled(undone || undoing)
@@ -387,7 +386,7 @@ fn header_row(
         let details_view = pane_entity.clone();
         actions = actions.child(
             MonoButton::new(format!("write-details-{}", call.id), toggle)
-                .size(MonoButtonSize::Xs)
+                .size(ControlSize::Compact)
                 .build(&theme, cx)
                 .icon(Icon::new(disclosure_chevron(open, cx)))
                 .aria_expanded(open)
@@ -419,14 +418,14 @@ fn diff_section(
             div()
                 .flex_row_dir(cx)
                 .items_center()
-                .gap_2()
+                .gap(metrics::SPACE_8)
                 .child(format!("{} {message}", pane.t(cx, "agent.write.diffError")))
                 .child(
                     MonoButton::new(
                         format!("write-diff-retry-{}", call.id),
                         pane.t(cx, "agent.write.diffRetry"),
                     )
-                    .size(MonoButtonSize::Xs)
+                    .size(ControlSize::Compact)
                     .build(&theme, cx)
                     .on_click(move |_, _, cx| {
                         cx.stop_propagation();
@@ -444,7 +443,7 @@ fn diff_section(
         .overflow_y_scroll()
         .flex()
         .flex_col()
-        .gap_2()
+        .gap(metrics::SPACE_8)
         .text_size(metrics::FONT_SIZE_SM)
         .child(body)
         .into_any_element()
@@ -468,7 +467,7 @@ fn render_diff_items(
             .child(pane.t(cx, "agent.write.diffEmpty"))
             .into_any_element();
     }
-    let mut list = div().flex().flex_col().gap_2();
+    let mut list = div().flex().flex_col().gap(metrics::SPACE_8);
     for item in items {
         let name = Path::new(&item.path)
             .file_name()
@@ -484,15 +483,15 @@ fn render_diff_items(
             .role(Role::Group)
             .aria_label(name.clone())
             .rounded(metrics::RADIUS_SM)
-            .p_2()
+            .p(metrics::SPACE_8)
             .flex()
             .flex_col()
-            .gap_1()
+            .gap(metrics::SPACE_4)
             .child(
                 div()
                     .flex_row_dir(cx)
                     .items_center()
-                    .gap_2()
+                    .gap(metrics::SPACE_8)
                     .min_w_0()
                     .child(
                         div()
@@ -532,12 +531,13 @@ fn render_diff_items(
                 before
             };
             let after_text = if after.is_empty() { empty } else { after };
-            let arrow = if gpui_kit::base::LayoutDirection::global(cx).is_rtl() {
-                "←"
+            let rtl = gpui_kit::base::LayoutDirection::global(cx).is_rtl();
+            let arrow_icon = if rtl {
+                IconName::ArrowLeft
             } else {
-                "→"
+                IconName::ArrowRight
             };
-            let field_label = format!("{before_text} {arrow} {after_text}");
+            let field_label = format!("{before_text} → {after_text}");
             card = card.child(
                 div()
                     .id(SharedString::from(format!(
@@ -548,7 +548,7 @@ fn render_diff_items(
                     .flex_row_dir(cx)
                     .flex_wrap()
                     .items_center()
-                    .gap_1()
+                    .gap(metrics::SPACE_4)
                     .text_size(metrics::FONT_SIZE_XS)
                     .aria_label(SharedString::from(field_label))
                     .child(format!("{}: ", field.key))
@@ -559,7 +559,7 @@ fn render_diff_items(
                             .line_through()
                             .child(before_text),
                     )
-                    .child(format!(" {arrow} "))
+                    .child(Icon::new(arrow_icon).xsmall().text_color(theme.fg_3))
                     .child(div().min_w_0().text_color(theme.fg).child(after_text)),
             );
         }
@@ -582,7 +582,7 @@ fn locate_button(
     let aria = pane.t_args(cx, "agent.write.locateTrackAria", &[("name", name)]);
     let view = pane_entity.clone();
     MonoButton::new(format!("write-locate-{call_id}-{track_id}"), label)
-        .size(MonoButtonSize::Xs)
+        .size(ControlSize::Compact)
         .build(theme, cx)
         .icon(Icon::new(IconName::Crosshair))
         .disabled(!enabled)

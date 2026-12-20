@@ -109,6 +109,16 @@ impl StreamReducer {
             .map_or(0, rv_ai::estimate_text_tokens_cjk)
     }
 
+    pub(crate) fn resolve_approval(&mut self, call_id: &str, decision: ToolApprovalDecision) {
+        for part in &mut self.parts {
+            if let MessagePart::ToolApproval(approval) = part
+                && approval.request.call_id == call_id
+            {
+                approval.status = ToolApprovalStatus::Resolved(decision);
+            }
+        }
+    }
+
     pub(crate) fn keep_receipts_from(&mut self, message: &ChatMessage) {
         if let ChatMessage::Assistant { parts, .. } = message {
             for (source, destination) in parts.iter().zip(&mut self.parts) {

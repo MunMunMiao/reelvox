@@ -1,39 +1,15 @@
 //! Shared settings-page chrome and the adapter for interactive plugin views.
 
 use gpui_kit::assets::IconName;
-use gpui_kit::base::{LayoutDirection, LogicalStyledExt as _, TestSupportExt, TestTextExt};
-use gpui_kit::component::input::InputState;
-use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{Icon, Sizable};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, AnyView, App, ClickEvent, Context, Entity, FocusHandle, FontWeight, IntoElement,
-    ParentElement, Render, Role, SharedString, Styled, Subscription, Window, div, px,
+    AnyElement, AnyView, App, Context, Entity, FocusHandle, IntoElement, ParentElement, Render,
+    SharedString, Styled, Subscription, Window, div, px,
 };
-use rv_ui_kit::components::badges::{AlertBanner, AlertTone};
-use rv_ui_kit::components::empty_state::{EmptyDensity, EmptyState};
-use rv_ui_kit::components::{MonoButton, MonoButtonSize};
-use rv_ui_kit::components::{MonoSegmentedTab, MonoSegmentedTabs};
+use rv_components::badges::{AlertBanner, AlertTone};
+use rv_components::empty_state::{EmptyDensity, EmptyState};
+use rv_components::{ControlSize, InputState, MonoButton, MonoSegmentedTab, MonoSegmentedTabs};
 use rv_ui_kit::theme::MonoTheme;
-use rv_ui_kit::theme::metrics;
-
-/// Rows with a leading icon tile (28 px tile + 15 px above and below).
-const ICON_ROW_MIN_H: gpui_kit::Rems = gpui_kit::rems(58. / rv_core::REM_BASE_PX);
-
-/// Identity and copy for a master-list row.
-#[derive(Debug)]
-pub struct EntityRow {
-    /// Element id.
-    pub id: SharedString,
-    /// Primary line.
-    pub title: SharedString,
-    /// Secondary line.
-    pub subtitle: SharedString,
-    /// Whether this row is the current selection.
-    pub selected: bool,
-    /// Optional leading icon tile for skills and connectors.
-    pub icon: Option<IconName>,
-}
 
 pub fn segmented_tabs_control<T: Copy + PartialEq + 'static, const N: usize>(
     (id, label): (&'static str, String),
@@ -63,7 +39,7 @@ pub fn segmented_tabs_with_icons<T: Copy + PartialEq + 'static, const N: usize>(
         .position(|(_, _, value, _)| *value == selected);
     MonoSegmentedTabs::new(id, *theme)
         .accessibility_label(label)
-        .size(MonoButtonSize::Md)
+        .size(ControlSize::Default)
         .when_some(selected_index, |tabs, index| tabs.selected_index(index))
         .tabs(options.iter().map(|(id, label, _, icon)| {
             let tab = MonoSegmentedTab::new(label.clone()).id(*id);
@@ -74,114 +50,6 @@ pub fn segmented_tabs_with_icons<T: Copy + PartialEq + 'static, const N: usize>(
         }))
         .on_select(move |index, _, cx| select(options[index].2, cx))
         .into_any_element()
-}
-
-/// Master-list row: title, meta, badges, and a trailing control.
-pub fn settings_entity_row(
-    row: EntityRow,
-    theme: &MonoTheme,
-    cx: &App,
-    badges: impl IntoElement,
-    trailing: impl IntoElement,
-    on_select: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    let EntityRow {
-        id,
-        title,
-        subtitle,
-        selected,
-        icon,
-    } = row;
-    let select_id = format!("{id}-select");
-    let rtl = gpui_kit::base::LayoutDirection::global(cx).is_rtl();
-    div()
-        .id(id)
-        .w_full()
-        .flex_shrink_0()
-        .flex_row_dir(cx)
-        .items_center()
-        .gap_2()
-        .px_3()
-        .py(metrics::SPACE_10)
-        .bg(if selected {
-            theme.bg_sel
-        } else {
-            gpui_kit::transparent_black()
-        })
-        .border_b(px(1.))
-        .border_color(theme.border)
-        .aria_label(title.clone())
-        .when(!selected, |row| row.hover(|style| style.bg(theme.bg_hover)))
-        .when_some(icon, |row, icon| {
-            row.px_4().min_h(ICON_ROW_MIN_H).child(
-                div()
-                    .size(metrics::CONTROL_H_MD)
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(theme.bg_subtle)
-                    .rounded(metrics::RADIUS_SM)
-                    .child(
-                        Icon::new(icon)
-                            .size(metrics::ICON_SIZE_LG)
-                            .text_color(theme.fg_2),
-                    ),
-            )
-        })
-        .child(
-            MonoButton::bare(select_id)
-                .focus_ring()
-                .build_base(theme)
-                .accessibility_label(title.clone())
-                .flex_1()
-                .min_w(px(0.))
-                .overflow_hidden()
-                .rounded(metrics::RADIUS_SM)
-                .px_1()
-                .py_0p5()
-                .flex()
-                .flex_col()
-                .when(rtl, |this| this.items_end().text_right())
-                .when(!rtl, |this| this.items_start())
-                .gap_1()
-                .on_click(on_select)
-                .child(
-                    div()
-                        .w_full()
-                        .min_w(px(0.))
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .whitespace_nowrap()
-                        .text_size(metrics::FONT_SIZE_MD)
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.fg)
-                        .child(title.clone().test_text(title)),
-                )
-                .when(!subtitle.is_empty(), |this| {
-                    this.child(
-                        div()
-                            .w_full()
-                            .min_w(px(0.))
-                            .overflow_hidden()
-                            .text_size(metrics::FONT_SIZE_SM)
-                            .text_ellipsis()
-                            .whitespace_nowrap()
-                            .text_color(theme.fg_3)
-                            .child(subtitle),
-                    )
-                })
-                .child(
-                    div()
-                        .w_full()
-                        .min_w(px(0.))
-                        .overflow_hidden()
-                        .flex_row_dir(cx)
-                        .child(badges),
-                ),
-        )
-        .child(div().flex_shrink_0().child(trailing))
-        .test_support()
 }
 
 pub fn settings_empty_state(
@@ -209,29 +77,6 @@ pub fn settings_empty_state(
     }
 }
 
-pub fn settings_loading_row(
-    id: impl Into<SharedString>,
-    label: impl Into<SharedString>,
-    theme: &MonoTheme,
-    cx: &App,
-) -> AnyElement {
-    let label = label.into();
-    div()
-        .id(id.into())
-        .test_support()
-        .role(Role::Status)
-        .aria_label(label.clone())
-        .flex_row_dir(cx)
-        .items_center()
-        .gap_2()
-        .p_3()
-        .text_size(metrics::FONT_SIZE_SM)
-        .text_color(theme.fg_2)
-        .child(Spinner::new().xsmall())
-        .child(label.clone().test_text(label))
-        .into_any_element()
-}
-
 pub fn retry_banner(
     id: &'static str,
     title: String,
@@ -243,7 +88,7 @@ pub fn retry_banner(
 ) -> AlertBanner {
     AlertBanner::new(id, AlertTone::Err, title, body, *theme).action(
         MonoButton::new(format!("{id}-retry"), retry_label)
-            .size(MonoButtonSize::Xs)
+            .size(ControlSize::Compact)
             .build(theme, cx)
             .on_click(retry),
     )
@@ -253,52 +98,15 @@ pub fn entity_id_suffix(value: &str) -> String {
     url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
 }
 
-pub fn settings_list_intro(
-    id: &'static str,
-    description: String,
-    add_label: String,
-    theme: &MonoTheme,
-    cx: &App,
-    on_add: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    let rtl = LayoutDirection::global(cx).is_rtl();
-    div()
-        .w_full()
-        .min_w(px(0.))
-        .px_4()
-        .pt_4()
-        .pb_2()
-        .flex()
-        .flex_col()
-        .when(rtl, |this| this.items_end())
-        .when(!rtl, |this| this.items_start())
-        .gap_2()
-        .flex_shrink_0()
-        .child(
-            div()
-                .id(format!("{id}-description"))
-                .test_support()
-                .w_full()
-                .min_w(px(0.))
-                .text_start(cx)
-                .text_size(metrics::FONT_SIZE_SM)
-                .text_color(theme.fg_2)
-                .aria_label(description.clone())
-                .test_text(description.clone())
-                .child(description),
-        )
-        .child(
-            MonoButton::new(format!("{id}-primary-add"), add_label)
-                .build(theme, cx)
-                .flex_shrink_0()
-                .on_click(on_add),
-        )
-}
+pub type ExitDetailCallback = Box<dyn Fn(&mut Window, &mut App)>;
 
 /// Optional contributions from the active page to the dialog around it.
 #[derive(Default)]
 pub struct SettingsPageChrome {
+    /// 4th-level active item title (e.g. `"Anthropic 官方"`, `"chrome-devtools"`), projected into the dialog breadcrumb.
     pub breadcrumb: Option<String>,
+    /// Callback invoked when the user clicks the 3rd-level collection crumb to exit a 4th-level detail view.
+    pub on_exit_detail: Option<ExitDetailCallback>,
     pub actions: Option<AnyElement>,
     pub modal: Option<AnyElement>,
 }

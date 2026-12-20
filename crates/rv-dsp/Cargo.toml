@@ -1,0 +1,22 @@
+[package]
+name = "rv-dsp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+description = "Deterministic 64-bit f64 audio DSP, Sinc resampling, and dither quantization."
+
+[dependencies]
+rv-core.workspace = true
+realfft.workspace = true
+rubato.workspace = true
+rustfft.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+assert_no_alloc.workspace = true
+
+[lints]
+workspace = true

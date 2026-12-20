@@ -8,7 +8,9 @@
 
 #![forbid(unsafe_code)]
 
+pub mod column_presets_repo;
 pub mod connection;
+pub mod forensics_repo;
 pub mod identity;
 pub mod library_repo;
 mod library_stats;
@@ -20,6 +22,9 @@ pub mod settings;
 pub mod shared_rows;
 pub mod worklist_order;
 
+pub use column_presets_repo::{
+    ColumnPresetsService, DEFAULT_COLUMN_PRESET_NAME, ensure_default_column_preset,
+};
 pub use connection::{
     LibraryDatabase, LibraryDatabaseHandle, READER_POOL_CAPACITY, ReaderPoolStats,
     STATEMENT_CACHE_CAPACITY, WriterGuard, sqlite_version, validate_database_path,

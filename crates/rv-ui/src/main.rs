@@ -40,7 +40,7 @@ fn main() {
         rv_ui::app::focus_main_window(cx);
     });
     desktop.run(move |cx| {
-        gpui_kit::init(cx);
+        rv_components::init(cx);
         rv_ui::init_devtools(cx);
         let app = Arc::clone(&app);
         let system_dark = matches!(
@@ -67,7 +67,7 @@ fn main() {
                 cx,
             );
             rv_ui::menu::sync_app_menus(workbench, cx);
-            workbench.settings().startup.restore_workspace
+            workbench.has_persisted_workspace()
         });
         let _main = GpuiShellRuntime::open_main(state.clone(), restore, cx);
         rv_ui::app::focus_main_window(cx);

@@ -1,4 +1,4 @@
-//! Background operations and guarded UI completion.
+//! Background RPC operations for the 4-level MCP settings page (zero JSON import).
 
 use super::*;
 use crate::settings::blocking_rpc;
@@ -55,6 +55,32 @@ pub fn reload(view: &mut McpPage, cx: &mut Context<McpPage>) {
     );
 }
 
+pub(in crate::settings) fn validate_add_url(view: &mut McpPage, cx: &mut Context<McpPage>) {
+    let locale = view.host.services().locale(cx);
+    let url = input_text(&view.mcp.add_url, cx);
+    view.mcp.field_errors[1] = validate_mcp_url_input(&url, view.mcp.allow_insecure, |key| {
+        rv_i18n::t(locale, key).to_owned()
+    });
+}
+
+fn validate_server_form(
+    view: &mut McpPage,
+    name: &str,
+    url: &str,
+    cx: &mut Context<McpPage>,
+) -> bool {
+    let locale = view.host.services().locale(cx);
+    let text = |key: &str| rv_i18n::t(locale, key).to_owned();
+    view.mcp.card_error = None;
+    view.mcp.field_errors[0] = name.is_empty().then(|| text("mcp.form.name.required"));
+    view.mcp.field_errors[1] = validate_mcp_url_input(url, view.mcp.allow_insecure, text);
+    if view.mcp.field_errors.iter().any(Option::is_some) {
+        cx.notify();
+        return false;
+    }
+    true
+}
+
 fn run_mcp_blocking<T: Send + 'static>(
     view: &mut McpPage,
     work: impl FnOnce() -> Result<T, RpcErrorPayload> + Send + 'static,
@@ -94,35 +120,45 @@ pub(in crate::settings) fn update_server(
     );
 }
 
-pub(super) fn set_tool_enabled(
+pub(in crate::settings) fn set_tool_policy(
     view: &mut McpPage,
-    id: i64,
-    tool: &str,
-    enabled: bool,
+    server_id: i64,
+    tool_name: String,
+    policy: McpToolPolicy,
     cx: &mut Context<McpPage>,
 ) {
-    if view.mcp.selected != Some(id) || !view.mcp.tools_editable(id, cx) || view.mcp.busy(id, cx) {
+    if view.mcp.busy(server_id, cx) {
         return;
     }
     let app = view.host.services().app(cx);
-    let tool = tool.to_owned();
     run_mcp_blocking(
         view,
-        move || {
-            let Some(server) = app.mcp_list()?.into_iter().find(|server| server.id == id) else {
-                return Err(RpcErrorPayload::new(
-                    rv_core::RpcErrorCode::NotFound,
-                    "MCP server not found",
-                    None,
-                ));
-            };
-            let mut policy = server.tool_policy;
-            policy.insert(tool, enabled);
-            app.mcp_update(UpdateMcpServerInput {
-                tool_policy: Some(policy),
-                ..empty_update(id)
-            })
+        move || app.set_mcp_tool_policy_blocking(server_id, &tool_name, policy),
+        |view, error, cx| {
+            if error.code == rv_core::RpcErrorCode::NotFound {
+                view.host.t("mcp.error.not-found", cx)
+            } else {
+                error.to_string()
+            }
         },
+        cx,
+    );
+}
+
+pub(in crate::settings) fn set_group_policy(
+    view: &mut McpPage,
+    server_id: i64,
+    is_read_only: bool,
+    policy: McpToolPolicy,
+    cx: &mut Context<McpPage>,
+) {
+    if view.mcp.busy(server_id, cx) {
+        return;
+    }
+    let app = view.host.services().app(cx);
+    run_mcp_blocking(
+        view,
+        move || app.set_mcp_group_policy_blocking(server_id, is_read_only, policy),
         |view, error, cx| {
             if error.code == rv_core::RpcErrorCode::NotFound {
                 view.host.t("mcp.error.not-found", cx)
@@ -139,24 +175,69 @@ fn build_secret_input(
     token: String,
     client_secret: String,
     headers: &[(String, String)],
+    proxy_password: Option<String>,
 ) -> Option<McpSecretInput> {
+    let mut secret = McpSecretInput {
+        token: None,
+        headers: None,
+        client_secret: None,
+        proxy_password: proxy_password.filter(|p| !p.is_empty()),
+    };
     match auth {
-        McpAuthKind::Token if !token.is_empty() => Some(McpSecretInput {
-            token: Some(token),
-            headers: None,
-            client_secret: None,
-        }),
-        McpAuthKind::Headers if !headers.is_empty() => Some(McpSecretInput {
-            token: None,
-            headers: Some(headers.iter().cloned().collect::<BTreeMap<_, _>>()),
-            client_secret: None,
-        }),
-        McpAuthKind::Oauth if !client_secret.is_empty() => Some(McpSecretInput {
-            token: None,
-            headers: None,
-            client_secret: Some(client_secret),
-        }),
-        _ => None,
+        McpAuthKind::Token if !token.is_empty() => secret.token = Some(token),
+        McpAuthKind::Headers if !headers.is_empty() => {
+            secret.headers = Some(headers.iter().cloned().collect::<BTreeMap<_, _>>());
+        }
+        McpAuthKind::Oauth if !client_secret.is_empty() => {
+            secret.client_secret = Some(client_secret);
+        }
+        _ => {}
+    }
+    if secret.token.is_some()
+        || secret.headers.is_some()
+        || secret.client_secret.is_some()
+        || secret.proxy_password.is_some()
+    {
+        Some(secret)
+    } else {
+        None
+    }
+}
+
+fn build_proxy_setting(view: &McpPage, cx: &App) -> Result<McpProxySetting, String> {
+    match view.mcp.proxy_mode {
+        McpProxyMode::FollowGlobal => Ok(McpProxySetting::FollowGlobal),
+        McpProxyMode::Direct => Ok(McpProxySetting::Direct),
+        McpProxyMode::System => Ok(McpProxySetting::System),
+        McpProxyMode::Custom => {
+            let host = input_text(&view.mcp.proxy_host, cx).trim().to_owned();
+            let port_str = input_text(&view.mcp.proxy_port, cx).trim().to_owned();
+            let port = port_str
+                .parse::<u16>()
+                .ok()
+                .filter(|&p| p > 0)
+                .ok_or_else(|| view.host.t("mcp.form.url.invalid", cx))?;
+            if host.is_empty() {
+                return Err(view.host.t("mcp.form.url.invalid", cx));
+            }
+            let username = input_text(&view.mcp.proxy_username, cx).trim().to_owned();
+            let typed_password = !input_text(&view.mcp.proxy_password, cx).trim().is_empty();
+            let bypass_list = input_text(&view.mcp.proxy_bypass, cx).trim().to_owned();
+            Ok(McpProxySetting::Custom(CustomProxyConfig {
+                protocol: view.mcp.proxy_protocol,
+                host,
+                port,
+                auth_enabled: view.mcp.proxy_auth_enabled,
+                username: if view.mcp.proxy_auth_enabled {
+                    username
+                } else {
+                    String::new()
+                },
+                has_password: view.mcp.proxy_auth_enabled
+                    && (typed_password || view.mcp.proxy_has_saved_password),
+                bypass_list,
+            }))
+        }
     }
 }
 
@@ -166,7 +247,7 @@ pub(in crate::settings) fn save_server(
     window: &mut Window,
     cx: &mut Context<McpPage>,
 ) {
-    if !view.mcp.adding || view.mcp.importing || view.mcp.saving {
+    if !view.mcp.adding || view.mcp.saving {
         return;
     }
     let name = input_text(&view.mcp.add_name, cx).trim().to_owned();
@@ -185,7 +266,7 @@ pub(in crate::settings) fn save_server(
         return;
     }
     let token = input_text(&view.mcp.add_token, cx).trim().to_owned();
-    let secret = build_secret_input(view.mcp.auth, token, client_secret, &view.mcp.headers);
+    let secret = build_secret_input(view.mcp.auth, token, client_secret, &view.mcp.headers, None);
     let input = CreateMcpServerInput {
         name,
         url: url.trim().to_owned(),
@@ -194,6 +275,7 @@ pub(in crate::settings) fn save_server(
         auth_kind: Some(view.mcp.auth),
         client_id: (!client_id.is_empty()).then_some(client_id),
         allow_insecure_http: Some(view.mcp.allow_insecure),
+        proxy_override: Some(McpProxySetting::FollowGlobal),
         secret,
     };
     let app = view.host.services().app(cx);
@@ -217,14 +299,22 @@ pub(in crate::settings) fn save_server(
             }
             match result {
                 Ok(created) => {
-                    set_input_text(&view.mcp.add_token, "", window, cx);
-                    set_input_text(&view.mcp.client_secret, "", window, cx);
+                    clear_masked_inputs(
+                        [
+                            &view.mcp.add_token,
+                            &view.mcp.client_secret,
+                            &view.mcp.header_value,
+                        ],
+                        window,
+                        cx,
+                    );
                     set_input_text(&view.mcp.header_name, "", window, cx);
-                    clear_masked_input(&view.mcp.header_value, window, cx);
                     view.mcp.headers.clear();
                     view.mcp.adding = false;
                     view.mcp.card_error = None;
+                    view.mcp.detail_tab = McpDetailTab::Connection;
                     view.mcp.selected = Some(created.id);
+                    seed_connection_fields(&mut view.mcp, &created, window, cx);
                     reload(view, cx);
                     let message = state.t("mcp.saved", cx);
                     state.services().bump_ai_catalog(cx);
@@ -238,18 +328,14 @@ pub(in crate::settings) fn save_server(
     cx.notify();
 }
 
-pub(in crate::settings) fn save_edit(
+pub(in crate::settings) fn save_connection(
     view: &mut McpPage,
     state: &PluginHost,
     id: i64,
     window: &mut Window,
     cx: &mut Context<McpPage>,
 ) {
-    if !view.mcp.editing
-        || view.mcp.selected != Some(id)
-        || view.mcp.busy(id, cx)
-        || view.mcp.importing
-    {
+    if view.mcp.selected != Some(id) || view.mcp.busy(id, cx) {
         return;
     }
     let locale = state.services().locale(cx);
@@ -262,6 +348,14 @@ pub(in crate::settings) fn save_edit(
     if view.mcp.auth == McpAuthKind::Headers && !flush_header(view, window, cx) {
         return;
     }
+    let proxy_setting = match build_proxy_setting(view, cx) {
+        Ok(proxy) => proxy,
+        Err(err) => {
+            view.mcp.card_error = Some(err);
+            cx.notify();
+            return;
+        }
+    };
     let client_id = input_text(&view.mcp.edit_client_id, cx).trim().to_owned();
     let token = input_text(&view.mcp.edit_token, cx).trim().to_owned();
     let client_secret = input_text(&view.mcp.edit_client_secret, cx)
@@ -272,6 +366,13 @@ pub(in crate::settings) fn save_edit(
         cx.notify();
         return;
     }
+    let proxy_password =
+        if view.mcp.proxy_mode == McpProxyMode::Custom && view.mcp.proxy_auth_enabled {
+            let pw = input_text(&view.mcp.proxy_password, cx).trim().to_owned();
+            (!pw.is_empty()).then_some(pw)
+        } else {
+            None
+        };
     let input = UpdateMcpServerInput {
         id,
         name: Some(name),
@@ -281,8 +382,15 @@ pub(in crate::settings) fn save_edit(
         auth_kind: Some(view.mcp.auth),
         client_id: Some((!client_id.is_empty()).then_some(client_id)),
         allow_insecure_http: Some(view.mcp.allow_insecure),
+        proxy_override: Some(proxy_setting),
     };
-    let payload = build_secret_input(view.mcp.auth, token, client_secret, &view.mcp.headers);
+    let payload = build_secret_input(
+        view.mcp.auth,
+        token,
+        client_secret,
+        &view.mcp.headers,
+        proxy_password,
+    );
     let saved_secret = payload.is_some();
     let app = state.services().app(cx);
     let generation = view.mcp.generation;
@@ -305,19 +413,21 @@ pub(in crate::settings) fn save_edit(
             }
             match result {
                 Ok(Some(Err(error))) => {
-                    view.mcp.card_error = Some(format!("{} {error}", text("mcp.form.secretError")))
+                    view.mcp.card_error = Some(format!("{} {error}", text("mcp.form.secretError")));
                 }
                 Ok(_) => {
                     set_input_text(&view.mcp.header_name, "", window, cx);
-                    for input in [
-                        &view.mcp.edit_token,
-                        &view.mcp.edit_client_secret,
-                        &view.mcp.header_value,
-                    ] {
-                        clear_masked_input(input, window, cx);
-                    }
+                    clear_masked_inputs(
+                        [
+                            &view.mcp.edit_token,
+                            &view.mcp.edit_client_secret,
+                            &view.mcp.header_value,
+                            &view.mcp.proxy_password,
+                        ],
+                        window,
+                        cx,
+                    );
                     view.mcp.headers.clear();
-                    view.mcp.editing = false;
                     view.mcp.card_error = None;
                     let message = view.host.t(
                         if saved_secret {
@@ -372,7 +482,6 @@ pub(in crate::settings) fn delete_server(
                 Ok(_) => {
                     if view.mcp.selected == Some(id) {
                         view.mcp.selected = None;
-                        view.mcp.editing = false;
                         view.mcp.reset_view();
                     }
                     reload(view, cx);
@@ -384,117 +493,6 @@ pub(in crate::settings) fn delete_server(
                 }
                 Err(error) if current => view.mcp.card_error = Some(error.to_string()),
                 Err(_) => {}
-            }
-            cx.notify();
-        },
-    );
-    cx.notify();
-}
-
-pub(in crate::settings) fn submit_import(
-    view: &mut McpPage,
-    state: &PluginHost,
-    window: &mut Window,
-    cx: &mut Context<McpPage>,
-) {
-    let locale = state.services().locale(cx);
-    if view.mcp.saving {
-        return;
-    }
-    let (document, servers) = match parsed_import(view, cx) {
-        Ok(servers) => servers,
-        Err(error) => {
-            view.mcp.import_error = Some(error);
-            cx.notify();
-            return;
-        }
-    };
-    let app = state.services().app(cx);
-    let state = state.clone();
-    let generation = view.mcp.generation;
-    view.mcp.saving = true;
-    crate::settings::blocking_rpc_in(
-        &view.host,
-        window,
-        cx,
-        move || {
-            let mut failures = Vec::new();
-            let mut failed_rows = Vec::new();
-            let mut created = 0usize;
-            for server in servers {
-                let name = server.name.clone();
-                let result = app.mcp_create(server);
-                failed_rows.push(result.is_err());
-                match result {
-                    Ok(_) => created += 1,
-                    Err(error) => failures.push(format!("{name}: {error}")),
-                }
-            }
-            Ok((document, failures, failed_rows, created))
-        },
-        move |view, result, window, cx| {
-            view.mcp.saving = false;
-            let (mut document, failures, failed_rows, created) = match result {
-                Ok(result) => result,
-                Err(error) => {
-                    view.mcp.import_error = Some(error.to_string());
-                    cx.notify();
-                    return;
-                }
-            };
-            if view.mcp.generation != generation || !view.mcp.importing {
-                if created > 0 {
-                    view.host.services().bump_ai_catalog(cx);
-                }
-                reload(view, cx);
-                cx.notify();
-                return;
-            }
-            reload(view, cx);
-            let mut message = imported_servers(locale, created);
-            if !failures.is_empty() {
-                message.push('\n');
-                message.push_str(&failures.join("\n"));
-            }
-            if created > 0 {
-                state.services().bump_ai_catalog(cx);
-            }
-            state.services().push_toast(
-                message,
-                if failures.is_empty() {
-                    ToastTone::Ok
-                } else {
-                    ToastTone::Warn
-                },
-                cx,
-            );
-            if failures.is_empty() {
-                close_import(view, window, cx);
-            } else {
-                if created > 0 {
-                    let mut failed = failed_rows.into_iter();
-                    if let Some(items) = document.as_array_mut() {
-                        items.retain(|_| failed.next() == Some(true));
-                    } else {
-                        let key = if document.get("mcpServers").is_some() {
-                            "mcpServers"
-                        } else {
-                            "mcp_servers"
-                        };
-                        if let Some(items) = document
-                            .get_mut(key)
-                            .and_then(serde_json::Value::as_object_mut)
-                        {
-                            items.retain(|_, _| failed.next() == Some(true));
-                        }
-                    }
-                    let retry =
-                        serde_json::to_string_pretty(&document).expect("JSON import document");
-                    view.mcp
-                        .import_text
-                        .update(cx, |input, cx| input.set_value(retry, window, cx));
-                }
-                view.mcp.import_error = Some(failures.join("\n"));
             }
             cx.notify();
         },
@@ -533,19 +531,16 @@ pub(in crate::settings) fn run_connect(
             if result.is_ok() {
                 view.host.services().bump_ai_catalog(cx);
             }
-            {
-                if view.mcp.matches(id, generation) {
-                    view.mcp.card_error = result.err().map(|error| error.to_string());
-                }
-                reload(view, cx);
+            if view.mcp.matches(id, generation) {
+                view.mcp.card_error = result.err().map(|error| error.to_string());
             }
+            reload(view, cx);
             cx.notify();
         },
     );
     cx.notify();
 }
 
-/// The chat plugin holds the active OAuth request so any MCP settings session can cancel it.
 pub(in crate::settings) fn start_oauth(view: &mut McpPage, id: i64, cx: &mut Context<McpPage>) {
     if view.mcp.busy(id, cx) || view.mcp.selected != Some(id) {
         return;
@@ -578,7 +573,6 @@ pub(in crate::settings) fn start_oauth(view: &mut McpPage, id: i64, cx: &mut Con
             tokio::select! {
                 result = &mut flow => result,
                 Ok(()) = cancelled => {
-                    // The service registers its cancellation handle after disconnecting.
                     loop {
                         app.mcp_oauth_cancel(&params);
                         tokio::select! {

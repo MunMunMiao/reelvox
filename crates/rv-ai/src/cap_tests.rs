@@ -4,8 +4,9 @@ use std::sync::Arc;
 
 use rig::tool::{DynamicTool, ToolOutput};
 use rv_core::{
-    ApplyEditsResult, CreateMcpServerInput, FileFailure, FileFailureCode, McpAuthKind,
-    McpConnectionState, ProviderKind, ScanReport, TrackEditPlan, TranscodeStartParams,
+    ApplyEditsResult, CreateMcpServerInput, DspPreset, DspWorkspaceSettings, FileFailure,
+    FileFailureCode, ForensicsVerdict, McpAuthKind, McpConnectionState, ProviderKind,
+    SaveUserSkillInput, ScanReport, TrackEditPlan, TrackForensicsReport, TranscodeStartParams,
     TranscodeTracksResult, UndoBatchResult,
 };
 use rv_db::LibraryDatabase;
@@ -113,6 +114,81 @@ impl LibraryToolMediaOps for HugeMedia {
                 skipped: 0,
                 outcomes: Vec::new(),
             })
+        })
+    }
+
+    fn analyze_audio_forensics<'a>(
+        &'a self,
+        track_ids: &'a [i64],
+        _force_reanalyze: bool,
+    ) -> BoxFuture<'a, Result<Vec<TrackForensicsReport>, String>> {
+        Box::pin(async move {
+            if track_ids == [999_999] {
+                return Err("体检失败 ".repeat(MAX_TOOL_ERROR_CHARS));
+            }
+            Ok(track_ids
+                .iter()
+                .map(|&track_id| TrackForensicsReport {
+                    track_id,
+                    file_size: 4096,
+                    file_mtime: 100,
+                    verdict: ForensicsVerdict::VerifiedLossless,
+                    confidence_percent: 98,
+                    reasons: Vec::new(),
+                    sample_rate: 96_000,
+                    channels: 2,
+                    container_bit_depth: Some(24),
+                    effective_bit_depth: Some(24),
+                    zero_lsb_count: 0,
+                    bit_activity_permille: [400; 32],
+                    hdcd_packets_detected: 0,
+                    effective_bandwidth_hz: 40_000,
+                    rolloff_slope_db_per_khz: -3.0,
+                    mdct_hole_ratio_permille: 0,
+                    ultrasonic_coherence: Some(0.85),
+                    spectrum_curve_db: vec![-20.0; 64],
+                    official_dr: Some(12),
+                    integrated_lufs: Some(-14.0),
+                    loudness_range_lu: Some(6.0),
+                    sample_peak_dbfs: -0.5,
+                    true_peak_dbtp: -0.2,
+                    clipped_samples: 0,
+                    intersample_overs: 0,
+                    expected_md5: Some("00".repeat(16)),
+                    actual_md5: Some("00".repeat(16)),
+                    md5_valid: Some(true),
+                    decode_error: None,
+                    analyzed_at: "2026-12-13T00:00:00.000Z".to_owned(),
+                })
+                .collect())
+        })
+    }
+
+    fn compare_track_masterings<'a>(
+        &'a self,
+        track_ids: &'a [i64],
+    ) -> BoxFuture<'a, Result<Vec<TrackForensicsReport>, String>> {
+        self.analyze_audio_forensics(track_ids, false)
+    }
+
+    fn get_dsp_chain<'a>(&'a self) -> BoxFuture<'a, Result<DspWorkspaceSettings, String>> {
+        Box::pin(async move { Ok(DspWorkspaceSettings::default()) })
+    }
+
+    fn apply_dsp_preset<'a>(
+        &'a self,
+        preset: DspPreset,
+        enable_dsp: bool,
+    ) -> BoxFuture<'a, Result<DspWorkspaceSettings, String>> {
+        Box::pin(async move {
+            let mut ws = DspWorkspaceSettings {
+                enabled: enable_dsp,
+                nodes: preset.nodes.clone(),
+                selected_preset_id: Some(preset.id.clone()),
+                presets: vec![preset],
+            };
+            let _ = &mut ws;
+            Ok(ws)
         })
     }
 }
@@ -275,6 +351,7 @@ async fn mcp_text_structured_content_and_errors_are_capped() {
             enabled: Some(true),
             tool_policy: None,
             auth_kind: Some(McpAuthKind::None),
+            proxy_override: None,
             client_id: None,
             allow_insecure_http: Some(true),
             secret: None,
@@ -317,23 +394,27 @@ async fn mcp_text_structured_content_and_errors_are_capped() {
 
 #[tokio::test]
 async fn skill_resource_reads_are_bounded_and_marked() {
-    let dir = tempfile::tempdir().unwrap();
     let (db, _) = open_db();
-    let source = dir.path().join("fixture");
-    std::fs::create_dir_all(source.join("references")).unwrap();
-    std::fs::write(
-        source.join("SKILL.md"),
-        "---\nname: big-reference\ndescription: Has a large reference.\n---\nRead the reference.\n",
-    )
-    .unwrap();
+    let skills = SkillsService::new_sqlite(db.clone());
+    skills
+        .create_user_skill(SaveUserSkillInput {
+            original_name: None,
+            name: "big-reference".to_owned(),
+            display_name: None,
+            description: "Has a large reference.".to_owned(),
+            allowed_tools: Vec::new(),
+            markdown_body: "Read the reference.\n".to_owned(),
+            enabled: true,
+        })
+        .unwrap();
     // Four times the cap, in three-byte chars: the read itself stops early.
-    std::fs::write(
-        source.join("references/huge.md"),
-        "参".repeat(MAX_TOOL_OUTPUT_CHARS * 4),
-    )
-    .unwrap();
-    let skills = SkillsService::new(db.clone(), dir.path());
-    skills.install(source.to_str().unwrap(), false).unwrap();
+    skills
+        .set_user_skill_resource(
+            "big-reference",
+            "references/huge.md",
+            "参".repeat(MAX_TOOL_OUTPUT_CHARS * 4).as_bytes(),
+        )
+        .unwrap();
     let selected = ["big-reference".to_owned()];
     let integration = skills
         .agent_integration(Some(&selected), ProviderKind::Openai)
@@ -351,4 +432,38 @@ async fn skill_resource_reads_are_bounded_and_marked() {
         .collect::<String>();
     assert!(rendered.contains('参'));
     assert!(rendered.contains(MARKER));
+}
+
+#[tokio::test]
+async fn analyze_audio_forensics_caps_500_track_output_and_errors() {
+    let (db, _) = open_db();
+    let tools = library_tools(&db);
+    let ids: Vec<i64> = (1..=500).collect();
+    let output = tool(&tools, "analyze_audio_forensics")
+        .run(json!({"trackIds": ids}))
+        .await
+        .unwrap();
+    assert!(
+        output_chars(&output) <= MAX_TOOL_OUTPUT_CHARS + 128,
+        "{} chars",
+        output_chars(&output)
+    );
+    let result = output.as_json().unwrap();
+    assert_eq!(result["total"], 500);
+    assert_eq!(result["truncated"], true);
+    let returned = result["returned"].as_u64().unwrap() as usize;
+    assert!(returned > 0 && returned < 500, "returned={returned}");
+    assert_eq!(result["rows"].as_array().unwrap().len(), returned);
+    assert_eq!(
+        result["omittedIds"].as_array().unwrap().len(),
+        500 - returned
+    );
+
+    let err = tool(&tools, "analyze_audio_forensics")
+        .run(json!({"trackIds": [999_999]}))
+        .await
+        .unwrap_err();
+    let feedback = err.model_feedback().expect("text feedback");
+    assert!(feedback.contains(MARKER), "{feedback}");
+    assert!(feedback.chars().count() <= MAX_TOOL_ERROR_CHARS + 64);
 }

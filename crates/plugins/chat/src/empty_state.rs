@@ -1,22 +1,20 @@
-//! Provider gate and the monochrome empty hero.
+//! Provider gate and clean welcome hero with quick-prompt skill chips.
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{LogicalStyledExt, TestSupportExt, TestTextExt};
-use gpui_kit::component::Icon;
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, FontWeight, IntoElement, Rems, Role, SharedString, div, rems};
 use rv_ui_kit::theme::metrics;
 
 use super::ChatView;
 use super::composer::render_composer;
-use rv_ui_kit::components::{
-    EmptyDensity, EmptyState, MonoButton, MonoButtonVariant, disclosure_chevron,
+use rv_components::{
+    EmptyDensity, EmptyState, Icon, InteractiveSurface, MonoButton, MonoButtonVariant, SurfaceCard,
+    disclosure_chevron,
 };
 
 /// Sparkles glyph beside the empty-state title.
-const HERO_ICON_SIZE: Rems = rems(26. / rv_core::REM_BASE_PX);
-/// Starter prompt cards keep one height whether their copy wraps or not.
-const STARTER_CARD_MIN_H: Rems = rems(46. / rv_core::REM_BASE_PX);
+const HERO_ICON_SIZE: Rems = rems(24. / rv_core::REM_BASE_PX);
 
 pub(crate) fn render_provider_missing(pane: &ChatView, cx: &mut Context<ChatView>) -> AnyElement {
     let theme = pane.theme(cx);
@@ -29,7 +27,7 @@ pub(crate) fn render_provider_missing(pane: &ChatView, cx: &mut Context<ChatView
         .min_h_0()
         .max_w(super::TRANSCRIPT_MAX_W)
         .mx_auto()
-        .p_4()
+        .p(metrics::SPACE_16)
         .child(
             EmptyState::new(
                 "chat-provider-missing",
@@ -58,7 +56,6 @@ pub(crate) fn render_empty_hero(
 ) -> AnyElement {
     let theme = pane.theme(cx);
     let title = pane.t(cx, "agent.empty.titleGlobal");
-    let body = pane.t(cx, "agent.empty.bodyGlobal");
     let starters: Vec<_> = pane
         .effective_skills()
         .filter(|skill| !pane.chat.attached_skills.contains(&skill.name))
@@ -84,8 +81,8 @@ pub(crate) fn render_empty_hero(
                 .flex()
                 .flex_col()
                 .items_center()
-                .px_3()
-                .py_4()
+                .px(metrics::SPACE_12)
+                .py(metrics::SPACE_16)
                 .child(
                     div()
                         .max_w(super::TRANSCRIPT_MAX_W)
@@ -94,39 +91,25 @@ pub(crate) fn render_empty_hero(
                         .flex_shrink_0()
                         .flex()
                         .flex_col()
-                        .gap_4()
+                        .gap(metrics::SPACE_16)
                         .child(
                             div()
-                                .flex()
-                                .flex_col()
+                                .flex_row_dir(cx)
                                 .items_center()
-                                .gap_2()
+                                .justify_center()
+                                .gap(metrics::SPACE_10)
                                 .child(
-                                    div()
-                                        .flex_row_dir(cx)
-                                        .items_center()
-                                        .gap(metrics::SPACE_10)
-                                        .child(
-                                            Icon::new(IconName::Sparkles)
-                                                .size(HERO_ICON_SIZE)
-                                                .text_color(theme.accent),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(metrics::FONT_SIZE_3XL)
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(theme.fg)
-                                                .text_center()
-                                                .child(title.clone().test_text(title)),
-                                        ),
+                                    Icon::new(IconName::Sparkles)
+                                        .size(HERO_ICON_SIZE)
+                                        .text_color(theme.accent),
                                 )
                                 .child(
                                     div()
-                                        .text_size(metrics::FONT_SIZE_SM)
-                                        .line_height(metrics::LINE_HEIGHT_SM)
-                                        .text_color(theme.fg_2)
+                                        .text_size(metrics::FONT_SIZE_2XL)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.fg)
                                         .text_center()
-                                        .child(body.clone().test_text(body)),
+                                        .child(title.clone().test_text(title)),
                                 ),
                         )
                         .child(render_composer(pane, window, cx))
@@ -138,18 +121,9 @@ pub(crate) fn render_empty_hero(
                                     .role(Role::Group)
                                     .aria_label(pane.t(cx, "agent.composer.slashLabel"))
                                     .w_full()
-                                    .mt_1()
                                     .flex()
                                     .flex_col()
-                                    .gap(metrics::SPACE_2)
-                                    .child(
-                                        div()
-                                            .px(metrics::SPACE_12)
-                                            .pb(metrics::SPACE_4)
-                                            .text_size(metrics::FONT_SIZE_SM)
-                                            .text_color(theme.fg_3)
-                                            .child(pane.t(cx, "agent.composer.slashLabel")),
-                                    )
+                                    .gap(metrics::SPACE_6)
                                     .children(starters.into_iter().map(|skill| {
                                         let label = pane.t_args(
                                             cx,
@@ -157,25 +131,17 @@ pub(crate) fn render_empty_hero(
                                             &[("name", &skill.name)],
                                         );
                                         let skill_name = skill.name.clone();
-                                        MonoButton::bare(format!(
-                                            "chat-starter-skill-{}",
-                                            super::skill_key(&skill)
-                                        ))
-                                        .variant(MonoButtonVariant::Subtle)
-                                        .build_base(&theme)
+                                        InteractiveSurface::new(
+                                            format!(
+                                                "chat-starter-skill-{}",
+                                                super::skill_key(&skill)
+                                            ),
+                                            theme,
+                                        )
                                         .disabled(pane.busy_action)
                                         .w_full()
                                         .min_w_0()
-                                        .min_h(STARTER_CARD_MIN_H)
-                                        .px(metrics::SPACE_12)
-                                        .py(metrics::SPACE_8)
                                         .rounded(metrics::RADIUS_MD)
-                                        .bg(gpui_kit::transparent_black())
-                                        .hover(move |style| style.bg(theme.bg_hover))
-                                        .flex_row_dir(cx)
-                                        .items_center()
-                                        .justify_start()
-                                        .gap(metrics::SPACE_10)
                                         .accessibility_label(label)
                                         .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
                                             cx.stop_propagation()
@@ -187,49 +153,66 @@ pub(crate) fn render_empty_hero(
                                                 .update(cx, |input, cx| input.focus(window, cx));
                                         }))
                                         .child(
-                                            Icon::new(IconName::Sparkles)
-                                                .size(metrics::ICON_SIZE_LG)
-                                                .text_color(theme.fg_3),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .flex()
-                                                .flex_col()
-                                                .gap(metrics::SPACE_2)
-                                                .text_start(cx)
+                                            SurfaceCard::subtle(theme)
+                                                .w_full()
+                                                .px(metrics::SPACE_12)
+                                                .py(metrics::SPACE_8)
+                                                .flex_row_dir(cx)
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(metrics::SPACE_8)
                                                 .child(
                                                     div()
-                                                        .text_size(metrics::FONT_SIZE_MD)
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(theme.fg)
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .flex_row_dir(cx)
+                                                        .items_center()
+                                                        .gap(metrics::SPACE_8)
                                                         .child(
-                                                            skill
-                                                                .name
-                                                                .clone()
-                                                                .test_text(skill.name),
-                                                        ),
+                                                            Icon::new(IconName::Sparkles)
+                                                                .small()
+                                                                .text_color(theme.accent),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex_shrink_0()
+                                                                .text_size(metrics::FONT_SIZE_SM)
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(theme.fg)
+                                                                .child(
+                                                                    skill
+                                                                        .name
+                                                                        .clone()
+                                                                        .test_text(skill.name),
+                                                                ),
+                                                        )
+                                                        .when(!skill.description.is_empty(), |row| {
+                                                            row.child(
+                                                                div()
+                                                                    .flex_1()
+                                                                    .min_w_0()
+                                                                    .overflow_hidden()
+                                                                    .whitespace_nowrap()
+                                                                    .text_ellipsis()
+                                                                    .text_size(metrics::FONT_SIZE_XS)
+                                                                    .text_color(theme.fg_3)
+                                                                    .text_start(cx)
+                                                                    .child(
+                                                                        skill
+                                                                            .description
+                                                                            .clone()
+                                                                            .test_text(
+                                                                                skill.description,
+                                                                            ),
+                                                                    ),
+                                                            )
+                                                        }),
                                                 )
-                                                .when(!skill.description.is_empty(), |this| {
-                                                    this.child(
-                                                        div()
-                                                            .text_size(metrics::FONT_SIZE_SM)
-                                                            .line_height(metrics::LINE_HEIGHT_SM)
-                                                            .text_color(theme.fg_3)
-                                                            .child(
-                                                                skill
-                                                                    .description
-                                                                    .clone()
-                                                                    .test_text(skill.description),
-                                                            ),
-                                                    )
-                                                }),
-                                        )
-                                        .child(
-                                            Icon::new(disclosure_chevron(false, cx))
-                                                .size(metrics::ICON_SIZE_SM)
-                                                .text_color(theme.fg_3),
+                                                .child(
+                                                    Icon::new(disclosure_chevron(false, cx))
+                                                        .xsmall()
+                                                        .text_color(theme.fg_3),
+                                                ),
                                         )
                                     })),
                             )

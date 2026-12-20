@@ -1,5 +1,5 @@
-//! The playback PCM cache: decoded FFmpeg output kept in memory under a byte budget shared with
-//! the cache directory.
+//! The playback PCM cache: decoded sidecar `SampleBuffer` chunks kept in memory under a byte
+//! budget shared with the cache directory, independent of output device rate or DSP.
 
 use std::collections::{HashSet, VecDeque};
 use std::fs;
@@ -8,11 +8,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::SystemTime;
 
-use rv_core::CacheStatus;
+use rv_codec::{DecodeCancelToken, SampleBuffer};
+use rv_core::{AudioStreamSpec, CacheStatus, DecoderBackendId};
 
 use super::{AudioCacheError, cache_directory_exists};
-use crate::decoder::{DecodeCancelToken, DecodeOptions};
-use crate::dsp::EqBand;
 
 #[derive(Debug, Clone)]
 pub struct PlaybackCache {
@@ -61,25 +60,62 @@ impl PlaybackCache {
         });
     }
 
+    /// Looks up an already-completed cache entry without starting a fill.
+    pub(crate) fn lookup_hit(
+        &self,
+        track_id: Option<i64>,
+        path: &Path,
+        cue_start_ms: Option<i64>,
+        cue_end_ms: Option<i64>,
+        backend_id: DecoderBackendId,
+        cancel: Option<&DecodeCancelToken>,
+    ) -> Option<(AudioStreamSpec, Vec<Arc<SampleBuffer>>)> {
+        if cancel.is_some_and(DecodeCancelToken::is_cancelled) {
+            return None;
+        }
+        let stamp = FileStamp::read(path)?;
+        let key = PcmKey {
+            track_id,
+            stamp,
+            cue_start_ms,
+            cue_end_ms,
+            backend_id,
+        };
+        let mut pcm = self.pcm();
+        let index = pcm.entries.iter().position(|entry| entry.key == key)?;
+        if !pcm.entries[index].complete {
+            return None;
+        }
+        let entry = pcm.entries.remove(index)?;
+        let spec = entry.spec.clone();
+        let chunks = entry.chunks.as_ref().cloned().unwrap_or_default();
+        pcm.entries.push_back(entry);
+        Some((spec, chunks))
+    }
+
+    /// Looks up a completed entry or registers a new fill handle for sidecar-decoded raw chunks.
     pub(crate) fn decoded_pcm(
         &self,
         track_id: Option<i64>,
         path: &Path,
-        options: &DecodeOptions,
-        limit_peaks: bool,
+        cue_start_ms: Option<i64>,
+        cue_end_ms: Option<i64>,
+        backend_id: DecoderBackendId,
+        spec: &AudioStreamSpec,
+        cancel: Option<&DecodeCancelToken>,
     ) -> DecodedPcm {
-        if options
-            .cancel
-            .as_ref()
-            .is_some_and(DecodeCancelToken::is_cancelled)
-        {
+        if cancel.is_some_and(DecodeCancelToken::is_cancelled) {
             return DecodedPcm::Miss(None);
         }
         let Some(stamp) = FileStamp::read(path) else {
             return DecodedPcm::Miss(None);
         };
-        let Some(key) = PcmKey::try_from_options(track_id, stamp, options, limit_peaks) else {
-            return DecodedPcm::Miss(None);
+        let key = PcmKey {
+            track_id,
+            stamp,
+            cue_start_ms,
+            cue_end_ms,
+            backend_id,
         };
         let mut pcm = self.pcm();
         if let Some(index) = pcm.entries.iter().position(|entry| entry.key == key) {
@@ -87,10 +123,15 @@ impl PlaybackCache {
                 // Playback can pause a fill at any point. Let other players decode independently.
                 return DecodedPcm::Miss(None);
             }
-            let entry = pcm.entries.remove(index).expect("entry index");
-            let chunks = entry.chunks.as_ref().expect("complete entry").clone();
-            pcm.entries.push_back(entry);
-            return DecodedPcm::Hit(chunks);
+            if let Some(entry) = pcm.entries.remove(index) {
+                let hit_spec = entry.spec.clone();
+                let chunks = entry.chunks.as_ref().cloned().unwrap_or_default();
+                pcm.entries.push_back(entry);
+                return DecodedPcm::Hit {
+                    spec: hit_spec,
+                    chunks,
+                };
+            }
         }
         if pcm.limit == 0 {
             return DecodedPcm::Miss(None);
@@ -100,6 +141,7 @@ impl PlaybackCache {
         pcm.entries.push_back(PcmEntry {
             id,
             key,
+            spec: spec.clone(),
             bytes: 0,
             chunks: Some(Vec::new()),
             complete: false,
@@ -216,6 +258,18 @@ fn remove_cache_file(path: &Path) -> Result<(), AudioCacheError> {
     }
 }
 
+fn sample_buffer_bytes(buf: &SampleBuffer) -> usize {
+    match buf {
+        SampleBuffer::S16(v) => v.len().saturating_mul(std::mem::size_of::<i16>()),
+        SampleBuffer::S24(v) | SampleBuffer::S32(v) => {
+            v.len().saturating_mul(std::mem::size_of::<i32>())
+        }
+        SampleBuffer::F32(v) => v.len().saturating_mul(std::mem::size_of::<f32>()),
+        SampleBuffer::F64(v) => v.len().saturating_mul(std::mem::size_of::<f64>()),
+        SampleBuffer::Dsd(v) => v.len(),
+    }
+}
+
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct FileStamp {
     path: PathBuf,
@@ -238,75 +292,13 @@ impl FileStamp {
     }
 }
 
-fn canonical_f64(value: f64) -> Option<u64> {
-    if !value.is_finite() {
-        return None;
-    }
-    let normalized = if value == 0.0 { 0.0 } else { value };
-    Some(normalized.to_bits())
-}
-
-fn canonical_opt_f64(value: Option<f64>) -> Option<Option<u64>> {
-    match value {
-        Some(v) => canonical_f64(v).map(Some),
-        None => Some(None),
-    }
-}
-
-#[derive(Debug, PartialEq, Eq, Hash)]
-struct CanonicalEqBand {
-    freq_hz: u64,
-    gain_db: u64,
-    q: Option<u64>,
-}
-
-impl CanonicalEqBand {
-    fn try_from_band(band: &EqBand) -> Option<Self> {
-        Some(Self {
-            freq_hz: canonical_f64(band.freq_hz)?,
-            gain_db: canonical_f64(band.gain_db)?,
-            q: canonical_opt_f64(band.q)?,
-        })
-    }
-}
-
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct PcmKey {
     track_id: Option<i64>,
     stamp: FileStamp,
-    sample_rate: Option<u32>,
-    channels: Option<u16>,
-    start_ms_bits: Option<u64>,
-    duration_ms_bits: Option<u64>,
-    gain_db_bits: Option<u64>,
-    eq: Vec<CanonicalEqBand>,
-    limit_peaks: bool,
-}
-
-impl PcmKey {
-    fn try_from_options(
-        track_id: Option<i64>,
-        stamp: FileStamp,
-        options: &DecodeOptions,
-        limit_peaks: bool,
-    ) -> Option<Self> {
-        let eq = options
-            .eq_bands
-            .iter()
-            .map(CanonicalEqBand::try_from_band)
-            .collect::<Option<Vec<_>>>()?;
-        Some(Self {
-            track_id,
-            stamp,
-            sample_rate: options.sample_rate,
-            channels: options.channels,
-            start_ms_bits: canonical_opt_f64(options.start_ms)?,
-            duration_ms_bits: canonical_opt_f64(options.duration_ms)?,
-            gain_db_bits: canonical_opt_f64(options.replay_gain_db)?,
-            eq,
-            limit_peaks,
-        })
-    }
+    cue_start_ms: Option<i64>,
+    cue_end_ms: Option<i64>,
+    backend_id: DecoderBackendId,
 }
 
 #[derive(Debug, Default)]
@@ -365,13 +357,17 @@ impl PcmEntry {
 struct PcmEntry {
     id: u64,
     key: PcmKey,
+    spec: AudioStreamSpec,
     bytes: usize,
-    chunks: Option<Vec<Arc<[f32]>>>,
+    chunks: Option<Vec<Arc<SampleBuffer>>>,
     complete: bool,
 }
 
 pub(crate) enum DecodedPcm {
-    Hit(Vec<Arc<[f32]>>),
+    Hit {
+        spec: AudioStreamSpec,
+        chunks: Vec<Arc<SampleBuffer>>,
+    },
     Miss(Option<PcmCacheFill>),
 }
 
@@ -382,17 +378,23 @@ pub(crate) struct PcmCacheFill {
 }
 
 impl PcmCacheFill {
-    pub(crate) fn push(&self, samples: Arc<[f32]>) {
+    pub(crate) fn push(&self, samples: Arc<SampleBuffer>) {
+        let chunk_bytes = sample_buffer_bytes(&samples);
+        if chunk_bytes == 0 {
+            return;
+        }
         let mut pcm = self.cache.pcm();
         if let Some(index) = pcm
             .entries
             .iter()
             .position(|entry| entry.id == self.id && entry.chunks.is_some())
+            && let Some(mut entry) = pcm.entries.remove(index)
         {
-            let mut entry = pcm.entries.remove(index).expect("entry index");
-            entry.bytes = entry.bytes.saturating_add(std::mem::size_of_val(&*samples));
+            entry.bytes = entry.bytes.saturating_add(chunk_bytes);
             if entry.bytes <= pcm.limit {
-                entry.chunks.as_mut().expect("active fill").push(samples);
+                if let Some(chunks) = entry.chunks.as_mut() {
+                    chunks.push(samples);
+                }
             } else {
                 entry.discard_samples();
             }

@@ -4,10 +4,13 @@
   "coverViewer.empty": "No cover art",
   "coverViewer.live.name": "Live Cover",
   "coverViewer.loading": "Loading cover…",
+  "coverViewer.menu.actualSize": "Actual Size 1:1",
+  "coverViewer.menu.fitWindow": "Fit to Window",
+  "coverViewer.menu.openInWindow": "View Cover in Window",
   "coverViewer.menu.view": "View Cover",
   "coverViewer.name": "Cover Viewer",
   "coverViewer.tab.count": "{count} tracks",
-  "coverViewer.tab.following": "♪ Cover",
+  "coverViewer.tab.following": "Cover",
   "coverViewer.track.name": "Cover Viewer",
   "coverViewer.untitled": "Untitled"
 }

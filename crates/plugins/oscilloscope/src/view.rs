@@ -1,25 +1,27 @@
-//! The oscilloscope tab: a real-time audio tap, the analyser, and the `⚙` configuration popover.
+//! The oscilloscope tab: a real-time audio tap, the analyser, and the `•••` cascading menu.
 
-use gpui_kit::TestSupportExt as _;
+use gpui_kit::base::{LogicalStyledExt as _, TestSupportExt as _, TestTextExt as _};
 use gpui_kit::prelude::*;
-use gpui_kit::{App, Context, IntoElement, Render, SharedString, Subscription, Window, div};
+use gpui_kit::{
+    App, Context, IntoElement, Render, SharedString, Subscription, WeakEntity, Window, div,
+};
 use rv_audio::TapPoint;
 use rv_audio::analysis::{
-    ChannelMode, OscilloscopeAnalyzer, TrailLevel, TriggerMode, channel_labels,
-    extract_channel_frames,
+    ChannelMode, OscilloscopeAnalyzer, TriggerMode, channel_labels, extract_channel_frames,
+};
+use rv_components::{
+    OverflowMenuButton, PaneFooter, PaneHeader, PaneHeaderDensity, PlotCanvas, StatusDot,
+    StatusDotSize,
 };
 use rv_core::MeterPaletteChoice;
 use rv_plugin_api::PluginHost;
 use rv_plugin_api::realtime::{
-    RealtimeTapDriver, SettingsRows, analyzer_header, meter_palette_swatch, schedule_realtime_frame,
+    AnalyzerMenuBuilder, RealtimeTapDriver, meter_palette_stops, schedule_realtime_frame,
 };
-use rv_ui_kit::components::{BlockSettingsSection, PlotCanvas};
-use rv_ui_kit::theme::{MonoTheme, metrics};
+use rv_ui_kit::theme::{MeterPalette, MonoTheme, metrics, mono_font_family};
 
 use crate::render::{self, ScopeData};
-use crate::state::{
-    OscilloscopeState, ScopeLineWidth, ScopeViewMode, TIME_WINDOWS_MS, VERTICAL_GAINS,
-};
+use crate::state::{OscilloscopeState, ScopeViewMode, TIME_WINDOWS_MS, VERTICAL_GAINS};
 
 const SAMPLE_RATE_FALLBACK: u32 = 48_000;
 const MIN_SNAPSHOT_FRAMES: usize = 1_024;
@@ -74,65 +76,17 @@ const VIEW_OPTIONS: [(ScopeViewMode, &str, &str); 3] = [
     ),
 ];
 
-const CHANNEL_OPTIONS: [(ChannelMode, &str, &str); 4] = [
-    (ChannelMode::All, "channel-all", "oscilloscope.channel.all"),
-    (
-        ChannelMode::StereoLr,
-        "channel-stereolr",
-        "oscilloscope.channel.stereo",
-    ),
-    (
-        ChannelMode::MonoMix,
-        "channel-monomix",
-        "oscilloscope.channel.mono",
-    ),
-    (
-        ChannelMode::MidSide,
-        "channel-midside",
-        "oscilloscope.channel.midSide",
-    ),
-];
-
-const TRIGGER_OPTIONS: [(TriggerMode, &str, &str); 3] = [
+const TRIGGER_OPTIONS: [(TriggerMode, &str, &str); 2] = [
     (
         TriggerMode::Rising,
         "trigger-rising",
         "oscilloscope.trigger.rising",
     ),
     (
-        TriggerMode::Falling,
-        "trigger-falling",
-        "oscilloscope.trigger.falling",
-    ),
-    (
         TriggerMode::FreeRun,
         "trigger-freerun",
         "oscilloscope.trigger.free",
     ),
-];
-
-const WIDTH_OPTIONS: [(ScopeLineWidth, &str, &str); 3] = [
-    (
-        ScopeLineWidth::Thin,
-        "width-thin",
-        "oscilloscope.width.thin",
-    ),
-    (
-        ScopeLineWidth::Medium,
-        "width-medium",
-        "oscilloscope.width.medium",
-    ),
-    (
-        ScopeLineWidth::Thick,
-        "width-thick",
-        "oscilloscope.width.thick",
-    ),
-];
-
-const TRAIL_OPTIONS: [(TrailLevel, &str, &str); 3] = [
-    (TrailLevel::Off, "trail-off", "oscilloscope.trail.off"),
-    (TrailLevel::Light, "trail-light", "oscilloscope.trail.light"),
-    (TrailLevel::Heavy, "trail-heavy", "oscilloscope.trail.heavy"),
 ];
 
 pub struct OscilloscopeView {
@@ -144,11 +98,10 @@ pub struct OscilloscopeView {
     last_channels: usize,
     last_sample_rate: u32,
     analyzer: OscilloscopeAnalyzer,
-    config_open: bool,
     _events: Subscription,
 }
 
-rv_core::impl_debug_non_exhaustive!(OscilloscopeView, tab_id, state, config_open);
+rv_core::impl_debug_non_exhaustive!(OscilloscopeView, tab_id, state);
 
 impl OscilloscopeView {
     pub(crate) fn new(tab_id: SharedString, host: PluginHost, cx: &mut Context<Self>) -> Self {
@@ -165,7 +118,6 @@ impl OscilloscopeView {
             last_channels: 0,
             last_sample_rate: SAMPLE_RATE_FALLBACK,
             analyzer: OscilloscopeAnalyzer::new(),
-            config_open: false,
             _events: subscription,
         }
     }
@@ -302,105 +254,6 @@ impl OscilloscopeView {
         }
     }
 
-    fn option_id(&self, suffix: &str) -> String {
-        format!("oscilloscope-{}-opt-{suffix}", self.tab_id)
-    }
-
-    fn select_id(&self, key: &str) -> String {
-        format!("oscilloscope-{}-sel-{key}", self.tab_id)
-    }
-
-    fn config_sections(&self, theme: &MonoTheme, cx: &Context<Self>) -> Vec<BlockSettingsSection> {
-        let rows = SettingsRows::new(&self.host, cx);
-        let opt = |suffix: &str| self.option_id(suffix);
-        let display_section = rows
-            .section("oscilloscope.config.sectionDisplay")
-            .row(rows.drill_swatched(
-                (self.select_id("palette"), "palette"),
-                "oscilloscope.config.palette",
-                &PALETTE_OPTIONS,
-                self.state.palette,
-                opt,
-                |c| meter_palette_swatch(c, theme),
-                |v, c, cx| v.edit(cx, |s| s.palette = c),
-            ))
-            .row(rows.segmented_table(
-                self.select_id("view"),
-                "oscilloscope.config.viewMode",
-                &VIEW_OPTIONS,
-                self.state.view_mode,
-                opt,
-                |v, m, cx| v.edit(cx, |s| s.view_mode = m),
-            ))
-            .row(rows.segmented_table(
-                self.select_id("width"),
-                "oscilloscope.config.lineWidth",
-                &WIDTH_OPTIONS,
-                self.state.line_width,
-                opt,
-                |v, w, cx| v.edit(cx, |s| s.line_width = w),
-            ))
-            .row(rows.segmented_table(
-                self.select_id("trail"),
-                "oscilloscope.config.trail",
-                &TRAIL_OPTIONS,
-                self.state.trail,
-                opt,
-                |v, t, cx| v.edit(cx, |s| s.trail = t),
-            ))
-            .row(rows.switch(
-                self.option_id("grid"),
-                "oscilloscope.config.showGrid",
-                self.state.show_grid,
-                |v, checked, cx| v.edit(cx, |s| s.show_grid = checked),
-            ));
-
-        let capture_section = rows
-            .section("oscilloscope.config.sectionCapture")
-            .row(rows.segmented_table(
-                self.select_id("tap"),
-                "oscilloscope.config.tapPoint",
-                &TAP_OPTIONS,
-                self.state.tap_point,
-                opt,
-                |v, t, cx| v.edit(cx, |s| s.tap_point = t),
-            ))
-            .row(rows.drill_table(
-                (self.select_id("channel"), "channel"),
-                "oscilloscope.config.channelMode",
-                &CHANNEL_OPTIONS,
-                self.state.channel_mode,
-                opt,
-                |v, m, cx| v.edit(cx, |s| s.channel_mode = m),
-            ))
-            .row(rows.drill_table(
-                (self.select_id("trigger"), "trigger"),
-                "oscilloscope.config.trigger",
-                &TRIGGER_OPTIONS,
-                self.state.trigger,
-                opt,
-                |v, t, cx| v.edit(cx, |s| s.trigger = t),
-            ))
-            .row(rows.drill(
-                (self.select_id("time"), "time"),
-                "oscilloscope.config.timeWindow",
-                &TIME_WINDOWS_MS,
-                self.state.time_window_ms,
-                |ms| (self.option_id(&format!("time-{ms}")), format!("{ms} ms")),
-                |v, ms, cx| v.edit(cx, |s| s.time_window_ms = ms),
-            ))
-            .row(rows.segmented_inline(
-                self.select_id("gain"),
-                "oscilloscope.config.verticalGain",
-                &VERTICAL_GAINS,
-                self.state.vertical_gain,
-                |g| (self.option_id(&format!("gain-{g}")), format!("{g}×")),
-                |v, g, cx| v.edit(cx, |s| s.vertical_gain = g),
-            ));
-
-        vec![display_section, capture_section]
-    }
-
     fn commit(&mut self, cx: &mut Context<Self>) {
         self.driver.invalidate_seq();
         self.host.set_state(&self.state, cx);
@@ -412,10 +265,98 @@ impl OscilloscopeView {
         self.commit(cx);
     }
 
-    fn reset_to_defaults(&mut self, cx: &mut Context<Self>) {
-        self.state = OscilloscopeState::default();
-        self.analyzer.clear();
-        self.commit(cx);
+    fn overflow_menu(
+        &self,
+        theme: MonoTheme,
+        view: WeakEntity<Self>,
+        cx: &Context<Self>,
+    ) -> OverflowMenuButton {
+        let host = self.host.clone();
+        let trigger_id = format!("{}-config-btn", self.id);
+        let label = self.host.t("oscilloscope.config.open", cx);
+        OverflowMenuButton::new(trigger_id, label, theme, move |menu, _, cx| {
+            let Some(entity) = view.upgrade() else {
+                return menu;
+            };
+            let (tab, state) = {
+                let this = entity.read(cx);
+                (this.tab_id.to_string(), this.state.clone())
+            };
+            let builder = AnalyzerMenuBuilder::new(&host, view.clone(), cx);
+            let menu_theme = builder.theme();
+            let opt = {
+                let tab = tab.clone();
+                move |suffix: &str| format!("oscilloscope-{tab}-opt-{suffix}")
+            };
+            let time_tab = tab.clone();
+            let gain_tab = tab.clone();
+
+            menu.submenu(builder.choice_submenu(
+                "oscilloscope.config.timeWindow",
+                &TIME_WINDOWS_MS,
+                state.time_window_ms,
+                move |ms| {
+                    (
+                        format!("oscilloscope-{time_tab}-opt-time-{ms}"),
+                        format!("{ms} ms"),
+                    )
+                },
+                |v, ms, cx| v.edit(cx, |s| s.time_window_ms = ms),
+            ))
+            .submenu(builder.choice_table_submenu(
+                "oscilloscope.config.trigger",
+                &TRIGGER_OPTIONS,
+                state.trigger,
+                opt.clone(),
+                |v, t, cx| v.edit(cx, |s| s.trigger = t),
+            ))
+            .submenu(builder.choice_table_submenu(
+                "oscilloscope.config.viewMode",
+                &VIEW_OPTIONS,
+                state.view_mode,
+                opt.clone(),
+                |v, m, cx| v.edit(cx, |s| s.view_mode = m),
+            ))
+            .submenu(builder.choice_submenu(
+                "oscilloscope.config.verticalGain",
+                &VERTICAL_GAINS,
+                state.vertical_gain,
+                move |g| {
+                    (
+                        format!("oscilloscope-{gain_tab}-opt-gain-{g}"),
+                        format!("{g}×"),
+                    )
+                },
+                |v, g, cx| v.edit(cx, |s| s.vertical_gain = g),
+            ))
+            .submenu(builder.choice_table_submenu(
+                "oscilloscope.config.tapPoint",
+                &TAP_OPTIONS,
+                state.tap_point,
+                opt.clone(),
+                |v, t, cx| v.edit(cx, |s| s.tap_point = t),
+            ))
+            .submenu(builder.swatched_table_submenu(
+                "oscilloscope.config.palette",
+                &PALETTE_OPTIONS,
+                state.palette,
+                opt,
+                move |choice| meter_palette_stops(choice, &menu_theme),
+                |v, c, cx| v.edit(cx, |s| s.palette = c),
+            ))
+        })
+    }
+    fn footer_summary(&self, cx: &App) -> SharedString {
+        let trigger_key = TRIGGER_OPTIONS
+            .iter()
+            .find(|(t, _, _)| *t == self.state.trigger)
+            .map_or("oscilloscope.trigger.rising", |(_, _, k)| k);
+        SharedString::from(format!(
+            "{} ms · {}× · {}",
+            self.state.time_window_ms,
+            self.state.vertical_gain,
+            self.host.t(trigger_key, cx),
+        ))
     }
 }
 
@@ -425,40 +366,49 @@ impl Render for OscilloscopeView {
         let keep_animating = self.animation_step(dt);
         schedule_realtime_frame(keep_animating, window);
         let theme = self.host.services().theme(cx);
-        let palette = theme.meter_palette(self.state.palette);
-        let readout = self.readout(cx);
-        let rows = SettingsRows::new(&self.host, cx);
-        let mut popover = rows
-            .popover(
-                (
-                    format!("{}-config-popover", self.id),
-                    format!("{}-config-btn", self.id),
-                ),
-                ("oscilloscope.config.open", "oscilloscope.config.title"),
-                self.config_open,
-                theme,
-                |view, open, cx| {
-                    view.config_open = open;
-                    cx.notify();
-                },
-            )
-            .reset(
-                format!("{}-reset", self.id),
-                rows.t("oscilloscope.config.reset"),
-                rows.action(|view, cx| view.reset_to_defaults(cx)),
-            );
-        if self.config_open {
-            popover = popover.sections(self.config_sections(&theme, cx));
-        }
+        let palette = darkroom_meter_palette(self.state.palette, theme);
+        let readout = SharedString::from(self.readout(cx));
+        let signal_active = self.driver.snapshot.is_signal_active();
+        let status_color = if signal_active { theme.ok } else { theme.fg_3 };
+        let overflow = self.overflow_menu(theme, cx.weak_entity(), cx);
 
-        let header = analyzer_header(
-            format!("{}-header", self.id),
-            readout.clone(),
-            format!("{}-readout", self.id),
-            None,
-            popover.into_any_element(),
-            &theme,
-            cx,
+        let header = PaneHeader::new(format!("{}-header", self.id), theme)
+            .density(PaneHeaderDensity::Compact)
+            .leading(
+                StatusDot::new(format!("{}-status-dot", self.id), status_color)
+                    .size(StatusDotSize::Sm),
+            )
+            .leading(
+                div()
+                    .id(format!("{}-readout", self.id))
+                    .test_support()
+                    .min_w_0()
+                    .flex_1()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .font_family(mono_font_family(cx))
+                    .text_size(metrics::FONT_SIZE_XS)
+                    .text_color(theme.fg_2)
+                    .text_start(cx)
+                    .test_text(readout.clone())
+                    .child(readout.clone()),
+            )
+            .trailing(overflow);
+
+        let footer_text = self.footer_summary(cx);
+        let footer = PaneFooter::new(format!("{}-footer", self.id), theme).leading(
+            div()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .font_family(mono_font_family(cx))
+                .text_size(metrics::FONT_SIZE_2XS)
+                .text_color(theme.fg_3)
+                .text_start(cx)
+                .test_text(footer_text.clone())
+                .child(footer_text),
         );
 
         let data = self.paint_data(window.rem_size());
@@ -481,6 +431,49 @@ impl Render for OscilloscopeView {
             .text_size(metrics::FONT_SIZE_XS)
             .child(header)
             .child(div().flex_1().min_h_0().w_full().child(canvas))
+            .child(footer)
+    }
+}
+
+fn darkroom_meter_palette(choice: MeterPaletteChoice, theme: MonoTheme) -> MeterPalette {
+    let mut dark = theme.meter_palette(MeterPaletteChoice::DarkScope);
+    dark.bg = theme.brand_tile_bg;
+    match choice {
+        MeterPaletteChoice::DarkScope => dark,
+        MeterPaletteChoice::Monochrome => MeterPalette {
+            bg: theme.brand_tile_bg,
+            track: dark.track,
+            grid: dark.grid,
+            axis: dark.axis,
+            label: dark.label,
+            level_low: theme.viewer_fg.opacity(0.74),
+            level_mid: theme.accent,
+            level_warn: dark.level_warn,
+            level_clip: dark.level_clip,
+            rms_marker: theme.viewer_fg,
+            peak_cap: theme.accent,
+            series: [
+                theme.accent,
+                theme.viewer_fg.opacity(0.85),
+                dark.series[1],
+                dark.series[0],
+                dark.series[3],
+                dark.series[5],
+            ],
+        },
+        MeterPaletteChoice::Classic => {
+            let classic = theme.meter_palette(MeterPaletteChoice::Classic);
+            MeterPalette {
+                bg: theme.brand_tile_bg,
+                track: dark.track,
+                grid: dark.grid,
+                axis: dark.axis,
+                label: dark.label,
+                rms_marker: dark.rms_marker,
+                peak_cap: dark.peak_cap,
+                ..classic
+            }
+        }
     }
 }
 
@@ -508,5 +501,11 @@ impl OscilloscopeView {
 
     pub fn state_snapshot(&self, _cx: &App) -> OscilloscopeState {
         self.state.clone()
+    }
+
+    pub fn reset_to_defaults_for_test(&mut self, cx: &mut Context<Self>) {
+        self.state = OscilloscopeState::default();
+        self.analyzer.clear();
+        self.commit(cx);
     }
 }

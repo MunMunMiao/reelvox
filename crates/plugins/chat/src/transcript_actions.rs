@@ -129,6 +129,82 @@ impl ChatView {
         cx.notify();
     }
 
+    pub(crate) fn toggle_approval_args(&mut self, call_id: &str, cx: &mut Context<Self>) {
+        toggle_set(&mut self.conversation.approval_args_open, call_id);
+        self.conversation.disclosure_rev = self.conversation.disclosure_rev.wrapping_add(1);
+        self.sync_active_transcript_scroller(false, cx);
+        cx.notify();
+    }
+
+    #[cfg_attr(
+        not(feature = "test-support"),
+        expect(unreachable_pub, reason = "Exposed to chat integration tests")
+    )]
+    pub fn resolve_tool_approval(
+        &mut self,
+        call_id: String,
+        decision: rv_core::ToolApprovalDecision,
+        cx: &mut Context<Self>,
+    ) {
+        if self.conversation.resolved_approvals.contains_key(&call_id) {
+            return;
+        }
+        self.conversation
+            .resolved_approvals
+            .insert(call_id.clone(), decision);
+        self.conversation
+            .reducer
+            .resolve_approval(&call_id, decision);
+        if let Some(ChatMessage::Assistant { parts, .. }) = &mut self.conversation.folded_live {
+            for part in parts {
+                if let MessagePart::ToolApproval(approval) = part
+                    && approval.request.call_id == call_id
+                {
+                    approval.status = message_parts::ToolApprovalStatus::Resolved(decision);
+                }
+            }
+        }
+        for message in &mut self.conversation.persisted {
+            if let ChatMessage::Assistant { parts, .. } = message {
+                for part in parts {
+                    if let MessagePart::ToolApproval(approval) = part
+                        && approval.request.call_id == call_id
+                    {
+                        approval.status = message_parts::ToolApprovalStatus::Resolved(decision);
+                    }
+                }
+            }
+        }
+        self.conversation.note_live_dirty();
+        self.conversation.persisted_rev = self.conversation.persisted_rev.wrapping_add(1);
+        self.conversation.disclosure_rev = self.conversation.disclosure_rev.wrapping_add(1);
+        self.sync_active_transcript_scroller(false, cx);
+        cx.notify();
+
+        let app = self.app();
+        self.spawn_blocking_io(
+            cx,
+            move || {
+                app.resolve_tool_approval(&rv_core::ResolveToolApprovalParams { call_id, decision })
+            },
+            move |pane, result, cx| {
+                match result {
+                    Ok(_) => {
+                        if decision == rv_core::ToolApprovalDecision::AlwaysAllow {
+                            pane.host.services().bump_ai_catalog(cx);
+                        }
+                    }
+                    Err(error) => {
+                        let msg =
+                            friendly_code(pane.locale(cx), error.code.as_str(), &error.message);
+                        pane.host.services().push_toast(msg, ToastTone::Err, cx);
+                    }
+                }
+                cx.notify();
+            },
+        );
+    }
+
     pub(crate) fn toggle_diff(&mut self, call_id: &str, batch_id: i64, cx: &mut Context<Self>) {
         if !toggle_set(&mut self.conversation.diff_open, call_id) {
             self.conversation.disclosure_rev = self.conversation.disclosure_rev.wrapping_add(1);

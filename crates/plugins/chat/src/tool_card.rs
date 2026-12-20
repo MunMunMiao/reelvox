@@ -4,7 +4,7 @@ use super::message_parts::{ToolCallState, ToolStatus, format_json_text, resolve_
 use gpui_kit::base::{LogicalStyledExt, SelectableText, TestSupportExt, TestTextExt};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, Entity, Hsla, IntoElement, SharedString, StyleRefinement, div};
-use rv_ui_kit::components::{Disclosure, DisclosureChevron, SurfaceCard};
+use rv_components::{Disclosure, DisclosureChevron, StatusDot, SurfaceCard};
 use rv_ui_kit::theme::metrics;
 use rv_ui_kit::theme::mono_font_family;
 
@@ -34,8 +34,11 @@ pub(super) fn render_tool_row(
         .min_w_0()
         .flex_row_dir(cx)
         .items_center()
-        .gap_2()
-        .child(div().size(metrics::ICON_SIZE_3XS).rounded_full().bg(dot))
+        .gap(metrics::SPACE_8)
+        .child(
+            StatusDot::new(SharedString::from(format!("tool-row-dot-{}", call.id)), dot)
+                .pulse(call.status.is_active()),
+        )
         .child(
             div()
                 .flex_1()
@@ -80,7 +83,7 @@ pub(super) fn render_tool_row(
             StyleRefinement::default()
                 .min_h(metrics::CONTROL_H_MD)
                 .bg(gpui_kit::transparent_black())
-                .gap_2()
+                .gap(metrics::SPACE_8)
                 .justify_between(),
         )
         .trigger_content(trigger_body)
@@ -116,19 +119,19 @@ pub(crate) fn json_details(pane: &ChatView, call: &ToolCallState, cx: &App) -> A
         .test_support()
         .w_full()
         .min_w_0()
-        .mt_1()
+        .mt(metrics::SPACE_4)
         .text_size(metrics::FONT_SIZE_XS)
         .text_color(theme.fg_2)
         .flex()
         .flex_col()
-        .gap_2()
+        .gap(metrics::SPACE_8)
         .child(
             div()
                 .min_w_0()
                 .p(metrics::SPACE_10)
                 .flex()
                 .flex_col()
-                .gap_2()
+                .gap(metrics::SPACE_8)
                 .child(
                     div()
                         .text_color(theme.fg_3)
@@ -150,7 +153,7 @@ pub(crate) fn json_details(pane: &ChatView, call: &ToolCallState, cx: &App) -> A
                 .p(metrics::SPACE_10)
                 .flex()
                 .flex_col()
-                .gap_2()
+                .gap(metrics::SPACE_8)
                 .child(div().text_color(color).child(pane.t(
                     cx,
                     if failed {

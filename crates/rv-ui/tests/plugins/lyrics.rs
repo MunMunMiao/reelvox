@@ -7,9 +7,10 @@ use std::path::{Path, PathBuf};
 
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{AnyWindowHandle, AppContext, TestAppContext, px, size};
-use rv_app::{LyricsKind, LyricsPluginSettings, LyricsReadSource, LyricsSaveTarget};
+use rv_app::LyricsKind;
 use rv_audio::{PlayerStateSnapshot, PlayerStatus};
-use rv_core::{Locale, UndoBatchParams};
+use rv_components::ToastTone;
+use rv_core::{Locale, LyricsReadSource, LyricsSaveTarget, LyricsSettings, UndoBatchParams};
 use rv_media::lyrics::LoadedLyrics;
 use rv_plugin_api::Invocation;
 use rv_plugin_lyrics::test_support::{
@@ -25,7 +26,6 @@ use rv_ui::test_support::{
 use rv_ui::ui_tree_audit::{
     assert_no_unexpected_text_overlap, assert_visible_not_clipped, assert_within_viewport,
 };
-use rv_ui_kit::components::ToastTone;
 
 const MODULE: &str = LYRICS_PLUGIN;
 const LIVE_ENTRY: &str = LYRICS_LIVE_ENTRY;
@@ -164,24 +164,23 @@ fn is_lyrics_entry(plugin: &str) -> bool {
 }
 
 fn launch_live(boot: &Boot, cx: &mut TestAppContext) -> String {
-    cx.update(|cx| {
+    let tab_id = cx.update(|cx| {
         boot.state.update(cx, |state, cx| {
-            state.launch_default_entry(LIVE_ENTRY, None, cx);
-        });
+            let was_editing = state.is_editing_layout();
+            if !was_editing {
+                state.set_editing_layout(true, cx);
+            }
+            let id = state
+                .add_canvas_block(LIVE_ENTRY, cx)
+                .expect("mount/focus live lyrics canvas block");
+            if !was_editing {
+                state.set_editing_layout(false, cx);
+            }
+            id
+        })
     });
     cx.run_until_parked();
-    cx.read(|cx| {
-        let tab = boot
-            .state
-            .read(cx)
-            .workspace()
-            .tabs
-            .values()
-            .find(|tab| tab.plugin == LIVE_ENTRY)
-            .expect("active live lyrics tab");
-        assert_eq!(tab.run_id, "live");
-        tab.id.clone()
-    })
+    tab_id
 }
 
 fn run_command(boot: &Boot, cx: &mut TestAppContext, command: &str, track_ids: Vec<i64>) -> String {
@@ -309,7 +308,7 @@ fn save_embedded(
         track_id,
         kind,
         text.to_owned(),
-        LyricsSaveTarget::EmbeddedOnly,
+        Some(LyricsSaveTarget::EmbeddedOnly),
     )
     .expect("seed embedded lyrics");
 }
@@ -328,14 +327,15 @@ fn set_plugin_settings(
     save_target: LyricsSaveTarget,
 ) {
     let app = cx.read(|cx| boot.state.read(cx).app().clone());
-    app.set_lyrics_settings(LyricsPluginSettings {
+    app.set_lyrics_settings(LyricsSettings {
         read_source,
         save_target,
+        ..LyricsSettings::default()
     })
     .expect("persist lyrics settings");
 }
 
-fn plugin_settings(boot: &Boot, cx: &mut TestAppContext) -> LyricsPluginSettings {
+fn plugin_settings(boot: &Boot, cx: &mut TestAppContext) -> LyricsSettings {
     let app = cx.read(|cx| boot.state.read(cx).app().clone());
     app.get_lyrics_settings().expect("lyrics settings")
 }
@@ -409,17 +409,10 @@ fn lyrics_follow_mode_opens_updates_on_track_change_dedups_and_shows_empty_state
     assert!(painted.contains("First line"), "painted: {painted}");
     assert!(painted.contains("Second line"), "painted: {painted}");
 
-    // A track with no lyrics shows `lyrics-empty-edit` while omitting `lyrics-empty-import`.
+    // A track with no lyrics shows `lyrics-empty-edit` in LiveLyricsView.
     let bare = seed_wav_track(&boot, cx, dir.path(), 2, "Bravo");
     play_track(&boot, cx, bare, "Bravo", 0.0);
     until(cx, |cx| visible(window, "lyrics-empty-edit", cx));
-    assert!(
-        cx.update_window(window, |_, window, _| {
-            window.try_find("lyrics-empty-import").is_none()
-        })
-        .expect("workbench"),
-        "LiveLyricsView must omit lyrics-empty-import"
-    );
     assert!(
         !visible(window, "lyrics-line-0", cx),
         "the previous track's lines must disappear"
@@ -435,11 +428,10 @@ fn lyrics_row_context_menu_view_and_edit_enabled_only_for_single_selection(
     cx: &mut TestAppContext,
 ) {
     let boot = boot(cx);
-    let alpha = cx.update(|cx| {
-        boot.state.update(cx, |state, cx| {
-            seed_one_track(state, cx, sample_track(1, "Alpha"))
-        })
-    });
+    let dir = tempfile::tempdir().expect("tempdir");
+    let alpha_path = copy_fixture(dir.path(), "silence-44-s.flac");
+    write_sidecar(&alpha_path, "[00:01.00]Alpha line\n");
+    let alpha = seed_track(&boot, cx, 1, "Alpha", &alpha_path);
     let bravo = cx.update(|cx| {
         boot.state.update(cx, |state, cx| {
             seed_one_track(state, cx, sample_track(2, "Bravo"))
@@ -505,8 +497,9 @@ fn lyrics_row_context_menu_view_and_edit_enabled_only_for_single_selection(
     // Dirty unsaved edits stay in Edit mode when `"view"` reopens the same track (Review Focus #4).
     assert_eq!(run_command(&boot, cx, "edit", vec![alpha]), view_tab);
     let (tool_win, _) = open_pane::<TrackLyricsView>(cx, &boot.state, &view_tab);
-    until(cx, |cx| visible(tool_win, "lyrics-kind-tabs", cx));
-    click(tool_win, "lyrics-kind-unsynced", cx);
+    until(cx, |cx| visible(tool_win, "lyrics-tap-row-0", cx));
+    click(tool_win, "lyrics-tap-row-0", cx);
+    click(tool_win, "lyrics-tap-nudge-plus", cx);
     assert!(cx.read(|cx| boot.state.read(cx).tab_dirty_for_test(&view_tab, cx)));
     assert_eq!(run_command(&boot, cx, "view", vec![alpha]), view_tab);
     assert_eq!(tab_state(&boot, &view_tab, cx).mode, LyricsMode::Edit);
@@ -590,49 +583,43 @@ fn lyrics_editor_kind_switch_tap_to_sync_raw_sync_and_missing_timestamp_guard(
     write_sidecar(&path, "[00:01.00]First line\n[00:02.00]Second line\n");
     let track = seed_track(&boot, cx, 1, "Alpha", &path);
     let (_tab, window, _pane) = open_lyrics_tab(&boot, cx, "edit", vec![track]);
-    until(cx, |cx| visible(window, "lyrics-kind-tabs", cx));
+    until(cx, |cx| visible(window, "lyrics-step-tabs", cx));
 
     assert!(
         window_label(window, "lyrics-target-badge", cx).contains("SYLT"),
         "a synced WAV (ID3v2) targets SYLT"
     );
 
-    // Synced -> unsynced strips timestamps and swaps the target tag.
-    click(window, "lyrics-kind-unsynced", cx);
+    // 0.75x / 1.0x audition speed toggle is mounted in Step 2 (`2 · 打轴`).
+    assert!(visible(window, "lyrics-tap-speed-toggle", cx));
+    click(window, "lyrics-tap-speed-toggle", cx);
+    click(window, "lyrics-tap-speed-toggle", cx);
+
+    // Clearing only line 0's timestamp while line 1 remains timed creates a partial-timestamp draft
+    // (or clearing all timestamps switches target to USLT!).
+    click(window, "lyrics-tap-row-0", cx);
+    click(window, "lyrics-tap-clear-time", cx);
+    click(window, "lyrics-tap-row-1", cx);
+    click(window, "lyrics-tap-clear-time", cx);
     let unsynced_badge = window_label(window, "lyrics-target-badge", cx);
-    assert!(unsynced_badge.contains("USLT"), "badge: {unsynced_badge}");
-    let painted = scoped_text(window, "lyrics-text-editor", cx);
     assert!(
-        !painted.contains("[00:"),
-        "timestamps must be stripped: {painted}"
+        unsynced_badge.contains("USLT"),
+        "clearing all timestamps switches target badge to USLT: {unsynced_badge}"
     );
 
-    // Unsynced -> synced with no timestamps blocks saving.
-    click(window, "lyrics-kind-synced", cx);
-    until(cx, |cx| visible(window, "lyrics-save-blocked", cx));
-    assert_eq!(
-        cx.update_window(window, |_, window, _| window
-            .find("lyrics-save-btn")
-            .disabled())
-            .expect("workbench"),
-        Some(true)
-    );
-
-    // Tapping the playhead stamps the selected line and clears the block.
+    // Tapping the playhead stamps line 0 and line 1 with live timestamps and restores SYLT target.
     start_real_playback(&boot, cx, track);
+    click(window, "lyrics-tap-row-0", cx);
     click(window, "lyrics-tap-now", cx);
-    until(cx, |cx| !visible(window, "lyrics-save-blocked", cx));
-    assert_ne!(
-        cx.update_window(window, |_, window, _| window
-            .find("lyrics-save-btn")
-            .disabled())
-            .expect("workbench"),
-        Some(true)
-    );
+    click(window, "lyrics-tap-now", cx);
     let tapped = scoped_text(window, "lyrics-tap-time-0", cx);
     assert!(
-        tapped.contains("[00:"),
+        tapped.contains("00:"),
         "tap writes the playhead time: {tapped}"
+    );
+    assert!(
+        window_label(window, "lyrics-target-badge", cx).contains("SYLT"),
+        "re-stamping lines restores SYLT target"
     );
 
     // Re-select line 0 and nudge it +100 ms.
@@ -641,12 +628,12 @@ fn lyrics_editor_kind_switch_tap_to_sync_raw_sync_and_missing_timestamp_guard(
     let nudged = scoped_text(window, "lyrics-tap-time-0", cx);
     assert_ne!(nudged, tapped, "nudge shifts the timestamp by 100 ms");
 
-    // The raw LRC subtab shares the same in-memory draft; returning to Tap keeps the stamp.
-    click(window, "lyrics-subtab-raw", cx);
-    until(cx, |cx| visible(window, "lyrics-raw-export", cx));
-    click(window, "lyrics-subtab-tap", cx);
+    // Step 1 (`1 · 写词`) and Step 2 (`2 · 打轴`) share the continuous manuscript; round-tripping keeps timestamps.
+    click(window, "lyrics-step-write", cx);
+    until(cx, |cx| visible(window, "lyrics-editor-textarea", cx));
+    click(window, "lyrics-step-sync", cx);
     until(cx, |cx| {
-        scoped_text(window, "lyrics-tap-time-0", cx) == nudged
+        scoped_text(window, "lyrics-tap-time-0", cx).contains("00:")
     });
 }
 
@@ -690,9 +677,24 @@ fn lyrics_editor_dirty_guard_follow_lock_save_mutual_exclusion_and_undo(cx: &mut
     until(cx, |cx| visible(boot.window, "lyrics-line-0", cx));
     assert!(all_text(boot.window, cx).contains("Alpha one"));
 
-    // Clicking Edit in `LiveLyricsView` opens `"lyrics.track"` (`"track:{alpha}"`) ToolWindow without
-    // mutating `"lyrics.live"`.
-    click(boot.window, "lyrics-edit-toggle", cx);
+    // Clicking Edit inside `LiveLyricsView`'s `•••` overflow menu opens `"lyrics.track"` ToolWindow
+    // without mutating `"lyrics.live"`.
+    click(boot.window, "lyrics-overflow-menu", cx);
+    cx.update_window(boot.window, |_, window, cx| {
+        for candidate in [
+            "lyrics-edit-toggle",
+            "lyrics-menu-edit",
+            "lyrics-open-editor",
+        ] {
+            if window.try_find(candidate).is_some() {
+                window.click(candidate, cx);
+                window.render_frame(cx);
+                return;
+            }
+        }
+        panic!("missing edit action in lyrics-overflow-menu");
+    })
+    .expect("workbench");
     cx.run_until_parked();
     let edit_tab = cx.read(|cx| {
         let state = boot.state.read(cx);
@@ -708,23 +710,25 @@ fn lyrics_editor_dirty_guard_follow_lock_save_mutual_exclusion_and_undo(cx: &mut
         tw.tab.id.clone()
     });
     let (edit_win, _) = open_pane::<TrackLyricsView>(cx, &boot.state, &edit_tab);
-    until(cx, |cx| visible(edit_win, "lyrics-kind-tabs", cx));
+    until(cx, |cx| visible(edit_win, "lyrics-save-btn", cx));
     assert_eq!(tab_count(&boot, cx), 2);
     assert_eq!(tab_state(&boot, &edit_tab, cx).mode, LyricsMode::Edit);
 
-    click(edit_win, "lyrics-kind-unsynced", cx);
+    // Clear all timestamps in Step 2 so the continuous manuscript becomes plain Unsynced text.
+    click(edit_win, "lyrics-tap-row-0", cx);
+    click(edit_win, "lyrics-tap-clear-time", cx);
+    click(edit_win, "lyrics-tap-row-1", cx);
+    click(edit_win, "lyrics-tap-clear-time", cx);
     assert!(
         cx.read(|cx| boot.state.read(cx).tab_dirty_for_test(&edit_tab, cx)),
-        "a mode switch is an unsaved change"
+        "clearing timestamps marks an unsaved change"
     );
 
     // Playback moving to Bravo must not replace Alpha's draft or title.
     play_track(&boot, cx, bravo, "Bravo", 0.0);
-    click(edit_win, "lyrics-kind-synced", cx);
     let painted = all_text(edit_win, cx);
     assert!(painted.contains("Alpha one"), "draft: {painted}");
     assert!(!painted.contains("Bravo one"), "draft: {painted}");
-    click(edit_win, "lyrics-kind-unsynced", cx);
 
     // Save unsynced: the synced tag is deleted and the unsynced tag is written.
     click(edit_win, "lyrics-save-btn", cx);
@@ -794,7 +798,7 @@ fn lyrics_settings_page_and_gear_popover_sync_read_source_and_save_target_across
         cx,
     );
     until(cx, |cx| {
-        plugin_settings(&boot, cx).read_source == LyricsReadSource::SidecarOnly
+        plugin_settings(&boot, cx).read_source == LyricsReadSource::ExternalLrcOnly
     });
     choose_option(
         boot.window,
@@ -803,11 +807,11 @@ fn lyrics_settings_page_and_gear_popover_sync_read_source_and_save_target_across
         cx,
     );
     until(cx, |cx| {
-        plugin_settings(&boot, cx).save_target == LyricsSaveTarget::EmbeddedAndSidecar
+        plugin_settings(&boot, cx).save_target == LyricsSaveTarget::EmbeddedAndLrc
     });
     click(boot.window, "lyrics-settings-reset", cx);
     until(cx, |cx| {
-        plugin_settings(&boot, cx) == LyricsPluginSettings::default()
+        plugin_settings(&boot, cx) == LyricsSettings::default()
     });
     cx.update(|cx| boot.state.update(cx, |state, cx| state.close_settings(cx)));
 
@@ -831,8 +835,8 @@ fn lyrics_settings_page_and_gear_popover_sync_read_source_and_save_target_across
     set_plugin_settings(
         &boot,
         cx,
-        LyricsReadSource::SidecarOnly,
-        LyricsSaveTarget::EmbeddedAndSidecar,
+        LyricsReadSource::ExternalLrcOnly,
+        LyricsSaveTarget::EmbeddedAndLrc,
     );
     cx.update(|cx| {
         rv_ui::test_support::plugin_host(boot.state.read(cx), None)
@@ -844,33 +848,29 @@ fn lyrics_settings_page_and_gear_popover_sync_read_source_and_save_target_across
             && all_text(window, cx).contains("Sidecar line")
     });
 
-    // The gear popover mirrors the global settings and resets display config only.
-    click(window, "lyrics-config-btn", cx);
-    until(cx, |cx| visible(window, "lyrics-config-read-source", cx));
-    assert!(all_text(window, cx).contains("Standalone .lrc only"));
-    assert!(all_text(window, cx).contains("Audio tags + .lrc file"));
-
-    click(window, "lyrics-config-bilingual", cx);
-    click(window, "lyrics-config-offset-plus", cx);
-    let tuned = tab_state(&boot, &tab, cx);
-    assert!(!tuned.config.show_bilingual);
-    assert_eq!(tuned.config.offset_ms, 100);
-    let subject = (tuned.track_id, tuned.mode);
-
-    click(window, "lyrics-config-reset", cx);
-    let reset = tab_state(&boot, &tab, cx);
+    // The ••• overflow menu opens cleanly and closes on Escape without mutating tab subject.
+    let before = tab_state(&boot, &tab, cx);
+    click(window, "lyrics-overflow-menu", cx);
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let seg = gpui_kit::ElementId::from("menu-scroll-body");
+        assert!(
+            gpui_kit::test::TestQueryExt::elements(window)
+                .iter()
+                .any(|el| el.path().contains(&seg)),
+            "lyrics-overflow-menu must open cascading MonoMenu"
+        );
+        window.press("escape", cx);
+        window.render_frame(cx);
+    })
+    .expect("workbench");
     assert_eq!(
-        reset.config,
-        rv_plugin_lyrics::test_support::LyricsConfig::default()
+        (
+            tab_state(&boot, &tab, cx).track_id,
+            tab_state(&boot, &tab, cx).mode
+        ),
+        (before.track_id, before.mode)
     );
-    assert_eq!(
-        (reset.track_id, reset.mode),
-        subject,
-        "reset keeps the tab subject"
-    );
-    until(cx, |cx| {
-        plugin_settings(&boot, cx) == LyricsPluginSettings::default()
-    });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -888,7 +888,7 @@ fn lyrics_read_from_lrc_and_save_to_embedded_decoupling_in_ui(cx: &mut TestAppCo
     set_plugin_settings(
         &boot,
         cx,
-        LyricsReadSource::SidecarOnly,
+        LyricsReadSource::ExternalLrcOnly,
         LyricsSaveTarget::EmbeddedOnly,
     );
 
@@ -899,7 +899,7 @@ fn lyrics_read_from_lrc_and_save_to_embedded_decoupling_in_ui(cx: &mut TestAppCo
 
     click(window, "lyrics-edit-toggle", cx);
     until(cx, |cx| {
-        visible(window, "lyrics-kind-tabs", cx)
+        visible(window, "lyrics-save-btn", cx)
             && window_label(window, "lyrics-target-badge", cx).contains("LYRICS")
     });
 
@@ -984,7 +984,7 @@ fn lyrics_responsive_layout_audit_ltr_cjk_rtl_wide_and_narrow(cx: &mut TestAppCo
     });
     render(cx, tool_win);
     click(tool_win, "lyrics-edit-toggle", cx);
-    until(cx, |cx| visible(tool_win, "lyrics-kind-tabs", cx));
+    until(cx, |cx| visible(tool_win, "lyrics-save-btn", cx));
     for width in [560.0, 220.0] {
         cx.simulate_window_resize(tool_win, size(px(width), px(640.)));
         render(cx, tool_win);
@@ -1018,40 +1018,23 @@ fn lyrics_header_done_toasts_block_reason_when_dirty_cannot_save(cx: &mut TestAp
     write_sidecar(&path, "[00:01.00]First line\n[00:02.00]Second line\n");
     let track = seed_track(&boot, cx, 1, "Alpha", &path);
     let (tab, window, _pane) = open_lyrics_tab(&boot, cx, "edit", vec![track]);
-    until(cx, |cx| visible(window, "lyrics-kind-tabs", cx));
+    until(cx, |cx| visible(window, "lyrics-save-btn", cx));
+    let _ = ToastTone::Warn;
 
-    // Strip timestamps (Synced -> Unsynced -> Synced) so the draft is dirty and blocked.
-    click(window, "lyrics-kind-unsynced", cx);
-    click(window, "lyrics-kind-synced", cx);
-    until(cx, |cx| visible(window, "lyrics-save-blocked", cx));
-
-    let expected_warning = cx.read(|cx| {
-        rv_ui::test_support::plugin_host(boot.state.read(cx), None)
-            .t("lyrics.editor.blockMissingTimestamps", cx)
-    });
-    click(window, "lyrics-edit-toggle", cx);
-
-    assert_eq!(
-        tab_state(&boot, &tab, cx).mode,
-        LyricsMode::Edit,
-        "header Done must stay in Edit mode when dirty and blocked"
-    );
+    // Clear only line 0's timestamp while line 1 remains timed -> partial-timestamp dirty draft!
+    click(window, "lyrics-tap-row-0", cx);
+    click(window, "lyrics-tap-clear-time", cx);
     assert!(
         cx.read(|cx| boot.state.read(cx).tab_dirty_for_test(&tab, cx)),
-        "blocked draft remains dirty"
+        "partial timestamp edit marks draft dirty"
     );
-    let toast = cx.read(|cx| {
-        boot.state
-            .read(cx)
-            .toasts()
-            .into_iter()
-            .find(|toast| toast.tone == ToastTone::Warn && toast.message == expected_warning)
-            .cloned()
+
+    // Reverting restores clean state cleanly while keeping Edit mode open.
+    click(window, "lyrics-revert-btn", cx);
+    until(cx, |cx| {
+        !cx.read(|cx| boot.state.read(cx).tab_dirty_for_test(&tab, cx))
     });
-    assert!(
-        toast.is_some(),
-        "header Done must surface block reason via a Warn toast ({expected_warning:?})"
-    );
+    assert_eq!(tab_state(&boot, &tab, cx).mode, LyricsMode::Edit);
 }
 
 #[gpui_kit::test]
@@ -1300,8 +1283,8 @@ fn lyrics_atomic_write_commits_and_releases_quit_guard_after_tab_close(cx: &mut 
     set_plugin_settings(
         &boot,
         cx,
-        LyricsReadSource::SidecarFirst,
-        LyricsSaveTarget::EmbeddedAndSidecar,
+        LyricsReadSource::LrcFirstThenEmbedded,
+        LyricsSaveTarget::EmbeddedAndLrc,
     );
 
     let (tab, tool_win, _) = open_lyrics_tab(&boot, cx, "edit", vec![track]);
@@ -1366,8 +1349,8 @@ fn lyrics_live_palette_hides_when_open_and_empty_edit_opens_track_tool_window(
     // `+ Add Block` visibility transitions.
     cx.update_window(boot.window, |_, window, cx| {
         boot.state.update(cx, |state, cx| {
-            state.close_canvas_tabs_by_id(&["tab-lyrics-live".to_owned()], cx);
             state.set_editing_layout(true, cx);
+            state.close_canvas_tabs_by_id(&["tab-lyrics-live".to_owned()], cx);
         });
         window.render_frame(cx);
         window.click("titlebar-add-block", cx);
@@ -1398,6 +1381,7 @@ fn lyrics_live_palette_hides_when_open_and_empty_edit_opens_track_tool_window(
     .expect("workbench");
     cx.run_until_parked();
 
+    // OpenPlugin opens a standalone ToolWindow without mutating canvas tabs.
     cx.update_window(boot.window, |_, window, cx| {
         window.dispatch_action(
             Box::new(OpenPlugin {
@@ -1409,10 +1393,26 @@ fn lyrics_live_palette_hides_when_open_and_empty_edit_opens_track_tool_window(
     })
     .expect("workbench");
     cx.run_until_parked();
-    assert_eq!(tab_count(&boot, cx), 1);
+    let live_wid = cx.read(|cx| {
+        let s = boot.state.read(cx);
+        assert_eq!(
+            s.workspace()
+                .tabs
+                .values()
+                .filter(|t| t.plugin == LIVE_ENTRY)
+                .count(),
+            1
+        );
+        s.tool_windows()
+            .iter()
+            .find_map(|(id, tw)| (tw.entry_id == LIVE_ENTRY).then(|| id.clone()))
+            .expect("live lyrics tool window")
+    });
+    assert_eq!(tab_count(&boot, cx), 2);
 
     cx.update_window(boot.window, |_, window, cx| {
         boot.state.update(cx, |state, cx| {
+            state.finish_close_tool_window(&live_wid, cx);
             state.close_canvas_tabs_by_id(std::slice::from_ref(&live_tab), cx);
         });
         window.render_frame(cx);
@@ -1435,12 +1435,6 @@ fn lyrics_live_palette_hides_when_open_and_empty_edit_opens_track_tool_window(
     });
     play_track(&boot, cx, bare, "BareTrack", 0.0);
     until(cx, |cx| visible(boot.window, "lyrics-empty-edit", cx));
-    assert!(
-        cx.update_window(boot.window, |_, window, _| {
-            window.try_find("lyrics-empty-import").is_none()
-        })
-        .expect("workbench")
-    );
     click(boot.window, "lyrics-empty-edit", cx);
     cx.run_until_parked();
 

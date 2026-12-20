@@ -1,5 +1,5 @@
-//! 40px window chrome: symmetric three-column bar with a viewport-centered `⌘K` trigger,
-//! the transcode pill, and Edit Mode controls.
+//! 40px window chrome: symmetric three-column bar with a viewport-centered `⌘K` trigger
+//! and Edit Mode controls.
 
 use super::client_caption_controls::{client_caption_controls, titlebar_mouse_down};
 use crate::canvas::PalettePopoverContent;
@@ -7,18 +7,17 @@ use crate::state::{CommandCenterMode, WorkbenchState};
 use crate::welcome::{PRESET_CARDS, preset_menu_id};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{LogicalStyledExt, TestSupportExt, TestTextExt};
-use gpui_kit::component::Icon;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, ClickEvent, Context, Entity, IntoElement, Keystroke, MouseButton,
-    ParentElement, Pixels, Render, SharedString, Styled, Subscription, Window, WindowControlArea,
-    div, px,
+    ParentElement, Pixels, Render, ScrollHandle, SharedString, Styled, Subscription, Window,
+    WindowControlArea, div, px,
 };
-use rv_core::{CanvasResizeMode, SupportedPlatform, TOP_BAR_HEIGHT, current_platform};
-use rv_ui_kit::components::{
-    AnchoredPopover, MonoButton, MonoButtonSize, MonoButtonVariant, MonoKbd, MonoMenu,
-    MonoPopupMenuItem, MonoProgress, MonoProgressSize, PopoverAlign,
+use rv_components::{
+    AnchoredPopover, ControlSize, Divider, DividerTone, Icon, InteractiveSurface, MonoButton,
+    MonoButtonVariant, MonoKbd, MonoMenu, MonoPopupMenuItem, PopoverAlign,
 };
+use rv_core::{CanvasResizeMode, SupportedPlatform, TOP_BAR_HEIGHT};
 use rv_ui_kit::theme::{MonoTheme, metrics};
 
 const TOP_BAR_H: Pixels = px(TOP_BAR_HEIGHT as f32);
@@ -35,13 +34,11 @@ const CAPTION_COUNTERWEIGHT_MIN_W: f32 = 640.;
 /// Unclipped width the trailing wing needs for the icon-only Edit Mode variant below
 /// `COMPACT_EDIT_WIDTH_THRESHOLD` (4 `CONTROL_H_SM` buttons + 4 gaps + buffer).
 const WING_EDIT_COMPACT_W: f32 = 132.;
-const TRANSCODE_PILL_MAX_W: Pixels = px(200.);
-const TRANSCODE_PROGRESS_W: Pixels = px(44.);
 const PRESETS_MENU_MIN_W: Pixels = px(248.);
 const COMPACT_WIDTH_THRESHOLD: f32 = 360.;
 const COMPACT_EDIT_WIDTH_THRESHOLD: f32 = 760.;
 
-/// Conservative width estimate for the four full-label `MonoButtonSize::Sm` Edit Mode
+/// Conservative width estimate for the four full-label `ControlSize::Default` Edit Mode
 /// controls so the trailing wing reserves enough width across every locale and font scale.
 fn estimate_edit_buttons_width(labels: [&str; 4], rem_scale: f32) -> f32 {
     // 4 buttons × (2*SPACE_12 + 16px icon + 4px gap) + 4 row gaps (6px) + 4×2px borders + 12px buffer
@@ -67,6 +64,7 @@ fn estimate_edit_buttons_width(labels: [&str; 4], rem_scale: f32) -> f32 {
 /// Main window title bar entity (observes `WorkbenchState` only, never `CanvasLayoutSlice`).
 pub struct TopTitlebar {
     state: Entity<WorkbenchState>,
+    palette_scroll: ScrollHandle,
     #[cfg(test)]
     pub(crate) render_count_for_test: usize,
     _subs: Vec<Subscription>,
@@ -79,6 +77,7 @@ impl TopTitlebar {
         let sub_state = cx.observe(&state, |_, _, cx| cx.notify());
         Self {
             state,
+            palette_scroll: ScrollHandle::new(),
             #[cfg(test)]
             render_count_for_test: 0,
             _subs: vec![sub_state],
@@ -121,13 +120,12 @@ impl Render for TopTitlebar {
         let resize_mode = workbench.workspace().resize_mode;
         let palette_open = workbench.block_palette_open();
         let presets_open = workbench.presets_popover_open();
-        let transcode_summary = workbench.active_transcode_summary();
         let query = workbench
             .search_query()
             .map(ToString::to_string)
             .or_else(|| workbench.search_text().map(str::to_owned))
             .unwrap_or_default();
-        let mac = current_platform() == SupportedPlatform::Darwin;
+        let mac = workbench.app().app_capabilities().platform == SupportedPlatform::Darwin;
         let search_label = workbench.t("shell.commandCenter.placeholder");
         let rtl = workbench.is_rtl();
         let mac_traffic = mac && caption.is_none();
@@ -189,12 +187,7 @@ impl Render for TopTitlebar {
         } else if editing {
             edit_wing
         } else {
-            let pill = if transcode_summary.is_some() {
-                f32::from(TRANSCODE_PILL_MAX_W)
-            } else {
-                0.0
-            };
-            pill + rtl_traffic_extra
+            rtl_traffic_extra
         };
         let required_wing = wing_needed.max(if leading_traffic_inset {
             f32::from(TRAFFIC_EXTRA_INSET)
@@ -213,6 +206,7 @@ impl Render for TopTitlebar {
         } else if editing {
             render_edit_controls(
                 &self.state,
+                self.palette_scroll.clone(),
                 palette_open,
                 presets_open,
                 resize_mode,
@@ -224,15 +218,7 @@ impl Render for TopTitlebar {
             )
             .into_any_element()
         } else {
-            render_normal_controls(
-                &self.state,
-                transcode_summary,
-                compact,
-                rtl_traffic,
-                &theme,
-                cx,
-            )
-            .into_any_element()
+            render_normal_controls(&self.state, rtl_traffic, cx).into_any_element()
         };
 
         let inner = if is_welcome {
@@ -259,7 +245,7 @@ impl Render for TopTitlebar {
                 .h_full()
                 .flex_row_dir(cx)
                 .items_center()
-                .gap_2()
+                .gap(metrics::SPACE_8)
                 .child(selection_clear_drag_area(
                     "titlebar-leading",
                     leading_traffic_inset.then_some(TRAFFIC_EXTRA_INSET),
@@ -288,21 +274,15 @@ impl Render for TopTitlebar {
                 .child(trailing)
         };
 
-        let mut bar = div()
-            .id("top-titlebar")
-            .h(TOP_BAR_H)
+        let mut bar_row = div()
+            .flex_1()
+            .min_h_0()
             .w_full()
-            .flex_shrink_0()
             .flex_row_dir(cx)
             .items_center()
-            .px(metrics::SPACE_10)
-            .bg(theme.bg_chrome)
-            .border_b(px(1.))
-            .border_color(theme.border)
-            .on_mouse_down(MouseButton::Left, titlebar_mouse_down)
-            .on_mouse_down(MouseButton::Right, titlebar_mouse_down);
+            .px(metrics::SPACE_10);
         if counterweight_w > 0.0 {
-            bar = bar.child(
+            bar_row = bar_row.child(
                 div()
                     .w(CAPTION_COUNTERWEIGHT_W)
                     .h_full()
@@ -310,7 +290,19 @@ impl Render for TopTitlebar {
                     .window_control_area(WindowControlArea::Drag),
             );
         }
-        bar.child(inner).children(caption).test_support()
+        div()
+            .id("top-titlebar")
+            .h(TOP_BAR_H)
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .bg(theme.bg_chrome)
+            .on_mouse_down(MouseButton::Left, titlebar_mouse_down)
+            .on_mouse_down(MouseButton::Right, titlebar_mouse_down)
+            .child(bar_row.child(inner).children(caption))
+            .child(Divider::horizontal(theme).tone(DividerTone::Default))
+            .test_support()
     }
 }
 
@@ -332,8 +324,8 @@ fn selection_clear_drag_area(
             if !ev.modifiers.shift
                 && !ev.modifiers.platform
                 && !ev.modifiers.control
-                && !rv_ui_kit::components::has_active_popup(window, cx)
-                && !rv_ui_kit::components::has_active_modal(window, cx)
+                && !rv_components::has_active_popup(window, cx)
+                && !rv_components::has_active_modal(window, cx)
             {
                 state.update(cx, |s, cx| {
                     if !s.selected_track_ids().is_empty() {
@@ -346,86 +338,23 @@ fn selection_clear_drag_area(
 
 fn render_normal_controls(
     state: &Entity<WorkbenchState>,
-    transcode_summary: Option<(usize, usize)>,
-    compact: bool,
     rtl_traffic: bool,
-    theme: &MonoTheme,
     cx: &App,
 ) -> impl IntoElement {
-    let workbench = state.read(cx);
-
     // Keep padding off the flex item itself so `#titlebar-trailing` and `#titlebar-leading`
     // share an identical zero flex basis in both LTR and RTL.
-    let mut row = div()
+    let row = div()
         .size_full()
         .flex_row_dir(cx)
         .items_center()
         .justify_flex_end()
-        .gap_1p5()
+        .gap(metrics::SPACE_6)
         .when(rtl_traffic, |this| this.pl(TRAFFIC_EXTRA_INSET))
         .child(selection_clear_drag_area(
             "titlebar-drag-trailing",
             None,
             state.clone(),
         ));
-
-    if let Some((processed, total)) = transcode_summary {
-        let proc_str = processed.to_string();
-        let tot_str = total.to_string();
-        let pill_text = workbench.t_args(
-            "shell.layout.transcodePill",
-            &[("processed", &proc_str), ("total", &tot_str)],
-        );
-        let pill_a11y = workbench.t_args(
-            "shell.layout.transcodePillLabel",
-            &[("processed", &proc_str), ("total", &tot_str)],
-        );
-        let pct = if total > 0 {
-            ((processed as f32 / total as f32) * 100.0).clamp(0.0, 100.0)
-        } else {
-            0.0
-        };
-        let state_pill = state.clone();
-        row = row.child(
-            MonoButton::bare("titlebar-transcode-pill")
-                .variant(MonoButtonVariant::Subtle)
-                .size(MonoButtonSize::Sm)
-                .a11y_label(pill_a11y)
-                .custom_content()
-                .on_press(move |_, cx| {
-                    state_pill.update(cx, |s, cx| {
-                        let _ = s.focus_or_place_canvas_entry("transcode.queue", cx);
-                    });
-                })
-                .build_base(theme)
-                .flex_shrink_0()
-                .max_w(TRANSCODE_PILL_MAX_W)
-                .bg(theme.accent_soft.opacity(0.45))
-                .border_color(theme.accent.opacity(0.35))
-                .child(
-                    div()
-                        .flex_row_dir(cx)
-                        .items_center()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .truncate()
-                                .text_size(metrics::FONT_SIZE_XS)
-                                .text_color(theme.fg)
-                                .child(pill_text),
-                        )
-                        .when(!compact, |this| {
-                            this.child(
-                                div().w(TRANSCODE_PROGRESS_W).child(
-                                    MonoProgress::new("titlebar-transcode-progress", *theme)
-                                        .value(pct)
-                                        .size(MonoProgressSize::Xs),
-                                ),
-                            )
-                        }),
-                ),
-        );
-    }
 
     div()
         .id("titlebar-trailing")
@@ -450,6 +379,7 @@ struct PresetsMenuToggleState {
 )]
 fn render_edit_controls(
     state: &Entity<WorkbenchState>,
+    palette_scroll: ScrollHandle,
     palette_open: bool,
     presets_open: bool,
     resize_mode: CanvasResizeMode,
@@ -474,9 +404,9 @@ fn render_edit_controls(
     });
 
     let btn_size = if compact {
-        MonoButtonSize::Xs
+        ControlSize::Compact
     } else {
-        MonoButtonSize::Sm
+        ControlSize::Default
     };
 
     let state_palette_toggle = state.clone();
@@ -489,18 +419,19 @@ fn render_edit_controls(
     .variant(MonoButtonVariant::Secondary)
     .size(btn_size)
     .active_toggle(palette_open)
+    .theme(*theme)
     .on_press(move |_, cx| {
         state_palette_toggle.update(cx, |s, cx| {
             let next = !s.block_palette_open();
             s.set_block_palette_open(next, cx);
         });
     })
-    .build_base(theme)
     .flex_shrink_0();
 
     let state_palette_change = state.clone();
     let palette_body = PalettePopoverContent::render(
         state,
+        palette_scroll,
         theme,
         move |entry_id, _, cx| {
             state_pick.update(cx, |s, cx| {
@@ -531,12 +462,12 @@ fn render_edit_controls(
             .icon(mode_icon)
             .a11y_label(mode_desc)
     }
-    .variant(MonoButtonVariant::Ghost)
+    .variant(MonoButtonVariant::Secondary)
     .size(btn_size)
     .on_press(move |_, cx| {
         state_mode.update(cx, |s, cx| s.toggle_canvas_resize_mode(cx));
     })
-    .build_base(theme)
+    .build(theme, cx)
     .flex_shrink_0();
 
     let presets_toggle_state =
@@ -566,7 +497,7 @@ fn render_edit_controls(
     .variant(MonoButtonVariant::Secondary)
     .size(btn_size)
     .active_toggle(presets_open)
-    .build_base(theme)
+    .theme(*theme)
     .flex_shrink_0()
     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
         presets_mouse_state.update(cx, |s, _| {
@@ -601,13 +532,10 @@ fn render_edit_controls(
                 state_presets_change.update(cx, |s, cx| s.set_presets_popover_open(open, cx));
             });
     if presets_open {
-        presets_popover = presets_popover.child(render_presets_menu(
-            state,
-            presets_session,
-            presets_label,
-            theme,
-            cx,
-        ));
+        presets_popover = presets_popover.child(
+            render_presets_menu(state, presets_session, presets_label, theme, cx)
+                .into_rendered(window, cx),
+        );
     }
 
     let state_done = state.clone();
@@ -618,12 +546,12 @@ fn render_edit_controls(
             .icon(IconName::Check)
             .a11y_label(done_a11y)
     }
-    .variant(MonoButtonVariant::Accent)
+    .variant(MonoButtonVariant::Primary)
     .size(btn_size)
     .on_press(move |_, cx| {
         state_done.update(cx, |s, cx| s.set_editing_layout(false, cx));
     })
-    .build_base(theme)
+    .build(theme, cx)
     .flex_shrink_0();
 
     div()
@@ -639,7 +567,7 @@ fn render_edit_controls(
                 .flex_row_dir(cx)
                 .items_center()
                 .justify_flex_end()
-                .gap_1p5()
+                .gap(metrics::SPACE_6)
                 .when(rtl_traffic, |this| this.pl(TRAFFIC_EXTRA_INSET))
                 .child(selection_clear_drag_area(
                     "titlebar-drag-trailing",
@@ -659,7 +587,7 @@ fn render_presets_menu(
     aria_label: String,
     theme: &MonoTheme,
     cx: &App,
-) -> AnyElement {
+) -> MonoMenu {
     let workbench = state.read(cx);
     let hint = workbench.t("shell.layout.presetsHint");
     let reset_label = workbench.t("shell.layout.reset");
@@ -708,7 +636,6 @@ fn render_presets_menu(
                     state_welcome.update(cx, |s, cx| s.open_welcome_walkthrough(cx));
                 }),
         )
-        .into_any_element()
 }
 
 fn command_trigger(
@@ -747,8 +674,7 @@ fn command_trigger(
                         state.open_command_center(CommandCenterMode::Search, cx);
                     });
                 })
-                .build_base(theme)
-                .h(metrics::CONTROL_H_MD)
+                .build(theme, cx)
                 .w_full()
                 .rounded(metrics::RADIUS_MD)
                 .px(metrics::SPACE_10)
@@ -783,25 +709,26 @@ fn command_trigger(
                         )
                         .when(!placeholder, |this| {
                             this.child(
-                                MonoButton::icon_only(
-                                    "titlebar-search-clear",
-                                    IconName::X,
-                                    clear_label,
-                                )
-                                .variant(MonoButtonVariant::Ghost)
-                                .size(MonoButtonSize::Xs)
-                                .on_press(move |_window, cx| {
-                                    cx.stop_propagation();
-                                    clear.update(cx, |state, cx| {
-                                        state.set_search_query(None, cx);
-                                        state.set_search_text("", cx);
-                                    });
-                                })
-                                .build_base(theme)
-                                .flex_shrink_0()
-                                .w(metrics::CONTROL_H_XS)
-                                .h(metrics::CONTROL_H_XS)
-                                .text_color(theme.fg_3),
+                                InteractiveSurface::new("titlebar-search-clear", *theme)
+                                    .accessibility_label(clear_label)
+                                    .flex_shrink_0()
+                                    .w(metrics::CONTROL_H_XS)
+                                    .h(metrics::CONTROL_H_XS)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(metrics::RADIUS_SM)
+                                    .text_color(theme.fg_3)
+                                    .hover(|s| s.bg(theme.surface_menu_hover).text_color(theme.fg))
+                                    .active(|s| s.bg(theme.surface_button_active))
+                                    .on_press(move |_window, cx| {
+                                        cx.stop_propagation();
+                                        clear.update(cx, |state, cx| {
+                                            state.set_search_query(None, cx);
+                                            state.set_search_text("", cx);
+                                        });
+                                    })
+                                    .child(Icon::new(IconName::X).size(metrics::ICON_SIZE_XS)),
                             )
                         })
                         .when_some(

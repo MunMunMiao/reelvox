@@ -183,10 +183,7 @@ pub(crate) fn parse_stored(value: &Value) -> Option<StoredMessage> {
     serde_json::from_value(value.clone()).ok()
 }
 
-#[cfg_attr(
-    not(feature = "test-support"),
-    expect(unreachable_pub, reason = "Exposed to chat integration tests")
-)]
+#[cfg(feature = "test-support")]
 /// `Context · 1.2k` at or above one thousand tokens, otherwise `~420 tok` (localized).
 pub fn format_context_budget(locale: Locale, tokens: i64) -> String {
     if tokens >= 1000 {

@@ -1480,7 +1480,7 @@ mod tests {
             ("empty.ogg", "ogg", "vorbis", 44_100, 2, 0, true),
             ("mac-399-tagged.ape", "ape", "ape", 44_100, 2, 16, true),
             ("tagged.wv", "wavpack", "wavpack", 44_100, 2, 16, true),
-            ("dsd_stereo.wv", "wavpack", "wavpack", 352_800, 2, 8, false),
+            ("dsd_stereo.wv", "wavpack", "dsd", 2_822_400, 2, 1, false),
             ("real_example.wma", "asf", "wma", 44_100, 2, 16, true),
             ("tagged.tta", "tta", "tta", 44_100, 2, 16, true),
             ("empty10ms.dsf", "dsf", "dsf", 2_822_400, 2, 1, true),
@@ -2067,6 +2067,42 @@ mod tests {
                 .properties
                 .contains_key("LYRICS:歌词")
         );
+    }
+
+    #[test]
+    fn wavpack_dsd_header_reports_1bit_2822400hz_dsd_properties() {
+        let dir = tempfile::tempdir().unwrap();
+        let wv_path = dir.path().join("synth-dsd64.wv");
+
+        // Minimal WavPack v5 DSD64 block:
+        // - version 0x410, DSD_FLAG (0x8000_0000), SRATE index 12 (88_200 Hz),
+        //   INITIAL_BLOCK (0x800) | FINAL_BLOCK (0x1000)
+        // - ID_DSD_BLOCK (0x0e) subblock with rate shift = 2 (88_200 << 2 = 352_800 byte rate)
+        let mut bytes = Vec::with_capacity(36);
+        let subblock = [0x0eu8, 0x01, 0x02, 0x00];
+        let block_size = 24u32 + subblock.len() as u32;
+        let flags: u32 = 0x8000_0000 | 0x0000_0800 | 0x0000_1000 | (12u32 << 23);
+
+        bytes.extend_from_slice(b"wvpk");
+        bytes.extend_from_slice(&block_size.to_le_bytes());
+        bytes.extend_from_slice(&0x0410u16.to_le_bytes());
+        bytes.push(0); // block_index_u8
+        bytes.push(0); // total_samples_u8
+        bytes.extend_from_slice(&3528u32.to_le_bytes()); // total_samples (10ms at 352.8k byte rate)
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // block_index
+        bytes.extend_from_slice(&3528u32.to_le_bytes()); // block_samples
+        bytes.extend_from_slice(&flags.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // crc
+        bytes.extend_from_slice(&subblock);
+        fs::write(&wv_path, &bytes).unwrap();
+
+        let meta = read_audio_metadata(&wv_path).unwrap();
+        assert_eq!(meta.container, "wavpack");
+        assert_eq!(meta.codec, "dsd");
+        assert_eq!(meta.bits_per_sample, 1);
+        assert_eq!(meta.sample_rate, 2_822_400);
+        assert_eq!(meta.channels, 2);
+        assert_eq!(meta.length_ms, 10);
     }
 
     fn png_1x1() -> Vec<u8> {

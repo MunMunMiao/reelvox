@@ -192,7 +192,9 @@ fn window_bounds_and_a_pending_workspace_change_both_persist(cx: &mut TestAppCon
     };
     cx.update(|cx| {
         state.update(cx, |state, cx| {
+            state.set_editing_layout(true, cx);
             state.toggle_canvas_resize_mode(cx);
+            state.set_editing_layout(false, cx);
             state.set_main_window_bounds(bounds.clone(), cx);
             let workspace = state.workspace();
             assert_ne!(workspace.resize_mode, stored_mode);
@@ -247,7 +249,9 @@ fn the_quit_flush_writes_every_pending_settings_write(cx: &mut TestAppContext) {
         state.update(cx, |state, cx| {
             state.set_theme(ThemePreference::Light, cx);
             state.set_locale(rv_core::Locale::Ja, cx);
+            state.set_editing_layout(true, cx);
             state.toggle_canvas_resize_mode(cx);
+            state.set_editing_layout(false, cx);
             state.set_main_window_bounds(bounds.clone(), cx);
             state.flush_pending_settings_writes(cx);
             assert!(!state.workspace_persist_pending());
@@ -276,69 +280,55 @@ fn the_quit_flush_writes_every_pending_settings_write(cx: &mut TestAppContext) {
     assert_eq!(refreshes(cx, &state), 0);
 }
 
-/// Without workspace restore the local workspace differs from the stored one on purpose. A
-/// window-geometry persist keeps the stored layout, and its own echo, even when drained before
-/// the persist completes, never swaps the stored layout into the window.
+/// During the first-launch Welcome walkthrough (`!has_persisted_workspace`), window-geometry
+/// updates stay local without writing an incomplete workspace, and persist cleanly once the
+/// initial workspace is committed.
 #[gpui_kit::test]
-fn an_own_workspace_echo_never_replaces_an_unrestored_local_workspace(cx: &mut TestAppContext) {
-    let (state, app) = boot_debounced(cx);
-    let tokio = cx.update(|cx| state.read(cx).tokio_handle().clone());
-    let mut stored = app.get_settings().unwrap().workspace;
-    stored.resize_mode = rv_core::CanvasResizeMode::FixedScroll;
-    let mut startup = app.get_settings().unwrap().startup;
-    startup.restore_workspace = false;
-    app.set_settings(SettingsPatch {
-        workspace: Some(Some(stored.clone())),
-        startup: Some(Some(startup)),
-        ..SettingsPatch::default()
-    })
-    .unwrap();
-    let unrestored = cx.update(|cx| {
-        cx.new(|cx| {
-            let mut state = WorkbenchState::new(app.clone(), tokio, cx);
+fn first_launch_welcome_window_bounds_stay_local_until_workspace_commits(cx: &mut TestAppContext) {
+    let Boot { state, .. } = crate::test_support::boot_first_run(cx);
+    let app = cx.update(|cx| {
+        state.update(cx, |state, _| {
             state.enable_debounced_workspace_persist_for_test();
-            state
+            state.app().clone()
         })
     });
+    let revision_before = app.settings_snapshot().unwrap().revision;
     let bounds = rv_core::WindowBounds {
         x: 30,
         y: 40,
         width: 1000,
         height: 700,
     };
-    let echo = app.settings_snapshot().unwrap().revision + 1;
     cx.update(|cx| {
-        unrestored.update(cx, |state, cx| {
-            assert_eq!(
-                state.workspace().resize_mode,
-                rv_core::CanvasResizeMode::FollowNoOverflow,
-                "not restored"
-            );
+        state.update(cx, |state, cx| {
+            assert!(state.is_welcome_active(), "first launch enters Welcome");
             state.set_main_window_bounds(bounds.clone(), cx);
-            // The persist's echo arrives first (another reader re-reads meanwhile).
-            state.apply_backend_event_for_test(
-                settings_changed(vec![SettingsKey::Workspace], echo),
-                cx,
-            );
+            assert!(!state.workspace_persist_pending());
+            assert_eq!(state.workspace().main_window_bounds.as_ref(), Some(&bounds));
         })
     });
     cx.executor()
         .advance_clock(crate::state::WORKSPACE_PERSIST_DEBOUNCE);
     cx.run_until_parked();
-    let persisted = app.get_settings().unwrap().workspace;
-    stored.main_window_bounds = Some(bounds.clone());
     assert_eq!(
-        persisted, stored,
-        "only the geometry changed in the stored workspace"
+        app.settings_snapshot().unwrap().revision,
+        revision_before,
+        "welcome window resize must not persist an unseeded workspace"
     );
+
     cx.update(|cx| {
-        let state = unrestored.read(cx);
-        assert!(state.settings_revision_for_test() >= echo);
-        assert_eq!(
-            state.workspace().resize_mode,
-            rv_core::CanvasResizeMode::FollowNoOverflow,
-            "the stored layout stays out of the window"
-        );
-        assert_eq!(state.workspace().main_window_bounds.as_ref(), Some(&bounds));
+        state.update(cx, |state, cx| {
+            state.skip_welcome(cx);
+            state.set_main_window_bounds(bounds.clone(), cx);
+            state.flush_pending_settings_writes(cx);
+        })
     });
+    assert_eq!(
+        app.get_settings()
+            .unwrap()
+            .workspace
+            .main_window_bounds
+            .as_ref(),
+        Some(&bounds)
+    );
 }

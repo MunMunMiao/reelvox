@@ -3,11 +3,11 @@ use std::sync::Arc;
 
 use gpui_kit::{AppContext as _, Context};
 use rv_app::LibraryReloadBundle;
+use rv_components::ToastTone;
 use rv_core::{
     LibraryFilters, RpcErrorPayload, SortDir, SortField, SortSpec, TrackIdParams,
     TrackWorklistsParams,
 };
-use rv_ui_kit::components::ToastTone;
 
 use super::{LibraryState, PendingLocate};
 

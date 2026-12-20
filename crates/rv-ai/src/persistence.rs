@@ -268,16 +268,13 @@ impl ChatPersistence {
             .map(str::to_owned);
         let now = rv_core::now_iso();
         let (provider_found, worklist_found, model, created_id) = self.db.with_conn(|conn| {
-            let mut provider_stmt = conn.prepare_cached(
-                r#"SELECT "id", "default_model" FROM "providers" WHERE "id" = ?1"#,
-            )?;
+            let mut provider_stmt =
+                conn.prepare_cached(r#"SELECT "id" FROM "providers" WHERE "id" = ?1"#)?;
             let provider = provider_stmt
-                .query_row([input.provider_id], |row| {
-                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-                })
+                .query_row([input.provider_id], |row| row.get::<_, i64>(0))
                 .optional()
                 .map_err(rv_db::DatabaseError::from)?;
-            let Some((_, default_model)) = provider else {
+            if provider.is_none() {
                 return Ok((false, true, String::new(), 0));
             };
             if let Some(worklist_id) = worklist_id
@@ -285,12 +282,19 @@ impl ChatPersistence {
             {
                 return Ok((true, false, String::new(), 0));
             }
-            let model = input
-                .model
-                .as_deref()
-                .unwrap_or(default_model.as_str())
-                .trim()
-                .to_owned();
+            let model = match input.model.as_deref() {
+                Some(raw) => raw.trim().to_owned(),
+                None => conn
+                    .prepare_cached(
+                        r#"SELECT "model_id" FROM "provider_models"
+                           WHERE "provider_id" = ?1 AND "enabled" = 1
+                           ORDER BY "position" ASC, "model_id" ASC LIMIT 1"#,
+                    )?
+                    .query_row([input.provider_id], |row| row.get::<_, String>(0))
+                    .optional()
+                    .map_err(rv_db::DatabaseError::from)?
+                    .unwrap_or_default(),
+            };
             if model.is_empty() {
                 return Ok((true, true, String::new(), 0));
             }

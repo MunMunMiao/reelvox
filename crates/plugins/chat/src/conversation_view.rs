@@ -109,7 +109,10 @@ pub struct ConversationView {
     pub(super) diff_open: HashSet<String>,
     pub(super) details_open: HashSet<String>,
     pub(super) compaction_open: HashSet<String>,
-    pub(super) scroller: Option<Entity<MessageScrollerState>>,
+    pub resolved_approvals: HashMap<String, rv_core::ToolApprovalDecision>,
+    pub approval_args_open: HashSet<String>,
+    pub(super) recovered_approvals: HashMap<String, Vec<message_parts::ToolApprovalState>>,
+    pub(super) scroller: Option<Entity<transcript_scroller::TranscriptScrollerState>>,
     pub(super) scroller_sub: Option<Subscription>,
     pub(super) scroller_sync: transcript_scroller::TranscriptScrollerSync,
     pub(super) disclosure_rev: u64,
@@ -290,6 +293,28 @@ impl ConversationView {
                     }
                 }
             }
+            if let Some(approvals) = self.recovered_approvals.get(id) {
+                for approval in approvals {
+                    let mut approval = approval.clone();
+                    if let Some(&decision) = self.resolved_approvals.get(&approval.request.call_id)
+                    {
+                        approval.status = message_parts::ToolApprovalStatus::Resolved(decision);
+                    }
+                    if !parts.iter().any(|part| {
+                        matches!(part, MessagePart::ToolApproval(existing)
+                            if existing.request.call_id == approval.request.call_id)
+                    }) {
+                        if let Some(pos) = parts.iter().position(|part| {
+                            matches!(part, MessagePart::ToolCall(call)
+                                if call.id == approval.request.call_id)
+                        }) {
+                            parts.insert(pos, MessagePart::ToolApproval(approval));
+                        } else {
+                            parts.push(MessagePart::ToolApproval(approval));
+                        }
+                    }
+                }
+            }
         }
         self.persisted_rev = self.persisted_rev.wrapping_add(1);
         self.live_rev = self.live_rev.wrapping_add(1);
@@ -384,6 +409,29 @@ impl ConversationView {
             .collect();
         if !recovered.is_empty() {
             self.recovered_receipts.insert(id.clone(), recovered);
+        }
+        if let ChatMessage::Assistant {
+            parts: prev_parts, ..
+        } = previous
+        {
+            let approvals: Vec<_> = prev_parts
+                .iter()
+                .filter_map(|part| match part {
+                    MessagePart::ToolApproval(approval) => {
+                        let mut approval = approval.clone();
+                        if let Some(&decision) =
+                            self.resolved_approvals.get(&approval.request.call_id)
+                        {
+                            approval.status = message_parts::ToolApprovalStatus::Resolved(decision);
+                        }
+                        Some(approval)
+                    }
+                    _ => None,
+                })
+                .collect();
+            if !approvals.is_empty() {
+                self.recovered_approvals.insert(id.clone(), approvals);
+            }
         }
     }
 }

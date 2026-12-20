@@ -6,7 +6,7 @@
 
 use gpui_kit::Pixels;
 use rv_audio::analysis::{FreqScale, SpectrumAnalyzer, SpectrumPeakMode};
-use rv_ui_kit::components::{PlotPainter, PlotPoint, PlotRect, PlotTextAlign};
+use rv_components::{PlotPainter, PlotPoint, PlotRect, PlotTextAlign};
 use rv_ui_kit::theme::{MeterPalette, metrics};
 
 use crate::state::SpectrumDisplayMode;
@@ -21,12 +21,6 @@ const GRID_TOP: f32 = 8.0;
 const GRID_BOTTOM: f32 = 18.0;
 /// Curve stroke width.
 const CURVE_STROKE: f32 = 1.5;
-/// Height of one segmented LED brick.
-const LED_HEIGHT: f32 = 3.0;
-/// Gap between segmented LED bricks.
-const LED_GAP: f32 = 2.0;
-/// Cap on LED rows so a very tall pane does not emit tens of thousands of quads per frame.
-const LED_MAX_ROWS: usize = 48;
 /// Peak cap bar height.
 const PEAK_CAP_HEIGHT: f32 = 2.0;
 /// Hover crosshair dash length.
@@ -99,8 +93,8 @@ pub(crate) fn paint(painter: &mut PlotPainter<'_>, data: &PaintData, rem_size: P
     }
     match data.display_mode {
         SpectrumDisplayMode::Bars => draw_bars(painter, plot, data),
-        SpectrumDisplayMode::Curve => draw_curves(painter, plot, data),
-        SpectrumDisplayMode::SegmentedLed => draw_segmented(painter, plot, data),
+        SpectrumDisplayMode::Curve => draw_curves(painter, plot, data, false),
+        SpectrumDisplayMode::FilledArea => draw_curves(painter, plot, data, true),
     }
     draw_peak_caps(painter, plot, data);
     draw_crosshair(painter, plot, data);
@@ -138,7 +132,7 @@ fn draw_bars(painter: &mut PlotPainter<'_>, plot: PlotRect, data: &PaintData) {
     }
 }
 
-fn draw_curves(painter: &mut PlotPainter<'_>, plot: PlotRect, data: &PaintData) {
+fn draw_curves(painter: &mut PlotPainter<'_>, plot: PlotRect, data: &PaintData, fill_area: bool) {
     let bands = data.bands.max(1);
     let step = plot.w / bands as f32;
     let single = data.series.len() <= 1;
@@ -158,58 +152,20 @@ fn draw_curves(painter: &mut PlotPainter<'_>, plot: PlotRect, data: &PaintData) 
         if points.len() < 2 {
             continue;
         }
-        let mut area = Vec::with_capacity(points.len() + 2);
-        area.push(PlotPoint {
-            x: plot.x,
-            y: plot.bottom(),
-        });
-        area.extend(points.iter().copied());
-        area.push(PlotPoint {
-            x: plot.right(),
-            y: plot.bottom(),
-        });
-        painter.fill_polygon(&area, color.alpha(if single { 0.18 } else { 0.10 }));
-        painter.stroke_polyline(&points, CURVE_STROKE, color);
-    }
-}
-
-fn draw_segmented(painter: &mut PlotPainter<'_>, plot: PlotRect, data: &PaintData) {
-    let bands = data.bands.max(1);
-    let (bar_w, gap) = compute_band_geometry(plot.w, bands);
-    let rows =
-        (((plot.h + LED_GAP) / (LED_HEIGHT + LED_GAP)).floor() as usize).clamp(2, LED_MAX_ROWS);
-    let stride = plot.h / rows as f32;
-    let brick_height = (stride - LED_GAP).max(1.0);
-    let single = data.series.len() <= 1;
-    for (lane, (levels, _)) in data.series.iter().enumerate() {
-        let base = if single {
-            data.palette.level_low
-        } else {
-            data.palette.series[lane % 6]
-        };
-        for (band, level) in levels.iter().take(bands).enumerate() {
-            let lit = (level.clamp(0.0, 1.0) * rows as f32).round() as usize;
-            for row in 0..lit.min(rows) {
-                let fraction = (row + 1) as f32 / rows as f32;
-                let color = if fraction >= 0.88 {
-                    data.palette.level_warn
-                } else if fraction >= 0.55 {
-                    data.palette.level_mid
-                } else {
-                    base
-                };
-                let color = if single { color } else { color.opacity(0.8) };
-                painter.fill_rect(
-                    PlotRect {
-                        x: plot.x + band as f32 * (bar_w + gap),
-                        y: plot.bottom() - row as f32 * stride - brick_height,
-                        w: bar_w,
-                        h: brick_height,
-                    },
-                    color,
-                );
-            }
+        if fill_area {
+            let mut area = Vec::with_capacity(points.len() + 2);
+            area.push(PlotPoint {
+                x: plot.x,
+                y: plot.bottom(),
+            });
+            area.extend(points.iter().copied());
+            area.push(PlotPoint {
+                x: plot.right(),
+                y: plot.bottom(),
+            });
+            painter.fill_polygon(&area, color.alpha(if single { 0.22 } else { 0.12 }));
         }
+        painter.stroke_polyline(&points, CURVE_STROKE, color);
     }
 }
 

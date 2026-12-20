@@ -1,33 +1,41 @@
-//! Two-step Welcome Walkthrough (Appearance + Initial Layout Presets).
+//! Two-step description-free Welcome Walkthrough (Appearance + Initial Layout Presets).
 
 mod presets;
 
 pub(crate) use presets::{PRESET_CARDS, preset_menu_id};
 
 use gpui_kit::assets::IconName;
-use gpui_kit::base::{LogicalStyledExt, RadioGroup, TestSupportExt};
+use gpui_kit::base::{LogicalStyledExt, RadioGroup, TestSupportExt, TestTextExt};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, Context, Entity, FocusHandle, IntoElement, ParentElement, Pixels, Render,
-    SharedString, Styled, Window, div, px,
+    ScrollHandle, SharedString, Styled, Window, div, px,
 };
-use rv_core::{ColorThemeId, LayoutPresetId, SUPPORTED_LOCALES, ThemePreference, ThemeTokens};
-use rv_ui_kit::components::{
-    BadgeVariant, BrandMark, MonoButton, MonoButtonSize, MonoButtonVariant, MonoSegmentedTab,
-    MonoSegmentedTabs, Panel, StatusBadge, SurfaceCard,
+use rv_components::{
+    BadgeVariant, BrandMark, ControlSize, FieldRow, Icon, ModalFooter, MonoButton,
+    MonoButtonVariant, MonoSegmentedTab, MonoSegmentedTabs, Panel, ScrollArea, SelectableCard,
+    StatusBadge, SurfaceCard, ThemePreviewCard,
 };
+use rv_core::{ColorThemeId, LayoutPresetId, SUPPORTED_LOCALES, ThemePreference};
 use rv_ui_kit::theme::{MonoTheme, metrics};
 
 use crate::state::WorkbenchState;
 
 const WELCOME_MAX_W: Pixels = px(780.);
-const THEME_CARD_MIN_W: Pixels = px(176.);
-const LOCALE_CHIP_MIN_W: Pixels = px(112.);
+const THEME_GRID_COLS: usize = 2;
+const LOCALE_GRID_COLS: usize = 5;
+const PRESET_GRID_COLS: usize = 2;
+
+/// Localized label for the 4 archival color themes (`rv_i18n::color_theme_label`).
+pub(crate) fn archival_theme_label(locale: rv_core::Locale, id: ColorThemeId) -> String {
+    rv_i18n::color_theme_label(locale, id).to_owned()
+}
 
 /// Full-window onboarding flow mounted under `ShellRoute::Welcome`.
 pub struct WelcomeWalkthroughView {
     state: Entity<WorkbenchState>,
     focus: FocusHandle,
+    scroll: ScrollHandle,
     last_step: u8,
     _sub: gpui_kit::Subscription,
 }
@@ -41,6 +49,7 @@ impl WelcomeWalkthroughView {
         Self {
             state,
             focus: cx.focus_handle().tab_stop(false),
+            scroll: ScrollHandle::new(),
             last_step,
             _sub,
         }
@@ -66,7 +75,6 @@ impl Render for WelcomeWalkthroughView {
             &[("step", &step.to_string()), ("total", "2")],
         );
         let title = workbench.t("shell.welcome.title");
-        let subtitle = workbench.t("shell.welcome.subtitle");
         let skip_label = workbench.t("shell.welcome.skip");
         let back_label = workbench.t("shell.welcome.back");
         let next_label = workbench.t("shell.welcome.next");
@@ -81,56 +89,44 @@ impl Render for WelcomeWalkthroughView {
             .flex_row_dir(cx)
             .items_center()
             .justify_between()
-            .gap_3()
+            .gap(metrics::SPACE_12)
             .child(
                 div()
                     .flex_row_dir(cx)
                     .items_center()
-                    .gap_3()
+                    .gap(metrics::SPACE_12)
                     .child(BrandMark::new(metrics::CONTROL_H_MD, theme))
                     .child(
                         div()
-                            .flex()
-                            .flex_col()
-                            .gap_0p5()
+                            .flex_row_dir(cx)
+                            .items_center()
+                            .gap(metrics::SPACE_8)
                             .child(
                                 div()
-                                    .flex_row_dir(cx)
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .text_size(metrics::FONT_SIZE_XL)
-                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                            .text_color(theme.fg)
-                                            .child(title),
-                                    )
-                                    .child(
-                                        StatusBadge::new(
-                                            "welcome-step-badge",
-                                            step_text,
-                                            BadgeVariant::Neutral,
-                                            theme,
-                                        )
-                                        .into_any_element(),
-                                    ),
+                                    .text_size(metrics::FONT_SIZE_XL)
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(theme.fg)
+                                    .child(title),
                             )
                             .child(
-                                div()
-                                    .text_size(metrics::FONT_SIZE_SM)
-                                    .text_color(theme.fg_2)
-                                    .child(subtitle),
+                                StatusBadge::new(
+                                    "welcome-step-badge",
+                                    step_text,
+                                    BadgeVariant::Neutral,
+                                    theme,
+                                )
+                                .into_any_element(),
                             ),
                     ),
             )
             .child(
                 MonoButton::new("welcome-skip", skip_label)
                     .variant(MonoButtonVariant::Ghost)
-                    .size(MonoButtonSize::Sm)
+                    .size(ControlSize::Default)
                     .on_press(move |_, cx| {
                         state_skip.update(cx, |s, cx| s.skip_welcome(cx));
                     })
-                    .build_base(&theme),
+                    .build(&theme, cx),
             );
 
         let body: AnyElement = if step == 1 {
@@ -139,6 +135,7 @@ impl Render for WelcomeWalkthroughView {
                 current_pref,
                 current_color,
                 current_locale,
+                rtl,
                 &theme,
                 cx,
             )
@@ -148,43 +145,66 @@ impl Render for WelcomeWalkthroughView {
 
         let footer = if step == 1 {
             let state_next = self.state.clone();
-            div()
-                .flex_row_dir(cx)
-                .items_center()
-                .justify_end()
-                .gap_2()
-                .child(
-                    MonoButton::new("welcome-next", next_label)
-                        .variant(MonoButtonVariant::Primary)
-                        .size(MonoButtonSize::Md)
-                        .icon(IconName::ArrowRight)
-                        .on_press(move |_, cx| {
-                            state_next.update(cx, |s, cx| s.set_welcome_step(2, cx));
-                        })
-                        .build_base(&theme),
-                )
+            let next_arrow = if rtl {
+                IconName::ArrowLeft
+            } else {
+                IconName::ArrowRight
+            };
+            ModalFooter::new().child(
+                MonoButton::new("welcome-next", next_label.clone())
+                    .variant(MonoButtonVariant::Primary)
+                    .size(ControlSize::Large)
+                    .custom_content()
+                    .on_press(move |_, cx| {
+                        state_next.update(cx, |s, cx| s.set_welcome_step(2, cx));
+                    })
+                    .build(&theme, cx)
+                    .child(
+                        div()
+                            .flex_row_dir(cx)
+                            .items_center()
+                            .gap(metrics::SPACE_6)
+                            .child(
+                                div()
+                                    .id("welcome-next-label")
+                                    .test_support()
+                                    .test_text(next_label.clone())
+                                    .child(next_label),
+                            )
+                            .child(
+                                div()
+                                    .id("welcome-next-arrow")
+                                    .test_support()
+                                    .flex()
+                                    .items_center()
+                                    .child(Icon::new(next_arrow).size(metrics::ICON_SIZE_SM)),
+                            ),
+                    ),
+            )
         } else {
             let state_back = self.state.clone();
             let state_start = self.state.clone();
-            div()
-                .flex_row_dir(cx)
-                .items_center()
+            let back_arrow = if rtl {
+                IconName::ArrowRight
+            } else {
+                IconName::ArrowLeft
+            };
+            ModalFooter::new()
                 .justify_between()
-                .gap_2()
                 .child(
                     MonoButton::new("welcome-back", back_label)
                         .variant(MonoButtonVariant::Secondary)
-                        .size(MonoButtonSize::Md)
-                        .icon(IconName::ArrowLeft)
+                        .size(ControlSize::Large)
+                        .icon(back_arrow)
                         .on_press(move |_, cx| {
                             state_back.update(cx, |s, cx| s.set_welcome_step(1, cx));
                         })
-                        .build_base(&theme),
+                        .build(&theme, cx),
                 )
                 .child(
                     MonoButton::new("welcome-confirm", start_label)
                         .variant(MonoButtonVariant::Primary)
-                        .size(MonoButtonSize::Md)
+                        .size(ControlSize::Large)
                         .icon(IconName::Check)
                         .on_press(move |_, cx| {
                             state_start.update(cx, |s, cx| {
@@ -192,7 +212,7 @@ impl Render for WelcomeWalkthroughView {
                                 s.complete_welcome_preset(preset, cx);
                             });
                         })
-                        .build_base(&theme),
+                        .build(&theme, cx),
                 )
         };
 
@@ -203,21 +223,26 @@ impl Render for WelcomeWalkthroughView {
             .flex_1()
             .size_full()
             .bg(theme.bg_canvas)
-            .overflow_y_scroll()
             .flex()
             .flex_col()
-            .items_center()
-            .p(metrics::SPACE_24)
             .child(
-                div()
-                    .w_full()
-                    .max_w(WELCOME_MAX_W)
+                ScrollArea::new("welcome-scroll", self.scroll.clone())
+                    .theme(theme)
                     .flex()
                     .flex_col()
-                    .gap(metrics::SPACE_16)
-                    .child(header)
-                    .child(body)
-                    .child(footer),
+                    .items_center()
+                    .p(metrics::SPACE_24)
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(WELCOME_MAX_W)
+                            .flex()
+                            .flex_col()
+                            .gap(metrics::SPACE_16)
+                            .child(header)
+                            .child(body)
+                            .child(footer),
+                    ),
             )
     }
 }
@@ -227,164 +252,185 @@ fn render_step_one(
     current_pref: ThemePreference,
     current_color: ColorThemeId,
     current_locale: rv_core::Locale,
+    rtl: bool,
     theme: &MonoTheme,
     cx: &App,
 ) -> AnyElement {
     let workbench = state.read(cx);
     let step_title = workbench.t("shell.welcome.step1.title");
-    let step_desc = workbench.t("shell.welcome.step1.desc");
     let mode_label = workbench.t("shell.welcome.step1.modeLabel");
     let theme_label = workbench.t("shell.welcome.step1.themeLabel");
     let locale_label = workbench.t("shell.welcome.step1.localeLabel");
 
     let selected_idx = match current_pref {
-        ThemePreference::Light => 0,
-        ThemePreference::Dark => 1,
-        ThemePreference::System => 2,
+        ThemePreference::System => 0,
+        ThemePreference::Light => 1,
+        ThemePreference::Dark => 2,
     };
     let state_mode = state.clone();
     let mode_tabs = MonoSegmentedTabs::new("welcome-mode-tabs", *theme)
         .selected_index(selected_idx)
         .tabs([
+            MonoSegmentedTab::new(workbench.t("shell.theme.system")).id("welcome-mode-system"),
             MonoSegmentedTab::new(workbench.t("shell.theme.light")).id("welcome-mode-light"),
             MonoSegmentedTab::new(workbench.t("shell.theme.dark")).id("welcome-mode-dark"),
-            MonoSegmentedTab::new(workbench.t("shell.theme.system")).id("welcome-mode-system"),
         ])
         .on_select(move |idx, _, cx| {
             let pref = match idx {
-                0 => ThemePreference::Light,
-                1 => ThemePreference::Dark,
+                1 => ThemePreference::Light,
+                2 => ThemePreference::Dark,
                 _ => ThemePreference::System,
             };
             state_mode.update(cx, |s, cx| s.set_theme(pref, cx));
         });
 
-    let theme_cards = ColorThemeId::ALL.into_iter().map(|candidate| {
-        let key_name = format!("settings.theme.{}.name", candidate.as_str());
-        let label = workbench.t(&key_name);
-        let selected = candidate == current_color;
-        let resolved_tokens = ThemeTokens::for_theme(candidate, current_pref, theme.is_dark);
-        let preview_theme = MonoTheme::from_tokens(resolved_tokens, theme.is_dark);
-        let state_pick = state.clone();
+    let default_badge_label = workbench.t("settings.appearance.defaultBadge");
+    let total_themes = ColorThemeId::ALL.len();
+    let theme_cards = ColorThemeId::ALL
+        .into_iter()
+        .enumerate()
+        .map(|(index, candidate)| {
+            let label = archival_theme_label(current_locale, candidate);
+            let selected = candidate == current_color;
+            let state_pick = state.clone();
+            let col = index % THEME_GRID_COLS;
+            let col_start = if rtl {
+                (THEME_GRID_COLS - col) as i16
+            } else {
+                col as i16 + 1
+            };
+            let row_start = (index / THEME_GRID_COLS) as i16 + 1;
 
-        MonoButton::bare(SharedString::from(format!(
-            "welcome-theme-{}",
-            candidate.as_str()
-        )))
-        .variant(MonoButtonVariant::Secondary)
-        .size(MonoButtonSize::Md)
-        .a11y_label(label.clone())
-        .custom_content()
-        .on_press(move |_, cx| {
-            state_pick.update(cx, |s, cx| s.set_color_theme(candidate, cx));
-        })
-        .build_base(theme)
-        .min_w(THEME_CARD_MIN_W)
-        .border_color(if selected { theme.accent } else { theme.border })
-        .bg(if selected {
-            theme.accent_soft.opacity(0.22)
-        } else {
-            theme.bg
-        })
-        .child(
+            let mut card = ThemePreviewCard::new(
+                SharedString::from(format!("welcome-theme-{}", candidate.as_str())),
+                label,
+                candidate,
+                *theme,
+            )
+            .checked(selected)
+            .preview_dark(theme.is_dark)
+            .show_preview(false)
+            .set_position(index + 1, total_themes)
+            .on_select(move |_, cx| {
+                state_pick.update(cx, |s, cx| s.set_color_theme(candidate, cx));
+            });
+            if candidate == ColorThemeId::ArchivalStone {
+                card =
+                    card.default_badge("welcome-theme-default-badge", default_badge_label.clone());
+            }
+
             div()
-                .flex_row_dir(cx)
-                .items_center()
-                .gap_2()
-                .child(
-                    SurfaceCard::subtle(*theme)
-                        .id(SharedString::from(format!(
-                            "welcome-theme-dot-{}",
-                            candidate.as_str()
-                        )))
-                        .size(metrics::ICON_SIZE_MD)
-                        .rounded_full()
-                        .bg(preview_theme.accent)
-                        .border_override(preview_theme.border_strong),
-                )
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(metrics::FONT_SIZE_SM)
-                        .text_color(theme.fg)
-                        .child(label),
-                ),
-        )
-        .into_any_element()
-    });
+                .col_start(col_start)
+                .row_start(row_start)
+                .w_full()
+                .min_w(px(0.))
+                .child(card)
+                .into_any_element()
+        });
 
-    let locale_buttons = SUPPORTED_LOCALES.into_iter().map(|locale| {
-        let selected = locale == current_locale;
-        let state_locale = state.clone();
-        MonoButton::new(
-            SharedString::from(format!("welcome-locale-{}", locale.code())),
-            locale.display_name().to_owned(),
-        )
-        .variant(if selected {
-            MonoButtonVariant::Accent
-        } else {
-            MonoButtonVariant::Secondary
-        })
-        .size(MonoButtonSize::Sm)
-        .on_press(move |_, cx| {
-            state_locale.update(cx, |s, cx| s.set_locale(locale, cx));
-        })
-        .build_base(theme)
-        .min_w(LOCALE_CHIP_MIN_W)
-        .into_any_element()
-    });
+    let total_locales = SUPPORTED_LOCALES.len();
+    let locale_cards = SUPPORTED_LOCALES
+        .into_iter()
+        .enumerate()
+        .map(|(index, locale)| {
+            let selected = locale == current_locale;
+            let state_locale = state.clone();
+            let col = index % LOCALE_GRID_COLS;
+            let col_start = if rtl {
+                (LOCALE_GRID_COLS - col) as i16
+            } else {
+                col as i16 + 1
+            };
+            let row_start = (index / LOCALE_GRID_COLS) as i16 + 1;
+            let display_name = locale.display_name().to_owned();
+            SelectableCard::new(
+                SharedString::from(format!("welcome-locale-{}", locale.code())),
+                *theme,
+            )
+            .checked(selected)
+            .set_position(index + 1, total_locales)
+            .accessibility_label(SharedString::from(display_name.clone()))
+            .on_change(move |_, _, cx| {
+                state_locale.update(cx, |s, cx| s.set_locale(locale, cx));
+            })
+            .col_start(col_start)
+            .row_start(row_start)
+            .w_full()
+            .min_w(px(0.))
+            .px(metrics::SPACE_8)
+            .py(metrics::SPACE_8)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .truncate()
+                    .text_size(metrics::FONT_SIZE_SM)
+                    .font_weight(if selected {
+                        gpui_kit::FontWeight::SEMIBOLD
+                    } else {
+                        gpui_kit::FontWeight::MEDIUM
+                    })
+                    .text_color(if selected { theme.accent } else { theme.fg })
+                    .child(display_name),
+            )
+            .into_any_element()
+        });
+
+    let mode_row = SurfaceCard::subtle(*theme)
+        .id("welcome-mode-card")
+        .w_full()
+        .overflow_hidden()
+        .child(
+            FieldRow::new("welcome-mode-row", mode_label, *theme)
+                .in_card()
+                .divider(false)
+                .control(mode_tabs),
+        );
 
     Panel::new(*theme)
         .p(metrics::SPACE_16)
         .gap(metrics::SPACE_16)
-        .child(step_header(step_title, step_desc, theme))
-        .child(step_section(mode_label, mode_tabs, theme))
+        .child(step_header(step_title, theme))
+        .child(mode_row)
         .child(step_section(
-            theme_label,
-            div()
-                .flex_row_dir(cx)
-                .flex_wrap()
-                .gap_2()
+            theme_label.clone(),
+            RadioGroup::new("welcome-themes-group")
+                .aria_label(theme_label)
+                .w_full()
+                .grid()
+                .grid_cols(THEME_GRID_COLS as u16)
+                .gap(metrics::SPACE_8)
                 .children(theme_cards),
             theme,
         ))
         .child(step_section(
-            locale_label,
-            div()
-                .flex_row_dir(cx)
-                .flex_wrap()
-                .gap_1p5()
-                .children(locale_buttons),
+            locale_label.clone(),
+            RadioGroup::new("welcome-locale-grid")
+                .aria_label(locale_label)
+                .w_full()
+                .grid()
+                .grid_cols(LOCALE_GRID_COLS as u16)
+                .gap(metrics::SPACE_8)
+                .children(locale_cards),
             theme,
         ))
         .into_any_element()
 }
 
-fn step_header(title: String, desc: String, theme: &MonoTheme) -> impl IntoElement {
+fn step_header(title: String, theme: &MonoTheme) -> impl IntoElement {
     div()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .child(
-            div()
-                .text_size(metrics::FONT_SIZE_LG)
-                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                .text_color(theme.fg)
-                .child(title),
-        )
-        .child(
-            div()
-                .text_size(metrics::FONT_SIZE_SM)
-                .text_color(theme.fg_2)
-                .child(desc),
-        )
+        .text_size(metrics::FONT_SIZE_LG)
+        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+        .text_color(theme.fg)
+        .child(title)
 }
 
 fn step_section(label: String, content: impl IntoElement, theme: &MonoTheme) -> impl IntoElement {
     div()
         .flex()
         .flex_col()
-        .gap_2()
+        .gap(metrics::SPACE_8)
         .child(
             div()
                 .text_size(metrics::FONT_SIZE_SM)
@@ -404,7 +450,6 @@ fn render_step_two(
 ) -> AnyElement {
     let workbench = state.read(cx);
     let step_title = workbench.t("shell.welcome.step2.title");
-    let step_desc = workbench.t("shell.welcome.step2.desc");
     let t = |key: &str| workbench.t(key);
 
     let total = PRESET_CARDS.len();
@@ -414,6 +459,7 @@ fn render_step_two(
             spec,
             index,
             total,
+            PRESET_GRID_COLS,
             spec.id == selected_preset,
             rtl,
             theme,
@@ -434,13 +480,14 @@ fn render_step_two(
     Panel::new(*theme)
         .p(metrics::SPACE_16)
         .gap(metrics::SPACE_16)
-        .child(step_header(step_title.clone(), step_desc, theme))
+        .child(step_header(step_title.clone(), theme))
         .child(
             RadioGroup::new("welcome-presets-group")
                 .aria_label(step_title)
-                .flex_row_dir(cx)
-                .flex_wrap()
-                .gap_3()
+                .w_full()
+                .grid()
+                .grid_cols(PRESET_GRID_COLS as u16)
+                .gap(metrics::SPACE_12)
                 .children(cards),
         )
         .into_any_element()

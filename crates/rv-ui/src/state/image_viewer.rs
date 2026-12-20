@@ -133,6 +133,9 @@ impl WorkbenchState {
     }
 
     /// Set zoom and pan together. Resetting zoom is a separate viewer action.
+    ///
+    /// Notifies only `viewer_transform_tick` (observed by `ImageViewerWindow`) rather than
+    /// `WorkbenchState` so 60–120 Hz lightbox zoom/pan never re-renders the main workbench window.
     pub fn set_image_transform(
         &mut self,
         zoom: f32,
@@ -150,7 +153,10 @@ impl WorkbenchState {
         self.image_viewer.zoom = clamped;
         self.image_viewer.pan_x = pan_x;
         self.image_viewer.pan_y = pan_y;
-        cx.notify();
+        self.viewer_transform_tick.update(cx, |tick, cx| {
+            *tick = tick.wrapping_add(1);
+            cx.notify();
+        });
     }
 
     pub fn reset_image_zoom(&mut self, cx: &mut Context<Self>) {
@@ -179,6 +185,7 @@ impl WorkbenchState {
         if let Some((track_id, hash)) = self.viewer_cover_key() {
             return self
                 .covers
+                .borrow()
                 .get(track_id, hash.as_deref())
                 .filter(|hit| hit.full_res)
                 .and_then(|hit| hit.image.clone());
@@ -190,7 +197,7 @@ impl WorkbenchState {
         self.viewer_decoding
             || (!self.viewer_decode_requested
                 && self.viewer_cover_key().is_some_and(|(track_id, hash)| {
-                    self.covers.is_inflight(track_id, hash.as_deref())
+                    self.covers.borrow().is_inflight(track_id, hash.as_deref())
                 }))
     }
 
@@ -208,10 +215,14 @@ impl WorkbenchState {
             return;
         }
         if let Some((track_id, requested)) = self.viewer_cover_key() {
-            if let Some(hit) = self.covers.get(track_id, requested.as_deref())
-                && hit.full_res
+            if let Some(hit) = self
+                .covers
+                .borrow()
+                .get(track_id, requested.as_deref())
+                .filter(|hit| hit.full_res)
+                .cloned()
             {
-                self.viewer_image = hit.image.clone();
+                self.viewer_image = hit.image;
                 self.viewer_decode_requested = true;
                 self.viewer_decoding = false;
                 return;
@@ -234,9 +245,9 @@ impl WorkbenchState {
                     if state.viewer_revision == revision {
                         match decoded {
                             Some((full, mut thumb_entry)) => {
+                                let mut covers = state.covers.borrow_mut();
                                 let shared = if thumb_entry.full_res {
-                                    state
-                                        .covers
+                                    covers
                                         .get(track_id, requested.as_deref())
                                         .filter(|existing| existing.full_res)
                                         .and_then(|existing| existing.image.as_ref())
@@ -251,7 +262,7 @@ impl WorkbenchState {
                                     if let Some(hash) = requested.as_ref()
                                         && let Some(thumb_img) = thumb_entry.image.as_ref()
                                     {
-                                        let shared_thumb = state.covers.insert_thumb(
+                                        let shared_thumb = covers.insert_thumb(
                                             hash.clone(),
                                             CachedThumb {
                                                 image: Arc::clone(thumb_img),
@@ -260,26 +271,28 @@ impl WorkbenchState {
                                         );
                                         thumb_entry.image = Some(shared_thumb.image);
                                     }
-                                    if state.covers.get(track_id, requested.as_deref()).is_none() {
-                                        state.covers.insert(track_id, requested, thumb_entry);
+                                    if covers.get(track_id, requested.as_deref()).is_none() {
+                                        covers.insert(track_id, requested, thumb_entry);
                                     }
                                     full
                                 };
+                                drop(covers);
                                 state.viewer_image = Some(resolved);
                             }
                             None => {
                                 state.viewer_image = None;
-                                if let Some((tid, hash)) = state.viewer_cover_key()
-                                    && state.covers.get(tid, hash.as_deref()).is_none()
-                                {
-                                    state.covers.insert(
-                                        tid,
-                                        hash,
-                                        CachedCover {
-                                            image: None,
-                                            full_res: true,
-                                        },
-                                    );
+                                if let Some((tid, hash)) = state.viewer_cover_key() {
+                                    let mut covers = state.covers.borrow_mut();
+                                    if covers.get(tid, hash.as_deref()).is_none() {
+                                        covers.insert(
+                                            tid,
+                                            hash,
+                                            CachedCover {
+                                                image: None,
+                                                full_res: true,
+                                            },
+                                        );
+                                    }
                                 }
                             }
                         }

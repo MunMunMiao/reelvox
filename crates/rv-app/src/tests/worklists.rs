@@ -92,6 +92,8 @@ fn id_lists_and_membership_counts_come_from_the_service() {
         .create_worklist(&rv_core::CreateWorklistParams {
             name: "Other".to_owned(),
             insert_at: None,
+            watched_root_path: None,
+            column_preset_id: None,
         })
         .unwrap()
         .id;
@@ -195,6 +197,8 @@ async fn async_forms_run_the_database_work_on_the_blocking_pool() {
         .create_worklist(&rv_core::CreateWorklistParams {
             name: "Target".to_owned(),
             insert_at: None,
+            watched_root_path: None,
+            column_preset_id: None,
         })
         .unwrap()
         .id;
@@ -232,6 +236,8 @@ fn paste_emits_one_event_and_rolls_back_completely_on_failure() {
         .create_worklist(&rv_core::CreateWorklistParams {
             name: "Target".to_owned(),
             insert_at: None,
+            watched_root_path: None,
+            column_preset_id: None,
         })
         .unwrap()
         .id;

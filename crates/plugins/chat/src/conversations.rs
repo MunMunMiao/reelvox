@@ -41,7 +41,7 @@ impl ChatView {
             cx.notify();
             return;
         }
-        if self.host.run_id(cx).as_deref() == Some("new")
+        if self.host.run_id(cx).as_deref().is_some_and(is_blank_run_id)
             && !self.is_streaming()
             && self.host.rebind_run_id(target, cx)
         {
@@ -111,8 +111,160 @@ impl ChatView {
         let seed = self.display_title(cx);
         self.rename_open = true;
         self.history_open = false;
+        self.delete_armed = false;
         self.pending_rename = Some(seed);
         cx.notify();
+    }
+
+    pub(crate) fn arm_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.chat.conversation_id.is_none() || self.busy_action {
+            return;
+        }
+        self.history_open = false;
+        self.rename_open = false;
+        self.delete_armed = true;
+        self.delete_cancel_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn has_exportable_messages(&self) -> bool {
+        !self.conversation.cached_messages().is_empty()
+    }
+
+    #[cfg_attr(
+        not(feature = "test-support"),
+        expect(unreachable_pub, reason = "Exposed to chat integration tests")
+    )]
+    pub fn export_markdown_text(&self, cx: &App) -> String {
+        let title = if !self.tab_title.trim().is_empty() {
+            self.tab_title.clone()
+        } else {
+            self.active_conversation()
+                .and_then(|conversation| conversation.title.as_ref())
+                .filter(|title| !title.trim().is_empty())
+                .cloned()
+                .unwrap_or_else(|| self.t(cx, "agent.tab.defaultTitle"))
+        };
+        let messages = self.conversation.cached_messages();
+        if messages.is_empty() {
+            return String::new();
+        }
+        let mut out = format!("# {title}\n");
+        let assistant_role = self.t(cx, "agent.role.assistant");
+        for item in messages.iter() {
+            match item.as_ref() {
+                transcript_cache::CachedMessage::User { content, .. } => {
+                    out.push_str("\n## User\n\n");
+                    out.push_str(content.as_ref());
+                    out.push('\n');
+                }
+                transcript_cache::CachedMessage::Assistant { plain_text, .. } => {
+                    if !plain_text.trim().is_empty() {
+                        out.push_str(&format!("\n## {assistant_role}\n\n"));
+                        out.push_str(plain_text.as_ref());
+                        out.push('\n');
+                    }
+                }
+                transcript_cache::CachedMessage::CompactionDivider { summary, .. } => {
+                    if !summary.trim().is_empty() {
+                        out.push_str("\n---\n\n");
+                        out.push_str(summary.as_ref());
+                        out.push('\n');
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub(crate) fn export_markdown(&mut self, cx: &mut Context<Self>) {
+        if self.busy_action {
+            return;
+        }
+        let markdown = self.export_markdown_text(cx);
+        if markdown.trim().is_empty() {
+            return;
+        }
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(markdown.clone()));
+        if self.host.services().native_dialogs_enabled(cx) {
+            let raw_title = self.display_title(cx);
+            let safe_name: String = raw_title
+                .chars()
+                .map(|ch| {
+                    if matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                        '-'
+                    } else {
+                        ch
+                    }
+                })
+                .collect();
+            let filename = format!("{}.md", safe_name.trim());
+            self.spawn_io(
+                cx,
+                async move {
+                    let handle = rfd::AsyncFileDialog::new()
+                        .set_file_name(filename)
+                        .save_file()
+                        .await?;
+                    tokio::fs::write(handle.path(), markdown.as_bytes())
+                        .await
+                        .ok()
+                },
+                |pane, saved, cx| {
+                    if saved.is_some() {
+                        pane.toast(cx, "agent.menu.exportSuccess", ToastTone::Ok);
+                    }
+                },
+            );
+        } else {
+            self.toast(cx, "agent.menu.exportSuccess", ToastTone::Ok);
+        }
+    }
+
+    #[cfg_attr(
+        not(feature = "test-support"),
+        expect(unreachable_pub, reason = "Exposed to chat integration tests")
+    )]
+    pub fn clear_display(&mut self, cx: &mut Context<Self>) {
+        if self.is_streaming() || self.busy_action {
+            return;
+        }
+        let worklist = self.conversation.worklist;
+        self.conversation = ConversationView::default();
+        self.conversation.worklist = worklist;
+        self.sync_active_transcript_scroller(true, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn undo_latest_batch(&mut self, cx: &mut Context<Self>) {
+        if self.busy_action {
+            return;
+        }
+        let latest = self
+            .conversation
+            .cached_messages()
+            .iter()
+            .rev()
+            .find_map(|msg| match msg.as_ref() {
+                transcript_cache::CachedMessage::Assistant { raw, .. } => tool_calls(raw)
+                    .into_iter()
+                    .rev()
+                    .filter_map(message_parts::result_batch)
+                    .map(|b| b.batch_id)
+                    .find(|id| !self.undone_batches.contains(id) && !self.undo_busy.contains(id)),
+                _ => None,
+            })
+            .or_else(|| {
+                self.host
+                    .services()
+                    .last_edit_batch_id(cx)
+                    .filter(|id| !self.undone_batches.contains(id) && !self.undo_busy.contains(id))
+            });
+        if let Some(batch_id) = latest {
+            self.undo_write(batch_id, cx);
+        } else {
+            self.toast(cx, "agent.slash.noUndoBatch", ToastTone::Warn);
+        }
     }
 
     pub(crate) fn cancel_rename(&mut self, cx: &mut Context<Self>) {
@@ -222,6 +374,14 @@ impl ChatView {
                         pane.conversations.retain(|item| item.id != conversation_id);
                         if let Some(tab_id) = pane.tab_id.clone() {
                             pane.host.services().close_tab(&tab_id, cx);
+                            if pane.host.services().tab(&tab_id, cx).is_some() {
+                                if !pane.host.rebind_run_id("new", cx) {
+                                    let _ = pane.host.rebind_run_id(format!("new:{tab_id}"), cx);
+                                }
+                                pane.tab_title = String::new();
+                                pane.host.set_title(None, cx);
+                                pane.set_conversation(None, cx);
+                            }
                         } else {
                             pane.tab_title = String::new();
                             pane.set_conversation(None, cx);

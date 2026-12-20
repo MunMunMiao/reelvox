@@ -2,19 +2,15 @@
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::LogicalStyledExt;
-use gpui_kit::component::Icon;
-use gpui_kit::{
-    AnyElement, App, IntoElement, ParentElement, Pixels, SharedString, Styled, div, px,
-};
+use gpui_kit::{AnyElement, App, IntoElement, ParentElement, SharedString, Styled, div, px};
+use rv_components::{BadgeVariant, Icon, SelectableCard, StatusBadge, SurfaceCard};
 use rv_core::{CanvasItem, GRID_COLS, GRID_ROWS, LayoutPresetId, build_preset_workspace};
-use rv_ui_kit::components::{BadgeVariant, SelectableCard, StatusBadge};
 use rv_ui_kit::theme::{MonoTheme, metrics};
 
-const MINI_STAGE_W: f32 = 220.;
-const MINI_STAGE_H: f32 = 128.;
-const MINI_STAGE_PAD: f32 = 6.;
-const MINI_STAGE_GAP: f32 = 3.;
-const PRESET_CARD_MIN_W: Pixels = px(260.);
+const MINI_STAGE_W: f32 = 132.;
+const MINI_STAGE_H: f32 = 80.;
+const MINI_STAGE_PAD: f32 = 5.;
+const MINI_STAGE_GAP: f32 = 2.;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PresetCardSpec {
@@ -22,7 +18,6 @@ pub(crate) struct PresetCardSpec {
     pub(crate) control_id: &'static str,
     pub(crate) badge_id: &'static str,
     pub(crate) name_key: &'static str,
-    pub(crate) desc_key: &'static str,
     pub(crate) recommended: bool,
 }
 
@@ -32,7 +27,6 @@ pub(crate) const PRESET_CARDS: [PresetCardSpec; 4] = [
         control_id: "welcome-preset-classic",
         badge_id: "welcome-preset-classic-badge",
         name_key: "shell.welcome.preset.classic.name",
-        desc_key: "shell.welcome.preset.classic.desc",
         recommended: true,
     },
     PresetCardSpec {
@@ -40,7 +34,6 @@ pub(crate) const PRESET_CARDS: [PresetCardSpec; 4] = [
         control_id: "welcome-preset-pure",
         badge_id: "welcome-preset-pure-badge",
         name_key: "shell.welcome.preset.pure.name",
-        desc_key: "shell.welcome.preset.pure.desc",
         recommended: false,
     },
     PresetCardSpec {
@@ -48,7 +41,6 @@ pub(crate) const PRESET_CARDS: [PresetCardSpec; 4] = [
         control_id: "welcome-preset-mastering",
         badge_id: "welcome-preset-mastering-badge",
         name_key: "shell.welcome.preset.mastering.name",
-        desc_key: "shell.welcome.preset.mastering.desc",
         recommended: false,
     },
     PresetCardSpec {
@@ -56,7 +48,6 @@ pub(crate) const PRESET_CARDS: [PresetCardSpec; 4] = [
         control_id: "welcome-preset-blank",
         badge_id: "welcome-preset-blank-badge",
         name_key: "shell.welcome.preset.blank.name",
-        desc_key: "shell.welcome.preset.blank.desc",
         recommended: false,
     },
 ];
@@ -78,6 +69,7 @@ pub(crate) fn render_preset_card(
     spec: PresetCardSpec,
     index: usize,
     total: usize,
+    grid_cols: usize,
     selected: bool,
     rtl: bool,
     theme: &MonoTheme,
@@ -87,23 +79,33 @@ pub(crate) fn render_preset_card(
 ) -> AnyElement {
     let preview = render_preset_mini_diagram(spec.id, rtl, theme);
     let title = t(spec.name_key);
-    let desc = t(spec.desc_key);
     let rec_label = t("shell.welcome.preset.recommended");
     let preset_id = spec.id;
     let a11y_label = if spec.recommended {
-        format!("{title} ({rec_label}) · {desc}")
+        format!("{title} ({rec_label})")
     } else {
-        format!("{title} · {desc}")
+        title.clone()
     };
+    let col = index % grid_cols;
+    let col_start = if rtl {
+        (grid_cols - col) as i16
+    } else {
+        col as i16 + 1
+    };
+    let row_start = (index / grid_cols) as i16 + 1;
 
-    let mut header = div()
-        .flex_row_dir(cx)
-        .items_center()
-        .justify_between()
-        .gap_2()
+    let mut label_col = div()
+        .flex_1()
+        .min_w(px(0.))
+        .flex()
+        .flex_col()
+        .items_start()
+        .justify_center()
+        .gap(metrics::SPACE_6)
         .child(
             div()
-                .flex_1()
+                .w_full()
+                .text_start(cx)
                 .truncate()
                 .text_size(metrics::FONT_SIZE_MD)
                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
@@ -111,8 +113,10 @@ pub(crate) fn render_preset_card(
                 .child(title),
         );
     if spec.recommended {
-        header = header.child(
-            StatusBadge::new(spec.badge_id, rec_label, BadgeVariant::Ok, *theme).into_any_element(),
+        label_col = label_col.child(
+            StatusBadge::new(spec.badge_id, rec_label, BadgeVariant::Ok, *theme)
+                .dot(true)
+                .into_any_element(),
         );
     }
 
@@ -125,12 +129,14 @@ pub(crate) fn render_preset_card(
         .set_position(index + 1, total)
         .accessibility_label(SharedString::from(a11y_label))
         .radius(metrics::RADIUS_LG)
-        .flex_1()
-        .min_w(PRESET_CARD_MIN_W)
+        .col_start(col_start)
+        .row_start(row_start)
+        .w_full()
+        .min_w(px(0.))
         .p(metrics::SPACE_12)
-        .flex()
-        .flex_col()
-        .gap_2()
+        .flex_row_dir(cx)
+        .items_center()
+        .gap(metrics::SPACE_12)
         .on_change(move |_, _, cx| {
             on_click(preset_id, false, cx);
         })
@@ -138,13 +144,7 @@ pub(crate) fn render_preset_card(
             on_dbl(preset_id, true, cx);
         })
         .child(preview)
-        .child(header)
-        .child(
-            div()
-                .text_size(metrics::FONT_SIZE_XS)
-                .text_color(theme.fg_2)
-                .child(desc),
-        )
+        .child(label_col)
         .into_any_element()
 }
 
@@ -156,15 +156,12 @@ fn render_preset_mini_diagram(preset: LayoutPresetId, rtl: bool, theme: &MonoThe
     let cell_h = usable_h / GRID_ROWS as f32;
     let half_gap = MINI_STAGE_GAP * 0.5;
 
-    let mut stage = div()
+    let mut stage = SurfaceCard::recessed(*theme)
         .relative()
+        .flex_shrink_0()
         .w(px(MINI_STAGE_W))
         .h(px(MINI_STAGE_H))
         .rounded(metrics::RADIUS_MD)
-        .bg(theme.bg_canvas)
-        // [DOMAIN_EXCEPTION] miniature layout preset preview
-        .border_1()
-        .border_color(theme.border)
         .overflow_hidden();
 
     if ws.items.is_empty() {
@@ -206,37 +203,23 @@ fn render_preset_mini_diagram(preset: LayoutPresetId, rtl: bool, theme: &MonoThe
                 raw_x
             };
             let is_group = matches!(item, CanvasItem::Group { .. });
-            let fill = if is_group {
-                theme.accent_soft.opacity(0.45)
+            let tile = if is_group {
+                SurfaceCard::subtle(*theme)
+                    .border_override(theme.accent)
+                    .bg(theme.accent_soft.opacity(0.45))
             } else {
-                theme.bg_elev
-            };
-            let stroke = if is_group {
-                theme.accent
-            } else {
-                theme.border_strong
+                SurfaceCard::elevated(*theme).border_override(theme.border_strong)
             };
             stage = stage.child(
-                div()
-                    .absolute()
+                tile.absolute()
                     .left(px(x))
                     .top(px(y))
                     .w(px(w.max(2.0)))
                     .h(px(h.max(2.0)))
-                    .rounded(metrics::RADIUS_SM)
-                    .bg(fill)
-                    // [DOMAIN_EXCEPTION] miniature layout preset preview
-                    .border_1()
-                    .border_color(stroke),
+                    .rounded(metrics::RADIUS_SM),
             );
         }
     }
 
-    div()
-        .w_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(stage)
-        .into_any_element()
+    stage.into_any_element()
 }

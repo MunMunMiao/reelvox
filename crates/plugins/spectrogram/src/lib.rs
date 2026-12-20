@@ -5,19 +5,18 @@ use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::{
-    AnyElement, AnyView, App, AppContext, Context, IntoElement as _, Pixels, SharedString,
-    WeakEntity, Window, px, size,
+    AnyView, App, AppContext, Context, Pixels, SharedString, WeakEntity, Window, px, size,
 };
-use rv_audio::{SpectrogramChannelMode, SpectrogramFreqScale, SpectrogramTimeAlign, WindowKind};
+use rv_audio::{SpectrogramFreqScale, SpectrogramTimeAlign, WindowKind};
+use rv_components::{OverflowMenuButton, ToastTone};
 use rv_core::{SpectrogramPaletteChoice, canonical_tracks_run_id, dedup_ids};
-use rv_plugin_api::realtime::{SettingsRows, spectrogram_palette_swatch};
+use rv_plugin_api::realtime::{AnalyzerMenuBuilder, spectrogram_palette_colors};
 use rv_plugin_api::tasks::spawn_blocking;
 use rv_plugin_api::{
     CommandContribution, EntryManifest, Invocation, LaunchPlan, LauncherContribution,
     MenuContribution, MenuGroup, MenuItemAction, PluginCategory, PluginEntry, PluginHost,
     PluginModule, SelectionScope, SimplePluginModule, SurfaceKind, encode_state,
 };
-use rv_ui_kit::components::{BlockSettingsFooterAction, BlockSettingsSection, ToastTone};
 use rv_ui_kit::theme::MonoTheme;
 
 use crate::export::ExportTrackMeta;
@@ -491,228 +490,183 @@ impl SpectrogramView {
         self.host.services().push_toast(message, tone, cx);
     }
 
-    fn config_sections(&self, theme: &MonoTheme, cx: &Context<Self>) -> Vec<BlockSettingsSection> {
-        let tab = self.tab_id.as_ref();
-        let config = &self.config;
-        let light_theme = !theme.is_dark;
-        let rows = SettingsRows::new(&self.host, cx);
-        let id = |group: &str| format!("spectrogram-{tab}-{group}");
-        let opt =
-            |group: &'static str| move |slug: &str| format!("spectrogram-{tab}-opt-{group}-{slug}");
-
-        let display_section = rows
-            .section("spectrogram.config.sectionDisplay")
-            .row(rows.drill_swatched(
-                (id("palette"), "palette"),
-                "spectrogram.config.palette",
-                PALETTE_ENTRIES,
-                config.palette,
-                opt("palette"),
-                |c| spectrogram_palette_swatch(c, light_theme),
-                |v, c, cx| v.edit(cx, |cfg| cfg.palette = c),
-            ))
-            .row(rows.segmented_table(
-                id("scale"),
-                "spectrogram.config.freqScale",
-                SCALE_ENTRIES,
-                config.freq_scale,
-                opt("scale"),
-                |v, sc, cx| v.edit(cx, |cfg| cfg.freq_scale = sc),
-            ))
-            .row(rows.switch(
-                id("grid"),
-                "spectrogram.config.showGrid",
-                config.show_grid,
-                |v, checked, cx| v.edit(cx, |cfg| cfg.show_grid = checked),
-            ))
-            .row(rows.switch(
-                id("guides"),
-                "spectrogram.config.showCutoffGuides",
-                config.show_cutoff_guides,
-                |v, checked, cx| v.edit(cx, |cfg| cfg.show_cutoff_guides = checked),
-            ))
-            .row(rows.switch(
-                id("diag"),
-                "spectrogram.config.showDiagnostics",
-                config.show_diagnostics,
-                |v, checked, cx| v.edit(cx, |cfg| cfg.show_diagnostics = checked),
-            ));
-
-        let analysis_section = rows
-            .section("spectrogram.config.sectionAnalysis")
-            .row(rows.drill(
-                (id("floor"), "floor"),
-                "spectrogram.config.floorDb",
-                &[-90, -120, -140],
-                config.floor_db,
-                |v| {
-                    (
-                        format!("spectrogram-{tab}-opt-floor-{v}"),
-                        format!("{v} dB"),
-                    )
-                },
-                |v, db, cx| v.edit(cx, |cfg| cfg.floor_db = db),
-            ))
-            .row(rows.segmented_inline(
-                id("ceiling"),
-                "spectrogram.config.ceilingDb",
-                &[0, -12],
-                config.ceiling_db,
-                |v| {
-                    (
-                        format!("spectrogram-{tab}-opt-ceiling-{v}"),
-                        format!("{v} dB"),
-                    )
-                },
-                |v, db, cx| v.edit(cx, |cfg| cfg.ceiling_db = db),
-            ))
-            .row(rows.segmented_inline(
-                id("fft"),
-                "spectrogram.config.fftSize",
-                &[1024usize, 2048, 4096, 8192],
-                config.fft_size,
-                |v| (format!("spectrogram-{tab}-opt-fft-{v}"), v.to_string()),
-                |v, n, cx| v.edit(cx, |cfg| cfg.fft_size = n),
-            ))
-            .row(rows.drill_table(
-                (id("window"), "window"),
-                "spectrogram.config.window",
-                WINDOW_ENTRIES,
-                config.window,
-                opt("window"),
-                |v, w, cx| v.edit(cx, |cfg| cfg.window = w),
-            ))
-            .row(rows.drill_table(
-                (id("channels"), "channels"),
-                "spectrogram.config.channelMode",
-                CHANNEL_ENTRIES,
-                config.channel_mode,
-                opt("channels"),
-                |v, m, cx| v.edit(cx, |cfg| cfg.channel_mode = m),
-            ))
-            .row(rows.drill_table(
-                (id("max-freq"), "max-freq"),
-                "spectrogram.config.maxFreq",
-                MAX_FREQ_ENTRIES,
-                config.cap_24khz,
-                opt("max-freq"),
-                |v, cap, cx| v.edit(cx, |cfg| cfg.cap_24khz = cap),
-            ));
-
-        let mut sections = vec![display_section, analysis_section];
-
-        // Section 3: Compare (only when 2+ tracks are mounted)
-        if self.slots.len() >= 2 {
-            let mut compare_section = rows
-                .section("spectrogram.config.sectionCompare")
-                .row(rows.drill_table(
-                    (id("compare-layout"), "compare-layout"),
-                    "spectrogram.config.compareLayout",
-                    LAYOUT_ENTRIES,
-                    config.compare_layout,
-                    opt("compare-layout"),
-                    |v, l, cx| v.edit(cx, |cfg| cfg.compare_layout = l),
-                ))
-                .row(rows.drill_table(
-                    (id("time-align"), "time-align"),
-                    "spectrogram.config.timeAlign",
-                    ALIGN_ENTRIES,
-                    config.time_align,
-                    opt("time-align"),
-                    |v, a, cx| v.edit(cx, |cfg| cfg.time_align = a),
-                ));
-
-            if self.slots.len() >= 3 {
-                let slot_indices: Vec<usize> = (0..self.slots.len()).collect();
-                let slot_label = |index: usize, fallback: &str| {
-                    self.slots.get(index).map_or_else(
-                        || fallback.to_owned(),
-                        |slot| slot.display_title(&self.host, cx),
-                    )
-                };
-                compare_section = compare_section
-                    .row(rows.drill(
-                        (id("compare-a"), "compare-a"),
-                        "spectrogram.config.compareA",
-                        &slot_indices,
-                        config.compare_a,
-                        |i| {
-                            (
-                                format!("spectrogram-{tab}-opt-compare-a-{i}"),
-                                slot_label(i, "A"),
-                            )
-                        },
-                        |v, i, cx| v.edit(cx, |cfg| cfg.compare_a = i),
-                    ))
-                    .row(rows.drill(
-                        (id("compare-b"), "compare-b"),
-                        "spectrogram.config.compareB",
-                        &slot_indices,
-                        config.compare_b,
-                        |i| {
-                            (
-                                format!("spectrogram-{tab}-opt-compare-b-{i}"),
-                                slot_label(i, "B"),
-                            )
-                        },
-                        |v, i, cx| v.edit(cx, |cfg| cfg.compare_b = i),
-                    ));
-            }
-
-            sections.insert(0, compare_section);
-        }
-
-        sections
-    }
-
-    pub(crate) fn config_popover(
+    pub(crate) fn overflow_menu(
         &self,
-        cx: &Context<Self>,
         theme: &MonoTheme,
-        _view: &WeakEntity<Self>,
-    ) -> AnyElement {
-        let rows = SettingsRows::new(&self.host, cx);
-        let ready = self.slots.iter().any(|slot| slot.data.is_some());
+        view: &WeakEntity<Self>,
+        cx: &Context<Self>,
+    ) -> OverflowMenuButton {
+        let host = self.host.clone();
+        let trigger_id = format!("spectrogram-{}-config-btn", self.tab_id);
+        let label = self.host.t("spectrogram.config.title", cx);
+        let view = view.clone();
 
-        let mut popover = rows
-            .popover(
+        OverflowMenuButton::new(trigger_id, label, *theme, move |mut menu, _, cx| {
+            let Some(entity) = view.upgrade() else {
+                return menu;
+            };
+            let (tab, config, slot_count, ready, is_live, slot_titles) = {
+                let this = entity.read(cx);
+                let titles: Vec<String> = this
+                    .slots
+                    .iter()
+                    .map(|slot| slot.display_title(&this.host, cx))
+                    .collect();
                 (
-                    format!("spectrogram-{}-config", self.tab_id),
-                    format!("spectrogram-{}-config-btn", self.tab_id),
-                ),
-                ("spectrogram.config.title", "spectrogram.config.title"),
-                self.config_open,
-                *theme,
-                |this, open, cx| {
-                    this.config_open = open;
+                    this.tab_id.to_string(),
+                    this.config,
+                    this.slots.len(),
+                    this.slots.iter().any(|slot| slot.data.is_some()),
+                    matches!(this.subject, SpectrogramSubject::Live { .. }),
+                    titles,
+                )
+            };
+
+            let builder = AnalyzerMenuBuilder::new(&host, view.clone(), cx);
+            let light_theme = !builder.theme().is_dark;
+            let opt = |group: &'static str| {
+                let tab = tab.clone();
+                move |slug: &str| format!("spectrogram-{tab}-opt-{group}-{slug}")
+            };
+
+            menu = menu.item(builder.action_item(
+                format!("spectrogram-{tab}-reset-zoom"),
+                "spectrogram.menu.resetZoom",
+                None,
+                slot_count == 0,
+                |this, _, cx| {
+                    this.viewport.reset();
                     cx.notify();
                 },
-            )
-            .reset(
-                format!("spectrogram-{}-reset", self.tab_id),
-                rows.t("spectrogram.config.reset"),
-                rows.action(|this, cx| this.reset_defaults(cx)),
-            )
-            .footer_action(
-                BlockSettingsFooterAction::new(
-                    format!("spectrogram-{}-export-png", self.tab_id),
-                    IconName::Download,
-                    rows.t("spectrogram.header.exportPng"),
-                    rows.action(|this, cx| {
+            ));
+
+            if slot_count >= 2 {
+                menu = menu
+                    .item(builder.action_item(
+                        format!("spectrogram-{tab}-swap-ab"),
+                        "spectrogram.menu.swapAb",
+                        None,
+                        false,
+                        |this, _, cx| this.swap_ab(cx),
+                    ))
+                    .submenu(builder.choice_table_submenu(
+                        "spectrogram.config.compareLayout",
+                        LAYOUT_ENTRIES,
+                        config.compare_layout,
+                        opt("compare-layout"),
+                        |v, l, cx| v.edit(cx, |cfg| cfg.compare_layout = l),
+                    ));
+
+                if slot_count >= 3 {
+                    let indices: Vec<usize> = (0..slot_count).collect();
+                    let titles_a = slot_titles.clone();
+                    let titles_b = slot_titles;
+                    let tab_a = tab.clone();
+                    let tab_b = tab.clone();
+                    menu = menu
+                        .submenu(builder.choice_submenu(
+                            "spectrogram.config.compareA",
+                            &indices,
+                            config.compare_a,
+                            move |i| {
+                                (
+                                    format!("spectrogram-{tab_a}-opt-compare-a-{i}"),
+                                    titles_a.get(i).cloned().unwrap_or_else(|| "A".to_owned()),
+                                )
+                            },
+                            |v, i, cx| v.edit(cx, |cfg| cfg.compare_a = i),
+                        ))
+                        .submenu(builder.choice_submenu(
+                            "spectrogram.config.compareB",
+                            &indices,
+                            config.compare_b,
+                            move |i| {
+                                (
+                                    format!("spectrogram-{tab_b}-opt-compare-b-{i}"),
+                                    titles_b.get(i).cloned().unwrap_or_else(|| "B".to_owned()),
+                                )
+                            },
+                            |v, i, cx| v.edit(cx, |cfg| cfg.compare_b = i),
+                        ));
+                }
+            }
+
+            let fft_tab = tab.clone();
+            let range_tab = tab.clone();
+            let current_range = config.ceiling_db - config.floor_db;
+
+            menu = menu
+                .item(builder.action_item(
+                    format!("spectrogram-{tab}-export-png"),
+                    "spectrogram.menu.exportPng",
+                    None,
+                    !ready,
+                    |this, _, cx| {
                         if this.slots.iter().any(|slot| slot.data.is_some()) {
                             this.export_png(cx);
                             cx.notify();
                         }
-                    }),
-                )
-                .disabled(!ready),
-            );
+                    },
+                ))
+                .separator()
+                .submenu(builder.swatched_table_submenu(
+                    "spectrogram.config.palette",
+                    PALETTE_ENTRIES,
+                    config.palette,
+                    opt("palette"),
+                    move |c| spectrogram_palette_colors(c, light_theme),
+                    |v, c, cx| v.edit(cx, |cfg| cfg.palette = c),
+                ))
+                .submenu(builder.choice_table_submenu(
+                    "spectrogram.config.freqScale",
+                    SCALE_ENTRIES,
+                    config.freq_scale,
+                    opt("scale"),
+                    |v, sc, cx| v.edit(cx, |cfg| cfg.freq_scale = sc),
+                ))
+                .submenu(builder.choice_submenu(
+                    "spectrogram.config.fftSize",
+                    &[1024usize, 2048, 4096, 8192],
+                    config.fft_size,
+                    move |v| (format!("spectrogram-{fft_tab}-opt-fft-{v}"), v.to_string()),
+                    |v, n, cx| v.edit(cx, |cfg| cfg.fft_size = n),
+                ))
+                .submenu(builder.choice_table_submenu(
+                    "spectrogram.config.window",
+                    WINDOW_ENTRIES,
+                    config.window,
+                    opt("window"),
+                    |v, w, cx| v.edit(cx, |cfg| cfg.window = w),
+                ))
+                .submenu(builder.choice_submenu(
+                    "spectrogram.config.dynamicRange",
+                    &state::DYNAMIC_RANGE_CHOICES,
+                    current_range,
+                    move |db| {
+                        (
+                            format!("spectrogram-{range_tab}-opt-range-{db}"),
+                            format!("{db} dB"),
+                        )
+                    },
+                    |v, db, cx| {
+                        v.edit(cx, |cfg| {
+                            cfg.floor_db = -db;
+                            cfg.ceiling_db = 0;
+                        });
+                    },
+                ));
 
-        if self.config_open {
-            popover = popover.sections(self.config_sections(theme, cx));
-        }
+            if is_live {
+                menu = menu.item(builder.toggle(
+                    format!("spectrogram-{tab}-toggle-follow-playhead"),
+                    "spectrogram.config.followPlayhead",
+                    config.follow_playhead,
+                    |v, checked, cx| v.edit(cx, |cfg| cfg.follow_playhead = checked),
+                ));
+            }
 
-        popover.into_any_element()
+            menu
+        })
     }
 }
 
@@ -778,52 +732,16 @@ const WINDOW_ENTRIES: &[(WindowKind, &str, &str)] = &[
         "spectrogram.config.window.hamming",
     ),
 ];
-const CHANNEL_ENTRIES: &[(SpectrogramChannelMode, &str, &str)] = &[
-    (
-        SpectrogramChannelMode::Combined,
-        "combined",
-        "spectrogram.config.channelMode.combined",
-    ),
-    (
-        SpectrogramChannelMode::SplitChannels,
-        "splitChannels",
-        "spectrogram.config.channelMode.splitChannels",
-    ),
-    (
-        SpectrogramChannelMode::Left,
-        "left",
-        "spectrogram.config.channelMode.left",
-    ),
-    (
-        SpectrogramChannelMode::Right,
-        "right",
-        "spectrogram.config.channelMode.right",
-    ),
-    (
-        SpectrogramChannelMode::Mid,
-        "mid",
-        "spectrogram.config.channelMode.mid",
-    ),
-    (
-        SpectrogramChannelMode::Side,
-        "side",
-        "spectrogram.config.channelMode.side",
-    ),
-];
-const MAX_FREQ_ENTRIES: &[(bool, &str, &str)] = &[
-    (false, "auto", "spectrogram.config.maxFreq.auto"),
-    (true, "cap24k", "spectrogram.config.maxFreq.cap24k"),
-];
 const LAYOUT_ENTRIES: &[(CompareLayout, &str, &str)] = &[
-    (
-        CompareLayout::Stack,
-        "stack",
-        "spectrogram.config.compareLayout.stack",
-    ),
     (
         CompareLayout::SideBySide,
         "sideBySide",
         "spectrogram.config.compareLayout.sideBySide",
+    ),
+    (
+        CompareLayout::Stack,
+        "stack",
+        "spectrogram.config.compareLayout.stack",
     ),
     (
         CompareLayout::Wipe,
@@ -834,18 +752,6 @@ const LAYOUT_ENTRIES: &[(CompareLayout, &str, &str)] = &[
         CompareLayout::Diff,
         "diff",
         "spectrogram.config.compareLayout.diff",
-    ),
-];
-const ALIGN_ENTRIES: &[(SpectrogramTimeAlign, &str, &str)] = &[
-    (
-        SpectrogramTimeAlign::Seconds,
-        "seconds",
-        "spectrogram.config.timeAlign.seconds",
-    ),
-    (
-        SpectrogramTimeAlign::Normalized,
-        "normalized",
-        "spectrogram.config.timeAlign.normalized",
     ),
 ];
 

@@ -7,19 +7,23 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::{App, Context, Entity, Pixels, RenderImage, SharedString, Size, WeakEntity, Window};
 use rv_app::AppService;
+use rv_components::ToastTone;
 use rv_core::{Locale, TabRecord, WorklistSummary};
 use rv_plugin_api::{
     CoverLoad, HostEvent, HostEventBus, HostServices, Invocation, KeepAliveId, KeepAliveKind,
     MenuContext, MenuItemAction, PlayerSnapshot, PluginHost, ResolvedTrackMenuAction,
     ResolvedTrackMenuItem, TabVisibility,
 };
-use rv_ui_kit::{components::ToastTone, theme::MonoTheme};
+use rv_ui_kit::theme::MonoTheme;
 use serde_json::Value;
 use tokio::{runtime::Handle, task::AbortHandle};
 
 use crate::canvas::CanvasLayoutSlice;
 use crate::plugins::PluginRegistry;
-use crate::state::{ImportDialogMode, SettingsTab, TrackSelectionSlice, WorkbenchState};
+use crate::state::{
+    CoverResolveContext, CoverTick, CoverTier, ImportDialogMode, SettingsTab, SharedCoverCache,
+    TrackSelectionSlice, WorkbenchState,
+};
 
 /// Fine-grained read snapshot for `WorkbenchHost` so `HostServices` reads inside `plan_command` /
 /// `on_reopen` never contend with an active `Entity<WorkbenchState>::update` borrow.
@@ -97,12 +101,22 @@ pub(crate) struct WorkbenchHost {
     pub(crate) track_titles: Entity<HashMap<i64, String>>,
     pub(crate) search_query: Entity<Option<SharedString>>,
     pub(crate) modal_open: Entity<bool>,
+    pub(crate) covers: SharedCoverCache,
+    pub(crate) cover_tick: Entity<CoverTick>,
     pub(crate) pending_ops: HostStateQueue,
 }
 
 impl WorkbenchHost {
     pub(crate) fn emit(&self, event: HostEvent, cx: &mut App) {
         self.events.update(cx, |_, cx| cx.emit(event));
+    }
+
+    fn cover_ctx(&self) -> CoverResolveContext<'_> {
+        CoverResolveContext {
+            app: &self.app,
+            cover_tick: &self.cover_tick,
+            events: &self.events,
+        }
     }
 
     fn update_state(
@@ -159,21 +173,65 @@ impl HostServices for WorkbenchHost {
         hash: Option<&str>,
         cx: &mut App,
     ) -> Option<Arc<RenderImage>> {
-        let state = self.state.upgrade()?;
-        state
-            .read(cx)
-            .cached_cover_image(track_id, hash)
+        let image = self
+            .covers
+            .cached_thumbnail(track_id, hash)
             .unwrap_or_else(|| {
-                state.update(cx, |state, cx| {
-                    state.resolve_cover_image(track_id, hash, cx)
-                })
-            })
+                self.covers
+                    .resolve_thumbnail(track_id, hash, self.cover_ctx(), cx)
+            });
+        if image.is_none() {
+            // Register a `gpui-fast` read dependency on `CoverTick` only for unloaded placeholder
+            // rows/tiles so loaded artwork stays unaffected by unrelated cover completions.
+            let _ = self.cover_tick.read(cx);
+        }
+        image
     }
 
     fn cover_full(&self, track_id: i64, hash: Option<&str>, cx: &mut App) -> CoverLoad {
-        self.state
-            .update(cx, |state, cx| state.resolve_full_cover(track_id, hash, cx))
-            .unwrap_or(CoverLoad::Missing)
+        let load = self
+            .covers
+            .resolve_tier(CoverTier::Full, track_id, hash, self.cover_ctx(), cx);
+        if matches!(load, CoverLoad::Loading) {
+            let _ = self.cover_tick.read(cx);
+        }
+        load
+    }
+
+    fn cover_display(
+        &self,
+        track_id: i64,
+        hash: Option<&str>,
+        max_edge_px: u32,
+        cx: &mut App,
+    ) -> CoverLoad {
+        let load = self
+            .covers
+            .resolve_display(track_id, hash, max_edge_px, self.cover_ctx(), cx);
+        if matches!(load, CoverLoad::Loading) {
+            let _ = self.cover_tick.read(cx);
+        }
+        load
+    }
+
+    fn peek_cover_display(
+        &self,
+        track_id: i64,
+        hash: Option<&str>,
+        max_edge_px: u32,
+        _cx: &App,
+    ) -> Option<CoverLoad> {
+        self.covers.peek_display(track_id, hash, max_edge_px)
+    }
+
+    fn cached_cover_preview(
+        &self,
+        track_id: i64,
+        hash: Option<&str>,
+        max_edge_px: u32,
+        _cx: &App,
+    ) -> Option<Arc<RenderImage>> {
+        self.covers.cached_preview(track_id, hash, max_edge_px)
     }
 
     fn open_cover_lightbox(
@@ -415,6 +473,29 @@ impl HostServices for WorkbenchHost {
     fn open_settings_page(&self, plugin: &'static str, page: &'static str, cx: &mut App) {
         let tab = SettingsTab::Plugin { plugin, page };
         self.update_state(cx, move |state, cx| state.open_settings(tab, cx));
+    }
+
+    fn open_settings_detail(
+        &self,
+        plugin: &'static str,
+        page: &'static str,
+        item: Option<&str>,
+        cx: &mut App,
+    ) {
+        let item = item.map(str::to_owned);
+        self.update_state(cx, move |state, cx| {
+            state.open_settings_with_item(SettingsTab::Plugin { plugin, page }, item, cx);
+        });
+    }
+
+    fn open_tool_window_entry(&self, entry_id: &'static str, cx: &mut App) {
+        self.update_state(cx, move |state, cx| {
+            let _ = state.open_entry_in_tool_window(entry_id, cx);
+        });
+    }
+
+    fn open_watched_folder_dialog(&self, cx: &mut App) {
+        self.update_state(cx, WorkbenchState::open_watched_folder_dialog);
     }
 
     fn bump_ai_catalog(&self, cx: &mut App) {

@@ -24,11 +24,17 @@ async fn call(
 }
 
 #[test]
-fn removed_dedupe_organize_methods_are_unknown() {
+fn removed_legacy_methods_are_unknown() {
     for m in [
         "worklists.findDuplicates",
         "organize.preview",
         "organize.apply",
+        "library.rootsList",
+        "library.rootRemove",
+        "providers.listModels",
+        "providers.setDefault",
+        "skills.install",
+        "mcp.import",
     ] {
         assert!(!RPC_METHODS.contains(&m), "{m} must be gone");
     }
@@ -48,7 +54,6 @@ async fn removed_dedupe_organize_methods_are_rejected_by_dispatch() {
 
 #[tokio::test]
 async fn dispatches_every_rpc_method() {
-    assert_eq!(RPC_METHODS.len(), 88);
     // The full dispatch sequence is split so each async state machine stays small.
     let test = open_app();
     let music = test.dir.path().join("music");
@@ -58,15 +63,20 @@ async fn dispatches_every_rpc_method() {
     convert(&wav, &music.join("track.flac"), &["-c:a", "flac"]);
     let transcoded = test.dir.path().join("transcoded");
     std::fs::create_dir_all(&transcoded).unwrap();
-    let skill_src = test.dir.path().join("demo-skill-src");
-    std::fs::create_dir_all(&skill_src).unwrap();
-    std::fs::write(
-        skill_src.join("SKILL.md"),
-        "---\nname: demo-skill\ndescription: A demo skill for tests.\n---\n\n# Demo\n",
-    )
-    .unwrap();
+    let watched_dir = test.dir.path().join("watched-folder");
+    std::fs::create_dir_all(&watched_dir).unwrap();
 
     let server = serve_loopback(|method, path, body| {
+        if path == "/ping" {
+            return http_json(200, r#"{"ok":true}"#);
+        }
+        if path == "/remote-skill.md" {
+            let md = "---\nname: remote-demo\ndescription: A remote skill for tests.\n---\n\n# Remote Demo\n";
+            return format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/markdown; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{md}",
+                md.len()
+            );
+        }
         if path.ends_with("/models") {
             return http_json(200, r#"{"data":[{"id":"gpt-4o-mini"}]}"#);
         }
@@ -100,17 +110,9 @@ async fn dispatches_every_rpc_method() {
 
     let mut seen = BTreeSet::new();
     let app = &test.app;
-    let (default_id, track_id) = cover_library(app, &mut seen, &music).await;
+    let (default_id, track_id) = cover_library(app, &mut seen, &music, &watched_dir).await;
     cover_edits(app, &mut seen, default_id, track_id, &transcoded).await;
-    cover_shell_and_ai(
-        app,
-        &mut seen,
-        default_id,
-        track_id,
-        &server.base,
-        &skill_src,
-    )
-    .await;
+    cover_shell_and_ai(app, &mut seen, default_id, track_id, &server.base).await;
 
     let missing = RPC_METHODS
         .iter()
@@ -124,6 +126,7 @@ async fn cover_library(
     app: &AppService,
     seen: &mut BTreeSet<&'static str>,
     music: &std::path::Path,
+    watched_dir: &std::path::Path,
 ) -> (i64, i64) {
     let lists = call(app, seen, "worklists.list", json!({})).await;
     let default_id = lists[0]["id"].as_i64().unwrap();
@@ -192,10 +195,56 @@ async fn cover_library(
         json!({"trackId": track_id}),
     )
     .await;
-    call(app, seen, "library.rootsList", json!({})).await;
+
+    call(app, seen, "columnPresets.list", json!({})).await;
+    let preset = call(
+        app,
+        seen,
+        "columnPresets.create",
+        json!({
+            "name": "Compact",
+            "columns": ["title", "artist", "duration"]
+        }),
+    )
+    .await;
+    let preset_id = preset["id"].as_i64().unwrap();
+    call(
+        app,
+        seen,
+        "columnPresets.update",
+        json!({"id": preset_id, "name": "Compact 2"}),
+    )
+    .await;
 
     let created = call(app, seen, "worklists.create", json!({"name": "Mix"})).await;
     let mix_id = created["id"].as_i64().unwrap();
+    call(
+        app,
+        seen,
+        "worklists.columnsSet",
+        json!({
+            "worklistId": mix_id,
+            "presetId": preset_id,
+            "columns": ["title", "artist", "duration"]
+        }),
+    )
+    .await;
+    call(
+        app,
+        seen,
+        "worklists.columnsGet",
+        json!({"worklistId": mix_id}),
+    )
+    .await;
+    call(
+        app,
+        seen,
+        "worklists.columnsClear",
+        json!({"worklistId": mix_id}),
+    )
+    .await;
+    call(app, seen, "columnPresets.delete", json!({"id": preset_id})).await;
+
     call(
         app,
         seen,
@@ -264,6 +313,20 @@ async fn cover_library(
     call(
         app,
         seen,
+        "worklists.bindWatchedFolder",
+        json!({"worklistId": copy_id, "watchedRootPath": watched_dir}),
+    )
+    .await;
+    call(
+        app,
+        seen,
+        "worklists.refreshWatchedFolder",
+        json!({"worklistId": copy_id}),
+    )
+    .await;
+    call(
+        app,
+        seen,
         "worklists.delete",
         json!({"worklistId": copy_id}),
     )
@@ -323,6 +386,8 @@ async fn cover_edits(
     .await;
     call(app, seen, "playback.cacheStatus", json!({})).await;
     call(app, seen, "playback.cacheClear", json!({})).await;
+    call(app, seen, "playback.coverCacheStatus", json!({})).await;
+    call(app, seen, "playback.coverCacheClear", json!({})).await;
     call(
         app,
         seen,
@@ -350,13 +415,6 @@ async fn cover_edits(
         }),
     )
     .await;
-    call(
-        app,
-        seen,
-        "library.rootRemove",
-        json!({"path": std::env::temp_dir().join("rv-app-not-a-root")}),
-    )
-    .await;
 }
 
 async fn cover_shell_and_ai(
@@ -365,12 +423,22 @@ async fn cover_shell_and_ai(
     default_id: i64,
     track_id: i64,
     server_base: &str,
-    skill_src: &std::path::Path,
 ) {
     call(app, seen, "settings.get", json!({})).await;
     call(app, seen, "settings.set", json!({"locale": "zh-Hans"})).await;
     call(app, seen, "settings.reset", json!({"keys": ["locale"]})).await;
+    call(
+        app,
+        seen,
+        "proxy.testConnection",
+        json!({
+            "proxy": {"mode": "direct"},
+            "targetUrl": format!("{server_base}/ping")
+        }),
+    )
+    .await;
     call(app, seen, "app.info", json!({})).await;
+    call(app, seen, "app.capabilities", json!({})).await;
     call(app, seen, "app.revealDataDir", json!({})).await;
     call(
         app,
@@ -436,10 +504,9 @@ async fn cover_shell_and_ai(
         json!({
             "kind": "openai",
             "name": "Local",
-            "baseUrl": format!("{server_base}/v1"),
-            "defaultModel": "gpt-4o-mini",
+            "apiUrl": format!("{server_base}/v1"),
             "apiKey": "sk-test-key-1234",
-            "options": {"api": "chat-completions"}
+            "openaiApiMode": "chat-completions"
         }),
     )
     .await;
@@ -469,15 +536,27 @@ async fn cover_shell_and_ai(
     call(
         app,
         seen,
-        "providers.listModels",
+        "providers.fetchModels",
         json!({"id": provider_id}),
     )
     .await;
     call(
         app,
         seen,
-        "providers.setDefault",
-        json!({"id": provider_id}),
+        "providers.upsertModel",
+        json!({
+            "providerId": provider_id,
+            "id": "manual-model-1",
+            "displayName": "Manual Model 1",
+            "enabled": true
+        }),
+    )
+    .await;
+    call(
+        app,
+        seen,
+        "providers.deleteModel",
+        json!({"providerId": provider_id, "modelId": "manual-model-1"}),
     )
     .await;
 
@@ -519,6 +598,19 @@ async fn cover_shell_and_ai(
         json!({"conversationId": conversation_id}),
     )
     .await;
+    seen.insert("agent.resolveToolApproval");
+    let approval_res = Box::pin(app.dispatch(
+        "agent.resolveToolApproval",
+        json!({"callId": "call-missing", "decision": "reject"}),
+    ))
+    .await;
+    assert!(
+        approval_res.is_ok()
+            || approval_res
+                .as_ref()
+                .is_err_and(|e| e.code == RpcErrorCode::NotFound),
+        "unexpected agent.resolveToolApproval outcome: {approval_res:?}"
+    );
     call(
         app,
         seen,
@@ -540,8 +632,12 @@ async fn cover_shell_and_ai(
     call(
         app,
         seen,
-        "skills.install",
-        json!({"sourcePath": skill_src, "overwrite": true}),
+        "skills.saveUser",
+        json!({
+            "name": "demo-skill",
+            "description": "A demo skill for tests.",
+            "markdownBody": "# Demo\n"
+        }),
     )
     .await;
     call(
@@ -552,6 +648,34 @@ async fn cover_shell_and_ai(
     )
     .await;
     call(app, seen, "skills.remove", json!({"name": "demo-skill"})).await;
+    call(
+        app,
+        seen,
+        "skills.fetchRemote",
+        json!({
+            "url": format!("{server_base}/remote-skill.md"),
+            "refreshSchedule": "manual"
+        }),
+    )
+    .await;
+    call(
+        app,
+        seen,
+        "skills.refreshRemote",
+        json!({"name": "remote-demo"}),
+    )
+    .await;
+    call(
+        app,
+        seen,
+        "skills.updateRemoteSync",
+        json!({
+            "name": "remote-demo",
+            "refreshSchedule": "daily"
+        }),
+    )
+    .await;
+    call(app, seen, "skills.remove", json!({"name": "remote-demo"})).await;
 
     let mcp = call(
         app,

@@ -7,7 +7,7 @@ use gpui_kit::{
 };
 use rv_ui_kit::theme::metrics;
 
-use crate::layout::{LayoutPlan, PlayerArchetype, VolumeMode};
+use crate::layout::{PlayerArchetype, VolumeMode};
 use crate::metadata;
 use crate::volume;
 use crate::{
@@ -26,25 +26,23 @@ const SLIM_LEFT_W_MID: Pixels = px(168.);
 const SLIM_LEFT_W_WIDE: Pixels = px(240.);
 /// The center transport/progress stack never grows past this width.
 const CENTER_MAX_W: Pixels = px(480.);
-/// The center transport/progress stack never shrinks below this width.
-const CENTER_MIN_W: Pixels = px(220.);
-/// Below this width the two-row bar hides the mode/stop side buttons, so the center
-/// stack can keep a narrower floor that still fits the 420px two-row minimum pane.
+/// The center transport/progress stack floor when 5 transport buttons are visible.
+const CENTER_MIN_W: Pixels = px(212.);
+/// Below this width the two-row bar hides the mode/stop side buttons.
 const BAR_SIDE_BUTTONS_MIN_W: Pixels = px(480.);
-/// Narrow two-row center floor once the mode/stop side buttons are gone
-/// (`20 padding + 136 left + 24 gaps + 196 center + 24 volume = 400 <= 420`).
-const CENTER_MIN_NARROW_W: Pixels = px(196.);
-/// The two-row left zone may give up this much width before the center keeps its floor.
-const LEFT_MIN_W: Pixels = px(160.);
+/// Narrow two-row center floor once the mode/stop side buttons are gone.
+const CENTER_MIN_NARROW_W: Pixels = px(188.);
+/// Minimum left-zone width before the center keeps its floor.
+const LEFT_MIN_W: Pixels = px(112.);
 /// Two-row left tier breakpoints.
-const LEFT_MID_MIN_W: Pixels = px(540.);
+const LEFT_MID_MIN_W: Pixels = px(560.);
 const LEFT_WIDE_MIN_W: Pixels = px(720.);
 const LEFT_FULL_MIN_W: Pixels = px(960.);
 /// Slim left-tier breakpoints.
 const SLIM_MID_MIN_W: Pixels = px(420.);
-const SLIM_WIDE_MIN_W: Pixels = px(600.);
+const SLIM_WIDE_MIN_W: Pixels = px(620.);
 /// Horizontal padding breakpoint shared by both bars.
-const PAD_MIN_W: Pixels = px(520.);
+const PAD_MIN_W: Pixels = px(580.);
 /// Two-row center may open up to `SPACE_6` once the pane is at least this tall.
 const BAR_CENTER_SPACIOUS_MIN_H: Pixels = px(80.);
 
@@ -67,6 +65,11 @@ fn render_two_row_center(ctx: LayoutContext<'_>, cx: &mut Context<PlayerView>) -
     } else {
         metrics::SPACE_16
     };
+    let outer_gap = if width < PAD_MIN_W {
+        metrics::SPACE_10
+    } else {
+        metrics::SPACE_12
+    };
     let left_w = if width < LEFT_MID_MIN_W {
         LEFT_W_NARROW
     } else if width < LEFT_WIDE_MIN_W {
@@ -80,9 +83,6 @@ fn render_two_row_center(ctx: LayoutContext<'_>, cx: &mut Context<PlayerView>) -
     let effective_left_w = ctx.plan.bar_wing_width.unwrap_or(left_w);
     let info_w =
         (effective_left_w - cover.side_px() - metrics::SPACE_8.to_pixels(ctx.rem_size)).max(px(0.));
-    // Operational badges live in the info column even when the spec pills moved to the
-    // right zone: the long localized transcoding label would otherwise push the trailing
-    // volume control past the pane edge in RU/FR/ES.
     let show_ops =
         info_w >= metadata::MIN_OP_ROW_WIDTH && metadata::has_operational_badges(ctx.display);
     let title_size = metrics::FONT_SIZE_MD;
@@ -106,14 +106,10 @@ fn render_two_row_center(ctx: LayoutContext<'_>, cx: &mut Context<PlayerView>) -
         .py(metrics::SPACE_6)
         .flex_row_dir(cx)
         .items_center()
-        .gap(metrics::SPACE_12)
+        .gap(outer_gap)
         .bg(ctx.theme.bg);
 
-    if let (true, Some(center_w), Some(wing_w)) = (
-        ctx.plan.symmetric_bar,
-        ctx.plan.bar_center_width,
-        ctx.plan.bar_wing_width,
-    ) {
+    if let (true, Some(center_w)) = (ctx.plan.symmetric_bar, ctx.plan.bar_center_width) {
         let left = attach_left_body(
             div()
                 .id("player-left")
@@ -143,9 +139,7 @@ fn render_two_row_center(ctx: LayoutContext<'_>, cx: &mut Context<PlayerView>) -
             .gap(center_gap)
             .child(render_centered_transport(&ctx, cx))
             .child(div().w_full().min_w_0().child(ctx.progress.clone()));
-        let (show_specs, show_bitrate) =
-            symmetric_spec_visibility(&ctx.plan, ctx.display, wing_w, ctx.rem_size);
-        let mut right = div()
+        let right = div()
             .id("player-right")
             .test_support()
             .flex_1()
@@ -153,23 +147,10 @@ fn render_two_row_center(ctx: LayoutContext<'_>, cx: &mut Context<PlayerView>) -
             .flex_row_dir(cx)
             .items_center()
             .justify_flex_end()
-            .gap(metrics::SPACE_8);
-        if show_specs {
-            right = right.child(metadata::render_spec_badges(
-                ctx.display,
-                show_bitrate,
-                false,
-                false,
-                false,
-                ctx.theme,
-                cx,
-            ));
-        }
-        right = right.child(div().flex_shrink_0().child(volume_control(&ctx, cx)));
+            .gap(metrics::SPACE_8)
+            .child(div().flex_shrink_0().child(volume_control(&ctx, cx)));
         bar.child(left).child(center).child(right)
     } else {
-        // Narrow two-row bar (`420..720`): the right zone has no spec badges, so a
-        // fixed left column plus a flexible centered slot cannot jump between states.
         let left_min = LEFT_MIN_W.min(left_w);
         let center_min_w = if width < BAR_SIDE_BUTTONS_MIN_W {
             CENTER_MIN_NARROW_W
@@ -221,7 +202,7 @@ fn render_two_row_center(ctx: LayoutContext<'_>, cx: &mut Context<PlayerView>) -
             .flex_shrink_0()
             .flex_row_dir(cx)
             .items_center()
-            .gap(metrics::SPACE_8)
+            .gap(metrics::SPACE_4)
             .child(volume_control(&ctx, cx));
         bar.child(left).child(center_slot).child(right)
     }
@@ -265,9 +246,6 @@ fn render_slim_single_row(
         .flex_row_dir(cx)
         .items_center()
         .gap(metrics::SPACE_8);
-    // Wide slim bars pin the left column so `[transport + progress]` does not slide
-    // when the title grows from the idle label to a long track name. Narrower slim
-    // bars still shrink from content width.
     left = if width >= SLIM_WIDE_MIN_W {
         left.w(left_max_w)
             .min_w(SLIM_LEFT_W_NARROW)
@@ -310,6 +288,7 @@ fn render_slim_single_row(
         .flex_shrink_0()
         .flex_row_dir(cx)
         .items_center()
+        .gap(metrics::SPACE_4)
         .child(volume_control(&ctx, cx));
 
     div()
@@ -328,8 +307,6 @@ fn render_slim_single_row(
         .child(right)
 }
 
-/// Gap between transport and progress. `SPACE_6` only when the pane is tall enough that
-/// the play button, the progress line and that gap still fit inside the `SPACE_6` padding.
 fn two_row_center_gap(pane_height: Pixels, compact_buttons: bool, rem_size: Pixels) -> Rems {
     let inner_h = pane_height - metrics::SPACE_6.to_pixels(rem_size) * 2.0;
     let play_h = if compact_buttons {
@@ -348,49 +325,6 @@ fn two_row_center_gap(pane_height: Pixels, compact_buttons: bool, rem_size: Pixe
     } else {
         metrics::SPACE_2
     }
-}
-
-/// Drops bitrate, then every spec pill, when this track's badges exceed the wing
-/// left beside the volume control. The wing width stays `flex_1` either way, so the
-/// center does not move when a badge is removed.
-fn symmetric_spec_visibility(
-    plan: &LayoutPlan,
-    display: &crate::PlayerDisplay,
-    wing_w: Pixels,
-    rem_size: Pixels,
-) -> (bool, bool) {
-    let mute_btn_w = if plan.compact_buttons {
-        metrics::CONTROL_H_SM
-    } else {
-        metrics::CONTROL_H_MD
-    }
-    .to_pixels(rem_size);
-    let volume_w = match plan.volume_mode {
-        VolumeMode::Popover => mute_btn_w,
-        VolumeMode::Inline => {
-            mute_btn_w
-                + metrics::SPACE_4.to_pixels(rem_size)
-                + plan.inline_volume_width.unwrap_or(px(0.))
-        }
-    };
-    let available = (wing_w - volume_w - metrics::SPACE_8.to_pixels(rem_size)).max(px(0.));
-    let mut show_specs = plan.right_zone_specs && display.has_track && !display.has_error;
-    let mut show_bitrate = plan.show_bitrate;
-    if show_specs
-        && show_bitrate
-        && metadata::estimate_spec_badges_width(display, true, rem_size) > available
-    {
-        show_bitrate = false;
-    }
-    if show_specs
-        && metadata::estimate_spec_badges_width(display, show_bitrate, rem_size) > available
-    {
-        show_specs = false;
-    }
-    if !metadata::has_spec_badges(display, show_bitrate) {
-        show_specs = false;
-    }
-    (show_specs, show_bitrate)
 }
 
 fn attach_left_body<E: ParentElement>(
@@ -415,10 +349,7 @@ fn attach_left_body<E: ParentElement>(
             title_size,
             false,
             wrap,
-            false,
-            ctx.plan.show_bitrate,
             show_ops,
-            ctx.host,
             ctx.theme,
             cx,
         ))
@@ -437,14 +368,14 @@ fn volume_control(ctx: &LayoutContext<'_>, cx: &mut Context<PlayerView>) -> gpui
         VolumeMode::Inline => volume::render_inline_volume(
             ctx.display,
             ctx.volume_slider,
+            ctx.volume_dragging,
             ctx.mute_tooltip_suppressed,
             ctx.plan.inline_volume_width,
             None,
             ctx.plan.compact_buttons,
             ctx.theme,
             cx,
-        )
-        .into_any_element(),
+        ),
         VolumeMode::Popover => volume::render_popover_volume(
             ctx.display,
             ctx.volume_slider,

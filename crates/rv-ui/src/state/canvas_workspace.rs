@@ -4,12 +4,12 @@
 use std::time::Instant;
 
 use gpui_kit::Context;
+use rv_components::ToastTone;
 use rv_core::{
     CanvasItem, CanvasResizeMode, CanvasSizePx, LayoutPresetId, MIN_STAGE_HEIGHT, MIN_STAGE_WIDTH,
     TabRecord, WorkspaceState, compact_to_follow_grid, extract_from_group,
 };
 use rv_plugin_api::{HostEvent, Invocation, LaunchPlan, ReopenAction, SurfaceKind};
-use rv_ui_kit::components::ToastTone;
 use uuid::Uuid;
 
 use super::settings_writes::SettingsOp;
@@ -261,7 +261,7 @@ impl WorkbenchState {
     }
 
     pub fn toggle_canvas_resize_mode(&mut self, cx: &mut Context<Self>) {
-        if self.is_welcome_active() {
+        if self.is_welcome_active() || !self.is_editing_layout() {
             return;
         }
         let entries = PluginRegistry::global(cx).entry_map();
@@ -296,13 +296,16 @@ impl WorkbenchState {
     }
 
     pub fn apply_layout_preset(&mut self, preset: LayoutPresetId, cx: &mut Context<Self>) {
+        if !self.is_editing_layout() {
+            return;
+        }
         let editing = preset == LayoutPresetId::Blank;
         self.has_persisted_workspace = true;
         self.apply_layout_preset_inner(preset, editing, cx);
     }
 
     pub fn reset_workspace_layout(&mut self, cx: &mut Context<Self>) {
-        if self.is_welcome_active() {
+        if self.is_welcome_active() || !self.is_editing_layout() {
             return;
         }
         self.has_persisted_workspace = true;
@@ -363,6 +366,9 @@ impl WorkbenchState {
     }
 
     pub fn commit_canvas_items(&mut self, items: Vec<CanvasItem>, cx: &mut Context<Self>) {
+        if !self.is_editing_layout() {
+            return;
+        }
         self.workspace.items = items;
         self.workspace.normalize();
         let next_tabs = self.workspace.tabs.clone();
@@ -434,7 +440,7 @@ impl WorkbenchState {
     }
 
     pub fn close_canvas_tabs_by_id(&mut self, targets: &[String], cx: &mut Context<Self>) {
-        if targets.is_empty() {
+        if targets.is_empty() || !self.is_editing_layout() {
             return;
         }
         let items = std::mem::take(&mut self.workspace.items);
@@ -457,6 +463,9 @@ impl WorkbenchState {
     }
 
     pub fn ungroup_canvas_group(&mut self, group_id: &str, cx: &mut Context<Self>) {
+        if !self.is_editing_layout() {
+            return;
+        }
         let Some(CanvasItem::Group { tab_ids, .. }) = self
             .workspace
             .items
@@ -510,6 +519,9 @@ impl WorkbenchState {
         entry_id: &'static str,
         cx: &mut Context<Self>,
     ) -> Option<String> {
+        if !self.is_editing_layout() {
+            return None;
+        }
         let registry = PluginRegistry::global(cx);
         let entry = registry.entry(entry_id)?.clone();
         let host = self.plugin_host(None);
@@ -549,6 +561,9 @@ impl WorkbenchState {
             .cloned()
         {
             return Some(self.reopen_canvas_tab(existing, plan, command_id, invocation, cx));
+        }
+        if !self.is_editing_layout() {
+            return None;
         }
 
         let registry = PluginRegistry::global(cx);
@@ -600,7 +615,7 @@ impl WorkbenchState {
         Some(tab_id)
     }
 
-    fn reopen_canvas_tab(
+    pub(super) fn reopen_canvas_tab(
         &mut self,
         existing: TabRecord,
         plan: LaunchPlan,

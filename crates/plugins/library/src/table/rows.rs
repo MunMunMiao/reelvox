@@ -1,25 +1,23 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{LogicalStyledExt, TestSupportExt, TestTextExt};
-use gpui_kit::component::Icon;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, ElementId, Entity, FocusHandle, IntoElement, KeyDownEvent, Modifiers,
     MouseButton, ParentElement, Point, Role, SharedString, Styled, Window, div, px,
 };
+use rv_components::{Icon, InteractiveSurface};
 use rv_core::{ColumnId, TrackRow, TrackSelectMode};
 use rv_i18n::{t, t_args};
 use rv_plugin_api::PluginHost;
-use rv_ui_kit::components::{MonoButton, MonoButtonSize};
 use rv_ui_kit::theme::{MonoTheme, metrics, tabular_font_features};
 
 use super::TrackTableView;
 use super::cells::{DataCellPaint, render_data_cell};
 use super::columns::DROP_INDICATOR_WIDTH_PX;
 use super::formatting::RowDisplayCache;
-use super::inline_edit::InlineEditPaint;
 use super::playback::{
     is_track_currently_active, is_track_currently_playing, play_or_toggle_track_by_id,
     toggle_play_pause_or_active,
@@ -37,6 +35,7 @@ pub(super) struct RowPaintContext {
     pub(super) host: PluginHost,
     pub(super) view: Entity<TrackTableView>,
     pub(super) display_cache: Rc<RefCell<RowDisplayCache>>,
+    pub(super) pending_covers: Rc<Cell<bool>>,
     pub(super) row_focus: FocusHandle,
     pub(super) row_count: usize,
     pub(super) index_width: f32,
@@ -45,7 +44,6 @@ pub(super) struct RowPaintContext {
     pub(super) theme: MonoTheme,
     pub(super) locale: rv_core::Locale,
     pub(super) drop_slot: Option<usize>,
-    pub(super) inline_edit: Option<InlineEditPaint>,
 }
 
 pub(super) fn render_track_row(
@@ -138,6 +136,7 @@ pub(super) fn render_track_row(
         })
         .test_support()
         .when(row_key_focus, |d| d.track_focus(&row_focus))
+        .relative()
         .h(px(row_h))
         .min_w_full()
         .flex_shrink_0()
@@ -145,12 +144,26 @@ pub(super) fn render_track_row(
         .items_center()
         .bg(bg)
         .when(drop_before, move |d| {
-            d.border_t(px(DROP_INDICATOR_WIDTH_PX))
-                .border_color(accent_col)
+            d.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(DROP_INDICATOR_WIDTH_PX))
+                    .bg(accent_col),
+            )
         })
         .when(drop_after, move |d| {
-            d.border_b(px(DROP_INDICATOR_WIDTH_PX))
-                .border_color(accent_col)
+            d.child(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(DROP_INDICATOR_WIDTH_PX))
+                    .bg(accent_col),
+            )
         })
         .hover(move |s| if is_selected { s } else { s.bg(hover_bg) });
 
@@ -161,7 +174,7 @@ pub(super) fn render_track_row(
             move |ev, window, cx| {
                 let mode = if ev.modifiers.shift {
                     TrackSelectMode::Range
-                } else if ev.modifiers.platform || ev.modifiers.control {
+                } else if ev.modifiers.secondary(cx) {
                     TrackSelectMode::Toggle
                 } else {
                     TrackSelectMode::Single
@@ -245,7 +258,7 @@ pub(super) fn render_track_row(
             DataCellPaint {
                 view: &ctx.view,
                 host: &host,
-                inline_edit: ctx.inline_edit.as_ref(),
+                pending_covers: &ctx.pending_covers,
                 row,
                 col,
                 width,
@@ -319,12 +332,10 @@ fn render_index_cell(paint: IndexCellPaint<'_>, window: &mut Window, cx: &mut Ap
         IconName::Play
     };
 
-    let button = MonoButton::bare(play_id)
-        .size(MonoButtonSize::Xs)
-        .build_base(theme)
+    let button = InteractiveSurface::new(play_id, *theme)
         .track_focus(&play_focus)
         .tab_stop(true)
-        .aria_label(play_label)
+        .accessibility_label(play_label)
         .absolute()
         .inset_0()
         .flex()

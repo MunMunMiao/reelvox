@@ -49,7 +49,15 @@ pub(crate) fn render_card(
     let progress_h = (metrics::CONTROL_H_SM + metrics::SPACE_2 + metrics::LINE_HEIGHT_XS)
         .to_pixels(ctx.rem_size);
     let deck_gap = metrics::SPACE_6;
-    let deck_h = progress_h + transport_h + volume_h + deck_gap.to_pixels(ctx.rem_size) * 2.0;
+    let deck_h = progress_h
+        + transport_h
+        + volume_h
+        + if ctx.display.volume_locked {
+            crate::volume::locked_bottom_extra_height(ctx.rem_size)
+        } else {
+            px(0.)
+        }
+        + deck_gap.to_pixels(ctx.rem_size) * 2.0;
     let root_gap = metrics::SPACE_6;
     let hero_h = ctx.pane_size.height - pad_px * 2.0 - deck_h - root_gap.to_pixels(ctx.rem_size);
     let info_budget =

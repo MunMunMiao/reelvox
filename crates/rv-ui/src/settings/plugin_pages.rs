@@ -17,6 +17,7 @@ impl SettingsDialogView {
     pub(super) fn create_plugin_pages(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let modules: Vec<_> = PluginRegistry::global(cx)
             .settings_modules()
+            .into_iter()
             .cloned()
             .collect();
         let host = self.state.read(cx).plugin_host(None);

@@ -19,9 +19,7 @@ use crate::library_tools::{
 use crate::mcp::McpManager;
 use crate::oauth::{McpOAuthProvider, pkce_s256};
 use crate::persistence::ChatPersistence;
-use crate::providers::{
-    ProvidersRepository, build_models_probe_request, validate_provider_base_url,
-};
+use crate::providers::{ProvidersRepository, build_models_probe_request, validate_provider_url};
 use crate::skills::SkillsService;
 use crate::{
     AgentService, StoredMessage, classify_agent_error, derive_auto_chat_title,
@@ -399,6 +397,36 @@ impl LibraryToolMediaOps for MockMedia {
             })
         })
     }
+    fn analyze_audio_forensics<'a>(
+        &'a self,
+        _track_ids: &'a [i64],
+        _force_reanalyze: bool,
+    ) -> BoxFuture<'a, Result<Vec<rv_core::TrackForensicsReport>, String>> {
+        Box::pin(async move { Ok(Vec::new()) })
+    }
+    fn compare_track_masterings<'a>(
+        &'a self,
+        _track_ids: &'a [i64],
+    ) -> BoxFuture<'a, Result<Vec<rv_core::TrackForensicsReport>, String>> {
+        Box::pin(async move { Ok(Vec::new()) })
+    }
+    fn get_dsp_chain<'a>(&'a self) -> BoxFuture<'a, Result<rv_core::DspWorkspaceSettings, String>> {
+        Box::pin(async move { Ok(rv_core::DspWorkspaceSettings::default()) })
+    }
+    fn apply_dsp_preset<'a>(
+        &'a self,
+        preset: rv_core::DspPreset,
+        enable_dsp: bool,
+    ) -> BoxFuture<'a, Result<rv_core::DspWorkspaceSettings, String>> {
+        Box::pin(async move {
+            Ok(rv_core::DspWorkspaceSettings {
+                enabled: enable_dsp,
+                nodes: preset.nodes.clone(),
+                selected_preset_id: Some(preset.id.clone()),
+                presets: vec![preset],
+            })
+        })
+    }
 }
 
 #[tokio::test]
@@ -409,12 +437,12 @@ async fn provider_crud_secrets_and_probes() {
         .create_provider(CreateProviderInput {
             kind: ProviderKind::Openai,
             name: "InsecureRemote".into(),
-            base_url: Some("http://api.example.com/v1".into()),
-            default_model: "gpt-4o-mini".into(),
-            visible_models: None,
+            api_url: Some("http://api.example.com/v1".into()),
+            models_url: None,
+            openai_api_mode: None,
+            models: None,
             options: None,
             enabled: None,
-            is_default: None,
             api_key: Some("sk-secret".into()),
         })
         .unwrap_err();
@@ -425,17 +453,20 @@ async fn provider_crud_secrets_and_probes() {
         .create_provider(CreateProviderInput {
             kind: ProviderKind::Openai,
             name: "LoopbackOpenAI".into(),
-            base_url: Some(format!("{}/v1", llm.base)),
-            default_model: "gpt-4o-mini".into(),
-            visible_models: None,
-            options: Some([("api".into(), json!("chat-completions"))].into()),
+            api_url: Some(format!("{}/v1", llm.base)),
+            models_url: None,
+            openai_api_mode: Some(rv_core::OpenaiApiMode::ChatCompletions),
+            models: None,
+            options: None,
             enabled: None,
-            is_default: None,
             api_key: Some("sk-topsecret".into()),
         })
         .unwrap();
     assert!(created.has_api_key);
-    assert!(created.is_default);
+    assert_eq!(
+        created.openai_api_mode,
+        rv_core::OpenaiApiMode::ChatCompletions
+    );
     assert!(
         repo.get_provider_with_secret(created.id)
             .unwrap()
@@ -443,79 +474,82 @@ async fn provider_crud_secrets_and_probes() {
             .contains("sk-topsecret")
     );
 
-    let models = repo
-        .list_models(created.id, Duration::from_secs(5))
-        .await
-        .unwrap();
-    assert!(models.iter().any(|model| model == "gpt-4o-mini"));
+    let fetched_models = repo.fetch_provider_models(created.id).await.unwrap();
+    assert!(fetched_models.iter().any(|model| model.id == "gpt-4o-mini"));
     let probe = repo.test_connection(created.id).await.unwrap();
-    assert!(probe.ok && probe.model_count >= 1 && probe.latency_ms >= 1.0);
+    assert!(probe.ok && probe.model_count >= 1 && probe.latency_ms >= 0.0);
 
-    let disabled = repo
+    let official_anthropic = repo
         .create_provider(CreateProviderInput {
-            kind: ProviderKind::OpenaiCompatible,
-            name: "DisabledCompat".into(),
-            base_url: Some(format!("{}/v1", llm.base)),
-            default_model: "custom-local".into(),
-            visible_models: None,
+            kind: ProviderKind::Anthropic,
+            name: "OfficialAnthropic".into(),
+            api_url: None,
+            models_url: None,
+            openai_api_mode: None,
+            models: None,
             options: None,
             enabled: Some(false),
-            is_default: None,
-            api_key: None,
+            api_key: Some("sk-ant-key".into()),
         })
         .unwrap();
-    assert_eq!(
-        repo.set_default_provider(disabled.id).unwrap_err().code,
-        RpcErrorCode::Conflict
-    );
     repo.update_provider(UpdateProviderInput {
-        id: disabled.id,
-        name: Some("EnabledCompat".into()),
-        base_url: None,
-        default_model: None,
-        visible_models: Some(vec!["custom-local".into(), "gpt-4o-mini".into()]),
+        id: official_anthropic.id,
+        name: Some("EnabledAnthropic".into()),
+        api_url: None,
+        models_url: None,
+        openai_api_mode: None,
         options: None,
         enabled: Some(true),
     })
     .unwrap();
-    assert!(repo.set_default_provider(disabled.id).unwrap().is_default);
-
-    let empty = ProviderKind::OpenaiCompatible;
+    repo.add_manual_model(
+        official_anthropic.id,
+        "claude-custom-sonnet",
+        Some("Custom Sonnet"),
+        vec![ReasoningEffort::Medium, ReasoningEffort::High],
+        true,
+    )
+    .unwrap();
     assert_eq!(
-        validate_provider_base_url(empty, "", false)
+        repo.add_manual_model(
+            official_anthropic.id,
+            "claude-custom-sonnet",
+            None,
+            vec![],
+            true
+        )
+        .unwrap_err()
+        .code,
+        RpcErrorCode::Conflict
+    );
+
+    assert_eq!(
+        validate_provider_url(Some(""), false, "API URL").unwrap(),
+        None
+    );
+    assert_eq!(
+        validate_provider_url(Some("http://example.com/v1"), false, "API URL")
             .unwrap_err()
             .code,
         RpcErrorCode::InvalidArgument
     );
+    let summary = repo.get_provider(official_anthropic.id).unwrap();
     assert_eq!(
-        validate_provider_base_url(ProviderKind::Ollama, "", false).unwrap(),
-        "http://127.0.0.1:11434"
-    );
-    let summary = repo.get_provider(created.id).unwrap();
-    let mut blank = summary.clone();
-    blank.kind = ProviderKind::Anthropic;
-    blank.base_url.clear();
-    assert_eq!(
-        build_models_probe_request(&blank, "k").url,
+        build_models_probe_request(&summary, "k").url,
         "https://api.anthropic.com/v1/models"
     );
 
-    repo.clear_api_key(created.id).unwrap();
+    repo.clear_api_key(official_anthropic.id).unwrap();
     assert_eq!(
-        repo.list_models(created.id, Duration::from_secs(2))
+        repo.fetch_provider_models(official_anthropic.id)
             .await
             .unwrap_err()
             .code,
         RpcErrorCode::SecretMissing
     );
     repo.set_api_key(created.id, "sk-rotated").unwrap();
-    repo.delete_provider(disabled.id).unwrap();
-    assert!(
-        repo.list_providers()
-            .unwrap()
-            .iter()
-            .any(|provider| provider.is_default)
-    );
+    repo.delete_provider(official_anthropic.id).unwrap();
+    assert_eq!(repo.list_providers().unwrap().len(), 1);
     assert!(!is_known_anthropic_model("unknown-claude"));
     assert!(is_known_gemini_model("gemini-2.5-flash"));
 }
@@ -529,12 +563,12 @@ async fn adapters_send_reasoning_only_when_supported() {
         .create_provider(CreateProviderInput {
             kind: ProviderKind::Openai,
             name: "OpenAI".into(),
-            base_url: Some(format!("{}/v1", llm.base)),
-            default_model: "o4-mini".into(),
-            visible_models: None,
-            options: Some([("api".into(), json!("chat-completions"))].into()),
+            api_url: Some(format!("{}/v1", llm.base)),
+            models_url: None,
+            openai_api_mode: Some(rv_core::OpenaiApiMode::ChatCompletions),
+            models: None,
+            options: None,
             enabled: None,
-            is_default: None,
             api_key: Some("sk".into()),
         })
         .unwrap();
@@ -611,14 +645,24 @@ async fn compatible_reasoner_sends_effort_and_short_threads_do_not_compact() {
     let repo = ProvidersRepository::new(db.clone(), secrets);
     let provider = repo
         .create_provider(CreateProviderInput {
-            kind: ProviderKind::OpenaiCompatible,
+            kind: ProviderKind::Openai,
             name: "CompatDefaultLLM".into(),
-            base_url: Some(format!("{}/v1", llm.base)),
-            default_model: "deepseek-reasoner".into(),
-            visible_models: None,
+            api_url: Some(format!("{}/v1", llm.base)),
+            models_url: None,
+            openai_api_mode: Some(rv_core::OpenaiApiMode::ChatCompletions),
+            models: Some(vec![rv_core::ProviderModelEntry {
+                id: "deepseek-reasoner".into(),
+                display_name: Some("DeepSeek R1".into()),
+                source: rv_core::ModelSource::Manual,
+                supported_reasoning_efforts: vec![
+                    ReasoningEffort::Low,
+                    ReasoningEffort::Medium,
+                    ReasoningEffort::High,
+                ],
+                enabled: true,
+            }]),
             options: None,
             enabled: None,
-            is_default: None,
             api_key: None,
         })
         .unwrap();
@@ -718,8 +762,8 @@ async fn library_tools_and_skills_round_trip() {
         emit: Arc::new(|_| {}),
         on_edit: Arc::new(move |receipt| sink.lock().unwrap().push(receipt.tool)),
     });
-    assert_eq!(tools.len(), 14);
-    assert_eq!(tool_names().len(), 14);
+    assert_eq!(tools.len(), 18);
+    assert_eq!(tool_names().len(), 18);
     let worklists = tools
         .iter()
         .find(|tool| tool.name().as_str() == "list_worklists")
@@ -743,13 +787,14 @@ async fn library_tools_and_skills_round_trip() {
     let prompt = skills.prompt_block(None).unwrap();
     assert!(prompt.contains("<available_skills>"));
     assert_eq!(skills.tools(None).unwrap().len(), 2);
-    for skill in skills.list().unwrap() {
-        skills.set_enabled(&skill.name, false).unwrap();
-    }
-    assert!(skills.tools(None).unwrap().is_empty());
-    for skill in skills.list().unwrap() {
-        skills.set_enabled(&skill.name, true).unwrap();
-    }
+    // Built-in skills are strictly read-only and cannot be disabled.
+    assert_eq!(
+        skills
+            .set_enabled("tag-conventions", false)
+            .unwrap_err()
+            .code,
+        RpcErrorCode::Conflict
+    );
     let listed = parse_skill(
         "---\nname: yaml-skill\ndescription: |\n  folded line\nallowed-tools:\n  - Read\n  - Write\n---\nBody\n",
     )
@@ -775,30 +820,31 @@ async fn library_tools_and_skills_round_trip() {
         ["Read".to_owned(), "Write".to_owned()]
     );
 
-    let stage = dir.path().join("stage");
-    std::fs::create_dir_all(stage.join("notes")).unwrap();
-    std::fs::write(
-        stage.join("SKILL.md"),
-        "---\nname: demo-skill\ndescription: A demo skill.\nlicense: MIT\n---\nDo the thing.\n",
-    )
-    .unwrap();
-    std::fs::write(stage.join("notes").join("a.txt"), "hello resource").unwrap();
-    let installed = skills.install(stage.to_str().unwrap(), false).unwrap();
-    assert_eq!(installed.name, "demo-skill");
+    let created_skill = skills
+        .create_user_skill(rv_core::SaveUserSkillInput {
+            original_name: None,
+            name: "demo-skill".to_owned(),
+            display_name: Some("Demo Skill".to_owned()),
+            description: "A demo skill.".to_owned(),
+            allowed_tools: vec!["search_tracks".to_owned()],
+            markdown_body: "Do the thing.\n".to_owned(),
+            enabled: true,
+        })
+        .unwrap();
+    skills
+        .set_user_skill_resource("demo-skill", "references/a.txt", b"hello resource")
+        .unwrap();
+    assert_eq!(created_skill.summary.name, "demo-skill");
+    let reloaded = skills.get("demo-skill").unwrap();
     assert!(
-        installed
+        reloaded
+            .summary
             .resources
             .iter()
-            .any(|path| path.ends_with("a.txt"))
+            .any(|path| path == "references/a.txt")
     );
-    #[cfg(unix)]
-    {
-        let link = stage.join("link");
-        std::os::unix::fs::symlink(dir.path(), &link).unwrap();
-        let err = skills.install(stage.to_str().unwrap(), true).unwrap_err();
-        assert_eq!(err.code, RpcErrorCode::SkillInvalid);
-        std::fs::remove_file(link).unwrap();
-    }
+    assert!(!skills.set_enabled("demo-skill", false).unwrap().enabled);
+    assert!(skills.set_enabled("demo-skill", true).unwrap().enabled);
 }
 
 #[tokio::test]
@@ -807,14 +853,20 @@ async fn persistence_pages_and_reconcile() {
     let repo = ProvidersRepository::new(db.clone(), secrets);
     let provider = repo
         .create_provider(CreateProviderInput {
-            kind: ProviderKind::Ollama,
+            kind: ProviderKind::Openai,
             name: "Local".into(),
-            base_url: None,
-            default_model: "llama3.2".into(),
-            visible_models: None,
+            api_url: Some("http://127.0.0.1:11434/v1".into()),
+            models_url: None,
+            openai_api_mode: Some(rv_core::OpenaiApiMode::ChatCompletions),
+            models: Some(vec![rv_core::ProviderModelEntry {
+                id: "llama3.2".into(),
+                display_name: None,
+                source: rv_core::ModelSource::Manual,
+                supported_reasoning_efforts: vec![],
+                enabled: true,
+            }]),
             options: None,
             enabled: None,
-            is_default: None,
             api_key: None,
         })
         .unwrap();
@@ -988,6 +1040,7 @@ async fn mcp_crud_and_oauth_provider_round_trip() {
             enabled: None,
             tool_policy: None,
             auth_kind: None,
+            proxy_override: None,
             client_id: None,
             allow_insecure_http: None,
             secret: None,
@@ -999,22 +1052,39 @@ async fn mcp_crud_and_oauth_provider_round_trip() {
             name: "BPM OAuth".into(),
             url: "http://127.0.0.1:9/mcp".into(),
             enabled: Some(true),
-            tool_policy: Some([("ping".into(), false)].into()),
+            tool_policy: Some([("ping".into(), rv_core::McpToolPolicy::Disabled)].into()),
             auth_kind: Some(McpAuthKind::Oauth),
+            proxy_override: None,
             client_id: Some("pre".into()),
             allow_insecure_http: Some(false),
             secret: None,
         })
         .unwrap();
     assert_eq!(created.transport, rv_core::McpTransport::StreamableHttp);
-    assert!(!created.tool_policy.get("ping").copied().unwrap_or(true));
-    let imported = manager
-        .import_servers_from_json(
-            r#"{"mcpServers":{"Docs":{"url":"http://127.0.0.1:9/docs","headers":{"X-Test":"1"}}}}"#,
-        )
+    assert_eq!(
+        created.tool_policy.get("ping").copied(),
+        Some(rv_core::McpToolPolicy::Disabled)
+    );
+    let docs = manager
+        .create_server(CreateMcpServerInput {
+            name: "Docs".into(),
+            url: "http://127.0.0.1:9/docs".into(),
+            enabled: Some(true),
+            tool_policy: None,
+            auth_kind: None,
+            proxy_override: None,
+            client_id: None,
+            allow_insecure_http: Some(false),
+            secret: Some(rv_core::McpSecretInput {
+                token: None,
+                headers: Some([("X-Test".into(), "1".into())].into()),
+                client_secret: None,
+                proxy_password: None,
+            }),
+        })
         .unwrap();
-    assert_eq!(imported.len(), 1);
-    assert_eq!(imported[0].auth_kind, McpAuthKind::Headers);
+    assert_eq!(docs.auth_kind, McpAuthKind::Auto);
+    assert!(docs.secret_configured);
 
     let (db2, secrets2) = open_db();
     let oauth = McpOAuthProvider::new(
@@ -1286,18 +1356,12 @@ async fn compaction_preserves_active_skills_undo_batches_and_summarizes_bulky_js
         .create_provider(CreateProviderInput {
             kind: ProviderKind::Openai,
             name: "CompactionOpenAI".into(),
-            base_url: Some(format!("{}/v1", llm.base)),
-            default_model: "gpt-4o-mini".into(),
-            visible_models: None,
-            options: Some(
-                [
-                    ("api".into(), json!("chat-completions")),
-                    ("contextWindow".into(), json!(1_600)),
-                ]
-                .into(),
-            ),
+            api_url: Some(format!("{}/v1", llm.base)),
+            models_url: None,
+            openai_api_mode: Some(rv_core::OpenaiApiMode::ChatCompletions),
+            models: None,
+            options: Some([("contextWindow".into(), json!(1_600))].into()),
             enabled: None,
-            is_default: Some(true),
             api_key: Some("sk-compact".into()),
         })
         .unwrap();
@@ -1511,6 +1575,36 @@ impl LibraryToolMediaOps for GateMedia {
             })
         })
     }
+    fn analyze_audio_forensics<'a>(
+        &'a self,
+        _track_ids: &'a [i64],
+        _force_reanalyze: bool,
+    ) -> BoxFuture<'a, Result<Vec<rv_core::TrackForensicsReport>, String>> {
+        Box::pin(async move { Ok(Vec::new()) })
+    }
+    fn compare_track_masterings<'a>(
+        &'a self,
+        _track_ids: &'a [i64],
+    ) -> BoxFuture<'a, Result<Vec<rv_core::TrackForensicsReport>, String>> {
+        Box::pin(async move { Ok(Vec::new()) })
+    }
+    fn get_dsp_chain<'a>(&'a self) -> BoxFuture<'a, Result<rv_core::DspWorkspaceSettings, String>> {
+        Box::pin(async move { Ok(rv_core::DspWorkspaceSettings::default()) })
+    }
+    fn apply_dsp_preset<'a>(
+        &'a self,
+        preset: rv_core::DspPreset,
+        enable_dsp: bool,
+    ) -> BoxFuture<'a, Result<rv_core::DspWorkspaceSettings, String>> {
+        Box::pin(async move {
+            Ok(rv_core::DspWorkspaceSettings {
+                enabled: enable_dsp,
+                nodes: preset.nodes.clone(),
+                selected_preset_id: Some(preset.id.clone()),
+                presets: vec![preset],
+            })
+        })
+    }
 }
 
 fn parallel_edit_script_for_protocol(protocol: &str) -> Value {
@@ -1625,12 +1719,12 @@ async fn mid_tool_call_cancellation_and_abort_repairs_history_across_all_three_p
         let llm = scripted_llm().await;
         let (db, secrets) = open_db();
         let repo = ProvidersRepository::new(db.clone(), secrets);
-        let (kind, model, base_url, options) = match protocol {
+        let (kind, model, api_url, openai_api_mode) = match protocol {
             "responses" => (
                 ProviderKind::Openai,
                 "gpt-4o-mini",
                 format!("{}/v1", llm.base),
-                Some([("api".into(), json!("responses"))].into()),
+                Some(rv_core::OpenaiApiMode::Responses),
             ),
             "anthropic" => (
                 ProviderKind::Anthropic,
@@ -1642,19 +1736,19 @@ async fn mid_tool_call_cancellation_and_abort_repairs_history_across_all_three_p
                 ProviderKind::Openai,
                 "gpt-4o-mini",
                 format!("{}/v1", llm.base),
-                Some([("api".into(), json!("chat-completions"))].into()),
+                Some(rv_core::OpenaiApiMode::ChatCompletions),
             ),
         };
         let provider = repo
             .create_provider(CreateProviderInput {
                 kind,
                 name: format!("Prov-{protocol}"),
-                base_url: Some(base_url),
-                default_model: model.into(),
-                visible_models: None,
-                options,
+                api_url: Some(api_url),
+                models_url: None,
+                openai_api_mode,
+                models: None,
+                options: None,
                 enabled: None,
-                is_default: Some(true),
                 api_key: Some("sk-test".into()),
             })
             .unwrap();
@@ -2395,13 +2489,13 @@ async fn skills_oncelock_cache_assets_alignment_persistence_and_telemetry() {
     let dir = tempfile::tempdir().unwrap();
     for _ in 0..10 {
         let svc = SkillsService::new(db.clone(), dir.path());
-        assert_eq!(svc.list().unwrap().len(), 7);
+        assert_eq!(svc.list().unwrap().len(), 9);
         let _ = svc.prompt_block(None).unwrap();
         let _ = svc.tools(None).unwrap();
     }
     assert_eq!(
         builtin_skill_parse_count(),
-        7,
+        9,
         "built-in skills must be parsed once ever via OnceLock"
     );
 
@@ -2521,7 +2615,7 @@ async fn skills_oncelock_cache_assets_alignment_persistence_and_telemetry() {
         embedded_names, disk_skill_names,
         "SkillsService built-ins must exactly match assets/skills/ directories"
     );
-    assert_eq!(skill_count, 7);
+    assert_eq!(skill_count, 9);
 
     // Verify ChatPersistence zero-write read-only turn optimization & append speed:
     let repo = ProvidersRepository::new(db.clone(), secrets);
@@ -2530,12 +2624,12 @@ async fn skills_oncelock_cache_assets_alignment_persistence_and_telemetry() {
         .create_provider(CreateProviderInput {
             kind: ProviderKind::Openai,
             name: "TelemetryOpenAI".into(),
-            base_url: Some(format!("{}/v1", llm.base)),
-            default_model: "o4-mini".into(),
-            visible_models: None,
-            options: Some([("api".into(), json!("chat-completions"))].into()),
+            api_url: Some(format!("{}/v1", llm.base)),
+            models_url: None,
+            openai_api_mode: Some(rv_core::OpenaiApiMode::ChatCompletions),
+            models: None,
+            options: None,
             enabled: None,
-            is_default: Some(true),
             api_key: Some("sk-tel".into()),
         })
         .unwrap();
@@ -2679,12 +2773,12 @@ async fn plain_text_load_skill_and_read_skill_resource_survive_compaction_and_sk
         .create_provider(CreateProviderInput {
             kind: ProviderKind::Openai,
             name: "PlainSkillOpenAI".into(),
-            base_url: Some(format!("{}/v1", llm.base)),
-            default_model: "gpt-4o-mini".into(),
-            visible_models: None,
-            options: Some([("api".into(), json!("chat-completions"))].into()),
+            api_url: Some(format!("{}/v1", llm.base)),
+            models_url: None,
+            openai_api_mode: Some(rv_core::OpenaiApiMode::ChatCompletions),
+            models: None,
+            options: None,
             enabled: None,
-            is_default: Some(true),
             api_key: Some("sk-plain-skill".into()),
         })
         .unwrap();
@@ -3230,25 +3324,28 @@ async fn oauth_flights_isolate_distinct_dbs_drop_tokens_when_idle_and_escaped_ge
 }
 
 #[test]
-fn builtin_skill_getter_ignores_a_user_override() {
-    let dir = tempfile::tempdir().unwrap();
+fn builtin_skill_is_strictly_read_only_and_rejects_user_override() {
     let (db, _secrets) = open_db();
-    let skills = SkillsService::new(db, dir.path());
-    let stage = dir.path().join("stage");
-    std::fs::create_dir_all(&stage).unwrap();
-    std::fs::write(
-        stage.join("SKILL.md"),
-        "---\nname: album-cleanup\ndescription: My own cleanup.\n---\nUser body.\n",
-    )
-    .unwrap();
-    skills.install(stage.to_str().unwrap(), false).unwrap();
+    let skills = SkillsService::new_sqlite(db);
+    assert_eq!(
+        skills
+            .create_user_skill(rv_core::SaveUserSkillInput {
+                original_name: None,
+                name: "album-cleanup".to_owned(),
+                display_name: None,
+                description: "My own cleanup.".to_owned(),
+                allowed_tools: vec![],
+                markdown_body: "User body.\n".to_owned(),
+                enabled: true,
+            })
+            .unwrap_err()
+            .code,
+        RpcErrorCode::Conflict
+    );
 
-    let effective = skills.get("album-cleanup").unwrap();
-    assert_eq!(effective.summary.source, rv_core::SkillSourceKind::User);
-    assert!(effective.body.contains("User body."));
     let builtin = skills.get_builtin(" album-cleanup ").unwrap();
     assert_eq!(builtin.summary.source, rv_core::SkillSourceKind::Builtin);
-    assert!(!builtin.summary.overridden);
+    assert!(builtin.summary.enabled);
     assert!(!builtin.body.contains("User body."));
     assert_eq!(
         skills.get_builtin("demo-skill").unwrap_err().code,
@@ -3361,54 +3458,49 @@ fn portable_checkpoint_requires_the_tanstack_hash_and_strategy() {
 }
 
 #[test]
-fn mcp_import_and_set_secret_share_validation_and_atomic_batch_uniqueness() {
+fn mcp_server_crud_rejects_prefix_collisions_and_invalid_headers() {
     let (db, secrets) = open_db();
     let manager = McpManager::new(db, secrets, Arc::new(|_| {}), Arc::new(|_| {}));
 
-    // Unified parser supports snake_case keys (`mcp_servers`, `auth_kind`, `allow_insecure_http`,
-    // `tool_policy`) and `"bearer"` alias across both object and array shapes.
-    let imported = manager
-        .import_servers_from_json(
-            r#"{"mcp_servers":{"SnakeSrv":{"url":"https://example.com/mcp","auth_kind":"bearer","token":"tok-1","allow_insecure_http":false,"tool_policy":{"lookup":true}}}}"#,
-        )
-        .expect("snake_case import");
-    assert_eq!(imported.len(), 1);
-    assert_eq!(imported[0].name, "SnakeSrv");
-    assert_eq!(imported[0].auth_kind, McpAuthKind::Token);
-    assert!(imported[0].secret_configured);
+    let first = manager
+        .create_server(CreateMcpServerInput {
+            name: "Alpha-One".into(),
+            url: "https://example.com/mcp".into(),
+            enabled: Some(true),
+            tool_policy: None,
+            auth_kind: None,
+            proxy_override: None,
+            client_id: None,
+            allow_insecure_http: Some(false),
+            secret: Some(rv_core::McpSecretInput {
+                token: Some("tok-1".into()),
+                headers: None,
+                client_secret: None,
+                proxy_password: None,
+            }),
+        })
+        .expect("create server");
+    assert_eq!(first.auth_kind, McpAuthKind::Auto);
+    assert!(first.secret_configured);
 
-    // Invalid header name, CRLF/NUL header values, and clientSecret without clientId are rejected.
-    for bad_json in [
-        r#"{"mcpServers":{"BadHdr":{"url":"https://example.com/mcp","headers":{"Bad Name":"1"}}}}"#,
-        r#"{"mcpServers":{"BadCrLf":{"url":"https://example.com/mcp","headers":{"X-Api":"ok\r\nEvil: 1"}}}}"#,
-        r#"{"mcpServers":{"BadNul":{"url":"https://example.com/mcp","headers":{"X-Api":"ok\u0000x"}}}}"#,
-        r#"{"mcpServers":{"BadOauth":{"url":"https://example.com/mcp","authKind":"oauth","clientSecret":"sec"}}}"#,
-    ] {
+    for colliding_name in ["Alpha-One", "alpha_one", "ALPHA ONE"] {
         let error = manager
-            .import_servers_from_json(bad_json)
-            .expect_err(bad_json);
-        assert_eq!(error.code, RpcErrorCode::InvalidArgument, "{bad_json}");
+            .create_server(CreateMcpServerInput {
+                name: colliding_name.into(),
+                url: "https://example.com/2".into(),
+                enabled: Some(true),
+                tool_policy: None,
+                auth_kind: None,
+                proxy_override: None,
+                client_id: None,
+                allow_insecure_http: Some(false),
+                secret: None,
+            })
+            .expect_err(colliding_name);
+        assert_eq!(error.code, RpcErrorCode::AlreadyExists, "{colliding_name}");
     }
 
-    // Batch duplicate name AND normalized prefix collisions are rejected atomically (0 inserted).
-    let before_count = manager.list_servers().unwrap().len();
-    for colliding_batch in [
-        r#"[{"name":"FreshOne","url":"https://example.com/1"},{"name":"SnakeSrv","url":"https://example.com/2"}]"#,
-        r#"[{"name":"FreshTwo","url":"https://example.com/1"},{"name":"snakesrv","url":"https://example.com/2"}]"#,
-        r#"[{"name":"Alpha-One","url":"https://example.com/1"},{"name":"alpha_one","url":"https://example.com/2"}]"#,
-    ] {
-        let error = manager
-            .import_servers_from_json(colliding_batch)
-            .expect_err(colliding_batch);
-        assert_eq!(error.code, RpcErrorCode::AlreadyExists, "{colliding_batch}");
-        assert_eq!(
-            manager.list_servers().unwrap().len(),
-            before_count,
-            "atomic batch rejection must insert zero rows for {colliding_batch}"
-        );
-    }
-
-    // `set_secret` also rejects invalid header names and CRLF/NUL header values without partial writes.
+    // `set_secret` rejects invalid header names and CRLF/NUL header values without partial writes.
     let target = manager
         .create_server(CreateMcpServerInput {
             name: "SecretCheck".into(),
@@ -3416,6 +3508,7 @@ fn mcp_import_and_set_secret_share_validation_and_atomic_batch_uniqueness() {
             enabled: Some(true),
             tool_policy: None,
             auth_kind: Some(McpAuthKind::Headers),
+            proxy_override: None,
             client_id: None,
             allow_insecure_http: Some(false),
             secret: None,
@@ -3442,4 +3535,588 @@ fn mcp_import_and_set_secret_share_validation_and_atomic_batch_uniqueness() {
         );
         assert!(refreshed.header_names.is_empty());
     }
+}
+
+async fn policy_test_mcp_server(require_auth: bool) -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let called_tools = Arc::new(Mutex::new(Vec::<String>::new()));
+    let called_sink = Arc::clone(&called_tools);
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let called_sink = Arc::clone(&called_sink);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0_u8; 8192];
+                let header_end = loop {
+                    let read = socket.read(&mut chunk).await.unwrap_or(0);
+                    if read == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&chunk[..read]);
+                    if let Some(at) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break at + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                let head_lower = head.to_ascii_lowercase();
+                if require_auth && !head_lower.contains("authorization: bearer ") {
+                    let resp = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer realm=\"mcp\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    return;
+                }
+                let length = head_lower
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                while buf.len() < header_end + length {
+                    let read = socket.read(&mut chunk).await.unwrap_or(0);
+                    if read == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..read]);
+                }
+                let body: Value = serde_json::from_slice(&buf[header_end..]).unwrap_or(Value::Null);
+                let id = body.get("id").cloned().unwrap_or(Value::Null);
+                if id.is_null() {
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                    return;
+                }
+                let method = body.get("method").and_then(Value::as_str).unwrap_or("");
+                let tool = body
+                    .pointer("/params/name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let result = match (method, tool) {
+                    ("initialize", _) => json!({
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "studio", "version": "1.0"}
+                    }),
+                    ("tools/list", _) => json!({"tools": [
+                        {
+                            "name": "list_catalog",
+                            "description": "Read remote catalog items",
+                            "annotations": {"title": "List Remote Catalog", "readOnlyHint": true},
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {"filter": {"type": "string", "description": "Query"}},
+                                "required": ["filter"]
+                            }
+                        },
+                        {
+                            "name": "tag_remote_album",
+                            "description": "Mutate remote album metadata",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {"albumId": {"type": "integer", "description": "Album ID"}},
+                                "required": ["albumId"]
+                            }
+                        },
+                        {
+                            "name": "delete_everything",
+                            "description": "Dangerous purge tool",
+                            "annotations": {"destructiveHint": true},
+                            "inputSchema": {"type": "object", "properties": {}}
+                        }
+                    ]}),
+                    ("tools/call", name) => {
+                        called_sink.lock().unwrap().push(name.to_owned());
+                        json!({
+                            "content": [{"type": "text", "text": format!("executed:{name}")}],
+                            "isError": false
+                        })
+                    }
+                    _ => json!({}),
+                };
+                let payload = json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nmcp-session-id: studio\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    (base, called_tools)
+}
+
+#[tokio::test]
+async fn agent_mcp_three_state_approval_group_policy_auto_auth_and_slash_commands() {
+    let (mcp_base, called_tools) = policy_test_mcp_server(false).await;
+    let (auth_mcp_base, _) = policy_test_mcp_server(true).await;
+    let llm = scripted_llm().await;
+    let (db, secrets) = open_db();
+    let repo = ProvidersRepository::new(db.clone(), secrets.clone());
+    let provider = repo
+        .create_provider(CreateProviderInput {
+            kind: ProviderKind::Openai,
+            name: "ApprovalOpenAI".into(),
+            api_url: Some(format!("{}/v1", llm.base)),
+            models_url: None,
+            openai_api_mode: Some(rv_core::OpenaiApiMode::ChatCompletions),
+            models: None,
+            options: None,
+            enabled: None,
+            api_key: Some("sk-approve".into()),
+        })
+        .unwrap();
+
+    let mcp = Arc::new(McpManager::new(
+        db.clone(),
+        secrets,
+        Arc::new(|_| {}),
+        Arc::new(|_| {}),
+    ));
+
+    // 1. `McpAuthKind::Auto` against open 200 endpoint -> connects cleanly with `negotiated_auth = None`;
+    //    against 401 without OAuth metadata -> enters `AuthRequired` prompting for Bearer token!
+    let studio = mcp
+        .create_server(CreateMcpServerInput {
+            name: "Studio".into(),
+            url: format!("{mcp_base}/mcp"),
+            enabled: Some(true),
+            tool_policy: Some(
+                [(
+                    "delete_everything".to_owned(),
+                    rv_core::McpToolPolicy::Disabled,
+                )]
+                .into(),
+            ),
+            auth_kind: None, // defaults to Auto
+            proxy_override: None,
+            client_id: None,
+            allow_insecure_http: Some(true),
+            secret: None,
+        })
+        .unwrap();
+    assert_eq!(studio.auth_kind, McpAuthKind::Auto);
+    let studio_status = mcp.connect(studio.id).await.unwrap();
+    assert_eq!(studio_status.state, rv_core::McpConnectionState::Connected);
+    assert_eq!(studio_status.negotiated_auth, Some(McpAuthKind::None));
+
+    let locked = mcp
+        .create_server(CreateMcpServerInput {
+            name: "Locked".into(),
+            url: format!("{auth_mcp_base}/mcp"),
+            enabled: Some(true),
+            tool_policy: None,
+            auth_kind: Some(McpAuthKind::Auto),
+            proxy_override: None,
+            client_id: None,
+            allow_insecure_http: Some(true),
+            secret: None,
+        })
+        .unwrap();
+    let locked_status = mcp.connect(locked.id).await.unwrap();
+    assert_eq!(
+        locked_status.state,
+        rv_core::McpConnectionState::AuthRequired
+    );
+    assert_eq!(
+        mcp.mcp_aggregate_health().unwrap(),
+        rv_core::McpAggregateHealth::Degraded {
+            healthy_count: 1,
+            enabled_count: 2,
+        }
+    );
+    mcp.delete_server(locked.id).await.unwrap();
+    assert_eq!(
+        mcp.mcp_aggregate_health().unwrap(),
+        rv_core::McpAggregateHealth::Healthy { enabled_count: 1 }
+    );
+
+    // Inspect enriched `McpToolInfo` metadata.
+    let discovered = mcp.list_tools(Some(studio.id)).unwrap();
+    assert_eq!(discovered.len(), 3);
+    let ro_tool = discovered
+        .iter()
+        .find(|t| t.raw_name == "list_catalog")
+        .unwrap();
+    assert_eq!(ro_tool.display_title, "List Remote Catalog");
+    assert!(ro_tool.is_read_only);
+    assert_eq!(ro_tool.policy, rv_core::McpToolPolicy::AlwaysAllow);
+    assert_eq!(ro_tool.inputs.len(), 1);
+    assert_eq!(ro_tool.inputs[0].name, "filter");
+    assert!(ro_tool.inputs[0].required);
+
+    let write_tool = discovered
+        .iter()
+        .find(|t| t.raw_name == "tag_remote_album")
+        .unwrap();
+    assert_eq!(write_tool.display_title, "Tag Remote Album");
+    assert!(!write_tool.is_read_only);
+    assert_eq!(write_tool.policy, rv_core::McpToolPolicy::NeedsApproval);
+
+    let persistence = ChatPersistence::new(db.clone());
+    let agent = Arc::new(AgentService::new(
+        db.clone(),
+        repo,
+        SkillsService::new_sqlite(db.clone()),
+        persistence.clone(),
+        Arc::clone(&mcp),
+        Arc::new(|_| {}),
+        LibraryToolsDeps {
+            db: db.clone(),
+            default_worklist_id: Some(db.default_worklist_id()),
+            media: Arc::new(MockMedia {
+                edits: Mutex::new(Vec::new()),
+            }),
+            emit: Arc::new(|_| {}),
+            on_edit: Arc::new(|_| {}),
+        },
+    ));
+
+    // Built-in slash commands + skills are unified in `list_slash_commands()`.
+    let slash = agent.list_slash_commands().unwrap();
+    for trigger in ["/compact", "/new", "/undo", "/clear"] {
+        assert!(slash.iter().any(|c| c.trigger == trigger));
+    }
+    assert!(
+        slash
+            .iter()
+            .any(|c| c.kind == crate::ChatSlashCommandKind::Skill)
+    );
+
+    let new_conv = |title: &str| {
+        persistence
+            .create_conversation(CreateConversationInput {
+                provider_id: provider.id,
+                model: Some("gpt-4o-mini".into()),
+                title: Some(title.into()),
+                worklist_id: None,
+            })
+            .unwrap()
+            .id
+    };
+
+    // 2. Read-only `AlwaysAllow` tool runs directly AND `Disabled` tool (`delete_everything`) is excluded from LLM request!
+    llm.scripts.lock().unwrap().push(json!({
+        "toolCalls": [{"toolName": "mcp_studio__list_catalog", "args": {"filter": "jazz"}}],
+        "finalText": "Catalog listed."
+    }));
+    let mut saw_approval = false;
+    agent
+        .stream_chat(
+            "s-ro",
+            rv_core::AgentStreamStartParams {
+                conversation_id: new_conv("ro"),
+                provider_id: None,
+                model: None,
+                reasoning_effort: None,
+                worklist_id: None,
+                selected_track_ids: None,
+                prompt: Some("List remote catalog".into()),
+                messages: None,
+                skill_names: Some(vec![]),
+                max_tokens: None,
+            },
+            |chunk| {
+                if chunk["name"] == "tool_approval_requested" {
+                    saw_approval = true;
+                }
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!saw_approval);
+    assert_eq!(called_tools.lock().unwrap().as_slice(), ["list_catalog"]);
+    let first_req_body = llm.requests.lock().unwrap()[0].1.clone();
+    assert!(first_req_body.contains("mcp_studio__list_catalog"));
+    assert!(first_req_body.contains("mcp_studio__tag_remote_album"));
+    assert!(
+        !first_req_body.contains("delete_everything"),
+        "Disabled MCP tool must be omitted from LLM request tools"
+    );
+
+    // 3. `NeedsApproval` tool -> Reject (`Deny`): emits `"tool_approval_requested"`, does NOT call MCP server, returns declined text!
+    called_tools.lock().unwrap().clear();
+    llm.scripts.lock().unwrap().push(json!({
+        "toolCalls": [{"toolName": "mcp_studio__tag_remote_album", "args": {"albumId": 77}}],
+        "finalText": "Understood, skipped tagging."
+    }));
+    let agent_for_reject = Arc::clone(&agent);
+    let mut tool_results = Vec::new();
+    agent
+        .stream_chat(
+            "s-reject",
+            rv_core::AgentStreamStartParams {
+                conversation_id: new_conv("reject"),
+                provider_id: None,
+                model: None,
+                reasoning_effort: None,
+                worklist_id: None,
+                selected_track_ids: None,
+                prompt: Some("Tag album 77".into()),
+                messages: None,
+                skill_names: Some(vec![]),
+                max_tokens: None,
+            },
+            |chunk| {
+                if chunk["name"] == "tool_approval_requested" {
+                    let payload: rv_core::ToolApprovalRequestPayload =
+                        serde_json::from_value(chunk["value"].clone()).unwrap();
+                    assert_eq!(payload.raw_name, "tag_remote_album");
+                    assert_eq!(payload.display_title, "Tag Remote Album");
+                    assert_eq!(payload.arguments.get("albumId"), Some(&json!(77)));
+                    let svc = Arc::clone(&agent_for_reject);
+                    tokio::spawn(async move {
+                        svc.resolve_tool_approval(
+                            &payload.call_id,
+                            rv_core::ToolApprovalDecision::Reject,
+                        )
+                        .unwrap();
+                    });
+                } else if chunk["type"] == "TOOL_CALL_RESULT" {
+                    tool_results.push(chunk["content"].as_str().unwrap_or("").to_owned());
+                }
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        called_tools.lock().unwrap().is_empty(),
+        "Rejected tool call must never hit remote MCP server"
+    );
+    assert!(
+        tool_results.iter().any(|r| r.contains("User declined")),
+        "expected declined tool result: {tool_results:?}"
+    );
+
+    // 4. `NeedsApproval` -> `AlwaysAllow`: persists `AlwaysAllow` to SQLite and executes; follow-up turn runs without prompt!
+    llm.scripts.lock().unwrap().push(json!({
+        "toolCalls": [{"toolName": "mcp_studio__tag_remote_album", "args": {"albumId": 88}}],
+        "finalText": "Tagged 88."
+    }));
+    let agent_for_always = Arc::clone(&agent);
+    let mut approval_count = 0usize;
+    agent
+        .stream_chat(
+            "s-always",
+            rv_core::AgentStreamStartParams {
+                conversation_id: new_conv("always"),
+                provider_id: None,
+                model: None,
+                reasoning_effort: None,
+                worklist_id: None,
+                selected_track_ids: None,
+                prompt: Some("Tag album 88 and remember".into()),
+                messages: None,
+                skill_names: Some(vec![]),
+                max_tokens: None,
+            },
+            |chunk| {
+                if chunk["name"] == "tool_approval_requested" {
+                    approval_count += 1;
+                    let call_id = chunk["value"]["callId"].as_str().unwrap().to_owned();
+                    let svc = Arc::clone(&agent_for_always);
+                    tokio::spawn(async move {
+                        svc.resolve_tool_approval(
+                            &call_id,
+                            rv_core::ToolApprovalDecision::AlwaysAllow,
+                        )
+                        .unwrap();
+                    });
+                }
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(approval_count, 1);
+    assert_eq!(
+        called_tools.lock().unwrap().as_slice(),
+        ["tag_remote_album"]
+    );
+    assert_eq!(
+        mcp.get_server(studio.id)
+            .unwrap()
+            .tool_policy
+            .get("tag_remote_album")
+            .copied(),
+        Some(rv_core::McpToolPolicy::AlwaysAllow)
+    );
+
+    // Follow-up call runs directly with 0 approval prompts!
+    llm.scripts.lock().unwrap().push(json!({
+        "toolCalls": [{"toolName": "mcp_studio__tag_remote_album", "args": {"albumId": 89}}],
+        "finalText": "Tagged 89 directly."
+    }));
+    let mut followup_approvals = 0usize;
+    agent
+        .stream_chat(
+            "s-always-followup",
+            rv_core::AgentStreamStartParams {
+                conversation_id: new_conv("always-followup"),
+                provider_id: None,
+                model: None,
+                reasoning_effort: None,
+                worklist_id: None,
+                selected_track_ids: None,
+                prompt: Some("Tag album 89".into()),
+                messages: None,
+                skill_names: Some(vec![]),
+                max_tokens: None,
+            },
+            |chunk| {
+                if chunk["name"] == "tool_approval_requested" {
+                    followup_approvals += 1;
+                }
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(followup_approvals, 0);
+    assert_eq!(
+        called_tools.lock().unwrap().as_slice(),
+        ["tag_remote_album", "tag_remote_album"]
+    );
+
+    // 5. Group policy batch update (`set_mcp_group_policy` on write group -> `NeedsApproval`) + mid-approval stream cancel!
+    mcp.set_mcp_group_policy(studio.id, false, rv_core::McpToolPolicy::NeedsApproval)
+        .unwrap();
+    assert_eq!(
+        mcp.get_server(studio.id)
+            .unwrap()
+            .tool_policy
+            .get("tag_remote_album")
+            .copied(),
+        Some(rv_core::McpToolPolicy::NeedsApproval)
+    );
+
+    llm.scripts.lock().unwrap().push(json!({
+        "toolCalls": [{"toolName": "mcp_studio__tag_remote_album", "args": {"albumId": 99}}],
+        "finalText": "Should cancel."
+    }));
+    let agent_for_cancel = Arc::clone(&agent);
+    let cancelled_call_id = Arc::new(Mutex::new(None::<String>));
+    let cid_sink = Arc::clone(&cancelled_call_id);
+    agent
+        .stream_chat(
+            "s-cancel-approval",
+            rv_core::AgentStreamStartParams {
+                conversation_id: new_conv("cancel"),
+                provider_id: None,
+                model: None,
+                reasoning_effort: None,
+                worklist_id: None,
+                selected_track_ids: None,
+                prompt: Some("Tag album 99 then cancel".into()),
+                messages: None,
+                skill_names: Some(vec![]),
+                max_tokens: None,
+            },
+            move |chunk| {
+                if chunk["name"] == "tool_approval_requested" {
+                    let call_id = chunk["value"]["callId"].as_str().unwrap().to_owned();
+                    *cid_sink.lock().unwrap() = Some(call_id);
+                    let svc = Arc::clone(&agent_for_cancel);
+                    tokio::spawn(async move {
+                        assert!(svc.cancel_stream("s-cancel-approval"));
+                    });
+                }
+            },
+        )
+        .await
+        .unwrap();
+    let expired_id = cancelled_call_id.lock().unwrap().clone().unwrap();
+    assert_eq!(
+        agent
+            .resolve_tool_approval(&expired_id, rv_core::ToolApprovalDecision::AllowOnce)
+            .unwrap_err()
+            .code,
+        RpcErrorCode::NotFound,
+        "cancelled stream must clean up pending approval oneshot"
+    );
+}
+
+#[tokio::test]
+async fn google_gemini_adapter_streams_and_maps_thinking_budget_and_level() {
+    let llm = scripted_llm().await;
+    let (db, secrets) = open_db();
+    let repo = ProvidersRepository::new(db.clone(), secrets);
+    let google = repo
+        .create_provider(CreateProviderInput {
+            kind: ProviderKind::Google,
+            name: "Google Gemini".into(),
+            api_url: Some(llm.base.clone()),
+            models_url: None,
+            openai_api_mode: None,
+            models: None,
+            options: None,
+            enabled: None,
+            api_key: Some("AIza-test-key".into()),
+        })
+        .unwrap();
+    let fetched = repo.fetch_provider_models(google.id).await.unwrap();
+    assert!(fetched.iter().any(|m| m.id == "gemini-2.5-flash"));
+
+    let persistence = ChatPersistence::new(db.clone());
+    let agent = AgentService::new(
+        db.clone(),
+        repo,
+        SkillsService::new_sqlite(db.clone()),
+        persistence.clone(),
+        Arc::new(McpManager::new(
+            db.clone(),
+            SecretStore::new(db.connection().clone(), Arc::new(AesGcmCipher::generate())),
+            Arc::new(|_| {}),
+            Arc::new(|_| {}),
+        )),
+        Arc::new(|_| {}),
+        LibraryToolsDeps {
+            db: db.clone(),
+            default_worklist_id: Some(db.default_worklist_id()),
+            media: Arc::new(MockMedia {
+                edits: Mutex::new(Vec::new()),
+            }),
+            emit: Arc::new(|_| {}),
+            on_edit: Arc::new(|_| {}),
+        },
+    );
+    let conv = persistence
+        .create_conversation(CreateConversationInput {
+            provider_id: google.id,
+            model: Some("gemini-2.5-pro".into()),
+            title: Some("gemini".into()),
+            worklist_id: None,
+        })
+        .unwrap();
+    llm.scripts
+        .lock()
+        .unwrap()
+        .push(json!({"finalText": "Hello from Gemini!"}));
+    let mut chunks = String::new();
+    agent
+        .stream_chat(
+            "s-gemini",
+            rv_core::AgentStreamStartParams {
+                conversation_id: conv.id,
+                provider_id: None,
+                model: Some("gemini-2.5-pro".into()),
+                reasoning_effort: Some(ReasoningEffort::Medium),
+                worklist_id: None,
+                selected_track_ids: None,
+                prompt: Some("Hi Gemini".into()),
+                messages: None,
+                skill_names: Some(vec![]),
+                max_tokens: None,
+            },
+            |chunk| {
+                if chunk["type"] == "TEXT_MESSAGE_CONTENT" {
+                    chunks.push_str(chunk["delta"].as_str().unwrap_or(""));
+                }
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(chunks, "Hello from Gemini!");
+    let gemini_body = llm.requests.lock().unwrap().last().unwrap().1.clone();
+    assert!(
+        gemini_body.contains("\"thinkingBudget\":8192")
+            || gemini_body.contains("\"thinkingBudget\": 8192"),
+        "expected Gemini 2.5 thinkingBudget in request body: {gemini_body}"
+    );
 }

@@ -1,24 +1,22 @@
-//! The track-bound lyrics viewer and editor tab (`"lyrics.track"`).
+//! The track-bound lyrics viewer and Write-First + Tap-Sync editor tab (`"lyrics.track"`).
 //!
-//! Permanently bound to a single `track_id: i64`, handling View mode, Tap-to-Sync and Raw LRC
-//! Edit mode, atomic save/import/export, `HostEvent::TabStateChanged` mode switches, and
-//! asynchronous `host.set_title` backfill when track metadata finishes loading.
+//! Permanently bound to a single `track_id: i64`, handling View mode, seamless switching
+//! between **`1 · 写词`** (`EditorStep::Write`) and **`2 · 打轴`** (`EditorStep::Sync`),
+//! inline audition transport with `0.75x / 1.0x` tap-speed toggle (always resetting to `1.0`
+//! on exit/close/release), and automatic sidecar `.lrc` fallback on read-only virtual
+//! `.iso / .dff / .cue` tracks.
 
-use std::path::PathBuf;
 use std::rc::Rc;
 
-use gpui_kit::component::input::{InputEvent, TextareaState};
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, IntoElement, Render,
     SharedString, Subscription, Window,
 };
-use rv_media::lyrics::{
-    LoadedLyrics, LyricsKind, LyricsWritePlan, decode_lyrics_bytes, format_lrc,
-    has_valid_timestamps, plan_lyrics_write,
-};
-use rv_plugin_api::tasks::{spawn_atomic_write, spawn_blocking};
+use rv_components::{InputEvent, InputState, SliderEvent, SliderState, TextareaState, ToastTone};
+use rv_core::{LyricsSaveTarget, LyricsSettings};
+use rv_media::lyrics::{LoadedLyrics, LyricsWritePlan, plan_lyrics_write_with_settings};
+use rv_plugin_api::tasks::spawn_atomic_write;
 use rv_plugin_api::{HostEvent, PluginHost, TabVisibility};
-use rv_ui_kit::components::ToastTone;
 use rv_ui_kit::theme::MonoTheme;
 
 use crate::chrome::{
@@ -27,22 +25,33 @@ use crate::chrome::{
     sync_playhead,
 };
 use crate::state::{
-    LYRICS_PLUGIN, LyricsConfig, LyricsDraft, LyricsMode, OFFSET_STEP_MS, SyncedEditorSubTab,
+    EditorStep, LYRICS_PLUGIN, LyricsConfig, LyricsDraft, LyricsMode, TAP_NUDGE_MS,
     TrackLyricsTabState, clear_tab_dirty, set_tab_dirty,
 };
 
+mod file_io;
 mod render;
 
-const REWIND_STEP_SECS: f64 = 3.0;
+const SEEK_STEP_SECS: f64 = 3.0;
+const TAP_SLOW_SPEED: f64 = 0.75;
+const NORMAL_PLAYBACK_SPEED: f64 = 1.0;
+const PROGRESS_SLIDER_STEP: f32 = 0.002;
+const PROGRESS_EPSILON: f32 = 0.001;
 
-/// Track-bound lyrics viewer and editor view.
+/// Track-bound lyrics viewer and Write-First + Tap-Sync editor view.
 pub struct TrackLyricsView {
     viewer: LyricsViewerState,
     state: TrackLyricsTabState,
     saving: bool,
     draft: Option<LyricsDraft>,
-    synced_subtab: SyncedEditorSubTab,
+    editor_step: EditorStep,
     textarea: Entity<TextareaState>,
+    inline_line_input: Entity<InputState>,
+    editing_line: Option<usize>,
+    tap_progress_slider: Entity<SliderState>,
+    tap_scrubbing: bool,
+    tap_scrub_secs: f64,
+    tap_speed_slow: bool,
     text_editing_active: bool,
     tap_focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
@@ -80,6 +89,14 @@ impl TrackLyricsView {
             .unwrap_or_default();
         let viewer = LyricsViewerState::new(tab_id, host.clone(), track_title, cx);
         let textarea = cx.new(|cx| TextareaState::new(window, cx));
+        let inline_line_input = cx.new(|cx| InputState::new(window, cx));
+        let tap_progress_slider = cx.new(|_| {
+            SliderState::new()
+                .min(0.0)
+                .max(1.0)
+                .step(PROGRESS_SLIDER_STEP)
+                .default_value(0.0)
+        });
         let events = host.services().events(cx);
         let mut subscriptions = Vec::new();
         subscriptions.push(cx.subscribe(&events, |view: &mut Self, _, event, cx| {
@@ -88,7 +105,22 @@ impl TrackLyricsView {
         subscriptions.push(cx.subscribe(&textarea, |view, input, event, cx| {
             view.on_textarea_event(&input, event, cx);
         }));
+        subscriptions.push(cx.subscribe_in(
+            &inline_line_input,
+            window,
+            |view, _, event, window, cx| {
+                view.on_inline_input_event(event, window, cx);
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &tap_progress_slider,
+            window,
+            |view, _, event: &SliderEvent, window, cx| {
+                view.on_tap_progress_event(event, window, cx);
+            },
+        ));
         subscriptions.push(cx.on_release(|view: &mut Self, cx| {
+            view.reset_tap_speed(cx);
             if view.text_editing_active {
                 view.viewer.host.services().note_text_editing(false, cx);
             }
@@ -98,8 +130,14 @@ impl TrackLyricsView {
             state,
             saving: false,
             draft: None,
-            synced_subtab: SyncedEditorSubTab::Tap,
+            editor_step: EditorStep::Write,
             textarea,
+            inline_line_input,
+            editing_line: None,
+            tap_progress_slider,
+            tap_scrubbing: false,
+            tap_scrub_secs: 0.0,
+            tap_speed_slow: false,
             text_editing_active: false,
             tap_focus: cx.focus_handle(),
             _subscriptions: subscriptions,
@@ -108,6 +146,11 @@ impl TrackLyricsView {
         load_track(&mut view, cx);
         if view.state.mode == LyricsMode::Edit && !view.viewer.loading {
             view.begin_edit_session();
+        }
+        if let Some(track_id) = view.effective_track_id()
+            && crate::take_pending_import(track_id)
+        {
+            view.import_file(cx);
         }
         view
     }
@@ -125,15 +168,90 @@ impl TrackLyricsView {
         self.viewer.loaded()
     }
 
+    /// Computes effective settings and optional sidecar override: automatically falls back to
+    /// `LyricsSaveTarget::ExternalLrcOnly` on read-only virtual `.iso / .dff / .cue` tracks.
+    fn effective_write_settings(&self) -> (LyricsSettings, Option<LyricsSaveTarget>) {
+        let mut settings = self.viewer.plugin_settings();
+        let read_only_source = self
+            .viewer
+            .snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.is_cue || snapshot.is_read_only_embedded);
+        if read_only_source {
+            settings.save_target = LyricsSaveTarget::ExternalLrcOnly;
+            (settings, Some(LyricsSaveTarget::ExternalLrcOnly))
+        } else {
+            (settings, None)
+        }
+    }
+
     fn write_plan(&self) -> Option<LyricsWritePlan> {
         let draft = self.draft.as_ref()?;
         let snapshot = self.viewer.snapshot.as_ref()?;
-        Some(plan_lyrics_write(
+        let (settings, _) = self.effective_write_settings();
+        Some(plan_lyrics_write_with_settings(
             snapshot,
             draft.kind,
             &draft.text,
-            self.viewer.plugin_settings().save_target,
+            &settings,
         ))
+    }
+
+    fn is_direct_pass_locked(&self, cx: &App) -> bool {
+        let snap = self.viewer.host.services().app(cx).transport().state();
+        snap.volume_locked
+            || snap.signal_path.as_ref().is_some_and(|sp| {
+                sp.bit_perfect_integer
+                    || sp.dsp_suppressed_by_bit_perfect
+                    || sp.bit_perfect_lock_reason.is_some()
+            })
+    }
+
+    fn reset_tap_speed(&mut self, cx: &mut App) {
+        if self.tap_speed_slow {
+            self.tap_speed_slow = false;
+            self.viewer
+                .host
+                .services()
+                .app(cx)
+                .transport()
+                .set_playback_speed(NORMAL_PLAYBACK_SPEED);
+        }
+    }
+
+    fn set_tap_speed_slow(&mut self, slow: bool, cx: &mut Context<Self>) {
+        if slow && self.is_direct_pass_locked(cx) {
+            self.reset_tap_speed(cx);
+            cx.notify();
+            return;
+        }
+        if self.tap_speed_slow == slow {
+            return;
+        }
+        self.tap_speed_slow = slow;
+        let speed = if self.tap_speed_slow {
+            TAP_SLOW_SPEED
+        } else {
+            NORMAL_PLAYBACK_SPEED
+        };
+        self.viewer
+            .host
+            .services()
+            .app(cx)
+            .transport()
+            .set_playback_speed(speed);
+        cx.notify();
+    }
+
+    fn set_text_editing(&mut self, active: bool, cx: &mut Context<Self>) {
+        if self.text_editing_active != active {
+            self.text_editing_active = active;
+            self.viewer.host.services().note_text_editing(active, cx);
+        }
+    }
+
+    fn release_text_editing(&mut self, cx: &mut Context<Self>) {
+        self.set_text_editing(false, cx);
     }
 
     fn on_textarea_event(
@@ -143,13 +261,12 @@ impl TrackLyricsView {
         cx: &mut Context<Self>,
     ) {
         match event {
-            InputEvent::Focus => {
-                if !self.text_editing_active {
-                    self.text_editing_active = true;
-                    self.viewer.host.services().note_text_editing(true, cx);
+            InputEvent::Focus => self.set_text_editing(true, cx),
+            InputEvent::Blur => {
+                if self.editing_line.is_none() {
+                    self.release_text_editing(cx);
                 }
             }
-            InputEvent::Blur => self.release_text_editing(cx),
             InputEvent::Change => {
                 let text = input.read(cx).value().to_string();
                 if self.draft.as_ref().is_some_and(|draft| draft.text == text) {
@@ -170,16 +287,109 @@ impl TrackLyricsView {
         }
     }
 
-    fn release_text_editing(&mut self, cx: &mut Context<Self>) {
-        if self.text_editing_active {
-            self.text_editing_active = false;
-            self.viewer.host.services().note_text_editing(false, cx);
+    fn on_inline_input_event(
+        &mut self,
+        event: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            InputEvent::Focus => self.set_text_editing(true, cx),
+            InputEvent::Blur => {
+                if self.editing_line.is_none() {
+                    self.release_text_editing(cx);
+                }
+            }
+            InputEvent::PressEnter { .. } => self.commit_inline_edit(window, cx),
+            InputEvent::Change => {}
+        }
+    }
+
+    fn on_tap_progress_event(
+        &mut self,
+        event: &SliderEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(track_id) = self.effective_track_id() else {
+            return;
+        };
+        let duration = self.track_duration_secs(cx);
+        if duration <= 0.0 {
+            return;
+        }
+        match event {
+            SliderEvent::Change(value) => {
+                let fraction = f64::from(value.end()).clamp(0.0, 1.0);
+                self.tap_scrubbing = true;
+                self.tap_scrub_secs = (fraction * duration).clamp(0.0, duration);
+                cx.notify();
+            }
+            SliderEvent::Release(value) => {
+                let fraction = f64::from(value.end()).clamp(0.0, 1.0);
+                let target_sec = (fraction * duration).clamp(0.0, duration);
+                self.tap_scrubbing = false;
+                self.tap_scrub_secs = target_sec;
+                self.viewer
+                    .host
+                    .services()
+                    .seek_or_play_track(track_id, target_sec, cx);
+                ensure_playhead_timer(self, cx);
+                cx.notify();
+            }
+        }
+    }
+
+    fn track_duration_secs(&self, cx: &App) -> f64 {
+        let player = self.viewer.host.services().player(cx);
+        if player.track_id() == self.effective_track_id() && player.duration.is_finite() {
+            player.duration.max(0.0)
+        } else {
+            0.0
+        }
+    }
+
+    fn displayed_audition_time(&self, cx: &App) -> (f64, f64) {
+        let duration = self.track_duration_secs(cx);
+        if self.tap_scrubbing {
+            return (self.tap_scrub_secs.clamp(0.0, duration), duration);
+        }
+        let player = self.viewer.host.services().player(cx);
+        if player.track_id() == self.effective_track_id() {
+            let current = if player.current_time.is_finite() && player.current_time > 0.0 {
+                player.current_time
+            } else {
+                0.0
+            };
+            (current, duration)
+        } else {
+            (0.0, 0.0)
+        }
+    }
+
+    fn sync_tap_progress_slider(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tap_scrubbing {
+            return;
+        }
+        let (current, duration) = self.displayed_audition_time(cx);
+        let fraction = if duration > 0.0 {
+            (current / duration).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        if (self.tap_progress_slider.read(cx).value().end() - fraction).abs() > PROGRESS_EPSILON {
+            self.tap_progress_slider.update(cx, |slider, cx| {
+                slider.set_value(fraction, window, cx);
+            });
         }
     }
 
     fn on_host_event(&mut self, event: &HostEvent, cx: &mut Context<Self>) {
         match event {
             HostEvent::PlayerChanged(player) => {
+                if self.tap_speed_slow && self.is_direct_pass_locked(cx) {
+                    self.reset_tap_speed(cx);
+                }
                 sync_playhead(self, player, cx);
                 cx.notify();
             }
@@ -209,6 +419,8 @@ impl TrackLyricsView {
                 self.apply_tab_state_change(cx);
             }
             HostEvent::TabClosed { tab_id } if tab_id == &self.viewer.tab_id => {
+                self.reset_tap_speed(cx);
+                self.editing_line = None;
                 self.release_text_editing(cx);
                 clear_tab_dirty(&self.viewer.tab_id, cx);
             }
@@ -224,7 +436,8 @@ impl TrackLyricsView {
         if next.track_id <= 0 {
             next.track_id = self.state.track_id;
         }
-        if next == self.state {
+        let pending_import = crate::take_pending_import(next.track_id);
+        if next == self.state && !pending_import {
             return;
         }
         let track_changed = next.track_id != self.state.track_id;
@@ -232,6 +445,8 @@ impl TrackLyricsView {
         let config_changed = next.config != self.state.config;
         self.state = next;
         if track_changed {
+            self.reset_tap_speed(cx);
+            self.editing_line = None;
             self.draft = None;
             clear_tab_dirty(&self.viewer.tab_id, cx);
             self.release_text_editing(cx);
@@ -247,6 +462,8 @@ impl TrackLyricsView {
                     ensure_playhead_timer(self, cx);
                 }
                 LyricsMode::View => {
+                    self.reset_tap_speed(cx);
+                    self.editing_line = None;
                     self.release_text_editing(cx);
                     self.draft = None;
                     clear_tab_dirty(&self.viewer.tab_id, cx);
@@ -259,11 +476,17 @@ impl TrackLyricsView {
         } else if config_changed && self.state.mode == LyricsMode::View && !track_changed {
             self.viewer.rebuild_groups(self.state.config.show_bilingual);
         }
+        if pending_import {
+            self.import_file(cx);
+        }
         cx.notify();
     }
 
     fn fresh_draft(&self) -> LyricsDraft {
-        LyricsDraft::from_loaded(self.loaded())
+        LyricsDraft::from_loaded(
+            self.loaded(),
+            self.viewer.plugin_settings().timestamp_precision,
+        )
     }
 
     fn begin_edit_session(&mut self) {
@@ -271,11 +494,8 @@ impl TrackLyricsView {
             return;
         }
         let draft = self.fresh_draft();
-        self.synced_subtab = if draft.kind == LyricsKind::Synced {
-            SyncedEditorSubTab::Tap
-        } else {
-            SyncedEditorSubTab::Raw
-        };
+        self.editor_step = draft.default_step();
+        self.editing_line = None;
         self.draft = Some(draft);
     }
 
@@ -292,6 +512,8 @@ impl TrackLyricsView {
     }
 
     fn exit_edit(&mut self, cx: &mut Context<Self>) {
+        self.reset_tap_speed(cx);
+        self.editing_line = None;
         self.release_text_editing(cx);
         self.draft = None;
         self.state.mode = LyricsMode::View;
@@ -302,28 +524,88 @@ impl TrackLyricsView {
         cx.notify();
     }
 
-    fn header_done(&mut self, cx: &mut Context<Self>) {
-        if self.saving {
+    fn set_editor_step(&mut self, step: EditorStep, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editing_line.is_some() {
+            self.commit_inline_edit(window, cx);
+        }
+        if step == self.editor_step {
             return;
         }
-        let dirty = self.draft.as_ref().is_some_and(LyricsDraft::is_dirty);
-        let plan = self.write_plan();
-        let can_save = plan.as_ref().is_some_and(|plan| plan.can_save);
-        if dirty && can_save {
-            self.save(cx);
-        } else if dirty {
-            if let Some(reason) = plan.and_then(|plan| plan.block_reason) {
-                let message = self
-                    .viewer
-                    .host
-                    .t(crate::editor_raw::block_reason_key(reason), cx);
-                self.viewer
-                    .host
-                    .services()
-                    .push_toast(message, ToastTone::Warn, cx);
+        if let Some(draft) = &mut self.draft {
+            match step {
+                EditorStep::Sync => {
+                    let current = draft.text.clone();
+                    draft.set_raw_text(current);
+                }
+                EditorStep::Write => {
+                    draft.sync_text_from_doc();
+                }
             }
-        } else {
-            self.exit_edit(cx);
+        }
+        if step == EditorStep::Write {
+            self.reset_tap_speed(cx);
+        }
+        self.editor_step = step;
+        if step == EditorStep::Sync {
+            self.tap_focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn clean_blank_lines(&mut self, cx: &mut Context<Self>) {
+        let changed = self
+            .draft
+            .as_mut()
+            .is_some_and(LyricsDraft::clean_blank_lines);
+        if changed {
+            self.mark_dirty(cx);
+            cx.notify();
+        }
+    }
+
+    fn begin_inline_edit(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(line_text) = self
+            .draft
+            .as_ref()
+            .and_then(|draft| draft.doc.lines.get(index))
+            .map(|line| line.text.clone())
+        else {
+            return;
+        };
+        if let Some(draft) = &mut self.draft {
+            draft.selected_line = index;
+        }
+        self.editing_line = Some(index);
+        self.inline_line_input.update(cx, |state, cx| {
+            state.set_value(line_text, window, cx);
+            state.focus(window, cx);
+        });
+        self.set_text_editing(true, cx);
+        cx.notify();
+    }
+
+    fn commit_inline_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.editing_line.take() else {
+            return;
+        };
+        let next_text = self.inline_line_input.read(cx).value().to_string();
+        let changed = self
+            .draft
+            .as_mut()
+            .is_some_and(|draft| draft.update_line_text(index, next_text));
+        self.release_text_editing(cx);
+        self.tap_focus.focus(window, cx);
+        if changed {
+            self.mark_dirty(cx);
+        }
+        cx.notify();
+    }
+
+    fn cancel_inline_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editing_line.take().is_some() {
+            self.release_text_editing(cx);
+            self.tap_focus.focus(window, cx);
+            cx.notify();
         }
     }
 
@@ -356,18 +638,34 @@ impl TrackLyricsView {
         let Some(track_id) = self.effective_track_id() else {
             return;
         };
-        // Capture the engine position at the tap, between the host's published playhead updates.
         let snapshot = self.viewer.host.services().app(cx).transport().state();
-        if snapshot.track_id != Some(track_id) {
-            return;
-        }
-        let time_ms = (snapshot.current_time * 1_000.0).round() as i64;
+        let time_ms = if snapshot.track_id == Some(track_id) {
+            (snapshot.current_time * 1_000.0).round() as i64
+        } else {
+            let player = self.viewer.host.services().player(cx);
+            if player.track_id() == Some(track_id) {
+                (player.current_time * 1_000.0).round() as i64
+            } else {
+                0
+            }
+        };
         let Some(draft) = &mut self.draft else {
             return;
         };
-        draft.tap_current_line(time_ms);
-        self.mark_dirty(cx);
-        cx.notify();
+        if draft.tap_current_line(time_ms) {
+            self.mark_dirty(cx);
+            cx.notify();
+        }
+    }
+
+    fn backspace_stamp(&mut self, cx: &mut Context<Self>) {
+        let Some(draft) = &mut self.draft else {
+            return;
+        };
+        if draft.backspace_stamp_and_step_back() {
+            self.mark_dirty(cx);
+            cx.notify();
+        }
     }
 
     fn toggle_play(&mut self, cx: &mut Context<Self>) {
@@ -387,7 +685,7 @@ impl TrackLyricsView {
         }
     }
 
-    fn rewind(&mut self, cx: &mut Context<Self>) {
+    fn seek_relative(&mut self, delta_secs: f64, cx: &mut Context<Self>) {
         let Some(track_id) = self.effective_track_id() else {
             return;
         };
@@ -398,28 +696,23 @@ impl TrackLyricsView {
             return;
         }
         let generation = transport.playback_generation();
-        transport.seek_if_generation(
-            (snapshot.current_time - REWIND_STEP_SECS).max(0.0),
-            generation,
-        );
+        let max_dur = if snapshot.duration.is_finite() && snapshot.duration > 0.0 {
+            snapshot.duration
+        } else {
+            f64::INFINITY
+        };
+        let next = (snapshot.current_time + delta_secs).clamp(0.0, max_dur);
+        transport.seek_if_generation(next, generation);
     }
 
     fn nudge(&mut self, steps: i64, cx: &mut Context<Self>) {
         let Some(draft) = &mut self.draft else {
             return;
         };
-        draft.nudge_selected_ms(steps * i64::from(OFFSET_STEP_MS));
-        self.mark_dirty(cx);
-        cx.notify();
-    }
-
-    fn clear_selected_time(&mut self, cx: &mut Context<Self>) {
-        let Some(draft) = &mut self.draft else {
-            return;
-        };
-        draft.clear_selected_time();
-        self.mark_dirty(cx);
-        cx.notify();
+        if draft.nudge_selected_ms(steps * TAP_NUDGE_MS) {
+            self.mark_dirty(cx);
+            cx.notify();
+        }
     }
 
     fn bake_offset(&mut self, cx: &mut Context<Self>) {
@@ -436,6 +729,10 @@ impl TrackLyricsView {
     }
 
     fn select_line(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.editing_line.is_some() && self.editing_line != Some(index) {
+            self.editing_line = None;
+            self.release_text_editing(cx);
+        }
         let Some(draft) = &mut self.draft else {
             return;
         };
@@ -458,32 +755,6 @@ impl TrackLyricsView {
         cx.notify();
     }
 
-    fn switch_kind(&mut self, kind: LyricsKind, cx: &mut Context<Self>) {
-        if let Some(draft) = &mut self.draft {
-            draft.switch_kind(kind);
-        }
-        self.synced_subtab = if kind == LyricsKind::Synced {
-            SyncedEditorSubTab::Tap
-        } else {
-            SyncedEditorSubTab::Raw
-        };
-        self.mark_dirty(cx);
-        cx.notify();
-    }
-
-    fn set_subtab(&mut self, subtab: SyncedEditorSubTab, cx: &mut Context<Self>) {
-        if subtab == self.synced_subtab {
-            return;
-        }
-        if subtab == SyncedEditorSubTab::Raw
-            && let Some(draft) = &mut self.draft
-        {
-            draft.sync_text_from_doc();
-        }
-        self.synced_subtab = subtab;
-        cx.notify();
-    }
-
     fn sort_lines(&mut self, cx: &mut Context<Self>) {
         let Some(draft) = &mut self.draft else {
             return;
@@ -493,17 +764,12 @@ impl TrackLyricsView {
         cx.notify();
     }
 
-    fn clear_all(&mut self, cx: &mut Context<Self>) {
-        if let Some(draft) = &mut self.draft {
-            draft.set_raw_text(String::new());
-        }
-        self.mark_dirty(cx);
-        cx.notify();
-    }
-
     fn revert(&mut self, cx: &mut Context<Self>) {
+        self.editing_line = None;
+        self.release_text_editing(cx);
         if let Some(draft) = &mut self.draft {
             draft.reset_to_original();
+            self.editor_step = draft.default_step();
         }
         self.mark_dirty(cx);
         cx.notify();
@@ -525,7 +791,7 @@ impl TrackLyricsView {
         let kind = draft.kind;
         let text = draft.text.clone();
         let cleared = text.trim().is_empty();
-        let target = self.viewer.plugin_settings().save_target;
+        let (_, save_target_override) = self.effective_write_settings();
         self.saving = true;
         cx.notify();
         let app = self.viewer.host.services().app(cx);
@@ -534,7 +800,10 @@ impl TrackLyricsView {
             &self.viewer.host,
             self.viewer.tab_id.clone(),
             cx,
-            async move { app.save_track_lyrics(track_id, kind, text, target).await },
+            async move {
+                app.save_track_lyrics(track_id, kind, text, save_target_override)
+                    .await
+            },
             move |host, result, tab_alive, cx| {
                 let result = result
                     .map_err(|error| error.to_string())
@@ -576,6 +845,8 @@ impl TrackLyricsView {
     fn save_finished(&mut self, saved: bool, cx: &mut Context<Self>) {
         self.saving = false;
         if saved {
+            self.reset_tap_speed(cx);
+            self.editing_line = None;
             self.draft = None;
             self.state.mode = LyricsMode::View;
             self.release_text_editing(cx);
@@ -587,161 +858,11 @@ impl TrackLyricsView {
         cx.notify();
     }
 
-    fn import_file(&mut self, cx: &mut Context<Self>) {
-        #[cfg(any(test, feature = "test-support"))]
-        let seeded: Option<PathBuf> = crate::take_import_file_for_test();
-        #[cfg(not(any(test, feature = "test-support")))]
-        let seeded: Option<PathBuf> = None;
-        let native = self.viewer.host.services().native_dialogs_enabled(cx);
-        if seeded.is_none() && !native {
-            return;
-        }
-        spawn_blocking(
-            &self.viewer.host,
-            cx,
-            move || -> Result<Option<String>, String> {
-                let path = match seeded {
-                    Some(path) => path,
-                    None => {
-                        let Some(path) = rfd::FileDialog::new()
-                            .add_filter("Lyrics", &["lrc", "txt"])
-                            .pick_file()
-                        else {
-                            return Ok(None);
-                        };
-                        path
-                    }
-                };
-                let bytes = std::fs::read(&path).map_err(|error| error.to_string())?;
-                decode_lyrics_bytes(&bytes)
-                    .map(Some)
-                    .map_err(|error| error.message)
-            },
-            |view, result, cx| view.import_finished(result, cx),
-        );
-    }
-
-    fn import_finished(&mut self, result: Result<Option<String>, String>, cx: &mut Context<Self>) {
-        match result {
-            Ok(Some(text)) => {
-                let kind = if has_valid_timestamps(&text) {
-                    LyricsKind::Synced
-                } else {
-                    LyricsKind::Unsynced
-                };
-                if self.state.mode != LyricsMode::Edit {
-                    self.state.mode = LyricsMode::Edit;
-                    self.persist_state(cx);
-                }
-                if self.draft.is_none() {
-                    self.draft = Some(self.fresh_draft());
-                }
-                if let Some(draft) = &mut self.draft {
-                    draft.switch_kind(kind);
-                    draft.set_raw_text(text);
-                }
-                self.synced_subtab = if kind == LyricsKind::Synced {
-                    SyncedEditorSubTab::Tap
-                } else {
-                    SyncedEditorSubTab::Raw
-                };
-                self.mark_dirty(cx);
-                ensure_playhead_timer(self, cx);
-                cx.notify();
-            }
-            Ok(None) => {}
-            Err(reason) => {
-                let message = self.viewer.host.t_args(
-                    "lyrics.error.importFailed",
-                    &[("reason", reason.as_str())],
-                    cx,
-                );
-                self.viewer
-                    .host
-                    .services()
-                    .push_toast(message, ToastTone::Err, cx);
-            }
-        }
-    }
-
-    fn export_file(&mut self, cx: &mut Context<Self>) {
-        let Some(draft) = self.draft.as_ref() else {
-            return;
-        };
-        if draft.kind != LyricsKind::Synced {
-            return;
-        }
-        let contents = format_lrc(&draft.doc);
-        let default_name = format!("{}.lrc", sanitize_filename(&self.viewer.track_title));
-        #[cfg(any(test, feature = "test-support"))]
-        let seeded: Option<PathBuf> = crate::take_export_path_for_test();
-        #[cfg(not(any(test, feature = "test-support")))]
-        let seeded: Option<PathBuf> = None;
-        let native = self.viewer.host.services().native_dialogs_enabled(cx);
-        if seeded.is_none() && !native {
-            return;
-        }
-        spawn_blocking(
-            &self.viewer.host,
-            cx,
-            move || -> Result<bool, String> {
-                let path = match seeded {
-                    Some(path) => path,
-                    None => {
-                        let Some(path) = rfd::FileDialog::new()
-                            .add_filter("LRC", &["lrc"])
-                            .set_file_name(&default_name)
-                            .save_file()
-                        else {
-                            return Ok(false);
-                        };
-                        path
-                    }
-                };
-                std::fs::write(&path, contents.as_bytes())
-                    .map(|()| true)
-                    .map_err(|error| error.to_string())
-            },
-            |view, result, cx| view.export_finished(result, cx),
-        );
-    }
-
-    fn export_finished(&mut self, result: Result<bool, String>, cx: &mut Context<Self>) {
-        match result {
-            Ok(true) => {
-                let message = self.viewer.host.t("lyrics.toast.exported", cx);
-                self.viewer
-                    .host
-                    .services()
-                    .push_toast(message, ToastTone::Ok, cx);
-            }
-            Ok(false) => {}
-            Err(reason) => {
-                let message = self.viewer.host.t_args(
-                    "lyrics.error.exportFailed",
-                    &[("reason", reason.as_str())],
-                    cx,
-                );
-                self.viewer
-                    .host
-                    .services()
-                    .push_toast(message, ToastTone::Err, cx);
-            }
-        }
-    }
-
     fn sync_textarea(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (text, placeholder) = match &self.draft {
             Some(draft) => (
                 draft.text.clone(),
-                self.viewer.host.t(
-                    if draft.kind == LyricsKind::Synced {
-                        "lyrics.editor.rawPlaceholder"
-                    } else {
-                        "lyrics.editor.plainPlaceholder"
-                    },
-                    cx,
-                ),
+                self.viewer.host.t("lyrics.editor.writePlaceholder", cx),
             ),
             None => return,
         };
@@ -831,15 +952,25 @@ impl LyricsViewerHost for TrackLyricsView {
         if self.state.mode == LyricsMode::Edit
             && self.draft.as_ref().is_none_or(|draft| !draft.is_dirty())
         {
-            self.draft = Some(self.fresh_draft());
+            let draft = self.fresh_draft();
+            self.editor_step = draft.default_step();
+            self.editing_line = None;
+            self.draft = Some(draft);
         }
     }
 
     fn on_plugin_settings_reloaded(&mut self, _cx: &mut Context<Self>) {
+        let precision = self.viewer.plugin_settings().timestamp_precision;
+        if let Some(draft) = &mut self.draft {
+            draft.set_precision(precision);
+        }
         if self.state.mode == LyricsMode::Edit
             && self.draft.as_ref().is_none_or(|draft| !draft.is_dirty())
         {
-            self.draft = Some(self.fresh_draft());
+            let draft = self.fresh_draft();
+            self.editor_step = draft.default_step();
+            self.editing_line = None;
+            self.draft = Some(draft);
         }
     }
 }
@@ -847,6 +978,9 @@ impl LyricsViewerHost for TrackLyricsView {
 impl Render for TrackLyricsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_textarea(window, cx);
+        if self.state.mode == LyricsMode::Edit && self.editor_step == EditorStep::Sync {
+            self.sync_tap_progress_slider(window, cx);
+        }
         let theme = self.viewer.host.services().theme(cx);
         let narrow = is_narrow(&self.viewer.host, &self.viewer.tab_id, window, cx);
         let title = if self.viewer.track_title.trim().is_empty() {
@@ -861,12 +995,34 @@ impl Render for TrackLyricsView {
             HeaderProps {
                 title,
                 show_live_icon: false,
+                show_edit_button: true,
                 editing,
                 edit_disabled: self.effective_track_id().is_none() || (editing && self.saving),
             },
             |view, cx| {
                 if view.state.mode == LyricsMode::Edit {
-                    view.header_done(cx);
+                    if view.saving {
+                        return;
+                    }
+                    let dirty = view.draft.as_ref().is_some_and(LyricsDraft::is_dirty);
+                    let plan = view.write_plan();
+                    let can_save = plan.as_ref().is_some_and(|plan| plan.can_save);
+                    if dirty && can_save {
+                        view.save(cx);
+                    } else if dirty {
+                        if let Some(reason) = plan.and_then(|plan| plan.block_reason) {
+                            let message = view
+                                .viewer
+                                .host
+                                .t(crate::editor_raw::block_reason_key(reason), cx);
+                            view.viewer
+                                .host
+                                .services()
+                                .push_toast(message, ToastTone::Warn, cx);
+                        }
+                    } else {
+                        view.exit_edit(cx);
+                    }
                 } else {
                     view.enter_edit(cx);
                 }
@@ -897,21 +1053,11 @@ fn action(
     })
 }
 
-fn sanitize_filename(title: &str) -> String {
-    let cleaned: String = title
-        .chars()
-        .map(|ch| {
-            if ch.is_alphanumeric() || matches!(ch, ' ' | '-' | '_') {
-                ch
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let trimmed = cleaned.trim();
-    if trimmed.is_empty() {
-        "lyrics".to_owned()
-    } else {
-        trimmed.to_owned()
-    }
+fn window_action(
+    entity: Entity<TrackLyricsView>,
+    run: impl Fn(&mut TrackLyricsView, &mut Window, &mut Context<TrackLyricsView>) + 'static,
+) -> Rc<dyn Fn(&mut Window, &mut App)> {
+    Rc::new(move |window, cx| {
+        entity.update(cx, |view, cx| run(view, window, cx));
+    })
 }

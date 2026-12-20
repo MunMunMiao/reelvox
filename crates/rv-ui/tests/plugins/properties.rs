@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use gpui_kit::base::test_support::sized_image_source;
 use gpui_kit::test::{ElementSnapshot, TestQueryExt, TestWindowExt};
 use gpui_kit::{
@@ -22,15 +21,14 @@ use rv_media::{
 };
 use rv_plugin_api::{LaunchPlan, encode_state};
 use rv_plugin_properties::{
-    BatchView, FieldMode, PREVIEW_DEBOUNCE, PROPERTIES_PLUGIN, PropertiesTabState, RuleDraft,
-    SingleSubTab, SingleView, compute_fields_delta, rule_error,
+    BatchView, FieldMode, PROPERTIES_PLUGIN, PropertiesTabState, RuleDraft, SingleSubTab,
+    SingleView, compute_fields_delta, rule_error,
 };
 use rv_ui::WorkbenchState;
 use rv_ui::test_support::{
-    Boot, BootOptions, UI_WAIT, assert_mirrored_order, boot, boot_with, create_worklist, edit_text,
-    has_fill, import, open_pane, painted_under, plugin_host, render, require_media_tool,
-    run_tool_command, sample_track, seed_one_track, seed_tracks, test_runtime, track_ids, until,
-    wait_for_element, write_wav,
+    Boot, BootOptions, assert_mirrored_order, boot, boot_with, edit_text, import, open_pane,
+    painted_under, render, require_media_tool, run_tool_command, sample_track, seed_one_track,
+    seed_tracks, test_runtime, track_ids, until, wait_for_element, write_wav,
 };
 use rv_ui::ui_tree_audit::{assert_no_unexpected_text_overlap, assert_within_viewport};
 
@@ -42,17 +40,6 @@ fn boot_properties_plugin(cx: &mut TestAppContext) -> Boot {
             ..Default::default()
         },
     )
-}
-
-fn assert_title_only_alert(window: &Window, id: String, reason: &str) {
-    let banner = window.find(SharedString::from(id));
-    let title = banner.label().expect("alert title");
-    assert_eq!(title.matches(reason).count(), 1, "{title}");
-    assert!(
-        banner.bounds().size.height < px(80.),
-        "{title}: {:?}",
-        banner.bounds()
-    );
 }
 
 fn write_png(path: &std::path::Path) {
@@ -124,30 +111,6 @@ fn open_single_tool_window(
             state: encode_state(&PropertiesTabState {
                 track_ids,
                 single_sub_tab: sub_tab,
-                ..PropertiesTabState::default()
-            }),
-        },
-        None,
-        None,
-        size(px(680.), px(560.)),
-        cx,
-    )
-}
-
-fn open_batch_tool_window(
-    state: &mut WorkbenchState,
-    track_ids: Vec<i64>,
-    cx: &mut gpui_kit::Context<WorkbenchState>,
-) -> String {
-    let run_id = canonical_tracks_run_id(&track_ids).expect("batch run_id");
-    state.open_tool_window_for_tab(
-        PROPERTIES_PLUGIN,
-        LaunchPlan {
-            run_id,
-            title: Some("Batch".into()),
-            state: encode_state(&PropertiesTabState {
-                track_ids,
-                worklist_id: state.active_worklist_id(),
                 ..PropertiesTabState::default()
             }),
         },
@@ -263,7 +226,11 @@ fn track_blank_all_tags_keeps_common_dirty_and_save_enabled(cx: &mut TestAppCont
     wait_for_element(cx, window, format!("track-field-{tab}-GENRE"));
     cx.update(|cx| {
         pane.update(cx, |pane, cx| {
-            assert!(pane.add_custom_tag("\u{feff}genre\u{feff}".into(), "\u{feff}".into(), cx));
+            assert!(pane.add_custom_tag(
+                "\u{feff}custom_blank\u{feff}".into(),
+                "\u{feff}".into(),
+                cx
+            ));
             assert!(pane.add_custom_tag("MOOD".into(), "".into(), cx));
         })
     });
@@ -342,12 +309,11 @@ fn track_properties_edit_apply_cover_and_undo(cx: &mut TestAppContext) {
     });
     cx.update_window(pane_window, |_, window, cx| {
         let toolbar: ElementSnapshot = window.find("dock-tool-toolbar");
-        assert_eq!(toolbar.bounds().size.height, px(34.));
         let scroll = gpui_kit::ElementId::from(format!("track-properties-scroll-{tab}"));
         assert!(toolbar.bounds().bottom() <= window.find((scroll, "content")).bounds().top());
-        let bpm: ElementSnapshot = window.find_by_label("BPM");
-        assert!(bpm.visible());
-        window.click(format!("track-field-{tab}-BPM"), cx);
+        let date: ElementSnapshot = window.find(format!("track-field-{tab}-DATE"));
+        assert!(date.visible());
+        window.click(format!("track-field-{tab}-DATE"), cx);
     })
     .unwrap();
     edit_text(cx, pane_window, "-120");
@@ -358,7 +324,7 @@ fn track_properties_edit_apply_cover_and_undo(cx: &mut TestAppContext) {
             Some(true)
         );
         pane.update(cx, |pane, cx| {
-            pane.set_field("BPM", "bad\0value".into(), cx)
+            pane.set_field("DATE", "bad\0value".into(), cx)
         });
         window.render_frame(cx);
         assert!(window.find(format!("track-validation-{tab}")).visible());
@@ -378,7 +344,7 @@ fn track_properties_edit_apply_cover_and_undo(cx: &mut TestAppContext) {
     .unwrap();
     cx.update_window(pane_window, |_, window, cx| {
         window.click(
-            gpui_kit::SharedString::from(format!("track-sub-file-{tab}")),
+            gpui_kit::SharedString::from(format!("properties-tab-file-{tab}")),
             cx,
         );
     })
@@ -436,7 +402,7 @@ fn track_properties_edit_apply_cover_and_undo(cx: &mut TestAppContext) {
     });
     cx.update_window(pane_window, |_, window, cx| {
         window.click(
-            gpui_kit::SharedString::from(format!("track-sub-common-{tab}")),
+            gpui_kit::SharedString::from(format!("properties-tab-metadata-{tab}")),
             cx,
         );
     })
@@ -539,7 +505,7 @@ fn track_all_tags_preserves_typed_separators_and_saves_all_values(cx: &mut TestA
         })
     });
     let (window, _) = open_pane::<SingleView>(cx, &state, &tab);
-    let artist = SharedString::from(format!("track-raw-{tab}-ARTIST"));
+    let artist = SharedString::from(format!("track-field-{tab}-ARTIST"));
     wait_for_element(cx, window, artist.to_string());
     cx.update_window(window, |_, window, cx| {
         let add = SharedString::from(format!("track-add-tag-{tab}"));
@@ -579,7 +545,7 @@ fn track_all_tags_preserves_typed_separators_and_saves_all_values(cx: &mut TestA
     .unwrap();
     edit_text(cx, window, " Bob");
     cx.update_window(window, |_, window, cx| {
-        assert_eq!(window.find(artist).value(), Some("Alice; Bob"));
+        assert_eq!(window.find(artist.clone()).value(), Some("Alice; Bob"));
         window.press("secondary-s", cx);
     })
     .unwrap();
@@ -595,8 +561,7 @@ fn track_all_tags_preserves_typed_separators_and_saves_all_values(cx: &mut TestA
         assert_eq!(tracks[0].tags["ARTIST"], ["Alice", "Bob"]);
     });
     cx.update_window(window, |_, window, cx| {
-        window.click(format!("track-sub-all-tags-{tab}"), cx);
-        window.click(format!("track-raw-{tab}-ARTIST"), cx);
+        window.click(artist.clone(), cx);
         window.press("secondary-a", cx);
     })
     .unwrap();
@@ -604,12 +569,11 @@ fn track_all_tags_preserves_typed_separators_and_saves_all_values(cx: &mut TestA
     cx.update_window(window, |_, window, cx| window.press("secondary-a", cx))
         .unwrap();
     edit_text(cx, window, "Alice; Bob");
-    cx.update_window(window, |_, window, cx| {
-        window.click(format!("track-sub-common-{tab}"), cx);
+    cx.update_window(window, |_, window, _| {
         assert_eq!(
             window.find(format!("track-save-{tab}")).disabled(),
             Some(true),
-            "reverting raw multivalues must not emit a single-value Common delta"
+            "reverting multivalues must clear dirty state"
         );
     })
     .unwrap();
@@ -622,7 +586,6 @@ fn track_all_tags_saves_whitespace_cleanup_and_blank_deletion(cx: &mut TestAppCo
         ("MOOD", " ", Some("")),
         ("MOOD", " Bright ", Some("Bright")),
         ("TITLE", " Track ", Some("Track")),
-        ("TITLE", " ", None),
         ("TITLE", " ", Some("")),
     ] {
         let Boot { state, .. } = boot_properties_plugin(cx);
@@ -659,16 +622,15 @@ fn track_all_tags_saves_whitespace_cleanup_and_blank_deletion(cx: &mut TestAppCo
         let tab = tab_id_of(cx, &state, "track");
         let (window, _) = open_pane::<SingleView>(cx, &state, &tab);
         let save = format!("track-save-{tab}");
-        wait_for_element(cx, window, format!("track-field-{tab}-TITLE"));
+        wait_for_element(cx, window, format!("track-field-{tab}-{key}"));
         cx.update_window(window, |_, window, cx| {
             assert_eq!(window.find(save.clone()).disabled(), Some(true));
-            window.click(format!("track-sub-all-tags-{tab}"), cx);
             assert_eq!(
-                window.find(format!("track-raw-{tab}-{key}")).value(),
+                window.find(format!("track-field-{tab}-{key}")).value(),
                 Some(original)
             );
             if replacement.is_some() {
-                window.click(format!("track-raw-{tab}-{key}"), cx);
+                window.click(format!("track-field-{tab}-{key}"), cx);
                 window.press("secondary-a", cx);
                 if replacement == Some("") {
                     window.dispatch_keystroke(Keystroke::parse("backspace").unwrap(), cx);
@@ -715,7 +677,7 @@ fn track_all_tags_saves_whitespace_cleanup_and_blank_deletion(cx: &mut TestAppCo
         cx.update_window(window, |_, window, cx| {
             if let Some(value) = replacement {
                 assert_eq!(
-                    window.find(format!("track-raw-{tab}-{key}")).value(),
+                    window.find(format!("track-field-{tab}-{key}")).value(),
                     Some(value)
                 );
             }
@@ -785,11 +747,23 @@ fn track_properties_saves_raw_date_with_a_time_zone(cx: &mut TestAppContext) {
     let tab = tab_id_of(cx, &state, "track");
     let (window, _) = open_pane::<SingleView>(cx, &state, &tab);
     let year = format!("track-field-{tab}-DATE");
-    let raw = format!("track-raw-{tab}-DATE");
     let save = format!("track-save-{tab}");
     let date = "2024-03-09T12:00:00Z";
     wait_for_element(cx, window, year.clone());
     cx.update_window(window, |_, window, cx| {
+        assert_eq!(window.find(year.clone()).value(), Some("1998"));
+        window.click(year.clone(), cx);
+        window.press("secondary-a", cx);
+    })
+    .unwrap();
+    edit_text(cx, window, date);
+    cx.update_window(window, |_, window, cx| {
+        assert_eq!(window.find(year.clone()).value(), Some(date));
+        assert_ne!(window.find(save.clone()).disabled(), Some(true));
+        assert!(window.try_find(format!("track-validation-{tab}")).is_none());
+        window.click(format!("track-reset-{tab}"), cx);
+        window.render_frame(cx);
+        assert_eq!(window.find(year.clone()).value(), Some("1998"));
         window.click(year.clone(), cx);
         window.press("secondary-a", cx);
     })
@@ -797,18 +771,6 @@ fn track_properties_saves_raw_date_with_a_time_zone(cx: &mut TestAppContext) {
     edit_text(cx, window, date);
     cx.update_window(window, |_, window, cx| {
         assert_eq!(window.find(year).value(), Some(date));
-        assert_ne!(window.find(save.clone()).disabled(), Some(true));
-        assert!(window.try_find(format!("track-validation-{tab}")).is_none());
-        window.click(format!("track-reset-{tab}"), cx);
-        window.click(format!("track-sub-all-tags-{tab}"), cx);
-        assert_eq!(window.find(raw.clone()).value(), Some("1998"));
-        window.click(raw.clone(), cx);
-        window.press("secondary-a", cx);
-    })
-    .unwrap();
-    edit_text(cx, window, date);
-    cx.update_window(window, |_, window, cx| {
-        assert_eq!(window.find(raw).value(), Some(date));
         assert_ne!(window.find(save.clone()).disabled(), Some(true));
         window.click(save, cx);
     })
@@ -908,13 +870,7 @@ fn track_common_saves_raw_numeric_and_date_strings(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn track_all_tags_saves_raw_numeric_strings_without_editing_common(cx: &mut TestAppContext) {
-    for (existing_tags, switch_subtabs, check_common) in [
-        (true, false, false),
-        (true, true, false),
-        (false, false, false),
-        (false, true, false),
-        (true, true, true),
-    ] {
+    for existing_tags in [true, false] {
         let Boot { state, .. } = boot_properties_plugin(cx);
         let dir = tempfile::tempdir().unwrap();
         let wav = dir.path().join("track.wav");
@@ -940,100 +896,45 @@ fn track_all_tags_saves_raw_numeric_strings_without_editing_common(cx: &mut Test
             })
         });
         let tab = tab_id_of(cx, &state, "track");
-        let (window, pane) = open_pane::<SingleView>(cx, &state, &tab);
+        let (window, _) = open_pane::<SingleView>(cx, &state, &tab);
         let save = format!("track-save-{tab}");
         wait_for_element(cx, window, format!("track-field-{tab}-TRACKNUMBER"));
-        if check_common {
-            for (key, value) in [
-                ("TRACKNUMBER", "A1"),
-                ("TRACKTOTAL", "all"),
-                ("DISCNUMBER", "A"),
-                ("DISCTOTAL", "all"),
-                ("DATE", "sometime"),
-                ("BPM", "fast"),
-                ("BPM", "-120"),
-            ] {
-                cx.update_window(window, |_, window, cx| {
-                    pane.update(cx, |pane, cx| pane.set_field(key, value.into(), cx));
-                    window.render_frame(cx);
-                    assert_ne!(window.find(save.clone()).disabled(), Some(true), "{key}");
-                    assert!(window.try_find(format!("track-validation-{tab}")).is_none());
-                    window.click(format!("track-reset-{tab}"), cx);
-                })
-                .unwrap();
-            }
-        }
         cx.update_window(window, |_, window, cx| {
-            window.click(format!("track-sub-all-tags-{tab}"), cx);
+            window.click(format!("track-field-{tab}-TRACKNUMBER"), cx);
+            window.press("secondary-a", cx);
         })
         .unwrap();
-        for (key, value) in [("TRACKNUMBER", "A1"), ("BPM", "fast")] {
-            if existing_tags {
-                cx.update_window(window, |_, window, cx| {
-                    window.click(format!("track-raw-{tab}-{key}"), cx);
-                    window.press("secondary-a", cx);
-                })
-                .unwrap();
-                edit_text(cx, window, value);
-            } else {
-                cx.update_window(window, |_, window, _| {
-                    assert!(window.try_find(format!("track-raw-{tab}-{key}")).is_none());
-                })
-                .unwrap();
-                cx.update_window(window, |_, window, cx| {
-                    window.click(format!("track-new-key-{tab}"), cx);
-                    window.input(key, cx);
-                    window.click(format!("track-new-value-{tab}"), cx);
-                    window.input(value, cx);
-                    window.click(format!("track-add-tag-{tab}"), cx);
-                })
-                .unwrap();
-            }
-            cx.update_window(window, |_, window, _| {
-                assert_ne!(window.find(save.clone()).disabled(), Some(true), "{key}");
-                assert!(window.try_find(format!("track-validation-{tab}")).is_none());
-            })
-            .unwrap();
-        }
-        if check_common {
+        edit_text(cx, window, "A1");
+        if existing_tags {
             cx.update_window(window, |_, window, cx| {
-                window.click(format!("track-sub-common-{tab}"), cx);
-                pane.update(cx, |pane, cx| {
-                    pane.set_field("TRACKNUMBER", "bad".into(), cx)
-                });
-                window.click(format!("track-sub-all-tags-{tab}"), cx);
-                assert_eq!(
-                    window.find(format!("track-raw-{tab}-TRACKNUMBER")).value(),
-                    Some("bad")
-                );
-                window.click(format!("track-raw-{tab}-TRACKNUMBER"), cx);
+                window.click(format!("track-field-{tab}-BPM"), cx);
                 window.press("secondary-a", cx);
             })
             .unwrap();
-            edit_text(cx, window, "A1");
+            edit_text(cx, window, "fast");
+        } else {
+            cx.update_window(window, |_, window, cx| {
+                window.click(format!("track-new-key-{tab}"), cx);
+                window.input("BPM", cx);
+                window.click(format!("track-new-value-{tab}"), cx);
+                window.input("fast", cx);
+                window.click(format!("track-add-tag-{tab}"), cx);
+            })
+            .unwrap();
         }
         cx.update_window(window, |_, window, cx| {
-            if switch_subtabs {
-                window.click(format!("track-sub-common-{tab}"), cx);
-                assert_ne!(window.find(save.clone()).disabled(), Some(true));
-                assert_eq!(
-                    window
-                        .find(format!("track-field-{tab}-TRACKNUMBER"))
-                        .value(),
-                    Some("A1")
-                );
-                assert_eq!(
-                    window.find(format!("track-field-{tab}-BPM")).value(),
-                    Some("fast")
-                );
-                window.click(format!("track-sub-all-tags-{tab}"), cx);
-            }
-            for (key, value) in [("TRACKNUMBER", "A1"), ("BPM", "fast")] {
-                assert_eq!(
-                    window.find(format!("track-raw-{tab}-{key}")).value(),
-                    Some(value)
-                );
-            }
+            assert_ne!(window.find(save.clone()).disabled(), Some(true));
+            assert!(window.try_find(format!("track-validation-{tab}")).is_none());
+            assert_eq!(
+                window
+                    .find(format!("track-field-{tab}-TRACKNUMBER"))
+                    .value(),
+                Some("A1")
+            );
+            assert_eq!(
+                window.find(format!("track-field-{tab}-BPM")).value(),
+                Some("fast")
+            );
             window.click(save, cx);
         })
         .unwrap();
@@ -1075,7 +976,9 @@ fn track_common_grid_follows_the_width_of_its_dock(cx: &mut TestAppContext) {
     let (tool_win, _) = open_pane::<SingleView>(cx, &state, &tab);
     wait_for_element(cx, tool_win, format!("track-field-{tab}-TITLE"));
 
-    for (width, cols) in [(350., 1), (380., 2), (620., 3)] {
+    let mut narrow_key_w = px(0.);
+    let mut wide_key_w = px(0.);
+    for width in [320., 480., 760.] {
         cx.simulate_window_resize(tool_win, size(px(width), px(900.)));
         cx.update_window(tool_win, |_, window, cx| {
             window.render_frame(cx);
@@ -1083,69 +986,42 @@ fn track_common_grid_follows_the_width_of_its_dock(cx: &mut TestAppContext) {
                 window
                     .find(SharedString::from(format!("track-field-{tab}-{key}")))
                     .bounds()
-                    .origin
             };
-            let cover = window
-                .find(SharedString::from(format!("track-cover-drop-{tab}")))
+            let title_label = window
+                .find(SharedString::from(format!(
+                    "properties-field-label-{tab}-TITLE"
+                )))
                 .bounds();
             let title = field("TITLE");
             let artist = field("ARTIST");
             let album = field("ALBUM");
-            let numeric = [
-                "DATE",
-                "TRACKNUMBER",
-                "TRACKTOTAL",
-                "DISCNUMBER",
-                "DISCTOTAL",
-            ];
-            let numeric_cols = if width >= 520. {
-                5
-            } else if width >= 360. {
-                3
-            } else {
-                2
-            };
-            let year = field(numeric[0]);
-            for (index, key) in numeric.iter().enumerate() {
-                let position = field(key);
-                assert_eq!(position.y == year.y, index < numeric_cols);
-                assert_eq!(position.x == year.x, index % numeric_cols == 0);
-            }
-            let bounds = |key| window.find(format!("track-field-{tab}-{key}")).bounds();
-            let comment = bounds("COMMENT");
-            let primary_right = ["TITLE", "ARTIST", "ALBUM"]
-                .map(|key| bounds(key).right())
-                .into_iter()
-                .max()
-                .expect("primary fields");
-            assert_eq!(comment.left(), title.x);
-            assert!((comment.right() - primary_right).abs() <= px(1.));
-            assert!(comment.top() > bounds("BPM").bottom());
-            assert_eq!(
-                window
-                    .find(format!("track-cover-replace-{tab}"))
-                    .bounds()
-                    .size
-                    .width,
-                cover.size.width,
-            );
-            if cols == 1 {
-                assert!(title.y > cover.bottom() && title.x == artist.x && artist.y > title.y);
-            } else {
-                assert_eq!(cover.size.width, px(112.));
-                assert!(title.x > cover.right() && artist.x > title.x && artist.y == title.y);
-                assert_eq!(album.y == title.y, cols == 3);
+            // foobar2000 2-column key-value table: fields stack vertically with label on the
+            // leading side and input filling the trailing column.
+            assert_eq!(title.left(), artist.left());
+            assert_eq!(artist.left(), album.left());
+            assert!(artist.top() > title.top() && album.top() > artist.top());
+            assert!(title.left() >= title_label.right());
+            assert!(title.right() <= px(width));
+            if width <= 320. {
+                narrow_key_w = title_label.size.width;
+            } else if width >= 760. {
+                wide_key_w = title_label.size.width;
             }
         })
         .unwrap();
     }
+    assert!(
+        narrow_key_w < wide_key_w,
+        "key column must compact at narrow dock width ({narrow_key_w:?} vs {wide_key_w:?})"
+    );
     cx.update_window(tool_win, |_, window, cx| {
         state.update(cx, |state, cx| state.set_locale(Locale::Ar, cx));
         window.render_frame(cx);
-        let cover = window.find(format!("track-cover-drop-{tab}")).bounds();
-        let title = window.find(format!("track-field-{tab}-TITLE")).bounds();
-        assert_eq!(cover.size.width, px(112.));
-        assert!(title.right() < cover.left());
+        let label = window
+            .find(format!("properties-field-label-{tab}-TITLE"))
+            .bounds();
+        let value = window.find(format!("track-field-{tab}-TITLE")).bounds();
+        assert!(label.left() >= value.right());
     })
     .unwrap();
 }
@@ -1205,9 +1081,14 @@ fn track_cover_drop_and_actions_respect_cue_and_read_only(cx: &mut TestAppContex
             })
         });
         let (window, pane) = open_pane::<SingleView>(cx, &state, &tab);
+        wait_for_element(cx, window, format!("properties-tab-cover-{tab}"));
+        cx.update_window(window, |_, window, cx| {
+            window.click(format!("properties-tab-cover-{tab}"), cx);
+        })
+        .unwrap();
         let drop_id = format!("track-cover-drop-{tab}");
         wait_for_element(cx, window, drop_id.clone());
-        let pending_id = SharedString::from(format!("track-cover-pending-{tab}"));
+        let pending_id = format!("track-cover-pending-{tab}");
         cx.update_window(window, |_, window, cx| {
             assert!(painted_under(window, &drop_id).contains("No cover"));
             let position =
@@ -1226,7 +1107,10 @@ fn track_cover_drop_and_actions_respect_cue_and_read_only(cx: &mut TestAppContex
             );
             window.dispatch_event(PlatformInput::FileDrop(FileDropEvent::Ended), cx);
             window.render_frame(cx);
-            assert_eq!(window.try_find(pending_id.clone()).is_some(), index == 2);
+            assert_eq!(
+                painted_under(window, &pending_id).contains("stage.png"),
+                index == 2
+            );
         })
         .unwrap();
         if index == 2 {
@@ -1241,11 +1125,15 @@ fn track_cover_drop_and_actions_respect_cue_and_read_only(cx: &mut TestAppContex
         });
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
-            assert!(window.try_find(pending_id).is_none());
-            window.click(SharedString::from(format!("track-sub-all-tags-{tab}")), cx);
+            assert!(!painted_under(window, &pending_id).contains("stage.png"));
+            window.click(
+                SharedString::from(format!("properties-tab-metadata-{tab}")),
+                cx,
+            );
+            window.render_frame(cx);
             assert!(
                 window
-                    .try_find(SharedString::from(format!("track-raw-{tab}-ARTIST")))
+                    .try_find(SharedString::from(format!("track-field-{tab}-ARTIST")))
                     .is_some()
             );
             assert!(
@@ -1254,15 +1142,9 @@ fn track_cover_drop_and_actions_respect_cue_and_read_only(cx: &mut TestAppContex
                     .is_none()
             );
             if index == 1 {
-                window.click(SharedString::from(format!("track-sub-file-{tab}")), cx);
-                for spec in [
-                    "codec",
-                    "bitrate",
-                    "sample-rate",
-                    "bit-depth",
-                    "channels",
-                    "replaygain",
-                ] {
+                window.click(SharedString::from(format!("properties-tab-file-{tab}")), cx);
+                window.render_frame(cx);
+                for spec in ["codec", "bitrate", "sample-rate", "bit-depth", "channels"] {
                     assert_eq!(
                         window
                             .find(SharedString::from(format!("track-spec-{spec}-{tab}")))
@@ -1277,7 +1159,108 @@ fn track_cover_drop_and_actions_respect_cue_and_read_only(cx: &mut TestAppContex
 }
 
 #[gpui_kit::test]
-fn multi_properties_summary_rules_preview_and_apply(cx: &mut TestAppContext) {
+fn embedded_cue_allows_parent_cover_editing_while_keeping_cue_tag_rules(cx: &mut TestAppContext) {
+    let Boot { state, .. } = boot_properties_plugin(cx);
+    let dir = tempfile::tempdir().expect("dir");
+    let wav = dir.path().join("embedded.wav");
+    write_wav(&wav);
+    let wav = rv_media::support::canonicalize(wav).expect("canonical wav path");
+    let png = dir.path().join("cover.png");
+    write_png(&png);
+    let wav_str = wav.to_string_lossy().into_owned();
+    import(cx, &state, vec![wav_str.clone()]);
+
+    cx.update(|cx| {
+        state
+            .read(cx)
+            .app()
+            .db()
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE tracks SET cue_path = ?1, cue_track_no = 1 WHERE path = ?1",
+                    [wav_str.as_str()],
+                )?;
+                Ok(())
+            })
+            .expect("embedded cue fixture");
+        state.update(cx, |state, cx| state.reload_library(cx));
+    });
+
+    let tab = cx.update(|cx| {
+        state.update(cx, |state, cx| {
+            let track_id = state
+                .tracks_page()
+                .rows
+                .iter()
+                .find(|track| track.path == wav_str)
+                .expect("embedded cue track")
+                .id;
+            open_single_tool_window(state, vec![track_id], SingleSubTab::Common, cx)
+        })
+    });
+    let (window, pane) = open_pane::<SingleView>(cx, &state, &tab);
+    wait_for_element(cx, window, format!("track-cue-{tab}"));
+
+    cx.update_window(window, |_, window, cx| {
+        assert!(window.find(format!("track-cue-{tab}")).visible());
+        let composer = format!("track-field-{tab}-COMPOSER");
+        window.click(composer.clone(), cx);
+        window.input("Blocked", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.find(composer.clone()).value(),
+            Some(""),
+            "embedded CUE blocks typing into non-CUE tag fields"
+        );
+        pane.update(cx, |pane, cx| {
+            pane.set_field("COMPOSER", "Blocked".into(), cx)
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            window.find(composer).value(),
+            Some(""),
+            "embedded CUE blocks editing non-CUE tag fields"
+        );
+        assert_eq!(
+            window.find(format!("track-save-{tab}")).disabled(),
+            Some(true)
+        );
+        window.click(format!("properties-tab-cover-{tab}"), cx);
+        window.render_frame(cx);
+        assert!(
+            window
+                .find(format!("properties-cover-replace-{tab}"))
+                .visible()
+        );
+        assert_ne!(
+            window
+                .find(format!("properties-cover-replace-{tab}"))
+                .disabled(),
+            Some(true)
+        );
+    })
+    .unwrap();
+
+    cx.update(|cx| {
+        pane.update(cx, |pane, cx| {
+            pane.set_cover_text(png.to_string_lossy().into_owned(), cx);
+            pane.use_cover_path(cx);
+        });
+    });
+    render(cx, window);
+
+    cx.update_window(window, |_, window, _| {
+        assert!(painted_under(window, &format!("track-cover-pending-{tab}")).contains("cover.png"));
+        assert_ne!(
+            window.find(format!("track-save-{tab}")).disabled(),
+            Some(true)
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn unified_multi_track_foobar2000_edit_mixed_inspect_modal_cover_and_undo(cx: &mut TestAppContext) {
     let Boot {
         window: root,
         state,
@@ -1291,6 +1274,7 @@ fn multi_properties_summary_rules_preview_and_apply(cx: &mut TestAppContext) {
     write_wav(&first);
     write_wav(&second);
     write_png(&png);
+    let cover_bytes = std::fs::read(&png).expect("png bytes");
     import(
         cx,
         &state,
@@ -1368,266 +1352,111 @@ fn multi_properties_summary_rules_preview_and_apply(cx: &mut TestAppContext) {
     let (pane_window, pane) = open_pane::<BatchView>(cx, &state, &tab);
     render(cx, pane_window);
     until(cx, |cx| {
+        render(cx, pane_window);
         cx.update_window(pane_window, |_, window, _cx| {
             window
-                .try_find(gpui_kit::SharedString::from(format!(
-                    "batch-shared-{tab}-ARTIST"
-                )))
-                .is_some_and(|snap| snap.label().unwrap_or_default() == "Shared")
+                .try_find(SharedString::from(format!("track-field-{tab}-ARTIST")))
+                .is_some_and(|snap| snap.value() == Some("Shared"))
         })
         .unwrap_or(false)
     });
-    let title_shared = cx
-        .update_window(pane_window, |_, window, _cx| {
-            window
-                .find(gpui_kit::SharedString::from(format!(
-                    "batch-shared-{tab}-TITLE"
-                )))
-                .label()
-                .unwrap_or_default()
-                .to_owned()
-        })
-        .unwrap();
-    assert_eq!(title_shared, "Mixed");
-    let trigger = SharedString::from(format!("batch-mode-{tab}-ARTIST"));
-    let option = SharedString::from(format!("batch-mode-{tab}-ARTIST-clear"));
-    let input = SharedString::from(format!("batch-field-{tab}-ARTIST"));
-    cx.update_window(pane_window, |_, window, cx| {
-        assert_eq!(
-            window
-                .find(SharedString::from(format!("batch-shared-{tab}-ARTIST")))
-                .bounds()
-                .size
-                .width,
-            px(0.)
-        );
-        assert_eq!(window.find(input.clone()).placeholder(), Some("Shared"));
-        assert!(window.try_find(option.clone()).is_none());
-        window.click(trigger.clone(), cx);
-        assert_eq!(window.find(option.clone()).label(), Some("Clear"));
-        window.click(option.clone(), cx);
-    })
-    .unwrap();
-    cx.update_window(pane_window, |_, window, cx| {
-        window.render_frame(cx);
-        assert!(window.try_find(option).is_none());
-        assert_eq!(window.find(input.clone()).placeholder(), Some("Will clear"));
-        window.click(trigger, cx);
-        window.click(
-            SharedString::from(format!("batch-mode-{tab}-ARTIST-keep")),
-            cx,
-        );
-    })
-    .unwrap();
-    cx.update_window(pane_window, |_, window, cx| {
-        window.render_frame(cx);
-        assert_eq!(window.find(input).placeholder(), Some("Shared"));
 
-        let cover_tab = SharedString::from(format!("multi-sub-cover-{tab}"));
-        window.click(cover_tab.clone(), cx);
-        let theme = state.read(cx).mono_theme();
-        let assert_cover_modes = |window: &Window, active| {
-            for mode in ["keep", "copy", "clear"] {
-                let id = format!("multi-cover-{mode}-{tab}");
-                assert_eq!(window.find(id.clone()).role(), Some(Role::Tab));
-                assert_eq!(window.find(id.clone()).selected(), Some(mode == active));
-                if mode == active {
-                    assert!(
-                        has_fill(window, id, theme.tab_active_bg),
-                        "active cover mode {mode}"
-                    );
-                }
-            }
-        };
-        let status = SharedString::from(format!("multi-cover-status-{tab}"));
-        assert!(
-            painted_under(window, &format!("multi-cover-drop-{tab}")).contains("Embedded cover")
-        );
-        assert_cover_modes(window, "keep");
-        assert!(window.try_find(status.clone()).is_none());
-        window.click(SharedString::from(format!("multi-cover-clear-{tab}")), cx);
-        window.hover(cover_tab.clone(), cx);
-        assert_eq!(
-            window.find(status.clone()).label(),
-            Some("Will clear embedded covers")
-        );
-        assert_cover_modes(window, "clear");
-
-        window.click(SharedString::from(format!("multi-cover-copy-{tab}")), cx);
-        window.hover(cover_tab.clone(), cx);
-        assert_eq!(
-            window.find(status.clone()).label(),
-            Some("Copy embedded cover from first covered track")
-        );
-        assert_cover_modes(window, "copy");
-
-        let locale = state.read(cx).locale();
-        let covers = |window: &Window| {
-            ["keep", "clear", "copy"]
-                .map(|mode| window.find(format!("multi-cover-{mode}-{tab}")).bounds())
-        };
-        let [keep, clear, copy] = covers(window);
-        assert!(keep.right() <= clear.left() && clear.right() <= copy.left());
-        state.update(cx, |state, cx| state.set_locale(Locale::Ar, cx));
-        window.render_frame(cx);
-        let [keep, clear, copy] = covers(window);
-        assert!(copy.right() <= clear.left() && clear.right() <= keep.left());
-        state.update(cx, |state, cx| state.set_locale(locale, cx));
-        window.click(SharedString::from(format!("multi-cover-path-{tab}")), cx);
-    })
-    .unwrap();
-    edit_text(cx, pane_window, &png.to_string_lossy());
+    // 1. Uniform fields display their shared value; mixed fields display `<multiple values>` placeholder.
+    let multiple_label = cx.read(|cx| state.read(cx).t("properties.unified.multipleValues"));
+    let will_clear_label =
+        cx.read(|cx| state.read(cx).t("properties.unified.willClearPlaceholder"));
+    let title_input = SharedString::from(format!("track-field-{tab}-TITLE"));
+    let artist_input = SharedString::from(format!("track-field-{tab}-ARTIST"));
+    let clear_title = SharedString::from(format!("properties-field-clear-{tab}-TITLE"));
+    let keep_title = SharedString::from(format!("properties-field-keep-{tab}-TITLE"));
     cx.update_window(pane_window, |_, window, cx| {
-        let active_fill = state.read(cx).mono_theme().tab_active_bg;
-        let status = SharedString::from(format!("multi-cover-status-{tab}"));
-        window.click(SharedString::from(format!("multi-cover-use-{tab}")), cx);
+        assert!(window.find("properties-selection-count-badge").visible());
+        assert_eq!(window.find(artist_input.clone()).value(), Some("Shared"));
+        assert_eq!(window.find(title_input.clone()).value(), Some(""));
         assert_eq!(
-            window.find(status.clone()).label(),
-            Some(format!("Replace with: {}", png.display()).as_str())
+            window.find(title_input.clone()).placeholder(),
+            Some(multiple_label.as_str())
         );
-        assert!(has_fill(
-            window,
-            format!("multi-cover-choose-{tab}"),
-            active_fill
-        ));
-        window.click(SharedString::from(format!("multi-cover-keep-{tab}")), cx);
-        assert!(window.try_find(status).is_none());
-        window.click(SharedString::from(format!("multi-sub-common-{tab}")), cx);
-    })
-    .unwrap();
-    cx.update(|cx| {
-        pane.update(cx, |pane, cx| {
-            pane.add_rule(
-                RuleDraft::Auto {
-                    start: "0".into(),
-                    pad: "2".into(),
-                    write_total: false,
-                    reset_per_disc: false,
-                },
-                cx,
-            );
-        });
-    });
-    render(cx, pane_window);
-    assert!(
-        cx.update_window(pane_window, |_, window, _cx| {
-            window
-                .try_find(gpui_kit::SharedString::from(format!(
-                    "multi-validation-{tab}"
-                )))
-                .is_some()
-        })
-        .unwrap()
-    );
-    cx.update(|cx| {
-        pane.update(cx, |pane, cx| {
-            pane.set_rule_text("1:start", "1".into(), cx);
-            pane.set_rule_text("1:pad", "13".into(), cx);
-        });
-    });
-    render(cx, pane_window);
-    assert!(
-        cx.update_window(pane_window, |_, window, _cx| {
-            window
-                .try_find(gpui_kit::SharedString::from(format!(
-                    "multi-validation-{tab}"
-                )))
-                .is_some()
-        })
-        .unwrap()
-    );
-    cx.update(|cx| {
-        pane.update(cx, |pane, cx| {
-            pane.set_rule_text("1:pad", "2".into(), cx);
-            pane.set_mode("ARTIST", FieldMode::Set, cx);
-            pane.set_field_text("ARTIST", "Renamed".into(), cx);
-            pane.add_rule(
-                RuleDraft::Clean {
-                    fields: vec!["TITLE".into()],
-                    trim: true,
-                    collapse: true,
-                    case_mode: rv_core::CaseMode::Upper,
-                },
-                cx,
-            );
-        });
-    });
-    render(cx, pane_window);
-    cx.update_window(pane_window, |_, window, cx| {
-        state.update(cx, |state, cx| state.set_locale(Locale::ZhHans, cx));
+        // Clear & revert on a mixed field via inline eraser / keep icon buttons.
+        window.click(clear_title, cx);
         window.render_frame(cx);
-        window.click(SharedString::from(format!("multi-sub-rules-{tab}")), cx);
-        for (tag, key) in [
-            ("TITLE", "library.columns.title"),
-            ("ARTIST", "library.columns.artist"),
-            ("ALBUM", "library.columns.album"),
-            ("ALBUMARTIST", "library.columns.albumArtist"),
-            ("GENRE", "library.columns.genre"),
-            ("COMMENT", "properties.batch.field.comment"),
-        ] {
-            assert_eq!(
-                window
-                    .find(SharedString::from(format!("multi-clean-3-{tag}")))
-                    .label(),
-                Some(state.read(cx).t(key).as_str())
-            );
-        }
-        for (mode, key) in [
-            ("none", "caseKeep"),
-            ("title", "caseTitle"),
-            ("upper", "caseUpper"),
-            ("lower", "caseLower"),
-        ] {
-            assert_eq!(
-                window
-                    .find(SharedString::from(format!("multi-case-{tab}-3-{mode}")))
-                    .label(),
-                Some(
-                    state
-                        .read(cx)
-                        .t(&format!("properties.batch.rule.{key}"))
-                        .as_str()
-                )
-            );
-        }
-        assert!(
-            window
-                .try_find(SharedString::from(format!("multi-case-{tab}-3-sentence")))
-                .is_none()
+        assert_eq!(
+            window.find(title_input.clone()).placeholder(),
+            Some(will_clear_label.as_str())
         );
-        let trim = window.find(SharedString::from(format!("multi-clean-trim-{tab}-3")));
-        assert!(
-            trim.label()
-                .unwrap()
-                .contains(&state.read(cx).t("properties.batch.rule.trimWhitespace"))
+        window.click(keep_title, cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.find(title_input.clone()).placeholder(),
+            Some(multiple_label.as_str())
         );
-        assert_eq!(trim.checked(), Some(true));
-        for action in ["up", "down", "remove"] {
-            assert!(
-                window
-                    .try_find(format!("multi-rule-{action}-{tab}-3"))
-                    .is_none()
-            );
-        }
     })
     .unwrap();
-    until(cx, |cx| {
-        cx.update_window(pane_window, |_, window, _cx| {
-            window
-                .try_find(gpui_kit::SharedString::from(format!(
-                    "multi-preview-summary-{tab}"
-                )))
-                .is_some()
-        })
-        .unwrap_or(false)
-    });
+
+    // 2. Per-field inspect modal lets user edit individual track titles without flattening the rest.
     cx.update_window(pane_window, |_, window, cx| {
         window.click(
-            gpui_kit::SharedString::from(format!("multi-apply-{tab}")),
+            SharedString::from(format!("properties-inspect-field-{tab}-TITLE")),
             cx,
+        );
+        window.render_frame(cx);
+        assert!(window.find("properties-field-inspect-modal").visible());
+        assert_eq!(
+            window
+                .find(SharedString::from(format!(
+                    "properties-inspect-track-{}",
+                    ids[0]
+                )))
+                .value(),
+            Some("Alpha")
+        );
+        assert_eq!(
+            window
+                .find(SharedString::from(format!(
+                    "properties-inspect-track-{}",
+                    ids[1]
+                )))
+                .value(),
+            Some("Beta")
+        );
+        pane.update(cx, |pane, cx| {
+            assert!(pane.set_inspect_modal_track_value(ids[0], "Alpha Master".into(), window, cx));
+        });
+        window.click("properties-inspect-apply", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("properties-field-inspect-modal").is_none());
+        assert!(
+            window
+                .find(SharedString::from(format!(
+                    "properties-per-track-badge-{tab}-TITLE"
+                )))
+                .visible()
         );
     })
     .unwrap();
+
+    // 3. Shared field edit (`ARTIST` -> `"Renamed"`) + Cover tab staging across all selected tracks.
+    cx.update_window(pane_window, |_, window, cx| {
+        pane.update(cx, |pane, cx| {
+            pane.set_field("ARTIST", "Renamed".into(), cx);
+            pane.set_cover_text(png.display().to_string(), cx);
+            pane.use_cover_path(cx);
+        });
+        window.click(
+            SharedString::from(format!("properties-tab-cover-{tab}")),
+            cx,
+        );
+        window.render_frame(cx);
+        assert_eq!(
+            window
+                .find(SharedString::from(format!("properties-cover-mime-{tab}")))
+                .label(),
+            Some("image/png")
+        );
+        window.click(SharedString::from(format!("track-save-{tab}")), cx);
+    })
+    .unwrap();
+
     until(cx, |cx| {
         cx.update(|cx| state.read(cx).last_edit_batch_id().is_some())
     });
@@ -1638,17 +1467,29 @@ fn multi_properties_summary_rules_preview_and_apply(cx: &mut TestAppContext) {
             .get_tracks(&TrackIdsParams { ids: ids.clone() })
             .expect("tracks")
     });
-    assert!(
+    assert_eq!(
         updated
             .iter()
-            .all(|track| track.row.artist.as_deref() == Some("Renamed"))
+            .map(|t| (t.row.title.as_deref(), t.row.artist.as_deref()))
+            .collect::<Vec<_>>(),
+        vec![
+            (Some("Alpha Master"), Some("Renamed")),
+            (Some("Beta"), Some("Renamed")),
+        ]
     );
-    assert!(updated.iter().any(|track| track.row.track_no == Some(1)));
-    cx.update_window(pane_window, |_, window, cx| {
-        window.click(
-            gpui_kit::SharedString::from(format!("multi-undo-{tab}")),
-            cx,
+    for path in [&first, &second] {
+        assert!(
+            std::fs::read(path)
+                .unwrap()
+                .windows(cover_bytes.len())
+                .any(|w| w == cover_bytes.as_slice())
         );
+    }
+
+    // 4. Undo restores both tracks' previous titles & artists atomically.
+    wait_for_element(cx, pane_window, format!("track-undo-{tab}"));
+    cx.update_window(pane_window, |_, window, cx| {
+        window.click(SharedString::from(format!("track-undo-{tab}")), cx);
     })
     .unwrap();
     until(cx, |cx| {
@@ -1664,114 +1505,23 @@ fn multi_properties_summary_rules_preview_and_apply(cx: &mut TestAppContext) {
                 .iter()
                 .all(|track| track.row.artist.as_deref() == Some("Shared"))
     });
-    cx.update(|cx| {
-        let tracks = state
+    let restored = cx.update(|cx| {
+        state
             .read(cx)
             .app()
             .get_tracks(&TrackIdsParams { ids })
-            .unwrap();
-        assert_eq!(
-            tracks
-                .iter()
-                .map(|track| (track.row.artist.as_deref(), track.row.track_no))
-                .collect::<Vec<_>>(),
-            vec![(Some("Shared"), None); tracks.len()],
-        );
+            .unwrap()
     });
-}
-
-#[gpui_kit::test]
-fn multi_preview_reports_filtered_and_failed_states_and_blocks_apply(cx: &mut TestAppContext) {
-    let Boot { state, .. } = boot_properties_plugin(cx);
-    let dir = tempfile::tempdir().expect("dir");
-    let paths = ["cue-1.wav", "cue-2.wav"].map(|name| {
-        let path = dir.path().join(name);
-        write_wav(&path);
-        path.to_string_lossy().into_owned()
-    });
-    import(cx, &state, paths.to_vec());
-    let ids = track_ids(cx, &state);
-    let other = create_worklist(cx, &state, "Empty playlist");
-    let tab = cx.update(|cx| {
-        state
-            .read(cx)
-            .app()
-            .db()
-            .with_conn(|conn| {
-                conn.execute("UPDATE tracks SET cue_path = 'fixture.cue'", [])?;
-                Ok(())
-            })
-            .expect("cue fixture");
-        state.update(cx, |state, cx| open_batch_tool_window(state, ids, cx))
-    });
-    let (window, pane) = open_pane::<BatchView>(cx, &state, &tab);
-    cx.update(|cx| {
-        pane.update(cx, |pane, cx| {
-            pane.set_field_text("COMMENT", "Ignored".into(), cx)
-        })
-    });
-    let empty = format!("multi-preview-empty-filtered-{tab}");
-    wait_for_element(cx, window, empty.clone());
-    cx.update_window(window, |_, window, _| {
-        assert_eq!(
-            window.find(SharedString::from(empty)).label(),
-            Some("No changed rows to display.")
-        );
-        assert_eq!(
-            window
-                .find(SharedString::from(format!("multi-warning-{tab}-0")))
-                .label(),
-            Some("Read-only on CUE subtracks")
-        );
-    })
-    .unwrap();
-
-    let select_worklist = |cx: &mut TestAppContext, id| {
-        cx.update(|cx| {
-            let (mut value, host) = {
-                let s = state.read(cx);
-                (
-                    s.find_tab_record_for_test(&tab).expect("tab record").state,
-                    plugin_host(s, Some(tab.clone().into())),
-                )
-            };
-            value["worklistId"] = serde_json::json!(id);
-            host.set_state(&value, cx);
-        })
-    };
-    select_worklist(cx, Some(other));
-    let error = format!("multi-preview-error-{tab}");
-    let apply = SharedString::from(format!("multi-apply-{tab}"));
-    wait_for_element(cx, window, error.clone());
-    cx.update_window(window, |_, window, _| {
-        assert_eq!(window.find(apply.clone()).disabled(), Some(true));
-        assert_title_only_alert(window, error.clone(), "is not in worklist");
-    })
-    .unwrap();
-
-    select_worklist(cx, None);
-    cx.update(|cx| {
-        state
-            .read(cx)
-            .app()
-            .db()
-            .with_conn(|conn| {
-                conn.execute("DELETE FROM worklists", [])?;
-                Ok(())
-            })
-            .expect("empty worklists fixture");
-        state.update(cx, |state, cx| {
-            state.reload_library(cx);
-            state.reload_tracks_sync(cx);
-        });
-        assert_eq!(state.read(cx).active_worklist_id(), None);
-    });
-    cx.update_window(window, |_, window, cx| {
-        window.render_frame(cx);
-        assert!(window.try_find(SharedString::from(error)).is_none());
-        assert_eq!(window.find(apply).disabled(), Some(true));
-    })
-    .unwrap();
+    assert_eq!(
+        restored
+            .iter()
+            .map(|t| (t.row.title.as_deref(), t.row.artist.as_deref()))
+            .collect::<Vec<_>>(),
+        vec![
+            (Some("Alpha"), Some("Shared")),
+            (Some("Beta"), Some("Shared")),
+        ]
+    );
 }
 
 #[gpui_kit::test]
@@ -1851,9 +1601,9 @@ fn multi_properties_keeps_pending_edit_across_library_changed(cx: &mut TestAppCo
         cx.update_window(pane_window, |_, window, _cx| {
             window
                 .try_find(gpui_kit::SharedString::from(format!(
-                    "batch-shared-{tab}-TITLE"
+                    "track-field-{tab}-TITLE"
                 )))
-                .is_some_and(|snap| snap.label() == Some("Seed Title"))
+                .is_some_and(|snap| snap.value() == Some("Seed Title"))
         })
         .unwrap_or(false)
     });
@@ -1868,7 +1618,7 @@ fn multi_properties_keeps_pending_edit_across_library_changed(cx: &mut TestAppCo
         cx.update_window(pane_window, |_, window, _cx| {
             window
                 .find(gpui_kit::SharedString::from(format!(
-                    "batch-field-{tab}-ARTIST"
+                    "track-field-{tab}-ARTIST"
                 )))
                 .value()
                 .unwrap_or_default()
@@ -1911,9 +1661,9 @@ fn multi_properties_keeps_pending_edit_across_library_changed(cx: &mut TestAppCo
             .update_window(pane_window, |_, window, _cx| {
                 window
                     .try_find(gpui_kit::SharedString::from(format!(
-                        "batch-shared-{tab}-TITLE"
+                        "track-field-{tab}-TITLE"
                     )))
-                    .and_then(|snap| snap.label().map(str::to_owned))
+                    .and_then(|snap| snap.value().map(str::to_owned))
             })
             .unwrap_or(None);
         revision_advanced && title.as_deref() == Some("External Title")
@@ -1923,7 +1673,7 @@ fn multi_properties_keeps_pending_edit_across_library_changed(cx: &mut TestAppCo
         .update_window(pane_window, |_, window, _cx| {
             window
                 .find(gpui_kit::SharedString::from(format!(
-                    "batch-field-{tab}-ARTIST"
+                    "track-field-{tab}-ARTIST"
                 )))
                 .value()
                 .unwrap_or_default()
@@ -2056,15 +1806,15 @@ fn track_properties_save_shortcut_respects_window_modal_and_text_inputs(cx: &mut
             assert_ne!(track.row.title.as_deref(), Some("Saved from tool window"));
         });
     };
-    // Cmd+S on main library window must not save the separate properties ToolWindow.
+    // Secondary+S on main library window must not save the separate properties ToolWindow.
     cx.update_window(window, |_, window, cx| {
         focus_main_table(window, cx);
-        window.press("cmd-s", cx);
+        window.press("secondary-s", cx);
     })
     .unwrap();
     assert_shortcut_did_not_save(cx);
 
-    // Cmd+S while CommandCenter modal is open must not save.
+    // Secondary+S while CommandCenter modal is open must not save.
     cx.update(|cx| {
         state.update(cx, |state, cx| {
             state.open_command_center(rv_ui::state::CommandCenterMode::Command, cx);
@@ -2073,7 +1823,7 @@ fn track_properties_save_shortcut_respects_window_modal_and_text_inputs(cx: &mut
     render(cx, tool_win);
     cx.update_window(tool_win, |_, window, cx| {
         assert!(state.read(cx).modal_open());
-        window.press("cmd-s", cx);
+        window.press("secondary-s", cx);
     })
     .unwrap();
     assert_shortcut_did_not_save(cx);
@@ -2081,12 +1831,12 @@ fn track_properties_save_shortcut_respects_window_modal_and_text_inputs(cx: &mut
     wait_for_element(cx, tool_win, format!("track-save-{tab}"));
     cx.update_window(tool_win, |_, window, cx| {
         assert!(!state.read(cx).modal_open());
-        window.click(format!("track-sub-all-tags-{tab}"), cx);
+        window.click(format!("properties-tab-metadata-{tab}"), cx);
         assert_ne!(
             window.find(format!("track-save-{tab}")).disabled(),
             Some(true)
         );
-        window.press("cmd-s", cx);
+        window.press("secondary-s", cx);
     })
     .unwrap();
     until(cx, |cx| {
@@ -2100,21 +1850,17 @@ fn track_properties_save_shortcut_respects_window_modal_and_text_inputs(cx: &mut
     });
 
     cx.update_window(tool_win, |_, window, cx| {
-        window.click(format!("track-sub-common-{tab}"), cx);
-        window.render_frame(cx);
         window.click(title.clone(), cx);
         window.press("secondary-a", cx);
     })
     .unwrap();
     edit_text(cx, tool_win, "Saved from focused input");
     cx.update_window(tool_win, |_, window, cx| {
-        window.click(format!("track-sub-all-tags-{tab}"), cx);
-        window.render_frame(cx);
         let input = format!("track-new-key-{tab}");
         window.click(input.clone(), cx);
         assert_eq!(window.find(input).focused(), Some(true));
         assert!(state.read(cx).text_editing());
-        window.press("cmd-s", cx);
+        window.press("secondary-s", cx);
     })
     .unwrap();
     until(cx, |cx| {
@@ -2144,7 +1890,7 @@ fn save_shortcut_writes_only_the_focused_tool_window(cx: &mut TestAppContext) {
     cx.update_window(boot.window, |_, window, cx| {
         window.click(format!("cell-title-{}", ids[0]), cx);
         assert_eq!(window.find("library-track-table").focused(), Some(true));
-        window.press("cmd-s", cx);
+        window.press("secondary-s", cx);
         assert!(!save_pending(&first_pane, cx));
         assert!(!save_pending(&second_pane, cx));
     })
@@ -2156,7 +1902,7 @@ fn save_shortcut_writes_only_the_focused_tool_window(cx: &mut TestAppContext) {
             window.find(format!("track-field-{first}-TITLE")).focused(),
             Some(true)
         );
-        window.press("cmd-s", cx);
+        window.press("secondary-s", cx);
     })
     .unwrap();
     until(cx, |cx| {
@@ -2318,7 +2064,7 @@ fn synced_workspace_reordered_batch_keeps_mounted_editor_and_draft(cx: &mut Test
         "prop-synced-batch",
         Some("prop-other"),
     );
-    let field = format!("batch-field-{tab}-TITLE");
+    let field = format!("track-field-{tab}-TITLE");
     wait_for_element(cx, boot.window, field.clone());
     let mounted = cx.update(|cx| {
         let pane = boot.view.read(cx).mounted_view_for_test(&tab).unwrap();
@@ -2367,106 +2113,6 @@ fn synced_workspace_reordered_batch_keeps_mounted_editor_and_draft(cx: &mut Test
 }
 
 #[gpui_kit::test]
-fn reordered_batch_previews_and_writes_auto_numbers_in_synced_order(cx: &mut TestAppContext) {
-    let boot = boot_properties_plugin(cx);
-    let dir = tempfile::tempdir().unwrap();
-    let (_, ids) = import_editor_tracks(&boot, dir.path(), cx);
-    let tab = seed_workspace_properties_tab(&boot, cx, ids.to_vec(), "prop-auto-order", None);
-    let title = format!("batch-field-{tab}-TITLE");
-    let apply = format!("multi-apply-{tab}");
-    wait_for_element(cx, boot.window, title.clone());
-    let mounted = cx.update(|cx| {
-        let pane = boot.view.read(cx).mounted_view_for_test(&tab).unwrap();
-        let pane = pane.downcast::<BatchView>().unwrap();
-        pane.update(cx, |pane, cx| {
-            pane.set_field_text("TITLE", "Batch draft".into(), cx);
-            pane.add_rule(
-                RuleDraft::Auto {
-                    start: "1".into(),
-                    pad: "0".into(),
-                    write_total: false,
-                    reset_per_disc: false,
-                },
-                cx,
-            );
-        });
-        pane.entity_id()
-    });
-    let wait_for_preview = |cx: &mut TestAppContext| {
-        until(cx, |cx| {
-            cx.update_window(boot.window, |_, window, cx| {
-                window.render_frame(cx);
-                window.find(apply.clone()).disabled() != Some(true)
-            })
-            .unwrap()
-        });
-    };
-    let preview_numbers = |window: &Window| {
-        ids.map(|id| {
-            window
-                .find(format!("multi-diff-{tab}-{id}"))
-                .label()
-                .expect("preview diff")
-                .split(" | ")
-                .find(|diff| diff.starts_with("TRACKNUMBER: "))
-                .expect("track number diff")
-                .to_owned()
-        })
-    };
-    wait_for_preview(cx);
-    cx.update_window(boot.window, |_, window, _| {
-        assert_eq!(
-            preview_numbers(window),
-            ["TRACKNUMBER: ∅ → 1", "TRACKNUMBER: ∅ → 2"]
-        );
-    })
-    .unwrap();
-    cx.update(|cx| {
-        boot.state.update(cx, |state, cx| {
-            let mut workspace = state.workspace().clone();
-            workspace.tabs.get_mut(&tab).unwrap().state["trackIds"] =
-                serde_json::json!([ids[1], ids[0]]);
-            state.apply_synced_workspace(workspace, "peer-window", cx);
-        });
-    });
-    wait_for_preview(cx);
-    cx.update_window(boot.window, |_, window, cx| {
-        let pane = boot.view.read(cx).mounted_view_for_test(&tab).unwrap();
-        assert_eq!(pane.downcast::<BatchView>().unwrap().entity_id(), mounted);
-        assert!(boot.state.read(cx).tab_dirty_for_test(&tab, cx));
-        assert_eq!(window.find(title).value(), Some("Batch draft"));
-        assert_eq!(
-            preview_numbers(window),
-            ["TRACKNUMBER: ∅ → 2", "TRACKNUMBER: ∅ → 1"],
-            "the mounted preview must use the synced track order"
-        );
-        window.click(apply.clone(), cx);
-    })
-    .unwrap();
-    wait_for_element(cx, boot.window, format!("multi-undo-{tab}"));
-    cx.read(|cx| {
-        let tracks = boot
-            .state
-            .read(cx)
-            .app()
-            .get_tracks(&TrackIdsParams { ids: ids.to_vec() })
-            .unwrap();
-        assert_eq!(
-            tracks
-                .iter()
-                .map(|track| track.row.track_no)
-                .collect::<Vec<_>>(),
-            [Some(2), Some(1)]
-        );
-        assert!(
-            tracks
-                .iter()
-                .all(|track| track.row.title.as_deref() == Some("Batch draft"))
-        );
-    });
-}
-
-#[gpui_kit::test]
 fn retired_editor_write_keeps_the_replacement_tab_title(cx: &mut TestAppContext) {
     let boot = boot_properties_plugin(cx);
     let dir = tempfile::tempdir().unwrap();
@@ -2480,7 +2126,7 @@ fn retired_editor_write_keeps_the_replacement_tab_title(cx: &mut TestAppContext)
         "Saving the original track",
     );
     cx.update_window(boot.window, |_, window, cx| {
-        window.press("cmd-s", cx);
+        window.press("secondary-s", cx);
         let pane = boot.view.read(cx).mounted_view_for_test(&tab).unwrap();
         assert!(
             pane.downcast::<SingleView>()
@@ -2727,9 +2373,9 @@ fn common_field_revert_preserves_raw_tags_and_save_receipt_survives_unmount(
     cx.update_window(window, |_, window, cx| {
         pane.update(cx, |pane, cx| {
             pane.set_field("DATE", "2020".into(), cx);
-            pane.set_field("DATE", "2024".into(), cx);
+            pane.set_field("DATE", "2024-03-09".into(), cx);
             pane.set_field("ARTIST", "A scratch value".into(), cx);
-            pane.set_field("ARTIST", projection.row.artist.clone().unwrap(), cx);
+            pane.set_field("ARTIST", "First artist; Second artist".into(), cx);
         });
         window.render_frame(cx);
         assert_eq!(
@@ -2808,7 +2454,8 @@ fn batch_apply_preserves_new_fields_and_undo_owns_its_batch(cx: &mut TestAppCont
     });
     let tab = tab_id_of(cx, &state, "multi");
     let (window, pane) = open_pane::<BatchView>(cx, &state, &tab);
-    let apply = format!("multi-apply-{tab}");
+    wait_for_element(cx, window, format!("track-field-{tab}-TITLE"));
+    let apply = format!("track-save-{tab}");
     let ready = |cx: &mut TestAppContext| {
         until(cx, |cx| {
             cx.update_window(window, |_, window, cx| {
@@ -2826,8 +2473,15 @@ fn batch_apply_preserves_new_fields_and_undo_owns_its_batch(cx: &mut TestAppCont
     ready(cx);
     cx.update_window(window, |_, window, cx| window.click(apply.clone(), cx))
         .unwrap();
-    let undo = format!("multi-undo-{tab}");
+    let undo = format!("track-undo-{tab}");
     wait_for_element(cx, window, undo.clone());
+    until(cx, |cx| {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.find(undo.clone()).disabled().is_none()
+        })
+        .unwrap()
+    });
     cx.update(|cx| {
         pane.update(cx, |pane, cx| {
             pane.set_field_text("TITLE", "Second apply".into(), cx)
@@ -2837,7 +2491,6 @@ fn batch_apply_preserves_new_fields_and_undo_owns_its_batch(cx: &mut TestAppCont
     cx.update_window(window, |_, window, cx| {
         pane.update(cx, |pane, cx| {
             pane.apply_edits(cx);
-            pane.set_field_text("ARTIST", "Next draft".into(), cx);
         });
         window.render_frame(cx);
         assert_eq!(window.find(undo.clone()).disabled(), Some(true));
@@ -2851,16 +2504,17 @@ fn batch_apply_preserves_new_fields_and_undo_owns_its_batch(cx: &mut TestAppCont
         .unwrap()
     });
     cx.update_window(window, |_, window, cx| {
-        let field = window.find(format!("batch-field-{tab}-ARTIST"));
+        pane.update(cx, |pane, cx| {
+            pane.set_field_text("ARTIST", "Next draft".into(), cx);
+        });
+        window.render_frame(cx);
+        let field = window.find(format!("track-field-{tab}-ARTIST"));
         assert_eq!(field.value(), Some("Next draft"));
         assert_eq!(
-            pane.read(cx).request(cx).unwrap().fields,
-            BTreeMap::from([(
-                "ARTIST".to_owned(),
-                FieldAction::Set {
-                    values: vec!["Next draft".into()]
-                }
-            )])
+            pane.read(cx).request(cx).unwrap().fields.get("ARTIST"),
+            Some(&FieldAction::Set {
+                values: vec!["Next draft".into()]
+            })
         );
         assert_eq!(
             state
@@ -2969,11 +2623,12 @@ fn properties_drafts_survive_window_recreate_and_discard_on_close(cx: &mut TestA
     let (mut track_window, mut track_pane) = mount_track(cx);
     let (mut multi_window, mut multi_pane) = mount_multi(cx);
     let track_title = format!("track-field-{track}-TITLE");
-    let raw = format!("track-raw-{track}-MOOD");
+    let mood = format!("track-field-{track}-MOOD");
     let key = format!("track-new-key-{track}");
     let value = format!("track-new-value-{track}");
     let pending = format!("track-cover-pending-{track}");
     wait_for_element(cx, track_window, track_title.clone());
+    wait_for_element(cx, multi_window, format!("track-field-{multi}-TITLE"));
     cx.update_window(track_window, |_, window, cx| {
         track_pane.update(cx, |pane, cx| {
             pane.set_field("TITLE", "Held single title".into(), cx);
@@ -2981,11 +2636,11 @@ fn properties_drafts_survive_window_recreate_and_discard_on_close(cx: &mut TestA
             pane.set_cover_text(png.display().to_string(), cx);
             pane.use_cover_path(cx);
         });
-        window.click(format!("track-sub-all-tags-{track}"), cx);
+        window.render_frame(cx);
     })
     .unwrap();
     for (field, text) in [
-        (&raw, "Bright; Focused"),
+        (&mood, "Bright; Focused"),
         (&key, "CUSTOM"),
         (&value, "Unadded value"),
     ] {
@@ -2996,66 +2651,23 @@ fn properties_drafts_survive_window_recreate_and_discard_on_close(cx: &mut TestA
         .unwrap();
         edit_text(cx, track_window, text);
     }
-    render(cx, multi_window);
     cx.update_window(multi_window, |_, window, cx| {
-        window.click(format!("multi-sub-cover-{multi}"), cx);
-        window.click(format!("multi-cover-path-{multi}"), cx);
+        multi_pane.update(cx, |pane, cx| {
+            pane.set_field_text("TITLE", "Held batch title".into(), cx);
+            pane.set_mode("GENRE", FieldMode::Clear, cx);
+            pane.set_cover_text(png.display().to_string(), cx);
+            pane.use_cover_path(cx);
+        });
+        window.click(format!("properties-tab-cover-{multi}"), cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window
+                .find(format!("properties-cover-mime-{multi}"))
+                .label(),
+            Some("image/png")
+        );
     })
     .unwrap();
-    edit_text(cx, multi_window, &png.to_string_lossy());
-    let preview = format!("multi-cover-preview-{multi}");
-    let multi_request = cx
-        .update_window(multi_window, |_, window, cx| {
-            multi_pane.update(cx, |pane, cx| {
-                pane.set_field_text("TITLE", "Held batch title".into(), cx);
-                pane.set_mode("GENRE", FieldMode::Clear, cx);
-                pane.add_rule(
-                    RuleDraft::Auto {
-                        start: "7".into(),
-                        pad: "3".into(),
-                        write_total: true,
-                        reset_per_disc: true,
-                    },
-                    cx,
-                );
-                pane.add_rule(
-                    RuleDraft::Find {
-                        fields: vec!["TITLE".into(), "ALBUM".into()],
-                        pattern: "Held".into(),
-                        replacement: "Edited".into(),
-                        regex: true,
-                        case_sensitive: true,
-                    },
-                    cx,
-                );
-            });
-            window.click(format!("multi-cover-use-{multi}"), cx);
-            assert!(window.find(preview.clone()).visible());
-            window.click(format!("multi-sub-rules-{multi}"), cx);
-            window.click(format!("multi-only-changed-{multi}"), cx);
-            let request = multi_pane.read(cx).request(cx).unwrap();
-            assert_eq!(
-                request.fields,
-                BTreeMap::from([
-                    (
-                        "TITLE".into(),
-                        FieldAction::Set {
-                            values: vec!["Held batch title".into()]
-                        }
-                    ),
-                    ("GENRE".into(), FieldAction::Clear),
-                ])
-            );
-            assert_eq!(
-                request.cover,
-                Some(rv_core::CoverEdit::SetBase64 {
-                    base64: STANDARD.encode(&cover),
-                })
-            );
-            assert_eq!(request.rules.len(), 2);
-            request
-        })
-        .unwrap();
     std::fs::remove_file(&png).unwrap();
 
     // Closing the OS window view directly without dismissing the ToolWindow record
@@ -3073,15 +2685,13 @@ fn properties_drafts_survive_window_recreate_and_discard_on_close(cx: &mut TestA
     });
     (track_window, track_pane) = mount_track(cx);
     (multi_window, multi_pane) = mount_multi(cx);
-    wait_for_element(cx, track_window, raw.clone());
+    wait_for_element(cx, track_window, mood.clone());
     cx.update_window(track_window, |_, window, cx| {
         assert_eq!(
-            window
-                .find(format!("track-sub-all-tags-{track}"))
-                .selected(),
-            Some(true)
+            window.find(track_title.clone()).value(),
+            Some("Held single title")
         );
-        assert_eq!(window.find(raw.clone()).value(), Some("Bright; Focused"));
+        assert_eq!(window.find(mood.clone()).value(), Some("Bright; Focused"));
         assert_eq!(window.find(key.clone()).value(), Some("CUSTOM"));
         assert_eq!(window.find(value.clone()).value(), Some("Unadded value"));
         let snapshot = state.read(cx);
@@ -3092,60 +2702,37 @@ fn properties_drafts_survive_window_recreate_and_discard_on_close(cx: &mut TestA
             [id]
         );
         assert!(snapshot.tab_dirty_for_test(&track, cx));
-        window.click(format!("track-sub-common-{track}"), cx);
+        window.click(format!("properties-tab-cover-{track}"), cx);
+        window.render_frame(cx);
         assert_eq!(
-            window.find(track_title.clone()).value(),
-            Some("Held single title")
-        );
-        assert_eq!(
-            window.find(pending.clone()).description(),
+            window
+                .find(format!("properties-cover-mime-{track}"))
+                .label(),
             Some("image/png")
         );
-        window.click(format!("track-sub-all-tags-{track}"), cx);
+        window.click(format!("properties-tab-metadata-{track}"), cx);
     })
     .unwrap();
-    render(cx, multi_window);
+    wait_for_element(cx, multi_window, format!("properties-cover-mime-{multi}"));
     cx.update_window(multi_window, |_, window, cx| {
-        assert_eq!(multi_pane.read(cx).request(cx), Some(multi_request.clone()));
         assert_eq!(
-            window.find(format!("multi-sub-rules-{multi}")).selected(),
+            window
+                .find(format!("properties-tab-cover-{multi}"))
+                .selected(),
             Some(true)
         );
         assert_eq!(
-            window.find(format!("multi-only-changed-{multi}")).checked(),
-            Some(false)
+            window
+                .find(format!("properties-cover-mime-{multi}"))
+                .label(),
+            Some("image/png")
         );
+        window.click(format!("properties-tab-metadata-{multi}"), cx);
+        window.render_frame(cx);
         assert_eq!(
-            window.find(format!("multi-auto-total-{multi}-1")).checked(),
-            Some(true)
+            window.find(format!("track-field-{multi}-TITLE")).value(),
+            Some("Held batch title")
         );
-        assert_eq!(
-            window.find(format!("multi-auto-disc-{multi}-1")).checked(),
-            Some(true)
-        );
-        assert_eq!(
-            window.find(format!("multi-find-regex-{multi}-2")).checked(),
-            Some(true)
-        );
-        assert_eq!(
-            window.find(format!("multi-find-case-{multi}-2")).checked(),
-            Some(true)
-        );
-        assert_eq!(
-            window.find("multi-rule-input-2:replacement").value(),
-            Some("Edited")
-        );
-        window.click(format!("multi-sub-cover-{multi}"), cx);
-        let wrapper = window.find(preview.clone());
-        let image = window
-            .within(preview.clone())
-            .find("multi-cover-preview-image");
-        assert!(image.visible());
-        assert_eq!(image.bounds().size, wrapper.bounds().size);
-        let decoded = multi_pane.read(cx).decoded_cover_preview(cx).unwrap();
-        assert_eq!(decoded.frame_count(), 1);
-        assert_eq!((decoded.size(0).width.0, decoded.size(0).height.0), (1, 1));
-        window.click(format!("multi-sub-rules-{multi}"), cx);
     })
     .unwrap();
 
@@ -3173,25 +2760,25 @@ fn properties_drafts_survive_window_recreate_and_discard_on_close(cx: &mut TestA
     );
 
     cx.update_window(track_window, |_, window, cx| {
-        window.click(format!("track-sub-common-{track}"), cx)
+        window.click(format!("properties-tab-cover-{track}"), cx)
     })
     .unwrap();
-    let remove = format!("track-cover-remove-{track}");
+    let remove = format!("properties-cover-clear-{track}");
     wait_for_element(cx, track_window, remove.clone());
     cx.update_window(track_window, |_, window, cx| window.click(remove, cx))
         .unwrap();
     wait_for_element(cx, track_window, pending.clone());
     cx.update_window(track_window, |_, window, cx| {
         assert_eq!(
-            window.find(pending).label(),
-            Some(state.read(cx).t("inspector.cover.pendingRemove").as_str())
+            painted_under(window, &pending),
+            state.read(cx).t("inspector.cover.pendingRemove")
         );
     })
     .unwrap();
     cx.update(|cx| track_pane.update(cx, |pane, cx| pane.save(cx)));
     until(cx, |cx| !detail(cx).row.has_cover);
 
-    let apply = format!("multi-apply-{multi}");
+    let apply = format!("track-save-{multi}");
     until(cx, |cx| {
         cx.update_window(multi_window, |_, window, cx| {
             window.render_frame(cx);
@@ -3201,7 +2788,7 @@ fn properties_drafts_survive_window_recreate_and_discard_on_close(cx: &mut TestA
     });
     cx.update_window(multi_window, |_, window, cx| window.click(apply, cx))
         .unwrap();
-    wait_for_element(cx, multi_window, format!("multi-undo-{multi}"));
+    wait_for_element(cx, multi_window, format!("track-undo-{multi}"));
     for path in [&source, &second] {
         assert!(
             std::fs::read(path)
@@ -3229,12 +2816,12 @@ fn properties_drafts_survive_window_recreate_and_discard_on_close(cx: &mut TestA
     });
     let reopened_id = tab_id_of(cx, &state, "multi");
     let (reopened, multi_pane) = open_pane::<BatchView>(cx, &state, &reopened_id);
-    render(cx, reopened);
+    wait_for_element(cx, reopened, format!("track-field-{reopened_id}-TITLE"));
     cx.update_window(reopened, |_, window, cx| {
-        assert!(multi_pane.read(cx).request(cx).is_none());
+        assert!(!multi_pane.read(cx).is_dirty());
         assert_eq!(
             window
-                .find(format!("multi-sub-common-{reopened_id}"))
+                .find(format!("properties-tab-metadata-{reopened_id}"))
                 .selected(),
             Some(true)
         );
@@ -3253,6 +2840,7 @@ fn inactive_batch_edit_stays_dirty_across_workspace_publish(cx: &mut TestAppCont
     });
     let tab_id = tab_id_of(cx, &state, "multi");
     let (batch_win, pane) = open_pane::<BatchView>(cx, &state, &tab_id);
+    wait_for_element(cx, batch_win, format!("track-field-{tab_id}-TITLE"));
     let mounted = cx.update(|cx| {
         let tab_state = state
             .read(cx)
@@ -3316,105 +2904,6 @@ fn inactive_batch_edit_stays_dirty_across_workspace_publish(cx: &mut TestAppCont
         window.click("tool-window-discard-confirm", cx);
         assert!(state.read(cx).find_tab_record_for_test(&tab_id).is_none());
         assert!(!state.read(cx).tab_dirty_for_test(&tab_id, cx));
-    })
-    .unwrap();
-}
-
-#[gpui_kit::test]
-fn batch_rule_toggles_are_single_fixed_order_and_release_inputs(cx: &mut TestAppContext) {
-    let Boot { state, .. } = boot_properties_plugin(cx);
-    let dir = tempfile::tempdir().unwrap();
-    let source = dir.path().join("track.wav");
-    write_wav(&source);
-    let another = dir.path().join("another.wav");
-    write_wav(&another);
-    import(
-        cx,
-        &state,
-        vec![source.display().to_string(), another.display().to_string()],
-    );
-    let ids = track_ids(cx, &state);
-    cx.update(|cx| {
-        state.update(cx, |state, cx| {
-            state.select_tracks(ids, cx);
-            run_tool_command(
-                state,
-                PROPERTIES_PLUGIN,
-                "edit",
-                state.selected_track_ids().to_vec(),
-                cx,
-            );
-        })
-    });
-    let tab = tab_id_of(cx, &state, "multi");
-    let (window, pane) = open_pane::<BatchView>(cx, &state, &tab);
-    render(cx, window);
-    cx.update_window(window, |_, window, cx| {
-        window.click(format!("multi-sub-rules-{tab}"), cx);
-        let (inputs, base_subscriptions) = pane.read(cx).input_subscription_counts();
-        assert_eq!(inputs, 0);
-        assert!(base_subscriptions > 0);
-        assert_eq!(
-            window.find(format!("multi-sub-rules-{tab}")).selected(),
-            Some(true)
-        );
-        let only = format!("multi-only-changed-{tab}");
-        assert_eq!(window.find(only.clone()).checked(), Some(true));
-        window.click(only.clone(), cx);
-        assert_eq!(window.find(only).checked(), Some(false));
-        let auto = format!("multi-add-auto-{tab}");
-        let find = format!("multi-add-find-{tab}");
-        window.click(format!("multi-add-extract-{tab}"), cx);
-        window.click(format!("multi-add-clean-{tab}"), cx);
-        window.click(find.clone(), cx);
-        pane.update(cx, |pane, cx| {
-            pane.set_rule_text("2:pattern", "fixture".into(), cx)
-        });
-        window.click(auto.clone(), cx);
-        assert_eq!(window.find(auto.clone()).checked(), Some(true));
-        let request = pane.read(cx).request(cx).unwrap();
-        assert!(matches!(
-            request.rules.as_slice(),
-            [
-                rv_core::BatchRule::AutoNumber { .. },
-                rv_core::BatchRule::FindReplace { .. },
-                rv_core::BatchRule::TextCleanup { .. },
-                rv_core::BatchRule::FilenameExtract { .. }
-            ]
-        ));
-        assert_eq!(
-            pane.read(cx).input_subscription_counts(),
-            (5, base_subscriptions + 5)
-        );
-        window.click(auto.clone(), cx);
-        assert_eq!(window.find(auto.clone()).checked(), Some(false));
-        assert_eq!(
-            pane.read(cx).input_subscription_counts(),
-            (3, base_subscriptions + 3)
-        );
-        window.click(find.clone(), cx);
-        assert_eq!(window.find(find.clone()).checked(), Some(false));
-        assert_eq!(
-            pane.read(cx).input_subscription_counts(),
-            (1, base_subscriptions + 1)
-        );
-        assert!(window.try_find("multi-rule-input-2:pattern").is_none());
-        let extract = format!("multi-add-extract-{tab}");
-        window.click(extract.clone(), cx);
-        assert_eq!(
-            pane.read(cx).input_subscription_counts(),
-            (0, base_subscriptions)
-        );
-        window.click(extract, cx);
-        window.click(auto, cx);
-        window.click(find, cx);
-        assert_eq!(pane.read(cx).request(cx).unwrap().rules, request.rules);
-        window.click(format!("multi-reset-{tab}"), cx);
-        assert!(pane.read(cx).request(cx).is_none());
-        assert_eq!(
-            pane.read(cx).input_subscription_counts(),
-            (0, base_subscriptions)
-        );
     })
     .unwrap();
 }
@@ -3639,107 +3128,6 @@ fn batch_find_replace_preserves_swaps_prefixes_dollars_and_single_undo(cx: &mut 
 }
 
 #[gpui_kit::test]
-fn batch_find_replace_expands_captures_and_lays_out_rules_and_preview(cx: &mut TestAppContext) {
-    let Boot { state, .. } = boot_properties_plugin(cx);
-    let dir = tempfile::tempdir().unwrap();
-    let paths = ["first.wav", "second.wav"].map(|name| {
-        let path = dir.path().join(name);
-        write_wav(&path);
-        path.display().to_string()
-    });
-    import(cx, &state, paths.into());
-    let ids = track_ids(cx, &state);
-    assert_eq!(ids.len(), 2);
-    for (&id, title) in ids.iter().zip(["café [a", "kS Kſ"]) {
-        apply_track_fields(
-            cx,
-            &state,
-            id,
-            BTreeMap::from([(
-                "TITLE".into(),
-                FieldAction::Set {
-                    values: vec![title.into()],
-                },
-            )]),
-        );
-    }
-    cx.update(|cx| {
-        state.update(cx, |state, cx| {
-            state.select_tracks(ids.clone(), cx);
-            run_tool_command(
-                state,
-                PROPERTIES_PLUGIN,
-                "edit",
-                state.selected_track_ids().to_vec(),
-                cx,
-            );
-        })
-    });
-    let tab = tab_id_of(cx, &state, "multi");
-    let (window, pane) = open_pane::<BatchView>(cx, &state, &tab);
-    let editor = format!("multi-layout-editor-{tab}");
-    let preview = format!("multi-layout-preview-{tab}");
-    cx.update_window(window, |_, window, cx| {
-        window.click(format!("multi-sub-rules-{tab}"), cx);
-        pane.update(cx, |pane, cx| {
-            pane.add_rule(
-                RuleDraft::Find {
-                    fields: vec!["TITLE".into()],
-                    pattern: r"([[]\w|\b[\w]+)|([\W])".into(),
-                    replacement: "<$1>$2".into(),
-                    regex: true,
-                    case_sensitive: false,
-                },
-                cx,
-            )
-        });
-        let editor = window.find(editor.clone()).bounds();
-        let preview = window.find(preview.clone()).bounds();
-        assert_eq!(editor.top(), preview.top());
-        assert!(editor.right() < preview.left());
-        assert!((editor.size.width - preview.size.width * 1.05).abs() <= px(1.));
-    })
-    .unwrap();
-    cx.simulate_window_resize(window, size(px(620.), px(1400.)));
-    render(cx, window);
-    cx.update_window(window, |_, window, _| {
-        let editor = window.find(editor).bounds();
-        let preview = window.find(preview).bounds();
-        assert_eq!(editor.left(), preview.left());
-        assert_eq!(editor.size.width, preview.size.width);
-        assert!(editor.bottom() < preview.top());
-    })
-    .unwrap();
-    let apply = format!("multi-apply-{tab}");
-    until(cx, |cx| {
-        cx.update_window(window, |_, window, cx| {
-            window.render_frame(cx);
-            window.find(apply.clone()).disabled() != Some(true)
-        })
-        .unwrap()
-    });
-    cx.update_window(window, |_, window, _| {
-        let table = window.find(format!("multi-preview-table-{tab}"));
-        assert_eq!(table.role(), Some(gpui_kit::Role::Table));
-        assert_eq!(table.label(), Some("Live diff preview"));
-    })
-    .unwrap();
-    cx.update_window(window, |_, window, cx| window.click(apply, cx))
-        .unwrap();
-    wait_for_element(cx, window, format!("multi-undo-{tab}"));
-    cx.update(|cx| {
-        let tracks = state.read(cx).app().repo().get_tracks(&ids).unwrap();
-        assert_eq!(
-            tracks
-                .iter()
-                .map(|track| track.row.title.as_deref())
-                .collect::<Vec<_>>(),
-            [Some("<caf><>é<> <[a>"), Some("<kS><> <>K<>ſ")],
-        );
-    });
-}
-
-#[gpui_kit::test]
 fn multi_properties_find_replace_digit_class_uses_ascii(cx: &mut TestAppContext) {
     let Boot { state, .. } = boot_properties_plugin(cx);
     let dir = tempfile::tempdir().unwrap();
@@ -3767,45 +3155,30 @@ fn multi_properties_find_replace_digit_class_uses_ascii(cx: &mut TestAppContext)
             )]),
         );
     }
-    cx.update(|cx| {
-        state.update(cx, |state, cx| {
-            state.select_tracks(ids.clone(), cx);
-            run_tool_command(
-                state,
-                PROPERTIES_PLUGIN,
-                "edit",
-                state.selected_track_ids().to_vec(),
-                cx,
-            );
-        })
+    let (app, handle, worklist_id) = cx.read(|cx| {
+        let state = state.read(cx);
+        (
+            state.app().clone(),
+            state.tokio_handle().clone(),
+            state.active_worklist_id().unwrap(),
+        )
     });
-    let tab = tab_id_of(cx, &state, "multi");
-    let (window, pane) = open_pane::<BatchView>(cx, &state, &tab);
-    cx.update(|cx| {
-        pane.update(cx, |pane, cx| {
-            pane.add_rule(
-                RuleDraft::Find {
-                    fields: vec!["TITLE".into()],
-                    pattern: r"[\d]+".into(),
-                    replacement: "#".into(),
-                    regex: true,
-                    case_sensitive: true,
-                },
-                cx,
-            )
-        })
-    });
-    let apply = format!("multi-apply-{tab}");
-    until(cx, |cx| {
-        cx.update_window(window, |_, window, cx| {
-            window.render_frame(cx);
-            window.find(apply.clone()).disabled() != Some(true)
-        })
-        .unwrap()
-    });
-    cx.update_window(window, |_, window, cx| window.click(apply, cx))
-        .unwrap();
-    wait_for_element(cx, window, format!("multi-undo-{tab}"));
+    handle
+        .block_on(app.batch_apply(&rv_core::BatchEditRequest {
+            worklist_id,
+            track_ids: ids.clone(),
+            fields: BTreeMap::new(),
+            cover: None,
+            summary: None,
+            rules: vec![rv_core::BatchRule::FindReplace {
+                fields: vec!["TITLE".into()],
+                pattern: r"[\d]+".into(),
+                replacement: "#".into(),
+                regex: true,
+                case_sensitive: true,
+            }],
+        }))
+        .expect("batch apply ascii digit class");
     cx.update(|cx| {
         let details = state.read(cx).app().repo().get_tracks(&ids).unwrap();
         assert_eq!(
@@ -3818,55 +3191,8 @@ fn multi_properties_find_replace_digit_class_uses_ascii(cx: &mut TestAppContext)
     });
 }
 
-fn assert_checkbox_parts(window: &mut Window, id: String, rtl: bool) {
-    let checkbox = window.find(id.clone());
-    assert_eq!(checkbox.role(), Some(gpui_kit::Role::CheckBox));
-    let cb_bounds = checkbox.bounds();
-    let scale = window.scale_factor();
-    let scaled_cb = cb_bounds.scale(scale);
-    let tolerance = px(0.5).scale(scale);
-    let min_box = px(8.).scale(scale);
-    let max_box = px(24.).scale(scale);
-    let target_id = gpui_kit::ElementId::from(id.clone());
-    let indicator = window
-        .painted_quads()
-        .into_iter()
-        .find(|quad| {
-            let size = quad.bounds.size;
-            scaled_cb.contains(&quad.bounds.origin)
-                && quad.bounds.right() <= scaled_cb.right() + tolerance
-                && quad.bounds.bottom() <= scaled_cb.bottom() + tolerance
-                && size.width > min_box
-                && size.width < max_box
-                && size.width <= size.height + tolerance
-                && size.height <= size.width + tolerance
-        })
-        .map(|quad| quad.bounds)
-        .expect("visible checkbox indicator quad");
-    let label = gpui_kit::base::test_support::texts(window)
-        .into_iter()
-        .find(|text| text.path().contains(&target_id))
-        .expect("painted checkbox label")
-        .bounds()
-        .scale(scale);
-    assert!(
-        if rtl {
-            label.right() < indicator.left()
-        } else {
-            indicator.right() < label.left()
-        },
-        "rtl={rtl} {id}: {indicator:?} {label:?}"
-    );
-    let text = painted_under(window, &id);
-    assert_eq!(
-        text.matches('☑').count() + text.matches('☐').count(),
-        0,
-        "no unicode checkbox glyphs: {text}"
-    );
-}
-
 #[gpui_kit::test]
-fn arabic_properties_plugin_mirrors_actions_forms_checkboxes_and_previews(cx: &mut TestAppContext) {
+fn arabic_properties_plugin_mirrors_actions_forms_and_tabs(cx: &mut TestAppContext) {
     let Boot { state, .. } = boot_properties_plugin(cx);
     let dir = tempfile::tempdir().unwrap();
     let paths = ["first.wav", "second.wav"].map(|name| {
@@ -3915,6 +3241,7 @@ fn arabic_properties_plugin_mirrors_actions_forms_checkboxes_and_previews(cx: &m
     write_png(&cover);
     cx.update(|cx| {
         pane.update(cx, |pane, cx| {
+            assert!(pane.add_custom_tag("MOOD".into(), "Calm".into(), cx));
             pane.set_cover_text(cover.display().to_string(), cx);
             pane.use_cover_path(cx);
         })
@@ -3924,7 +3251,8 @@ fn arabic_properties_plugin_mirrors_actions_forms_checkboxes_and_previews(cx: &m
         cx.update_window(window, |_, window, cx| {
             state.update(cx, |state, cx| state.set_locale(locale, cx));
             window.render_frame(cx);
-            window.click(format!("track-sub-common-{tab}"), cx);
+            window.click(format!("properties-tab-metadata-{tab}"), cx);
+            window.render_frame(cx);
             assert_mirrored_order(
                 window,
                 rtl,
@@ -3938,50 +3266,27 @@ fn arabic_properties_plugin_mirrors_actions_forms_checkboxes_and_previews(cx: &m
                 window,
                 rtl,
                 &[
-                    format!("track-sub-common-{tab}"),
-                    format!("track-sub-all-tags-{tab}"),
-                    format!("track-sub-file-{tab}"),
+                    format!("properties-tab-metadata-{tab}"),
+                    format!("properties-tab-file-{tab}"),
+                    format!("properties-tab-cover-{tab}"),
                 ],
             );
             assert_mirrored_order(
                 window,
                 rtl,
                 &[
+                    format!("properties-table-col-name-{tab}"),
+                    format!("properties-table-col-value-{tab}"),
+                ],
+            );
+            assert_mirrored_order(
+                window,
+                rtl,
+                &[
+                    format!("properties-field-label-{tab}-TITLE"),
                     format!("track-field-{tab}-TITLE"),
-                    format!("track-field-{tab}-ARTIST"),
-                    format!("track-field-{tab}-ALBUM"),
                 ],
             );
-            assert_mirrored_order(
-                window,
-                rtl,
-                &[
-                    format!("track-field-{tab}-LYRICIST"),
-                    format!("track-field-{tab}-BPM"),
-                ],
-            );
-            assert_mirrored_order(
-                window,
-                rtl,
-                &[
-                    "DATE",
-                    "TRACKNUMBER",
-                    "TRACKTOTAL",
-                    "DISCNUMBER",
-                    "DISCTOTAL",
-                ]
-                .map(|key| format!("track-field-{tab}-{key}")),
-            );
-            let cover = window.find(format!("track-cover-drop-{tab}")).bounds();
-            let field = window.find(format!("track-field-{tab}-TITLE")).bounds();
-            assert!(if rtl {
-                field.right() < cover.left()
-            } else {
-                cover.right() < field.left()
-            });
-            let remove = window.find(format!("track-cover-remove-{tab}")).bounds();
-            assert!(remove.left() >= cover.left() && remove.right() <= cover.right());
-            window.click(format!("track-sub-all-tags-{tab}"), cx);
             assert_mirrored_order(
                 window,
                 rtl,
@@ -3991,15 +3296,8 @@ fn arabic_properties_plugin_mirrors_actions_forms_checkboxes_and_previews(cx: &m
                     format!("track-add-tag-{tab}"),
                 ],
             );
-            assert_mirrored_order(
-                window,
-                rtl,
-                &[
-                    format!("track-raw-{tab}-TITLE"),
-                    format!("track-raw-delete-{tab}-TITLE"),
-                ],
-            );
-            window.click(format!("track-sub-file-{tab}"), cx);
+            window.click(format!("properties-tab-file-{tab}"), cx);
+            window.render_frame(cx);
             assert_mirrored_order(
                 window,
                 rtl,
@@ -4012,9 +3310,26 @@ fn arabic_properties_plugin_mirrors_actions_forms_checkboxes_and_previews(cx: &m
                 window,
                 rtl,
                 &[
-                    format!("track-spec-container-{tab}"),
-                    format!("track-spec-codec-{tab}"),
-                    format!("track-spec-duration-{tab}"),
+                    format!("properties-file-specs-col-k-{tab}"),
+                    format!("properties-file-specs-col-v-{tab}"),
+                ],
+            );
+            let container_b = window.find(format!("track-spec-container-{tab}")).bounds();
+            let codec_b = window.find(format!("track-spec-codec-{tab}")).bounds();
+            let sr_b = window.find(format!("track-spec-sample-rate-{tab}")).bounds();
+            assert!(
+                container_b.top() < codec_b.top() && codec_b.top() < sr_b.top(),
+                "file specs KeyValueTable rows must stack vertically: {container_b:?} {codec_b:?} {sr_b:?}"
+            );
+            window.click(format!("properties-tab-cover-{tab}"), cx);
+            window.render_frame(cx);
+            assert_mirrored_order(
+                window,
+                rtl,
+                &[
+                    format!("properties-cover-replace-{tab}"),
+                    format!("properties-cover-clear-{tab}"),
+                    format!("properties-cover-keep-{tab}"),
                 ],
             );
         })
@@ -4036,107 +3351,39 @@ fn arabic_properties_plugin_mirrors_actions_forms_checkboxes_and_previews(cx: &m
     let tab = tab_id_of(cx, &state, "multi");
     let (window, pane) = open_pane::<BatchView>(cx, &state, &tab);
     cx.simulate_window_resize(window, size(px(1280.), px(2200.)));
-    wait_for_element(cx, window, format!("batch-field-{tab}-TITLE"));
+    wait_for_element(cx, window, format!("track-field-{tab}-TITLE"));
     cx.update(|cx| {
         pane.update(cx, |pane, cx| {
-            pane.set_mode("TITLE", FieldMode::Set, cx);
             pane.set_field_text("TITLE", "Changed".into(), cx);
-            pane.add_rule(
-                RuleDraft::Auto {
-                    start: "1".into(),
-                    pad: "2".into(),
-                    write_total: true,
-                    reset_per_disc: false,
-                },
-                cx,
-            );
-            pane.add_rule(
-                RuleDraft::Find {
-                    fields: vec!["TITLE".into()],
-                    pattern: "Same".into(),
-                    replacement: "New".into(),
-                    regex: false,
-                    case_sensitive: false,
-                },
-                cx,
-            );
-            pane.add_rule(
-                RuleDraft::Extract {
-                    pattern: "%title%".into(),
-                },
-                cx,
-            );
         })
     });
-    wait_for_element(cx, window, format!("multi-diff-{tab}-{}", ids[0]));
     for locale in [Locale::EnUs, Locale::Ar] {
         let rtl = locale == Locale::Ar;
         cx.update_window(window, |_, window, cx| {
             state.update(cx, |state, cx| state.set_locale(locale, cx));
             window.render_frame(cx);
-            window.click(format!("multi-sub-common-{tab}"), cx);
             assert_mirrored_order(
                 window,
                 rtl,
-                &[format!("multi-reset-{tab}"), format!("multi-apply-{tab}")],
+                &[format!("track-reset-{tab}"), format!("track-save-{tab}")],
             );
             assert_mirrored_order(
                 window,
                 rtl,
                 &[
-                    format!("multi-sub-common-{tab}"),
-                    format!("multi-sub-cover-{tab}"),
-                    format!("multi-sub-rules-{tab}"),
+                    format!("properties-tab-metadata-{tab}"),
+                    format!("properties-tab-file-{tab}"),
+                    format!("properties-tab-cover-{tab}"),
                 ],
             );
             assert_mirrored_order(
                 window,
                 rtl,
                 &[
-                    format!("batch-mode-{tab}-TITLE"),
-                    format!("batch-field-{tab}-TITLE"),
-                ],
-            );
-            assert_mirrored_order(
-                window,
-                rtl,
-                &[
-                    format!("multi-layout-editor-{tab}"),
-                    format!("multi-layout-preview-{tab}"),
-                ],
-            );
-            assert_checkbox_parts(window, format!("multi-only-changed-{tab}"), rtl);
-            let table = format!("multi-preview-table-{tab}");
-            let a = window
-                .within(table.clone())
-                .within("headings")
-                .find(0_usize)
-                .bounds();
-            let b = window
-                .within(table)
-                .within("headings")
-                .find(1_usize)
-                .bounds();
-            assert_eq!(a.center().x > b.center().x, rtl);
-            let row = format!("multi-diff-{tab}-{}", ids[0]);
-            let a = window.within(row.clone()).find("track").bounds();
-            let b = window.within(row).find("diff").bounds();
-            assert_eq!(a.center().x > b.center().x, rtl);
-            window.click(format!("multi-sub-rules-{tab}"), cx);
-            for id in [
-                format!("multi-add-auto-{tab}"),
-                format!("multi-auto-total-{tab}-1"),
-                format!("multi-auto-disc-{tab}-1"),
-                "multi-find-2-TITLE".into(),
-            ] {
-                assert_checkbox_parts(window, id, rtl);
-            }
-            assert_mirrored_order(
-                window,
-                rtl,
-                &[
-                    format!("multi-token-{tab}-4-track"),
-                    format!("multi-token-{tab}-4-artist"),
+                    format!("properties-field-label-{tab}-TITLE"),
+                    format!("track-field-{tab}-TITLE"),
+                    format!("properties-field-keep-{tab}-TITLE"),
+                    format!("properties-inspect-field-{tab}-TITLE"),
                 ],
             );
         })
@@ -4166,9 +3413,15 @@ fn track_properties_renders_localized_labels_and_hides_save_bar_on_specs_tab(
         cx.update_window(window, |_, window, cx| {
             state.update(cx, |state, cx| state.set_locale(locale, cx));
             window.render_frame(cx);
-            for suffix in ["trackTotal", "discTotal", "composer", "lyricist", "bpm"] {
-                let key = format!("properties.single.field.{suffix}");
-                let label = state.read(cx).t(&key);
+            for key in [
+                "inspector.field.title",
+                "inspector.field.artist",
+                "inspector.field.album",
+                "properties.single.field.composer",
+                "properties.unified.field.conductor",
+                "properties.unified.field.comment",
+            ] {
+                let label = state.read(cx).t(key);
                 assert_ne!(label, key);
                 assert!(window.find_by_label(&label).visible());
                 assert!(
@@ -4183,34 +3436,20 @@ fn track_properties_renders_localized_labels_and_hides_save_bar_on_specs_tab(
     cx.update(|cx| state.update(cx, |state, cx| state.set_locale(Locale::EnUs, cx)));
     cx.update_window(window, |_, window, cx| {
         pane.update(cx, |pane, cx| {
-            pane.set_field("TITLE", "Common draft".into(), cx);
-            pane.set_field("COMMENT", "Literal; comment".into(), cx)
+            pane.set_field("ARTIST", "First; Second".into(), cx);
+            pane.set_field("COMMENT", "Literal; comment".into(), cx);
         });
-        window.click(format!("track-sub-all-tags-{tab}"), cx);
+        window.render_frame(cx);
         assert_eq!(
-            window.find(format!("track-raw-{tab}-TITLE")).value(),
-            Some("Common draft")
-        );
-        window.click(format!("track-raw-{tab}-TITLE"), cx);
-        window.press("secondary-a", cx);
-    })
-    .unwrap();
-    edit_text(cx, window, "First; Second");
-    cx.update_window(window, |_, window, cx| {
-        window.click(format!("track-sub-common-{tab}"), cx);
-        assert_eq!(
-            window.find(format!("track-field-{tab}-TITLE")).value(),
-            Some("First")
-        );
-        window.click(format!("track-sub-all-tags-{tab}"), cx);
-        assert_eq!(
-            window.find(format!("track-raw-{tab}-TITLE")).value(),
+            window.find(format!("track-field-{tab}-ARTIST")).value(),
             Some("First; Second")
         );
-        window.click(format!("track-sub-file-{tab}"), cx);
+        window.click(format!("properties-tab-file-{tab}"), cx);
+        window.render_frame(cx);
         assert!(window.try_find(format!("track-save-{tab}")).is_none());
         assert!(window.try_find(format!("track-reset-{tab}")).is_none());
-        window.click(format!("track-sub-common-{tab}"), cx);
+        window.click(format!("properties-tab-metadata-{tab}"), cx);
+        window.render_frame(cx);
         window.click(format!("track-save-{tab}"), cx);
     })
     .unwrap();
@@ -4223,162 +3462,9 @@ fn track_properties_renders_localized_labels_and_hides_save_bar_on_specs_tab(
             .app()
             .get_tracks(&TrackIdsParams { ids: vec![id] })
             .unwrap();
-        assert_eq!(tracks[0].tags["TITLE"], ["First", "Second"]);
+        assert_eq!(tracks[0].tags["ARTIST"], ["First", "Second"]);
         assert_eq!(tracks[0].tags["COMMENT"], ["Literal; comment"]);
     });
-}
-
-#[gpui_kit::test]
-fn cover_path_input_stays_hidden_until_requested_and_has_placeholder(cx: &mut TestAppContext) {
-    let Boot { state, .. } = boot_properties_plugin(cx);
-    let dir = tempfile::tempdir().unwrap();
-    let wav = dir.path().join("cover-prop.wav");
-    write_wav(&wav);
-    import(cx, &state, vec![wav.to_string_lossy().into_owned()]);
-    let id = track_ids(cx, &state)[0];
-    cx.update(|cx| {
-        state.update(cx, |state, cx| {
-            state.set_locale(Locale::ZhHans, cx);
-            state.set_theme(rv_core::ThemePreference::Light, cx);
-            run_tool_command(state, PROPERTIES_PLUGIN, "edit", vec![id], cx);
-        })
-    });
-    let tab = tab_id_of(cx, &state, "track");
-    let (window, _) = open_pane::<SingleView>(cx, &state, &tab);
-    wait_for_element(cx, window, format!("track-cover-replace-{tab}"));
-
-    cx.update_window(window, |_, window, cx| {
-        assert!(
-            window
-                .try_find(format!("track-cover-path-{tab}"))
-                .is_none(),
-            "inline cover-path input must not render as an unrequested blank pill below Replace cover"
-        );
-        assert!(
-            window.try_find(format!("track-cover-use-{tab}")).is_none(),
-            "Use-image button must remain hidden until path input is opened"
-        );
-        window.click(format!("track-cover-replace-{tab}"), cx);
-        window.render_frame(cx);
-        assert!(
-            window
-                .try_find(format!("track-cover-path-{tab}"))
-                .is_some(),
-            "clicking Replace cover in non-native mode should reveal the path input"
-        );
-        let placeholder = state.read(cx).t("inspector.cover.pathPlaceholder");
-        assert_eq!(
-            window
-                .find(format!("track-cover-path-{tab}"))
-                .placeholder(),
-            Some(placeholder.as_str()),
-            "revealed cover-path input must carry localized placeholder"
-        );
-    })
-    .unwrap();
-}
-
-/// A preview starts only once input changes pause for `PREVIEW_DEBOUNCE`, and a newer one
-/// aborts the request still running (whose rule evaluation the abort cancels).
-#[gpui_kit::test]
-fn batch_preview_waits_for_a_pause_and_the_newest_request_aborts_the_older(
-    cx: &mut TestAppContext,
-) {
-    let Boot { state, .. } = boot_properties_plugin(cx);
-    let dir = tempfile::tempdir().unwrap();
-    let paths = ["slow-1.wav", "slow-2.wav"].map(|name| {
-        let path = dir.path().join(name);
-        write_wav(&path);
-        path.to_string_lossy().into_owned()
-    });
-    import(cx, &state, paths.to_vec());
-    let ids = track_ids(cx, &state);
-    let tab = cx.update(|cx| state.update(cx, |state, cx| open_batch_tool_window(state, ids, cx)));
-    let (window, pane) = open_pane::<BatchView>(cx, &state, &tab);
-    let requests =
-        |cx: &mut TestAppContext| pane.update(cx, |pane, _| pane.preview_requests_for_test());
-    cx.update(|cx| pane.update(cx, |pane, _| pane.debounce_previews_for_test()));
-    let half = PREVIEW_DEBOUNCE / 2;
-    for text in ["a", "ab", "abc"] {
-        cx.update(|cx| {
-            pane.update(cx, |pane, cx| {
-                pane.set_field_text("COMMENT", text.into(), cx)
-            })
-        });
-        render(cx, window);
-        cx.executor().advance_clock(half);
-        cx.run_until_parked();
-    }
-    assert_eq!(requests(cx).0, 0, "typing keeps postponing the preview");
-    cx.executor().advance_clock(PREVIEW_DEBOUNCE);
-    cx.run_until_parked();
-    assert_eq!(requests(cx).0, 1, "one preview once input pauses");
-    wait_for_element(cx, window, format!("multi-preview-table-{tab}"));
-
-    // A catastrophic rule keeps the next request busy on the blocking pool.
-    cx.update(|cx| {
-        pane.update(cx, |pane, cx| {
-            pane.set_field_text("TITLE", format!("{}b", "a".repeat(26)), cx);
-            pane.add_rule(
-                RuleDraft::Find {
-                    fields: vec!["TITLE".into()],
-                    pattern: "^(a+)+$".into(),
-                    replacement: "x".into(),
-                    regex: true,
-                    case_sensitive: true,
-                },
-                cx,
-            );
-        })
-    });
-    render(cx, window);
-    cx.executor().advance_clock(PREVIEW_DEBOUNCE);
-    cx.run_until_parked();
-    let (started, slow) = requests(cx);
-    assert_eq!(started, 2);
-    let slow = slow.expect("the slow preview is still running");
-    assert!(!slow.is_finished());
-
-    cx.update(|cx| {
-        pane.update(cx, |pane, cx| {
-            pane.set_field_text("COMMENT", "abcd".into(), cx)
-        })
-    });
-    render(cx, window);
-    assert!(
-        !slow.is_finished(),
-        "kept until a newer request replaces it"
-    );
-    cx.executor().advance_clock(PREVIEW_DEBOUNCE);
-    cx.run_until_parked();
-    assert_eq!(requests(cx).0, 3);
-    // The abort is processed by the Tokio runtime, outside the GPUI test clock.
-    let deadline = std::time::Instant::now() + UI_WAIT;
-    while !slow.is_finished() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the older request was not aborted"
-        );
-        std::thread::yield_now();
-    }
-
-    // Leaving nothing to preview aborts the request still running.
-    let current = requests(cx).1.expect("newest request");
-    cx.update(|cx| {
-        pane.update(cx, |pane, cx| {
-            pane.set_mode("TITLE", FieldMode::Keep, cx);
-            pane.set_mode("COMMENT", FieldMode::Keep, cx);
-            pane.disable_rules_for_test(cx);
-        })
-    });
-    render(cx, window);
-    while !current.is_finished() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the last request was not aborted"
-        );
-        std::thread::yield_now();
-    }
 }
 
 fn properties_tabs(boot: &Boot, cx: &mut TestAppContext) -> Vec<TabRecord> {
@@ -4471,14 +3557,19 @@ fn row_menu_has_properties_and_edit_properties(cx: &mut TestAppContext) {
             let cover_view = menu.find("ctx-plugin-cover-viewer.track-view");
             let view = menu.find("ctx-plugin-properties-view");
             let edit = menu.find("ctx-plugin-properties-edit");
-            let transcode = menu.find("ctx-plugin-transcode.dispatch-add");
+            assert!(menu.try_find("ctx-plugin-transcode.dispatch-add").is_none());
+            let transcode = menu
+                .elements()
+                .into_iter()
+                .find(|el| el.label().is_some_and(|l| l.contains("Transcode")))
+                .expect("Transcode cascading submenu item");
             assert_ne!(view.disabled(), Some(true));
             assert_ne!(edit.disabled(), Some(true));
             assert_eq!(view.label(), Some("Properties"));
             assert_eq!(edit.label(), Some("Edit Properties…"));
+            assert!(transcode.bounds().top() < cover_view.bounds().top());
             assert!(cover_view.bounds().top() < view.bounds().top());
             assert!(view.bounds().top() < edit.bounds().top());
-            assert!(edit.bounds().top() < transcode.bounds().top());
             window.press("escape", cx);
             window.render_frame(cx);
         }
@@ -4540,7 +3631,11 @@ fn single_properties_view_opens_cover_lightbox(cx: &mut TestAppContext) {
     let tab = active_properties_tab(&boot, cx);
     assert_eq!(tab.state["mode"], "view");
     let (tool_win, _) = open_pane::<SingleView>(cx, &boot.state, &tab.id);
-    let cover = format!("cover-{track_id}-96");
+    let cover_tab = format!("properties-tab-cover-{}", tab.id);
+    wait_for_element(cx, tool_win, cover_tab.clone());
+    cx.update_window(tool_win, |_, window, cx| window.click(cover_tab, cx))
+        .unwrap();
+    let cover = format!("cover-{track_id}-240");
     wait_for_element(cx, tool_win, cover.clone());
     cx.update_window(tool_win, |_, window, cx| {
         assert!(
@@ -4575,11 +3670,7 @@ fn single_properties_view_all_tags_renders_plain_text(cx: &mut TestAppContext) {
     let tab = active_properties_tab(&boot, cx);
     assert_eq!(tab.state["mode"], "view");
     let (tool_win, _) = open_pane::<SingleView>(cx, &boot.state, &tab.id);
-    let all_tags = format!("track-sub-all-tags-{}", tab.id);
-    wait_for_element(cx, tool_win, all_tags.clone());
-    cx.update_window(tool_win, |_, window, cx| window.click(all_tags, cx))
-        .unwrap();
-    let value = format!("track-raw-value-{}-MOOD", tab.id);
+    let value = format!("track-value-{}-MOOD", tab.id);
     wait_for_element(cx, tool_win, value.clone());
     cx.update_window(tool_win, |_, window, _| {
         let pane = window.within(format!("track-properties-pane-{}", tab.id));
@@ -4710,15 +3801,14 @@ fn batch_save_over_dirty_single_editor_keeps_draft(cx: &mut TestAppContext) {
     open_from_row_menu(&boot, cx, &ids, "ctx-plugin-properties-edit");
     let batch = properties_tab_for_ids(&boot, cx, &ids).id;
     let (batch_win, _) = open_pane::<BatchView>(cx, &boot.state, &batch);
-    wait_for_element(cx, batch_win, format!("batch-field-{batch}-ARTIST"));
+    wait_for_element(cx, batch_win, format!("track-field-{batch}-ARTIST"));
     cx.update_window(batch_win, |_, window, cx| {
-        window.click(format!("batch-mode-{batch}-ARTIST"), cx);
-        window.click(format!("batch-mode-{batch}-ARTIST-set"), cx);
-        window.click(format!("batch-field-{batch}-ARTIST"), cx);
+        window.click(format!("track-field-{batch}-ARTIST"), cx);
+        window.press("secondary-a", cx);
     })
     .unwrap();
     edit_text(cx, batch_win, "Batch Artist");
-    let apply = format!("multi-apply-{batch}");
+    let apply = format!("track-save-{batch}");
     until(cx, |cx| {
         cx.update_window(batch_win, |_, window, _| {
             window.find(apply.clone()).disabled() != Some(true)
@@ -4767,34 +3857,47 @@ fn batch_form_layout_holds_in_rtl_and_narrow_pane(cx: &mut TestAppContext) {
     open_from_row_menu(&boot, cx, &ids[..2], "ctx-plugin-properties-edit");
     let tab = active_properties_tab(&boot, cx).id;
     let (tool_win, _) = open_pane::<BatchView>(cx, &boot.state, &tab);
-    let editor = format!("multi-layout-editor-{tab}");
-    let preview = format!("multi-layout-preview-{tab}");
-    let field = format!("batch-field-{tab}-TITLE");
+    let pane = format!("track-properties-pane-{tab}");
+    let field = format!("track-field-{tab}-TITLE");
     cx.update(|cx| {
         boot.state
             .update(cx, |state, cx| state.set_locale(Locale::Ar, cx))
     });
     wait_for_element(cx, tool_win, field.clone());
     cx.update_window(tool_win, |_, window, _| {
-        assert!(
-            window.find(preview.clone()).bounds().right()
-                <= window.find(editor.clone()).bounds().left()
+        assert_mirrored_order(
+            window,
+            true,
+            &[
+                format!("properties-table-col-name-{tab}"),
+                format!("properties-table-col-value-{tab}"),
+            ],
         );
+        assert_mirrored_order(
+            window,
+            true,
+            &[
+                format!("properties-field-label-{tab}-TITLE"),
+                format!("track-field-{tab}-TITLE"),
+            ],
+        );
+        let title = window.find(format!("track-field-{tab}-TITLE")).bounds();
+        let artist = window.find(format!("track-field-{tab}-ARTIST")).bounds();
+        let album = window.find(format!("track-field-{tab}-ALBUM")).bounds();
+        assert!(artist.top() > title.top() && album.top() > artist.top());
     })
     .unwrap();
     cx.simulate_window_resize(tool_win, size(px(340.), px(900.)));
     wait_for_element(cx, tool_win, field.clone());
     cx.update_window(tool_win, |_, window, _| {
-        assert_no_unexpected_text_overlap(window, Some(&editor));
+        assert_no_unexpected_text_overlap(window, Some(&pane));
         assert_within_viewport(window, &[&field]);
-        let editor = window.find(editor).bounds();
-        let preview = window.find(preview).bounds();
+        let pane_bounds = window.find(pane).bounds();
         let input = window.find(field).bounds();
-        assert!(preview.top() >= editor.bottom());
         assert!(
             input.size.width > px(0.)
-                && input.left() >= editor.left()
-                && input.right() <= editor.right()
+                && input.left() >= pane_bounds.left()
+                && input.right() <= pane_bounds.right()
         );
     })
     .unwrap();
@@ -4852,8 +3955,8 @@ fn batch_properties_view_shows_text_and_cover_and_keeps_a_pending_edit(cx: &mut 
     let tab = active_properties_tab(&boot, cx);
     assert_eq!(tab.state["mode"], "view");
     let (tool_win, pane_entity) = open_pane::<BatchView>(cx, &boot.state, &tab.id);
-    let pane = format!("multi-properties-pane-{}", tab.id);
-    let artist = format!("batch-value-{}-ARTIST", tab.id);
+    let pane = format!("track-properties-pane-{}", tab.id);
+    let artist = format!("track-value-{}-ARTIST", tab.id);
     until(cx, |cx| {
         cx.update_window(tool_win, |_, window, _| {
             painted_under(window, &artist) == "Artist"
@@ -4863,25 +3966,25 @@ fn batch_properties_view_shows_text_and_cover_and_keeps_a_pending_edit(cx: &mut 
     cx.update_window(tool_win, |_, window, cx| {
         let scope = window.within(pane);
         assert!(scope.find_all_by_role(Role::TextInput).is_empty());
-        assert!(
-            scope
-                .try_find(format!("multi-sub-rules-{}", tab.id))
-                .is_none()
-        );
-        assert!(scope.try_find(format!("multi-apply-{}", tab.id)).is_none());
-        window.click(format!("multi-sub-cover-{}", tab.id), cx);
+        assert!(scope.try_find(format!("track-save-{}", tab.id)).is_none());
+        window.click(format!("properties-tab-cover-{}", tab.id), cx);
+        window.render_frame(cx);
         assert!(
             window
-                .try_find(format!("multi-cover-clear-{}", tab.id))
+                .try_find(format!("properties-cover-clear-{}", tab.id))
                 .is_none()
         );
-        window.click(format!("cover-{}-44", ids[0]), cx);
+        assert!(
+            window
+                .try_find(format!("properties-cover-replace-{}", tab.id))
+                .is_none()
+        );
+        assert!(
+            painted_under(window, &format!("track-cover-pending-{}", tab.id))
+                .contains(&boot.state.read(cx).t("properties.batch.cover.mixed"))
+        );
     })
     .unwrap();
-    cx.update(|cx| {
-        assert!(boot.state.read(cx).image_viewer().open);
-        boot.state.update(cx, WorkbenchState::close_image_viewer);
-    });
 
     open_properties_command(&boot, cx, &[ids[1], ids[0]], "edit");
     let edit = properties_tab_for_ids(&boot, cx, &ids);
@@ -5418,101 +4521,6 @@ fn failed_save_after_peer_discard_leaves_no_unguarded_properties_edit(cx: &mut T
 }
 
 #[gpui_kit::test]
-fn batch_preview_table_virtualizes_large_selection_and_preserves_filter_and_rtl(
-    cx: &mut TestAppContext,
-) {
-    let boot = boot_properties_plugin(cx);
-    let ids = seed_tracks(&boot.state, cx);
-    open_properties_command(&boot, cx, &ids[..2], "edit");
-    let tab = active_properties_tab(&boot, cx).id;
-    let (pane_window, pane) = open_pane::<BatchView>(cx, &boot.state, &tab);
-    render(cx, pane_window);
-
-    // Build a 1,000-row batch preview (500 changed + 500 unchanged) to prove virtualization.
-    let items = (1..=1_000_i64)
-        .map(|index| rv_core::EditBatchDiffItem {
-            track_id: index,
-            path: format!("/music/track-{index:04}.flac"),
-            diffs: if index % 2 == 1 {
-                vec![rv_core::FieldDiff {
-                    key: "ARTIST".into(),
-                    before: vec!["Old".into()],
-                    after: vec!["New".into()],
-                }]
-            } else {
-                Vec::new()
-            },
-            cover_changed: false,
-            title: None,
-        })
-        .collect();
-    let preview = rv_core::BatchEditPreview {
-        items,
-        warnings: Vec::new(),
-    };
-
-    cx.update(|cx| {
-        pane.update(cx, |pane, cx| pane.seed_preview_for_test(preview, cx));
-    });
-    render(cx, pane_window);
-
-    let table_id = format!("multi-preview-table-{tab}");
-    let row_count_changed = cx
-        .update_window(pane_window, |_, window, cx| {
-            window.render_frame(cx);
-            assert!(window.find(table_id.clone()).visible());
-            window
-                .within(table_id.clone())
-                .find_all_by_role(Role::Row)
-                .len()
-        })
-        .expect("batch preview table");
-    assert!(
-        row_count_changed > 1 && row_count_changed < 40,
-        "virtualized 500-row filtered preview must mount only visible rows, got {row_count_changed}"
-    );
-
-    // Unchecking "Only changed" shows all 1,000 rows while remaining strictly virtualized.
-    cx.update_window(pane_window, |_, window, cx| {
-        window.click(format!("multi-only-changed-{tab}"), cx);
-        window.render_frame(cx);
-    })
-    .expect("toggle only changed");
-    let row_count_all = cx
-        .update_window(pane_window, |_, window, cx| {
-            window.render_frame(cx);
-            assert!(window.find(format!("multi-diff-{tab}-2")).visible());
-            window
-                .within(table_id.clone())
-                .find_all_by_role(Role::Row)
-                .len()
-        })
-        .expect("batch preview table");
-    assert!(
-        row_count_all > 1 && row_count_all < 40,
-        "virtualized 1,000-row preview must mount only visible rows, got {row_count_all}"
-    );
-
-    // RTL preserves mirrored column order in both sticky headings and virtualized rows.
-    cx.update(|cx| {
-        boot.state
-            .update(cx, |state, cx| state.set_locale(Locale::Ar, cx));
-    });
-    cx.update_window(pane_window, |_, window, cx| {
-        window.render_frame(cx);
-        let first_row = format!("multi-diff-{tab}-1");
-        let track_cell = window.within(first_row.clone()).find("track").bounds();
-        let diff_cell = window.within(first_row).find("diff").bounds();
-        assert!(
-            track_cell.left() > diff_cell.left(),
-            "RTL preview row places track column to the right of diff column"
-        );
-        assert_within_viewport(window, &[table_id.as_str()]);
-    })
-    .expect("rtl preview audit");
-}
-
-#[gpui_kit::test]
 fn single_properties_uncached_track_title_backfills_asynchronously(cx: &mut TestAppContext) {
     let boot = boot_properties_plugin(cx);
     let track_id = cx.read(|cx| {
@@ -5691,11 +4699,11 @@ fn properties_single_or_multi_dedups_permuted_tracks_and_keeps_dirty_batch_draft
     assert_eq!(batch_tab.run_id, format!("tracks:{a},{b}"));
     assert_eq!(properties_tabs(&boot, cx).len(), 2);
     let (batch_win, batch_pane) = open_pane::<BatchView>(cx, &boot.state, &batch_tab.id);
-    let batch_field = format!("batch-field-{}-TITLE", batch_tab.id);
+    let batch_field = format!("track-field-{}-TITLE", batch_tab.id);
     wait_for_element(
         cx,
         batch_win,
-        format!("multi-properties-pane-{}", batch_tab.id),
+        format!("track-properties-pane-{}", batch_tab.id),
     );
 
     // Reopening with [a, b] in Edit mode focuses and reuses the exact same "tracks:a,b" ToolWindow.

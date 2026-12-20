@@ -5,10 +5,13 @@
 use assert_no_alloc::{assert_no_alloc, reset_violation_count, violation_count};
 
 use super::super::feed::RING_SECONDS;
-use super::super::render::{DspStage, PlaybackControl, RingReader, Voice};
+use super::super::render::{
+    DspStage, PlaybackControl, RingReader, Voice, VoiceHandoff, VoiceSubmission, rt_output,
+};
 use super::*;
-use crate::dsp::{DEFAULT_SMOOTH_FRAMES, DspError, EqPlan, MAX_EQ_BANDS};
-use std::sync::atomic::AtomicU32;
+use rv_dsp::{DEFAULT_SMOOTH_FRAMES, DitherMode, DspError, EqPlan, MAX_EQ_BANDS};
+use std::num::{NonZeroU16, NonZeroU32};
+use std::sync::atomic::{AtomicBool, AtomicU64};
 
 /// 10 ms of 48 kHz stereo, one device period.
 const PERIOD_FRAMES: usize = 480;
@@ -51,7 +54,7 @@ fn render_never_allocates_or_frees_through_playback_seek_eq_switch_and_underrun(
     engine.backend.as_mut().unwrap().device_format = Some(stereo_48k());
     let mut source = source_for(&wav, 1, 2.0);
     source.replay_gain_db = Some(-3.0);
-    assert!(engine.start_playback(&source, PlaybackStart::LoadAt(0.0), true, false));
+    assert!(engine.start_playback(&source, PlaybackStart::LoadAt(0.0), true));
     let mut period = vec![0.0f32; PERIOD_FRAMES * 2];
     let mut check = |device: &mut TestDevice, what: &str| {
         // Feeding (decoding, locks, EQ compilation) happens off the callback.
@@ -79,7 +82,7 @@ fn render_never_allocates_or_frees_through_playback_seek_eq_switch_and_underrun(
     check(&mut device, "resumed");
 
     // A new track: the callback adopts the new voice and hands the old one back.
-    assert!(engine.start_playback(&source, PlaybackStart::LoadAt(0.5), true, false));
+    assert!(engine.start_playback(&source, PlaybackStart::LoadAt(0.5), true));
     check(&mut device, "switching voices");
 
     // Starved: the ring runs dry and the callback outputs silence.
@@ -124,12 +127,7 @@ fn active_audio_tap_performs_zero_allocations_in_rt_render() {
     let _lease = tap.subscribe();
     let (mut engine, mut device) = manual_engine(&player);
     engine.backend.as_mut().unwrap().device_format = Some(stereo_48k());
-    assert!(engine.start_playback(
-        &source_for(&wav, 1, 2.0),
-        PlaybackStart::LoadAt(0.0),
-        true,
-        false
-    ));
+    assert!(engine.start_playback(&source_for(&wav, 1, 2.0), PlaybackStart::LoadAt(0.0), true));
     let mut period = vec![0.0f32; PERIOD_FRAMES * 2];
     let mut render = |device: &mut TestDevice, what: &str| {
         device.feeds.pump();
@@ -208,12 +206,7 @@ fn render_takes_no_lock_that_another_thread_holds() {
     let player = headless_player();
     player.set_eq_bands(bands(4.0, 2)).unwrap();
     let (mut engine, device) = manual_engine(&player);
-    assert!(engine.start_playback(
-        &source_for(&wav, 1, 2.0),
-        PlaybackStart::LoadAt(0.0),
-        true,
-        false
-    ));
+    assert!(engine.start_playback(&source_for(&wav, 1, 2.0), PlaybackStart::LoadAt(0.0), true));
     device.feeds.pump();
     player.set_eq_bands(bands(-2.0, 3)).unwrap();
     device.feeds.pump();
@@ -269,12 +262,7 @@ fn underrun_outputs_silence_counts_once_per_period_and_recovers() {
     let wav = two_level_wav(dir.path());
     let player = headless_player();
     let (mut engine, mut device) = manual_engine(&player);
-    assert!(engine.start_playback(
-        &source_for(&wav, 1, 2.0),
-        PlaybackStart::LoadAt(0.0),
-        true,
-        false
-    ));
+    assert!(engine.start_playback(&source_for(&wav, 1, 2.0), PlaybackStart::LoadAt(0.0), true));
     let control = control_of(&engine);
     device.feeding = false;
     let mut period = vec![0.0f32; PERIOD_FRAMES * 2];
@@ -317,12 +305,7 @@ fn seek_discards_every_sample_queued_for_the_old_position() {
     let wav = two_level_wav(dir.path());
     let player = headless_player();
     let (mut engine, mut device) = manual_engine(&player);
-    assert!(engine.start_playback(
-        &source_for(&wav, 1, 2.0),
-        PlaybackStart::LoadAt(0.0),
-        true,
-        false
-    ));
+    assert!(engine.start_playback(&source_for(&wav, 1, 2.0), PlaybackStart::LoadAt(0.0), true));
     let mut period = vec![0.0f32; PERIOD_FRAMES * 2];
     device.render(&mut period);
     assert_eq!(&period[..2], [0.5, -0.25]);
@@ -396,12 +379,7 @@ fn voice_render_smooths_live_gain_snaps_when_muted_or_paused_and_sanitizes_bits(
     player.set_muted(true);
     let (mut engine, mut device) = manual_engine(&player);
     engine.backend.as_mut().unwrap().device_format = Some(stereo_48k());
-    assert!(engine.start_playback(
-        &source_for(&wav, 1, 2.0),
-        PlaybackStart::LoadAt(0.0),
-        true,
-        false
-    ));
+    assert!(engine.start_playback(&source_for(&wav, 1, 2.0), PlaybackStart::LoadAt(0.0), true));
     let mut period = vec![0.0f32; PERIOD_FRAMES * 2];
     device.render(&mut period);
     assert!(
@@ -449,11 +427,11 @@ fn voice_render_smooths_live_gain_snaps_when_muted_or_paused_and_sanitizes_bits(
     );
 
     // Subnormal and NaN gain bits are safely sanitized (subnormal -> 0.0, NaN -> 1.0).
-    let channels = rodio::ChannelCount::new(12).unwrap();
-    let sample_rate = rodio::SampleRate::new(48_000).unwrap();
+    let channels = NonZeroU16::new(12).unwrap();
+    let sample_rate = NonZeroU32::new(48_000).unwrap();
     let (mut pcm_tx, pcm_rx) = rtrb::RingBuffer::new(4096 * 12);
     for _ in 0..(2048 * 12) {
-        pcm_tx.push(0.5).unwrap();
+        pcm_tx.push(0.5_f64).unwrap();
     }
     let control = Arc::new(PlaybackControl::new(false, false, 0, channels, sample_rate));
     let dsp = DspStage::new(
@@ -463,7 +441,7 @@ fn voice_render_smooths_live_gain_snaps_when_muted_or_paused_and_sanitizes_bits(
         Arc::new(AtomicU64::new(0)),
         12,
     );
-    let gain_bits = Arc::new(AtomicU32::new(1.0e-35_f32.to_bits()));
+    let gain_bits = Arc::new(AtomicU64::new(1.0e-315_f64.to_bits()));
     let (mut voice, _rings) = Voice::new(
         control,
         RingReader::new(pcm_rx),
@@ -471,25 +449,26 @@ fn voice_render_smooths_live_gain_snaps_when_muted_or_paused_and_sanitizes_bits(
         Arc::clone(&gain_bits),
         Arc::new(AtomicU64::new(0)),
         1,
+        Arc::new(AtomicBool::new(false)),
     );
-    let mut out_12ch = vec![1.0f32; 256 * 12];
+    let mut out_12ch = vec![1.0_f64; 256 * 12];
     voice.render(&mut out_12ch, None);
     assert!(out_12ch.iter().all(|&sample| sample == 0.0));
 
-    gain_bits.store(f32::NAN.to_bits(), Ordering::Relaxed);
+    gain_bits.store(f64::NAN.to_bits(), Ordering::Relaxed);
     voice.render(&mut out_12ch, None);
     assert!(out_12ch.iter().all(|sample| sample.is_finite()));
-    assert!((out_12ch[255 * 12] - 0.5).abs() < 1.0e-5);
+    assert!((out_12ch[255 * 12] - 0.5).abs() < 1.0e-12);
 }
 
 #[cfg(debug_assertions)]
 #[test]
 fn voice_render_gain_smoothing_allocates_zero_for_stereo_and_12_channels() {
-    let channels = rodio::ChannelCount::new(12).unwrap();
-    let sample_rate = rodio::SampleRate::new(48_000).unwrap();
+    let channels = NonZeroU16::new(12).unwrap();
+    let sample_rate = NonZeroU32::new(48_000).unwrap();
     let (mut pcm_tx, pcm_rx) = rtrb::RingBuffer::new(4096 * 12);
     for _ in 0..(2048 * 12) {
-        pcm_tx.push(0.5).unwrap();
+        pcm_tx.push(0.5_f64).unwrap();
     }
     let control = Arc::new(PlaybackControl::new(false, false, 0, channels, sample_rate));
     let dsp = DspStage::new(
@@ -499,7 +478,7 @@ fn voice_render_gain_smoothing_allocates_zero_for_stereo_and_12_channels() {
         Arc::new(AtomicU64::new(0)),
         12,
     );
-    let gain_bits = Arc::new(AtomicU32::new(1.0_f32.to_bits()));
+    let gain_bits = Arc::new(AtomicU64::new(1.0_f64.to_bits()));
     let (mut voice, _rings) = Voice::new(
         control,
         RingReader::new(pcm_rx),
@@ -507,17 +486,398 @@ fn voice_render_gain_smoothing_allocates_zero_for_stereo_and_12_channels() {
         Arc::clone(&gain_bits),
         Arc::new(AtomicU64::new(0)),
         1,
+        Arc::new(AtomicBool::new(false)),
     );
-    let mut out = vec![0.0f32; 256 * 12];
+    let mut out = vec![0.0_f64; 256 * 12];
     reset_violation_count();
     assert_no_alloc(|| {
         voice.render(&mut out, None);
-        gain_bits.store(0.25_f32.to_bits(), Ordering::Relaxed);
+        gain_bits.store(0.25_f64.to_bits(), Ordering::Relaxed);
         voice.render(&mut out, None);
-        gain_bits.store(0.0_f32.to_bits(), Ordering::Relaxed);
+        gain_bits.store(0.0_f64.to_bits(), Ordering::Relaxed);
         voice.render(&mut out, None);
     });
     assert_eq!(violation_count(), 0, "12-channel smoothed render allocated");
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn gapless_splice_across_non_tile_boundary_is_zero_alloc_and_sample_exact() {
+    use std::sync::atomic::AtomicU8;
+
+    let (channels, sample_rate) = stereo_48k();
+    let dither_mode = Arc::new(AtomicU8::new(DitherMode::Off as u8));
+    let (mut ends, mut rt) = rt_output(None, Arc::clone(&dither_mode), 2, 48_000);
+
+    // Voice A has 183 stereo frames (366 samples) and drops its producer so `drained_at_end` fires
+    // mid-period inside a 512-frame callback buffer.
+    let (mut tx_a, rx_a) = rtrb::RingBuffer::new(512 * 2);
+    for frame in 0..183 {
+        let val = 0.2 + (frame as f64) * 1.0e-4;
+        tx_a.push(val).unwrap();
+        tx_a.push(-val).unwrap();
+    }
+    drop(tx_a);
+    let control_a = Arc::new(PlaybackControl::new(true, false, 0, channels, sample_rate));
+    let (voice_a, _rings_a) = Voice::new(
+        Arc::clone(&control_a),
+        RingReader::new(rx_a),
+        DspStage::new(
+            BiquadEqBank::new(48_000.0, 2, &[]).unwrap(),
+            None,
+            false,
+            Arc::new(AtomicU64::new(0)),
+            2,
+        ),
+        Arc::new(AtomicU64::new(1.0_f64.to_bits())),
+        Arc::new(AtomicU64::new(0)),
+        1,
+        Arc::new(AtomicBool::new(false)),
+    );
+
+    // Voice B has 500 stereo frames and is queued as `GaplessAfterCurrent`.
+    let (mut tx_b, rx_b) = rtrb::RingBuffer::new(1024 * 2);
+    for frame in 0..500 {
+        let val = -0.3 - (frame as f64) * 1.0e-4;
+        tx_b.push(val).unwrap();
+        tx_b.push(val * 0.5).unwrap();
+    }
+    drop(tx_b);
+    let control_b = Arc::new(PlaybackControl::new(true, false, 0, channels, sample_rate));
+    let (voice_b, _rings_b) = Voice::new(
+        Arc::clone(&control_b),
+        RingReader::new(rx_b),
+        DspStage::new(
+            BiquadEqBank::new(48_000.0, 2, &[]).unwrap(),
+            None,
+            false,
+            Arc::new(AtomicU64::new(0)),
+            2,
+        ),
+        Arc::new(AtomicU64::new(1.0_f64.to_bits())),
+        Arc::new(AtomicU64::new(0)),
+        2,
+        Arc::new(AtomicBool::new(false)),
+    );
+
+    ends.inbox
+        .push(VoiceSubmission {
+            voice: voice_a,
+            handoff: VoiceHandoff::Immediate,
+            gapless_epoch: 0,
+        })
+        .unwrap();
+    ends.inbox
+        .push(VoiceSubmission {
+            voice: voice_b,
+            handoff: VoiceHandoff::GaplessAfterCurrent,
+            gapless_epoch: 0,
+        })
+        .unwrap();
+
+    let mut out_f64 = vec![0.0_f64; 512 * 2];
+    reset_violation_count();
+    assert_no_alloc(|| {
+        rt.render_f64_with_delay(&mut out_f64, Duration::ZERO);
+    });
+    assert_eq!(violation_count(), 0, "gapless mid-period splice allocated");
+    assert!(control_a.ended());
+    assert!(!control_b.ended());
+    assert_eq!(control_b.frame_position.load(Ordering::Relaxed), 329);
+
+    for frame in 0..183 {
+        let expected = 0.2 + (frame as f64) * 1.0e-4;
+        assert!(
+            (out_f64[frame * 2] - expected).abs() < 1.0e-12
+                && (out_f64[frame * 2 + 1] + expected).abs() < 1.0e-12,
+            "voice A frame {frame} mismatch"
+        );
+    }
+    for b_frame in 0..(512 - 183) {
+        let idx = (183 + b_frame) * 2;
+        let expected = -0.3 - (b_frame as f64) * 1.0e-4;
+        assert!(
+            (out_f64[idx] - expected).abs() < 1.0e-12
+                && (out_f64[idx + 1] - expected * 0.5).abs() < 1.0e-12,
+            "voice B frame {b_frame} splice mismatch at output frame {}",
+            183 + b_frame
+        );
+    }
+
+    // Also verify TPDF & Shibata noise-shaping quantizers execute with zero allocations on `i16`
+    // and `cpal::I24` hardware outputs.
+    let (mut tx_c, rx_c) = rtrb::RingBuffer::new(2048 * 2);
+    for _ in 0..2048 {
+        tx_c.push(0.25_f64).unwrap();
+        tx_c.push(-0.25_f64).unwrap();
+    }
+    let (voice_c, _rings_c) = Voice::new(
+        Arc::new(PlaybackControl::new(true, false, 0, channels, sample_rate)),
+        RingReader::new(rx_c),
+        DspStage::new(
+            BiquadEqBank::new(48_000.0, 2, &[]).unwrap(),
+            None,
+            false,
+            Arc::new(AtomicU64::new(0)),
+            2,
+        ),
+        Arc::new(AtomicU64::new(1.0_f64.to_bits())),
+        Arc::new(AtomicU64::new(0)),
+        3,
+        Arc::new(AtomicBool::new(false)),
+    );
+    // Drain retired voices first so inbox/retired have plenty of room off the audio callback.
+    while ends.retired.pop().is_ok() {}
+    ends.inbox
+        .push(VoiceSubmission {
+            voice: voice_c,
+            handoff: VoiceHandoff::Immediate,
+            gapless_epoch: 0,
+        })
+        .unwrap();
+    let mut out_i16 = vec![0i16; 256 * 2];
+    let mut out_i24 = vec![cpal::I24::new(0).unwrap(); 256 * 2];
+    dither_mode.store(DitherMode::Tpdf as u8, Ordering::Relaxed);
+    reset_violation_count();
+    assert_no_alloc(|| {
+        rt.render_i16_with_delay(&mut out_i16, Duration::ZERO);
+    });
+    assert_eq!(violation_count(), 0, "TPDF i16 dither allocated");
+    dither_mode.store(DitherMode::Shibata as u8, Ordering::Relaxed);
+    reset_violation_count();
+    assert_no_alloc(|| {
+        rt.render_i24_with_delay(&mut out_i24, Duration::ZERO);
+    });
+    assert_eq!(violation_count(), 0, "Shibata I24 dither allocated");
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn stale_gapless_in_inbox_before_adopt_is_discarded_when_cleared_or_preempted() {
+    use super::super::output::OutputPort;
+    use std::sync::atomic::AtomicU8;
+
+    let (channels, sample_rate) = stereo_48k();
+    let dither_mode = Arc::new(AtomicU8::new(DitherMode::Off as u8));
+    let (ends, mut rt) = rt_output(None, dither_mode, 2, 48_000);
+    let mut port = OutputPort::new(ends);
+
+    let make_voice = |val: f64, frames: usize, id: u64| {
+        let (mut tx, rx) = rtrb::RingBuffer::new((frames + 64) * 2);
+        for _ in 0..frames {
+            tx.push(val).unwrap();
+            tx.push(val).unwrap();
+        }
+        drop(tx);
+        let control = Arc::new(PlaybackControl::new(true, false, 0, channels, sample_rate));
+        let (voice, _rings) = Voice::new(
+            Arc::clone(&control),
+            RingReader::new(rx),
+            DspStage::new(
+                BiquadEqBank::new(48_000.0, 2, &[]).unwrap(),
+                None,
+                false,
+                Arc::new(AtomicU64::new(0)),
+                2,
+            ),
+            Arc::new(AtomicU64::new(1.0_f64.to_bits())),
+            Arc::new(AtomicU64::new(0)),
+            id,
+            Arc::new(AtomicBool::new(false)),
+        );
+        (voice, control)
+    };
+
+    // Submit Voice A and play half of it so `Voice A` is live inside `rt.voice`.
+    let (voice_a, _ctrl_a) = make_voice(0.25, 100, 1);
+    port.submit(VoiceSubmission {
+        voice: voice_a,
+        handoff: VoiceHandoff::Immediate,
+        gapless_epoch: 0,
+    });
+    let mut half = vec![0.0_f64; 50 * 2];
+    rt.render_f64_with_delay(&mut half, Duration::ZERO);
+    assert!(half.iter().all(|s| (*s - 0.25).abs() < 1.0e-12));
+
+    // Submit Voice B (`GaplessAfterCurrent`) so it sits in `inbox` un-adopted, then call
+    // `clear_gapless()` BEFORE `rt.adopt()` ever runs.
+    let (voice_b, ctrl_b) = make_voice(0.75, 200, 2);
+    port.submit(VoiceSubmission {
+        voice: voice_b,
+        handoff: VoiceHandoff::GaplessAfterCurrent,
+        gapless_epoch: 0,
+    });
+    port.clear_gapless();
+
+    let mut rest = vec![0.0_f64; 150 * 2];
+    reset_violation_count();
+    assert_no_alloc(|| {
+        rt.render_f64_with_delay(&mut rest, Duration::ZERO);
+    });
+    assert_eq!(violation_count(), 0, "stale gapless discard allocated");
+    for s in &rest[..50 * 2] {
+        assert!((*s - 0.25).abs() < 1.0e-12, "remaining Voice A mismatch");
+    }
+    for s in &rest[50 * 2..] {
+        assert_eq!(*s, 0.0, "cancelled Voice B leaked out of inbox");
+    }
+    assert_eq!(ctrl_b.frame_position.load(Ordering::Relaxed), 0);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn mid_period_adopt_into_self_voice_and_dither_switch_are_zero_alloc_and_exact() {
+    use std::sync::atomic::AtomicU8;
+
+    let (channels, sample_rate) = stereo_48k();
+    let dither_mode = Arc::new(AtomicU8::new(DitherMode::Tpdf as u8));
+    let (mut ends, mut rt) = rt_output(None, Arc::clone(&dither_mode), 2, 48_000);
+
+    // Part 1: Voice A (bit_perfect = true, 183 zero frames -> Off dither = exact 0i16) splices
+    // mid-period into Voice B (bit_perfect = false, 500 zero frames -> TPDF dither = ±1i16).
+    let (mut tx_a, rx_a) = rtrb::RingBuffer::new(512 * 2);
+    for _ in 0..183 {
+        tx_a.push(0.0_f64).unwrap();
+        tx_a.push(0.0_f64).unwrap();
+    }
+    drop(tx_a);
+    let (voice_a, _ctrl_a) = Voice::new(
+        Arc::new(PlaybackControl::new(true, false, 0, channels, sample_rate)),
+        RingReader::new(rx_a),
+        DspStage::new(
+            BiquadEqBank::new(48_000.0, 2, &[]).unwrap(),
+            None,
+            false,
+            Arc::new(AtomicU64::new(0)),
+            2,
+        ),
+        Arc::new(AtomicU64::new(1.0_f64.to_bits())),
+        Arc::new(AtomicU64::new(0)),
+        1,
+        Arc::new(AtomicBool::new(true)),
+    );
+    let (mut tx_b, rx_b) = rtrb::RingBuffer::new(1024 * 2);
+    for _ in 0..500 {
+        tx_b.push(0.0_f64).unwrap();
+        tx_b.push(0.0_f64).unwrap();
+    }
+    drop(tx_b);
+    let (voice_b, _ctrl_b) = Voice::new(
+        Arc::new(PlaybackControl::new(true, false, 0, channels, sample_rate)),
+        RingReader::new(rx_b),
+        DspStage::new(
+            BiquadEqBank::new(48_000.0, 2, &[]).unwrap(),
+            None,
+            false,
+            Arc::new(AtomicU64::new(0)),
+            2,
+        ),
+        Arc::new(AtomicU64::new(1.0_f64.to_bits())),
+        Arc::new(AtomicU64::new(0)),
+        2,
+        Arc::new(AtomicBool::new(false)),
+    );
+    ends.inbox
+        .push(VoiceSubmission {
+            voice: voice_a,
+            handoff: VoiceHandoff::Immediate,
+            gapless_epoch: 0,
+        })
+        .unwrap();
+    ends.inbox
+        .push(VoiceSubmission {
+            voice: voice_b,
+            handoff: VoiceHandoff::GaplessAfterCurrent,
+            gapless_epoch: 0,
+        })
+        .unwrap();
+
+    let mut out_i16 = vec![0i16; 512 * 2];
+    reset_violation_count();
+    assert_no_alloc(|| {
+        rt.render_i16_with_delay(&mut out_i16, Duration::ZERO);
+    });
+    assert_eq!(violation_count(), 0, "mid-period i16 splice allocated");
+    assert!(
+        out_i16[..183 * 2].iter().all(|&s| s == 0),
+        "bit-perfect Voice A segment must not be dithered"
+    );
+    assert!(
+        out_i16[183 * 2..].iter().any(|&s| s != 0),
+        "non-bit-perfect Voice B segment must activate TPDF dither right after splice"
+    );
+
+    // Part 2: When `pending_gapless` is empty and `adopt()` lands a newly arrived `Voice C`
+    // directly into `self.voice` because `self.voice` just hit `ended()`,
+    // `promote_or_adopt_after_end()` still adopts `Voice C` cleanly without injecting silence.
+    while ends.retired.pop().is_ok() {}
+    let (mut tx_short, rx_short) = rtrb::RingBuffer::new(128 * 2);
+    for _ in 0..64 {
+        tx_short.push(0.25_f64).unwrap();
+        tx_short.push(0.25_f64).unwrap();
+    }
+    drop(tx_short);
+    let ctrl_short = Arc::new(PlaybackControl::new(true, false, 0, channels, sample_rate));
+    let (voice_short, _rings_short) = Voice::new(
+        Arc::clone(&ctrl_short),
+        RingReader::new(rx_short),
+        DspStage::new(
+            BiquadEqBank::new(48_000.0, 2, &[]).unwrap(),
+            None,
+            false,
+            Arc::new(AtomicU64::new(0)),
+            2,
+        ),
+        Arc::new(AtomicU64::new(1.0_f64.to_bits())),
+        Arc::new(AtomicU64::new(0)),
+        3,
+        Arc::new(AtomicBool::new(false)),
+    );
+    ends.inbox
+        .push(VoiceSubmission {
+            voice: voice_short,
+            handoff: VoiceHandoff::Immediate,
+            gapless_epoch: 0,
+        })
+        .unwrap();
+    let mut drain_short = vec![0.0_f64; 128 * 2];
+    rt.render_f64_with_delay(&mut drain_short, Duration::ZERO);
+    assert!(ctrl_short.ended());
+
+    let (mut tx_next, rx_next) = rtrb::RingBuffer::new(256 * 2);
+    for _ in 0..128 {
+        tx_next.push(-0.4_f64).unwrap();
+        tx_next.push(-0.4_f64).unwrap();
+    }
+    drop(tx_next);
+    let ctrl_next = Arc::new(PlaybackControl::new(true, false, 0, channels, sample_rate));
+    let (voice_next, _rings_next) = Voice::new(
+        Arc::clone(&ctrl_next),
+        RingReader::new(rx_next),
+        DspStage::new(
+            BiquadEqBank::new(48_000.0, 2, &[]).unwrap(),
+            None,
+            false,
+            Arc::new(AtomicU64::new(0)),
+            2,
+        ),
+        Arc::new(AtomicU64::new(1.0_f64.to_bits())),
+        Arc::new(AtomicU64::new(0)),
+        4,
+        Arc::new(AtomicBool::new(false)),
+    );
+    ends.inbox
+        .push(VoiceSubmission {
+            voice: voice_next,
+            handoff: VoiceHandoff::GaplessAfterCurrent,
+            gapless_epoch: 0,
+        })
+        .unwrap();
+    assert!(rt.promote_or_adopt_after_end());
+    let mut out_next = vec![0.0_f64; 128 * 2];
+    rt.render_f64_with_delay(&mut out_next, Duration::ZERO);
+    assert!(out_next.iter().all(|s| (*s + 0.4).abs() < 1.0e-12));
+    assert!(!ctrl_next.ended());
 }
 
 #[cfg(debug_assertions)]
@@ -530,12 +890,7 @@ fn timed_tap_render_allocates_zero_with_active_lease() {
     let _lease = tap.subscribe();
     let (mut engine, mut device) = manual_engine(&player);
     engine.backend.as_mut().unwrap().device_format = Some(stereo_48k());
-    assert!(engine.start_playback(
-        &source_for(&wav, 1, 2.0),
-        PlaybackStart::LoadAt(0.0),
-        true,
-        false
-    ));
+    assert!(engine.start_playback(&source_for(&wav, 1, 2.0), PlaybackStart::LoadAt(0.0), true));
     device.feeds.pump();
     let mut period = vec![0.0f32; PERIOD_FRAMES * 2];
     reset_violation_count();

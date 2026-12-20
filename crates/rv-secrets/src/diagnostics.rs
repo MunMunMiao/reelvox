@@ -925,6 +925,76 @@ fn is_regular_log_file(metadata: &fs::Metadata) -> bool {
     metadata.is_file()
 }
 
+/// Returns `O_NOFOLLOW | O_NONBLOCK` for `OpenOptionsExt::custom_flags` across Unix targets,
+/// matching the Linux kernel UAPI (`asm-generic/fcntl.h` and per-arch overrides) as well as
+/// Apple/BSD `fcntl.h` without relying on x86-only hardcoded values.
+#[cfg(unix)]
+const fn unix_nofollow_nonblock_flags() -> i32 {
+    #[cfg(any(
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd",
+    ))]
+    {
+        // O_NOFOLLOW (0x0100) | O_NONBLOCK (0x0004)
+        0x0100 | 0x0004
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        #[cfg(any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k",
+        ))]
+        const O_NOFOLLOW: i32 = 0o100000; // 0x8000
+        #[cfg(not(any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k",
+        )))]
+        const O_NOFOLLOW: i32 = 0o400000; // 0x20000 (asm-generic: x86, x86_64, riscv64, loongarch64, s390x, mips, sparc)
+
+        #[cfg(any(
+            target_arch = "mips",
+            target_arch = "mips32r6",
+            target_arch = "mips64",
+            target_arch = "mips64r6",
+        ))]
+        const O_NONBLOCK: i32 = 0x0080;
+        #[cfg(any(target_arch = "sparc", target_arch = "sparc64"))]
+        const O_NONBLOCK: i32 = 0x4000;
+        #[cfg(not(any(
+            target_arch = "mips",
+            target_arch = "mips32r6",
+            target_arch = "mips64",
+            target_arch = "mips64r6",
+            target_arch = "sparc",
+            target_arch = "sparc64",
+        )))]
+        const O_NONBLOCK: i32 = 0o4000; // 0x800
+
+        O_NOFOLLOW | O_NONBLOCK
+    }
+    #[cfg(not(any(
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "linux",
+        target_os = "android",
+    )))]
+    {
+        0
+    }
+}
+
 fn open_log_file(path: &Path, append: bool) -> io::Result<File> {
     let invalid_file = || {
         io::Error::new(
@@ -943,13 +1013,10 @@ fn open_log_file(path: &Path, append: bool) -> io::Result<File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        // O_NOFOLLOW | O_NONBLOCK on the supported Unix desktop targets.
-        #[cfg(target_vendor = "apple")]
-        options.custom_flags(0x100 | 0x4);
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        options.custom_flags(0x8000 | 0x800);
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        options.custom_flags(0x20000 | 0x800);
+        let flags = unix_nofollow_nonblock_flags();
+        if flags != 0 {
+            options.custom_flags(flags);
+        }
         options.mode(0o600);
     }
     #[cfg(windows)]
@@ -2277,5 +2344,20 @@ mod tests {
              redact_10k_lines_ref_us={ref_us} fast_us={fast_us} speedup={:.2}x",
             ref_us as f64 / fast_us.max(1) as f64
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_log_file_rejects_symlinks_with_nofollow_flags() {
+        assert_ne!(unix_nofollow_nonblock_flags(), 0);
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.txt");
+        fs::write(&target, "sensitive").unwrap();
+        let link = dir.path().join("app-2026-12-13.jsonl");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        assert!(open_log_file(&link, true).is_err());
+        assert!(open_log_file(&link, false).is_err());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "sensitive");
     }
 }

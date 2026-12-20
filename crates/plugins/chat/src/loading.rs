@@ -47,7 +47,7 @@ impl ChatView {
         }
     }
 
-    fn pull_tab(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn pull_tab(&mut self, cx: &mut Context<Self>) {
         let Some(record) = self
             .tab_id
             .as_deref()
@@ -67,8 +67,9 @@ impl ChatView {
         if conversation_changed {
             self.switch_conversation_view(chat.conversation_id);
         }
-        if chat.draft != self.chat.draft && !self.composer_focused {
+        if chat.draft != self.chat.draft && (!self.composer_focused || !self.draft_dirty) {
             self.pending_composer = Some(chat.draft.clone());
+            self.draft_dirty = false;
         }
         self.chat = chat;
         if conversation_changed {
@@ -127,8 +128,15 @@ impl ChatView {
         let generation = self.catalog_gen;
         self.spawn_blocking_io(
             cx,
-            move || (app.providers_list(), app.skills_list(), app.mcp_statuses()),
-            move |pane, (providers, skills, mcp), cx| {
+            move || {
+                (
+                    app.providers_list(),
+                    app.skills_list(),
+                    app.mcp_statuses(),
+                    app.mcp_tools(&rv_core::McpToolsParams { id: None }),
+                )
+            },
+            move |pane, (providers, skills, mcp, mcp_tools), cx| {
                 if pane.catalog_gen != generation {
                     return;
                 }
@@ -140,6 +148,9 @@ impl ChatView {
                 }
                 if let Ok(mcp) = mcp {
                     pane.mcp = mcp;
+                }
+                if let Ok(mcp_tools) = mcp_tools {
+                    pane.mcp_tools = mcp_tools;
                 }
                 pane.catalog_loaded = true;
                 cx.notify();

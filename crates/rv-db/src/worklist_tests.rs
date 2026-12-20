@@ -1048,7 +1048,7 @@ fn v4_databases_migrate_to_v5_indexes() {
         })
         .unwrap();
     assert_eq!(version, CURRENT_SCHEMA_VERSION);
-    assert_eq!(CURRENT_SCHEMA_VERSION, 5);
+    assert!(version >= 5);
     for dropped in DROPPED_INDEXES {
         assert!(!indexes.iter().any(|name| name == dropped), "{dropped}");
     }

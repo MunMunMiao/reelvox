@@ -12,20 +12,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use crate::adapter::build_agent;
+use crate::adapter::build_agent_with_client;
 use crate::compaction::{
     CHECKPOINT_NAMESPACE, ContextCheckpoint, TS_CHECKPOINT_NAMESPACE, TsCheckpoint,
 };
 use crate::error::{ServiceError, ServiceResult};
 use crate::library_tools::{EditReceipt, LibraryToolsDeps, create_agent_library_tools};
-use crate::mcp::McpManager;
+use crate::mcp::{McpApprovalGate, McpApprovalRequest, McpManager};
 use crate::persistence::{
     ChatPersistence, MessageLog, StoredFunction, StoredMessage, StoredThinking, StoredToolCall,
     estimate_message_tokens_cjk, message_text, message_text_cow, reconcile_incoming_messages,
     repair_tool_call_history,
 };
 use crate::providers::ProvidersRepository;
-use crate::skills::SkillsService;
+use crate::skills::{ChatSlashCommandEntry, SkillsService};
 use futures::StreamExt;
 use rig::agent::{
     AgentHook, CompletionCallAction, CompletionCallEvent, HookContext, MultiTurnStreamItem,
@@ -37,16 +37,18 @@ use rig::completion::{FinishReason, PromptError};
 use rig::message::{Origin, Reasoning, ToolResult, ToolResultContent};
 use rig::run::RequestPatch;
 use rig::streaming::{Item, Part, PartKind, StreamEvent};
+use rig::tool::ToolExecutionError;
 use rv_core::{
     AgentCompactResult, AgentRunStatus, AgentStatusPayload, AgentStreamStartParams,
-    AgentStreamWireEvent, BackendEvent, ChatTurnUsage, ProviderKind, RpcErrorCode, RpcErrorPayload,
-    RunUsageAccumulator,
+    AgentStreamWireEvent, BackendEvent, ChatTurnUsage, McpToolPolicy, ProviderKind, RpcErrorCode,
+    RpcErrorPayload, RunUsageAccumulator, ToolApprovalDecision, ToolApprovalRequestPayload,
 };
 use rv_db::LibraryDatabase;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
+use uuid::Uuid;
 
 const MAX_TURNS: usize = 12;
 const MAX_TELEMETRY_HISTORY: usize = 64;
@@ -196,6 +198,14 @@ struct RunState {
     compacting: HashSet<i64>,
 }
 
+struct PendingToolApproval {
+    stream_id: String,
+    conversation_id: i64,
+    server_id: i64,
+    raw_name: String,
+    sender: oneshot::Sender<ToolApprovalDecision>,
+}
+
 struct ConversationGuard<'a> {
     service: &'a AgentService,
     conversation_id: i64,
@@ -231,6 +241,9 @@ impl Drop for ConversationGuard<'_> {
                 }
             }
         }
+        if let Some(stream_id) = self.stream_id {
+            self.service.clear_pending_approvals_for_stream(stream_id);
+        }
         let mut active = crate::lock_unpoisoned(&self.service.active, "agent active runs");
         if let Some(stream_id) = self.stream_id {
             active.streams.remove(stream_id);
@@ -251,6 +264,7 @@ pub struct AgentService {
     emit: Arc<dyn Fn(BackendEvent) + Send + Sync>,
     library: LibraryToolsDeps,
     active: Mutex<RunState>,
+    pending_approvals: Arc<Mutex<HashMap<String, PendingToolApproval>>>,
     telemetry: Mutex<TelemetryState>,
 }
 
@@ -293,8 +307,58 @@ impl AgentService {
             emit,
             library,
             active: Mutex::default(),
+            pending_approvals: Arc::new(Mutex::new(HashMap::new())),
             telemetry: Mutex::default(),
         }
+    }
+
+    /// Resolves an in-flight `McpToolPolicy::NeedsApproval` request keyed by `approval_id`
+    /// (`ToolApprovalRequestPayload.call_id`).
+    ///
+    /// - `AllowOnce`: unblocks the waiting tool call for this invocation only.
+    /// - `AlwaysAllow`: persists `McpToolPolicy::AlwaysAllow` to `mcp_servers.tool_policy` and runs.
+    /// - `Reject`: returns a user-declined tool result without calling the remote MCP server.
+    pub fn resolve_tool_approval(
+        &self,
+        approval_id: &str,
+        decision: ToolApprovalDecision,
+    ) -> ServiceResult<()> {
+        let trimmed = approval_id.trim();
+        if trimmed.is_empty() {
+            return Err(ServiceError::invalid_arg("Approval ID must be non-empty"));
+        }
+        let entry = crate::lock_unpoisoned(&self.pending_approvals, "pending tool approvals")
+            .remove(trimmed)
+            .ok_or_else(|| {
+                ServiceError::not_found(format!(
+                    "Tool approval request \"{trimmed}\" is not pending or already expired"
+                ))
+            })?;
+        if decision == ToolApprovalDecision::AlwaysAllow {
+            self.mcp.set_mcp_tool_policy(
+                entry.server_id,
+                &entry.raw_name,
+                McpToolPolicy::AlwaysAllow,
+            )?;
+        }
+        let _ = entry.sender.send(decision);
+        Ok(())
+    }
+
+    /// Returns the unified `/` slash-command catalog combining built-in session commands
+    /// (`/compact`, `/new`, `/undo`, `/clear`) with active library skills.
+    pub fn list_slash_commands(&self) -> ServiceResult<Vec<ChatSlashCommandEntry>> {
+        self.skills.list_slash_commands()
+    }
+
+    fn clear_pending_approvals_for_stream(&self, stream_id: &str) {
+        crate::lock_unpoisoned(&self.pending_approvals, "pending tool approvals")
+            .retain(|_, entry| entry.stream_id != stream_id);
+    }
+
+    fn clear_pending_approvals_for_conversation(&self, conversation_id: i64) {
+        crate::lock_unpoisoned(&self.pending_approvals, "pending tool approvals")
+            .retain(|_, entry| entry.conversation_id != conversation_id);
     }
 
     pub fn telemetry_snapshot(&self) -> AgentTelemetrySummary {
@@ -334,37 +398,52 @@ impl AgentService {
     }
 
     pub fn cancel_stream(&self, stream_id: &str) -> bool {
-        let active = crate::lock_unpoisoned(&self.active, "agent active runs");
-        let Some(run) = active.streams.get(stream_id) else {
-            return false;
+        let found = {
+            let active = crate::lock_unpoisoned(&self.active, "agent active runs");
+            let Some(run) = active.streams.get(stream_id) else {
+                return false;
+            };
+            if run.cancel.send(true).is_err() {
+                tracing::debug!("cancel watcher already dropped");
+            }
+            true
         };
-        if run.cancel.send(true).is_err() {
-            tracing::debug!("cancel watcher already dropped");
+        if found {
+            self.clear_pending_approvals_for_stream(stream_id);
         }
-        true
+        found
     }
 
     pub fn cancel_conversation(&self, conversation_id: i64) -> i64 {
-        let active = crate::lock_unpoisoned(&self.active, "agent active runs");
-        let mut cancelled = 0_i64;
-        for run in active.streams.values() {
-            if run.conversation_id == conversation_id {
-                if run.cancel.send(true).is_err() {
-                    tracing::debug!("cancel watcher already dropped");
+        let cancelled = {
+            let active = crate::lock_unpoisoned(&self.active, "agent active runs");
+            let mut cancelled = 0_i64;
+            for run in active.streams.values() {
+                if run.conversation_id == conversation_id {
+                    if run.cancel.send(true).is_err() {
+                        tracing::debug!("cancel watcher already dropped");
+                    }
+                    cancelled += 1;
                 }
-                cancelled += 1;
             }
+            cancelled
+        };
+        if cancelled > 0 {
+            self.clear_pending_approvals_for_conversation(conversation_id);
         }
         cancelled
     }
 
     pub fn dispose(&self) {
-        let active = crate::lock_unpoisoned(&self.active, "agent active runs");
-        for run in active.streams.values() {
-            if run.cancel.send(true).is_err() {
-                tracing::debug!("cancel watcher already dropped");
+        {
+            let active = crate::lock_unpoisoned(&self.active, "agent active runs");
+            for run in active.streams.values() {
+                if run.cancel.send(true).is_err() {
+                    tracing::debug!("cancel watcher already dropped");
+                }
             }
         }
+        crate::lock_unpoisoned(&self.pending_approvals, "pending tool approvals").clear();
     }
 
     pub async fn stream_chat<F>(
@@ -547,10 +626,14 @@ impl AgentService {
     where
         F: FnMut(AgentStreamWireEvent),
     {
+        let effective_api_url = provider
+            .api_url
+            .as_deref()
+            .unwrap_or_else(|| provider.kind.default_api_url());
         let replay_scope = rv_core::hash::to_hex(&Sha256::digest(format!(
             "{}\n{}",
             provider.id,
-            provider.base_url.trim().trim_end_matches('/'),
+            effective_api_url.trim().trim_end_matches('/'),
         )));
         let anthropic_model = (provider.kind == ProviderKind::Anthropic
             && provider.id == conversation.provider_id
@@ -560,6 +643,8 @@ impl AgentService {
             split_prompt(&transcript, prompt_index, &replay_scope, anthropic_model);
         let scoped = params.worklist_id.or(conversation.worklist_id);
         let (edit_tx, mut edit_rx) = mpsc::unbounded_channel::<EditReceipt>();
+        let (approval_tx, mut approval_rx) =
+            mpsc::unbounded_channel::<ToolApprovalRequestPayload>();
         let mut library = library_deps_with_scope(&self.library, scoped);
         library.default_worklist_id = scoped;
         let previous_edit = library.on_edit.clone();
@@ -569,12 +654,76 @@ impl AgentService {
             }
             previous_edit(receipt);
         });
+        let approval_gate: McpApprovalGate = {
+            let pending = Arc::clone(&self.pending_approvals);
+            let approval_tx = approval_tx.clone();
+            let gate_cancel_rx = cancel_rx.clone();
+            let gate_stream_id = stream_id.to_owned();
+            let gate_conversation_id = conversation.id;
+            Arc::new(move |request: McpApprovalRequest| {
+                let pending = Arc::clone(&pending);
+                let approval_tx = approval_tx.clone();
+                let mut cancel_watch = gate_cancel_rx.clone();
+                let stream_id = gate_stream_id.clone();
+                let conversation_id = gate_conversation_id;
+                Box::pin(async move {
+                    if *cancel_watch.borrow() {
+                        return Err(ToolExecutionError::other(
+                            "Tool approval cancelled because the agent run was stopped.",
+                        ));
+                    }
+                    let call_id = format!("approval-{}", Uuid::new_v4());
+                    let (tx, rx) = oneshot::channel::<ToolApprovalDecision>();
+                    crate::lock_unpoisoned(&pending, "pending tool approvals").insert(
+                        call_id.clone(),
+                        PendingToolApproval {
+                            stream_id,
+                            conversation_id,
+                            server_id: request.server_id,
+                            raw_name: request.raw_name.clone(),
+                            sender: tx,
+                        },
+                    );
+                    let payload = ToolApprovalRequestPayload {
+                        call_id: call_id.clone(),
+                        conversation_id,
+                        server_id: request.server_id,
+                        server_name: request.server_name,
+                        raw_name: request.raw_name,
+                        display_title: request.display_title,
+                        arguments: request.arguments,
+                    };
+                    if approval_tx.send(payload).is_err() {
+                        crate::lock_unpoisoned(&pending, "pending tool approvals").remove(&call_id);
+                        return Err(ToolExecutionError::other(
+                            "Agent stream closed while awaiting tool approval.",
+                        ));
+                    }
+                    tokio::select! {
+                        decision = rx => match decision {
+                            Ok(decision) => Ok(decision),
+                            Err(_) => Err(ToolExecutionError::other(
+                                "Tool approval cancelled before user responded.",
+                            )),
+                        },
+                        changed = cancel_watch.changed() => {
+                            crate::lock_unpoisoned(&pending, "pending tool approvals")
+                                .remove(&call_id);
+                            let _ = changed;
+                            Err(ToolExecutionError::other(
+                                "Tool approval cancelled because the agent run was stopped.",
+                            ))
+                        }
+                    }
+                })
+            })
+        };
         let mut tools = create_agent_library_tools(library);
         let skills = self
             .skills
             .agent_integration(params.skill_names.as_deref(), provider.kind)?;
         tools.extend(skills.tools);
-        tools.extend(self.mcp.build_agent_tools()?);
+        tools.extend(self.mcp.build_agent_tools_with_gate(approval_gate)?);
         let mut preamble = build_system_prompt(params);
         if !skills.instructions.is_empty() {
             preamble.push_str("\n\n");
@@ -582,7 +731,10 @@ impl AgentService {
         }
         // `params.max_tokens` is the context-window budget, not a completion cap.
         let context_budget_tokens = params.max_tokens.unwrap_or(64_000).max(1);
-        let agent = build_agent(
+        let http_client = self
+            .providers
+            .http_client_for(Some(effective_api_url), None)?;
+        let agent = build_agent_with_client(
             &provider,
             &api_key,
             &model,
@@ -590,6 +742,7 @@ impl AgentService {
             &preamble,
             tools,
             None,
+            Some(http_client.clone()),
         )?;
         let (compaction_tx, mut compaction_rx) = mpsc::unbounded_channel();
         let checkpoints = Arc::new(Mutex::new(RunCheckpoints::default()));
@@ -602,6 +755,7 @@ impl AgentService {
                 provider: provider.clone(),
                 api_key: api_key.clone(),
                 model: model.clone(),
+                http_client: Some(http_client),
                 db: self.db.clone(),
                 conversation_id: conversation.id,
                 updates: compaction_tx,
@@ -677,6 +831,18 @@ impl AgentService {
                     Some(update) = compaction_rx.recv() => {
                         note_compaction(&update);
                         emit_wire(on_wire, &run_id, json!({"type": "CUSTOM", "name": "context_compacted", "value": update}), &mut seq);
+                    }
+                    Some(approval) = approval_rx.recv() => {
+                        emit_wire(
+                            on_wire,
+                            &run_id,
+                            json!({
+                                "type": "CUSTOM",
+                                "name": "tool_approval_requested",
+                                "value": approval,
+                            }),
+                            &mut seq,
+                        );
                     }
                     Some(receipt) = edit_rx.recv() => {
                         emit_edit_receipt(on_wire, &run_id, &receipt, &mut seq);
@@ -1003,16 +1169,29 @@ impl AgentService {
         let provider = match self.providers.get_provider(conversation.provider_id) {
             Ok(provider) => provider,
             Err(error) if error.code == RpcErrorCode::NotFound => {
-                self.providers.resolve_default_provider()?.ok_or(error)?
+                self.providers.resolve_fallback_provider()?.ok_or(error)?
             }
             Err(error) => return Err(error),
         };
         let model = if provider.id == conversation.provider_id {
             conversation.model.clone()
         } else {
-            provider.default_model.clone()
+            provider
+                .models
+                .iter()
+                .find(|entry| entry.enabled)
+                .map(|entry| entry.id.clone())
+                .unwrap_or_else(|| conversation.model.clone())
         };
         let api_key = self.providers.resolve_api_key(&provider)?;
+        let effective_api_url = provider
+            .api_url
+            .as_deref()
+            .unwrap_or_else(|| provider.kind.default_api_url());
+        let http_client = self
+            .providers
+            .http_client_for(Some(effective_api_url), None)
+            .ok();
         let keep_recent_tokens = ((tokens_before as f64) / 2.0).floor().max(128.0) as i64;
         let Some(next) = crate::compaction::compact_stored(
             &messages,
@@ -1022,6 +1201,7 @@ impl AgentService {
                 provider,
                 api_key,
                 model,
+                http_client,
             },
         )
         .await?
@@ -1935,6 +2115,7 @@ struct ContextBudgetHook {
     provider: rv_core::ProviderSummary,
     api_key: String,
     model: String,
+    http_client: Option<reqwest::Client>,
     db: LibraryDatabase,
     conversation_id: i64,
     updates: mpsc::UnboundedSender<Value>,
@@ -1961,6 +2142,7 @@ impl AgentHook for ContextBudgetHook {
             provider: self.provider.clone(),
             api_key: self.api_key.clone(),
             model: self.model.clone(),
+            http_client: self.http_client.clone(),
         };
         let persistence = ChatPersistence::new(self.db.clone());
         let conversation_id = self.conversation_id;
@@ -2085,8 +2267,8 @@ mod tests {
     use super::*;
     use crate::library_tools::{BoxFuture, LibraryToolMediaOps};
     use rv_core::{
-        ApplyEditsResult, ScanReport, TrackEditPlan, TranscodeStartParams, TranscodeTracksResult,
-        UndoBatchResult,
+        ApplyEditsResult, DspPreset, DspWorkspaceSettings, ScanReport, TrackEditPlan,
+        TrackForensicsReport, TranscodeStartParams, TranscodeTracksResult, UndoBatchResult,
     };
     use rv_secrets::{AesGcmCipher, SecretStore};
 
@@ -2120,6 +2302,33 @@ mod tests {
             &'a self,
             _params: &'a TranscodeStartParams,
         ) -> BoxFuture<'a, Result<TranscodeTracksResult, String>> {
+            Box::pin(async { Err("unused".to_owned()) })
+        }
+
+        fn analyze_audio_forensics<'a>(
+            &'a self,
+            _track_ids: &'a [i64],
+            _force_reanalyze: bool,
+        ) -> BoxFuture<'a, Result<Vec<TrackForensicsReport>, String>> {
+            Box::pin(async { Err("unused".to_owned()) })
+        }
+
+        fn compare_track_masterings<'a>(
+            &'a self,
+            _track_ids: &'a [i64],
+        ) -> BoxFuture<'a, Result<Vec<TrackForensicsReport>, String>> {
+            Box::pin(async { Err("unused".to_owned()) })
+        }
+
+        fn get_dsp_chain<'a>(&'a self) -> BoxFuture<'a, Result<DspWorkspaceSettings, String>> {
+            Box::pin(async { Err("unused".to_owned()) })
+        }
+
+        fn apply_dsp_preset<'a>(
+            &'a self,
+            _preset: DspPreset,
+            _enable_dsp: bool,
+        ) -> BoxFuture<'a, Result<DspWorkspaceSettings, String>> {
             Box::pin(async { Err("unused".to_owned()) })
         }
     }

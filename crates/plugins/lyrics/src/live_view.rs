@@ -1,8 +1,8 @@
 //! Playback-following read-only lyrics pane (`"lyrics.live"`).
 //!
-//! Follows `HostEvent::PlayerChanged` with live playhead sync and configuration controls,
-//! holding no editor draft, textarea, save flag, or frozen editing subject. Triggering
-//! Edit dispatches `"edit"` to [`LYRICS_TRACK_ENTRY`](crate::LYRICS_TRACK_ENTRY).
+//! Follows `HostEvent::PlayerChanged` with live playhead sync and top-right `•••` cascading
+//! menu controls, holding no editor draft or frozen editing subject. Triggering Edit or
+//! Import dispatches `"edit"` to [`LYRICS_TRACK_ENTRY`](crate::LYRICS_TRACK_ENTRY).
 
 use std::fmt;
 use std::rc::Rc;
@@ -141,6 +141,14 @@ impl LiveLyricsView {
             cx,
         );
     }
+
+    fn open_track_import(&self, cx: &mut App) {
+        let Some(track_id) = self.active_track_id else {
+            return;
+        };
+        crate::request_pending_import(track_id);
+        self.open_track_editor(cx);
+    }
 }
 
 impl LyricsViewerHost for LiveLyricsView {
@@ -175,7 +183,7 @@ impl Render for LiveLyricsView {
         let theme = self.viewer.host.services().theme(cx);
         let narrow = is_narrow(&self.viewer.host, &self.viewer.tab_id, window, cx);
         let title = if self.viewer.track_title.trim().is_empty() {
-            self.viewer.host.t("lyrics.tab.following", cx)
+            self.viewer.host.t("lyrics.name", cx)
         } else {
             self.viewer.track_title.clone()
         };
@@ -185,6 +193,7 @@ impl Render for LiveLyricsView {
             HeaderProps {
                 title,
                 show_live_icon: true,
+                show_edit_button: false,
                 editing: false,
                 edit_disabled: self.active_track_id.is_none(),
             },
@@ -193,10 +202,16 @@ impl Render for LiveLyricsView {
             cx,
         );
         let entity = cx.entity();
-        let on_start_edit = Rc::new(move |_: &mut Window, cx: &mut App| {
-            entity.update(cx, |view, cx| view.open_track_editor(cx));
+        let on_start_edit = Rc::new({
+            let entity = entity.clone();
+            move |_: &mut Window, cx: &mut App| {
+                entity.update(cx, |view, cx| view.open_track_editor(cx));
+            }
         });
-        let body = render_viewer_body(self, narrow, on_start_edit, None, &theme, cx);
+        let on_import_lrc = Rc::new(move |_: &mut Window, cx: &mut App| {
+            entity.update(cx, |view, cx| view.open_track_import(cx));
+        });
+        let body = render_viewer_body(self, narrow, on_start_edit, Some(on_import_lrc), &theme, cx);
         render_root_shell(
             &self.viewer.tab_id,
             &self.viewer.focus,

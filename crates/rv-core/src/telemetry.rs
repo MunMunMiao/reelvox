@@ -155,6 +155,7 @@ define_metric_ops! {
     MediaScan => ("media_op.scan", Media),
     MediaImport => ("media_op.import", Media),
     MediaTranscode => ("media_op.transcode", Media),
+    MediaForensics => ("media_op.forensics", Media),
     MediaEdit => ("media_op.edit", Media),
     MediaCover => ("media_op.cover", Media),
     MediaBatchEdit => ("media_op.batch_edit", Media),
@@ -874,7 +875,7 @@ mod tests {
 
     #[test]
     fn metric_ops_exclude_removed_organize_and_rebind_ops() {
-        assert_eq!(MetricOp::COUNT, 57);
+        assert_eq!(MetricOp::COUNT, 58);
         let names: Vec<_> = MetricOp::ALL.iter().map(|op| op.name()).collect();
         for gone in [
             "db.find_worklist_duplicates",

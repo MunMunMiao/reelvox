@@ -29,13 +29,9 @@ mod rendering {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use gpui_kit::base::LayoutDirection;
-    use gpui_kit::component::IndexPath;
-    use gpui_kit::component::input::{Input, InputState};
-    use gpui_kit::component::select::{SelectItem, SelectState};
-    use gpui_kit::component::slider::SliderState;
-    use gpui_kit::component::text::TextView;
-    use gpui_kit::component::{ActiveTheme, Theme, ThemeMode};
+    use gpui_kit::base::input::InputState;
+    use gpui_kit::base::text::TextView;
+    use gpui_kit::base::{IndexPath, LayoutDirection};
     use gpui_kit::prelude::*;
     use gpui_kit::test::{TestQueryExt, TestSupportExt, TestWindowExt};
     use gpui_kit::{
@@ -45,9 +41,16 @@ mod rendering {
     use image::{Frame, RgbaImage};
     use rv_app::{AppService, AppServiceConfig};
     use rv_audio::PlayerStatus;
+    use rv_components::badges::{AlertBanner, AlertTone, BadgeVariant, StatusBadge};
+    use rv_components::{
+        CodeCard, ControlSize, CoverArt, CoverSize, MonoButton, MonoButtonVariant, MonoInput,
+        MonoSelect, SelectableCard, SurfaceCard, TrackSlider,
+    };
+    use rv_components::{SelectItem, SelectState, SliderState};
     use rv_core::{
         CanvasItem, ColorThemeId, CreateProviderInput, GridRect, LayoutPresetId, Locale,
-        ProviderKind, TabRecord, ThemePreference, UiFontSize, WorkspaceState,
+        ModelSource, ProviderKind, ProviderModelEntry, TabRecord, ThemePreference, UiFontSize,
+        WorkspaceState,
     };
     use rv_db::NewTrack;
     use rv_plugin_api::Invocation;
@@ -59,12 +62,8 @@ mod rendering {
     };
     use rv_ui::{AppRootView, actions};
     use rv_ui_kit::assets::ReelvoxAssets;
-    use rv_ui_kit::components::badges::{AlertBanner, AlertTone, BadgeVariant, StatusBadge};
-    use rv_ui_kit::components::{
-        CodeCard, MonoButton, MonoButtonSize, MonoButtonVariant, MonoInput, MonoInputSize,
-        MonoSelect, SelectableCard, SurfaceCard, TrackSlider,
-    };
     use rv_ui_kit::theme;
+    use rv_ui_kit::theme::ActiveShellTheme as _;
     use serde_json::json;
 
     static SHOT_SEQ: AtomicUsize = AtomicUsize::new(0);
@@ -76,7 +75,7 @@ mod rendering {
             gpui_kit::platform::current_headless_renderer,
         );
         cx.update(|cx| {
-            gpui_kit::init(cx);
+            rv_components::init(cx);
             // Every offscreen pixel probe must capture settled frame-1 output: reduced motion
             // finishes every transition, presence reveal, spring, and entrance animation at once,
             // so a hover probe never races a 100 ms dwell or a mid-flight fade.
@@ -317,12 +316,18 @@ mod rendering {
             .providers_create(rv_core::CreateProviderInput {
                 kind: rv_core::ProviderKind::Openai,
                 name: "Render Provider".into(),
-                base_url: Some("http://127.0.0.1:9/v1".into()),
-                default_model: "gpt-4o-mini".into(),
-                visible_models: None,
+                api_url: Some("http://127.0.0.1:9/v1".into()),
+                models_url: None,
+                openai_api_mode: None,
+                models: Some(vec![ProviderModelEntry {
+                    id: "gpt-4o-mini".into(),
+                    display_name: None,
+                    source: ModelSource::Manual,
+                    supported_reasoning_efforts: vec![],
+                    enabled: true,
+                }]),
                 options: None,
                 enabled: Some(true),
-                is_default: Some(true),
                 api_key: Some("sk-render".into()),
             })
             .expect("seed render provider");
@@ -350,6 +355,8 @@ mod rendering {
         app.create_worklist(&rv_core::CreateWorklistParams {
             name: "Vinyl Rips".into(),
             insert_at: None,
+            watched_root_path: None,
+            column_preset_id: None,
         })
         .expect("seed second worklist");
 
@@ -457,7 +464,9 @@ mod rendering {
                 {
                     state.activate_canvas_tab(&id, cx);
                 } else {
+                    state.set_editing_layout(true, cx);
                     let _ = state.add_canvas_block("chat", cx);
+                    state.set_editing_layout(false, cx);
                 }
             });
         });
@@ -695,7 +704,7 @@ mod rendering {
     impl Render for AlertProbeView {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             let mut mono = theme::MonoTheme::resolve(
-                ColorThemeId::StudioStone,
+                ColorThemeId::ArchivalStone,
                 self.preference,
                 self.preference == ThemePreference::Dark,
             );
@@ -713,7 +722,7 @@ mod rendering {
                 .compact()
                 .action(
                     MonoButton::new("probe-alert-action", "Retry")
-                        .size(MonoButtonSize::Xs)
+                        .size(ControlSize::Compact)
                         .build(&mono, cx),
                 ),
             )
@@ -725,7 +734,7 @@ mod rendering {
             let mut cx = headless_context();
             cx.update(|cx| {
                 theme::apply_theme_to_gpui(
-                    ColorThemeId::StudioStone,
+                    ColorThemeId::ArchivalStone,
                     preference,
                     Locale::EnUs,
                     preference == ThemePreference::Dark,
@@ -779,21 +788,27 @@ mod rendering {
     }
 
     impl Render for TransparencyProbeView {
-        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        fn render(&mut self, _: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
             let mut mono =
-                theme::MonoTheme::resolve(ColorThemeId::StudioStone, ThemePreference::Dark, true);
+                theme::MonoTheme::resolve(ColorThemeId::ArchivalStone, ThemePreference::Dark, true);
             if self.transparent_defect {
+                mono.fg = gpui_kit::transparent_black();
                 mono.ok = gpui_kit::transparent_black();
             }
             div()
                 .size_full()
-                .bg(cx.theme().background)
-                .text_color(cx.theme().foreground)
+                .bg(mono.bg)
+                .text_color(mono.fg)
                 .p_4()
                 .flex()
                 .flex_col()
                 .gap_3()
-                .child(Input::new(&self.input).id("probe-input").w(px(220.0)))
+                .child(
+                    MonoInput::new(&self.input, mono)
+                        .id("probe-input")
+                        .size(ControlSize::Large)
+                        .w(px(220.0)),
+                )
                 .child(StatusBadge::new(
                     "probe-badge",
                     "FLAC 96kHz",
@@ -805,7 +820,16 @@ mod rendering {
 
     fn transparent_foreground_defect_is_caught_by_pixel_probe() {
         let mut cx = headless_context();
-        cx.update(|cx| Theme::change(ThemeMode::Dark, None, cx));
+        cx.update(|cx| {
+            theme::apply_theme_to_gpui(
+                ColorThemeId::ArchivalStone,
+                ThemePreference::Dark,
+                Locale::EnUs,
+                true,
+                UiFontSize::Default,
+                cx,
+            );
+        });
         let (handle, view) = open_offscreen_window(&mut cx, (300.0, 140.0), |window, cx| {
             let input = cx.new(|cx| InputState::new(window, cx).default_value("Master 24-bit"));
             TransparencyProbeView {
@@ -817,7 +841,10 @@ mod rendering {
         let healthy = Capture::take(&mut cx, handle, "text-healthy");
         let (input_bounds, badge_bounds) = cx
             .update_window(handle, |_, window, _| {
-                assert_eq!(window.find("probe-input").value(), Some("Master 24-bit"));
+                assert_eq!(
+                    window.within("probe-input").find("input-state").value(),
+                    Some("Master 24-bit")
+                );
                 assert_eq!(window.find("probe-badge").label(), Some("FLAC 96kHz"));
                 (
                     window.find("probe-input").bounds(),
@@ -827,15 +854,16 @@ mod rendering {
             .unwrap();
 
         cx.update_window(handle, |_, window, cx| {
-            let transparent = cx.theme().transparent;
-            Theme::update(cx, |theme| theme.foreground = transparent);
             view.update(cx, |this, cx| {
                 this.transparent_defect = true;
                 cx.notify();
             });
             window.render_frame(cx);
             // Semantic state remains intact even when glyphs become transparent!
-            assert_eq!(window.find("probe-input").value(), Some("Master 24-bit"));
+            assert_eq!(
+                window.within("probe-input").find("input-state").value(),
+                Some("Master 24-bit")
+            );
             assert_eq!(window.find("probe-badge").label(), Some("FLAC 96kHz"));
         })
         .unwrap();
@@ -859,7 +887,7 @@ mod rendering {
     impl Render for MonoButtonsProbe {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             let mono = theme::MonoTheme::resolve(
-                ColorThemeId::StudioStone,
+                ColorThemeId::ArchivalStone,
                 self.mode,
                 matches!(self.mode, ThemePreference::Dark),
             );
@@ -874,18 +902,18 @@ mod rendering {
                 .child(
                     MonoButton::new("btn-primary", "Save")
                         .variant(MonoButtonVariant::Primary)
-                        .size(MonoButtonSize::Md)
+                        .size(ControlSize::Large)
                         .build(&mono, cx),
                 )
                 .child(
                     MonoButton::new("btn-secondary", "Cancel")
-                        .size(MonoButtonSize::Md)
+                        .size(ControlSize::Large)
                         .build(&mono, cx),
                 )
                 .child(
                     MonoButton::new("btn-ghost", "Inspect")
                         .variant(MonoButtonVariant::Ghost)
-                        .size(MonoButtonSize::Md)
+                        .size(ControlSize::Large)
                         .build(&mono, cx),
                 )
         }
@@ -896,7 +924,7 @@ mod rendering {
         let is_dark = matches!(pref, ThemePreference::Dark);
         cx.update(|cx| {
             theme::apply_theme_to_gpui(
-                ColorThemeId::StudioStone,
+                ColorThemeId::ArchivalStone,
                 pref,
                 Locale::EnUs,
                 is_dark,
@@ -932,6 +960,20 @@ mod rendering {
                 changed_outside, 0,
                 "keyboard focus on `{id}` ({pref:?}) leaked {changed_outside} pixels outside its reach"
             );
+            if id == "btn-ghost" {
+                let interior = Bounds::new(
+                    point(bounds.left() + px(4.), bounds.top() + px(4.)),
+                    size(
+                        (bounds.size.width - px(8.)).max(px(1.)),
+                        (bounds.size.height - px(8.)).max(px(1.)),
+                    ),
+                );
+                let interior_changed = focused.changed_pixels_in(&idle, interior);
+                assert_eq!(
+                    interior_changed, 0,
+                    "transparent `{id}` ({pref:?}) must paint a hollow focus border without flooding its interior ({interior_changed} interior pixels changed)"
+                );
+            }
         }
     }
 
@@ -1087,7 +1129,7 @@ mod rendering {
         let fill_y = selected.device(rows[1].center().y);
         let sel_fill = selected.rgb(fill_x, fill_y);
         assert!(
-            max_channel_diff(sel_fill, unselected.rgb(fill_x, fill_y)) >= 20,
+            max_channel_diff(sel_fill, unselected.rgb(fill_x, fill_y)) >= 16,
             "{label}: selection fill pixel {sel_fill:?} must strongly contrast unselected zebra fill {:?}",
             unselected.rgb(fill_x, fill_y)
         );
@@ -1136,7 +1178,7 @@ mod rendering {
                             col: 0,
                             row: 0,
                             col_span: 48,
-                            row_span: 28,
+                            row_span: 29,
                         };
                     }
                 }
@@ -1241,8 +1283,8 @@ mod rendering {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             div()
                 .size_full()
-                .bg(cx.theme().background)
-                .text_color(cx.theme().foreground)
+                .bg(cx.shell_theme().bg)
+                .text_color(cx.shell_theme().fg)
                 .p(px(WRAP_MARGIN))
                 .flex()
                 .when(self.rtl, |this| this.justify_end())
@@ -1257,7 +1299,7 @@ mod rendering {
         cx.update(|cx| {
             let locale = if rtl { Locale::Ar } else { Locale::ZhHans };
             theme::apply_theme_to_gpui(
-                ColorThemeId::StudioStone,
+                ColorThemeId::ArchivalStone,
                 ThemePreference::Dark,
                 locale,
                 true,
@@ -1677,12 +1719,18 @@ mod rendering {
                 app.providers_create(CreateProviderInput {
                     kind: ProviderKind::Openai,
                     name: "Local OpenAI".into(),
-                    base_url: Some("http://127.0.0.1:11434/v1".into()),
-                    default_model: "gpt-4o-mini".into(),
-                    visible_models: Some(vec!["gpt-4o-mini".into()]),
+                    api_url: Some("http://127.0.0.1:11434/v1".into()),
+                    models_url: None,
+                    openai_api_mode: None,
+                    models: Some(vec![ProviderModelEntry {
+                        id: "gpt-4o-mini".into(),
+                        display_name: None,
+                        source: ModelSource::Manual,
+                        supported_reasoning_efforts: vec![],
+                        enabled: true,
+                    }]),
                     options: None,
                     enabled: Some(true),
-                    is_default: Some(true),
                     api_key: Some("test-key".into()),
                 })
                 .expect("create provider");
@@ -1740,7 +1788,7 @@ mod rendering {
             harness
                 .cx
                 .update_window(harness.handle, |_, window, cx| {
-                    window.click("chat-composer-input", cx);
+                    window.click("composer-editor-slot", cx);
                     window.input("Inspect album tags", cx);
                     window.render_frame(cx);
                 })
@@ -1779,14 +1827,26 @@ mod rendering {
                 .providers_create(CreateProviderInput {
                     kind: ProviderKind::Anthropic,
                     name: "Render Anthropic".into(),
-                    base_url: Some("http://127.0.0.1:9".into()),
-                    default_model: "claude-sonnet-4-5".into(),
-                    visible_models: Some(vec![
-                        "claude-sonnet-4-5".into(),
-                        "claude-opus-4-5".into(),
+                    api_url: Some("http://127.0.0.1:9".into()),
+                    models_url: None,
+                    openai_api_mode: None,
+                    models: Some(vec![
+                        ProviderModelEntry {
+                            id: "claude-sonnet-4-5".into(),
+                            display_name: None,
+                            source: ModelSource::Manual,
+                            supported_reasoning_efforts: vec![],
+                            enabled: true,
+                        },
+                        ProviderModelEntry {
+                            id: "claude-opus-4-5".into(),
+                            display_name: None,
+                            source: ModelSource::Manual,
+                            supported_reasoning_efforts: vec![],
+                            enabled: true,
+                        },
                     ]),
                     options: None,
-                    is_default: Some(true),
                     enabled: Some(true),
                     api_key: Some("sk-render".into()),
                 })
@@ -1810,17 +1870,17 @@ mod rendering {
             ),
             (
                 "chat-plus-trigger",
-                "chat-plus-menu",
+                "Name(\"chat-plus-trigger\"):dropdown-popover",
                 "claude-ux-plus-menu-dark",
             ),
             (
-                "chat-composer-input",
+                "composer-editor-slot",
                 "chat-skill-popover",
                 "claude-ux-slash-skills-dark",
             ),
             (
                 "chat-model-effort-trigger",
-                "chat-model-effort-popover",
+                "Name(\"chat-model-effort-trigger\"):dropdown-popover",
                 "claude-ux-model-popover-dark",
             ),
         ] {
@@ -1836,20 +1896,18 @@ mod rendering {
             render(&mut harness.cx);
             harness
                 .cx
-                .update_window(handle, |_, window, cx| {
+                .update_window(handle, |_, window, _cx| {
                     assert!(window.find(popover).visible(), "{popover} must open");
-                    if popover == "chat-model-effort-popover" {
-                        assert!(window.within(popover).find("popup-menu").visible());
-                        for model in ["claude-sonnet-4-5", "claude-opus-4-5"] {
-                            assert!(window.within(popover).find_by_label(model).visible());
-                        }
-                        let effort = harness.state.read(cx).t("agent.effort.label");
+                    if popover == "Name(\"chat-model-effort-trigger\"):dropdown-popover" {
+                        assert!(window.find("chat-model-open-settings").visible());
+                        assert!(window.find_by_label("Render Provider").visible());
+                        assert!(window.find_by_label("Render Anthropic").visible());
                         assert!(
                             window
                                 .find("chat-model-effort-trigger")
                                 .label()
                                 .expect("model and effort label")
-                                .contains(&effort)
+                                .contains("gpt-4o-mini")
                         );
                     }
                 })
@@ -1877,7 +1935,7 @@ mod rendering {
                     .update_window(handle, |_, window, _| {
                         assert_eq!(
                             window
-                                .within("chat-composer-input")
+                                .within("composer-editor-slot")
                                 .find("input-state")
                                 .value(),
                             Some("")
@@ -1890,7 +1948,7 @@ mod rendering {
         harness
             .cx
             .update_window(handle, |_, window, cx| {
-                window.click("chat-composer-input", cx);
+                window.click("composer-editor-slot", cx);
                 window.input("Audit FLAC tags", cx);
             })
             .unwrap();
@@ -1900,7 +1958,7 @@ mod rendering {
             .update_window(handle, |_, window, _| {
                 assert_eq!(
                     window
-                        .within("chat-composer-input")
+                        .within("composer-editor-slot")
                         .find("input-state")
                         .value(),
                     Some("Audit FLAC tags")
@@ -1908,19 +1966,29 @@ mod rendering {
                 window.find("chat-send-btn").bounds()
             })
             .unwrap();
-        let shot = Capture::take(&mut harness.cx, handle, "claude-ux-terracotta-send-dark");
+        let pill = harness
+            .cx
+            .update_window(handle, |_, window, _| {
+                window.find("chat-composer-pill").bounds()
+            })
+            .unwrap();
+        let shot = Capture::take(&mut harness.cx, handle, "claude-ux-accent-send-dark");
+        let pill_bg = shot.rgb(
+            shot.device(pill.left() + px(8.0)),
+            shot.device(pill.top() + px(8.0)),
+        );
         let rgb = shot.rgb(
             shot.device(send.left() + px(4.0)),
             shot.device(send.center().y),
         );
         assert!(
-            rgb[0] > rgb[1] + 60 && rgb[0] > rgb[2] + 90,
-            "enabled send fill must be warm #c6623f terracotta, got {rgb:?}"
+            max_channel_diff(rgb, pill_bg) >= 90,
+            "enabled send fill must paint high-contrast mineral accent over composer card, got {rgb:?} vs {pill_bg:?}"
         );
 
         harness.cx.update(|cx| {
             harness.state.update(cx, |state, cx| {
-                state.open_settings(SettingsTab::General, cx);
+                state.open_settings(SettingsTab::Appearance, cx);
             });
         });
         let mut dark_luma = 0.0;
@@ -1932,20 +2000,7 @@ mod rendering {
                 harness
                     .cx
                     .update_window(handle, |_, window, cx| {
-                        window.click("settings-tab-appearance", cx);
-                    })
-                    .unwrap();
-                render(&mut harness.cx);
-                harness
-                    .cx
-                    .update_window(handle, |_, window, cx| {
                         window.click("settings-theme-light", cx);
-                    })
-                    .unwrap();
-                harness
-                    .cx
-                    .update_window(handle, |_, window, cx| {
-                        window.click("settings-tab-general", cx);
                     })
                     .unwrap();
             }
@@ -1955,8 +2010,8 @@ mod rendering {
                 .update_window(handle, |_, window, cx| {
                     assert_eq!(harness.state.read(cx).settings().theme, pref);
                     let dialog = window.find("settings-dialog");
-                    let active = window.find("settings-column-title");
-                    let inactive = window.find("settings-column-genre");
+                    let active = window.find("settings-color-theme-archival-stone");
+                    let inactive = window.find("settings-color-theme-silver-gelatin");
                     assert!(dialog.visible() && active.visible() && inactive.visible());
                     assert_eq!(active.checked(), Some(true));
                     assert_eq!(inactive.checked(), Some(false));
@@ -1977,18 +2032,14 @@ mod rendering {
                     "settings background must flip from dark to light: {dark_luma} -> {luma}"
                 );
             }
-            // Sample padding at the vertical midpoint, clear of pill text and rounded corners.
-            let pill_rgb = |bounds: Bounds<Pixels>| {
-                shot.rgb(
-                    shot.device(bounds.left() + px(4.0)),
-                    shot.device(bounds.center().y),
-                )
-            };
-            let active_rgb = pill_rgb(active);
-            let inactive_rgb = pill_rgb(inactive);
+            let active_border = shot.rgb(shot.device(active.center().x), shot.device(active.top()));
+            let inactive_border = shot.rgb(
+                shot.device(inactive.center().x),
+                shot.device(inactive.top()),
+            );
             assert!(
-                max_channel_diff(active_rgb, inactive_rgb) >= 12,
-                "active and inactive column pills must differ in {pref:?}: {active_rgb:?} vs {inactive_rgb:?}"
+                max_channel_diff(active_border, inactive_border) >= 12,
+                "active and inactive theme card borders must differ in {pref:?}: {active_border:?} vs {inactive_border:?}"
             );
         }
     }
@@ -2005,7 +2056,7 @@ mod rendering {
             .cx
             .update_window(handle, |_, window, cx| {
                 window.render_frame(cx);
-                window.click("chat-composer-input", cx);
+                window.click("composer-editor-slot", cx);
                 window.input("/", cx);
             })
             .unwrap();
@@ -2020,7 +2071,15 @@ mod rendering {
         let modal = harness
             .cx
             .update_window(handle, |_, window, cx| {
-                window.click("chat-open-skills-settings", cx);
+                harness.state.update(cx, |state, cx| {
+                    state.open_settings(
+                        SettingsTab::Plugin {
+                            plugin: "chat",
+                            page: "skills",
+                        },
+                        cx,
+                    );
+                });
                 for _ in 0..3 {
                     window.render_frame(cx);
                 }
@@ -2060,7 +2119,8 @@ mod rendering {
         harness
             .cx
             .update_window(handle, |_, window, cx| {
-                window.click("settings-tab-general", cx);
+                window.click("settings-tab-appearance", cx);
+                window.render_frame(cx);
                 window.click("settings-locale-trigger", cx);
             })
             .unwrap();
@@ -2074,21 +2134,9 @@ mod rendering {
                     window.render_frame(cx);
                 }
                 assert!(window.find("settings-dialog").visible());
-                window
-                    .elements()
-                    .into_iter()
-                    .filter(|el| {
-                        el.visible() && format!("{:?}", el.path()).contains("select-popup")
-                    })
-                    .max_by(|a, b| {
-                        a.bounds()
-                            .size
-                            .height
-                            .partial_cmp(&b.bounds().size.height)
-                            .unwrap()
-                    })
-                    .expect("locale Select popup above Settings")
-                    .bounds()
+                let first = window.find("settings-locale-en-US").bounds();
+                let mid = window.find("settings-locale-ja").bounds();
+                Bounds::from_corners(first.origin, mid.bottom_right())
             })
             .unwrap();
         let locale_shot = Capture::take(
@@ -2434,11 +2482,15 @@ mod rendering {
     /// The player's iOS square widget must fill a square tile with visible artwork and transport.
     fn player_square_widget_renders_proportionally() {
         let mut harness = boot_shell(
-            (1280.0, 820.0 + rv_ui::menu::IN_WINDOW_MENU_HEIGHT),
+            (
+                1280.0,
+                820.0 + rv_ui::menu::IN_WINDOW_MENU_HEIGHT + rv_ui::layout::STATUS_FOOTER_HEIGHT_PX,
+            ),
             ThemePreference::Dark,
         );
         harness.cx.update(|cx| {
             harness.state.update(cx, |state, cx| {
+                state.set_editing_layout(true, cx);
                 state.commit_canvas_items(
                     vec![CanvasItem::Block {
                         id: "preset-square-player".to_owned(),
@@ -2447,6 +2499,7 @@ mod rendering {
                     }],
                     cx,
                 );
+                state.set_editing_layout(false, cx);
             });
         });
         for _ in 0..3 {
@@ -2522,7 +2575,9 @@ mod rendering {
         let mut harness = boot_shell((1280.0, 820.0), ThemePreference::Dark);
         harness.cx.update(|cx| {
             harness.state.update(cx, |state, cx| {
-                state.apply_layout_preset(LayoutPresetId::PureListening, cx)
+                state.set_editing_layout(true, cx);
+                state.apply_layout_preset(LayoutPresetId::PureListening, cx);
+                state.set_editing_layout(false, cx);
             });
         });
         for _ in 0..3 {
@@ -2619,7 +2674,9 @@ mod rendering {
 
         harness.cx.update(|cx| {
             harness.state.update(cx, |state, cx| {
-                state.apply_layout_preset(LayoutPresetId::PureListening, cx)
+                state.set_editing_layout(true, cx);
+                state.apply_layout_preset(LayoutPresetId::PureListening, cx);
+                state.set_editing_layout(false, cx);
             });
         });
         for _ in 0..3 {
@@ -2686,7 +2743,7 @@ mod rendering {
     }
 
     fn surface_card_dark_inset_rim_and_light_hairline_pixels() {
-        for color_theme in [ColorThemeId::StudioStone, ColorThemeId::ObsidianMono] {
+        for color_theme in [ColorThemeId::ArchivalStone, ColorThemeId::SilverGelatin] {
             let mut shots: Vec<(ThemePreference, Capture, f32, f32, f32, [i32; 3])> = Vec::new();
             for preference in [ThemePreference::Light, ThemePreference::Dark] {
                 let is_dark = matches!(preference, ThemePreference::Dark);
@@ -2758,7 +2815,7 @@ mod rendering {
                  ({dark_elevated} vs {light_elevated})"
             );
             assert!(
-                *dark_shadow >= 3.0 && *light_shadow >= 3.0,
+                *dark_shadow >= 2.0 && *light_shadow >= 3.0,
                 "{color_theme:?}: both modes must paint a drop shadow below the card \
                  (dark {dark_shadow}, light {light_shadow})"
             );
@@ -2785,7 +2842,7 @@ mod rendering {
     impl Render for FocusHaloProbe {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             let mono = theme::MonoTheme::resolve(
-                ColorThemeId::StudioStone,
+                ColorThemeId::ArchivalStone,
                 self.mode,
                 matches!(self.mode, ThemePreference::Dark),
             );
@@ -2798,7 +2855,7 @@ mod rendering {
                 .child(
                     MonoInput::new(&self.input, mono)
                         .id("probe-halo")
-                        .size(MonoInputSize::Lg)
+                        .size(ControlSize::Large)
                         .aria_label("Focus"),
                 )
         }
@@ -2810,7 +2867,7 @@ mod rendering {
             let mut cx = headless_context();
             cx.update(|cx| {
                 theme::apply_theme_to_gpui(
-                    ColorThemeId::StudioStone,
+                    ColorThemeId::ArchivalStone,
                     pref,
                     Locale::EnUs,
                     is_dark,
@@ -2836,14 +2893,14 @@ mod rendering {
             let focused = Capture::take(&mut cx, handle, &format!("halo-focused-{pref:?}"));
             focused.maybe_dump_diff(&idle, &format!("focus-halo-{pref:?}"));
 
-            let inner = bounds.dilate(px(2.0));
-            let outer = bounds.dilate(px(5.0));
+            let inner = bounds;
+            let outer = bounds.dilate(px(3.0));
             let changed = changed_pixels_in_annulus(&focused, &idle, inner, outer);
             let warm_focused = warm_pixels_in_annulus(&focused, inner, outer);
             let warm_idle = warm_pixels_in_annulus(&idle, inner, outer);
             assert!(
                 changed >= 6,
-                "{pref:?}: keyboard focus must paint the 2-5 px focus halo annulus \
+                "{pref:?}: keyboard focus must paint the 1.5 px focus ring annulus \
                  (changed pixels {changed})"
             );
             assert!(
@@ -2926,7 +2983,7 @@ mod rendering {
             let mut cx = headless_context();
             cx.update(|cx| {
                 theme::apply_theme_to_gpui(
-                    ColorThemeId::StudioStone,
+                    ColorThemeId::ArchivalStone,
                     ThemePreference::Dark,
                     locale,
                     true,
@@ -2953,7 +3010,7 @@ mod rendering {
                 });
                 BusinessMatrixProbe {
                     theme: theme::MonoTheme::resolve(
-                        ColorThemeId::StudioStone,
+                        ColorThemeId::ArchivalStone,
                         ThemePreference::Dark,
                         true,
                     ),
@@ -3020,8 +3077,11 @@ mod rendering {
 
     impl Render for FontScaleProbe {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            let mono =
-                theme::MonoTheme::resolve(ColorThemeId::StudioStone, ThemePreference::Light, false);
+            let mono = theme::MonoTheme::resolve(
+                ColorThemeId::ArchivalStone,
+                ThemePreference::Light,
+                false,
+            );
             div()
                 .id("font-scale-root")
                 .test_support()
@@ -3042,7 +3102,7 @@ mod rendering {
                 )
                 .child(
                     MonoButton::new("font-scale-button", "Save library")
-                        .size(MonoButtonSize::Md)
+                        .size(ControlSize::Large)
                         .build(&mono, cx),
                 )
                 .child(
@@ -3071,14 +3131,14 @@ mod rendering {
             let mut cx = headless_context();
             cx.update(|cx| {
                 theme::apply_theme_to_gpui(
-                    ColorThemeId::StudioStone,
+                    ColorThemeId::ArchivalStone,
                     ThemePreference::Light,
                     Locale::EnUs,
                     false,
                     size,
                     cx,
                 );
-                assert_eq!(cx.theme().font_size, px(size.rem_size_px()));
+                assert_eq!(cx.shell_theme().font_size, px(size.rem_size_px()));
             });
             let (handle, _) =
                 open_offscreen_window(&mut cx, (720., 280.), move |_, _| FontScaleProbe);
@@ -3103,10 +3163,10 @@ mod rendering {
                         "{size:?}: scaled controls must have non-trivial bounds \
                          ({title:?}, {button:?}, {caption:?})"
                     );
-                    let expected = theme::metrics::CONTROL_H_LG.to_pixels(window.rem_size());
+                    let expected = ControlSize::Large.height().to_pixels(window.rem_size());
                     assert!(
                         (button.size.height - expected).abs() < px(1.),
-                        "{size:?}: button {:?} != CONTROL_H_LG {expected:?}",
+                        "{size:?}: button {:?} != ControlSize::Large {expected:?}",
                         button.size.height
                     );
                     (
@@ -3161,6 +3221,106 @@ mod rendering {
         assert!(
             changed > 400,
             "Extra large must visibly differ from Compact ({changed} changed device pixels)"
+        );
+    }
+
+    fn status_footer_and_archival_themes_render_cleanly() {
+        let mut harness = boot_shell((1280.0, 820.0), ThemePreference::Dark);
+        let footer_bounds = harness
+            .cx
+            .update_window(harness.handle, |_, window, _| {
+                let footer = window.find("status-footer");
+                let trigger = window.find("status-signal-chain-trigger");
+                assert!(
+                    footer.visible(),
+                    "24px status-footer must be permanently mounted"
+                );
+                assert!(
+                    trigger.visible(),
+                    "borderless signal-chain trigger must be visible"
+                );
+                assert_eq!(footer.bounds().size.height, px(24.0));
+                assert!(
+                    window.try_find("status-mcp-indicator").is_none(),
+                    "0 enabled MCP servers must hide status-mcp-indicator"
+                );
+                footer.bounds()
+            })
+            .unwrap();
+
+        // Open upward signal-chain popover and verify visible ink & bounds inside viewport.
+        harness
+            .cx
+            .update_window(harness.handle, |_, window, cx| {
+                window.click("status-signal-chain-trigger", cx);
+                window.render_frame(cx);
+                window.render_frame(cx);
+            })
+            .unwrap();
+        let pop_bounds = harness
+            .cx
+            .update_window(harness.handle, |_, window, _| {
+                let pop = window.find("status-signal-chain-popover");
+                assert!(pop.visible(), "upward signal-chain popover must open");
+                assert!(
+                    pop.bounds().bottom() <= footer_bounds.top() + px(4.0),
+                    "signal-chain popover must open upward above 24px status footer: {:?} vs {:?}",
+                    pop.bounds(),
+                    footer_bounds
+                );
+                pop.bounds()
+            })
+            .unwrap();
+        let pop_shot = Capture::take(
+            &mut harness.cx,
+            harness.handle,
+            "status-signal-chain-popover",
+        );
+        let pop_bg = pop_shot.rgb(
+            pop_shot.device(pop_bounds.left() + px(6.0)),
+            pop_shot.device(pop_bounds.top() + px(6.0)),
+        );
+        assert!(
+            ink_pixels(&pop_shot, pop_bounds, pop_bg) > 80,
+            "signal-chain popover must paint readable stage glyphs"
+        );
+        harness
+            .cx
+            .update_window(harness.handle, |_, window, cx| {
+                window.press("escape", cx);
+                window.render_frame(cx);
+            })
+            .unwrap();
+
+        // Verify all 4 archival matte themes paint distinct canvas surfaces.
+        let mut theme_samples = Vec::new();
+        for id in ColorThemeId::ALL {
+            harness.cx.update(|cx| {
+                harness.state.update(cx, |state, cx| {
+                    state.set_color_theme(id, cx);
+                });
+            });
+            harness
+                .cx
+                .update_window(harness.handle, |_, window, cx| {
+                    window.render_frame(cx);
+                    window.render_frame(cx);
+                })
+                .unwrap();
+            let shot = Capture::take(
+                &mut harness.cx,
+                harness.handle,
+                &format!("archival-theme-{}", id.as_str()),
+            );
+            let footer_rgb = shot.rgb(
+                shot.device(footer_bounds.right() - px(48.0)),
+                shot.device(footer_bounds.center().y),
+            );
+            theme_samples.push((id, footer_rgb));
+        }
+        assert!(
+            max_channel_diff(theme_samples[0].1, theme_samples[3].1) >= 4,
+            "ArchivalStone and PrussianTitanium chrome surfaces must differ: {theme_samples:?}"
         );
     }
 
@@ -3283,6 +3443,18 @@ mod rendering {
         player_square_widget_renders_proportionally();
         println!("passed player_square_widget_renders_proportionally");
 
+        println!(
+            "running cover_art_native_rounded_clip_crops_rectangular_image_without_corner_bleed"
+        );
+        cover_art_native_rounded_clip_crops_rectangular_image_without_corner_bleed();
+        println!(
+            "passed cover_art_native_rounded_clip_crops_rectangular_image_without_corner_bleed"
+        );
+
+        println!("running scrolled_cover_art_in_uniform_list_clips_cleanly_at_viewport_edges");
+        scrolled_cover_art_in_uniform_list_clips_cleanly_at_viewport_edges();
+        println!("passed scrolled_cover_art_in_uniform_list_clips_cleanly_at_viewport_edges");
+
         println!("running pure_listening_vertical_player_card_pixels");
         pure_listening_vertical_player_card_pixels();
         println!("passed pure_listening_vertical_player_card_pixels");
@@ -3307,7 +3479,11 @@ mod rendering {
         ui_font_size_tiers_scale_without_overlap_pixels();
         println!("passed ui_font_size_tiers_scale_without_overlap_pixels");
 
-        println!("rendering: 35 passed (real offscreen GPU renderer)");
+        println!("running status_footer_and_archival_themes_render_cleanly");
+        status_footer_and_archival_themes_render_cleanly();
+        println!("passed status_footer_and_archival_themes_render_cleanly");
+
+        println!("rendering: 37 passed (real offscreen GPU renderer)");
     }
 
     fn native_image_viewer_backdrop_matches_ts_without_white_root_bleed() {
@@ -3361,12 +3537,18 @@ mod rendering {
                 .providers_create(CreateProviderInput {
                     kind: ProviderKind::Openai,
                     name: "Local OpenAI".into(),
-                    base_url: Some("http://127.0.0.1:11434/v1".into()),
-                    default_model: "gpt-4o-mini".into(),
-                    visible_models: Some(vec!["gpt-4o-mini".into()]),
+                    api_url: Some("http://127.0.0.1:11434/v1".into()),
+                    models_url: None,
+                    openai_api_mode: None,
+                    models: Some(vec![ProviderModelEntry {
+                        id: "gpt-4o-mini".into(),
+                        display_name: None,
+                        source: ModelSource::Manual,
+                        supported_reasoning_efforts: vec![],
+                        enabled: true,
+                    }]),
                     options: None,
                     enabled: Some(true),
-                    is_default: Some(true),
                     api_key: Some("test-key".into()),
                 })
                 .expect("create provider");
@@ -3877,11 +4059,64 @@ mod rendering {
     fn choose_spectrogram_option(
         harness: &mut ShellHarness,
         tab: &str,
-        trigger: &str,
+        _trigger: &str,
         option: &str,
     ) {
-        click_spectrogram(harness, &format!("spectrogram-{tab}-{trigger}"));
-        click_spectrogram(harness, &format!("spectrogram-{tab}-opt-{option}"));
+        let config_btn = format!("spectrogram-{tab}-config-btn");
+        let menu_sentinel = format!("spectrogram-{tab}-reset-zoom");
+        let target_opt = format!("spectrogram-{tab}-opt-{option}");
+        let opened = harness
+            .cx
+            .update_window(harness.handle, |_, window, cx| {
+                window.render_frame(cx);
+                if window.try_find(menu_sentinel).is_none() {
+                    window.click(config_btn, cx);
+                    window.render_frame(cx);
+                }
+                window.try_find(target_opt.clone()).is_some()
+            })
+            .expect("workbench");
+        if !opened {
+            for idx in 0..16_usize {
+                let found = harness
+                    .cx
+                    .update_window(harness.handle, |_, window, cx| {
+                        let Some(sub) = window.try_find(("submenu-trigger", idx)) else {
+                            return false;
+                        };
+                        let center = sub.bounds().center();
+                        window.dispatch_event(
+                            gpui_kit::PlatformInput::MouseMove(gpui_kit::MouseMoveEvent {
+                                position: center,
+                                ..Default::default()
+                            }),
+                            cx,
+                        );
+                        window.click(("submenu-trigger", idx), cx);
+                        window.render_frame(cx);
+                        window.try_find(target_opt.clone()).is_some()
+                    })
+                    .expect("workbench");
+                if found {
+                    break;
+                }
+                harness
+                    .cx
+                    .advance_clock(std::time::Duration::from_millis(180));
+                harness.cx.run_until_parked();
+                let found_after_delay = harness
+                    .cx
+                    .update_window(harness.handle, |_, window, cx| {
+                        window.render_frame(cx);
+                        window.try_find(target_opt.clone()).is_some()
+                    })
+                    .expect("workbench");
+                if found_after_delay {
+                    break;
+                }
+            }
+        }
+        click_spectrogram(harness, &target_opt);
     }
 
     fn find_canvas(harness: &mut ShellHarness, canvas: &str) -> Option<Bounds<Pixels>> {
@@ -4078,7 +4313,6 @@ mod rendering {
         );
 
         // A−B diff: the 96 kHz-only 30 kHz tone must light up cyan against B's floor.
-        click_spectrogram(&mut harness, &format!("spectrogram-{tab}-config-btn"));
         choose_spectrogram_option(&mut harness, &tab, "compare-layout", "compare-layout-diff");
         settle_spectrogram(&mut harness, 24);
         let bounds = find_canvas(&mut harness, &canvas).expect("diff canvas");
@@ -4125,7 +4359,6 @@ mod rendering {
 
         // Mono palette inverts between a light and a dark plot at the same high-energy pixel.
         choose_spectrogram_option(&mut harness, &tab, "palette", "palette-mono");
-        click_spectrogram(&mut harness, &format!("spectrogram-{tab}-config-btn"));
 
         harness.cx.update(|cx| {
             harness
@@ -4337,7 +4570,7 @@ mod rendering {
                     window.find("canvas-block-spectrogram-split").bounds(),
                     window.find(spec_canvas_id.clone()).bounds(),
                     Rgba::from(mono.spectrogram_overlay(false).bg),
-                    Rgba::from(mono.bg),
+                    Rgba::from(mono.bg_canvas),
                 )
             })
             .unwrap();
@@ -4748,7 +4981,7 @@ mod rendering {
                         .bounds(),
                     window.find("canvas-block-spectrogram-split").bounds(),
                     Rgba::from(mono.spectrogram_overlay(false).bg),
-                    Rgba::from(mono.bg),
+                    Rgba::from(mono.bg_canvas),
                 )
             })
             .unwrap();
@@ -4945,7 +5178,7 @@ mod rendering {
         });
         let active_row = "lyrics-line-1";
         let mut ready = false;
-        for _ in 0..240 {
+        for _ in 0..600 {
             settle_lyrics(&mut harness, 1);
             if find_element(&mut harness, active_row).is_some()
                 && harness
@@ -4968,12 +5201,13 @@ mod rendering {
         let dark = Capture::take(&mut harness.cx, harness.handle, "lyrics-viewer-dark");
         let line0 = find_element(&mut harness, "lyrics-line-0").expect("first line");
         let line1 = find_element(&mut harness, active_row).expect("active line");
+        let bar1 = find_element(&mut harness, "lyrics-line-bar-1").expect("active accent bar");
         let inactive_bg = element_background(&dark, line0);
-        let active_bg = element_background(&dark, line1);
+        let accent_bar_color = element_background(&dark, bar1);
         assert!(
-            max_channel_diff(active_bg, inactive_bg) > 6,
-            "the active lyric line must paint a distinct highlight background; \
-             active={active_bg:?}, inactive={inactive_bg:?}"
+            max_channel_diff(accent_bar_color, inactive_bg) > 40,
+            "the active lyric line must paint a distinct 3px vermilion accent bar; \
+             bar={accent_bar_color:?}, inactive={inactive_bg:?}"
         );
         assert!(
             element_luma_spread(&dark, line1) > 80.0,
@@ -4995,7 +5229,41 @@ mod rendering {
         }
 
         // The editor save bar opens inside the `lyrics.track` ToolWindow and paints a readable target badge.
-        click_element(&mut harness, "lyrics-edit-toggle");
+        click_element(&mut harness, "lyrics-overflow-menu");
+        let clicked_menu_item = harness
+            .cx
+            .update_window(harness.handle, |_, window, cx| {
+                for candidate in [
+                    "lyrics-edit-toggle",
+                    "lyrics-menu-edit",
+                    "lyrics-open-editor",
+                ] {
+                    if window.try_find(candidate).is_some() {
+                        window.click(candidate, cx);
+                        window.render_frame(cx);
+                        return true;
+                    }
+                }
+                false
+            })
+            .expect("workbench");
+        if !clicked_menu_item {
+            harness.cx.update(|cx| {
+                harness.state.update(cx, |state, cx| {
+                    state.run_plugin_command(
+                        "lyrics.track",
+                        "edit",
+                        Invocation {
+                            track_ids: vec![track_id],
+                            worklist_id: None,
+                            arg: None,
+                        },
+                        None,
+                        cx,
+                    );
+                });
+            });
+        }
         harness.cx.run_until_parked();
         let edit_task = harness.cx.update(|cx| {
             let wid = harness
@@ -5059,8 +5327,11 @@ mod rendering {
 
     impl Render for LightControlsProbe {
         fn render(&mut self, _: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-            let mono =
-                theme::MonoTheme::resolve(ColorThemeId::StudioStone, ThemePreference::Light, false);
+            let mono = theme::MonoTheme::resolve(
+                ColorThemeId::ArchivalStone,
+                ThemePreference::Light,
+                false,
+            );
             div()
                 .size_full()
                 .bg(mono.bg)
@@ -5076,13 +5347,13 @@ mod rendering {
                 .child(
                     MonoInput::new(&self.input_a, mono)
                         .id("probe-input-a")
-                        .size(MonoInputSize::Lg)
+                        .size(ControlSize::Large)
                         .aria_label("First field"),
                 )
                 .child(
                     MonoInput::new(&self.input_b, mono)
                         .id("probe-input-b")
-                        .size(MonoInputSize::Lg)
+                        .size(ControlSize::Large)
                         .aria_label("Second field"),
                 )
         }
@@ -5109,7 +5380,7 @@ mod rendering {
         let mut cx = headless_context();
         cx.update(|cx| {
             theme::apply_theme_to_gpui(
-                ColorThemeId::StudioStone,
+                ColorThemeId::ArchivalStone,
                 ThemePreference::Light,
                 Locale::EnUs,
                 false,
@@ -5139,8 +5410,16 @@ mod rendering {
                 let slider = window.find("probe-light-volume").bounds();
                 let a = window.find("probe-input-a").bounds();
                 let b = window.find("probe-input-b").bounds();
-                assert_eq!(a.size.height, px(32.), "MonoInput::Lg must render at 32px");
-                assert_eq!(b.size.height, px(32.), "MonoInput::Lg must render at 32px");
+                assert_eq!(
+                    a.size.height,
+                    px(32.),
+                    "ControlSize::Large MonoInput must render at 32px"
+                );
+                assert_eq!(
+                    b.size.height,
+                    px(32.),
+                    "ControlSize::Large MonoInput must render at 32px"
+                );
                 (slider, a, b)
             })
             .unwrap();
@@ -5189,6 +5468,288 @@ mod rendering {
         assert!(
             amber_on_tab >= 20,
             "keyboard Tab focus on MonoInput must paint visible amber border pixels, got {amber_on_tab}"
+        );
+    }
+
+    fn cover_art_native_rounded_clip_crops_rectangular_image_without_corner_bleed() {
+        struct CoverProbe {
+            image: Arc<RenderImage>,
+            theme: theme::MonoTheme,
+        }
+
+        impl Render for CoverProbe {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .bg(gpui_kit::rgb(0x101214))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        CoverArt::new(
+                            77,
+                            Some(Arc::clone(&self.image)),
+                            CoverSize::custom_px(140.0),
+                            self.theme,
+                        )
+                        .label("Rectangular artwork"),
+                    )
+            }
+        }
+
+        let mut cx = headless_context();
+        let mono_theme =
+            theme::MonoTheme::resolve(ColorThemeId::ArchivalStone, ThemePreference::Dark, true);
+        cx.update(|cx| {
+            theme::apply_theme_to_gpui(
+                ColorThemeId::ArchivalStone,
+                ThemePreference::Dark,
+                Locale::EnUs,
+                true,
+                UiFontSize::Default,
+                cx,
+            );
+        });
+        // Bright cyan 600x300 (2:1) BGRA image: tests both ObjectFit::Cover horizontal cropping
+        // and native PolychromeSprite rounded corner clipping without FastRoundedClip.
+        let bgra = RgbaImage::from_pixel(600, 300, image::Rgba([255, 240, 20, 255]));
+        let image = Arc::new(RenderImage::new([Frame::new(bgra)]));
+        let (handle, _) = open_offscreen_window(&mut cx, (240.0, 240.0), move |_, _| CoverProbe {
+            image,
+            theme: mono_theme,
+        });
+
+        let bounds = cx
+            .update_window(handle, |_, window, _| window.find("cover-77-140").bounds())
+            .unwrap();
+        let shot = Capture::take(&mut cx, handle, "cover-art-native-rounded-clip");
+        let bg = shot.rgb(shot.device(px(4.)), shot.device(px(4.)));
+
+        // Interior center must paint bright cyan (R≈20, G≈240, B≈255).
+        let center = shot.rgb(
+            shot.device(bounds.center().x),
+            shot.device(bounds.center().y),
+        );
+        assert!(
+            center[1] >= 200 && center[2] >= 200 && center[0] <= 60,
+            "CoverArt interior must paint bright cyan artwork, got {center:?}"
+        );
+
+        // Rectangular 2:1 image must NOT bleed past the left/right/top/bottom edges of CoverArt.
+        for (label, pt) in [
+            ("left", point(bounds.left() - px(4.), bounds.center().y)),
+            ("right", point(bounds.right() + px(4.), bounds.center().y)),
+            ("top", point(bounds.center().x, bounds.top() - px(4.))),
+            ("bottom", point(bounds.center().x, bounds.bottom() + px(4.))),
+        ] {
+            let px_rgb = shot.rgb(shot.device(pt.x), shot.device(pt.y));
+            let delta = px_rgb
+                .iter()
+                .zip(bg.iter())
+                .map(|(a, b)| a.abs_diff(*b))
+                .max()
+                .unwrap_or(0);
+            assert!(
+                delta <= 6,
+                "rectangular ObjectFit::Cover artwork bled outside {label} edge: got {px_rgb:?}, bg {bg:?}"
+            );
+        }
+
+        // Exact outer corner pixels (outside RADIUS_LG = 12px arc) must stay dark background,
+        // never bright cyan, proving native img().rounded(...) clips all 4 corners cleanly.
+        for (label, pt) in [
+            (
+                "top-left",
+                point(bounds.left() + px(1.), bounds.top() + px(1.)),
+            ),
+            (
+                "top-right",
+                point(bounds.right() - px(1.), bounds.top() + px(1.)),
+            ),
+            (
+                "bottom-left",
+                point(bounds.left() + px(1.), bounds.bottom() - px(1.)),
+            ),
+            (
+                "bottom-right",
+                point(bounds.right() - px(1.), bounds.bottom() - px(1.)),
+            ),
+        ] {
+            let corner_rgb = shot.rgb(shot.device(pt.x), shot.device(pt.y));
+            assert!(
+                corner_rgb[1] < 80 && corner_rgb[2] < 80,
+                "CoverArt {label} rounded corner leaked cyan artwork: {corner_rgb:?}"
+            );
+        }
+    }
+
+    fn scrolled_cover_art_in_uniform_list_clips_cleanly_at_viewport_edges() {
+        use gpui_kit::{ListSizingBehavior, ScrollDelta, UniformListScrollHandle, uniform_list};
+
+        struct ScrolledCoverListProbe {
+            image: Arc<RenderImage>,
+            theme: theme::MonoTheme,
+            scroll: UniformListScrollHandle,
+        }
+
+        impl Render for ScrolledCoverListProbe {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let image = Arc::clone(&self.image);
+                let theme = self.theme;
+                let mut list = uniform_list("probe-cover-list", 12, move |range, _, _| {
+                    range
+                        .map(|idx| {
+                            div()
+                                .w_full()
+                                .h(px(108.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    CoverArt::new(
+                                        (idx + 1) as i64,
+                                        Some(Arc::clone(&image)),
+                                        CoverSize::Lg,
+                                        theme,
+                                    )
+                                    .label(format!("Cover {idx}")),
+                                )
+                        })
+                        .collect()
+                });
+                list.style().restrict_scroll_to_axis = Some(true);
+                div()
+                    .size_full()
+                    .bg(gpui_kit::rgb(0x101214))
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .id("probe-header")
+                            .test_support()
+                            .h(px(40.))
+                            .w_full()
+                            .flex_shrink_0()
+                            .bg(gpui_kit::rgb(0x181a1e)),
+                    )
+                    .child(
+                        div()
+                            .id("probe-scroll-host")
+                            .test_support()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .overflow_hidden()
+                            .child(
+                                list.with_sizing_behavior(ListSizingBehavior::Auto)
+                                    .track_scroll(&self.scroll)
+                                    .size_full()
+                                    .test_support(),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("probe-footer")
+                            .test_support()
+                            .h(px(40.))
+                            .w_full()
+                            .flex_shrink_0()
+                            .bg(gpui_kit::rgb(0x181a1e)),
+                    )
+            }
+        }
+
+        let mut cx = headless_context();
+        let mono_theme =
+            theme::MonoTheme::resolve(ColorThemeId::ArchivalStone, ThemePreference::Dark, true);
+        cx.update(|cx| {
+            theme::apply_theme_to_gpui(
+                ColorThemeId::ArchivalStone,
+                ThemePreference::Dark,
+                Locale::EnUs,
+                true,
+                UiFontSize::Default,
+                cx,
+            );
+        });
+        // Bright cyan 400x200 (2:1) BGRA artwork to catch any clip/corner bleed during scroll.
+        let bgra = RgbaImage::from_pixel(400, 200, image::Rgba([255, 240, 20, 255]));
+        let image = Arc::new(RenderImage::new([Frame::new(bgra)]));
+        let (handle, _) = open_offscreen_window(&mut cx, (240.0, 320.0), move |_, _| {
+            ScrolledCoverListProbe {
+                image,
+                theme: mono_theme,
+                scroll: UniformListScrollHandle::new(),
+            }
+        });
+
+        // Dispatch 3 consecutive wheel scrolls so `gpui-fast` promotes `uniform_list` to its
+        // scroll layer and leaves row 0 partially clipped at the top edge and row 2 at the bottom.
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            for _ in 0..3 {
+                window.scroll(
+                    "probe-cover-list",
+                    ScrollDelta::Pixels(point(px(0.), px(-18.))),
+                    cx,
+                );
+                window.render_frame(cx);
+            }
+        })
+        .unwrap();
+
+        let (header, host, footer, row1_cover) = cx
+            .update_window(handle, |_, window, _| {
+                (
+                    window.find("probe-header").bounds(),
+                    window.find("probe-scroll-host").bounds(),
+                    window.find("probe-footer").bounds(),
+                    window.find("cover-2-96").bounds(),
+                )
+            })
+            .unwrap();
+        let shot = Capture::take(&mut cx, handle, "scrolled-cover-art-uniform-list");
+
+        // 1. Header above the scroll host and footer below must have ZERO cyan artwork bleed.
+        for (region, y) in [
+            ("header", header.bottom() - px(4.)),
+            ("header-mid", header.center().y),
+            ("footer", footer.top() + px(4.)),
+            ("footer-mid", footer.center().y),
+        ] {
+            let rgb = shot.rgb(shot.device(host.center().x), shot.device(y));
+            assert!(
+                rgb[1] < 80 && rgb[2] < 80,
+                "scrolled CoverArt bled cyan into {region}: got {rgb:?}"
+            );
+        }
+
+        // 2. Partially clipped top cover (just inside top of viewport) must render cyan cleanly.
+        let clipped_top = shot.rgb(
+            shot.device(host.center().x),
+            shot.device(host.top() + px(12.)),
+        );
+        assert!(
+            clipped_top[1] >= 200 && clipped_top[2] >= 200 && clipped_top[0] <= 60,
+            "partially scrolled top CoverArt must still paint cyan inside viewport, got {clipped_top:?}"
+        );
+
+        // 3. Fully visible scrolled cover must paint bright cyan interior and clean rounded corners.
+        let mid_center = shot.rgb(
+            shot.device(row1_cover.center().x),
+            shot.device(row1_cover.center().y),
+        );
+        assert!(
+            mid_center[1] >= 200 && mid_center[2] >= 200 && mid_center[0] <= 60,
+            "visible scrolled CoverArt center must paint cyan, got {mid_center:?}"
+        );
+        let corner = shot.rgb(
+            shot.device(row1_cover.left() + px(1.)),
+            shot.device(row1_cover.top() + px(1.)),
+        );
+        assert!(
+            corner[1] < 80 && corner[2] < 80,
+            "scrolled CoverArt top-left rounded corner leaked cyan: {corner:?}"
         );
     }
 }

@@ -495,7 +495,7 @@ int bits_per_sample(const AudioProperties* audio) {
   }
   if (const auto* properties =
           dynamic_cast<const WavPack::Properties*>(audio)) {
-    return properties->bitsPerSample();
+    return properties->isDsd() ? 1 : properties->bitsPerSample();
   }
   if (const auto* properties = dynamic_cast<const ASF::Properties*>(audio)) {
     return properties->bitsPerSample();
@@ -572,7 +572,8 @@ void format_names(const File* file, const AudioProperties* audio,
     codec = "ape";
     container = "ape";
   } else if (dynamic_cast<const WavPack::File*>(file)) {
-    codec = "wavpack";
+    const auto* properties = dynamic_cast<const WavPack::Properties*>(audio);
+    codec = (properties && properties->isDsd()) ? "dsd" : "wavpack";
     container = "wavpack";
   } else if (dynamic_cast<const ASF::File*>(file)) {
     codec = "wma";
@@ -1213,7 +1214,15 @@ rv_taglib_metadata* read_from_handle(const rv_taglib_file& file,
   if (audio) {
     metadata.value->length_ms = audio->lengthInMilliseconds();
     metadata.value->bitrate = audio->bitrate();
-    metadata.value->sample_rate = audio->sampleRate();
+    int sample_rate = audio->sampleRate();
+    if (const auto* wv_props = dynamic_cast<const WavPack::Properties*>(audio);
+        wv_props && wv_props->isDsd()) {
+      if (sample_rate > 0 &&
+          sample_rate <= std::numeric_limits<int>::max() / 8) {
+        sample_rate *= 8;
+      }
+    }
+    metadata.value->sample_rate = sample_rate;
     metadata.value->channels = audio->channels();
     metadata.value->bits_per_sample = bits_per_sample(audio);
   }

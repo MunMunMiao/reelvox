@@ -10,8 +10,9 @@ use gpui_kit::{
     Window, px, size,
 };
 use rv_app::AppService;
+use rv_components::ToastTone;
 use rv_core::{Locale, MenuAction, TabRecord, WorklistSummary};
-use rv_ui_kit::{components::ToastTone, theme::MonoTheme};
+use rv_ui_kit::theme::MonoTheme;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::runtime::Handle;

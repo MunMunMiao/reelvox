@@ -9,8 +9,9 @@ use gpui_kit::{
     App, AppContext, Entity, Pixels, RenderImage, SharedString, Size, TestAppContext, Window,
 };
 use rv_app::{AppService, PlayerStatus};
+use rv_components::ToastTone;
 use rv_core::{Locale, TabRecord, WorklistSummary};
-use rv_ui_kit::{components::ToastTone, theme::MonoTheme};
+use rv_ui_kit::theme::MonoTheme;
 use serde_json::Value;
 use tokio::runtime::{Builder, Handle, Runtime};
 use tokio::sync::oneshot;

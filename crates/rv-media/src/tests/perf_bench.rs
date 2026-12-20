@@ -311,6 +311,11 @@ fn batch_transcode_tracks_cancel_synchronously_reaps_all_children_and_cleans_tem
                     dest_dir: Some(dest_dir.clone()),
                     preset_id: TranscodePresetId::Flac,
                     cancel: Some(cancel),
+                    encoder_preferences: rv_core::EncoderPreferences {
+                        flac_encoder: rv_core::FlacEncoderPreference::Ffmpeg,
+                        ..Default::default()
+                    },
+                    ..Default::default()
                 },
             )
             .await
@@ -400,6 +405,7 @@ async fn cue_hybrid_slicing_and_metadata_carry_are_sample_accurate() {
             dest_dir: Some(out_dir),
             preset_id: TranscodePresetId::Flac,
             cancel: None,
+            ..Default::default()
         },
     )
     .await
@@ -459,11 +465,12 @@ async fn transcode_rejects_empty_zero_byte_output_and_skips_ffprobe_on_taglib_wa
         dest_dir: Some(dest.clone()),
         preset_id: TranscodePresetId::Flac,
         stem: Some("broken".into()),
-        id3v2_version: None,
-        time_range: None,
-        tag_overrides: None,
-        cancel: None,
         ffmpeg_path: Some(empty_ffmpeg),
+        encoder_preferences: rv_core::EncoderPreferences {
+            flac_encoder: rv_core::FlacEncoderPreference::Ffmpeg,
+            ..Default::default()
+        },
+        ..Default::default()
     })
     .await
     .unwrap_err();
@@ -479,11 +486,7 @@ async fn transcode_rejects_empty_zero_byte_output_and_skips_ffprobe_on_taglib_wa
         dest_dir: Some(wav_dest),
         preset_id: TranscodePresetId::Wav,
         stem: Some("fast24".into()),
-        id3v2_version: None,
-        time_range: None,
-        tag_overrides: None,
-        cancel: None,
-        ffmpeg_path: None,
+        ..Default::default()
     };
     let wav_out = with_env_override(
         &[("RV_FFPROBE_PATH", non_existent_ffprobe.to_str())],
@@ -818,11 +821,8 @@ async fn benchmark_media_pipeline_throughput() {
             dest_dir: Some(out_dir.clone()),
             preset_id,
             stem: Some(stem.into()),
-            id3v2_version: None,
             time_range: range,
-            tag_overrides: None,
-            cancel: None,
-            ffmpeg_path: None,
+            ..Default::default()
         })
         .await
         .unwrap();

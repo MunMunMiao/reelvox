@@ -189,6 +189,7 @@ mod tests {
         let request = SpectrogramRequest {
             file_path: "unused.wav".into(),
             ffmpeg_path: None,
+            ffprobe_path: None,
             source_sample_rate: None,
             source_channels: None,
             start_ms: None,
@@ -197,6 +198,7 @@ mod tests {
             fft_size: 512,
             window: WindowKind::Hann,
             max_columns: 64,
+            subtrack: None,
         };
         let error = workers
             .spectrogram_runner()

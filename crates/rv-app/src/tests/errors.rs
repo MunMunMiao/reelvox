@@ -271,13 +271,10 @@ async fn rpc_distinguishes_omitted_nullable_and_safe_integer_fields() {
             "worklists.addPaths",
             json!({"worklistId":1,"paths":["a"],"full":null}),
         ),
-        (
-            "settings.set",
-            json!({"playback":{"volume":0.5,"transcodeFallback":true}}),
-        ),
+        ("settings.set", json!({"playback":{"volume":0.5}})),
         (
             "providers.create",
-            json!({"name":"p","kind":"ollama","defaultModel":"m","enabled":null}),
+            json!({"name":"p","kind":"openai","apiUrl":"http://127.0.0.1:9","enabled":null}),
         ),
         (
             "mcp.create",
@@ -312,7 +309,7 @@ async fn rpc_distinguishes_omitted_nullable_and_safe_integer_fields() {
         .app
         .dispatch(
             "settings.set",
-            json!({"playback":{"volume":0.5,"transcodeFallback":true,"cacheLimitBytes":null}}),
+            json!({"playback":{"volume":0.5,"cacheLimitBytes":null}}),
         )
         .await
         .unwrap();
@@ -392,10 +389,10 @@ async fn rpc_rejects_nested_positional_structs_and_unsafe_integers() {
             "settings.set",
             json!({"playback":[0.5, true, null, "sequential"]}),
         ),
-        ("settings.set", json!({"startup":[true]})),
+        ("settings.set", json!({"diagnostics":["info"]})),
         (
             "settings.set",
-            json!({"playback":{"volume":0.5,"transcodeFallback":true,"cacheLimitBytes":unsafe_integer}}),
+            json!({"playback":{"volume":0.5,"cacheLimitBytes":unsafe_integer}}),
         ),
         (
             "windows.openToolWindow",
@@ -498,19 +495,31 @@ async fn provider_list_models_rpc_times_out_at_ten_seconds() {
         let (mut socket, _) = listener.accept().await.unwrap();
         let mut request = [0; 2048];
         let received = socket.read(&mut request).await.unwrap();
-        assert!(request[..received].starts_with(b"GET /models "));
-        tokio::time::sleep(std::time::Duration::from_secs(11)).await;
+        assert!(
+            request[..received].starts_with(b"GET /models ")
+                || request[..received].starts_with(b"GET /v1/models ")
+        );
+        tokio::time::sleep(std::time::Duration::from_secs(35)).await;
         let _ = socket
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
             .await;
     });
-    let provider = test.app.dispatch("providers.create", json!({
-        "kind":"openai-compatible","name":"slow probe","baseUrl":base,"defaultModel":"fallback",
-    })).await.unwrap();
+    let provider = test
+        .app
+        .dispatch(
+            "providers.create",
+            json!({
+                "kind":"openai",
+                "name":"slow probe",
+                "apiUrl":base,
+            }),
+        )
+        .await
+        .unwrap();
     let started = std::time::Instant::now();
     let result = test
         .app
-        .dispatch("providers.listModels", json!({"id":provider["id"]}))
+        .dispatch("providers.fetchModels", json!({"id":provider["id"]}))
         .await;
     reply.abort();
     assert_eq!(result.unwrap_err().code, RpcErrorCode::Timeout);

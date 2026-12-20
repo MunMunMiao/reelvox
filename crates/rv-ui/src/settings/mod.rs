@@ -1,16 +1,15 @@
-//! Settings dialog: searchable sidebar, breadcrumb header, and application preferences and plugin pages.
-//!
-//! The active tab stays on [`crate::state::WorkbenchState`]. This view owns the
-//! form state, the async bridge into [`rv_app::AppService`], and the modal chrome.
+//! Settings dialog: 196px grouped sidebar, 3/4-level breadcrumb header, 6 system pages, and plugin pages.
 
 mod about;
 mod appearance;
 mod chrome;
-mod general;
+mod decoding;
 mod header;
 mod keyboard;
-mod playback;
+mod output_devices;
+mod playback_control;
 mod plugin_pages;
+mod proxy;
 mod search_index;
 mod search_results;
 mod sidebar;
@@ -27,29 +26,32 @@ use std::future::Future;
 use crate::plugins::PluginRegistry;
 use crate::state::{SettingsTab, WorkbenchState};
 use gpui_kit::assets::IconName;
-use gpui_kit::base::{LogicalStyledExt as _, TestSupportExt, TestTextExt};
-use rv_plugin_api::settings::retry_banner;
-use rv_ui_kit::components::modal_dialog::ModalDialog;
-use rv_ui_kit::components::panel::describe;
-use rv_ui_kit::components::{Crumb, MonoBreadcrumb, MonoButton, MonoButtonVariant};
-use rv_ui_kit::theme::MonoTheme;
-
-use gpui_kit::component::input::{Enter, Escape, InputEvent, InputState, MoveDown, MoveUp};
-use gpui_kit::component::slider::SliderEvent;
+use gpui_kit::base::input::{Enter, Escape, InputEvent, InputState, MoveDown, MoveUp};
+use gpui_kit::base::{IndexPath, LogicalStyledExt as _, TestSupportExt, TestTextExt};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     App, Context, Entity, EntityInputHandler, FocusHandle, Focusable, IntoElement, ParentElement,
     Render, Role, ScrollHandle, Styled, Subscription, Window, div, px,
 };
+use rv_components::modal_dialog::ModalDialog;
+use rv_components::panel::describe;
+use rv_components::{
+    Crumb, Divider, DividerTone, MonoBreadcrumb, MonoButton, MonoButtonVariant, SelectEvent,
+    SelectState,
+};
+use rv_plugin_api::settings::retry_banner;
+use rv_ui_kit::theme::MonoTheme;
 
 use chrome::Probe;
 use keyboard::{handle_escape, handle_key, handle_search_key};
 use search_index::{SearchTarget, SettingsSearchEntry};
 
-pub(super) const TABS: [SettingsTab; 4] = [
-    SettingsTab::General,
+pub(super) const TABS: [SettingsTab; 6] = [
     SettingsTab::Appearance,
-    SettingsTab::Playback,
+    SettingsTab::PlaybackControl,
+    SettingsTab::Decoding,
+    SettingsTab::OutputDevice,
+    SettingsTab::Proxy,
     SettingsTab::About,
 ];
 
@@ -58,7 +60,7 @@ pub struct SettingsDialogView {
     state: Entity<WorkbenchState>,
     focus: FocusHandle,
     tab_focus: [FocusHandle; TABS.len()],
-    locale_select: Entity<gpui_kit::component::select::SelectState<Vec<general::LocaleChoice>>>,
+    locale_select: Entity<SelectState<Vec<appearance::LocaleChoice>>>,
     return_focus: Option<FocusHandle>,
     search: Entity<InputState>,
     search_query: String,
@@ -76,8 +78,9 @@ pub struct SettingsDialogView {
     pending_sidebar_focus: bool,
     pending_tab_focus: bool,
     last_tab: SettingsTab,
-    armed_root: Option<(String, FocusHandle)>,
-    playback: playback::PlaybackPane,
+    playback_control: playback_control::PlaybackControlPane,
+    output_devices: output_devices::OutputDevicesPane,
+    proxy: proxy::ProxyPane,
     about: about::AboutPane,
     plugin_pages: Vec<plugin_pages::PluginPage>,
     _subs: Vec<Subscription>,
@@ -88,47 +91,29 @@ crate::impl_debug_non_exhaustive!(SettingsDialogView);
 impl SettingsDialogView {
     /// Build the dialog, its inputs, and the bridges back to the workbench.
     pub fn new(state: Entity<WorkbenchState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let snapshot = state.read(cx);
-        let locale = snapshot.locale();
-        let volume = (snapshot.settings().playback.volume.clamp(0.0, 1.0) * 100.0) as f32;
-        let session_open = snapshot.settings_open();
-        let last_tab = snapshot.settings_tab();
-        let search_placeholder = snapshot.t("settings.search.placeholder");
+        let (locale, crossfade_secs, proxy_settings, session_open, last_tab, search_placeholder) = {
+            let snapshot = state.read(cx);
+            let secs = match snapshot.settings().playback.seamless.mode {
+                rv_core::SeamlessMode::Crossfade { duration_secs, .. } => duration_secs,
+                _ => 4.0,
+            };
+            (
+                snapshot.locale(),
+                secs,
+                snapshot.settings().proxy.clone(),
+                snapshot.settings_open(),
+                snapshot.settings_tab(),
+                snapshot.t("settings.search.placeholder"),
+            )
+        };
         let search =
             cx.new(|cx| InputState::new(window, cx).placeholder(search_placeholder.clone()));
-        let playback = playback::PlaybackPane::new(volume, cx);
-        let locale_select = cx.new(|cx| {
-            gpui_kit::component::select::SelectState::new(
-                rv_core::SUPPORTED_LOCALES
-                    .map(general::locale_choice)
-                    .to_vec(),
-                Some(gpui_kit::component::IndexPath::new(
-                    rv_core::SUPPORTED_LOCALES
-                        .iter()
-                        .position(|item| *item == locale)
-                        .unwrap_or(0),
-                )),
-                window,
-                cx,
-            )
-        });
-        let locale_watch = cx.observe(&locale_select, |_, _, cx| cx.notify());
-        let locale_focus = locale_select.read(cx).focus_handle(cx);
-        let locale_focus_in = cx.on_focus(&locale_focus, window, |_, _, cx| cx.notify());
-        let locale_focus_out = cx.on_blur(&locale_focus, window, |_, _, cx| cx.notify());
-        let locale_sub = cx.subscribe(
-            &locale_select,
-            |this,
-             _,
-             event: &gpui_kit::component::select::SelectEvent<Vec<general::LocaleChoice>>,
-             cx| {
-                if let gpui_kit::component::select::SelectEvent::Confirm(Some(locale)) = event {
-                    this.state
-                        .update(cx, |state, cx| state.set_locale(*locale, cx));
-                    cx.notify();
-                }
-            },
-        );
+        let playback_control =
+            playback_control::PlaybackControlPane::new(crossfade_secs, &state, cx);
+        let output_devices = output_devices::OutputDevicesPane::new();
+        let proxy = proxy::ProxyPane::new(&proxy_settings, &state, window, cx);
+
+        let (locale_select, locale_subs) = Self::build_locale_select(locale, window, cx);
 
         let search_sub = cx.subscribe(&search, |this, input, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
@@ -138,26 +123,9 @@ impl SettingsDialogView {
                 cx.notify();
             }
         });
-        let volume_entity = playback.volume.clone();
-        let volume_sub = cx.subscribe(&volume_entity, |this, _slider, event: &SliderEvent, cx| {
-            match event {
-                SliderEvent::Change(value) => {
-                    let volume = f64::from(value.end()).clamp(0.0, 100.0) / 100.0;
-                    this.playback.volume_draft = Some(volume);
-                    this.state
-                        .update(cx, |state, cx| state.preview_volume(volume, cx));
-                }
-                SliderEvent::Release(value) => {
-                    let volume = f64::from(value.end()).clamp(0.0, 100.0) / 100.0;
-                    this.playback.volume_draft = None;
-                    this.state
-                        .update(cx, |state, cx| state.set_volume(volume, cx));
-                }
-            }
-            cx.notify();
-        });
+
         let watch = cx.observe(&state, |this, state, cx| {
-            this.sync_session(state.read(cx).settings_open());
+            this.sync_session(state.read(cx).settings_open(), cx);
             cx.notify();
         });
         let restore_focus = cx.on_focus_lost(window, |view, window, cx| {
@@ -168,6 +136,12 @@ impl SettingsDialogView {
                 view.focus_tab(window, cx);
             }
         });
+
+        let mut subs = vec![search_sub, watch, restore_focus];
+        subs.extend(locale_subs);
+        subs.extend(playback_control.subscriptions(cx));
+        subs.extend(proxy.subscriptions(cx));
+
         Self {
             state,
             focus: cx.focus_handle(),
@@ -190,29 +164,68 @@ impl SettingsDialogView {
             pending_sidebar_focus: session_open,
             pending_tab_focus: false,
             last_tab,
-            armed_root: None,
-            playback,
+            playback_control,
+            output_devices,
+            proxy,
             about: about::AboutPane::new(),
             plugin_pages: Vec::new(),
-            _subs: vec![
-                search_sub,
-                volume_sub,
-                watch,
-                restore_focus,
-                locale_sub,
-                locale_watch,
-                locale_focus_in,
-                locale_focus_out,
-            ],
+            _subs: subs,
         }
     }
 
-    fn sync_session(&mut self, is_open: bool) {
+    fn sync_session(&mut self, is_open: bool, cx: &mut Context<Self>) {
         if is_open != self.session_open {
             self.session_open = is_open;
+            self.locale_select.update(cx, |select, cx| select.close(cx));
             self.reset_session();
             self.pending_sidebar_focus = is_open;
         }
+    }
+
+    fn build_locale_select(
+        locale: rv_core::Locale,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (
+        Entity<SelectState<Vec<appearance::LocaleChoice>>>,
+        Vec<Subscription>,
+    ) {
+        let locale_select = cx.new(|cx| {
+            SelectState::new(
+                rv_core::SUPPORTED_LOCALES
+                    .map(appearance::locale_choice)
+                    .to_vec(),
+                Some(IndexPath::new(
+                    rv_core::SUPPORTED_LOCALES
+                        .iter()
+                        .position(|item| *item == locale)
+                        .unwrap_or(0),
+                )),
+                window,
+                cx,
+            )
+        });
+        let locale_watch = cx.observe(&locale_select, |_, _, cx| cx.notify());
+        let locale_focus = locale_select.read(cx).focus_handle(cx);
+        let locale_focus_in = cx.on_focus(&locale_focus, window, |_, _, cx| cx.notify());
+        let locale_focus_out = cx.on_blur(&locale_focus, window, |this, _, cx| {
+            this.locale_select.update(cx, |select, cx| select.close(cx));
+            cx.notify();
+        });
+        let locale_sub = cx.subscribe(
+            &locale_select,
+            |this, _, event: &SelectEvent<Vec<appearance::LocaleChoice>>, cx| {
+                if let SelectEvent::Confirm(Some(locale)) = event {
+                    this.state
+                        .update(cx, |state, cx| state.set_locale(*locale, cx));
+                }
+                cx.notify();
+            },
+        );
+        (
+            locale_select,
+            vec![locale_sub, locale_watch, locale_focus_in, locale_focus_out],
+        )
     }
 
     /// Run `future` on the workbench Tokio runtime and deliver `T` back here.
@@ -226,8 +239,6 @@ impl SettingsDialogView {
         self.state.read(cx).tokio_handle().spawn(async move {
             let _ = tx.send(future.await);
         });
-        // Poll on the GPUI executor. A raw oneshot wake from Tokio does not
-        // reliably unblock the headless test scheduler.
         cx.spawn(async move |this: gpui_kit::WeakEntity<Self>, cx| {
             let mut rx = rx;
             loop {
@@ -252,12 +263,9 @@ impl SettingsDialogView {
         self.session_generation += 1;
         self.settings_read = Probe::Idle;
         self.reset_transient_state();
-        self.playback.seen_limit = None;
-        self.playback.volume_draft = None;
-        if !matches!(self.playback.cache, Probe::Loading) {
-            self.playback.cache = Probe::Idle;
-            self.playback.cover = Probe::Idle;
-        }
+        self.playback_control.reset_session();
+        self.output_devices.devices_loaded = false;
+        self.proxy.reset_session();
         if !matches!(self.about.info, Probe::Loading) {
             self.about.info = Probe::Idle;
         }
@@ -278,7 +286,7 @@ impl SettingsDialogView {
             self.about.exported_path = None;
         }
         self.about.open_licence = None;
-        self.armed_root = None;
+        self.proxy.test_status = None;
     }
 
     fn tab_focus(&self, tab: SettingsTab) -> &FocusHandle {
@@ -297,6 +305,8 @@ impl SettingsDialogView {
     fn focused_input(&self, window: &Window, cx: &App) -> Option<Entity<InputState>> {
         if self.search.read(cx).focus_handle(cx).is_focused(window) {
             Some(self.search.clone())
+        } else if let Some(proxy_input) = self.proxy.focused_input(window, cx) {
+            Some(proxy_input)
         } else {
             self.active_plugin_controls()?
                 .read(cx)
@@ -318,8 +328,6 @@ impl SettingsDialogView {
         self.read_settings_once_written(retry, cx);
     }
 
-    /// The read runs once this window's own settings writes have landed, so a change still
-    /// being written is never mistaken for a stored value that needs recovering.
     fn read_settings_once_written(&mut self, retry: bool, cx: &mut Context<Self>) {
         let session = self.session_generation;
         if !self.state.read(cx).settings_writes_idle() {
@@ -378,7 +386,6 @@ impl SettingsDialogView {
             self.settings_read = Probe::Ready(());
             return;
         }
-        // AppService applies playback side effects for keys present in the patch.
         let patch = rv_core::SettingsPatch {
             locale: (current.locale != settings.locale).then_some(Some(settings.locale)),
             theme: (current.theme != settings.theme).then_some(Some(settings.theme)),
@@ -387,10 +394,12 @@ impl SettingsDialogView {
             ui_font_size: (current.ui_font_size != settings.ui_font_size)
                 .then_some(Some(settings.ui_font_size)),
             library: (current.library != settings.library).then(|| Some(settings.library.clone())),
-            // A failed write can reload persisted settings before applying their audio side effects.
             playback: (retry || current.playback != settings.playback)
-                .then_some(Some(settings.playback)),
-            startup: (current.startup != settings.startup).then_some(Some(settings.startup)),
+                .then(|| Some(settings.playback.clone())),
+            proxy: (current.proxy != settings.proxy).then(|| Some(settings.proxy.clone())),
+            lyrics: (current.lyrics != settings.lyrics).then_some(Some(settings.lyrics)),
+            transcode_presets: (current.transcode_presets != settings.transcode_presets)
+                .then(|| Some(settings.transcode_presets.clone())),
             diagnostics: (current.diagnostics != settings.diagnostics)
                 .then_some(Some(settings.diagnostics)),
             workspace: (current.workspace != settings.workspace)
@@ -486,7 +495,7 @@ impl SettingsDialogView {
                     cx,
                 );
             }
-            SearchTarget::Item | SearchTarget::Root(_) => {
+            SearchTarget::Item => {
                 self.highlighted_item = Some(entry.item_id);
                 self.highlighted_label = Some(entry.title);
                 self.pending_scroll.set(true);
@@ -505,6 +514,13 @@ impl SettingsDialogView {
             self.return_focus = window.focused(cx);
             self.clear_search(window, cx);
             self.focus_tab(window, cx);
+        }
+        if let Some(pending_item) = self
+            .state
+            .update(cx, |state, _| state.take_pending_settings_item())
+        {
+            let current_tab = self.state.read(cx).settings_tab();
+            self.navigate_plugin(current_tab, Some(&pending_item), window, cx);
         }
         if std::mem::take(&mut self.pending_tab_focus) {
             self.focus_tab(window, cx);
@@ -540,6 +556,7 @@ impl SettingsDialogView {
                 controls.update(cx, |controls, cx| controls.chrome(width <= 760., cx))
             });
         let nested_open = page_chrome.modal.is_some();
+        let view_for_close = cx.entity().downgrade();
         let dialog = ModalDialog::new("settings-dialog", theme)
             .open(true)
             .topmost(!nested_open)
@@ -549,11 +566,19 @@ impl SettingsDialogView {
             .focus_handle(self.focus.clone())
             .initial_focus(tab_focus)
             .restore_focus_on_close(false)
-            .close_on_escape(false)
+            .close_on_escape(!nested_open && query.is_empty())
             .close_on_backdrop_press(true)
             .accessibility_label(section_label)
-            .on_close(move |_window, cx| {
-                state.update(cx, |state, cx| state.close_settings(cx));
+            .on_close(move |window, cx| {
+                if let Some(view) = view_for_close.upgrade() {
+                    view.update(cx, |view, cx| {
+                        if !view.plugin_modal_open(cx) {
+                            handle_escape(view, window, cx);
+                        }
+                    });
+                } else {
+                    state.update(cx, |state, cx| state.close_settings(cx));
+                }
             })
             .on_key_down(cx.listener(|view, event, window, cx| {
                 if !view.plugin_modal_open(cx) {
@@ -561,8 +586,8 @@ impl SettingsDialogView {
                 }
             }))
             .h(px(height))
-            .p_0()
-            .gap_0()
+            .p(rv_ui_kit::theme::metrics::SPACE_0)
+            .gap(rv_ui_kit::theme::metrics::SPACE_0)
             .flex_row_dir(cx)
             .overflow_hidden()
             .child(
@@ -575,33 +600,58 @@ impl SettingsDialogView {
                     .a11y_synthetic_children(move |builder| describe(builder, description))
                     .capture_action(cx.listener(|view, _: &Escape, window, cx| {
                         if view.plugin_modal_open(cx) {
+                            cx.propagate();
                             return;
                         }
-                        let composing = view.focused_input(window, cx).is_some_and(|input| {
-                            input.update(cx, |input, cx| {
-                                input.marked_text_range(window, cx).is_some()
-                            })
+                        let Some(input) = view.focused_input(window, cx) else {
+                            cx.propagate();
+                            return;
+                        };
+                        let composing = input.update(cx, |input, cx| {
+                            input.marked_text_range(window, cx).is_some()
                         });
-                        if !composing {
+                        if composing {
+                            cx.propagate();
+                        } else {
                             handle_escape(view, window, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .on_action(cx.listener(|view, _: &Escape, window, cx| {
+                        if view.plugin_modal_open(cx) {
+                            cx.propagate();
+                            return;
+                        }
+                        if view.focused_input(window, cx).is_none() {
+                            handle_escape(view, window, cx);
+                            cx.stop_propagation();
+                        } else {
+                            cx.propagate();
                         }
                     }))
                     .capture_action(cx.listener(|view, action: &Enter, window, cx| {
-                        if !view.plugin_modal_open(cx) && !action.shift {
-                            handle_search_key(view, "enter", window, cx);
+                        if view.plugin_modal_open(cx)
+                            || action.shift
+                            || !handle_search_key(view, "enter", window, cx)
+                        {
+                            cx.propagate();
                         }
                     }))
                     .capture_action(cx.listener(|view, _: &MoveUp, window, cx| {
-                        if !view.plugin_modal_open(cx) {
-                            handle_search_key(view, "up", window, cx);
+                        if view.plugin_modal_open(cx) || !handle_search_key(view, "up", window, cx)
+                        {
+                            cx.propagate();
                         }
                     }))
                     .capture_action(cx.listener(|view, _: &MoveDown, window, cx| {
-                        if !view.plugin_modal_open(cx) {
-                            handle_search_key(view, "down", window, cx);
+                        if view.plugin_modal_open(cx)
+                            || !handle_search_key(view, "down", window, cx)
+                        {
+                            cx.propagate();
                         }
                     }))
                     .child(self.sidebar(cx, tab, &theme, &query, active_tab.clone()))
+                    .child(Divider::vertical(theme).tone(DividerTone::Default))
                     .child(
                         div()
                             .flex_1()
@@ -610,7 +660,7 @@ impl SettingsDialogView {
                             .flex()
                             .flex_col()
                             .bg(content_bg)
-                            .child(self.header(tab, &theme, &title, &mut page_chrome, cx))
+                            .child(self.header(tab, width, &theme, &title, &mut page_chrome, cx))
                             .when_some(
                                 match &self.settings_read {
                                     Probe::Failed(error) => Some(error.clone()),
@@ -643,8 +693,6 @@ impl SettingsDialogView {
 fn dialog_size(viewport: (f64, f64)) -> (f32, f32) {
     let vw = viewport.0.max(1.0) as f32;
     let vh = viewport.1.max(1.0) as f32;
-    // 548px is the narrow floor that still fits the four-label font-size bar (302px at
-    // the 16px rem) beside the 216px sidebar without crossing the dialog edge.
     let width = (vw * 0.92).clamp(548.0, 1040.0).min(vw);
     let height = (vh * 0.86).min(700.0);
     (width, height)
@@ -661,16 +709,22 @@ impl SettingsDialogView {
     ) -> impl IntoElement {
         let scrollable = matches!(
             tab,
-            SettingsTab::General
-                | SettingsTab::Appearance
-                | SettingsTab::Playback
+            SettingsTab::Appearance
+                | SettingsTab::PlaybackControl
+                | SettingsTab::Decoding
+                | SettingsTab::OutputDevice
+                | SettingsTab::Proxy
                 | SettingsTab::About
         );
         let rows = match tab {
-            SettingsTab::General => general::render_rows(self, window, cx),
-            SettingsTab::Appearance => appearance::render_rows(self, dialog_width, cx),
-            SettingsTab::Playback => playback::render_rows(self, window, cx),
-            SettingsTab::About => about::render_rows(self, cx),
+            SettingsTab::Appearance => appearance::render_rows(self, dialog_width, window, cx),
+            SettingsTab::PlaybackControl => {
+                playback_control::render_rows(self, dialog_width, window, cx)
+            }
+            SettingsTab::Decoding => decoding::render_rows(self, dialog_width, cx),
+            SettingsTab::OutputDevice => output_devices::render_rows(self, dialog_width, cx),
+            SettingsTab::Proxy => proxy::render_rows(self, dialog_width, window, cx),
+            SettingsTab::About => about::render_rows(self, dialog_width, cx),
             SettingsTab::Plugin { .. } => self
                 .plugin_page(tab)
                 .and_then(|page| page.view.clone())
@@ -719,12 +773,28 @@ impl SettingsDialogView {
     }
 }
 
+pub(super) fn group_key(tab: SettingsTab, cx: &App) -> &'static str {
+    match tab {
+        SettingsTab::Appearance
+        | SettingsTab::PlaybackControl
+        | SettingsTab::Decoding
+        | SettingsTab::OutputDevice
+        | SettingsTab::Proxy
+        | SettingsTab::About => "settings.group.system",
+        SettingsTab::Plugin { plugin, .. } => PluginRegistry::global(cx)
+            .module(plugin)
+            .map_or("settings.group.system", |module| module.name_key()),
+    }
+}
+
 pub(super) fn section_key(tab: SettingsTab, cx: &App) -> &'static str {
     match tab {
-        SettingsTab::General => "settings.section.general",
-        SettingsTab::Appearance => "settings.section.appearance",
-        SettingsTab::Playback => "settings.section.playback",
-        SettingsTab::About => "settings.section.about",
+        SettingsTab::Appearance => "settings.nav.appearance",
+        SettingsTab::PlaybackControl => "settings.nav.playbackControl",
+        SettingsTab::Decoding => "settings.nav.decoding",
+        SettingsTab::OutputDevice => "settings.nav.outputDevices",
+        SettingsTab::Proxy => "settings.nav.proxy",
+        SettingsTab::About => "settings.nav.about",
         SettingsTab::Plugin { plugin, page } => PluginRegistry::global(cx)
             .module(plugin)
             .and_then(|module| {
@@ -733,7 +803,10 @@ pub(super) fn section_key(tab: SettingsTab, cx: &App) -> &'static str {
                     .iter()
                     .find(|entry| entry.id == page)
             })
-            .map_or("settings.title", |entry| entry.label_key),
+            .map_or("settings.title", |entry| match entry.label_key {
+                "settings.nav.lyricsGeneral" => "settings.nav.lyricsReadWrite",
+                key => key,
+            }),
     }
 }
 
@@ -744,11 +817,47 @@ pub(super) fn tab_id(tab: SettingsTab) -> String {
     }
 }
 
+pub(super) fn group_first_tab(tab: SettingsTab, cx: &App) -> SettingsTab {
+    match tab {
+        SettingsTab::Appearance
+        | SettingsTab::PlaybackControl
+        | SettingsTab::Decoding
+        | SettingsTab::OutputDevice
+        | SettingsTab::Proxy
+        | SettingsTab::About => SettingsTab::Appearance,
+        SettingsTab::Plugin { plugin, .. } => PluginRegistry::global(cx)
+            .module(plugin)
+            .and_then(|module| module.settings_pages().first())
+            .map_or(tab, |page| SettingsTab::Plugin {
+                plugin,
+                page: page.id,
+            }),
+    }
+}
+
+const COMPACT_CARD_PAD_MIN_W: f32 = 680.;
+
+/// Responsive horizontal page margin (`SPACE_8` on compact dialogs, `SPACE_24` on standard dialogs).
+pub(super) fn settings_inset_x(dialog_width: f32) -> gpui_kit::Rems {
+    if dialog_width < COMPACT_CARD_PAD_MIN_W {
+        rv_ui_kit::theme::metrics::SPACE_8
+    } else {
+        rv_ui_kit::theme::metrics::SPACE_24
+    }
+}
+
+pub(super) fn settings_bottom_spacer() -> gpui_kit::AnyElement {
+    div()
+        .h(rv_ui_kit::theme::metrics::SPACE_16)
+        .flex_shrink_0()
+        .into_any_element()
+}
+
 impl Render for SettingsDialogView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let snapshot = self.state.read(cx);
         let tab = snapshot.settings_tab();
-        self.sync_session(snapshot.settings_open());
+        self.sync_session(snapshot.settings_open(), cx);
         if !self.session_open {
             if let Some(focus) = self.return_focus.take() {
                 focus.focus(window, cx);

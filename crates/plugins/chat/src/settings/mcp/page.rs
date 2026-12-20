@@ -1,9 +1,9 @@
 use super::*;
 use crate::settings::{
-    Navigation, add_icon_button, cancel_confirm, clear_masked_inputs, focused_input,
-    submit_on_enter,
+    ExitDetailCallback, Navigation, cancel_confirm, clear_masked_inputs, focused_input,
+    submit_on_enter, subscribe_input_changes,
 };
-use gpui_kit::component::input::InputEvent;
+use gpui_kit::base::input::InputEvent;
 use gpui_kit::{Focusable, Render, Subscription};
 use rv_plugin_api::HostEvent;
 use rv_plugin_api::settings::{SettingsPageChrome, SettingsPageView};
@@ -22,7 +22,7 @@ pub struct McpPage {
 debug_non_exhaustive!(McpPage);
 
 impl McpPage {
-    pub(in crate::settings) fn new(
+    pub(crate) fn new(
         host: PluginHost,
         focus: FocusHandle,
         window: &mut Window,
@@ -40,7 +40,35 @@ impl McpPage {
             cx.subscribe(&mcp.oauth, |page, _, _: &OAuthFinished, cx| {
                 reload(page, cx)
             }),
+            cx.subscribe(
+                &mcp.auth_select,
+                |page, _, event: &SelectEvent<Vec<MonoSelectItem<McpAuthKind>>>, cx| {
+                    if let SelectEvent::Confirm(Some(kind)) = event
+                        && page.mcp.auth != *kind
+                    {
+                        page.mcp.generation += 1;
+                        page.mcp.auth = *kind;
+                        page.mcp.clear_auth_feedback();
+                        cx.notify();
+                    }
+                },
+            ),
         ];
+        subscriptions.extend(subscribe_input_changes(
+            [
+                &mcp.search,
+                &mcp.tool_search,
+                &mcp.proxy_host,
+                &mcp.proxy_port,
+                &mcp.proxy_username,
+                &mcp.proxy_password,
+                &mcp.proxy_bypass,
+            ],
+            |this: &mut Self| {
+                this.mcp.card_error = None;
+            },
+            cx,
+        ));
         for (input, field, validate_on_blur) in [
             (&mcp.add_name, Some(0), false),
             (&mcp.edit_name, Some(0), false),
@@ -64,21 +92,13 @@ impl McpPage {
                         this.mcp.card_error = None;
                     }
                     InputEvent::Blur if validate_on_blur && this.mcp.adding => {
-                        validate_add_url(this, cx)
+                        validate_add_url(this, cx);
                     }
                     _ => return,
                 }
                 cx.notify();
             }));
         }
-        subscriptions.push(
-            cx.subscribe(&mcp.import_text, |this, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    this.mcp.import_error = None;
-                    cx.notify();
-                }
-            }),
-        );
         let mut view = Self {
             mcp,
             navigation: Navigation::new(focus),
@@ -105,58 +125,39 @@ impl Render for McpPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.mcp
             .sync_placeholders(self.host.services().locale(cx), window, cx);
-        render(self, cx, self.navigation.narrow)
+        render(self, cx)
     }
 }
 
 impl SettingsPageView for McpPage {
     fn chrome(&mut self, narrow: bool, cx: &mut Context<Self>) -> SettingsPageChrome {
         self.navigation.narrow = narrow;
-        let breadcrumb = if self.mcp.adding {
-            Some(self.host.t("mcp.form.addTitle", cx))
-        } else {
-            self.mcp
-                .selected
-                .and_then(|id| self.mcp.servers.iter().find(|server| server.id == id))
-                .map(|server| server.name.clone())
-        };
-        let label = self.host.t("mcp.add", cx);
-        let import = mcp_helpers::import_action(self.host.services().locale(cx));
+        let selected_server = self
+            .mcp
+            .selected
+            .and_then(|id| self.mcp.servers.iter().find(|server| server.id == id));
+        let breadcrumb = selected_server.map(|server| server.name.clone());
+        let on_exit_detail: Option<ExitDetailCallback> = self.mcp.selected.map(|_| {
+            let entity = cx.entity();
+            Box::new(move |window: &mut Window, cx: &mut App| {
+                entity.update(cx, |this, cx| exit_server_detail(this, window, cx));
+            }) as ExitDetailCallback
+        });
         let theme = self.host.services().theme(cx);
-        let actions = div()
-            .flex_row_dir(cx)
-            .gap_1()
-            .when(self.mcp.selected.is_some(), |bar| {
-                bar.child(add_icon_button(
-                    "mcp-add-btn",
-                    label,
-                    &theme,
-                    cx,
-                    cx.listener(|this, _, window, cx| {
-                        open_add(this, window, cx);
-                        cx.notify();
-                    }),
-                ))
-            })
-            .child(
-                MonoButton::icon_only("mcp-import-json-btn", IconName::FileText, import)
-                    .variant(MonoButtonVariant::Ghost)
-                    .build(&theme, cx)
-                    .accessibility_label(import)
-                    .track_focus(&self.mcp.import_trigger)
-                    .on_click(cx.listener(|this, _, window, cx| open_import(this, window, cx))),
-            )
-            .into_any_element();
-        let modal = self.modal_open().then(|| import_modal(self, &theme, cx));
+        let modal = self
+            .mcp
+            .adding
+            .then(|| render_add_mcp_modal(self, &theme, cx));
         SettingsPageChrome {
             breadcrumb,
-            actions: Some(actions),
+            on_exit_detail,
+            actions: None,
             modal,
         }
     }
 
     fn modal_open(&self) -> bool {
-        self.mcp.importing
+        self.mcp.adding
     }
 
     fn navigate(&mut self, item: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
@@ -171,11 +172,9 @@ impl SettingsPageView for McpPage {
             self.mcp.reset_view();
             self.mcp.selected = None;
             self.mcp.adding = false;
-            self.mcp.editing = false;
-            self.mcp.importing = false;
-            self.mcp.clear_import_preview();
-            self.mcp.import_error = None;
             self.mcp.headers.clear();
+            set_input_text(&self.mcp.search, "", window, cx);
+            set_input_text(&self.mcp.tool_search, "", window, cx);
             clear_masked_inputs(
                 [
                     &self.mcp.add_token,
@@ -183,13 +182,11 @@ impl SettingsPageView for McpPage {
                     &self.mcp.client_secret,
                     &self.mcp.edit_client_secret,
                     &self.mcp.header_value,
+                    &self.mcp.proxy_password,
                 ],
                 window,
                 cx,
             );
-            self.mcp
-                .import_text
-                .update(cx, |input, cx| input.set_value("", window, cx));
         }
         cx.notify();
     }
@@ -198,6 +195,8 @@ impl SettingsPageView for McpPage {
         let pane = &self.mcp;
         focused_input(
             [
+                &pane.search,
+                &pane.tool_search,
                 &pane.add_name,
                 &pane.add_url,
                 &pane.add_token,
@@ -210,6 +209,11 @@ impl SettingsPageView for McpPage {
                 &pane.edit_token,
                 &pane.edit_client_id,
                 &pane.edit_client_secret,
+                &pane.proxy_host,
+                &pane.proxy_port,
+                &pane.proxy_username,
+                &pane.proxy_password,
+                &pane.proxy_bypass,
             ],
             window,
             cx,

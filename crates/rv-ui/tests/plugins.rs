@@ -8,6 +8,10 @@ mod chat_scroller;
 mod chat_settings;
 #[path = "plugins/cover_viewer.rs"]
 mod cover_viewer;
+#[path = "plugins/dsp.rs"]
+mod dsp;
+#[path = "plugins/forensics.rs"]
+mod forensics;
 #[path = "plugins/library.rs"]
 mod library;
 #[path = "plugins/lyrics.rs"]

@@ -10,13 +10,13 @@ use gpui_kit::{
     AnyElement, AnyView, App, Context, Entity, FocusHandle, IntoElement, Modifiers, ParentElement,
     Pixels, Render, ScrollHandle, SharedString, Size, Subscription, Window, div, px,
 };
-use rv_core::{CanvasItem, CanvasResizeMode, Locale, WorkspaceState};
-use rv_plugin_api::SurfaceKind;
-use rv_ui_kit::components::{
-    EmptyDensity, EmptyState, MonoButton, MonoButtonSize, MonoButtonVariant, Springboard,
+use rv_components::{
+    ControlSize, EmptyDensity, EmptyState, MonoButton, MonoButtonVariant, Springboard,
     SpringboardCopy, SpringboardEvent, SpringboardItem, SpringboardState, SpringboardTabMeta,
     has_active_modal, has_active_popup,
 };
+use rv_core::{CanvasItem, CanvasResizeMode, Locale, WorkspaceState};
+use rv_plugin_api::SurfaceKind;
 use rv_ui_kit::theme::{MonoTheme, metrics};
 
 use crate::plugins::PluginRegistry;
@@ -129,12 +129,15 @@ impl CanvasStageView {
 
     fn sync_viewport_bounds(&mut self, window: &Window, cx: &mut Context<Self>) {
         let viewport = window.viewport_size();
-        if self.last_viewport != Some(viewport) {
+        let menu_h = self.state.read(cx).in_window_menu_height();
+        if self.last_viewport != Some(viewport)
+            || (self.canvas_layout.read(cx).in_window_menu_height - menu_h).abs() > f32::EPSILON
+        {
             self.last_viewport = Some(viewport);
             let workspace = self.state.read(cx).workspace().clone();
             let entries = PluginRegistry::global(cx).entry_map();
             self.canvas_layout.update(cx, |slice, _| {
-                slice.note_viewport_size(viewport, &workspace, Some(&entries));
+                slice.note_viewport_size(viewport, menu_h, &workspace, Some(&entries));
             });
         }
     }
@@ -196,7 +199,7 @@ impl CanvasStageView {
         .action(
             MonoButton::new("canvas-empty-edit-cta", cta_label)
                 .variant(MonoButtonVariant::Primary)
-                .size(MonoButtonSize::Md)
+                .size(ControlSize::Large)
                 .icon(if editing {
                     IconName::Plus
                 } else {
@@ -211,7 +214,7 @@ impl CanvasStageView {
                         }
                     });
                 })
-                .build_base(&theme),
+                .build(&theme, cx),
         );
         div()
             .absolute()
@@ -261,17 +264,23 @@ fn handle_event(
 ) {
     match event {
         SpringboardEvent::CommitItems(items) => {
-            let items: Vec<CanvasItem> = items.into_iter().map(CanvasItem::from).collect();
-            workbench.update(cx, |state, cx| state.commit_canvas_items(items, cx));
+            if editing {
+                let items: Vec<CanvasItem> = items.into_iter().map(CanvasItem::from).collect();
+                workbench.update(cx, |state, cx| state.commit_canvas_items(items, cx));
+            }
         }
         SpringboardEvent::ActivateTab(tab_id) => {
             workbench.update(cx, |state, cx| state.activate_canvas_tab(&tab_id, cx));
         }
         SpringboardEvent::RequestRemoveTab(tab_id) => {
-            workbench.update(cx, |state, cx| state.request_remove_canvas_tab(tab_id, cx));
+            if editing {
+                workbench.update(cx, |state, cx| state.request_remove_canvas_tab(tab_id, cx));
+            }
         }
         SpringboardEvent::RequestUngroup(group_id) => {
-            workbench.update(cx, |state, cx| state.ungroup_canvas_group(&group_id, cx));
+            if editing {
+                workbench.update(cx, |state, cx| state.ungroup_canvas_group(&group_id, cx));
+            }
         }
         SpringboardEvent::SelectItem(selected) => {
             springboard.update(cx, |state, cx| state.set_selected_item(selected, cx));

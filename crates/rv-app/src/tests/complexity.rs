@@ -234,6 +234,8 @@ fn service_workload(count: usize) -> (LibraryDatabase, Vec<ServiceCost>) {
         .create_worklist(&rv_core::CreateWorklistParams {
             name: "Half".to_owned(),
             insert_at: None,
+            watched_root_path: None,
+            column_preset_id: None,
         })
         .expect("worklist")
         .id;

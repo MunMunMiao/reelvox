@@ -1,12 +1,9 @@
 use super::*;
-use rv_ui_kit::components::{MonoButton, NavTab, NavTabs};
-use rv_ui_kit::components::{MonoInput, MonoInputSize};
+use rv_components::{ControlSize, Icon, MonoButton, MonoInput, NavTab, NavTabs};
 use rv_ui_kit::theme::metrics;
 
-use gpui_kit::component::{Icon, Sizable};
-
-/// Width of the settings navigation sidebar.
-const SIDEBAR_W: gpui_kit::Pixels = px(216.);
+/// Fixed width of the unified settings navigation sidebar (`196px`).
+const SIDEBAR_W: gpui_kit::Pixels = px(196.);
 
 impl SettingsDialogView {
     pub(super) fn sidebar(
@@ -19,7 +16,6 @@ impl SettingsDialogView {
     ) -> impl IntoElement {
         let search = self.search.clone();
         let searching = !query.is_empty();
-        let clear = searching;
         div()
             .id("settings-sidebar")
             .w(SIDEBAR_W)
@@ -30,23 +26,25 @@ impl SettingsDialogView {
             .gap(metrics::SPACE_10)
             .p(metrics::SPACE_12)
             .bg(theme.surface_sidebar)
-            .border_e(px(1.), cx)
-            .border_color(theme.border)
             .child(
                 div()
                     .flex_row_dir(cx)
                     .items_center()
-                    .gap_1()
+                    .gap(metrics::SPACE_4)
                     .child(
                         div().flex_1().min_w_0().child(
                             MonoInput::new(&search, *theme)
-                                .size(MonoInputSize::Lg)
-                                .prefix(Icon::new(IconName::Search).small().text_color(theme.fg_3))
+                                .size(ControlSize::Default)
+                                .prefix(
+                                    Icon::new(IconName::Search)
+                                        .size(metrics::ICON_SIZE_SM)
+                                        .text_color(theme.fg_3),
+                                )
                                 .id("settings-search-input")
                                 .aria_label(self.search_placeholder.clone()),
                         ),
                     )
-                    .when(clear, |this| {
+                    .when(searching, |this| {
                         let label = self.state.read(cx).t("settings.search.clear");
                         this.child(
                             MonoButton::icon_only(
@@ -82,7 +80,7 @@ impl SettingsDialogView {
         theme: &MonoTheme,
         active_tab: std::rc::Rc<Cell<Option<gpui_kit::accesskit::NodeId>>>,
     ) -> impl IntoElement {
-        let preferences = self.state.read(cx).t("settings.group.preferences");
+        let system_group = self.state.read(cx).t("settings.group.system");
         let mut tabs = Vec::new();
         let mut nav_tab = |next: SettingsTab, icon| {
             tabs.push(next);
@@ -98,13 +96,15 @@ impl SettingsDialogView {
             self.state.read(cx).t("settings.nav.label"),
             *theme,
         )
-        .group(preferences)
+        .group(system_group)
         .tabs(
             TABS.into_iter()
                 .zip([
-                    IconName::Settings,
                     IconName::Sun,
+                    IconName::Play,
+                    IconName::Disc3,
                     IconName::Volume2,
+                    IconName::Globe,
                     IconName::Info,
                 ])
                 .map(|(tab, icon)| nav_tab(tab, icon)),
@@ -126,8 +126,6 @@ impl SettingsDialogView {
         #[cfg(feature = "test-support")]
         let tab_count = tabs.len();
         let active_index = tabs.iter().position(|item| *item == tab).unwrap_or(0);
-        // Headless snapshots use fixture node ids `1..=tab_count` for the tab links; the
-        // content panel reads the active one while it renders, before `NavTabs` lays out.
         #[cfg(feature = "test-support")]
         active_tab.set(Some(gpui_kit::accesskit::NodeId(active_index as u64 + 1)));
         let annotate = move |node: &mut gpui_kit::accesskit::Node| {
@@ -153,7 +151,6 @@ impl SettingsDialogView {
                             .expect("settings navigation tab list declares its accessible role"),
                     );
                     element.write_a11y_info(&mut node);
-                    // Headless snapshots omit synthetic children; use fixture IDs for the tab links.
                     node.set_children(
                         (1..=tab_count as u64)
                             .map(gpui_kit::accesskit::NodeId)

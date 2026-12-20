@@ -1,9 +1,9 @@
 use super::*;
 use crate::settings::{
-    Navigation, add_icon_button, clear_masked_inputs, focused_input, submit_on_enter,
+    ExitDetailCallback, Navigation, clear_masked_inputs, focused_input, submit_on_enter,
     subscribe_input_changes,
 };
-use gpui_kit::component::input::InputEvent;
+use gpui_kit::base::input::InputEvent;
 use gpui_kit::{Render, Subscription};
 use rv_plugin_api::settings::{SettingsPageChrome, SettingsPageView};
 
@@ -21,32 +21,40 @@ pub struct ProvidersPage {
 debug_non_exhaustive!(ProvidersPage);
 
 impl ProvidersPage {
-    pub(in crate::settings) fn new(
+    pub(crate) fn new(
         host: PluginHost,
         focus: FocusHandle,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let providers = ProviderPane::new(host.services().locale(cx), window, cx);
-        let mut inputs =
-            subscribe_input_changes([&providers.model_filter, &providers.key], |_| {}, cx);
+        let mut inputs = subscribe_input_changes(
+            [&providers.search, &providers.model_filter, &providers.key],
+            |_| {},
+            cx,
+        );
         inputs.extend(subscribe_input_changes(
             [
                 &providers.edit_name,
-                &providers.edit_url,
-                &providers.edit_model,
+                &providers.edit_api_url,
+                &providers.edit_models_url,
             ],
-            |this: &mut Self| this.providers.error = None,
+            |this: &mut Self| {
+                this.providers.error = None;
+                this.providers.placeholders_for = None;
+            },
             cx,
         ));
-        for (index, input) in [
-            &providers.add_name,
-            &providers.add_url,
-            &providers.add_model,
-            &providers.add_key,
-        ]
-        .into_iter()
-        .enumerate()
+        inputs.extend(subscribe_input_changes(
+            [&providers.manual_model_id, &providers.manual_display_name],
+            |this: &mut Self| {
+                this.providers.manual_error = None;
+            },
+            cx,
+        ));
+        for (index, input) in [&providers.add_name, &providers.add_url, &providers.add_key]
+            .into_iter()
+            .enumerate()
         {
             inputs.push(cx.subscribe(input, move |this, _, event: &InputEvent, cx| {
                 match event {
@@ -57,7 +65,7 @@ impl ProvidersPage {
                         this.providers.error = None;
                     }
                     InputEvent::Blur if index == 1 && this.providers.adding => {
-                        validate_add_url(this, cx)
+                        validate_add_url(this, cx);
                     }
                     _ => return,
                 }
@@ -88,41 +96,42 @@ impl Render for ProvidersPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.providers
             .sync_placeholders(self.host.services().locale(cx), window, cx);
-        render(self, cx, self.navigation.narrow)
+        render(self, cx)
     }
 }
 
 impl SettingsPageView for ProvidersPage {
     fn chrome(&mut self, narrow: bool, cx: &mut Context<Self>) -> SettingsPageChrome {
         self.navigation.narrow = narrow;
-        let label = self.host.t("providers.form.addTitle", cx);
-        let breadcrumb = if self.providers.adding {
-            Some(label.clone())
-        } else {
-            self.providers
-                .selected
-                .and_then(|id| provider_by_id(&self.providers.items, id))
-                .map(|provider| provider.name.clone())
-        };
-        let theme = self.host.services().theme(cx);
-        let actions = self.providers.selected.map(|_| {
-            add_icon_button(
-                "providers-add-btn",
-                label,
-                &theme,
-                cx,
-                cx.listener(|this, _, window, cx| {
-                    begin_add(this, window, cx);
-                    cx.notify();
-                }),
-            )
-            .into_any_element()
+        let selected_provider = self
+            .providers
+            .selected
+            .and_then(|id| provider_by_id(&self.providers.items, id));
+        let breadcrumb = selected_provider.map(|provider| provider.name.clone());
+        let on_exit_detail: Option<ExitDetailCallback> = self.providers.selected.map(|_| {
+            let entity = cx.entity();
+            Box::new(move |window: &mut Window, cx: &mut App| {
+                entity.update(cx, |this, cx| exit_provider_detail(this, window, cx));
+            }) as ExitDetailCallback
         });
+        let theme = self.host.services().theme(cx);
+        let modal = if self.providers.adding {
+            Some(render_add_provider_modal(self, &theme, cx))
+        } else if self.providers.manual_modal_open {
+            Some(render_manual_model_modal(self, &theme, cx))
+        } else {
+            None
+        };
         SettingsPageChrome {
             breadcrumb,
-            actions,
-            modal: None,
+            on_exit_detail,
+            actions: None,
+            modal,
         }
+    }
+
+    fn modal_open(&self) -> bool {
+        self.providers.adding || self.providers.manual_modal_open
     }
 
     fn navigate(&mut self, item: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
@@ -137,9 +146,9 @@ impl SettingsPageView for ProvidersPage {
             self.providers.reset_view();
             self.providers.selected = None;
             self.providers.adding = false;
-            self.providers.editing = false;
             clear_masked_inputs([&self.providers.add_key, &self.providers.key], window, cx);
             set_input_text(&self.providers.model_filter, "", window, cx);
+            set_input_text(&self.providers.search, "", window, cx);
         }
         cx.notify();
     }
@@ -148,16 +157,17 @@ impl SettingsPageView for ProvidersPage {
         let pane = &self.providers;
         focused_input(
             [
+                &pane.search,
                 &pane.add_name,
                 &pane.add_url,
-                &pane.add_model,
                 &pane.add_key,
                 &pane.edit_name,
-                &pane.edit_url,
-                &pane.edit_model,
-                &pane.custom_model,
+                &pane.edit_api_url,
+                &pane.edit_models_url,
                 &pane.key,
                 &pane.model_filter,
+                &pane.manual_model_id,
+                &pane.manual_display_name,
             ],
             window,
             cx,

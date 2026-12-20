@@ -29,6 +29,8 @@ pub(super) type RandomFn = Arc<dyn Fn() -> f64 + Send + Sync>;
 
 pub(super) struct PlayerModel {
     pub(super) snapshot: PlayerStateSnapshot,
+    pub(super) saved_pcm_volume: Option<f64>,
+    pub(super) saved_pcm_muted: Option<bool>,
     pub(super) loaded: bool,
     pub(super) playback_armed: bool,
     pub(super) time_hold: bool,
@@ -37,13 +39,14 @@ pub(super) struct PlayerModel {
     pub(super) shuffle_pool: Vec<i64>,
     pub(super) shuffle_history: Vec<i64>,
     pub(super) nav_token: u64,
-    pub(super) fallback: bool,
 }
 
 impl PlayerModel {
     pub(super) fn new() -> Self {
         Self {
             snapshot: PlayerStateSnapshot::default(),
+            saved_pcm_volume: None,
+            saved_pcm_muted: None,
             loaded: false,
             playback_armed: false,
             time_hold: false,
@@ -52,7 +55,6 @@ impl PlayerModel {
             shuffle_pool: Vec::new(),
             shuffle_history: Vec::new(),
             nav_token: 0,
-            fallback: true,
         }
     }
 
@@ -148,17 +150,6 @@ pub(super) fn plan_next(model: &mut PlayerModel, auto: bool, random: &dyn Fn() -
                 .map(Planned::Play)
                 .unwrap_or(Planned::None)
         }
-        PlaybackMode::Random => {
-            let unit = unit_random(random());
-            let pick_index = (unit * queue.len() as f64).floor() as usize;
-            let Some(next) = queue.get(pick_index).copied() else {
-                return Planned::None;
-            };
-            if let Some(track_id) = track_id {
-                push_history(&mut model.shuffle_history, track_id);
-            }
-            Planned::Play(next)
-        }
         PlaybackMode::Shuffle => {
             let valid: std::collections::HashSet<i64> = queue.iter().map(|item| item.id).collect();
             let mut pool: Vec<i64> = model
@@ -207,10 +198,7 @@ pub(super) fn plan_previous(model: &mut PlayerModel) -> Planned {
     if queue.is_empty() {
         return Planned::None;
     }
-    if matches!(
-        model.snapshot.mode,
-        PlaybackMode::Shuffle | PlaybackMode::Random
-    ) {
+    if model.snapshot.mode == PlaybackMode::Shuffle {
         while let Some(prev_id) = model.shuffle_history.pop() {
             if let Some(found) = queue.iter().find(|item| item.id == prev_id).copied() {
                 return Planned::Play(found);
@@ -261,5 +249,7 @@ pub(super) fn fallback_source(item: &PlayerQueueItem) -> AudioTrackSource {
         cue_start_ms: None,
         cue_end_ms: None,
         replay_gain_db: None,
+        integrated_lufs: None,
+        subtrack: None,
     }
 }

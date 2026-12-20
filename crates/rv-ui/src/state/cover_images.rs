@@ -1,784 +1,523 @@
-//! Cover cache, decode pipeline, and scoped cover-ready tick entity.
+//! Async cover decode coordinator, shared cache handle, and scoped cover-ready tick entity.
 
-use gpui_kit::{AppContext, Context, RenderImage};
+use gpui_kit::{App, AppContext, Context, Entity, RenderImage, WeakEntity};
 use rv_app::AppService;
-use rv_plugin_api::{CoverLoad, HostEvent};
-use std::cell::Cell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use rv_plugin_api::{CoverLoad, HostEvent, HostEventBus};
+use std::cell::RefCell;
+use std::collections::{HashSet, VecDeque};
+use std::fmt;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use super::WorkbenchState;
+use super::cover_decode::{
+    decode_cover_thumbnail, decode_cover_tier_and_thumb, read_verified_cover_bytes,
+};
+use super::cover_store::{CachedCover, CoverCacheStore, CoverTier};
 
-const MEDIA_SCHEME_PREFIX: &str = "rv-media://";
-
-const COVER_THUMBNAIL_MAX_EDGE: u32 = 128;
-const MAX_COVER_CACHE_ENTRIES: usize = 256;
-const MAX_THUMB_HASH_ENTRIES: usize = 256;
-const MAX_FULL_COVERS: usize = 4;
+/// Maximum concurrent background thumbnail decode tasks while scrolling lists/galleries.
+const MAX_CONCURRENT_THUMB_DECODES: usize = 6;
+/// Maximum queued thumbnail decodes retained in LIFO order before evicting oldest off-screen rows.
+const MAX_PENDING_THUMB_DECODES: usize = 128;
 
 /// Light entity notified when background cover decoding populates the cache,
 /// so cover-rendering views update without re-rendering the full workbench.
 #[derive(Debug)]
 pub struct CoverTick(pub u64);
 
-pub(super) type CoverKey = (i64, Option<String>);
-
-#[derive(Clone)]
-pub(super) struct CachedCover {
-    pub image: Option<Arc<RenderImage>>,
-    pub full_res: bool,
+struct PendingThumbDecode {
+    track_id: i64,
+    requested: Option<String>,
+    revision: u64,
+    targets: CoverDecodeTargets,
 }
 
-#[derive(Clone)]
-pub(super) struct CachedThumb {
-    pub image: Arc<RenderImage>,
-    pub full_res: bool,
-}
-
-/// Bounded cover caches with lazy LRU eviction.
-///
-/// Every hit stamps the entry from a logical clock, through `&self` too (render-time lookups
-/// via `cached_cover_image` count as uses). The eviction queues hold the stamp an entry had
-/// when queued; eviction pops the front and re-queues it once if it was used since, so a hit
-/// is O(1) and a hot cover is never evicted ahead of a cold one.
 #[derive(Default)]
-pub(super) struct CoverCacheStore {
-    entries: HashMap<i64, Vec<(Option<String>, CachedCover)>>,
-    order: VecDeque<(CoverKey, u64)>,
-    /// Last use of each track's entries.
-    used: HashMap<i64, Cell<u64>>,
-    inflight: HashMap<i64, Vec<(Option<String>, u64)>>,
-    thumbs_by_hash: HashMap<String, CachedThumb>,
-    thumb_order: VecDeque<(String, u64)>,
-    thumb_used: HashMap<String, Cell<u64>>,
-    inflight_hashes: HashMap<String, Vec<(i64, u64)>>,
-    full_covers: VecDeque<(CoverKey, Option<Arc<RenderImage>>)>,
-    full_inflight: HashMap<CoverKey, u64>,
-    clock: Cell<u64>,
-    count: usize,
+struct ThumbDecodeQueue {
+    active: usize,
+    pending: VecDeque<PendingThumbDecode>,
+    notify_pending: bool,
 }
 
-impl CoverCacheStore {
-    fn tick(&self) -> u64 {
-        let next = self.clock.get().wrapping_add(1);
-        self.clock.set(next);
-        next
+/// Main-thread shared handle to [`CoverCacheStore`], decoupling cover cache reads and background
+/// decode dispatch from `Entity<WorkbenchState>` so `gpui-fast` retained views never register a
+/// dependency on `WorkbenchState` when painting artwork.
+#[derive(Clone, Default)]
+pub(crate) struct SharedCoverCache {
+    store: Rc<RefCell<CoverCacheStore>>,
+    queue: Rc<RefCell<ThumbDecodeQueue>>,
+}
+
+impl fmt::Debug for SharedCoverCache {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SharedCoverCache")
+            .field("entries", &self.store.borrow().count)
+            .field("active_thumb_decodes", &self.queue.borrow().active)
+            .field("pending_thumb_decodes", &self.queue.borrow().pending.len())
+            .finish()
+    }
+}
+
+pub(crate) struct CoverResolveContext<'a> {
+    pub(crate) app: &'a Arc<AppService>,
+    pub(crate) cover_tick: &'a Entity<CoverTick>,
+    pub(crate) events: &'a Entity<HostEventBus>,
+}
+
+#[derive(Clone)]
+struct CoverDecodeTargets {
+    app: Arc<AppService>,
+    cover_tick: WeakEntity<CoverTick>,
+    events: WeakEntity<HostEventBus>,
+}
+
+impl CoverDecodeTargets {
+    fn from_ctx(ctx: CoverResolveContext<'_>) -> Self {
+        Self {
+            app: Arc::clone(ctx.app),
+            cover_tick: ctx.cover_tick.downgrade(),
+            events: ctx.events.downgrade(),
+        }
+    }
+}
+
+impl SharedCoverCache {
+    pub(super) fn borrow(&self) -> std::cell::Ref<'_, CoverCacheStore> {
+        self.store.borrow()
     }
 
-    pub(super) fn clear(&mut self) {
-        self.entries.clear();
-        self.order.clear();
-        self.used.clear();
-        self.inflight.clear();
-        self.thumbs_by_hash.clear();
-        self.thumb_order.clear();
-        self.thumb_used.clear();
-        self.inflight_hashes.clear();
-        self.full_covers.clear();
-        self.full_inflight.clear();
-        self.count = 0;
+    pub(super) fn borrow_mut(&self) -> std::cell::RefMut<'_, CoverCacheStore> {
+        self.store.borrow_mut()
     }
 
-    pub(super) fn retain_not_in(&mut self, track_ids: &[i64]) {
+    pub(super) fn clear(&self) {
+        self.store.borrow_mut().clear();
+        self.queue.borrow_mut().pending.clear();
+    }
+
+    pub(super) fn retain_not_in(&self, track_ids: &[i64]) {
+        self.store.borrow_mut().retain_not_in(track_ids);
         let removed: HashSet<i64> = track_ids.iter().copied().collect();
-        let mut removed_hashes = Vec::new();
-        self.entries.retain(|track_id, items| {
-            if removed.contains(track_id) {
-                self.count = self.count.saturating_sub(items.len());
-                removed_hashes.extend(items.iter().filter_map(|(hash, _)| hash.clone()));
-                false
-            } else {
-                true
-            }
-        });
-        self.order
-            .retain(|((track_id, _), _)| !removed.contains(track_id));
-        self.used.retain(|track_id, _| !removed.contains(track_id));
-        self.inflight
-            .retain(|track_id, _| !removed.contains(track_id));
-        self.full_covers
-            .retain(|((track_id, _), _)| !removed.contains(track_id));
-        self.full_inflight
-            .retain(|(track_id, _), _| !removed.contains(track_id));
-        for waiters in self.inflight_hashes.values_mut() {
-            waiters.retain(|(track_id, _)| !removed.contains(track_id));
-        }
-        if !removed_hashes.is_empty() {
-            let referenced: HashSet<&str> = self
-                .entries
-                .values()
-                .flatten()
-                .filter_map(|(hash, _)| hash.as_deref())
-                .collect();
-            let orphaned = removed_hashes
-                .into_iter()
-                .filter(|hash| !referenced.contains(hash.as_str()))
-                .collect::<HashSet<_>>();
-            for hash in &orphaned {
-                self.thumbs_by_hash.remove(hash);
-                self.thumb_used.remove(hash);
-            }
-            self.thumb_order
-                .retain(|(hash, _)| !orphaned.contains(hash));
-        }
+        self.queue
+            .borrow_mut()
+            .pending
+            .retain(|job| !removed.contains(&job.track_id));
     }
 
-    #[cfg(test)]
-    pub(super) fn len(&self) -> usize {
-        self.count
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn decode_spawns(&self) -> usize {
+        self.store.borrow().decode_spawns
     }
 
-    /// Looks up a cover and records the hit for LRU purposes.
-    pub(super) fn get(&self, track_id: i64, hash: Option<&str>) -> Option<&CachedCover> {
-        let hit = self
-            .entries
-            .get(&track_id)?
-            .iter()
-            .find(|(entry_hash, _)| entry_hash.as_deref() == hash)
-            .map(|(_, entry)| entry)?;
-        if let Some(used) = self.used.get(&track_id) {
-            used.set(self.tick());
-        }
-        Some(hit)
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn reset_decode_spawns(&self) {
+        self.store.borrow_mut().decode_spawns = 0;
     }
 
-    pub(super) fn touch(&mut self, track_id: i64, _hash: Option<&str>) {
-        let stamp = self.tick();
-        if let Some(used) = self.used.get(&track_id) {
-            used.set(stamp);
-        }
-    }
-
-    /// Looks up a decoded thumbnail by content hash and records the hit.
-    pub(super) fn get_thumb_by_hash(&self, hash: &str) -> Option<&CachedThumb> {
-        let thumb = self.thumbs_by_hash.get(hash)?;
-        if let Some(used) = self.thumb_used.get(hash) {
-            used.set(self.tick());
-        }
-        Some(thumb)
-    }
-
-    pub(super) fn touch_thumb_by_hash(&mut self, hash: &str) -> Option<CachedThumb> {
-        self.get_thumb_by_hash(hash).cloned()
-    }
-
-    pub(super) fn insert_thumb(&mut self, hash: String, thumb: CachedThumb) -> CachedThumb {
-        if let Some(existing) = self.thumbs_by_hash.get_mut(&hash) {
-            if !existing.full_res && thumb.full_res {
-                *existing = thumb;
-            }
-            let result = existing.clone();
-            let stamp = self.tick();
-            if let Some(used) = self.thumb_used.get(&hash) {
-                used.set(stamp);
-            }
-            return result;
-        }
-        while self.thumbs_by_hash.len() >= MAX_THUMB_HASH_ENTRIES {
-            let Some((evicted, queued)) = self.thumb_order.pop_front() else {
-                break;
-            };
-            let last = self.thumb_used.get(&evicted).map_or(0, Cell::get);
-            if last > queued && self.thumbs_by_hash.contains_key(&evicted) {
-                // Used since it was queued: give it another lap instead of evicting it.
-                self.thumb_order.push_back((evicted, last));
-                continue;
-            }
-            self.thumbs_by_hash.remove(&evicted);
-            self.thumb_used.remove(&evicted);
-        }
-        let stamp = self.tick();
-        self.thumb_order.push_back((hash.clone(), stamp));
-        self.thumb_used.insert(hash.clone(), Cell::new(stamp));
-        self.thumbs_by_hash.insert(hash, thumb.clone());
-        thumb
-    }
-
-    pub(super) fn is_inflight(&self, track_id: i64, hash: Option<&str>) -> bool {
-        self.inflight.get(&track_id).is_some_and(|items| {
-            items
-                .iter()
-                .any(|(item_hash, _)| item_hash.as_deref() == hash)
-        })
-    }
-
-    pub(super) fn is_inflight_rev(&self, track_id: i64, hash: Option<&str>, revision: u64) -> bool {
-        self.inflight.get(&track_id).is_some_and(|items| {
-            items
-                .iter()
-                .any(|(item_hash, rev)| item_hash.as_deref() == hash && *rev == revision)
-        })
-    }
-
-    pub(super) fn is_hash_inflight(&self, hash: &str) -> bool {
-        self.inflight_hashes.contains_key(hash)
-    }
-
-    pub(super) fn register_hash_leader(&mut self, hash: String) {
-        self.inflight_hashes.entry(hash).or_default();
-    }
-
-    pub(super) fn register_hash_waiter(&mut self, hash: &str, track_id: i64, revision: u64) {
-        if let Some(waiters) = self.inflight_hashes.get_mut(hash) {
-            waiters.push((track_id, revision));
-        }
-    }
-
-    pub(super) fn take_hash_waiters(&mut self, hash: &str) -> Vec<(i64, u64)> {
-        self.inflight_hashes.remove(hash).unwrap_or_default()
-    }
-
-    pub(super) fn begin_inflight(&mut self, track_id: i64, hash: Option<String>, revision: u64) {
-        let items = self.inflight.entry(track_id).or_default();
-        if let Some((_, slot)) = items.iter_mut().find(|(item_hash, _)| *item_hash == hash) {
-            *slot = revision;
-        } else {
-            items.push((hash, revision));
-        }
-    }
-
-    pub(super) fn finish_inflight(
-        &mut self,
+    pub(crate) fn cached_thumbnail(
+        &self,
         track_id: i64,
-        hash: Option<&str>,
-        revision: u64,
-    ) -> bool {
-        let Some(items) = self.inflight.get_mut(&track_id) else {
-            return false;
-        };
-        let Some(pos) = items
-            .iter()
-            .position(|(item_hash, rev)| item_hash.as_deref() == hash && *rev == revision)
-        else {
-            return false;
-        };
-        items.swap_remove(pos);
-        if items.is_empty() {
-            self.inflight.remove(&track_id);
-        }
-        true
+        cover_hash: Option<&str>,
+    ) -> Option<Option<Arc<RenderImage>>> {
+        self.store.borrow().cached_thumbnail(track_id, cover_hash)
     }
 
-    pub(super) fn complete_thumbnail_decode(
-        &mut self,
+    pub(crate) fn peek_display(
+        &self,
         track_id: i64,
-        requested: Option<&str>,
-        revision: u64,
-        decoded: Option<(Arc<RenderImage>, bool)>,
-    ) -> (bool, Vec<(i64, u64)>) {
-        let waiters = requested
-            .map(|hash| self.take_hash_waiters(hash))
-            .unwrap_or_default();
-        let leader_valid = self.finish_inflight(track_id, requested, revision);
-        let requested_owned = requested.map(str::to_owned);
-        match (leader_valid, decoded) {
-            (true, Some((image, full_res))) => {
-                let shared = if let Some(hash) = requested_owned.clone() {
-                    self.insert_thumb(hash, CachedThumb { image, full_res })
-                } else {
-                    CachedThumb { image, full_res }
-                };
-                if self.get(track_id, requested).is_none() {
-                    self.insert(
-                        track_id,
-                        requested_owned.clone(),
-                        CachedCover {
-                            image: Some(Arc::clone(&shared.image)),
-                            full_res: shared.full_res,
-                        },
-                    );
+        cover_hash: Option<&str>,
+        max_edge_px: u32,
+    ) -> Option<CoverLoad> {
+        self.store
+            .borrow()
+            .peek_display(track_id, cover_hash, max_edge_px)
+    }
+
+    pub(crate) fn cached_preview(
+        &self,
+        track_id: i64,
+        cover_hash: Option<&str>,
+        max_edge_px: u32,
+    ) -> Option<Arc<RenderImage>> {
+        self.store
+            .borrow()
+            .cached_preview(track_id, cover_hash, max_edge_px)
+    }
+
+    pub(crate) fn resolve_thumbnail(
+        &self,
+        track_id: i64,
+        cover_hash: Option<&str>,
+        ctx: CoverResolveContext<'_>,
+        cx: &mut App,
+    ) -> Option<Arc<RenderImage>> {
+        let (revision, requested) = {
+            let mut store = self.store.borrow_mut();
+            if let Some(hit) = store.get(track_id, cover_hash) {
+                let image = hit.image.clone();
+                store.touch(track_id, cover_hash);
+                return image;
+            }
+            if let Some(hash) = cover_hash
+                && let Some(thumb) = store.touch_thumb_by_hash(hash)
+            {
+                store.insert(
+                    track_id,
+                    Some(hash.to_owned()),
+                    CachedCover {
+                        image: Some(Arc::clone(&thumb.image)),
+                        full_res: thumb.full_res,
+                    },
+                );
+                return Some(thumb.image);
+            }
+            if store.is_inflight(track_id, cover_hash)
+                || store.has_tier_inflight(track_id, cover_hash)
+            {
+                return None;
+            }
+            let revision = store.revision;
+            let requested = cover_hash.map(str::to_owned);
+            store.begin_inflight(track_id, requested.clone(), revision);
+            if let Some(hash) = requested.as_deref() {
+                if store.is_hash_inflight(hash) {
+                    store.register_hash_waiter(hash, track_id, revision);
+                    return None;
                 }
-                for (waiter_id, waiter_rev) in waiters {
-                    if self.finish_inflight(waiter_id, requested, waiter_rev)
-                        && self.get(waiter_id, requested).is_none()
-                    {
-                        self.insert(
-                            waiter_id,
-                            requested_owned.clone(),
-                            CachedCover {
-                                image: Some(Arc::clone(&shared.image)),
-                                full_res: shared.full_res,
-                            },
+                store.register_hash_leader(hash.to_owned());
+            }
+            (revision, requested)
+        };
+        self.enqueue_thumbnail_decode(
+            PendingThumbDecode {
+                track_id,
+                requested,
+                revision,
+                targets: CoverDecodeTargets::from_ctx(ctx),
+            },
+            cx,
+        );
+        None
+    }
+
+    pub(crate) fn resolve_display(
+        &self,
+        track_id: i64,
+        cover_hash: Option<&str>,
+        max_edge_px: u32,
+        ctx: CoverResolveContext<'_>,
+        cx: &mut App,
+    ) -> CoverLoad {
+        let Some(tier) = CoverTier::from_max_edge(max_edge_px) else {
+            if let Some(cached) = self.cached_thumbnail(track_id, cover_hash) {
+                return match cached {
+                    Some(image) => CoverLoad::Ready(image),
+                    None => {
+                        if self.store.borrow().is_inflight(track_id, cover_hash) {
+                            CoverLoad::Loading
+                        } else {
+                            CoverLoad::Missing
+                        }
+                    }
+                };
+            }
+            return match self.resolve_thumbnail(track_id, cover_hash, ctx, cx) {
+                Some(image) => CoverLoad::Ready(image),
+                None => CoverLoad::Loading,
+            };
+        };
+        self.resolve_tier(tier, track_id, cover_hash, ctx, cx)
+    }
+
+    pub(crate) fn resolve_tier(
+        &self,
+        tier: CoverTier,
+        track_id: i64,
+        cover_hash: Option<&str>,
+        ctx: CoverResolveContext<'_>,
+        cx: &mut App,
+    ) -> CoverLoad {
+        let (revision, requested, need_thumb) = {
+            let mut store = self.store.borrow_mut();
+            if let Some(hit) = store.touch_tier_hit(tier, track_id, cover_hash) {
+                return hit;
+            }
+            if store.tier_ref(tier).is_inflight(track_id, cover_hash) {
+                let revision = store.revision;
+                let requested = cover_hash.map(str::to_owned);
+                // If another track with the same hash is already decoding, register as a waiter.
+                let is_leader = store
+                    .tier_mut(tier)
+                    .begin_inflight(track_id, requested, revision);
+                debug_assert!(
+                    !is_leader,
+                    "is_inflight true implies hash/key already inflight"
+                );
+                return CoverLoad::Loading;
+            }
+            let revision = store.revision;
+            let requested = cover_hash.map(str::to_owned);
+            let need_thumb = store.needs_thumbnail(track_id, cover_hash);
+            let is_leader =
+                store
+                    .tier_mut(tier)
+                    .begin_inflight(track_id, requested.clone(), revision);
+            if !is_leader {
+                return CoverLoad::Loading;
+            }
+            (revision, requested, need_thumb)
+        };
+        self.spawn_tier_decode(
+            tier,
+            track_id,
+            requested,
+            revision,
+            need_thumb,
+            CoverDecodeTargets::from_ctx(ctx),
+            cx,
+        );
+        CoverLoad::Loading
+    }
+
+    fn enqueue_thumbnail_decode(&self, job: PendingThumbDecode, cx: &mut App) {
+        let launch_now = {
+            let mut queue = self.queue.borrow_mut();
+            if queue.active < MAX_CONCURRENT_THUMB_DECODES {
+                queue.active += 1;
+                true
+            } else {
+                while queue.pending.len() >= MAX_PENDING_THUMB_DECODES {
+                    if let Some(dropped) = queue.pending.pop_front() {
+                        self.store.borrow_mut().cancel_inflight_thumbnail(
+                            dropped.track_id,
+                            dropped.requested.as_deref(),
+                            dropped.revision,
                         );
                     }
                 }
-                (true, Vec::new())
+                queue.pending.push_back(job);
+                return;
             }
-            (true, None) => {
-                if self.get(track_id, requested).is_none() {
-                    self.insert(
-                        track_id,
-                        requested_owned,
-                        CachedCover {
-                            image: None,
-                            full_res: true,
-                        },
-                    );
+        };
+        if launch_now {
+            self.launch_thumbnail_decode(job, cx);
+        }
+    }
+
+    fn drain_thumbnail_queue(&self, cx: &mut App) {
+        loop {
+            let next = {
+                let mut queue = self.queue.borrow_mut();
+                if queue.active >= MAX_CONCURRENT_THUMB_DECODES {
+                    return;
                 }
-                let retries = waiters
-                    .into_iter()
-                    .filter(|&(waiter_id, waiter_rev)| {
-                        self.is_inflight_rev(waiter_id, requested, waiter_rev)
-                    })
-                    .collect();
-                (true, retries)
-            }
-            (false, _) => {
-                let retries = waiters
-                    .into_iter()
-                    .filter(|&(waiter_id, waiter_rev)| {
-                        self.is_inflight_rev(waiter_id, requested, waiter_rev)
-                    })
-                    .collect();
-                (false, retries)
-            }
-        }
-    }
-
-    pub(super) fn clear_inflight(&mut self, track_id: i64, hash: Option<&str>) {
-        if let Some(items) = self.inflight.get_mut(&track_id) {
-            items.retain(|(item_hash, _)| item_hash.as_deref() != hash);
-            if items.is_empty() {
-                self.inflight.remove(&track_id);
-            }
-        }
-    }
-
-    pub(super) fn insert(&mut self, track_id: i64, hash: Option<String>, entry: CachedCover) {
-        if self.get(track_id, hash.as_deref()).is_none() {
-            while self.count >= MAX_COVER_CACHE_ENTRIES {
-                let Some(((evicted_id, evicted_hash), queued)) = self.order.pop_front() else {
-                    break;
+                let Some(job) = queue.pending.pop_back() else {
+                    return;
                 };
-                let last = self.used.get(&evicted_id).map_or(0, Cell::get);
-                if last > queued && self.contains(evicted_id, evicted_hash.as_deref()) {
-                    // Used since it was queued: give it another lap instead of evicting it.
-                    self.order.push_back(((evicted_id, evicted_hash), last));
+                if !self.store.borrow().is_inflight_rev(
+                    job.track_id,
+                    job.requested.as_deref(),
+                    job.revision,
+                ) {
                     continue;
                 }
-                if self.remove_entry(evicted_id, evicted_hash.as_deref()) {
-                    self.count -= 1;
-                }
-            }
-            let stamp = self.tick();
-            self.order.push_back(((track_id, hash.clone()), stamp));
-            match self.used.get(&track_id) {
-                Some(used) => used.set(stamp),
-                None => {
-                    self.used.insert(track_id, Cell::new(stamp));
-                }
-            }
-            self.count += 1;
-            self.entries
-                .entry(track_id)
-                .or_default()
-                .push((hash, entry));
-            return;
+                queue.active += 1;
+                job
+            };
+            self.launch_thumbnail_decode(next, cx);
         }
-        if let Some(items) = self.entries.get_mut(&track_id)
-            && let Some((_, slot)) = items
-                .iter_mut()
-                .find(|(entry_hash, _)| entry_hash.as_deref() == hash.as_deref())
+    }
+
+    fn schedule_cover_notify(
+        &self,
+        cover_tick: &WeakEntity<CoverTick>,
+        events: &WeakEntity<HostEventBus>,
+        cx: &mut App,
+    ) {
         {
-            *slot = entry;
-            self.touch(track_id, hash.as_deref());
+            let mut queue = self.queue.borrow_mut();
+            if queue.notify_pending {
+                return;
+            }
+            queue.notify_pending = true;
         }
+        let queue = Rc::clone(&self.queue);
+        let cover_tick = cover_tick.clone();
+        let events = events.clone();
+        cx.defer(move |cx| {
+            queue.borrow_mut().notify_pending = false;
+            notify_cover_listeners(&cover_tick, &events, cx);
+        });
     }
 
-    fn remove_entry(&mut self, track_id: i64, hash: Option<&str>) -> bool {
-        let Some(items) = self.entries.get_mut(&track_id) else {
-            return false;
-        };
-        let Some(pos) = items
-            .iter()
-            .position(|(entry_hash, _)| entry_hash.as_deref() == hash)
-        else {
-            return false;
-        };
-        items.swap_remove(pos);
-        if items.is_empty() {
-            self.entries.remove(&track_id);
-            self.used.remove(&track_id);
+    fn launch_thumbnail_decode(&self, job: PendingThumbDecode, cx: &mut App) {
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            self.store.borrow_mut().decode_spawns += 1;
         }
-        true
-    }
-
-    fn contains(&self, track_id: i64, hash: Option<&str>) -> bool {
-        self.entries.get(&track_id).is_some_and(|items| {
-            items
-                .iter()
-                .any(|(entry_hash, _)| entry_hash.as_deref() == hash)
+        let PendingThumbDecode {
+            track_id,
+            requested,
+            revision,
+            targets,
+        } = job;
+        let cache = self.clone();
+        let decode_app = Arc::clone(&targets.app);
+        let task = cx.background_spawn(async move {
+            let decoded = read_verified_cover_bytes(&decode_app, track_id, requested.as_deref())
+                .and_then(|bytes| decode_cover_thumbnail(&bytes));
+            (decoded, requested)
+        });
+        cx.spawn(async move |cx| {
+            let (decoded, requested) = task.await;
+            cx.update(|cx| {
+                {
+                    let mut queue = cache.queue.borrow_mut();
+                    queue.active = queue.active.saturating_sub(1);
+                }
+                if targets.cover_tick.upgrade().is_none() {
+                    cache.queue.borrow_mut().pending.clear();
+                    return;
+                }
+                let (notify, retries) = cache.store.borrow_mut().complete_thumbnail_decode(
+                    track_id,
+                    requested.as_deref(),
+                    revision,
+                    decoded,
+                );
+                for (waiter_id, waiter_rev) in retries {
+                    cache.enqueue_thumbnail_decode(
+                        PendingThumbDecode {
+                            track_id: waiter_id,
+                            requested: requested.clone(),
+                            revision: waiter_rev,
+                            targets: targets.clone(),
+                        },
+                        cx,
+                    );
+                }
+                cache.drain_thumbnail_queue(cx);
+                if notify {
+                    cache.schedule_cover_notify(&targets.cover_tick, &targets.events, cx);
+                }
+            });
         })
-    }
-}
-
-pub(super) fn media_cover_request(src: &str) -> Option<CoverKey> {
-    if !src
-        .get(..MEDIA_SCHEME_PREFIX.len())
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(MEDIA_SCHEME_PREFIX))
-    {
-        return None;
-    }
-    let url = url::Url::parse(src).ok()?;
-    if url.scheme() != "rv-media"
-        || url.host_str() != Some("cover")
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.port().is_some()
-    {
-        return None;
-    }
-    let id: i64 = url.path().strip_prefix('/')?.parse().ok()?;
-    let version = url
-        .query_pairs()
-        .find(|(name, _)| name == "v")
-        .map(|(_, value)| value.into_owned());
-    (id > 0).then_some((id, version))
-}
-
-pub(crate) fn viewer_source_allowed(src: &str) -> bool {
-    media_cover_request(src).is_some() || inline_image_payload(src).is_some()
-}
-
-pub(super) fn inline_image_payload(src: &str) -> Option<(bool, &str)> {
-    const MAX_INLINE_URI_BYTES: usize = 32 * 1024 * 1024;
-    if src.len() > MAX_INLINE_URI_BYTES {
-        return None;
-    }
-    let data = src.get(5..).filter(|_| {
-        src.get(..5)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"))
-    })?;
-    let (header, payload) = data.split('#').next()?.split_once(',')?;
-    let mime = header.split(';').next()?;
-    if !mime
-        .get(..6)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("image/"))
-        || mime.len() == 6
-    {
-        return None;
-    }
-    let is_base64 = header
-        .rsplit_once(';')
-        .is_some_and(|(_, encoding)| encoding.eq_ignore_ascii_case("base64"));
-    Some((is_base64, payload))
-}
-
-const B64_INVALID: u8 = 0xFF;
-const B64_PAD: u8 = 0xFE;
-const B64_WS: u8 = 0xFD;
-
-const BASE64_LUT: [u8; 256] = {
-    let mut lut = [B64_INVALID; 256];
-    let mut b = b'A';
-    while b <= b'Z' {
-        lut[b as usize] = b - b'A';
-        b += 1;
-    }
-    b = b'a';
-    while b <= b'z' {
-        lut[b as usize] = b - b'a' + 26;
-        b += 1;
-    }
-    b = b'0';
-    while b <= b'9' {
-        lut[b as usize] = b - b'0' + 52;
-        b += 1;
-    }
-    lut[b'+' as usize] = 62;
-    lut[b'/' as usize] = 63;
-    lut[b'=' as usize] = B64_PAD;
-    lut[b' ' as usize] = B64_WS;
-    lut[b'\t' as usize] = B64_WS;
-    lut[b'\n' as usize] = B64_WS;
-    lut[b'\r' as usize] = B64_WS;
-    lut[0x0C] = B64_WS;
-    lut
-};
-
-const HEX_INVALID: u8 = 0xFF;
-
-const HEX_LUT: [u8; 256] = {
-    let mut lut = [HEX_INVALID; 256];
-    let mut b = b'0';
-    while b <= b'9' {
-        lut[b as usize] = b - b'0';
-        b += 1;
-    }
-    b = b'A';
-    while b <= b'F' {
-        lut[b as usize] = b - b'A' + 10;
-        b += 1;
-    }
-    b = b'a';
-    while b <= b'f' {
-        lut[b as usize] = b - b'a' + 10;
-        b += 1;
-    }
-    lut
-};
-
-#[inline(always)]
-fn pack_b64_group(group: [u8; 4]) -> [u8; 3] {
-    [
-        (group[0] << 2) | (group[1] >> 4),
-        (group[1] << 4) | (group[2] >> 2),
-        (group[2] << 6) | group[3],
-    ]
-}
-
-#[derive(Default)]
-struct Base64DecoderState {
-    group: [u8; 4],
-    group_len: usize,
-    pad_digits: usize,
-    saw_pad: bool,
-    done_after_pad: bool,
-}
-
-impl Base64DecoderState {
-    #[inline]
-    fn fast_block(&self) -> bool {
-        self.group_len == 0 && !self.saw_pad && !self.done_after_pad
+        .detach();
     }
 
-    #[inline]
-    fn step(&mut self, byte: u8, mut emit: impl FnMut(&[u8])) -> Option<()> {
-        let code = BASE64_LUT[byte as usize];
-        if code == B64_WS {
-            return Some(());
+    fn spawn_tier_decode(
+        &self,
+        tier: CoverTier,
+        track_id: i64,
+        requested: Option<String>,
+        revision: u64,
+        need_thumb: bool,
+        targets: CoverDecodeTargets,
+        cx: &mut App,
+    ) {
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            self.store.borrow_mut().decode_spawns += 1;
         }
-        if code == B64_INVALID || self.done_after_pad {
-            return None;
-        }
-        if code == B64_PAD {
-            if self.group_len < 2 || self.group_len >= 4 {
-                return None;
-            }
-            if !self.saw_pad {
-                self.pad_digits = self.group_len;
-                self.saw_pad = true;
-            }
-            self.group[self.group_len] = 0;
-            self.group_len += 1;
-            if self.group_len == 4 {
-                let bytes = pack_b64_group(self.group);
-                emit(&bytes[..self.pad_digits - 1]);
-                self.group = [0; 4];
-                self.group_len = 0;
-                self.saw_pad = false;
-                self.done_after_pad = true;
-            }
-            return Some(());
-        }
-        if self.saw_pad {
-            return None;
-        }
-        self.group[self.group_len] = code;
-        self.group_len += 1;
-        if self.group_len == 4 {
-            let bytes = pack_b64_group(self.group);
-            emit(&bytes);
-            self.group = [0; 4];
-            self.group_len = 0;
-        }
-        Some(())
-    }
-
-    #[inline]
-    fn finish(mut self, mut emit: impl FnMut(&[u8])) -> Option<()> {
-        if self.saw_pad || self.group_len == 1 {
-            return None;
-        }
-        if self.group_len >= 2 {
-            self.group[self.group_len..].fill(0);
-            let bytes = pack_b64_group(self.group);
-            emit(&bytes[..self.group_len - 1]);
-        }
-        Some(())
+        let cache = self.clone();
+        let decode_app = Arc::clone(&targets.app);
+        let max_edge = tier.max_edge();
+        let task = cx.background_spawn(async move {
+            let decoded = read_verified_cover_bytes(&decode_app, track_id, requested.as_deref())
+                .and_then(|bytes| decode_cover_tier_and_thumb(&bytes, max_edge, need_thumb));
+            (decoded, requested)
+        });
+        cx.spawn(async move |cx| {
+            let (decoded, requested) = task.await;
+            cx.update(|cx| {
+                if targets.cover_tick.upgrade().is_none() {
+                    return;
+                }
+                let (notify, retries) = {
+                    let mut store = cache.store.borrow_mut();
+                    let (tier_payload, derived_thumb) = match decoded {
+                        Some(item) => (Some((item.image, item.full_res)), item.thumb),
+                        None => (None, None),
+                    };
+                    let tier_missing = tier_payload.is_none();
+                    let (notify, retries) = store.tier_mut(tier).complete_decode(
+                        track_id,
+                        requested.as_deref(),
+                        revision,
+                        tier_payload,
+                    );
+                    if notify {
+                        if let Some(thumb) = derived_thumb {
+                            store.store_derived_thumb(track_id, requested.as_deref(), thumb);
+                        } else if tier_missing
+                            && need_thumb
+                            && store.get(track_id, requested.as_deref()).is_none()
+                        {
+                            store.insert(
+                                track_id,
+                                requested.clone(),
+                                CachedCover {
+                                    image: None,
+                                    full_res: true,
+                                },
+                            );
+                        }
+                    }
+                    (notify, retries)
+                };
+                for (waiter_id, waiter_rev) in retries {
+                    let retry_need_thumb = cache
+                        .store
+                        .borrow()
+                        .needs_thumbnail(waiter_id, requested.as_deref());
+                    cache.spawn_tier_decode(
+                        tier,
+                        waiter_id,
+                        requested.clone(),
+                        waiter_rev,
+                        retry_need_thumb,
+                        targets.clone(),
+                        cx,
+                    );
+                }
+                if notify {
+                    cache.schedule_cover_notify(&targets.cover_tick, &targets.events, cx);
+                }
+            });
+        })
+        .detach();
     }
 }
 
-fn decode_base64_slice(input: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity((input.len() / 4 + 1) * 3);
-    let mut state = Base64DecoderState::default();
-    let mut i = 0;
-    while i < input.len() {
-        if state.fast_block() && i + 4 <= input.len() {
-            let a = BASE64_LUT[input[i] as usize];
-            let b = BASE64_LUT[input[i + 1] as usize];
-            let c = BASE64_LUT[input[i + 2] as usize];
-            let d = BASE64_LUT[input[i + 3] as usize];
-            if (a | b | c | d) < 64 {
-                out.extend_from_slice(&pack_b64_group([a, b, c, d]));
-                i += 4;
-                continue;
-            }
-        }
-        state.step(input[i], |chunk| out.extend_from_slice(chunk))?;
-        i += 1;
-    }
-    state.finish(|chunk| out.extend_from_slice(chunk))?;
-    Some(out)
-}
-
-fn decode_base64_in_place(buf: &mut Vec<u8>) -> Option<()> {
-    let mut state = Base64DecoderState::default();
-    let mut r = 0;
-    let mut w = 0;
-    while r < buf.len() {
-        if state.fast_block() && r + 4 <= buf.len() {
-            let a = BASE64_LUT[buf[r] as usize];
-            let b = BASE64_LUT[buf[r + 1] as usize];
-            let c = BASE64_LUT[buf[r + 2] as usize];
-            let d = BASE64_LUT[buf[r + 3] as usize];
-            if (a | b | c | d) < 64 {
-                let packed = pack_b64_group([a, b, c, d]);
-                buf[w..w + 3].copy_from_slice(&packed);
-                w += 3;
-                r += 4;
-                continue;
-            }
-        }
-        let byte = buf[r];
-        state.step(byte, |chunk| {
-            buf[w..w + chunk.len()].copy_from_slice(chunk);
-            w += chunk.len();
-        })?;
-        r += 1;
-    }
-    state.finish(|chunk| {
-        buf[w..w + chunk.len()].copy_from_slice(chunk);
-        w += chunk.len();
-    })?;
-    buf.truncate(w);
-    Some(())
-}
-
-fn percent_decode_bytes(raw: &[u8]) -> Option<Vec<u8>> {
-    let mut bytes = Vec::with_capacity(raw.len());
-    let mut i = 0;
-    while i < raw.len() {
-        let byte = raw[i];
-        if byte == b'%' {
-            let hi = HEX_LUT[*raw.get(i + 1)? as usize];
-            let lo = HEX_LUT[*raw.get(i + 2)? as usize];
-            if (hi | lo) >= 16 {
-                return None;
-            }
-            bytes.push((hi << 4) | lo);
-            i += 3;
-        } else {
-            bytes.push(byte);
-            i += 1;
-        }
-    }
-    Some(bytes)
-}
-
-pub(super) fn decode_inline_image(src: &str) -> Option<Arc<RenderImage>> {
-    let (base64, payload) = inline_image_payload(src)?;
-    let raw = payload.as_bytes();
-    if !raw.contains(&b'%') {
-        return if base64 {
-            let decoded = decode_base64_slice(raw)?;
-            decode_cover_full(&decoded)
-        } else {
-            decode_cover_full(raw)
-        };
-    }
-    let mut bytes = percent_decode_bytes(raw)?;
-    if base64 {
-        decode_base64_in_place(&mut bytes)?;
-    }
-    decode_cover_full(&bytes)
-}
-
-pub(super) fn read_verified_cover_bytes(
-    app: &AppService,
-    track_id: i64,
-    requested: Option<&str>,
-) -> Option<Vec<u8>> {
-    let resolved = app.resolve_cover(track_id).ok().flatten()?;
-    let bytes = std::fs::read(resolved.file_path).ok()?;
-    // Track rows carry the full hash. The audio cache also exposes its shorter version.
-    if let Some(version) = requested
-        && version != resolved.version
-        && version != rv_db::cover_hash(&bytes)
-    {
-        return None;
-    }
-    Some(bytes)
-}
-
-fn decode_dynamic_image(bytes: &[u8]) -> Option<image::DynamicImage> {
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format()
-        .ok()?;
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(16_384);
-    limits.max_image_height = Some(16_384);
-    limits.max_alloc = Some(256 * 1024 * 1024);
-    reader.limits(limits);
-    reader.decode().ok()
-}
-
-fn render_image_from_dynamic(image: image::DynamicImage) -> Arc<RenderImage> {
-    let mut rgba = image.to_rgba8();
-    for pixel in rgba.as_chunks_mut::<4>().0 {
-        pixel.as_mut_slice().swap(0, 2);
-    }
-    let frame = image::Frame::new(rgba);
-    Arc::new(RenderImage::new([frame]))
-}
-
-fn decode_cover_full(bytes: &[u8]) -> Option<Arc<RenderImage>> {
-    decode_dynamic_image(bytes).map(render_image_from_dynamic)
-}
-
-pub(super) fn decode_cover_thumbnail(bytes: &[u8]) -> Option<(Arc<RenderImage>, bool)> {
-    let image = decode_dynamic_image(bytes)?;
-    if image.width() <= COVER_THUMBNAIL_MAX_EDGE && image.height() <= COVER_THUMBNAIL_MAX_EDGE {
-        return Some((render_image_from_dynamic(image), true));
-    }
-    let resized = image.resize(
-        COVER_THUMBNAIL_MAX_EDGE,
-        COVER_THUMBNAIL_MAX_EDGE,
-        image::imageops::FilterType::Triangle,
-    );
-    Some((render_image_from_dynamic(resized), false))
-}
-
-pub(super) fn decode_cover_full_and_thumb(bytes: &[u8]) -> Option<(Arc<RenderImage>, CachedCover)> {
-    let image = decode_dynamic_image(bytes)?;
-    if image.width() <= COVER_THUMBNAIL_MAX_EDGE && image.height() <= COVER_THUMBNAIL_MAX_EDGE {
-        let full = render_image_from_dynamic(image);
-        let entry = CachedCover {
-            image: Some(full.clone()),
-            full_res: true,
-        };
-        return Some((full, entry));
-    }
-    let resized = image.resize(
-        COVER_THUMBNAIL_MAX_EDGE,
-        COVER_THUMBNAIL_MAX_EDGE,
-        image::imageops::FilterType::Triangle,
-    );
-    let thumb = render_image_from_dynamic(resized);
-    let full = render_image_from_dynamic(image);
-    Some((
-        full,
-        CachedCover {
-            image: Some(thumb),
-            full_res: false,
-        },
-    ))
+fn notify_cover_listeners(
+    cover_tick: &WeakEntity<CoverTick>,
+    events: &WeakEntity<HostEventBus>,
+    cx: &mut App,
+) {
+    let _ = cover_tick.update(cx, |tick, cx| {
+        tick.0 = tick.0.wrapping_add(1);
+        cx.notify();
+    });
+    let _ = events.update(cx, |_, cx| {
+        cx.emit(HostEvent::CoversChanged);
+    });
 }
 
 impl WorkbenchState {
     #[cfg(test)]
     pub(crate) fn cover_cache_len_for_test(&self) -> usize {
-        self.covers.len()
+        self.covers.borrow().len()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn cover_decode_spawns_for_test(&self) -> usize {
+        self.covers.decode_spawns()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn reset_cover_decode_spawns_for_test(&self) {
+        self.covers.reset_decode_spawns();
     }
 
     /// Seed an already-decoded cover image synchronously (for playground fixtures and layout tests).
@@ -789,15 +528,18 @@ impl WorkbenchState {
         image: Arc<RenderImage>,
         cx: &mut Context<Self>,
     ) {
-        self.covers.clear_inflight(track_id, cover_hash);
-        self.covers.insert(
-            track_id,
-            cover_hash.map(str::to_owned),
-            CachedCover {
-                image: Some(image),
-                full_res: true,
-            },
-        );
+        {
+            let mut store = self.covers.borrow_mut();
+            store.clear_inflight(track_id, cover_hash);
+            store.insert(
+                track_id,
+                cover_hash.map(str::to_owned),
+                CachedCover {
+                    image: Some(image),
+                    full_res: true,
+                },
+            );
+        }
         self.notify_covers_changed(cx);
         cx.notify();
     }
@@ -810,92 +552,13 @@ impl WorkbenchState {
         self.plugin_services.emit(HostEvent::CoversChanged, cx);
     }
 
-    pub(crate) fn resolve_full_cover(
-        &mut self,
-        track_id: i64,
-        hash: Option<&str>,
-        cx: &mut Context<Self>,
-    ) -> CoverLoad {
-        if let Some(hit) = self
-            .covers
-            .get(track_id, hash)
-            .filter(|entry| entry.full_res)
-        {
-            return hit
-                .image
-                .clone()
-                .map_or(CoverLoad::Missing, CoverLoad::Ready);
-        }
-        let key = (track_id, hash.map(str::to_owned));
-        if let Some(index) = self
-            .covers
-            .full_covers
-            .iter()
-            .position(|(cached, _)| *cached == key)
-        {
-            let cached = self
-                .covers
-                .full_covers
-                .remove(index)
-                .expect("cache hit has an index");
-            let result = cached
-                .1
-                .clone()
-                .map_or(CoverLoad::Missing, CoverLoad::Ready);
-            self.covers.full_covers.push_back(cached);
-            return result;
-        }
-        if self.covers.full_inflight.contains_key(&key) {
-            return CoverLoad::Loading;
-        }
-        let revision = self.backend_event_revision;
-        self.covers.full_inflight.insert(key.clone(), revision);
-        let app = self.app.clone();
-        let task = cx.background_spawn(async move {
-            let decoded = read_verified_cover_bytes(&app, track_id, key.1.as_deref())
-                .and_then(|bytes| decode_cover_full_and_thumb(&bytes));
-            (key, decoded)
-        });
-        cx.spawn(async move |this, cx| {
-            let (key, decoded) = task.await;
-            let _ = this.update(cx, |state, cx| {
-                if state.covers.full_inflight.get(&key) != Some(&revision) {
-                    return;
-                }
-                state.covers.full_inflight.remove(&key);
-                let full = decoded.map(|(full, thumb)| {
-                    state.covers.insert(track_id, key.1.clone(), thumb);
-                    full
-                });
-                if state.covers.full_covers.len() == MAX_FULL_COVERS {
-                    state.covers.full_covers.pop_front();
-                }
-                state.covers.full_covers.push_back((key, full));
-                state.notify_covers_changed(cx);
-            });
-        })
-        .detach();
-        CoverLoad::Loading
-    }
-
     /// Look up a cached (or currently loading) cover without mutating state.
     pub fn cached_cover_image(
         &self,
         track_id: i64,
         cover_hash: Option<&str>,
     ) -> Option<Option<Arc<RenderImage>>> {
-        if let Some(hit) = self.covers.get(track_id, cover_hash) {
-            return Some(hit.image.clone());
-        }
-        if let Some(hash) = cover_hash
-            && let Some(thumb) = self.covers.get_thumb_by_hash(hash)
-        {
-            return Some(Some(Arc::clone(&thumb.image)));
-        }
-        if self.covers.is_inflight(track_id, cover_hash) {
-            return Some(None);
-        }
-        None
+        self.covers.cached_thumbnail(track_id, cover_hash)
     }
 
     pub fn resolve_cover_image(
@@ -904,84 +567,29 @@ impl WorkbenchState {
         cover_hash: Option<&str>,
         cx: &mut Context<Self>,
     ) -> Option<Arc<RenderImage>> {
-        if let Some(hit) = self.covers.get(track_id, cover_hash) {
-            let image = hit.image.clone();
-            self.covers.touch(track_id, cover_hash);
-            return image;
-        }
-        if let Some(hash) = cover_hash
-            && let Some(thumb) = self.covers.touch_thumb_by_hash(hash)
-        {
-            self.covers.insert(
-                track_id,
-                Some(hash.to_owned()),
-                CachedCover {
-                    image: Some(Arc::clone(&thumb.image)),
-                    full_res: thumb.full_res,
-                },
-            );
-            return Some(thumb.image);
-        }
-        if self.covers.is_inflight(track_id, cover_hash) {
-            return None;
-        }
-        let revision = self.backend_event_revision;
-        let requested = cover_hash.map(str::to_owned);
-        self.covers
-            .begin_inflight(track_id, requested.clone(), revision);
-        if let Some(hash) = requested.as_deref() {
-            if self.covers.is_hash_inflight(hash) {
-                self.covers.register_hash_waiter(hash, track_id, revision);
-                return None;
-            }
-            self.covers.register_hash_leader(hash.to_owned());
-        }
-        self.spawn_cover_thumbnail_decode(track_id, requested, revision, cx);
-        None
-    }
-
-    fn spawn_cover_thumbnail_decode(
-        &mut self,
-        track_id: i64,
-        requested: Option<String>,
-        revision: u64,
-        cx: &mut Context<Self>,
-    ) {
-        let app = self.app.clone();
-        let task = cx.background_spawn(async move {
-            let decoded = read_verified_cover_bytes(&app, track_id, requested.as_deref())
-                .and_then(|bytes| decode_cover_thumbnail(&bytes));
-            (decoded, requested)
-        });
-        cx.spawn(async move |this, cx| {
-            let (decoded, requested) = task.await;
-            let _ = this.update(cx, |state, cx| {
-                let (notify, retries) = state.covers.complete_thumbnail_decode(
-                    track_id,
-                    requested.as_deref(),
-                    revision,
-                    decoded,
-                );
-                for (waiter_id, waiter_rev) in retries {
-                    state.spawn_cover_thumbnail_decode(
-                        waiter_id,
-                        requested.clone(),
-                        waiter_rev,
-                        cx,
-                    );
-                }
-                if notify {
-                    state.notify_covers_changed(cx);
-                }
-            });
-        })
-        .detach();
+        self.covers.resolve_thumbnail(
+            track_id,
+            cover_hash,
+            CoverResolveContext {
+                app: &self.app,
+                cover_tick: &self.cover_tick,
+                events: &self.plugin_services.events,
+            },
+            cx,
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::cover_decode::{
+        decode_base64_in_place, decode_base64_slice, decode_cover_full_and_thumb,
+        decode_inline_image, media_cover_request, percent_decode_bytes,
+    };
+    use crate::state::cover_store::{
+        COVER_DISPLAY_512_MAX_EDGE, CachedThumb, MAX_COVER_CACHE_ENTRIES, MAX_THUMB_HASH_ENTRIES,
+    };
 
     fn test_png(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
         let image = image::ImageBuffer::<image::Rgba<u8>, Vec<u8>>::from_pixel(
@@ -1025,6 +633,28 @@ mod tests {
         assert!(small_full_res);
         assert_eq!(small_thumb.size(0).width.0, 96);
         assert_eq!(small_thumb.size(0).height.0, 64);
+    }
+
+    #[test]
+    fn display_tier_decode_caps_large_art_and_marks_small_art_full_res() {
+        let big = test_png(2000, 1000, [15, 25, 35, 255]);
+        let decoded = decode_cover_tier_and_thumb(&big, Some(COVER_DISPLAY_512_MAX_EDGE), true)
+            .expect("display 512");
+        assert!(!decoded.full_res);
+        assert_eq!(decoded.image.size(0).width.0, 512);
+        assert_eq!(decoded.image.size(0).height.0, 256);
+        let thumb = decoded.thumb.expect("derived thumb");
+        assert!(!thumb.full_res);
+        assert_eq!(thumb.image.unwrap().size(0).width.0, 128);
+
+        let medium = test_png(400, 300, [50, 60, 70, 255]);
+        let decoded_med =
+            decode_cover_tier_and_thumb(&medium, Some(COVER_DISPLAY_512_MAX_EDGE), false)
+                .expect("medium");
+        assert!(decoded_med.full_res);
+        assert_eq!(decoded_med.image.size(0).width.0, 400);
+        assert_eq!(decoded_med.image.size(0).height.0, 300);
+        assert!(decoded_med.thumb.is_none());
     }
 
     #[test]
@@ -1103,6 +733,72 @@ mod tests {
     }
 
     #[test]
+    fn cancel_inflight_thumbnail_releases_leader_and_waiters_for_scroll_back() {
+        let mut store = CoverCacheStore::default();
+        store.begin_inflight(10, Some("album-a".into()), 1);
+        store.register_hash_leader("album-a".into());
+        store.begin_inflight(11, Some("album-a".into()), 1);
+        store.register_hash_waiter("album-a", 11, 1);
+        assert!(store.is_inflight(10, Some("album-a")));
+        assert!(store.is_inflight(11, Some("album-a")));
+        assert!(store.is_hash_inflight("album-a"));
+
+        store.cancel_inflight_thumbnail(10, Some("album-a"), 1);
+        assert!(!store.is_inflight(10, Some("album-a")));
+        assert!(!store.is_inflight(11, Some("album-a")));
+        assert!(!store.is_hash_inflight("album-a"));
+    }
+
+    #[test]
+    fn display_tier_deduplicates_tracks_by_hash_and_coalesces_inflight() {
+        let mut store = CoverCacheStore::default();
+        let img = decode_cover_tier_and_thumb(
+            &test_png(800, 800, [10, 40, 80, 255]),
+            Some(COVER_DISPLAY_512_MAX_EDGE),
+            false,
+        )
+        .unwrap()
+        .image;
+
+        assert!(
+            store
+                .display_512
+                .begin_inflight(10, Some("album_h".into()), 1)
+        );
+        assert!(
+            !store
+                .display_512
+                .begin_inflight(11, Some("album_h".into()), 1)
+        );
+
+        let (notify, retries) = store.display_512.complete_decode(
+            10,
+            Some("album_h"),
+            1,
+            Some((Arc::clone(&img), false)),
+        );
+        assert!(notify);
+        assert!(retries.is_empty());
+
+        // Track 10, Track 11 (coalesced waiter), and Track 12 (later album track) all share Arc.
+        let hit_10 = match store.touch_tier_hit(CoverTier::Display512, 10, Some("album_h")) {
+            Some(CoverLoad::Ready(i)) => i,
+            other => panic!("expected ready for track 10, got {other:?}"),
+        };
+        let hit_11 = match store.touch_tier_hit(CoverTier::Display512, 11, Some("album_h")) {
+            Some(CoverLoad::Ready(i)) => i,
+            other => panic!("expected ready for track 11, got {other:?}"),
+        };
+        let hit_12 = match store.touch_tier_hit(CoverTier::Display512, 12, Some("album_h")) {
+            Some(CoverLoad::Ready(i)) => i,
+            other => panic!("expected ready for track 12 by cover_hash, got {other:?}"),
+        };
+        assert!(Arc::ptr_eq(&img, &hit_10));
+        assert!(Arc::ptr_eq(&img, &hit_11));
+        assert!(Arc::ptr_eq(&img, &hit_12));
+    }
+
+    #[test]
     fn lut_base64_and_inline_image_match_rfc_edge_cases() {
         assert_eq!(decode_base64_slice(b"TWFu").unwrap(), b"Man");
         assert_eq!(decode_base64_slice(b"TWE=").unwrap(), b"Ma");
@@ -1130,5 +826,84 @@ mod tests {
         let wrapped = "data:image/gif;base64,R0lGODlhAQAB%20AIAAAAAA\nAP///ywAAAAAAQABAAACAUwAOw==";
         assert!(decode_inline_image(wrapped).is_some());
         assert!(decode_inline_image("data:image/png,%ZZ").is_none());
+    }
+
+    fn realistic_cover_image(width: u32, height: u32, seed: u32) -> image::DynamicImage {
+        let mut buf = vec![0u8; (width as usize) * (height as usize) * 4];
+        for y in 0..height {
+            let row = (y as usize) * (width as usize) * 4;
+            for x in 0..width {
+                let idx = row + (x as usize) * 4;
+                let h = x
+                    .wrapping_mul(374_761_393)
+                    .wrapping_add(y.wrapping_mul(668_265_263))
+                    .wrapping_add(seed.wrapping_mul(1_442_695_041));
+                buf[idx] = ((x * 255 / width.max(1)) as u8) ^ ((h >> 24) as u8 & 0x1F);
+                buf[idx + 1] = ((y * 255 / height.max(1)) as u8) ^ ((h >> 16) as u8 & 0x1F);
+                buf[idx + 2] = (((x ^ y) & 0xFF) as u8).wrapping_add(seed as u8);
+                buf[idx + 3] = 255;
+            }
+        }
+        let rgba = image::RgbaImage::from_raw(width, height, buf).unwrap();
+        image::DynamicImage::ImageRgba8(rgba)
+    }
+
+    #[test]
+    #[ignore = "wall-clock cover decode benchmark"]
+    fn bench_cover_decode_and_resize() {
+        use std::time::Instant;
+
+        for side in [1500u32, 3000u32, 4000u32] {
+            let img = realistic_cover_image(side, side, side);
+            let mut jpg = std::io::Cursor::new(Vec::new());
+            img.to_rgb8()
+                .write_to(&mut jpg, image::ImageFormat::Jpeg)
+                .unwrap();
+            let jpg = jpg.into_inner();
+
+            let mut png = std::io::Cursor::new(Vec::new());
+            img.write_to(&mut png, image::ImageFormat::Png).unwrap();
+            let png = png.into_inner();
+
+            for (fmt, bytes) in [("JPEG", &jpg), ("PNG", &png)] {
+                let t0 = Instant::now();
+                let (thumb, _) = decode_cover_thumbnail(bytes).unwrap();
+                let dt_thumb = t0.elapsed();
+
+                let t_disp = Instant::now();
+                let disp =
+                    decode_cover_tier_and_thumb(bytes, Some(COVER_DISPLAY_512_MAX_EDGE), true)
+                        .unwrap();
+                let dt_disp = t_disp.elapsed();
+
+                let t1 = Instant::now();
+                let (full, cached_thumb) = decode_cover_full_and_thumb(bytes).unwrap();
+                let dt_full = t1.elapsed();
+
+                let disp_sz = disp.image.size(0);
+                let disp_mb =
+                    (disp_sz.width.0 as f64 * disp_sz.height.0 as f64 * 4.0) / (1024.0 * 1024.0);
+                let full_sz = full.size(0);
+                let full_mb =
+                    (full_sz.width.0 as f64 * full_sz.height.0 as f64 * 4.0) / (1024.0 * 1024.0);
+                let thumb_sz = thumb.size(0);
+                let _ = cached_thumb;
+                println!(
+                    "[BENCH-DECODE] {side}x{side} {fmt} ({:.1} KB): thumb({}x{})={:.2}ms | display512+thumb({}x{}, {:.2} MiB)={:.2}ms | full+thumb({}x{}, {:.1} MiB)={:.2}ms",
+                    bytes.len() as f64 / 1024.0,
+                    thumb_sz.width.0,
+                    thumb_sz.height.0,
+                    dt_thumb.as_secs_f64() * 1000.0,
+                    disp_sz.width.0,
+                    disp_sz.height.0,
+                    disp_mb,
+                    dt_disp.as_secs_f64() * 1000.0,
+                    full_sz.width.0,
+                    full_sz.height.0,
+                    full_mb,
+                    dt_full.as_secs_f64() * 1000.0,
+                );
+            }
+        }
     }
 }

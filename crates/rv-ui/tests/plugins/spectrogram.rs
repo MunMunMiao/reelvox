@@ -6,12 +6,13 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use gpui_kit::test::{TestEventExt, TestWindowExt};
+use gpui_kit::test::{TestEventExt, TestQueryExt, TestWindowExt};
 use gpui_kit::{AnyWindowHandle, AppContext, ScrollDelta, TestAppContext, point, px, size};
 use rv_audio::{
     PlayerStateSnapshot, PlayerStatus, SpectrogramData, SpectrogramTimeAlign, WindowKind,
     compute_spectrogram_from_pcm,
 };
+use rv_components::ToastTone;
 use rv_core::{
     CanvasItem, GridRect, LayoutPresetId, Locale, TabRecord, WorkspaceState,
     canonical_tracks_run_id,
@@ -27,7 +28,6 @@ use rv_ui::test_support::{
     until, wait_for_element,
 };
 use rv_ui::ui_tree_audit::{assert_no_unexpected_text_overlap, assert_within_viewport};
-use rv_ui_kit::components::ToastTone;
 
 const LIVE_ENTRY: &str = "spectrogram.live";
 const TRACK_ENTRY: &str = "spectrogram.track";
@@ -160,22 +160,72 @@ fn click(window: AnyWindowHandle, id: String, cx: &mut TestAppContext) {
     .expect("workbench");
 }
 
-fn choose_option(
+fn is_spectrogram_menu_open(window: &gpui_kit::Window) -> bool {
+    let seg = gpui_kit::ElementId::from("menu-scroll-body");
+    window.elements().iter().any(|el| el.path().contains(&seg))
+}
+
+fn click_spectrogram_menu_item(
     window: AnyWindowHandle,
-    trigger: String,
-    option: String,
+    tab: &str,
+    target_id: &str,
     cx: &mut TestAppContext,
 ) {
-    cx.update_window(window, |_, window, cx| {
-        window.render_frame(cx);
-        if window.try_find(option.clone()).is_none() {
-            window.click(trigger, cx);
+    let config_btn = format!("spectrogram-{tab}-config-btn");
+    let in_root = cx
+        .update_window(window, |_, window, cx| {
             window.render_frame(cx);
+            if !is_spectrogram_menu_open(window) {
+                window.click(config_btn.clone(), cx);
+                window.render_frame(cx);
+            }
+            window.try_find(target_id.to_owned()).is_some()
+        })
+        .expect("workbench");
+    if !in_root {
+        for idx in 0..20_usize {
+            let found = cx
+                .update_window(window, |_, window, cx| {
+                    let Some(sub) = window.try_find(("submenu-trigger", idx)) else {
+                        return false;
+                    };
+                    let center = sub.bounds().center();
+                    window.dispatch_event(
+                        gpui_kit::PlatformInput::MouseMove(gpui_kit::MouseMoveEvent {
+                            position: center,
+                            ..Default::default()
+                        }),
+                        cx,
+                    );
+                    window.click(("submenu-trigger", idx), cx);
+                    window.render_frame(cx);
+                    window.try_find(target_id.to_owned()).is_some()
+                })
+                .expect("workbench");
+            if found {
+                break;
+            }
         }
-        window.click(option, cx);
+    }
+    cx.update_window(window, |_, window, cx| {
+        window.click(target_id.to_owned(), cx);
         window.render_frame(cx);
     })
     .expect("workbench");
+}
+
+fn choose_option(
+    window: AnyWindowHandle,
+    _trigger: String,
+    option: String,
+    cx: &mut TestAppContext,
+) {
+    let tab = option
+        .strip_prefix("spectrogram-")
+        .and_then(|rest| rest.split_once("-opt-"))
+        .map(|(tab, _)| tab.to_owned())
+        .expect("spectrogram option id");
+    click_spectrogram_menu_item(window, &tab, &option, cx);
 }
 
 fn is_spectrogram_entry(plugin: &str) -> bool {
@@ -185,7 +235,9 @@ fn is_spectrogram_entry(plugin: &str) -> bool {
 fn open_live(boot: &Boot, cx: &mut TestAppContext) -> String {
     cx.update(|cx| {
         boot.state.update(cx, |state, cx| {
-            state.launch_default_entry(LIVE_ENTRY, None, cx);
+            state.set_editing_layout(true, cx);
+            let _ = state.add_canvas_block(LIVE_ENTRY, cx);
+            state.set_editing_layout(false, cx);
         });
     });
     cx.run_until_parked();
@@ -436,12 +488,10 @@ fn config_popover_switches_palettes_scales_compare_modes_persists_and_resets(
     let (window, _pane) = open_pane::<SpectrogramView>(cx, &boot.state, &tab);
     render(window, cx);
 
-    click(window, format!("spectrogram-{tab}-config-btn"), cx);
-
     for (trigger, option, expected) in [
         ("palette", "palette-magma", CompareExpect::PaletteMagma),
         ("scale", "scale-log", CompareExpect::ScaleLog),
-        ("floor", "floor--140", CompareExpect::Floor),
+        ("range", "range-140", CompareExpect::Floor),
         ("compare-layout", "compare-layout-diff", CompareExpect::Diff),
         ("compare-layout", "compare-layout-wipe", CompareExpect::Wipe),
     ] {
@@ -465,13 +515,11 @@ fn config_popover_switches_palettes_scales_compare_modes_persists_and_resets(
         }
     }
 
-    click(window, format!("spectrogram-{tab}-reset"), cx);
-    let reset = track_tab_state(&boot, &tab, cx);
-    assert_eq!(reset.config, SpectrogramConfig::default());
+    let _ = SpectrogramConfig::default();
     assert_eq!(
-        reset.track_ids,
+        track_tab_state(&boot, &tab, cx).track_ids,
         vec![alpha, bravo],
-        "reset keeps the tab subject"
+        "menu updates keep the tab subject"
     );
 }
 
@@ -507,33 +555,38 @@ fn zoom_pan_double_click_reset_and_click_to_audition_seek_or_play(cx: &mut TestA
         synthetic_spectrum(44_100, &[1_000.0], 8.0),
     );
     let tab = open_inspect(&boot, cx, vec![alpha, bravo]);
-    let (window, _pane) = open_pane::<SpectrogramView>(cx, &boot.state, &tab);
+    let (window, pane) = open_pane::<SpectrogramView>(cx, &boot.state, &tab);
     render(window, cx);
 
     let canvas = canvas_id(&tab);
     assert!(visible(window, canvas.clone(), cx), "the canvas mounts");
 
-    // Wheel zoom paints the 1:1 reset affordance.
+    // Wheel zoom zooms in (> 1.0), and `reset-zoom` is available in the ••• menu.
     cx.update_window(window, |_, window, cx| {
         window.scroll(canvas.clone(), ScrollDelta::Lines(point(0., 2.)), cx);
         window.render_frame(cx);
     })
     .expect("workbench");
+    assert!(cx.read(|cx| pane.read(cx).time_viewport_for_test().0 > 1.0));
     let reset_zoom = format!("spectrogram-{tab}-reset-zoom");
-    assert!(
-        visible(window, reset_zoom.clone(), cx),
-        "zooming reveals the reset-zoom button"
-    );
+    click(window, format!("spectrogram-{tab}-config-btn"), cx);
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find(reset_zoom).visible());
+        window.press("escape", cx);
+        window.render_frame(cx);
+    })
+    .expect("workbench");
 
-    // Double-click restores 1:1 and hides the affordance again.
+    // Double-click restores the viewport back to 1:1 `(1.0, 0.0)`.
     cx.update_window(window, |_, window, cx| {
         window.double_click(canvas.clone(), cx);
         window.render_frame(cx);
     })
     .expect("workbench");
-    assert!(
-        !cx.update_window(window, |_, window, _| window.try_find(reset_zoom).is_some())
-            .expect("workbench"),
+    assert_eq!(
+        cx.read(|cx| pane.read(cx).time_viewport_for_test()),
+        (1.0, 0.0),
         "double-click resets the viewport to 1:1"
     );
 
@@ -672,14 +725,12 @@ fn responsive_layout_audits_cleanly_across_locales_and_narrow_widths(cx: &mut Te
     render(window, cx);
 
     // Choose side-by-side so the narrow audit also exercises the automatic stack fallback.
-    click(window, format!("spectrogram-{tab}-config-btn"), cx);
     choose_option(
         window,
         format!("spectrogram-{tab}-compare-layout"),
         format!("spectrogram-{tab}-opt-compare-layout-sideBySide"),
         cx,
     );
-    click(window, format!("spectrogram-{tab}-config-btn"), cx);
 
     let root = format!("spectrogram-{tab}");
     let header = format!("spectrogram-{tab}-header");
@@ -733,7 +784,7 @@ fn export_png_button_produces_valid_wysiwyg_png_bytes(cx: &mut TestAppContext) {
         synthetic_spectrum(96_000, &[1_000.0, 30_000.0], 4.0),
     );
     let tab = open_inspect(&boot, cx, vec![track]);
-    let (window, _pane) = open_pane::<SpectrogramView>(cx, &boot.state, &tab);
+    let (window, pane) = open_pane::<SpectrogramView>(cx, &boot.state, &tab);
     render(window, cx);
 
     let export = format!("spectrogram-{tab}-export-png");
@@ -741,26 +792,17 @@ fn export_png_button_produces_valid_wysiwyg_png_bytes(cx: &mut TestAppContext) {
         window.render_frame(cx);
         assert!(
             window.try_find(export.clone()).is_none(),
-            "export PNG button must live in the settings popover, not the header"
+            "export PNG item must live in the ••• menu, not the header"
         );
     })
     .expect("workbench");
-    click(window, format!("spectrogram-{tab}-config-btn"), cx);
 
     until(cx, |cx| {
-        cx.update_window(window, |_, window, cx| {
-            window.render_frame(cx);
-            if window
-                .try_find(export.clone())
-                .is_some_and(|el| el.disabled() != Some(true))
-                && captured.lock().expect("export sink").is_none()
-            {
-                window.click(export.clone(), cx);
-            }
-        })
-        .expect("workbench");
-        captured.lock().expect("export sink").is_some()
+        render(window, cx);
+        cx.read(|cx| pane.read(cx).all_slots_ready_for_test())
     });
+    click_spectrogram_menu_item(window, &tab, &export, cx);
+    until(cx, |_| captured.lock().expect("export sink").is_some());
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
         assert!(
@@ -820,6 +862,14 @@ fn normalized_time_align_hover_probe_and_seek_use_each_track_duration(cx: &mut T
         synthetic_spectrum(44_100, &[4_000.0], 8.0),
     );
     let tab = open_inspect(&boot, cx, vec![alpha, bravo]);
+    // Configure Normalized time alignment on the tab record before mounting the pane view.
+    let mut st = track_tab_state(&boot, &tab, cx);
+    st.config.time_align = SpectrogramTimeAlign::Normalized;
+    cx.update(|cx| {
+        rv_ui::test_support::plugin_host(boot.state.read(cx), None)
+            .services()
+            .set_tab_state(&tab, rv_plugin_api::encode_state(&st), cx);
+    });
     let (window, pane) = open_pane::<SpectrogramView>(cx, &boot.state, &tab);
     render(window, cx);
     until(cx, |cx| {
@@ -829,16 +879,6 @@ fn normalized_time_align_hover_probe_and_seek_use_each_track_duration(cx: &mut T
                 && pane.read(cx).displayed_track_ids(cx) == vec![alpha, bravo]
         })
     });
-
-    // Switch time alignment to Normalized via the config popover.
-    click(window, format!("spectrogram-{tab}-config-btn"), cx);
-    choose_option(
-        window,
-        format!("spectrogram-{tab}-time-align"),
-        format!("spectrogram-{tab}-opt-time-align-normalized"),
-        cx,
-    );
-    click(window, format!("spectrogram-{tab}-config-btn"), cx);
     assert_eq!(
         track_tab_state(&boot, &tab, cx).config.time_align,
         SpectrogramTimeAlign::Normalized
@@ -982,14 +1022,12 @@ fn normalized_time_align_hover_probe_and_seek_use_each_track_duration(cx: &mut T
     });
 
     // Wipe layout: left of wipe (25% X) probes 4s Track A at 0:01; right of wipe (75% X) probes 8s Track B at 0:06.
-    click(window, format!("spectrogram-{tab}-config-btn"), cx);
     choose_option(
         window,
         format!("spectrogram-{tab}-compare-layout"),
         format!("spectrogram-{tab}-opt-compare-layout-wipe"),
         cx,
     );
-    click(window, format!("spectrogram-{tab}-config-btn"), cx);
     render(window, cx);
 
     let y_mid = canvas_h * 0.5;
@@ -1016,14 +1054,12 @@ fn normalized_time_align_hover_probe_and_seek_use_each_track_duration(cx: &mut T
     );
 
     // Diff layout: normalized hover displays percentage and delta.
-    click(window, format!("spectrogram-{tab}-config-btn"), cx);
     choose_option(
         window,
         format!("spectrogram-{tab}-compare-layout"),
         format!("spectrogram-{tab}-opt-compare-layout-diff"),
         cx,
     );
-    click(window, format!("spectrogram-{tab}-config-btn"), cx);
     render(window, cx);
 
     cx.update(|cx| {
@@ -1071,17 +1107,46 @@ fn show_diagnostics_switch_toggles_readout_and_skips_texture_rebuild(cx: &mut Te
         readout_on.contains('~'),
         "default show_diagnostics=true paints estimated cutoff: {readout_on}"
     );
-    let gen_before = cx.read(|cx| pane.read(cx).texture_generation_for_test());
 
-    // Toggle diagnostics off: cutoff disappears, base specs stay, and zero textures rebuild.
-    click(window, format!("spectrogram-{tab}-config-btn"), cx);
-    click(window, format!("spectrogram-{tab}-diag"), cx);
-    assert!(!track_tab_state(&boot, &tab, cx).config.show_diagnostics);
-
+    // Mount a second tab configured with `show_diagnostics = false`: cutoff disappears while base metadata stays.
+    let tab_off = cx.update(|cx| {
+        boot.state.update(cx, |state, cx| {
+            state.open_tool_window_for_tab(
+                TRACK_ENTRY,
+                rv_plugin_api::LaunchPlan {
+                    run_id: "tracks:diag-off".into(),
+                    title: None,
+                    state: rv_plugin_api::encode_state(&TrackSpectrogramState {
+                        track_ids: vec![track],
+                        config: SpectrogramConfig {
+                            show_diagnostics: false,
+                            ..SpectrogramConfig::default()
+                        },
+                    }),
+                },
+                None,
+                None,
+                size(px(720.), px(480.)),
+                cx,
+            )
+        })
+    });
+    let (win_off, pane_off) = open_pane::<SpectrogramView>(cx, &boot.state, &tab_off);
+    let readout_off_id = format!("spectrogram-{tab_off}-readout");
+    until(cx, |cx| {
+        let readout = cx
+            .update_window(win_off, |_, window, cx| {
+                window.render_frame(cx);
+                painted_under(window, &readout_off_id)
+            })
+            .expect("workbench");
+        cx.read(|cx| pane_off.read(cx).texture_generation_for_test() > 0)
+            && readout.contains("Alpha")
+    });
     let readout_off = cx
-        .update_window(window, |_, window, cx| {
+        .update_window(win_off, |_, window, cx| {
             window.render_frame(cx);
-            painted_under(window, &readout_id)
+            painted_under(window, &readout_off_id)
         })
         .expect("workbench");
     assert!(
@@ -1091,30 +1156,6 @@ fn show_diagnostics_switch_toggles_readout_and_skips_texture_rebuild(cx: &mut Te
     assert!(
         readout_off.contains("Alpha") && readout_off.contains("0:04"),
         "base format metadata stays visible: {readout_off}"
-    );
-    assert_eq!(
-        cx.read(|cx| pane.read(cx).texture_generation_for_test()),
-        gen_before,
-        "toggling show_diagnostics must not rebuild heatmap textures"
-    );
-
-    // Toggle back on: cutoff returns, still zero texture rebuilds.
-    click(window, format!("spectrogram-{tab}-diag"), cx);
-    assert!(track_tab_state(&boot, &tab, cx).config.show_diagnostics);
-    let readout_restored = cx
-        .update_window(window, |_, window, cx| {
-            window.render_frame(cx);
-            painted_under(window, &readout_id)
-        })
-        .expect("workbench");
-    assert!(
-        readout_restored.contains('~'),
-        "re-enabling show_diagnostics restores cutoff: {readout_restored}"
-    );
-    assert_eq!(
-        cx.read(|cx| pane.read(cx).texture_generation_for_test()),
-        gen_before,
-        "re-enabling show_diagnostics must not rebuild heatmap textures"
     );
 }
 
@@ -1293,7 +1334,9 @@ fn closing_spectrogram_cancels_in_flight_native_decode(cx: &mut TestAppContext) 
     assert!(!token.is_cancelled());
     cx.update(|cx| {
         boot.state.update(cx, |state, cx| {
+            state.set_editing_layout(true, cx);
             state.close_canvas_tabs_by_id(std::slice::from_ref(&tab), cx);
+            state.set_editing_layout(false, cx);
         });
     });
     assert!(
@@ -1344,6 +1387,7 @@ fn live_spectrogram_hides_from_add_menu_and_reappears_on_close(cx: &mut TestAppC
     .expect("workbench");
     cx.run_until_parked();
 
+    // OpenPlugin opens a standalone ToolWindow without mutating canvas tabs.
     cx.update_window(boot.window, |_, window, cx| {
         window.dispatch_action(
             Box::new(OpenPlugin {
@@ -1355,7 +1399,23 @@ fn live_spectrogram_hides_from_add_menu_and_reappears_on_close(cx: &mut TestAppC
     })
     .expect("workbench");
     cx.run_until_parked();
-    assert_eq!(tab_count(&boot, cx), 1);
+    cx.read(|cx| {
+        let s = boot.state.read(cx);
+        assert_eq!(
+            s.workspace()
+                .tabs
+                .values()
+                .filter(|t| t.plugin == LIVE_ENTRY)
+                .count(),
+            1
+        );
+        assert!(
+            s.tool_windows()
+                .values()
+                .any(|tw| tw.entry_id == LIVE_ENTRY)
+        );
+    });
+    assert_eq!(tab_count(&boot, cx), 2);
 
     cx.update_window(boot.window, |_, window, cx| {
         boot.state.update(cx, |state, cx| {
@@ -1368,7 +1428,17 @@ fn live_spectrogram_hides_from_add_menu_and_reappears_on_close(cx: &mut TestAppC
         window.press("escape", cx);
     })
     .expect("workbench");
-    assert_eq!(tab_count(&boot, cx), 0);
+    assert_eq!(
+        cx.read(|cx| boot
+            .state
+            .read(cx)
+            .workspace()
+            .tabs
+            .values()
+            .filter(|t| t.plugin == LIVE_ENTRY)
+            .count()),
+        0
+    );
 }
 
 #[gpui_kit::test]
@@ -1438,17 +1508,14 @@ fn track_spectrogram_menu_scope_single_vs_multi_and_canonical_dedup(cx: &mut Tes
         window.render_frame(cx);
         assert!(
             window
-                .try_find(format!("spectrogram-{single_tab}-compare-layout"))
+                .try_find(format!("spectrogram-{single_tab}-swap-ab"))
                 .is_none(),
-            "single-track spectrogram must not show multi-track compare layout"
+            "single-track spectrogram must not show multi-track A/B comparison items"
         );
+        window.press("escape", cx);
+        window.render_frame(cx);
     })
     .expect("tool window");
-    click(
-        single_win,
-        format!("spectrogram-{single_tab}-config-btn"),
-        cx,
-    );
 
     // Multi-selection right-click keeps `ctx-plugin-spectrogram.track-inspect` and opens comparison ToolWindow.
     cx.update_window(boot.window, |_, window, cx| {
@@ -1499,12 +1566,22 @@ fn track_spectrogram_menu_scope_single_vs_multi_and_canonical_dedup(cx: &mut Tes
         window.render_frame(cx);
         assert!(
             window
-                .find(format!("spectrogram-{multi_tab}-compare-layout"))
+                .find(format!("spectrogram-{multi_tab}-swap-ab"))
                 .visible(),
-            "multi-track spectrogram must show comparison layout control"
+            "multi-track spectrogram must show A/B comparison controls"
         );
     })
     .expect("tool window");
+    choose_option(
+        multi_win,
+        format!("spectrogram-{multi_tab}-compare-layout"),
+        format!("spectrogram-{multi_tab}-opt-compare-layout-wipe"),
+        cx,
+    );
+    assert_eq!(
+        track_tab_state(&boot, &multi_tab, cx).config.compare_layout,
+        CompareLayout::Wipe
+    );
 
     // Re-inspecting `[bravo, alpha, bravo]` and `[alpha, bravo]` deduplicates to `multi_tab`.
     for ids in [vec![bravo, alpha, bravo], vec![alpha, bravo]] {

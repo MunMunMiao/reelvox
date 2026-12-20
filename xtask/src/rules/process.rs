@@ -266,9 +266,9 @@ mod tests {
         let report = report_for("crates/rv-ui/src/pane.rs", &mixed);
         assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
         assert!(report.errors[0].contains("pane.rs:5:"));
-        let report = report_for("crates/rv-ui-kit/src/components/bad.rs", spawn);
+        let report = report_for("crates/rv-components/src/bad.rs", spawn);
         assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
-        assert!(report.errors[0].contains("components/bad.rs:1:"));
+        assert!(report.errors[0].contains("rv-components/src/bad.rs:1:"));
     }
 
     #[test]

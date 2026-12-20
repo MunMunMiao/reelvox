@@ -12,6 +12,7 @@ rv-core.workspace = true
 rv-i18n.workspace = true
 rv-app.workspace = true
 rv-ui-kit.workspace = true
+rv-components.workspace = true
 gpui-kit.workspace = true
 serde.workspace = true
 serde_json.workspace = true

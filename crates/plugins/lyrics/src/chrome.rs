@@ -1,34 +1,33 @@
-//! Shared viewer state, playback tracking, persisted-settings sync, header chrome, and
-//! configuration popover for [`LiveLyricsView`](crate::LiveLyricsView) and
+//! Shared viewer state, playback tracking, persisted-settings sync, and header `•••` overflow
+//! menu chrome for [`LiveLyricsView`](crate::LiveLyricsView) and
 //! [`TrackLyricsView`](crate::TrackLyricsView).
 
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
-use gpui_kit::base::{Disableable as _, LogicalStyledExt as _, TestSupportExt as _};
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, Context, FocusHandle, IntoElement, ParentElement, Pixels, Render,
     ScrollHandle, SharedString, Task, WeakEntity, Window, div, point, px,
 };
 use rv_audio::PlayerStatus;
-use rv_core::RpcErrorPayload;
-use rv_media::lyrics::{
-    LoadedLyrics, LrcDisplayGroup, LyricsPluginSettings, LyricsReadSource, LyricsSaveTarget,
-    LyricsSourceKind, TrackLyricsSnapshot, active_line_index, build_display_groups, parse_lyrics,
+use rv_components::{
+    BadgeVariant, ControlSize, MonoButton, MonoButtonVariant, MonoPopupMenuItem, MonoSubmenu,
+    OverflowMenuButton, PaneHeader, PaneHeaderDensity, StatusBadge,
 };
-use rv_plugin_api::realtime::SettingsRows;
+use rv_core::{LyricsSettings, RpcErrorPayload};
+use rv_media::lyrics::{
+    LoadedLyrics, LrcDisplayGroup, LyricsSourceKind, TrackLyricsSnapshot, active_line_index,
+    build_display_groups, parse_lyrics,
+};
 use rv_plugin_api::tasks::{spawn_blocking, spawn_task};
 use rv_plugin_api::{PlayerSnapshot, PluginHost, TabVisibility};
-use rv_ui_kit::components::{
-    BadgeVariant, BlockSettingsRow, BlockSettingsSection, MonoButton, MonoButtonSize,
-    MonoButtonVariant, StatusBadge, ToastTone,
-};
-use rv_ui_kit::theme::{MonoTheme, metrics};
+use rv_ui_kit::theme::{MonoTheme, metrics, mono_font_family};
 
 use crate::state::{
-    LYRICS_PLUGIN, LyricsAlign, LyricsConfig, LyricsFontSize, LyricsSettingsSync, OFFSET_STEP_MS,
+    LyricsAlign, LyricsConfig, LyricsFontSize, LyricsSettingsSync, OFFSET_MENU_STEP_MS,
 };
 use crate::viewer::{ViewerAction, ViewerCallbacks, ViewerProps, render_viewer};
 
@@ -36,7 +35,7 @@ pub(crate) const NARROW_PANE_W: Pixels = px(300.);
 const PLAYHEAD_TICK: Duration = Duration::from_millis(66);
 const MANUAL_SCROLL_HOLD: Duration = Duration::from_secs(5);
 
-/// Shared viewer, playback-sync, and popover state owned by both lyrics pane views.
+/// Shared viewer and playback-sync state owned by both lyrics pane views.
 pub(crate) struct LyricsViewerState {
     pub tab_id: SharedString,
     pub host: PluginHost,
@@ -46,10 +45,10 @@ pub(crate) struct LyricsViewerState {
     pub groups: Vec<LrcDisplayGroup>,
     pub doc_offset_ms: i64,
     pub active_line: Option<usize>,
+    pub hovered_line: Option<usize>,
     pub loading: bool,
     pub load_error: Option<String>,
     pub load_generation: u64,
-    pub config_open: bool,
     pub scroll_handle: ScrollHandle,
     pub manual_scroll_until: Option<Instant>,
     pub visible: bool,
@@ -74,10 +73,10 @@ impl LyricsViewerState {
             groups: Vec::new(),
             doc_offset_ms: 0,
             active_line: None,
+            hovered_line: None,
             loading: false,
             load_error: None,
             load_generation: 0,
-            config_open: false,
             scroll_handle: ScrollHandle::new(),
             manual_scroll_until: None,
             visible,
@@ -86,15 +85,15 @@ impl LyricsViewerState {
         }
     }
 
-    pub(crate) const fn plugin_settings(&self) -> LyricsPluginSettings {
+    pub(crate) const fn plugin_settings(&self) -> LyricsSettings {
         self.settings_sync.current()
     }
 
     pub(crate) fn loaded(&self) -> Option<&LoadedLyrics> {
-        let read_source = self.plugin_settings().read_source;
+        let settings = self.plugin_settings();
         self.snapshot
             .as_ref()
-            .and_then(|snapshot| snapshot.resolve(read_source))
+            .and_then(|snapshot| snapshot.resolve_with_settings(&settings))
     }
 
     pub(crate) fn clear_loaded(&mut self) {
@@ -102,6 +101,7 @@ impl LyricsViewerState {
         self.groups.clear();
         self.doc_offset_ms = 0;
         self.active_line = None;
+        self.hovered_line = None;
     }
 
     pub(crate) fn rebuild_groups(&mut self, show_bilingual: bool) {
@@ -109,11 +109,18 @@ impl LyricsViewerState {
             Some(doc) => {
                 self.doc_offset_ms = doc.offset_ms;
                 self.groups = build_display_groups(&doc, show_bilingual);
+                if self
+                    .hovered_line
+                    .is_some_and(|idx| idx >= self.groups.len())
+                {
+                    self.hovered_line = None;
+                }
             }
             None => {
                 self.groups.clear();
                 self.doc_offset_ms = 0;
                 self.active_line = None;
+                self.hovered_line = None;
             }
         }
     }
@@ -128,7 +135,7 @@ impl LyricsViewerState {
     }
 }
 
-/// View contract allowing shared playback, loading, and settings chrome to drive either entry.
+/// View contract allowing shared playback, loading, and overflow menu chrome to drive either entry.
 pub(crate) trait LyricsViewerHost: Render + Sized + 'static {
     fn viewer(&self) -> &LyricsViewerState;
     fn viewer_mut(&mut self) -> &mut LyricsViewerState;
@@ -149,6 +156,7 @@ pub(crate) trait LyricsViewerHost: Render + Sized + 'static {
 pub(crate) struct HeaderProps {
     pub title: String,
     pub show_live_icon: bool,
+    pub show_edit_button: bool,
     pub editing: bool,
     pub edit_disabled: bool,
 }
@@ -335,7 +343,27 @@ pub(crate) fn return_active<V: LyricsViewerHost>(view: &mut V, cx: &mut Context<
     cx.notify();
 }
 
-fn edit_config<V: LyricsViewerHost>(
+pub(crate) fn set_hovered_line<V: LyricsViewerHost>(
+    view: &mut V,
+    index: usize,
+    hovered: bool,
+    cx: &mut Context<V>,
+) {
+    let viewer = view.viewer_mut();
+    let next = if hovered {
+        Some(index)
+    } else if viewer.hovered_line == Some(index) {
+        None
+    } else {
+        viewer.hovered_line
+    };
+    if viewer.hovered_line != next {
+        viewer.hovered_line = next;
+        cx.notify();
+    }
+}
+
+pub(crate) fn edit_config<V: LyricsViewerHost>(
     view: &mut V,
     cx: &mut Context<V>,
     edit: impl FnOnce(&mut LyricsConfig),
@@ -348,6 +376,8 @@ fn edit_config<V: LyricsViewerHost>(
     view.persist_viewer_state(cx);
     if view.is_viewing_mode() {
         rebuild_groups(view);
+        let player = view.viewer().host.services().player(cx);
+        let _ = update_active_line(view, &player);
     }
     cx.notify();
 }
@@ -369,7 +399,7 @@ pub(crate) fn load_plugin_settings<V: LyricsViewerHost>(view: &mut V, cx: &mut C
 fn finish_plugin_settings_load<V: LyricsViewerHost>(
     view: &mut V,
     generation: u64,
-    result: Result<LyricsPluginSettings, RpcErrorPayload>,
+    result: Result<LyricsSettings, RpcErrorPayload>,
     cx: &mut Context<V>,
 ) {
     let Ok(settings) = result else {
@@ -387,102 +417,12 @@ fn finish_plugin_settings_load<V: LyricsViewerHost>(
     cx.notify();
 }
 
-fn update_plugin_settings<V: LyricsViewerHost>(
-    view: &mut V,
-    cx: &mut Context<V>,
-    rebuild: bool,
-    update: impl FnOnce(&mut LyricsPluginSettings) -> bool,
-) {
-    let mut next = view.viewer().plugin_settings();
-    if !update(&mut next) {
-        return;
-    }
-    enqueue_plugin_settings(view, next, cx);
-    if rebuild {
-        rebuild_groups(view);
-    }
-    cx.notify();
-}
-
-fn reset_defaults<V: LyricsViewerHost>(view: &mut V, cx: &mut Context<V>) {
-    *view.viewer_config_mut() = LyricsConfig::default();
-    view.persist_viewer_state(cx);
-    enqueue_plugin_settings(view, LyricsPluginSettings::default(), cx);
-    rebuild_groups(view);
-    cx.notify();
-}
-
-fn enqueue_plugin_settings<V: LyricsViewerHost>(
-    view: &mut V,
-    next: LyricsPluginSettings,
-    cx: &mut Context<V>,
-) {
-    if let Some((generation, settings)) = view.viewer_mut().settings_sync.enqueue_write(next) {
-        flush_plugin_settings_write(view, generation, settings, cx);
-    }
-}
-
-fn flush_plugin_settings_write<V: LyricsViewerHost>(
-    view: &mut V,
-    generation: u64,
-    settings: LyricsPluginSettings,
-    cx: &mut Context<V>,
-) {
-    let host = view.viewer().host.clone();
-    let app = host.services().app(cx);
-    spawn_blocking(
-        &host,
-        cx,
-        move || app.set_lyrics_settings(settings),
-        move |view, result, cx| finish_plugin_settings_write(view, generation, result, cx),
-    );
-}
-
-fn finish_plugin_settings_write<V: LyricsViewerHost>(
-    view: &mut V,
-    generation: u64,
-    result: Result<LyricsPluginSettings, RpcErrorPayload>,
-    cx: &mut Context<V>,
-) {
-    match result {
-        Ok(persisted) => {
-            let outcome = view
-                .viewer_mut()
-                .settings_sync
-                .finish_write_ok(generation, persisted);
-            if outcome.broadcast {
-                view.viewer()
-                    .host
-                    .services()
-                    .notify_plugin_settings_changed(LYRICS_PLUGIN, cx);
-            }
-            if let Some((next_gen, next_settings)) = outcome.next_write {
-                flush_plugin_settings_write(view, next_gen, next_settings, cx);
-            } else if outcome.changed {
-                rebuild_groups(view);
-                cx.notify();
-            }
-        }
-        Err(error) => {
-            let outcome = view.viewer_mut().settings_sync.finish_write_err(generation);
-            if let Some((next_gen, next_settings)) = outcome.next_write {
-                flush_plugin_settings_write(view, next_gen, next_settings, cx);
-                return;
-            }
-            if outcome.rolled_back {
-                let host = &view.viewer().host;
-                let message = host.t_args(
-                    "lyrics.error.saveFailed",
-                    &[("reason", error.message.as_str())],
-                    cx,
-                );
-                host.services().push_toast(message, ToastTone::Err, cx);
-                if outcome.changed {
-                    rebuild_groups(view);
-                }
-                cx.notify();
-            }
-        }
+fn format_offset_seconds(offset_ms: i32) -> String {
+    let secs = f64::from(offset_ms) / 1_000.0;
+    if offset_ms > 0 {
+        format!("+{secs:.1}s")
+    } else {
+        format!("{secs:.1}s")
     }
 }
 
@@ -495,31 +435,173 @@ pub(crate) fn render_header<V: LyricsViewerHost>(
     cx: &mut Context<V>,
 ) -> AnyElement {
     let viewer = view.viewer();
-    let mut left = div()
-        .min_w(px(0.))
-        .flex_row_dir(cx)
-        .items_center()
-        .gap(metrics::SPACE_6)
-        .when(props.show_live_icon, |left| {
-            left.child(
-                gpui_kit::component::Icon::new(IconName::Music)
-                    .size(metrics::ICON_SIZE_SM)
-                    .text_color(theme.fg_3),
+    let config = view.viewer_config();
+    let on_edit = Rc::new(on_edit);
+
+    let font_menu_title = SharedString::from(viewer.host.t("lyrics.config.fontSize", cx));
+    let font_item_ids: [&'static str; 3] = ["lyrics-font-sm", "lyrics-font-md", "lyrics-font-lg"];
+    let font_choices: [(&'static str, LyricsFontSize, SharedString); 3] =
+        std::array::from_fn(|idx| {
+            let size = LyricsFontSize::MENU_CHOICES[idx];
+            (
+                font_item_ids[idx],
+                size,
+                SharedString::from(viewer.host.t(size.label_key(), cx)),
             )
-        })
-        .child(
-            div()
-                .min_w(px(0.))
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .text_size(metrics::FONT_SIZE_SM)
-                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                .text_color(theme.fg)
-                .child(props.title),
-        );
+        });
+
+    let align_menu_title = SharedString::from(viewer.host.t("lyrics.config.align", cx));
+    let align_center_label = SharedString::from(viewer.host.t("lyrics.config.alignCenter", cx));
+    let align_left_label = SharedString::from(viewer.host.t("lyrics.config.alignLeft", cx));
+
+    let offset_menu_title = SharedString::from(viewer.host.t("lyrics.config.offset", cx));
+    let offset_minus_label = SharedString::from(viewer.host.t("lyrics.config.offsetMinusHalf", cx));
+    let offset_plus_label = SharedString::from(viewer.host.t("lyrics.config.offsetPlusHalf", cx));
+    let offset_reset_label = SharedString::from(viewer.host.t("lyrics.config.offsetReset", cx));
+    let offset_trailing = SharedString::from(format_offset_seconds(config.offset_ms));
+    let mono_family = mono_font_family(cx);
+
+    let edit_current_label = SharedString::from(viewer.host.t("lyrics.menu.editCurrent", cx));
+    let overflow_label = SharedString::from(viewer.host.t("lyrics.header.config", cx));
+    let menu_theme = *theme;
+    let entity = cx.entity();
+    let edit_disabled = props.edit_disabled;
+    let menu_on_edit = on_edit.clone();
+
+    let overflow_button = OverflowMenuButton::new(
+        "lyrics-overflow-menu",
+        overflow_label,
+        *theme,
+        move |menu, _, _| {
+            let mut font_submenu = MonoSubmenu::new(font_menu_title.clone());
+            for (item_id, size, label) in &font_choices {
+                let target_size = *size;
+                let view_entity = entity.clone();
+                font_submenu = font_submenu.item(
+                    MonoPopupMenuItem::new(*item_id, label.clone(), menu_theme)
+                        .checked(config.font_size == target_size)
+                        .on_click(move |_, _, cx| {
+                            view_entity.update(cx, |view, cx| {
+                                edit_config(view, cx, |c| c.font_size = target_size);
+                            });
+                        }),
+                );
+            }
+
+            let e_center = entity.clone();
+            let e_left = entity.clone();
+            let align_submenu = MonoSubmenu::new(align_menu_title.clone())
+                .item(
+                    MonoPopupMenuItem::new(
+                        "lyrics-align-center",
+                        align_center_label.clone(),
+                        menu_theme,
+                    )
+                    .checked(config.align == LyricsAlign::Center)
+                    .on_click(move |_, _, cx| {
+                        e_center.update(cx, |view, cx| {
+                            edit_config(view, cx, |c| c.align = LyricsAlign::Center);
+                        });
+                    }),
+                )
+                .item(
+                    MonoPopupMenuItem::new(
+                        "lyrics-align-left",
+                        align_left_label.clone(),
+                        menu_theme,
+                    )
+                    .checked(config.align == LyricsAlign::Left)
+                    .on_click(move |_, _, cx| {
+                        e_left.update(cx, |view, cx| {
+                            edit_config(view, cx, |c| c.align = LyricsAlign::Left);
+                        });
+                    }),
+                );
+
+            let e_minus = entity.clone();
+            let e_plus = entity.clone();
+            let e_reset = entity.clone();
+            let trailing_offset = offset_trailing.clone();
+            let trailing_mono = mono_family.clone();
+            let offset_submenu = MonoSubmenu::new(offset_menu_title.clone())
+                .item(
+                    MonoPopupMenuItem::new(
+                        "lyrics-offset-minus",
+                        offset_minus_label.clone(),
+                        menu_theme,
+                    )
+                    .on_click(move |_, _, cx| {
+                        e_minus.update(cx, |view, cx| {
+                            edit_config(view, cx, |c| c.offset_ms -= OFFSET_MENU_STEP_MS);
+                        });
+                    }),
+                )
+                .item(
+                    MonoPopupMenuItem::new(
+                        "lyrics-offset-plus",
+                        offset_plus_label.clone(),
+                        menu_theme,
+                    )
+                    .on_click(move |_, _, cx| {
+                        e_plus.update(cx, |view, cx| {
+                            edit_config(view, cx, |c| c.offset_ms += OFFSET_MENU_STEP_MS);
+                        });
+                    }),
+                )
+                .separator()
+                .item(
+                    MonoPopupMenuItem::new(
+                        "lyrics-offset-reset",
+                        offset_reset_label.clone(),
+                        menu_theme,
+                    )
+                    .disabled(config.offset_ms == 0)
+                    .trailing(move |_, _| {
+                        div()
+                            .font_family(trailing_mono.clone())
+                            .text_size(metrics::FONT_SIZE_2XS)
+                            .text_color(menu_theme.fg_3)
+                            .child(trailing_offset.clone())
+                            .into_any_element()
+                    })
+                    .on_click(move |_, _, cx| {
+                        e_reset.update(cx, |view, cx| {
+                            edit_config(view, cx, |c| c.offset_ms = 0);
+                        });
+                    }),
+                );
+
+            let edit_entity = entity.clone();
+            let run_edit = menu_on_edit.clone();
+            menu.submenu(font_submenu)
+                .submenu(align_submenu)
+                .submenu(offset_submenu)
+                .separator()
+                .item(
+                    MonoPopupMenuItem::new(
+                        "lyrics-menu-edit",
+                        edit_current_label.clone(),
+                        menu_theme,
+                    )
+                    .icon(IconName::Pencil)
+                    .disabled(edit_disabled)
+                    .on_click(move |_, _, cx| {
+                        let cb = run_edit.clone();
+                        edit_entity.update(cx, |view, cx| cb(view, cx));
+                    }),
+                )
+        },
+    );
+
+    let mut header = PaneHeader::new("lyrics-header", *theme)
+        .density(PaneHeaderDensity::Compact)
+        .divider(false)
+        .title(props.title);
+    if props.show_live_icon {
+        header = header.icon(IconName::Music);
+    }
     if let Some(loaded) = viewer.loaded() {
-        left = left.child(StatusBadge::new(
+        header = header.leading(StatusBadge::new(
             "lyrics-source-badge",
             loaded.tag_label.clone(),
             if loaded.source == LyricsSourceKind::SidecarLrc {
@@ -530,217 +612,45 @@ pub(crate) fn render_header<V: LyricsViewerHost>(
             *theme,
         ));
     }
-
-    let edit_label = viewer.host.t(
-        if props.editing {
-            "lyrics.header.done"
-        } else {
-            "lyrics.header.edit"
-        },
-        cx,
-    );
-    let edit_icon = if props.editing {
-        IconName::Check
-    } else {
-        IconName::Pencil
-    };
-    let edit_button = if narrow {
-        MonoButton::icon_only("lyrics-edit-toggle", edit_icon, edit_label)
-    } else {
-        MonoButton::new("lyrics-edit-toggle", edit_label).icon(edit_icon)
-    };
-    let edit_button = edit_button
-        .variant(MonoButtonVariant::Secondary)
-        .size(MonoButtonSize::Xs)
-        .build(theme, cx)
-        .disabled(props.edit_disabled)
-        .on_click(cx.listener(move |view, _, _window, cx| on_edit(view, cx)));
-
-    let rows = SettingsRows::new(&viewer.host, cx);
-    let mut popover = rows
-        .popover(
-            (
-                "lyrics-config-popover".to_owned(),
-                "lyrics-config-btn".to_owned(),
-            ),
-            ("lyrics.header.config", "lyrics.header.config"),
-            viewer.config_open,
+    if config.offset_ms != 0 {
+        header = header.leading(StatusBadge::new(
+            "lyrics-offset-badge",
+            format_offset_seconds(config.offset_ms),
+            BadgeVariant::Neutral,
             *theme,
-            |view, open, cx| {
-                view.viewer_mut().config_open = open;
-                cx.notify();
-            },
-        )
-        .reset(
-            "lyrics-config-reset",
-            rows.t("lyrics.config.resetDefaults"),
-            rows.action(|view, cx| reset_defaults(view, cx)),
-        );
-    if viewer.config_open {
-        popover = popover.sections(render_config_sections(view, cx));
+        ));
     }
 
-    div()
-        .id("lyrics-header")
-        .flex_row_dir(cx)
-        .items_center()
-        .justify_between()
-        .gap(metrics::SPACE_8)
-        .pb(metrics::SPACE_8)
-        .child(left)
-        .child(
-            div()
-                .flex_shrink_0()
-                .flex_row_dir(cx)
-                .items_center()
-                .gap(metrics::SPACE_4)
-                .child(edit_button)
-                .child(popover),
-        )
-        .into_any_element()
-}
-
-const ALIGN_ENTRIES: &[(LyricsAlign, &str, &str)] = &[
-    (
-        LyricsAlign::Center,
-        "lyrics.config.alignCenter",
-        "lyrics.config.alignCenter",
-    ),
-    (
-        LyricsAlign::Left,
-        "lyrics.config.alignLeft",
-        "lyrics.config.alignLeft",
-    ),
-];
-const READ_SOURCE_ENTRIES: &[(LyricsReadSource, &str, &str)] = &[
-    (
-        LyricsReadSource::EmbeddedFirst,
-        "lyrics.settings.readEmbeddedFirst",
-        "lyrics.settings.readEmbeddedFirst",
-    ),
-    (
-        LyricsReadSource::SidecarFirst,
-        "lyrics.settings.readSidecarFirst",
-        "lyrics.settings.readSidecarFirst",
-    ),
-    (
-        LyricsReadSource::EmbeddedOnly,
-        "lyrics.settings.readEmbeddedOnly",
-        "lyrics.settings.readEmbeddedOnly",
-    ),
-    (
-        LyricsReadSource::SidecarOnly,
-        "lyrics.settings.readSidecarOnly",
-        "lyrics.settings.readSidecarOnly",
-    ),
-];
-const SAVE_TARGET_ENTRIES: &[(LyricsSaveTarget, &str, &str)] = &[
-    (
-        LyricsSaveTarget::EmbeddedOnly,
-        "lyrics.settings.saveEmbeddedOnly",
-        "lyrics.settings.saveEmbeddedOnly",
-    ),
-    (
-        LyricsSaveTarget::SidecarOnly,
-        "lyrics.settings.saveSidecarOnly",
-        "lyrics.settings.saveSidecarOnly",
-    ),
-    (
-        LyricsSaveTarget::EmbeddedAndSidecar,
-        "lyrics.settings.saveBoth",
-        "lyrics.settings.saveBoth",
-    ),
-];
-
-fn render_config_sections<V: LyricsViewerHost>(
-    view: &V,
-    cx: &Context<V>,
-) -> Vec<BlockSettingsSection> {
-    let viewer = view.viewer();
-    let rows = SettingsRows::new(&viewer.host, cx);
-    let config = view.viewer_config();
-    let plugin_settings = viewer.plugin_settings();
-
-    let display_section = rows
-        .section("lyrics.config.sectionDisplay")
-        .row(rows.segmented(
-            "lyrics-config-font-size",
-            "lyrics.config.fontSize",
-            &LyricsFontSize::ALL,
-            config.font_size,
-            |v| {
-                (
-                    format!("lyrics-config-font-size-{}", v.label_key()),
-                    rows.t(v.label_key()),
-                )
+    if props.show_edit_button {
+        let edit_label = viewer.host.t(
+            if props.editing {
+                "lyrics.header.done"
+            } else {
+                "lyrics.header.edit"
             },
-            |v, val, cx| edit_config(v, cx, |c| c.font_size = val),
-        ))
-        .row(rows.segmented_table(
-            "lyrics-config-align",
-            "lyrics.config.align",
-            ALIGN_ENTRIES,
-            config.align,
-            |k| format!("lyrics-config-align-{k}"),
-            |v, val, cx| edit_config(v, cx, |c| c.align = val),
-        ))
-        .row(rows.switch(
-            "lyrics-config-bilingual",
-            "lyrics.config.showBilingual",
-            config.show_bilingual,
-            |v, checked, cx| edit_config(v, cx, |c| c.show_bilingual = checked),
-        ))
-        .row(rows.switch(
-            "lyrics-config-timestamps",
-            "lyrics.config.showTimestamps",
-            config.show_timestamps,
-            |v, checked, cx| edit_config(v, cx, |c| c.show_timestamps = checked),
-        ))
-        .row(rows.switch(
-            "lyrics-config-autoscroll",
-            "lyrics.config.autoScroll",
-            config.auto_scroll,
-            |v, checked, cx| edit_config(v, cx, |c| c.auto_scroll = checked),
-        ))
-        .row(BlockSettingsRow::stepper(
-            rows.t("lyrics.config.offset"),
-            format!("{} ms", config.offset_ms),
-            "lyrics-config-offset-minus",
-            rows.t("lyrics.editor.nudgeMinus"),
-            rows.action(|v, cx| edit_config(v, cx, |c| c.offset_ms -= OFFSET_STEP_MS)),
-            "lyrics-config-offset-plus",
-            rows.t("lyrics.editor.nudgePlus"),
-            rows.action(|v, cx| edit_config(v, cx, |c| c.offset_ms += OFFSET_STEP_MS)),
-        ));
+            cx,
+        );
+        let edit_icon = if props.editing {
+            IconName::Check
+        } else {
+            IconName::Pencil
+        };
+        let edit_button = if narrow {
+            MonoButton::icon_only("lyrics-edit-toggle", edit_icon, edit_label)
+        } else {
+            MonoButton::new("lyrics-edit-toggle", edit_label).icon(edit_icon)
+        };
+        let btn_on_edit = on_edit;
+        let edit_button = edit_button
+            .variant(MonoButtonVariant::Secondary)
+            .size(ControlSize::Compact)
+            .build(theme, cx)
+            .disabled(props.edit_disabled)
+            .on_click(cx.listener(move |view, _, _window, cx| btn_on_edit(view, cx)));
+        header = header.trailing(edit_button);
+    }
 
-    let storage_section = rows
-        .section("lyrics.config.sectionStorage")
-        .row(rows.drill_table(
-            ("lyrics-config-read-source".to_owned(), "read-source"),
-            "lyrics.settings.readSource",
-            READ_SOURCE_ENTRIES,
-            plugin_settings.read_source,
-            str::to_owned,
-            |v, source, cx| {
-                update_plugin_settings(v, cx, true, |s| {
-                    std::mem::replace(&mut s.read_source, source) != source
-                })
-            },
-        ))
-        .row(rows.drill_table(
-            ("lyrics-config-save-target".to_owned(), "save-target"),
-            "lyrics.settings.saveTarget",
-            SAVE_TARGET_ENTRIES,
-            plugin_settings.save_target,
-            str::to_owned,
-            |v, target, cx| {
-                update_plugin_settings(v, cx, false, |s| {
-                    std::mem::replace(&mut s.save_target, target) != target
-                })
-            },
-        ));
-
-    vec![display_section, storage_section]
+    header.trailing(overflow_button).into_any_element()
 }
 
 pub(crate) fn render_viewer_body<V: LyricsViewerHost>(
@@ -756,14 +666,23 @@ pub(crate) fn render_viewer_body<V: LyricsViewerHost>(
     let show_return_pill = viewer
         .manual_scroll_until
         .is_some_and(|until| Instant::now() < until);
+    let player = viewer.host.services().player(cx);
+    let matching = player.track_id().is_some() && player.track_id() == view.viewer_track_id();
+    let play_ms = (matching
+        && matches!(player.status, PlayerStatus::Paused | PlayerStatus::Playing))
+    .then(|| (player.current_time * 1_000.0).round() as i64);
+    let playing = matching && player.status == PlayerStatus::Playing;
     let props = ViewerProps {
         tab_id: &viewer.tab_id,
         track_id: view.viewer_track_id(),
         loaded: viewer.loaded(),
         groups: &viewer.groups,
         active_index: viewer.active_line,
+        hovered_index: viewer.hovered_line,
         config: view.viewer_config(),
         doc_offset_ms: viewer.doc_offset_ms,
+        play_ms,
+        playing,
         scroll_handle: &viewer.scroll_handle,
         show_return_pill,
         narrow,
@@ -775,6 +694,12 @@ pub(crate) fn render_viewer_body<V: LyricsViewerHost>(
             let entity = entity.clone();
             move |seconds, _, cx| {
                 entity.update(cx, |view, cx| seek_secs(view, seconds, cx));
+            }
+        }),
+        on_hover_line: Rc::new({
+            let entity = entity.clone();
+            move |index, hovered, _, cx| {
+                entity.update(cx, |view, cx| set_hovered_line(view, index, hovered, cx));
             }
         }),
         on_return_active: Rc::new({

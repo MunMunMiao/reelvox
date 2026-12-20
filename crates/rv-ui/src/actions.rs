@@ -5,7 +5,7 @@
 
 use crate::plugins::PluginRegistry;
 use crate::state::{Modal, WorkbenchState};
-use gpui_kit::component::input::{Copy, Cut, Paste, Redo, SelectAll, Undo};
+use gpui_kit::base::input::{Copy, Cut, MoveHome, Paste, Redo, SelectAll, Undo};
 use gpui_kit::{Action, App, Entity, Global, KeyBinding, MenuItem, SharedString, Window};
 use serde::Deserialize;
 
@@ -13,12 +13,12 @@ macro_rules! each_menu_action {
     ($macro:ident) => {
         $macro! {
             SettingsGeneral,
-            SettingsPlayback,
             SettingsAbout,
             ImportFolder,
             ImportFiles,
             ImportCue,
             WorklistNew,
+            WorklistNewWatched,
             WorklistRename,
             WorklistDuplicate,
             WorklistDelete,
@@ -34,40 +34,11 @@ macro_rules! each_menu_action {
             PlaybackModeSequential,
             PlaybackModeRepeatAll,
             PlaybackModeRepeatOne,
-            PlaybackModeRandom,
             PlaybackModeShuffle,
+            AudioDspWindow,
+            AudioToggleDsp,
             ViewToggleEditLayout,
             ViewResetLayout,
-            ViewColumnReset,
-            ViewColumnToggleTitle,
-            ViewColumnToggleArtist,
-            ViewColumnToggleAlbum,
-            ViewColumnToggleAlbumArtist,
-            ViewColumnToggleGenre,
-            ViewColumnToggleTrackNo,
-            ViewColumnToggleDiscNo,
-            ViewColumnToggleYear,
-            ViewColumnToggleFormat,
-            ViewColumnToggleDuration,
-            ViewColumnToggleCover,
-            ViewColumnToggleSampleSpec,
-            ViewColumnToggleBitrate,
-            ViewColumnToggleSize,
-            ViewColumnTogglePath,
-            ViewColumnToggleAddedAt,
-            ViewFilterClear,
-            ViewFilterCoverAll,
-            ViewFilterCoverPresent,
-            ViewFilterCoverMissing,
-            ViewFilterFormatAll,
-            ViewFilterFormatFlac,
-            ViewFilterFormatMp3,
-            ViewFilterFormatM4a,
-            ViewFilterFormatAac,
-            ViewFilterFormatOpus,
-            ViewFilterFormatWav,
-            ViewFilterFormatOgg,
-            ViewFilterFormatAiff,
             ViewThemeSystem,
             ViewThemeLight,
             ViewThemeDark,
@@ -172,8 +143,8 @@ fn is_headless_playback_menu_action(action: rv_core::MenuAction) -> bool {
             | rv_core::MenuAction::PlaybackModeSequential
             | rv_core::MenuAction::PlaybackModeRepeatAll
             | rv_core::MenuAction::PlaybackModeRepeatOne
-            | rv_core::MenuAction::PlaybackModeRandom
             | rv_core::MenuAction::PlaybackModeShuffle
+            | rv_core::MenuAction::AudioToggleDsp
     )
 }
 
@@ -193,7 +164,7 @@ pub fn register_app_actions(cx: &mut App) {
             ensure_main_window_open_on_macos(cx);
             state.update(cx, |state, cx| {
                 if state.allows_modal(Modal::CloseDirtyTab) && !state.is_welcome_active() {
-                    state.launch_default_entry(&action.plugin, None, cx);
+                    let _ = state.open_entry_in_tool_window(&action.plugin, cx);
                 }
             });
         }
@@ -294,69 +265,69 @@ fn run_plugin_action(plugin: &str, command: &str, cx: &mut App) {
     }
 }
 
-/// Bind the workbench shortcuts and the current platform's plugin shortcuts.
+/// Bind the workbench shortcuts and the active platform's plugin shortcuts.
 pub fn bind_global_keys(cx: &mut App) {
-    // The shell action forwards to Kit's inspector when compiled; keep one effective shortcut.
-    #[cfg(any(feature = "devtools", debug_assertions))]
-    cx.bind_keys([
-        KeyBinding::new(
-            "cmd-alt-i",
-            gpui_kit::Unbind(gpui_kit::component::ToggleInspector.name().into()),
-            None,
-        ),
-        KeyBinding::new(
-            "ctrl-shift-i",
-            gpui_kit::Unbind(gpui_kit::component::ToggleInspector.name().into()),
-            None,
-        ),
-    ]);
-    let mut bindings: Vec<KeyBinding> = Vec::with_capacity(48);
-    macro_rules! bind_both {
-        ($cmd:expr, $ctrl:expr, $action:expr, $ctx:expr) => {
-            bindings.push(KeyBinding::new($cmd, $action, $ctx));
-            bindings.push(KeyBinding::new($ctrl, $action, $ctx));
-        };
+    let platform = installed_workbench(cx).map_or_else(rv_core::current_platform, |state| {
+        state.read(cx).app().app_capabilities().platform
+    });
+    bind_global_keys_for_platform(platform, cx);
+}
+
+/// Bind platform-native primary shortcuts (`cmd-*` on macOS, `ctrl-*` on Windows/Linux).
+pub fn bind_global_keys_for_platform(platform: rv_core::SupportedPlatform, cx: &mut App) {
+    let mut bindings: Vec<KeyBinding> = Vec::with_capacity(32);
+    if platform == rv_core::SupportedPlatform::Darwin {
+        bindings.extend([
+            KeyBinding::new("cmd-,", SettingsGeneral, None),
+            KeyBinding::new("cmd-o", ImportFolder, None),
+            KeyBinding::new("cmd-shift-o", ImportFiles, None),
+            KeyBinding::new("cmd-n", WorklistNew, None),
+            KeyBinding::new("cmd-shift-z", EditUndo, None),
+            KeyBinding::new("cmd-f", LibraryFocusSearch, None),
+            KeyBinding::new("cmd-k", LibraryFocusSearch, None),
+            KeyBinding::new("cmd-shift-p", DialogCommandPalette, None),
+            KeyBinding::new("cmd-d", AudioDspWindow, None),
+            KeyBinding::new("alt-cmd-d", AudioToggleDsp, None),
+            KeyBinding::new("ctrl-cmd-f", ToggleFullscreen, None),
+            KeyBinding::new("cmd-left", PlaybackPrev, Some("!Input && !Textarea")),
+            KeyBinding::new("cmd-right", PlaybackNext, Some("!Input && !Textarea")),
+            KeyBinding::new("cmd-alt-i", ToggleDevTools, None),
+            KeyBinding::new("cmd-q", QuitApp, None),
+            KeyBinding::new("cmd-w", CloseWindow, None),
+            KeyBinding::new("cmd-w", CloseWindow, Some("ToolWindow")),
+            KeyBinding::new("cmd-h", HideApp, None),
+            KeyBinding::new("cmd-alt-h", HideOthers, None),
+            KeyBinding::new("cmd-m", MinimizeWindow, None),
+        ]);
+    } else {
+        bindings.extend([
+            KeyBinding::new("ctrl-,", SettingsGeneral, None),
+            KeyBinding::new("ctrl-o", ImportFolder, None),
+            KeyBinding::new("ctrl-shift-o", ImportFiles, None),
+            KeyBinding::new("ctrl-n", WorklistNew, None),
+            KeyBinding::new("ctrl-shift-z", EditUndo, None),
+            KeyBinding::new("ctrl-f", LibraryFocusSearch, None),
+            KeyBinding::new("ctrl-k", LibraryFocusSearch, None),
+            KeyBinding::new("ctrl-shift-p", DialogCommandPalette, None),
+            KeyBinding::new("ctrl-d", AudioDspWindow, None),
+            KeyBinding::new("ctrl-alt-d", AudioToggleDsp, None),
+            KeyBinding::new("f11", ToggleFullscreen, None),
+            KeyBinding::new("ctrl-left", PlaybackPrev, Some("!Input && !Textarea")),
+            KeyBinding::new("ctrl-right", PlaybackNext, Some("!Input && !Textarea")),
+            KeyBinding::new("ctrl-shift-i", ToggleDevTools, None),
+            KeyBinding::new("ctrl-q", QuitApp, None),
+            KeyBinding::new("ctrl-w", CloseWindow, None),
+            KeyBinding::new("ctrl-w", CloseWindow, Some("ToolWindow")),
+        ]);
     }
-    bind_both!("cmd-,", "ctrl-,", SettingsGeneral, None);
-    bind_both!("cmd-o", "ctrl-o", ImportFolder, None);
-    bind_both!("cmd-shift-o", "ctrl-shift-o", ImportFiles, None);
-    bind_both!("cmd-n", "ctrl-n", WorklistNew, None);
-    bind_both!("cmd-shift-z", "ctrl-shift-z", EditUndo, None);
-    bind_both!("cmd-f", "ctrl-f", LibraryFocusSearch, None);
-    bind_both!("cmd-k", "ctrl-k", LibraryFocusSearch, None);
-    bind_both!("cmd-shift-p", "ctrl-shift-p", DialogCommandPalette, None);
-    bind_both!("ctrl-cmd-f", "f11", ToggleFullscreen, None);
-    bind_both!(
-        "cmd-left",
-        "ctrl-left",
-        PlaybackPrev,
-        Some("!Input && !Textarea")
-    );
-    bind_both!(
-        "cmd-right",
-        "ctrl-right",
-        PlaybackNext,
-        Some("!Input && !Textarea")
-    );
-    bind_both!("cmd-alt-i", "ctrl-shift-i", ToggleDevTools, None);
-    bind_both!("cmd-q", "ctrl-q", QuitApp, None);
-    bind_both!("cmd-w", "ctrl-w", CloseWindow, None);
-    bind_both!("cmd-w", "ctrl-w", CloseWindow, Some("ToolWindow"));
     // GPUI resolves Root traversal and textarea indentation before raw key events.
-    bind_both!("tab", "shift-tab", gpui_kit::NoAction, Some("FocusTrap"));
-    bind_both!(
-        "tab",
-        "shift-tab",
-        gpui_kit::NoAction,
-        Some("FocusTrap > Input")
-    );
     bindings.extend([
-        KeyBinding::new("cmd-h", HideApp, None),
-        KeyBinding::new("cmd-alt-h", HideOthers, None),
-        KeyBinding::new("cmd-m", MinimizeWindow, None),
+        KeyBinding::new("tab", gpui_kit::NoAction, Some("FocusTrap")),
+        KeyBinding::new("shift-tab", gpui_kit::NoAction, Some("FocusTrap")),
+        KeyBinding::new("tab", gpui_kit::NoAction, Some("FocusTrap > Input")),
+        KeyBinding::new("shift-tab", gpui_kit::NoAction, Some("FocusTrap > Input")),
     ]);
     cx.bind_keys(bindings);
-    let platform = rv_core::current_platform();
     let bindings: Vec<_> = PluginRegistry::global(cx)
         .commands()
         .into_iter()
@@ -478,7 +449,7 @@ fn dispatch_keyboard_playback(action: rv_core::MenuAction, cx: &mut App) {
         if cx.active_window().and_then(|handle| {
             handle
                 .update(cx, |_, window, cx| {
-                    window.is_action_available(&gpui_kit::component::input::MoveHome, cx)
+                    window.is_action_available(&MoveHome, cx)
                 })
                 .ok()
         }) == Some(true)

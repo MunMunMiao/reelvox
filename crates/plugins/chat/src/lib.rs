@@ -11,7 +11,7 @@ mod context_checkpoint;
 mod conversation_view;
 mod conversations;
 mod empty_state;
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 mod fixtures;
 mod header;
 mod history_menu;
@@ -26,6 +26,7 @@ mod settings;
 mod stream_events;
 mod tab_state;
 mod thinking_trace;
+mod tool_approval_card;
 mod tool_card;
 mod transcript_actions;
 mod transcript_cache;
@@ -52,9 +53,8 @@ use conversation_view::{
 };
 use futures::StreamExt;
 use gpui_kit::assets::IconName;
+use gpui_kit::base::input::{Escape, InputEvent, InputState, TextareaState};
 use gpui_kit::base::{ElementExt as _, TestSupportExt};
-use gpui_kit::component::input::{Escape, InputEvent, InputState, TextareaState};
-use gpui_kit::component::message_scroller::MessageScrollerState;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyView, App, AppContext, Context, Entity, EntityInputHandler, FocusHandle, Focusable,
@@ -62,32 +62,34 @@ use gpui_kit::{
     WeakEntity, Window, div, px, size,
 };
 use input_events::{Composition, skill_key};
+#[cfg(feature = "test-support")]
+use message_parts::plain_assistant_text;
 use message_parts::{
     ChatMessage, EditReceiptInfo, MessagePart, RunOutcome, StreamReducer, ToolCallState,
-    estimate_context_tokens, plain_assistant_text,
+    estimate_context_tokens,
 };
 use rv_app::AppService;
 
-use model_effort::clamped_effort;
 use runs::{LocalRun, StreamNote, friendly_code, reducer_error};
+use rv_components::ToastTone;
+#[cfg(feature = "test-support")]
+use rv_core::McpConnectionState;
 use rv_core::{
     AgentCompactResult, AgentMessageRow, AgentMessagesPage, AgentStreamStartParams,
     AgentStreamWireEvent, ConversationIdParams, ConversationSummary, ConversationsListParams,
-    CreateConversationInput, EditBatchDiff, McpConnectionState, McpServerStatus,
-    MessagesListParams, ProviderSummary, RenameConversationParams, SkillSummary, TabRecord,
-    TrackWorklistsParams, UndoBatchParams,
+    CreateConversationInput, EditBatchDiff, McpServerStatus, MessagesListParams, ProviderSummary,
+    RenameConversationParams, SkillSummary, TabRecord, TrackWorklistsParams, UndoBatchParams,
 };
 use rv_plugin_api::tasks::{spawn_blocking, spawn_task};
 use rv_plugin_api::{
     CommandContribution, EntryManifest, HostEvent, Invocation, LaunchPlan, LauncherContribution,
-    PluginCategory, PluginEntry, PluginHost, PluginModule, SelectionScope,
+    PluginCategory, PluginEntry, PluginHost, PluginModule, ReopenAction, SelectionScope,
     SettingsPageContribution, SettingsSearchContribution, SurfaceKind, encode_state,
 };
-use rv_ui_kit::components::ToastTone;
 use rv_ui_kit::theme::{MonoTheme, metrics};
 use tab_state::{CHAT_PLUGIN, ChatTabState};
 use transcript_actions::move_trace_disclosure;
-use view::{ChatView, LocateTrack, QueuedPrompt};
+use view::{AttachedFile, ChatView, LocateTrack, QueuedPrompt};
 
 /// Readable measure of the AI transcript, empty state and composer column.
 pub(crate) const TRANSCRIPT_MAX_W: gpui_kit::Pixels = px(640.);
@@ -160,9 +162,6 @@ impl ChatView {
         });
         let events = host.services().events(cx);
         let host_events = cx.subscribe(&events, |pane, _, event, cx| pane.on_host_event(event, cx));
-        let appearance = cx.observe_global::<gpui_kit::component::Theme>(|pane, cx| {
-            pane.sync_active_transcript_scroller(false, cx);
-        });
         let pane = cx.weak_entity();
         let escape_keys = cx.intercept_keystrokes(move |event, window, cx| {
             if event.keystroke.key != "escape" || window.default_prevented() {
@@ -228,6 +227,7 @@ impl ChatView {
             providers: Vec::new(),
             skills: Vec::new(),
             mcp: Vec::new(),
+            mcp_tools: Vec::new(),
             conversations: Vec::new(),
             conversation: ConversationView::default(),
             conversations_epoch: 0,
@@ -248,6 +248,9 @@ impl ChatView {
             error_copied: false,
             queue_seq: 0,
             attach_selected_tracks: false,
+            attach_playing_track: false,
+            attach_worklist_summary: false,
+            attached_files: Vec::new(),
             busy_action: false,
             compacting: false,
             history_open: false,
@@ -259,7 +262,6 @@ impl ChatView {
             rename_form_focus: cx.focus_handle().tab_stop(false),
             model_focus: cx.focus_handle(),
             model_menu_focus: cx.focus_handle().tab_stop(false),
-            model_scroll: ScrollHandle::new(),
             plus_focus: cx.focus_handle(),
             transcript_focus: cx.focus_handle().tab_stop(true),
             delete_armed: false,
@@ -295,7 +297,6 @@ impl ChatView {
             pane_width: std::rc::Rc::new(std::cell::Cell::new(None)),
             markdown_image_source: None,
             _host_events: host_events,
-            _appearance: appearance,
             _composer_sub: composer_sub,
             _rename_sub: rename_sub,
             _composer_ime: composer_ime_sub,
@@ -354,8 +355,8 @@ impl Render for ChatView {
                         .w_full()
                         .max_w(TRANSCRIPT_MAX_W)
                         .mx_auto()
-                        .px_3()
-                        .pb_2()
+                        .px(metrics::SPACE_12)
+                        .pb(metrics::SPACE_8)
                         .child(composer::render_composer(self, window, cx)),
                 )
                 .into_any_element()
@@ -406,11 +407,15 @@ pub fn session_run_id(conversation_id: i64) -> String {
     format!("session:{conversation_id}")
 }
 
+pub(crate) fn is_blank_run_id(run_id: &str) -> bool {
+    run_id == "new" || run_id.starts_with("new:")
+}
+
 pub fn module() -> Rc<dyn PluginModule> {
     let entry: Rc<dyn PluginEntry> = Rc::new(ChatEntry(EntryManifest {
         id: CHAT_PLUGIN,
         module_id: CHAT_PLUGIN,
-        name_key: "agent.name",
+        name_key: "chat.name",
         icon: IconName::MessageSquare,
         category: PluginCategory::Ai,
         selection: SelectionScope::Any,
@@ -424,15 +429,26 @@ pub fn module() -> Rc<dyn PluginModule> {
         },
         min_size: size(CHAT_MIN_WIDTH, CHAT_MIN_HEIGHT),
         menu_items: vec![],
-        commands: vec![CommandContribution {
-            id: "open-session",
-            label_key: "shell.dock.newChat",
-            keywords: &[],
-            shortcuts: &[],
-            native_menu: None,
-            selection: SelectionScope::Any,
-            hidden: true,
-        }],
+        commands: vec![
+            CommandContribution {
+                id: "open-session",
+                label_key: "shell.dock.newChat",
+                keywords: &[],
+                shortcuts: &[],
+                native_menu: None,
+                selection: SelectionScope::Any,
+                hidden: true,
+            },
+            CommandContribution {
+                id: "ask-prompt",
+                label_key: "shell.dock.newChat",
+                keywords: &[],
+                shortcuts: &[],
+                native_menu: None,
+                selection: SelectionScope::Any,
+                hidden: true,
+            },
+        ],
     }));
     Rc::new(ChatModule {
         entries: [entry],
@@ -462,7 +478,7 @@ impl PluginModule for ChatModule {
     }
 
     fn name_key(&self) -> &'static str {
-        "agent.name"
+        "chat.name"
     }
 
     fn entries(&self) -> &[Rc<dyn PluginEntry>] {
@@ -516,26 +532,57 @@ impl PluginEntry for ChatEntry {
         _host: &PluginHost,
         _cx: &mut App,
     ) -> Option<LaunchPlan> {
-        if command_id != "open-session" {
-            return None;
-        }
-        let id = invocation
-            .arg
-            .as_deref()
-            .and_then(|raw| raw.trim().parse::<i64>().ok())
-            .filter(|&id| id > 0)?;
-        Some(LaunchPlan {
-            run_id: session_run_id(id),
-            state: encode_state(&ChatTabState {
-                conversation_id: Some(id),
-                ..ChatTabState::default()
+        match command_id {
+            "open-session" => {
+                let id = invocation
+                    .arg
+                    .as_deref()
+                    .and_then(|raw| raw.trim().parse::<i64>().ok())
+                    .filter(|&id| id > 0)?;
+                Some(LaunchPlan {
+                    run_id: session_run_id(id),
+                    state: encode_state(&ChatTabState {
+                        conversation_id: Some(id),
+                        ..ChatTabState::default()
+                    }),
+                    title: None,
+                })
+            }
+            "ask-prompt" => Some(LaunchPlan {
+                run_id: "new".to_owned(),
+                state: encode_state(&ChatTabState {
+                    draft: invocation.arg.map(Into::into).unwrap_or_default(),
+                    ..ChatTabState::default()
+                }),
+                title: None,
             }),
-            title: None,
-        })
+            _ => None,
+        }
+    }
+
+    fn on_reopen(
+        &self,
+        existing: &TabRecord,
+        command_id: Option<&str>,
+        invocation: Option<&Invocation>,
+        _plan: &LaunchPlan,
+        host: &PluginHost,
+        cx: &mut App,
+    ) -> ReopenAction {
+        if command_id == Some("ask-prompt") {
+            let mut updated = ChatTabState::from_record(existing).unwrap_or_default();
+            updated.draft = invocation
+                .and_then(|inv| inv.arg.as_deref())
+                .unwrap_or_default()
+                .to_owned();
+            host.services()
+                .set_tab_state(&existing.id, encode_state(&updated), cx);
+        }
+        ReopenAction::Focus
     }
 
     fn tab_subject_changed(&self, previous: &TabRecord, current: &TabRecord) -> bool {
-        if previous.run_id == "new" && current.run_id.starts_with("session:") {
+        if is_blank_run_id(&previous.run_id) && current.run_id.starts_with("session:") {
             return false;
         }
         previous.run_id != current.run_id

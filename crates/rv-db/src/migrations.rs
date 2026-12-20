@@ -82,7 +82,25 @@ pub const CORE_TABLES_DDL: &[&str] = &[
     "name" TEXT NOT NULL,
     "position" INTEGER NOT NULL,
     "is_default" INTEGER NOT NULL DEFAULT 0,
+    "kind" TEXT NOT NULL DEFAULT 'custom',
+    "watched_root_path" TEXT,
     "created_at" TEXT NOT NULL,
+    "updated_at" TEXT NOT NULL
+  )"#,
+    r#"CREATE TABLE IF NOT EXISTS "column_presets" (
+    "id" INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+    "name" TEXT NOT NULL UNIQUE,
+    "is_default" INTEGER NOT NULL DEFAULT 0,
+    "columns_json" TEXT NOT NULL,
+    "width_mode" TEXT NOT NULL DEFAULT 'adaptive',
+    "created_at" TEXT NOT NULL,
+    "updated_at" TEXT NOT NULL
+  )"#,
+    r#"CREATE TABLE IF NOT EXISTS "worklist_column_overrides" (
+    "worklist_id" INTEGER PRIMARY KEY NOT NULL REFERENCES "worklists"("id") ON DELETE CASCADE,
+    "preset_id" INTEGER REFERENCES "column_presets"("id") ON DELETE SET NULL,
+    "columns_json" TEXT NOT NULL,
+    "width_mode" TEXT NOT NULL DEFAULT 'adaptive',
     "updated_at" TEXT NOT NULL
   )"#,
     r#"CREATE TABLE IF NOT EXISTS "worklist_tracks" (
@@ -107,13 +125,44 @@ pub const CORE_TABLES_DDL: &[&str] = &[
     "id" INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
     "kind" TEXT NOT NULL,
     "name" TEXT NOT NULL UNIQUE,
-    "base_url" TEXT NOT NULL,
-    "default_model" TEXT NOT NULL,
+    "api_url" TEXT,
+    "models_url" TEXT,
+    "openai_api_mode" TEXT NOT NULL DEFAULT 'responses',
     "options" TEXT NOT NULL DEFAULT '{}',
     "created_at" TEXT,
+    "enabled" INTEGER NOT NULL DEFAULT 1
+  )"#,
+    r#"CREATE TABLE IF NOT EXISTS "provider_models" (
+    "provider_id" INTEGER NOT NULL REFERENCES "providers"("id") ON DELETE CASCADE,
+    "model_id" TEXT NOT NULL,
+    "display_name" TEXT,
+    "source" TEXT NOT NULL DEFAULT 'auto-fetched',
+    "reasoning_efforts_json" TEXT NOT NULL DEFAULT '[]',
     "enabled" INTEGER NOT NULL DEFAULT 1,
-    "is_default" INTEGER NOT NULL DEFAULT 0,
-    "visible_models" TEXT NOT NULL DEFAULT '[]'
+    "position" INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY ("provider_id", "model_id")
+  )"#,
+    r#"CREATE TABLE IF NOT EXISTS "skills" (
+    "name" TEXT PRIMARY KEY NOT NULL,
+    "source" TEXT NOT NULL CHECK ("source" IN ('user', 'remote')),
+    "display_name" TEXT,
+    "description" TEXT NOT NULL,
+    "allowed_tools_json" TEXT NOT NULL DEFAULT '[]',
+    "extra_frontmatter_json" TEXT,
+    "markdown_body" TEXT NOT NULL,
+    "enabled" INTEGER NOT NULL DEFAULT 1,
+    "remote_url" TEXT,
+    "refresh_schedule" TEXT,
+    "etag" TEXT,
+    "last_synced_at" TEXT,
+    "last_error" TEXT,
+    "updated_at" TEXT NOT NULL
+  )"#,
+    r#"CREATE TABLE IF NOT EXISTS "skill_resources" (
+    "skill_name" TEXT NOT NULL REFERENCES "skills"("name") ON DELETE CASCADE,
+    "rel_path" TEXT NOT NULL,
+    "content" BLOB NOT NULL,
+    PRIMARY KEY ("skill_name", "rel_path")
   )"#,
     // `provider_id` is an intentional soft historical reference (no FK): deleting a provider keeps
     // past conversations readable and falls back to the current default provider in `rv-ai`.
@@ -159,7 +208,8 @@ pub const CORE_TABLES_DDL: &[&str] = &[
     "url" TEXT,
     "enabled" INTEGER NOT NULL DEFAULT 1,
     "tool_policy" TEXT NOT NULL DEFAULT '{}',
-    "auth_kind" TEXT NOT NULL DEFAULT 'none',
+    "auth_kind" TEXT NOT NULL DEFAULT 'auto',
+    "proxy_setting_json" TEXT NOT NULL DEFAULT '{"mode":"follow-global"}',
     "registration" TEXT NOT NULL DEFAULT 'dynamic',
     "client_id" TEXT,
     "cimd_url" TEXT,
@@ -177,6 +227,23 @@ pub const CORE_TABLES_DDL: &[&str] = &[
     "created_at" TEXT NOT NULL,
     "updated_at" TEXT NOT NULL,
     UNIQUE ("namespace", "secret_key")
+  )"#,
+    r#"CREATE TABLE IF NOT EXISTS "track_forensics" (
+    "track_id" INTEGER PRIMARY KEY NOT NULL REFERENCES "tracks"("id") ON DELETE CASCADE,
+    "file_size" INTEGER NOT NULL,
+    "file_mtime" INTEGER NOT NULL,
+    "verdict" TEXT NOT NULL,
+    "confidence_percent" INTEGER NOT NULL,
+    "container_bit_depth" INTEGER,
+    "effective_bit_depth" INTEGER,
+    "effective_bandwidth_hz" INTEGER NOT NULL,
+    "official_dr" INTEGER,
+    "integrated_lufs" REAL,
+    "true_peak_dbtp" REAL NOT NULL,
+    "clipped_samples" INTEGER NOT NULL DEFAULT 0,
+    "md5_valid" INTEGER,
+    "report_json" TEXT NOT NULL,
+    "analyzed_at" TEXT NOT NULL
   )"#,
 ];
 
@@ -257,6 +324,7 @@ pub const LIBRARY_INDEXES_DDL: &[&str] = &[
     r#"CREATE INDEX IF NOT EXISTS "tracks_disc_no_desc_id" ON "tracks" ("disc_no" DESC, "id" ASC)"#,
     r#"CREATE INDEX IF NOT EXISTS "tracks_track_no_id" ON "tracks" ("track_no", "id")"#,
     r#"CREATE INDEX IF NOT EXISTS "tracks_track_no_desc_id" ON "tracks" ("track_no" DESC, "id" ASC)"#,
+    r#"CREATE INDEX IF NOT EXISTS "idx_track_forensics_verdict" ON "track_forensics"("verdict")"#,
 ];
 
 /// Prebuilt batched `(drop_sql, create_sql)` for every non-unique secondary index on `"tracks"`.
@@ -401,9 +469,10 @@ fn rebuild_legacy_tracks(conn: &mut Connection, old_cols: &[String]) -> DbResult
     })
 }
 
-/// v4 added the single-column sort indexes and the covering membership index; v5 dropped five
-/// unused/superseded secondary indexes on `tracks` via [`DROPPED_INDEXES`].
-pub const CURRENT_SCHEMA_VERSION: i32 = 5;
+/// v7 added dual-mode `worklists` (`kind`, `watched_root_path`), `column_presets`,
+/// `worklist_column_overrides`, 3-protocol `providers` + `provider_models`, SQLite `skills` +
+/// `skill_resources`, and `mcp_servers.proxy_setting_json`.
+pub const CURRENT_SCHEMA_VERSION: i32 = 7;
 
 fn ensure_missing_columns(
     conn: &Connection,
@@ -531,6 +600,178 @@ fn rebuild_legacy_messages_if_needed(conn: &mut Connection) -> DbResult<()> {
     )
 }
 
+fn upgrade_v7_tables_if_needed(conn: &mut Connection) -> DbResult<()> {
+    // 1. Ensure `worklists` has `kind` and `watched_root_path`.
+    let wl_cols = get_table_columns(conn, "worklists")?;
+    ensure_missing_columns(
+        conn,
+        "worklists",
+        &wl_cols,
+        &["kind"],
+        "TEXT NOT NULL DEFAULT 'custom'",
+    )?;
+    ensure_missing_columns(conn, "worklists", &wl_cols, &["watched_root_path"], "TEXT")?;
+
+    // 2. Migrate any legacy `library_roots` rows into `WatchedFolder` worklists so upgrades lose zero music roots.
+    if table_exists(conn, "library_roots")? {
+        let legacy_roots: Vec<String> = {
+            let mut stmt = conn.prepare(
+                r#"SELECT "path" FROM "library_roots" ORDER BY "added_at" ASC, "id" ASC"#,
+            )?;
+            let rows = stmt.query_map((), |row| row.get::<_, String>(0))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            out
+        };
+        if !legacy_roots.is_empty() {
+            let now = now_iso();
+            for root_path in legacy_roots {
+                let already: Option<i64> = conn
+                    .query_row(
+                        r#"SELECT "id" FROM "worklists" WHERE "watched_root_path" = ?1 LIMIT 1"#,
+                        [&root_path],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if already.is_none() {
+                    let basename = std::path::Path::new(&root_path)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(&root_path);
+                    let max_pos: Option<i64> =
+                        conn.query_row(r#"SELECT MAX("position") FROM "worklists""#, (), |r| {
+                            r.get(0)
+                        })?;
+                    let next_pos = max_pos.unwrap_or(-1) + 1;
+                    conn.execute(
+                        r#"INSERT INTO "worklists" ("name", "position", "is_default", "kind", "watched_root_path", "created_at", "updated_at")
+                           VALUES (?1, ?2, 0, 'watched-folder', ?3, ?4, ?5)"#,
+                        rusqlite::params![basename, next_pos, root_path, now, now],
+                    )?;
+                    let wl_id = conn.last_insert_rowid();
+                    let patterns = crate::identity::below_root_patterns(
+                        &root_path,
+                        cfg!(windows) || root_path.contains('\\'),
+                    );
+                    let slash_pat = patterns.first().map_or("", String::as_str);
+                    let bslash_pat = patterns.get(1).map_or(slash_pat, String::as_str);
+                    conn.execute(
+                        r#"INSERT OR IGNORE INTO "worklist_tracks" ("worklist_id", "track_id", "position", "added_at")
+                           SELECT ?1, "id", ROW_NUMBER() OVER (ORDER BY "path" ASC, "id" ASC) - 1, ?2
+                           FROM "tracks"
+                           WHERE "path" = ?3 OR "path" LIKE ?4 ESCAPE '\' OR "path" LIKE ?5 ESCAPE '\'"#,
+                        rusqlite::params![wl_id, now, root_path, slash_pat, bslash_pat],
+                    )?;
+                }
+            }
+            exec(conn, r#"DELETE FROM "library_roots""#)?;
+        }
+    }
+
+    // 3. Upgrade legacy `providers` (`base_url` / `default_model` / `visible_models`) to v7 schema + `provider_models`.
+    let prov_cols = get_table_columns(conn, "providers")?;
+    if prov_cols.iter().any(|c| c == "base_url") {
+        let mut legacy_models: Vec<(i64, rv_core::ProviderKind, Vec<String>)> = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                r#"SELECT "id", "kind", "default_model", "visible_models" FROM "providers""#,
+            )?;
+            let rows = stmt.query_map((), |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2).unwrap_or_default(),
+                    row.get::<_, String>(3).unwrap_or_default(),
+                ))
+            })?;
+            for row in rows {
+                let (id, kind_raw, def_model, vis_json) = row?;
+                let kind = match kind_raw.as_str() {
+                    "anthropic" => rv_core::ProviderKind::Anthropic,
+                    "google" | "gemini" => rv_core::ProviderKind::Google,
+                    _ => rv_core::ProviderKind::Openai,
+                };
+                let mut models: Vec<String> =
+                    serde_json::from_str::<Vec<String>>(&vis_json).unwrap_or_default();
+                if !def_model.trim().is_empty() && !models.contains(&def_model) {
+                    models.insert(0, def_model);
+                }
+                legacy_models.push((id, kind, models));
+            }
+        }
+        swap_rebuilt_table(
+            conn,
+            "providers",
+            r#"CREATE TABLE "providers_new" (
+              "id" INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+              "kind" TEXT NOT NULL,
+              "name" TEXT NOT NULL UNIQUE,
+              "api_url" TEXT,
+              "models_url" TEXT,
+              "openai_api_mode" TEXT NOT NULL DEFAULT 'responses',
+              "options" TEXT NOT NULL DEFAULT '{}',
+              "created_at" TEXT,
+              "enabled" INTEGER NOT NULL DEFAULT 1
+            )"#,
+            |tx| {
+                exec(
+                    tx,
+                    r#"INSERT INTO "providers_new" ("id", "kind", "name", "api_url", "models_url", "openai_api_mode", "options", "created_at", "enabled")
+                       SELECT "id",
+                              CASE
+                                WHEN "kind" IN ('gemini', 'google') THEN 'google'
+                                WHEN "kind" = 'anthropic' THEN 'anthropic'
+                                ELSE 'openai'
+                              END,
+                              "name",
+                              CASE
+                                WHEN TRIM("base_url") IN ('', 'https://api.anthropic.com', 'https://api.openai.com/v1', 'https://generativelanguage.googleapis.com')
+                                  THEN NULL
+                                ELSE TRIM("base_url")
+                              END,
+                              NULL,
+                              CASE WHEN "kind" IN ('openai-compatible', 'ollama') THEN 'chat-completions' ELSE 'responses' END,
+                              "options",
+                              "created_at",
+                              "enabled"
+                       FROM "providers""#,
+                )
+            },
+        )?;
+        for (pid, kind, models) in legacy_models {
+            for (pos, mid) in models.into_iter().enumerate() {
+                let trimmed = mid.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let efforts = rv_core::resolve_supported_reasoning_efforts(kind, trimmed);
+                let efforts_json = serde_json::to_string(efforts).unwrap_or_else(|_| "[]".into());
+                conn.execute(
+                    r#"INSERT OR IGNORE INTO "provider_models"
+                       ("provider_id", "model_id", "display_name", "source", "reasoning_efforts_json", "enabled", "position")
+                       VALUES (?1, ?2, NULL, 'manual', ?3, 1, ?4)"#,
+                    rusqlite::params![pid, trimmed, efforts_json, i64::try_from(pos).unwrap_or(0)],
+                )?;
+            }
+        }
+    }
+
+    // 4. Ensure `mcp_servers` has `proxy_setting_json`.
+    let mcp_cols = get_table_columns(conn, "mcp_servers")?;
+    ensure_missing_columns(
+        conn,
+        "mcp_servers",
+        &mcp_cols,
+        &["proxy_setting_json"],
+        r#"TEXT NOT NULL DEFAULT '{"mode":"follow-global"}'"#,
+    )?;
+
+    Ok(())
+}
+
 pub fn run_schema_migrations(conn: &mut Connection) -> DbResult<()> {
     let user_version: i32 = conn.query_row("PRAGMA user_version", (), |row| row.get(0))?;
     if user_version >= CURRENT_SCHEMA_VERSION {
@@ -582,6 +823,7 @@ pub fn run_schema_migrations(conn: &mut Connection) -> DbResult<()> {
         exec(conn, ddl)?;
     }
 
+    upgrade_v7_tables_if_needed(conn)?;
     rebuild_legacy_conversations_if_needed(conn)?;
     rebuild_legacy_messages_if_needed(conn)?;
 

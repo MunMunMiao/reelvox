@@ -1,5 +1,5 @@
 use gpui_kit::{Hsla, IntoElement, ParentElement, Render, SharedString, Styled, Window, px};
-use rv_ui_kit::components::SurfaceCard;
+use rv_components::SurfaceCard;
 use rv_ui_kit::theme::{MonoTheme, metrics};
 
 const GHOST_WIDTH_PX: f32 = 160.;

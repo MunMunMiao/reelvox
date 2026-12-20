@@ -10,7 +10,6 @@ use crate::dialogs::ImageViewerWindow;
 use crate::state::{Modal, WorkbenchState};
 use crate::tool_window::ToolWindowView;
 use futures::channel::oneshot;
-use gpui_kit::component::TitleBar;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyWindowHandle, App, Bounds, DisplayId, Entity, Global, Pixels, Point, Render, Task,
@@ -25,6 +24,8 @@ const APP_ID: &str = "dev.reelvox.desktop";
 const FALLBACK_DISPLAY_SIZE: gpui_kit::Size<Pixels> = size(px(960.), px(720.));
 /// macOS traffic-light inset inside the custom titlebar.
 const TRAFFIC_LIGHT_POSITION: gpui_kit::Point<Pixels> = point(px(12.), px(12.));
+/// macOS traffic-light inset inside the compact 28px integrated tool-window bar (`dsp.window`).
+const COMPACT_TRAFFIC_LIGHT_POSITION: gpui_kit::Point<Pixels> = point(px(12.), px(8.));
 /// First-launch main window size, and minimum allowed (`FixedScroll` floor).
 const MAIN_WINDOW_DEFAULT_SIZE: gpui_kit::Size<Pixels> = size(px(1280.), px(820.));
 const MAIN_WINDOW_MIN_SIZE: gpui_kit::Size<Pixels> =
@@ -173,23 +174,26 @@ fn restore_image_viewer_origin(
 }
 
 pub(crate) fn is_image_viewer_window(window: AnyWindowHandle, cx: &mut App) -> bool {
-    shell_windows(cx).image_viewer == Some(window)
+    cx.try_global::<ShellWindows>()
+        .is_some_and(|windows| windows.image_viewer == Some(window))
 }
 
 /// Whether a tool window id still has a live GPUI handle.
 pub fn tool_window_tracked(window_id: &str, cx: &mut App) -> bool {
-    shell_windows(cx).tool_windows.contains_key(window_id)
+    cx.try_global::<ShellWindows>()
+        .is_some_and(|windows| windows.tool_windows.contains_key(window_id))
 }
 
 /// Whether the native image viewer window is open.
 pub fn image_viewer_window_tracked(cx: &mut App) -> bool {
-    shell_windows(cx).image_viewer.is_some()
+    cx.try_global::<ShellWindows>()
+        .is_some_and(|windows| windows.image_viewer.is_some())
 }
 
 #[cfg(test)]
 pub(crate) fn viewer_display_for_test(cx: &mut App) -> Option<DisplayId> {
-    shell_windows(cx)
-        .viewer_geometry
+    cx.try_global::<ShellWindows>()
+        .and_then(|windows| windows.viewer_geometry)
         .and_then(|(display, _)| display)
 }
 
@@ -198,7 +202,8 @@ pub fn active_image_viewer(cx: &mut App) -> bool {
     let Some(active) = cx.active_window() else {
         return false;
     };
-    shell_windows(cx).image_viewer == Some(active)
+    cx.try_global::<ShellWindows>()
+        .is_some_and(|windows| windows.image_viewer == Some(active))
 }
 
 /// Whether `handle` is the tracked GPUI window for tool window `window_id`.
@@ -211,11 +216,13 @@ pub(crate) fn is_tool_window_handle(window_id: &str, handle: AnyWindowHandle, cx
 /// The tool window id whose GPUI window is active, when one is.
 pub fn active_tool_window_id(cx: &mut App) -> Option<String> {
     let active = cx.active_window()?;
-    shell_windows(cx)
-        .tool_windows
-        .iter()
-        .find(|(_, handle)| **handle == active)
-        .map(|(id, _)| id.clone())
+    cx.try_global::<ShellWindows>().and_then(|windows| {
+        windows
+            .tool_windows
+            .iter()
+            .find(|(_, handle)| **handle == active)
+            .map(|(id, _)| id.clone())
+    })
 }
 
 pub(crate) fn request_close_active_tool_window(window_id: &str, cx: &mut App) -> bool {
@@ -248,21 +255,26 @@ pub fn reconcile_shell_windows(state: &Entity<WorkbenchState>, cx: &mut App) {
         (tool_ids, workbench.native_dialogs_enabled())
     };
     let live_windows = cx.windows();
-    let stale = shell_windows(cx)
-        .tool_windows
-        .iter()
-        .filter(|(id, window)| !tool_ids.contains(*id) || !live_windows.contains(window))
-        .map(|(id, _)| id.clone())
-        .collect::<Vec<_>>();
+    let stale = cx
+        .try_global::<ShellWindows>()
+        .map(|windows| {
+            windows
+                .tool_windows
+                .iter()
+                .filter(|(id, window)| !tool_ids.contains(*id) || !live_windows.contains(window))
+                .map(|(id, _)| id.clone())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
     for window_id in stale {
         close_tracked_tool_window(&window_id, cx);
     }
     if native {
         for window_id in tool_ids {
-            let tracked = shell_windows(cx).tool_windows.contains_key(&window_id)
-                || shell_windows(cx)
-                    .pending_tool_windows
-                    .contains_key(&window_id);
+            let tracked = cx.try_global::<ShellWindows>().is_some_and(|windows| {
+                windows.tool_windows.contains_key(&window_id)
+                    || windows.pending_tool_windows.contains_key(&window_id)
+            });
             if !tracked {
                 drop(open_tool_window(state.clone(), window_id, cx));
             }
@@ -273,7 +285,10 @@ pub fn reconcile_shell_windows(state: &Entity<WorkbenchState>, cx: &mut App) {
     if !workbench.image_viewer().open || !native {
         close_tracked_image_viewer(cx);
     } else if workbench.allows_modal(Modal::ImageViewer)
-        && shell_windows(cx).viewer_shown != Some(viewer_revision)
+        && cx
+            .try_global::<ShellWindows>()
+            .and_then(|windows| windows.viewer_shown)
+            != Some(viewer_revision)
     {
         shell_windows(cx).viewer_shown = Some(viewer_revision);
         open_image_viewer_window(state, viewer_revision, cx);
@@ -299,6 +314,17 @@ fn close_tracked_tool_window(window_id: &str, cx: &mut App) {
 }
 
 fn close_tracked_image_viewer(cx: &mut App) {
+    let has_state = cx.try_global::<ShellWindows>().is_some_and(|windows| {
+        windows.pending_image_viewer.is_some()
+            || windows.closing_viewer
+            || windows.viewer_shown.is_some()
+            || windows.viewer_geometry.is_some()
+            || windows.viewer_origin.is_some()
+            || windows.image_viewer.is_some()
+    });
+    if !has_state {
+        return;
+    }
     let windows = shell_windows(cx);
     windows.pending_image_viewer = None;
     let closing = windows.closing_viewer;
@@ -500,8 +526,9 @@ pub(crate) fn shell_window_options(mac: bool) -> WindowOptions {
                 appears_transparent: true,
                 traffic_light_position: Some(TRAFFIC_LIGHT_POSITION),
             }),
+            app_owns_titlebar_drag: true,
             app_id: Some(APP_ID.to_owned()),
-            ..TitleBar::window_options()
+            ..WindowOptions::default()
         }
     } else {
         // None also hides the native caption on Windows.
@@ -618,12 +645,18 @@ pub fn open_tool_window(
     let wid = window_id.clone();
     let tab_id = rec.tab.id.clone();
     let entry_id = rec.entry_id.clone();
+    let mut base_options = shell_window_options(cfg!(target_os = "macos"));
+    if entry_id == rv_plugin_dsp::WINDOW_ID
+        && let Some(titlebar) = base_options.titlebar.as_mut()
+    {
+        titlebar.traffic_light_position = Some(COMPACT_TRAFFIC_LIGHT_POSITION);
+    }
     let open_task = open_auxiliary_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             display_id,
             window_min_size: Some(AUXILIARY_WINDOW_MIN_SIZE),
-            ..shell_window_options(cfg!(target_os = "macos"))
+            ..base_options
         },
         false,
         cx,

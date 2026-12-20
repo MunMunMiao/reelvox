@@ -1,8 +1,8 @@
 use gpui_kit::base::test_support::sized_image_source;
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{
-    AnyWindowHandle, AppContext, ImageSource, ScrollDelta, SharedString, TestAppContext, point, px,
-    size,
+    AnyWindowHandle, AppContext, Entity, ImageSource, Modifiers, PinchEvent, PlatformInput,
+    ScrollDelta, ScrollEvent, SharedString, TestAppContext, point, px, size,
 };
 use rv_audio::{PlayerStateSnapshot, PlayerStatus};
 use rv_core::{BackendEvent, CanvasItem, CoverEdit, SetCoverInput, canonical_tracks_run_id};
@@ -57,6 +57,15 @@ fn seed(boot: &Boot, cx: &mut TestAppContext) -> [i64; 3] {
 }
 
 fn open_selection(boot: &Boot, ids: &[i64], cx: &mut TestAppContext) -> (String, AnyWindowHandle) {
+    let (viewer, tool_win, _) = open_selection_with_view(boot, ids, cx);
+    (viewer, tool_win)
+}
+
+fn open_selection_with_view(
+    boot: &Boot,
+    ids: &[i64],
+    cx: &mut TestAppContext,
+) -> (String, AnyWindowHandle, Entity<CoverViewerView>) {
     wait_for_element(cx, boot.window, format!("track-row-{}", ids[0]));
     cx.update_window(boot.window, |_, window, cx| {
         boot.state
@@ -80,8 +89,8 @@ fn open_selection(boot: &Boot, ids: &[i64], cx: &mut TestAppContext) -> (String,
             .id
             .clone()
     });
-    let (tool_win, _) = open_pane::<CoverViewerView>(cx, &boot.state, &tab_id);
-    (format!("cover-viewer-{tab_id}"), tool_win)
+    let (tool_win, view) = open_pane::<CoverViewerView>(cx, &boot.state, &tab_id);
+    (format!("cover-viewer-{tab_id}"), tool_win, view)
 }
 
 fn open_follow(boot: &Boot, cx: &mut TestAppContext) {
@@ -306,14 +315,38 @@ fn follow_viewer_updates_on_track_change(cx: &mut TestAppContext) {
             Some(chat_tab.as_str())
         );
         boot.state.update(cx, |state, cx| {
-            state.launch_default_entry(LIVE_ENTRY, None, cx)
+            let tool_tab = state.launch_default_entry(LIVE_ENTRY, None, cx);
+            assert!(tool_tab.is_some());
+            state.set_editing_layout(true, cx);
+            let focused = state.add_canvas_block(LIVE_ENTRY, cx);
+            assert_eq!(focused.as_deref(), Some(live_tab.as_str()));
+            state.set_editing_layout(false, cx);
         });
         window.render_frame(cx);
     })
     .expect("workbench");
     cx.run_until_parked();
-    assert_eq!(viewer_count(&boot, cx), 1);
-    assert_eq!(active_follow_viewer(&boot, cx), viewer);
+    assert_eq!(
+        cx.read(|cx| boot
+            .state
+            .read(cx)
+            .workspace()
+            .tabs
+            .values()
+            .filter(|t| is_cover_entry(&t.plugin))
+            .count()),
+        1
+    );
+    assert_eq!(viewer_count(&boot, cx), 2);
+    let focused_tab = cx.read(|cx| {
+        let ws = boot.state.read(cx).workspace();
+        ws.items
+            .iter()
+            .find(|item| item.contains_tab(&live_tab))
+            .map(|item| item.active_tab_id().to_owned())
+    });
+    assert_eq!(focused_tab.as_deref(), Some(live_tab.as_str()));
+    assert_eq!(viewer, format!("cover-viewer-{live_tab}"));
 }
 
 #[gpui_kit::test]
@@ -397,33 +430,68 @@ fn follow_viewer_shows_placeholder_for_track_without_cover(cx: &mut TestAppConte
 
 #[gpui_kit::test]
 fn wheel_zoom_and_escape_back_to_gallery(cx: &mut TestAppContext) {
+    use std::time::Duration;
+
     let boot = boot(cx);
     let ids = seed(&boot, cx);
     let (viewer, tool_win) = open_selection(&boot, &ids, cx);
     wait_visible(tool_win, &format!("{viewer}-tile-{}", ids[0]), cx);
+    let tile = format!("{viewer}-tile-{}", ids[0]);
+    let image = format!("{viewer}-image");
+    let fitted = cx
+        .update_window(tool_win, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(tile.clone(), cx);
+            window.render_frame(cx);
+            let fitted = window.find(image.clone()).bounds();
+            window.scroll(image.clone(), ScrollDelta::Lines(point(0., 2.)), cx);
+            window.render_frame(cx);
+            fitted
+        })
+        .expect("workbench");
+    // Advance past discrete ZoomSmoother settle time.
+    for _ in 0..8 {
+        cx.executor().advance_clock(Duration::from_millis(45));
+        cx.update_window(tool_win, |_, window, cx| {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+        })
+        .expect("settle scroll zoom");
+    }
     cx.update_window(tool_win, |_, window, cx| {
-        window.render_frame(cx);
-        let tile = format!("{viewer}-tile-{}", ids[0]);
-        let image = format!("{viewer}-image");
-        window.click(tile.clone(), cx);
-        window.render_frame(cx);
-        let fitted = window.find(image.clone()).bounds();
-        window.scroll(image.clone(), ScrollDelta::Lines(point(0., 2.)), cx);
-        window.render_frame(cx);
         let zoomed = window.find(image.clone()).bounds();
         assert!(zoomed.size.width > fitted.size.width);
         assert!((zoomed.center().x - fitted.center().x).as_f32().abs() < 1.);
         window.double_click(image.clone(), cx);
         window.render_frame(cx);
+    })
+    .expect("workbench");
+    for _ in 0..10 {
+        cx.executor().advance_clock(Duration::from_millis(45));
+        cx.update_window(tool_win, |_, window, cx| {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+        })
+        .expect("settle double-click reset");
+    }
+    cx.update_window(tool_win, |_, window, cx| {
         let reset = window.find(image.clone()).bounds();
-        assert_eq!(reset.size, fitted.size);
+        assert!(
+            (reset.size.width - fitted.size.width).abs() < px(1.)
+                && (reset.size.height - fitted.size.height).abs() < px(1.),
+            "double-click reset must return to fitted size: reset={reset:?}, fitted={fitted:?}"
+        );
         let start = reset.center();
         window.drag(start, start + point(px(12.), px(8.)), cx);
         window.render_frame(cx);
         assert!(window.find(image.clone()).bounds().left() > reset.left());
         window.press("escape", cx);
         window.render_frame(cx);
-        assert!(window.try_find(image).is_none());
+        let after_esc = window.find(image).bounds();
+        assert!(
+            (after_esc.left() - reset.left()).abs() < px(1.),
+            "Escape resets panned split canvas back to fitted position"
+        );
         assert!(window.find(tile).visible());
     })
     .expect("workbench");
@@ -452,7 +520,18 @@ fn gallery_layout_holds_in_rtl_and_narrow_pane(cx: &mut TestAppContext) {
         assert_no_unexpected_text_overlap(window, Some(&viewer));
         assert_within_viewport(window, &[&viewer, &first, &second, &third]);
         assert!(window.find(viewer.clone()).bounds().size.width < px(320.));
-        assert!(window.find(first).bounds().left() > window.find(second).bounds().left());
+        assert!(
+            window.find(format!("{viewer}-stage")).bounds().left()
+                > window
+                    .find(format!("{viewer}-gallery-strip"))
+                    .bounds()
+                    .left(),
+            "in RTL split layout the vertical gallery strip mirrors to the leading left edge"
+        );
+        assert!(
+            window.find(first).bounds().top() < window.find(second).bounds().top(),
+            "right-side vertical gallery strip stacks thumbnails vertically"
+        );
     })
     .expect("tool window");
 }
@@ -642,6 +721,7 @@ fn live_cover_hides_from_add_menu_and_reappears_on_close(cx: &mut TestAppContext
     .expect("workbench");
     cx.run_until_parked();
 
+    // OpenPlugin opens a standalone ToolWindow without adding a canvas tab.
     cx.update_window(boot.window, |_, window, cx| {
         window.dispatch_action(
             Box::new(OpenPlugin {
@@ -653,7 +733,23 @@ fn live_cover_hides_from_add_menu_and_reappears_on_close(cx: &mut TestAppContext
     })
     .expect("workbench");
     cx.run_until_parked();
-    assert_eq!(viewer_count(&boot, cx), 1);
+    cx.read(|cx| {
+        let s = boot.state.read(cx);
+        assert_eq!(
+            s.workspace()
+                .tabs
+                .values()
+                .filter(|t| is_cover_entry(&t.plugin))
+                .count(),
+            1
+        );
+        assert!(
+            s.tool_windows()
+                .values()
+                .any(|tw| tw.entry_id == LIVE_ENTRY)
+        );
+    });
+    assert_eq!(viewer_count(&boot, cx), 2);
 
     cx.update_window(boot.window, |_, window, cx| {
         boot.state.update(cx, |state, cx| {
@@ -666,7 +762,17 @@ fn live_cover_hides_from_add_menu_and_reappears_on_close(cx: &mut TestAppContext
         window.press("escape", cx);
     })
     .expect("workbench");
-    assert_eq!(viewer_count(&boot, cx), 0);
+    assert_eq!(
+        cx.read(|cx| boot
+            .state
+            .read(cx)
+            .workspace()
+            .tabs
+            .values()
+            .filter(|t| is_cover_entry(&t.plugin))
+            .count()),
+        0
+    );
 }
 
 #[gpui_kit::test]
@@ -766,4 +872,389 @@ fn track_cover_single_vs_multi_menu_ui_and_canonical_dedup(cx: &mut TestAppConte
             .collect();
         assert_eq!(matches.len(), 1);
     });
+}
+
+#[gpui_kit::test]
+fn gallery_scrolls_with_scrollbar_and_preserves_offset_across_expand_escape(
+    cx: &mut TestAppContext,
+) {
+    let boot = boot(cx);
+    let ids: Vec<i64> = cx
+        .update_window(boot.window, |_, window, cx| {
+            let source = sized_image_source(100, 100);
+            let ImageSource::Custom(load) = source(&"gallery-fixture".into()) else {
+                unreachable!("sized test image source");
+            };
+            let image = load(window, cx)
+                .expect("sized image")
+                .expect("render image");
+            boot.state.update(cx, |state, cx| {
+                (1..=30)
+                    .map(|idx| {
+                        let title = format!("Track {idx:02}");
+                        let mut track = sample_track(idx, &title);
+                        track.has_cover = true;
+                        track.cover_hash = Some("shared-gallery-hash".to_owned());
+                        let id = seed_one_track(state, cx, track);
+                        state.seed_cover_image(id, Some("shared-gallery-hash"), image.clone(), cx);
+                        id
+                    })
+                    .collect()
+            })
+        })
+        .expect("seed 30 gallery tracks");
+
+    let (viewer, tool_win, view) = open_selection_with_view(&boot, &ids, cx);
+    cx.simulate_window_resize(tool_win, size(px(540.), px(300.)));
+    let first_tile = format!("{viewer}-tile-{}", ids[0]);
+    wait_visible(tool_win, &first_tile, cx);
+
+    let gallery_id = format!("{viewer}-gallery");
+    let scrolled_offset = cx
+        .update_window(tool_win, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.find(gallery_id.clone()).visible(),
+                "gallery uniform_list must be mounted and observable"
+            );
+            assert_eq!(view.read(cx).gallery_scroll_offset().y, px(0.));
+
+            // Scroll down several steps so later rows come into view.
+            for _ in 0..6 {
+                window.scroll(
+                    gallery_id.clone(),
+                    ScrollDelta::Pixels(point(px(0.), px(-60.))),
+                    cx,
+                );
+                window.render_frame(cx);
+            }
+            let offset = view.read(cx).gallery_scroll_offset().y;
+            assert!(
+                offset < px(-100.),
+                "cover gallery must scroll vertically, got offset {offset:?}"
+            );
+
+            // Pick a visible tile from the scrolled vertical strip, select it, then press Escape.
+            let mid_id = ids[3];
+            let mid_tile = format!("{viewer}-tile-{mid_id}");
+            assert!(
+                window.find(mid_tile.clone()).visible(),
+                "scrolled vertical gallery strip must reveal tile {mid_tile}"
+            );
+            window.click(mid_tile.clone(), cx);
+            window.render_frame(cx);
+            assert!(window.find(format!("{viewer}-image")).visible());
+            assert!(window.find(mid_tile.clone()).visible());
+
+            window.press("escape", cx);
+            window.render_frame(cx);
+            assert!(window.find(format!("{viewer}-image")).visible());
+            assert!(
+                window.find(mid_tile).visible(),
+                "pressing Escape in split layout keeps the scrolled vertical gallery strip intact"
+            );
+            let restored = view.read(cx).gallery_scroll_offset().y;
+            assert!(
+                (restored - offset).abs() < px(1.),
+                "gallery scroll offset must survive expand -> Escape: before={offset:?}, after={restored:?}"
+            );
+            offset
+        })
+        .expect("gallery tool window");
+    assert!(scrolled_offset < px(-100.));
+}
+
+#[gpui_kit::test]
+fn single_cover_pixel_scroll_zooms_smoothly_anchors_cursor_supports_pinch_and_yields_at_bounds(
+    cx: &mut TestAppContext,
+) {
+    let boot = boot(cx);
+    let large_id = cx
+        .update_window(boot.window, |_, window, cx| {
+            let source = sized_image_source(1000, 1000);
+            let ImageSource::Custom(load) = source(&"large-cover".into()) else {
+                unreachable!("sized test image source");
+            };
+            let image = load(window, cx)
+                .expect("sized image")
+                .expect("render image");
+            boot.state.update(cx, |state, cx| {
+                let mut track = sample_track(7, "LargeSquare");
+                track.has_cover = true;
+                track.cover_hash = Some("large-square-hash".to_owned());
+                let id = seed_one_track(state, cx, track);
+                state.seed_cover_image(id, Some("large-square-hash"), image, cx);
+                id
+            })
+        })
+        .expect("seed large cover");
+    let (viewer, tool_win, view) = open_selection_with_view(&boot, &[large_id], cx);
+    let image_id = format!("{viewer}-image");
+    wait_visible(tool_win, &image_id, cx);
+
+    cx.update_window(tool_win, |_, window, cx| {
+        window.render_frame(cx);
+        let stage_bounds = window.find(viewer.clone()).bounds();
+        let off_center = point(
+            stage_bounds.origin.x + stage_bounds.size.width * 0.25,
+            stage_bounds.origin.y + stage_bounds.size.height * 0.25,
+        );
+
+        // 1. 20 tiny macOS trackpad pixel deltas (0.5px each = 10px total) zoom smoothly (~1.022x),
+        //    never exploding to 800% (1.12^20), and stay centered while image fits inside viewport.
+        for _ in 0..20 {
+            window.dispatch_event(
+                PlatformInput::Scroll(ScrollEvent {
+                    position: off_center,
+                    delta: ScrollDelta::Pixels(point(px(0.), px(0.5))),
+                    modifiers: Modifiers::default(),
+                    ..Default::default()
+                }),
+                cx,
+            );
+        }
+        window.render_frame(cx);
+        let smooth = view.read(cx).zoom();
+        let expected = rv_ui_kit::image_zoom::precise_pixel_zoom_factor(0.5, false).powi(20);
+        assert!(
+            (smooth - expected).abs() < 0.002,
+            "20x0.5px trackpad scroll must zoom smoothly (~{expected:.4}), got {smooth:.4}"
+        );
+        assert_eq!(
+            view.read(cx).pan(),
+            (0.0, 0.0),
+            "image still fits inside stage at {smooth:.3}x, so pan stays centered without dead voids"
+        );
+
+        // 2. Horizontal-dominant trackpad swipe must NOT trigger accidental zoom.
+        window.dispatch_event(
+            PlatformInput::Scroll(ScrollEvent {
+                position: off_center,
+                delta: ScrollDelta::Pixels(point(px(16.), px(1.5))),
+                modifiers: Modifiers::default(),
+                ..Default::default()
+            }),
+            cx,
+        );
+        assert!((view.read(cx).zoom() - smooth).abs() < 0.0001);
+
+        // 3. Trackpad PinchEvent past viewport size zooms and anchors toward off-center cursor
+        //    without exposing dead voids.
+        for _ in 0..4 {
+            window.dispatch_event(
+                PlatformInput::Pinch(PinchEvent {
+                    position: off_center,
+                    delta: 0.25,
+                    ..Default::default()
+                }),
+                cx,
+            );
+        }
+        window.render_frame(cx);
+        assert!(
+            view.read(cx).zoom() > 2.2,
+            "PinchEvent must zoom CoverViewerView past viewport bounds, got {}",
+            view.read(cx).zoom()
+        );
+        let pan = view.read(cx).pan();
+        assert!(
+            pan.0 > 1.0 && pan.1 > 1.0,
+            "off-center cursor-anchored pinch past viewport bounds must pan toward top-left cursor, got {pan:?}"
+        );
+
+        // 4. Keyboard shortcuts ('0', '+', '-') work when focused.
+        window.click(image_id.clone(), cx);
+        window.render_frame(cx);
+        window.press("0", cx);
+        window.render_frame(cx);
+        assert!((view.read(cx).zoom() - 1.0).abs() < 0.001);
+        window.press("=", cx);
+        window.render_frame(cx);
+        assert!((view.read(cx).zoom() - 1.25).abs() < 0.001);
+        window.press("-", cx);
+        window.render_frame(cx);
+        assert!((view.read(cx).zoom() - 1.0).abs() < 0.001);
+
+        // 5. Extreme drag pan is clamped so the artwork remains grabbable inside the viewport.
+        let center = window.find(image_id.clone()).bounds().center();
+        window.drag(center, center + point(px(5000.), px(5000.)), cx);
+        window.render_frame(cx);
+        let dragged_bounds = window.find(image_id).bounds();
+        assert!(
+            dragged_bounds.left() < stage_bounds.right() - px(20.),
+            "clamped drag must keep cover inside viewport: dragged={dragged_bounds:?}, stage={stage_bounds:?}"
+        );
+        assert!(
+            dragged_bounds.top() < stage_bounds.bottom() - px(20.),
+            "clamped drag must keep cover inside viewport vertically: dragged={dragged_bounds:?}, stage={stage_bounds:?}"
+        );
+    })
+    .expect("single cover tool window");
+}
+
+#[gpui_kit::test]
+fn live_cover_debounces_wheel_persist_yields_at_bounds_and_ignores_settled_covers_changed(
+    cx: &mut TestAppContext,
+) {
+    use rv_plugin_api::HostEvent;
+    use rv_ui::test_support::emit_host_event;
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    let boot = boot(cx);
+    let [wide, _, _] = seed(&boot, cx);
+    open_follow(&boot, cx);
+    let live_tab = cx.read(|cx| {
+        boot.state
+            .read(cx)
+            .workspace()
+            .find_tab_by_run_id(LIVE_ENTRY, "live")
+            .expect("live cover tab")
+            .id
+            .clone()
+    });
+    let viewer = format!("cover-viewer-{live_tab}");
+    let image_id = format!("{viewer}-image");
+    play(&boot, wide, cx);
+    let (pane_win, view) = open_pane::<CoverViewerView>(cx, &boot.state, &live_tab);
+    wait_visible(pane_win, &image_id, cx);
+
+    let notifies = Rc::new(Cell::new(0usize));
+    let tab_state_events = Rc::new(Cell::new(0usize));
+    let (_sub, _bus_sub) = cx.update(|cx| {
+        let counter = Rc::clone(&notifies);
+        let sub = cx.observe(&view, move |_, _| counter.set(counter.get() + 1));
+        let bus = rv_ui::test_support::plugin_host(boot.state.read(cx), None)
+            .services()
+            .events(cx);
+        let tab_counter = Rc::clone(&tab_state_events);
+        let target_tab = live_tab.clone();
+        let bus_sub = cx.subscribe(&bus, move |_, event, _| {
+            if matches!(event, HostEvent::TabStateChanged { tab_id } if tab_id.as_ref() == target_tab.as_str())
+            {
+                tab_counter.set(tab_counter.get() + 1);
+            }
+        });
+        (sub, bus_sub)
+    });
+
+    // 1. Settled single artwork ignores unrelated `CoversChanged` bursts.
+    cx.update_window(pane_win, |_, window, cx| {
+        window.render_frame(cx);
+        notifies.set(0);
+        for _ in 0..8 {
+            emit_host_event(&boot.state, HostEvent::CoversChanged, cx);
+        }
+        window.draw(cx).clear(cx);
+    })
+    .expect("live cover pane");
+    assert_eq!(
+        notifies.get(),
+        0,
+        "settled CoverViewerView must not re-notify on unrelated CoversChanged bursts"
+    );
+
+    // 2. Continuous trackpad wheel scroll debounces workspace tab-state writes (0 immediate emits),
+    //    then flushes once after the debounce window with the settled zoom value.
+    tab_state_events.set(0);
+    cx.update_window(pane_win, |_, window, cx| {
+        let center = window.find(viewer.clone()).bounds().center();
+        for _ in 0..10 {
+            window.dispatch_event(
+                PlatformInput::Scroll(ScrollEvent {
+                    position: center,
+                    delta: ScrollDelta::Pixels(point(px(0.), px(4.))),
+                    modifiers: Modifiers::default(),
+                    ..Default::default()
+                }),
+                cx,
+            );
+        }
+        window.draw(cx).clear(cx);
+    })
+    .expect("live cover smooth wheel");
+    let zoomed = view.read_with(cx, |v, _| v.zoom());
+    assert!(
+        zoomed > 1.08 && zoomed < 1.12,
+        "40px smooth wheel must zoom gently (~1.09x), got {zoomed}"
+    );
+    assert_eq!(
+        tab_state_events.get(),
+        0,
+        "continuous wheel scroll must debounce TabStateChanged/workspace writes rather than storm every tick"
+    );
+    cx.executor().advance_clock(Duration::from_millis(300));
+    cx.run_until_parked();
+    assert_eq!(
+        tab_state_events.get(),
+        1,
+        "debounced wheel zoom must flush exactly one TabStateChanged after settling"
+    );
+    let persisted_zoom = cx.read(|cx| {
+        boot.state
+            .read(cx)
+            .workspace()
+            .tabs
+            .get(&live_tab)
+            .and_then(|tab| tab.state.get("zoom"))
+            .and_then(|v| v.as_f64())
+            .expect("persisted zoom in workspace tab state") as f32
+    });
+    assert!(
+        (persisted_zoom - zoomed).abs() < 0.001,
+        "debounced flush must persist settled zoom {zoomed}, got {persisted_zoom}"
+    );
+
+    // 3. Scrolling further out once clamped at MIN_ZOOM produces zero notifications or state writes.
+    cx.update_window(pane_win, |_, window, cx| {
+        let center = window.find(viewer.clone()).bounds().center();
+        for _ in 0..30 {
+            window.dispatch_event(
+                PlatformInput::Scroll(ScrollEvent {
+                    position: center,
+                    delta: ScrollDelta::Lines(point(0., -3.)),
+                    modifiers: Modifiers::default(),
+                    ..Default::default()
+                }),
+                cx,
+            );
+        }
+        window.draw(cx).clear(cx);
+    })
+    .expect("zoom out to MIN_ZOOM");
+    cx.executor().advance_clock(Duration::from_millis(300));
+    cx.run_until_parked();
+    assert!((view.read_with(cx, |v, _| v.zoom()) - rv_ui_kit::image_zoom::MIN_ZOOM).abs() < 0.001);
+
+    notifies.set(0);
+    tab_state_events.set(0);
+    cx.update_window(pane_win, |_, window, cx| {
+        let center = window.find(viewer.clone()).bounds().center();
+        for _ in 0..5 {
+            window.dispatch_event(
+                PlatformInput::Scroll(ScrollEvent {
+                    position: center,
+                    delta: ScrollDelta::Lines(point(0., -2.)),
+                    modifiers: Modifiers::default(),
+                    ..Default::default()
+                }),
+                cx,
+            );
+        }
+        window.draw(cx).clear(cx);
+    })
+    .expect("scroll past MIN_ZOOM");
+    cx.executor().advance_clock(Duration::from_millis(300));
+    cx.run_until_parked();
+    assert_eq!(
+        notifies.get(),
+        0,
+        "clamped scroll past MIN_ZOOM must yield without notifying"
+    );
+    assert_eq!(
+        tab_state_events.get(),
+        0,
+        "clamped scroll past MIN_ZOOM must not emit TabStateChanged or workspace writes"
+    );
 }

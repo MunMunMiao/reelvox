@@ -90,10 +90,17 @@ pub struct ReelvoxAssets;
 
 impl AssetSource for ReelvoxAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
-        if let Some((_, bytes)) = EMBEDDED.iter().find(|(name, _)| *name == path) {
+        let canonical = match path {
+            "icons/stop.svg" => "icons/square.svg",
+            "icons/sliders.svg" => "icons/sliders-horizontal.svg",
+            "icons/more-horizontal.svg" => "icons/ellipsis.svg",
+            "icons/more-vertical.svg" => "icons/ellipsis-vertical.svg",
+            other => other,
+        };
+        if let Some((_, bytes)) = EMBEDDED.iter().find(|(name, _)| *name == canonical) {
             return Ok(Some(Cow::Borrowed(bytes)));
         }
-        gpui_kit::assets::AllAssets.load(path)
+        gpui_kit::assets::AllAssets.load(canonical)
     }
 
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {

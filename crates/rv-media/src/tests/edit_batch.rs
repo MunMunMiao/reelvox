@@ -2505,3 +2505,551 @@ async fn worker_edit_errors_preserve_the_code_and_clean_staged_undo() {
         );
     }
 }
+
+fn inject_flac_block5_cuesheet_for_edit(
+    path: &std::path::Path,
+    tracks: &[(u8, u64, Option<&str>)],
+    lead_out: u64,
+) {
+    let mut data = fs::read(path).expect("read flac");
+    assert_eq!(&data[..4], b"fLaC");
+    let mut pos = 4_usize;
+    let mut last_hdr;
+    loop {
+        let hdr = data[pos];
+        let is_last = (hdr & 0x80) != 0;
+        let len = ((usize::from(data[pos + 1])) << 16)
+            | ((usize::from(data[pos + 2])) << 8)
+            | usize::from(data[pos + 3]);
+        last_hdr = pos;
+        pos += 4 + len;
+        if is_last {
+            break;
+        }
+    }
+    data[last_hdr] &= 0x7f;
+
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&[0_u8; 128]);
+    payload.extend_from_slice(&88_200_u64.to_be_bytes());
+    payload.push(0x80);
+    payload.extend_from_slice(&[0_u8; 258]);
+    payload.push(u8::try_from(tracks.len() + 1).expect("track count"));
+    for &(track_no, sample_offset, isrc) in tracks {
+        payload.extend_from_slice(&sample_offset.to_be_bytes());
+        payload.push(track_no);
+        let mut isrc_buf = [0_u8; 12];
+        if let Some(code) = isrc {
+            let bytes = code.as_bytes();
+            let n = bytes.len().min(12);
+            isrc_buf[..n].copy_from_slice(&bytes[..n]);
+        }
+        payload.extend_from_slice(&isrc_buf);
+        payload.push(0);
+        payload.extend_from_slice(&[0_u8; 13]);
+        payload.push(1);
+        payload.extend_from_slice(&0_u64.to_be_bytes());
+        payload.push(1);
+        payload.extend_from_slice(&[0_u8; 3]);
+    }
+    payload.extend_from_slice(&lead_out.to_be_bytes());
+    payload.push(170);
+    payload.extend_from_slice(&[0_u8; 12]);
+    payload.push(0);
+    payload.extend_from_slice(&[0_u8; 13]);
+    payload.push(0);
+
+    let len_bytes = payload.len();
+    let block_hdr = [
+        0x80 | 5,
+        ((len_bytes >> 16) & 0xff) as u8,
+        ((len_bytes >> 8) & 0xff) as u8,
+        (len_bytes & 0xff) as u8,
+    ];
+    let mut out = Vec::with_capacity(data.len() + 4 + payload.len());
+    out.extend_from_slice(&data[..pos]);
+    out.extend_from_slice(&block_hdr);
+    out.extend_from_slice(&payload);
+    out.extend_from_slice(&data[pos..]);
+    fs::write(path, out).expect("write flac with block 5");
+}
+
+fn decoded_flac_pcm_blake3(path: &std::path::Path) -> (Vec<u8>, String) {
+    let raw = fs::read(path).expect("read flac");
+    assert_eq!(&raw[..4], b"fLaC");
+    // STREAMINFO is always the first block; bytes 18..34 within its 34-byte payload hold the PCM MD5.
+    let streaminfo_md5 = raw[8 + 18..8 + 34].to_vec();
+    let out = std::process::Command::new(super::common::ffmpeg())
+        .args([
+            "-v",
+            "error",
+            "-i",
+            path.to_str().unwrap(),
+            "-f",
+            "f32le",
+            "pipe:1",
+        ])
+        .output()
+        .expect("decode flac pcm");
+    assert!(out.status.success());
+    let pcm_hash = rv_db::blake3(&out.stdout);
+    (streaminfo_md5, rv_db::to_hex(&pcm_hash))
+}
+
+#[tokio::test]
+async fn embedded_cuesheet_text_and_binary_block5_edit_and_atomic_undo() {
+    let scratch = Scratch::new();
+    let root = scratch.path("lib");
+    let data_dir = scratch.path("data");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&data_dir).unwrap();
+
+    let wav = scratch.path("seed.wav");
+    write_sine_wav(&wav, 44_100, 3_000);
+
+    // Part A: Text-CUESHEET FLAC with 3 tracks + initial PNG cover.
+    let text_flac = root.join("text_album.flac");
+    super::common::convert(&wav, &text_flac, &["-c:a", "flac"]);
+    let original_cuesheet = [
+        "REM GENRE Electronic",
+        "REM DATE 2024",
+        "PERFORMER \"Orig Album Artist\"",
+        "TITLE \"Orig Album\"",
+        "FILE \"text_album.flac\" WAVE",
+        "  TRACK 01 AUDIO",
+        "    TITLE \"First\"",
+        "    PERFORMER \"Artist One\"",
+        "    INDEX 01 00:00:00",
+        "  TRACK 02 AUDIO",
+        "    TITLE \"Second\"",
+        "    INDEX 01 00:01:00",
+        "  TRACK 03 AUDIO",
+        "    TITLE \"Third\"",
+        "    INDEX 01 00:02:00",
+        "",
+    ]
+    .join("\n");
+    let png = png_bytes();
+    let jpeg = jpeg_bytes();
+    write_audio_metadata(
+        &text_flac,
+        &TaglibWriteOptions {
+            properties: Some(BTreeMap::from([(
+                "CUESHEET".into(),
+                vec![original_cuesheet.clone()],
+            )])),
+            pictures: Some(vec![TaglibPictureInput {
+                data: png.clone(),
+                mime_type: Some("image/png".into()),
+                description: Some(String::new()),
+                picture_type: Some("Front Cover".into()),
+            }]),
+            id3v2_version: None,
+        },
+    )
+    .unwrap();
+    let pcm_before_a = decoded_flac_pcm_blake3(&text_flac);
+
+    // Part B: Binary-Block-5-only FLAC (2 tracks, NO Vorbis Comment CUESHEET tag).
+    let bin_flac = root.join("block5_only.flac");
+    super::common::convert(&wav, &bin_flac, &["-c:a", "flac"]);
+    inject_flac_block5_cuesheet_for_edit(&bin_flac, &[(1, 0, None), (2, 44_100, None)], 132_300);
+    let pcm_before_b = decoded_flac_pcm_blake3(&bin_flac);
+
+    // Also add an external `.cue` file in a subfolder to verify cover-edit gating differs cleanly.
+    let ext_dir = root.join("external");
+    fs::create_dir_all(&ext_dir).unwrap();
+    super::common::convert(&wav, &ext_dir.join("disc.flac"), &["-c:a", "flac"]);
+    fs::write(
+        ext_dir.join("disc.cue"),
+        "TITLE \"Ext\"\nFILE \"disc.flac\" WAVE\n  TRACK 01 AUDIO\n    TITLE \"Ext One\"\n    INDEX 01 00:00:00\n",
+    )
+    .unwrap();
+
+    let db = open_db();
+    let repo = LibraryRepository::new(db.clone());
+    let report = scan_library_root(&db, &root, &ScanOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(report.failed, 0);
+
+    let text_flac_str =
+        crate::support::path_to_string(&crate::support::canonicalize(&text_flac).unwrap());
+    let bin_flac_str =
+        crate::support::path_to_string(&crate::support::canonicalize(&bin_flac).unwrap());
+    let all_ids = repo.query_track_ids(&Default::default()).unwrap();
+    let all_tracks = repo.get_tracks(&all_ids).unwrap();
+    let mut text_tracks: Vec<_> = all_tracks
+        .iter()
+        .filter(|d| d.row.path == text_flac_str)
+        .collect();
+    text_tracks.sort_by_key(|d| d.row.cue_track_no);
+    let mut bin_tracks: Vec<_> = all_tracks
+        .iter()
+        .filter(|d| d.row.path == bin_flac_str)
+        .collect();
+    bin_tracks.sort_by_key(|d| d.row.cue_track_no);
+    let ext_track = all_tracks
+        .iter()
+        .find(|d| {
+            d.row
+                .cue_path
+                .as_deref()
+                .is_some_and(|p| p.ends_with(".cue"))
+        })
+        .unwrap();
+    assert_eq!(text_tracks.len(), 3);
+    assert_eq!(bin_tracks.len(), 2);
+    assert_eq!(bin_tracks[0].row.title.as_deref(), Some("Track 01"));
+    assert_eq!(bin_tracks[1].row.title.as_deref(), Some("Track 02"));
+
+    // Verify batch_rules::preview_batch_edit allows cover edits on embedded-CUE rows,
+    // while keeping external `.cue` cover-read-only (`CueCoverUnsupported`).
+    let default_wl = db.default_worklist_id();
+    repo.add_tracks_to_worklist(default_wl, &all_ids).unwrap();
+    let preview = preview_batch_edit(
+        &db,
+        &BatchEditRequest {
+            worklist_id: default_wl,
+            track_ids: vec![text_tracks[0].row.id, ext_track.row.id],
+            fields: BTreeMap::new(),
+            rules: Vec::new(),
+            cover: Some(CoverEdit::SetBase64 { base64: b64(&jpeg) }),
+            summary: None,
+        },
+    )
+    .await
+    .unwrap();
+    let emb_preview = preview
+        .items
+        .iter()
+        .find(|i| i.track_id == text_tracks[0].row.id)
+        .unwrap();
+    let ext_preview = preview
+        .items
+        .iter()
+        .find(|i| i.track_id == ext_track.row.id)
+        .unwrap();
+    assert!(emb_preview.cover_changed);
+    assert!(!ext_preview.cover_changed);
+    assert!(
+        preview
+            .warnings
+            .iter()
+            .any(|w| w.track_id == ext_track.row.id
+                && w.kind == BatchEditWarningKind::CueCoverUnsupported)
+    );
+    assert!(
+        !preview
+            .warnings
+            .iter()
+            .any(|w| w.track_id == text_tracks[0].row.id
+                && w.kind == BatchEditWarningKind::CueCoverUnsupported)
+    );
+
+    // Batch-edit Track 1 & Track 3 of text-CUESHEET FLAC + replace parent cover with JPEG.
+    let applied_a = apply_track_edits(
+        &db,
+        &ApplyEditsRequest {
+            taglib: None,
+            source: EditSource::UiBatch,
+            summary: "Update embedded CUE tracks and cover".into(),
+            data_dir: data_dir.clone(),
+            edits: vec![
+                plan(
+                    text_tracks[0].row.id,
+                    BTreeMap::from([
+                        ("TITLE".into(), field_set(&["First (Edited)"])),
+                        ("ARTIST".into(), field_set(&["Updated Artist One"])),
+                    ]),
+                    Some(CoverEdit::SetBase64 { base64: b64(&jpeg) }),
+                ),
+                plan(
+                    text_tracks[2].row.id,
+                    BTreeMap::from([("TITLE".into(), field_set(&["Third (Edited)"]))]),
+                    Some(CoverEdit::SetBase64 { base64: b64(&jpeg) }),
+                ),
+            ],
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        applied_a.updated_track_ids,
+        vec![text_tracks[0].row.id, text_tracks[2].row.id]
+    );
+    assert_eq!(decoded_flac_pcm_blake3(&text_flac), pcm_before_a);
+    let after_meta_a = read_audio_metadata(&text_flac).unwrap();
+    assert_eq!(after_meta_a.pictures.len(), 1);
+    assert_eq!(after_meta_a.pictures[0].data, jpeg);
+
+    let refreshed_a = repo
+        .get_tracks(&text_tracks.iter().map(|t| t.row.id).collect::<Vec<_>>())
+        .unwrap();
+    assert_eq!(refreshed_a[0].row.title.as_deref(), Some("First (Edited)"));
+    assert_eq!(
+        refreshed_a[0].row.artist.as_deref(),
+        Some("Updated Artist One")
+    );
+    assert_eq!(refreshed_a[1].row.title.as_deref(), Some("Second"));
+    assert_eq!(refreshed_a[2].row.title.as_deref(), Some("Third (Edited)"));
+    let jpeg_hash = rv_db::cover_hash(&jpeg);
+    assert!(
+        refreshed_a
+            .iter()
+            .all(|d| d.row.cover_hash.as_deref() == Some(jpeg_hash.as_str()))
+    );
+
+    // Undo text-CUESHEET + cover batch edit atomically.
+    undo_edit_batch(&db, applied_a.batch_id).await.unwrap();
+    assert_eq!(decoded_flac_pcm_blake3(&text_flac), pcm_before_a);
+    let undone_meta_a = read_audio_metadata(&text_flac).unwrap();
+    assert_eq!(undone_meta_a.pictures.len(), 1);
+    assert_eq!(undone_meta_a.pictures[0].data, png);
+    assert_eq!(
+        undone_meta_a.properties["CUESHEET"],
+        vec![original_cuesheet]
+    );
+    let undone_rows_a = repo
+        .get_tracks(&text_tracks.iter().map(|t| t.row.id).collect::<Vec<_>>())
+        .unwrap();
+    assert_eq!(undone_rows_a[0].row.title.as_deref(), Some("First"));
+    assert_eq!(undone_rows_a[0].row.artist.as_deref(), Some("Artist One"));
+    assert_eq!(undone_rows_a[1].row.title.as_deref(), Some("Second"));
+    assert_eq!(undone_rows_a[2].row.title.as_deref(), Some("Third"));
+    assert_eq!(
+        repo.list_embedded_cue_track_keys(&text_flac_str)
+            .unwrap()
+            .len(),
+        3
+    );
+
+    // Part B: Edit Track 02 on the binary-Block-5-only FLAC to "Moonlight" and undo.
+    let applied_b = apply_track_edits(
+        &db,
+        &ApplyEditsRequest {
+            taglib: None,
+            source: EditSource::UiSingle,
+            summary: "Rename Block 5 track 2".into(),
+            data_dir: data_dir.clone(),
+            edits: vec![plan(
+                bin_tracks[1].row.id,
+                BTreeMap::from([("TITLE".into(), field_set(&["Moonlight"]))]),
+                None,
+            )],
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(decoded_flac_pcm_blake3(&bin_flac), pcm_before_b);
+    let after_meta_b = read_audio_metadata(&bin_flac).unwrap();
+    assert!(
+        after_meta_b
+            .properties
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("CUESHEET")),
+        "synthesized CUESHEET tag must be written"
+    );
+    let refreshed_b = repo
+        .get_tracks(&[bin_tracks[0].row.id, bin_tracks[1].row.id])
+        .unwrap();
+    assert_eq!(refreshed_b[0].row.title.as_deref(), Some("Track 01"));
+    assert_eq!(refreshed_b[1].row.title.as_deref(), Some("Moonlight"));
+
+    undo_edit_batch(&db, applied_b.batch_id).await.unwrap();
+    assert_eq!(decoded_flac_pcm_blake3(&bin_flac), pcm_before_b);
+    let undone_meta_b = read_audio_metadata(&bin_flac).unwrap();
+    assert!(
+        !undone_meta_b
+            .properties
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("CUESHEET")),
+        "undo of Block-5-only edit must clear synthesized text CUESHEET tag"
+    );
+    assert!(
+        crate::cue::read_flac_binary_cuesheet(&bin_flac)
+            .unwrap()
+            .is_some(),
+        "binary Block 5 must remain intact"
+    );
+    let undone_rows_b = repo
+        .get_tracks(&[bin_tracks[0].row.id, bin_tracks[1].row.id])
+        .unwrap();
+    assert_eq!(undone_rows_b[0].row.title.as_deref(), Some("Track 01"));
+    assert_eq!(undone_rows_b[1].row.title.as_deref(), Some("Track 02"));
+    assert_eq!(
+        repo.list_embedded_cue_track_keys(&bin_flac_str).unwrap(),
+        vec![
+            format!("cue:{bin_flac_str}#1"),
+            format!("cue:{bin_flac_str}#2")
+        ]
+    );
+}
+
+#[tokio::test]
+async fn embedded_cuesheet_utf8_cjk_single_multi_cover_edit_and_undo() {
+    let scratch = Scratch::new();
+    let root = scratch.path("cjk-lib");
+    let data_dir = scratch.path("data");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&data_dir).unwrap();
+
+    let wav = scratch.path("seed.wav");
+    write_sine_wav(&wav, 44_100, 3_000);
+    let flac = root.join("東京コンサート.flac");
+    super::common::convert(&wav, &flac, &["-c:a", "flac"]);
+
+    let original_cuesheet = [
+        "REM GENRE 古典・電子",
+        "REM DATE 2025",
+        "PERFORMER \"坂本龍一\"",
+        "TITLE \"東京コンサート\"",
+        "FILE \"東京コンサート.flac\" WAVE",
+        "  TRACK 01 AUDIO",
+        "    TITLE \"夜曲·第一楽章\"",
+        "    PERFORMER \"坂本龍一\"",
+        "    INDEX 01 00:00:00",
+        "  TRACK 02 AUDIO",
+        "    TITLE \"日本語・한국어\"",
+        "    INDEX 01 00:01:00",
+        "  TRACK 03 AUDIO",
+        "    TITLE \"第三楽章 (Finale)\"",
+        "    INDEX 01 00:02:00",
+        "",
+    ]
+    .join("\n");
+    let png = png_bytes();
+    let jpeg = jpeg_bytes();
+    write_audio_metadata(
+        &flac,
+        &TaglibWriteOptions {
+            properties: Some(BTreeMap::from([(
+                "CUESHEET".into(),
+                vec![original_cuesheet.clone()],
+            )])),
+            pictures: Some(vec![TaglibPictureInput {
+                data: png.clone(),
+                mime_type: Some("image/png".into()),
+                description: Some(String::new()),
+                picture_type: Some("Front Cover".into()),
+            }]),
+            id3v2_version: None,
+        },
+    )
+    .unwrap();
+    let pcm_before = decoded_flac_pcm_blake3(&flac);
+
+    let db = open_db();
+    let repo = LibraryRepository::new(db.clone());
+    let report = scan_library_root(&db, &root, &ScanOptions::default())
+        .await
+        .unwrap();
+    assert_eq!((report.added, report.failed), (3, 0));
+
+    let flac_str = crate::support::path_to_string(&crate::support::canonicalize(&flac).unwrap());
+    let all_ids = repo.query_track_ids(&Default::default()).unwrap();
+    let mut tracks = repo.get_tracks(&all_ids).unwrap();
+    tracks.sort_by_key(|d| d.row.cue_track_no);
+    assert_eq!(tracks.len(), 3);
+    assert_eq!(tracks[0].row.title.as_deref(), Some("夜曲·第一楽章"));
+    assert_eq!(tracks[1].row.title.as_deref(), Some("日本語・한국어"));
+    assert_eq!(tracks[2].row.title.as_deref(), Some("第三楽章 (Finale)"));
+
+    // 1. Single-subtrack UTF-8/CJK edit + undo.
+    let single = apply_track_edits(
+        &db,
+        &ApplyEditsRequest {
+            taglib: None,
+            source: EditSource::UiSingle,
+            summary: String::new(),
+            data_dir: data_dir.clone(),
+            edits: vec![plan(
+                tracks[1].row.id,
+                BTreeMap::from([
+                    ("TITLE".into(), field_set(&["第二楽章 — 改訂版"])),
+                    ("ARTIST".into(), field_set(&["ゲスト奏者"])),
+                ]),
+                None,
+            )],
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(decoded_flac_pcm_blake3(&flac), pcm_before);
+    let after_single = repo.get_tracks(&[tracks[1].row.id]).unwrap();
+    assert_eq!(
+        after_single[0].row.title.as_deref(),
+        Some("第二楽章 — 改訂版")
+    );
+    assert_eq!(after_single[0].row.artist.as_deref(), Some("ゲスト奏者"));
+
+    undo_edit_batch(&db, single.batch_id).await.unwrap();
+    assert_eq!(decoded_flac_pcm_blake3(&flac), pcm_before);
+    let after_single_undo = repo.get_tracks(&[tracks[1].row.id]).unwrap();
+    assert_eq!(
+        after_single_undo[0].row.title.as_deref(),
+        Some("日本語・한국어")
+    );
+    assert_eq!(after_single_undo[0].row.artist.as_deref(), Some("坂本龍一"));
+
+    // 2. Multi-subtrack CJK + parent cover batch edit + atomic undo.
+    let multi = apply_track_edits(
+        &db,
+        &ApplyEditsRequest {
+            taglib: None,
+            source: EditSource::UiBatch,
+            summary: "CJK batch update with cover".into(),
+            data_dir: data_dir.clone(),
+            edits: vec![
+                plan(
+                    tracks[0].row.id,
+                    BTreeMap::from([("TITLE".into(), field_set(&["序曲·改 (Overture)"]))]),
+                    Some(CoverEdit::SetBase64 { base64: b64(&jpeg) }),
+                ),
+                plan(
+                    tracks[2].row.id,
+                    BTreeMap::from([("TITLE".into(), field_set(&["終曲·星降る夜"]))]),
+                    Some(CoverEdit::SetBase64 { base64: b64(&jpeg) }),
+                ),
+            ],
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(decoded_flac_pcm_blake3(&flac), pcm_before);
+    let jpeg_hash = rv_db::cover_hash(&jpeg);
+    let refreshed = repo
+        .get_tracks(&[tracks[0].row.id, tracks[1].row.id, tracks[2].row.id])
+        .unwrap();
+    assert_eq!(
+        refreshed[0].row.title.as_deref(),
+        Some("序曲·改 (Overture)")
+    );
+    assert_eq!(refreshed[1].row.title.as_deref(), Some("日本語・한국어"));
+    assert_eq!(refreshed[2].row.title.as_deref(), Some("終曲·星降る夜"));
+    assert!(
+        refreshed
+            .iter()
+            .all(|d| d.row.cover_hash.as_deref() == Some(jpeg_hash.as_str()))
+    );
+
+    undo_edit_batch(&db, multi.batch_id).await.unwrap();
+    assert_eq!(decoded_flac_pcm_blake3(&flac), pcm_before);
+    let undone_meta = read_audio_metadata(&flac).unwrap();
+    assert_eq!(undone_meta.pictures.len(), 1);
+    assert_eq!(undone_meta.pictures[0].data, png);
+    assert_eq!(undone_meta.properties["CUESHEET"], vec![original_cuesheet]);
+    let undone_rows = repo
+        .get_tracks(&[tracks[0].row.id, tracks[1].row.id, tracks[2].row.id])
+        .unwrap();
+    assert_eq!(undone_rows[0].row.title.as_deref(), Some("夜曲·第一楽章"));
+    assert_eq!(undone_rows[1].row.title.as_deref(), Some("日本語・한국어"));
+    assert_eq!(
+        undone_rows[2].row.title.as_deref(),
+        Some("第三楽章 (Finale)")
+    );
+    assert_eq!(
+        repo.list_embedded_cue_track_keys(&flac_str).unwrap().len(),
+        3
+    );
+}

@@ -56,7 +56,7 @@ where the source records them.
 
 - **Date recorded:** 2026-11-30.
 - **Decision:** Use `gpui-component` / `gpui-base` controls. Domain-specific
-  Layer-2 wrappers live exclusively in `crates/rv-ui-kit/src/components/`.
+  Layer-2 wrappers live exclusively in `crates/rv-components/src/` (built on `gpui-base` and `crates/rv-ui-kit/src/cdk/`).
 - **Why:** The component contract preserves shared accessibility, focus, RTL,
   theme contrast, and testing behavior. Rule 5 bans legacy generic controls and
   limits documented domain exceptions to zero growth.
@@ -706,6 +706,34 @@ Later entries keep their numbers so existing links stay valid.
 - **Revisit only if:** the product needs third-party plugins.
 - **Evidence:** `crates/plugins/`, `crates/rv-plugin-api/`, `crates/rv-ui/src/plugins/`,
   `docs/superpowers/specs/2026-12-03-builtin-plugins-design.md`.
+
+## 34. Reelvox UI v2: Pure `GPUI + gpui-base + rv-ui-kit + rv-components` (zero `gpui-component`), 100% SQLite Configuration & `AppCapabilities` Pruning
+
+- **Date recorded:** 2026-12-14.
+- **Decision:**
+  1. **`gpui-component` is permanently removed & 4-layer UI split (`gpui-base -> rv-ui-kit -> rv-components -> app/plugins`)**: `gpui-kit` is compiled with `default-features = false` and without `"component"` (`xtask` Rules 1 & 5 ban `gpui-component`, `gpui_component`, and `gpui_kit::component` across every manifest and UI source file). `crates/rv-ui-kit` (Tier 4) owns headless CDK primitives (`rv_ui_kit::cdk`), tokens, `MonoTheme`, elevation, motion, and vector icons; `crates/rv-components` (Tier 5) owns all archival matte styled controls, cascading menus (`MonoMenu` / `MonoSubmenu` / `MonoPopupMenu`), `NavTabs`, `UnderlineTabs`, `MonoAppMenuBar`, `MonoCommand`, `MarkdownText`, `MonoSpinner`, `ShimmerText`, `ChatComposerBar`, and component primitives built on `GPUI + gpui-kit::base + rv_ui_kit::cdk`. Business UI crates (`rv-plugin-api`, `crates/plugins/*`, `rv-ui`) must compose via `rv-components` and may not directly import `rv_ui_kit::cdk::{overlay, dialog, menu, portal}` or call `deferred(` (sole owner: `crates/rv-ui-kit/src/cdk/portal.rs`).
+  2. **Zero-gloss archival matte palettes**: `rv-core::tokens` defines 4 WCAG-AA-verified archival matte themes (`ArchivalStone`, `SilverGelatin`, `WalnutBrass`, `PrussianTitanium`) with zero top gloss (`inset_rim_px = 0.0`, `ring_rim = 0.0`) and a crisp `1.5px` zero-blur `Focus-Visible` ring.
+  3. **Cascading `•••` overflow menus replace `BlockSettingsPopover`**: `BlockSettingsPopover` is deleted and banned in `xtask`. Every analyzer and studio block places its configuration in a top-right `•••` button backed by true multi-level hover/keyboard cascading `MonoMenu` / `MonoSubmenu`.
+  4. **100% SQLite configuration persistence (schema v7)**: Dual-mode playlists (`WorklistMode::{Custom, WatchedFolder}`), `column_presets`, `worklist_column_overrides` (`ON DELETE CASCADE`), 3-protocol AI providers (`Anthropic`, `Openai`, `Google`) + `provider_models` (`UNIQUE(provider_id, model_id)`, zero default-model concept), `skills` & `skill_resources` (`Builtin` untouchable, `User` structured CRUD, `Remote` read-only + scheduled sync), visual-only network MCP servers with `McpAuthKind::Auto`, per-server `McpProxySetting`, and 3-state `McpToolPolicy` (`AlwaysAllow / NeedsApproval / Disabled`), and global `NetworkProxySettings` (`Direct / System / Custom`) all persist in `library.db`.
+  5. **Decoupled single-entity multi-window views & permanent `24px` bottom bar**: Popping out a plugin (`音频 → DSP…` `dsp.window`, `cover-viewer.track`, `properties`, `forensics.inspector`) never removes or hollows out its block on the main canvas grid; multiple windows bind to one shared state entity and synchronize in real time. The main window mounts a permanent `24px` bottom status bar with the borderless unified `信号链` (left, including ordered 10-processor DSP stages) and the 3-color aggregate `● MCP` connection indicator (right).
+  6. **Cross-platform `AppCapabilities` pruning**: `AppService::app_capabilities()` probes OS window decorations (Wayland CSD vs SSD), platform/FFmpeg codecs (`aac_at` on macOS, `aac_mf` on Windows, `None` on Linux), audio hardware exclusive/DoP/volume support, and OS secret backends once and prunes unavailable controls from menus, settings, transcode encoders, and search indexes.
+- **Why:** `gpui-component` imposed fixed shadcn/Windows-like geometry, rem-padding workarounds, and single-level drill popovers that conflicted with Reelvox's archival matte aesthetic, arbitrary-depth cascading menus, and unified 4-level Settings + `UnderlineTabs` architecture.
+- **Evidence:** `Cargo.toml`, `xtask/src/rules/{dag,component}.rs`, `crates/rv-core/src/{capabilities,dsp,transcode,net}.rs`, `crates/rv-db/src/migrations.rs`, `crates/rv-ui-kit/`, `crates/rv-components/`, `crates/plugins/`, `crates/rv-ui/`.
+
+## 35. Strict 4-Layer UI Split (`gpui-base -> rv-ui-kit CDK -> rv-components -> app`) & Dialog/Menu `.occlude()` Anti-Penetration Architecture
+
+- **Date recorded:** 2026-12-15.
+- **Decision:**
+  1. **Strict 4-layer crate DAG with zero compatibility shims**:
+     - Tier 4 `crates/rv-ui-kit` owns headless Angular-CDK-style behavior & geometry primitives (`crates/rv-ui-kit/src/cdk/` — 19 modules: `a11y`, `accordion`, `bidi`, `clipboard`, `collections`, `dialog`, `drag_drop`, `layout`, `listbox`, `menu`, `observers`, `overlay`, `platform`, `portal`, `scrolling`, `stepper`, `table`, `text_field`, `tree`), archival tokens/projection (`theme`, `elevation`, `motion`, `icon`), and interaction helpers.
+     - Tier 5 `crates/rv-components` owns all archival matte styled Layer-2 components built on `gpui_kit::base` and `rv_ui_kit::cdk`.
+     - Tiers 6–8 (`rv-plugin-api`, `rv-plugin-*`, `rv-ui`) consume `rv-components` + non-bypassing `rv_ui_kit` modules. `xtask` Rule 1 enforces strict downward edges (including blocking `rv-ui-kit`/`rv-components` -> `rv-app`); Rule 5 bans retired `crates/rv-ui-kit/src/components/` and direct `rv_ui_kit::cdk::{overlay, dialog, menu, portal}` (plus `cdk::*` / bare `cdk`) imports in business UI crates. Legacy `overlay_layer.rs`, `focus_scope.rs`, and `interaction::WindowDragCapture` shims are deleted.
+  2. **Single `deferred(...)` owner**: `crates/rv-ui-kit/src/cdk/portal.rs` (`ElementPortal`) is the sole workspace location permitted to invoke `gpui_kit::deferred(...)` (`DEFERRED_EXCEPTION_CAPS` = empty).
+  3. **Dialog/Menu `.occlude()` anti-penetration & transparent-mask architecture**:
+     - `ModalDialog` (`layer == 0` `OverlayBackdropMode::DarkScrim`, `layer > 0` `OverlayBackdropMode::Transparent`, plus non-dismissible `AlertDialog` and `CdkDrawerBackdrop`) mounts full-viewport `.occlude()` + `ScrollStrategy::Block` backdrop portals so pointer clicks, hover, and scroll never leak into canvas or workspace elements behind any active dialog layer, while `CdkDialogRef::sync_open` preserves active `FocusTrap` stack ordering across parent re-renders.
+     - `AnchoredPopover`, `MonoSelect`, `MonoPopupMenu`, `MonoAppMenuBar` (`.backdrop_top_inset(top_inset)` leaving top menu bar sibling triggers interactive while occluding workspace below), and `ContextPopup` default to `PopoverBackdrop::Transparent` (full-viewport `.occlude()` + `ScrollStrategy::Block` transparent mask that dismisses and swallows outside clicks). Opt-out `.backdrop(PopoverBackdrop::None)` is reserved for non-modal inline popovers such as `chat-skill-popover`. Nested submenus mount on `cdk::menu::MenuStack` + `ElementPortal` with zero duplicate backdrop masks.
+- **Why:** Eliminated duplicated focus/overlay/drag implementations across components, made the UI layering boundary mechanically unbypassable via `xtask`, and fixed hover/scroll/click-through penetration across dialogs, stacked modals, selects, context menus, and cascading menus on both `gpui-fast` and `gpui-pre`.
+- **Evidence:** `xtask/src/rules/{dag,ui_roots,component,kit_primitives}.rs`, `crates/rv-ui-kit/src/cdk/`, `crates/rv-components/src/{lib,modal_dialog,anchored_popover,context_popup,app_menu_bar,select}.rs`, `crates/rv-components/src/menu/`, `crates/plugins/chat/src/composer.rs`, `crates/rv-ui/src/dialogs/image_viewer_window.rs`.
 
 ## AI contribution policy
 

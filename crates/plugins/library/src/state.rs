@@ -4,18 +4,17 @@ use std::sync::Arc;
 use gpui_kit::{App, Context, SharedString, Subscription, Task};
 use rv_app::{AppService, PlaybackUiSnapshot};
 use rv_core::{
-    AppSettings, ColumnId, LibraryFilters, LibraryPage, LibraryQuery, LibrarySettings, MenuAction,
-    Overview, SortDir, SortField, SortSpec, TrackClipboard, TrackRow, ViewCounts, WorklistSummary,
+    AppSettings, CORE_COLUMN_IDS, ColumnId, ColumnPreset, ColumnWidthMode, LibraryFilters,
+    LibraryPage, LibraryQuery, LibrarySettings, MenuAction, Overview, SortDir, SortField, SortSpec,
+    TrackClipboard, TrackRow, ViewCounts, WorklistColumnOverride, WorklistSummary,
+    normalize_visible_columns,
 };
-use rv_i18n::t;
 use rv_plugin_api::{HostEvent, PlayerSnapshot, PluginHost};
-use rv_ui_kit::components::ToastTone;
 
 mod reload;
 mod selection_and_clip;
 mod worklists;
 
-pub(crate) use selection_and_clip::InlineTagField;
 pub(crate) use worklists::{WorklistActionsMenuState, WorklistDraft};
 
 pub(crate) const PLAYLIST_HISTORY_LIMIT: usize = 50;
@@ -41,7 +40,7 @@ pub(crate) struct SettingsWriteQueue {
     pub(crate) pending_library: Option<LibrarySettings>,
 }
 
-/// Plugin-owned state for worklist tabs, query/reload, selection, clipboard, and column settings.
+/// Plugin-owned state for worklist tabs, query/reload, selection, clipboard, and column presets.
 pub struct LibraryState {
     pub(crate) tab_id: SharedString,
     pub(crate) host: PluginHost,
@@ -49,6 +48,10 @@ pub struct LibraryState {
     pub(crate) settings: AppSettings,
     pub(crate) settings_revision: u64,
     pub(crate) settings_writes: SettingsWriteQueue,
+    pub(crate) column_presets: Vec<ColumnPreset>,
+    pub(crate) worklist_column_override: Option<WorklistColumnOverride>,
+    pub(crate) effective_columns: Vec<ColumnId>,
+    pub(crate) effective_auto_size: bool,
     pub(crate) worklists: Vec<WorklistSummary>,
     pub(crate) active_worklist_id: Option<i64>,
     pub(crate) query: LibraryQuery,
@@ -75,6 +78,7 @@ pub struct LibraryState {
     pub(crate) worklist_actions_menu: Option<WorklistActionsMenuState>,
     pub(crate) worklist_menu_seq: u64,
     pub(crate) clear_confirm_worklist_id: Option<i64>,
+    pub(crate) column_settings_worklist_id: Option<i64>,
     pub(crate) worklist_error: Option<String>,
     pub(crate) drop_target_worklist_id: Option<i64>,
     pub(crate) pending_locate: Option<PendingLocate>,
@@ -110,15 +114,20 @@ impl LibraryState {
             .unwrap_or_default();
         let worklists = host.services().worklists(cx);
 
-        let saved_worklist_id = settings
-            .startup
-            .restore_workspace
-            .then_some(settings.workspace.active_worklist_id)
-            .flatten();
+        let saved_worklist_id = settings.workspace.active_worklist_id;
         let active_worklist_id = resolve_active_worklist_id(
             &worklists,
             host.services().active_worklist_id(cx),
             saved_worklist_id,
+        );
+
+        let column_presets = app.list_column_presets_blocking().unwrap_or_default();
+        let worklist_column_override =
+            active_worklist_id.and_then(|wid| app.get_worklist_columns_blocking(wid).ok());
+        let (effective_columns, effective_auto_size) = compute_effective_columns_and_mode(
+            &settings.library,
+            &column_presets,
+            worklist_column_override.as_ref(),
         );
 
         let search = host
@@ -160,6 +169,10 @@ impl LibraryState {
             },
             settings,
             settings_revision: 0,
+            column_presets,
+            worklist_column_override,
+            effective_columns,
+            effective_auto_size,
             worklists,
             active_worklist_id,
             query,
@@ -186,6 +199,7 @@ impl LibraryState {
             worklist_actions_menu: None,
             worklist_menu_seq: 0,
             clear_confirm_worklist_id: None,
+            column_settings_worklist_id: None,
             worklist_error: None,
             drop_target_worklist_id: None,
             pending_locate: None,
@@ -221,6 +235,45 @@ impl LibraryState {
     pub fn active_worklist(&self) -> Option<&WorklistSummary> {
         let id = self.active_worklist_id?;
         self.worklists.iter().find(|worklist| worklist.id == id)
+    }
+
+    pub fn is_active_worklist_watched(&self) -> bool {
+        self.active_worklist()
+            .is_some_and(WorklistSummary::is_watched_folder)
+    }
+
+    pub fn is_worklist_watched(&self, worklist_id: i64) -> bool {
+        self.worklists
+            .iter()
+            .find(|worklist| worklist.id == worklist_id)
+            .is_some_and(WorklistSummary::is_watched_folder)
+    }
+
+    pub fn column_presets(&self) -> &[ColumnPreset] {
+        &self.column_presets
+    }
+
+    pub fn worklist_column_override(&self) -> Option<&WorklistColumnOverride> {
+        self.worklist_column_override.as_ref()
+    }
+
+    pub fn active_worklist_preset_id(&self) -> Option<i64> {
+        if let Some(pid) = self
+            .worklist_column_override
+            .as_ref()
+            .and_then(|ov| ov.preset_id)
+        {
+            return Some(pid);
+        }
+        let default_preset = self.column_presets.iter().find(|p| p.is_default)?;
+        let width_mode = if self.effective_auto_size {
+            ColumnWidthMode::Adaptive
+        } else {
+            ColumnWidthMode::Fixed
+        };
+        (self.effective_columns == normalize_visible_columns(&default_preset.columns)
+            && width_mode == default_preset.width_mode)
+            .then_some(default_preset.id)
     }
 
     pub fn query(&self) -> &LibraryQuery {
@@ -287,7 +340,7 @@ impl LibraryState {
     }
 
     pub fn library_columns(&self) -> &[ColumnId] {
-        &self.settings.library.columns
+        &self.effective_columns
     }
 
     pub fn column_widths(&self) -> &BTreeMap<String, i64> {
@@ -295,7 +348,7 @@ impl LibraryState {
     }
 
     pub fn auto_size_columns(&self) -> bool {
-        self.settings.library.auto_size_columns
+        self.effective_auto_size
     }
 
     pub fn column_weights(&self) -> &BTreeMap<String, i64> {
@@ -343,6 +396,19 @@ impl LibraryState {
         self.last_located_track
     }
 
+    pub(crate) fn recompute_effective_columns(&mut self) {
+        let (next_cols, next_auto) = compute_effective_columns_and_mode(
+            &self.settings.library,
+            &self.column_presets,
+            self.worklist_column_override.as_ref(),
+        );
+        if next_cols != self.effective_columns || next_auto != self.effective_auto_size {
+            self.effective_columns = next_cols;
+            self.effective_auto_size = next_auto;
+            self.settings_revision = self.settings_revision.wrapping_add(1);
+        }
+    }
+
     pub(crate) fn handle_host_event(&mut self, event: &HostEvent, cx: &mut Context<Self>) {
         match event {
             HostEvent::PlayerChanged(snapshot) => {
@@ -351,6 +417,7 @@ impl LibraryState {
             }
             HostEvent::LibraryChanged { revision } => {
                 self.refresh_worklists(cx);
+                self.refresh_column_presets_and_override_async(cx);
                 let app_write_rev = self.app.library_session().current_write_revision();
                 let should_reload = if *revision == 0 {
                     true
@@ -404,9 +471,7 @@ impl LibraryState {
             }
             HostEvent::PluginSettingsChanged { plugin } if *plugin == crate::ID => {
                 self.refresh_settings_async(cx);
-            }
-            HostEvent::CoversChanged => {
-                cx.notify();
+                self.refresh_column_presets_and_override_async(cx);
             }
             _ => {}
         }
@@ -431,6 +496,9 @@ impl LibraryState {
     fn handle_menu_action(&mut self, action: &MenuAction, cx: &mut Context<Self>) {
         match action {
             MenuAction::WorklistNew => self.create_worklist(None, None, cx),
+            MenuAction::WorklistNewWatched => {
+                self.host.services().open_watched_folder_dialog(cx);
+            }
             MenuAction::WorklistRename => {
                 if let Some(id) = self.active_worklist_id {
                     self.start_rename_worklist(id, cx);
@@ -460,64 +528,8 @@ impl LibraryState {
             MenuAction::PlaybackToggle => {
                 self.app.playback().toggle_play_pause();
             }
-            MenuAction::ViewColumnReset => self.reset_columns(cx),
-            MenuAction::ViewColumnToggleTitle => self.toggle_column_checked(ColumnId::Title, cx),
-            MenuAction::ViewColumnToggleArtist => self.toggle_column_checked(ColumnId::Artist, cx),
-            MenuAction::ViewColumnToggleAlbum => self.toggle_column_checked(ColumnId::Album, cx),
-            MenuAction::ViewColumnToggleAlbumArtist => {
-                self.toggle_column_checked(ColumnId::AlbumArtist, cx);
-            }
-            MenuAction::ViewColumnToggleGenre => self.toggle_column_checked(ColumnId::Genre, cx),
-            MenuAction::ViewColumnToggleTrackNo => {
-                self.toggle_column_checked(ColumnId::TrackNo, cx);
-            }
-            MenuAction::ViewColumnToggleDiscNo => self.toggle_column_checked(ColumnId::DiscNo, cx),
-            MenuAction::ViewColumnToggleYear => self.toggle_column_checked(ColumnId::Year, cx),
-            MenuAction::ViewColumnToggleFormat => self.toggle_column_checked(ColumnId::Format, cx),
-            MenuAction::ViewColumnToggleDuration => {
-                self.toggle_column_checked(ColumnId::Duration, cx);
-            }
-            MenuAction::ViewColumnToggleCover => self.toggle_column_checked(ColumnId::Cover, cx),
-            MenuAction::ViewColumnToggleSampleSpec => {
-                self.toggle_column_checked(ColumnId::SampleSpec, cx);
-            }
-            MenuAction::ViewColumnToggleBitrate => {
-                self.toggle_column_checked(ColumnId::Bitrate, cx);
-            }
-            MenuAction::ViewColumnToggleSize => self.toggle_column_checked(ColumnId::Size, cx),
-            MenuAction::ViewColumnTogglePath => self.toggle_column_checked(ColumnId::Path, cx),
-            MenuAction::ViewColumnToggleAddedAt => {
-                self.toggle_column_checked(ColumnId::AddedAt, cx);
-            }
-            MenuAction::ViewFilterClear => self.clear_filters(cx),
-            MenuAction::ViewFilterCoverAll => self.set_filter_cover(None, cx),
-            MenuAction::ViewFilterCoverPresent => self.set_filter_cover(Some(true), cx),
-            MenuAction::ViewFilterCoverMissing => self.set_filter_cover(Some(false), cx),
-            MenuAction::ViewFilterFormatAll => self.set_filter_format(None, cx),
-            MenuAction::ViewFilterFormatFlac => self.set_filter_format(Some("flac".into()), cx),
-            MenuAction::ViewFilterFormatMp3 => self.set_filter_format(Some("mp3".into()), cx),
-            MenuAction::ViewFilterFormatM4a => self.set_filter_format(Some("m4a".into()), cx),
-            MenuAction::ViewFilterFormatAac => self.set_filter_format(Some("aac".into()), cx),
-            MenuAction::ViewFilterFormatOpus => self.set_filter_format(Some("opus".into()), cx),
-            MenuAction::ViewFilterFormatWav => self.set_filter_format(Some("wav".into()), cx),
-            MenuAction::ViewFilterFormatOgg => self.set_filter_format(Some("ogg".into()), cx),
-            MenuAction::ViewFilterFormatAiff => self.set_filter_format(Some("aiff".into()), cx),
             _ => {}
         }
-    }
-
-    fn toggle_column_checked(&mut self, col: ColumnId, cx: &mut Context<Self>) {
-        if self.settings.library.columns.len() <= 1 && self.settings.library.columns.contains(&col)
-        {
-            let locale = self.host.services().locale(cx);
-            self.host.services().push_toast(
-                t(locale, "library.columns.keepOne").to_owned(),
-                ToastTone::Warn,
-                cx,
-            );
-            return;
-        }
-        self.toggle_column(col, cx);
     }
 
     pub(crate) fn sync_tab_state(&self, cx: &mut App) {
@@ -548,6 +560,55 @@ impl LibraryState {
             .is_some_and(|f| f != &LibraryFilters::default());
         text_active || filter_active
     }
+}
+
+pub(crate) fn compute_effective_columns_and_mode(
+    library: &LibrarySettings,
+    presets: &[ColumnPreset],
+    worklist_override: Option<&WorklistColumnOverride>,
+) -> (Vec<ColumnId>, bool) {
+    let default_preset = presets
+        .iter()
+        .find(|p| p.is_default)
+        .or_else(|| presets.first());
+    if let Some(ov) = worklist_override {
+        let non_default_override = match default_preset {
+            Some(def) => {
+                ov.preset_id != Some(def.id)
+                    || normalize_visible_columns(&ov.columns)
+                        != normalize_visible_columns(&def.columns)
+                    || ov.width_mode != def.width_mode
+            }
+            None => true,
+        };
+        let default_customized = default_preset.is_some_and(|def| {
+            normalize_visible_columns(&def.columns) != CORE_COLUMN_IDS
+                || def.width_mode != ColumnWidthMode::Adaptive
+        });
+        if non_default_override || default_customized {
+            return (
+                normalize_visible_columns(&ov.columns),
+                ov.width_mode == ColumnWidthMode::Adaptive,
+            );
+        }
+    }
+    if normalize_visible_columns(&library.columns) != CORE_COLUMN_IDS || !library.auto_size_columns
+    {
+        return (
+            normalize_visible_columns(&library.columns),
+            library.auto_size_columns,
+        );
+    }
+    if let Some(ov) = worklist_override {
+        return (
+            normalize_visible_columns(&ov.columns),
+            ov.width_mode == ColumnWidthMode::Adaptive,
+        );
+    }
+    (
+        normalize_visible_columns(&library.columns),
+        library.auto_size_columns,
+    )
 }
 
 pub(crate) fn resolve_active_worklist_id(

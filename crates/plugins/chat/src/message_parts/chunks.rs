@@ -283,6 +283,16 @@ impl StreamReducer {
                 call.receipt = Some(receipt);
             }
         }
+        for old in old_parts {
+            if let MessagePart::ToolApproval(approval) = old
+                && !self.parts.iter().any(|part| {
+                    matches!(part, MessagePart::ToolApproval(cur)
+                        if cur.request.call_id == approval.request.call_id)
+                })
+            {
+                self.parts.push(MessagePart::ToolApproval(approval));
+            }
+        }
         self.match_batch_receipts();
     }
 
@@ -326,7 +336,35 @@ impl StreamReducer {
         }
     }
 
+    pub(super) fn push_tool_approval(&mut self, request: ToolApprovalRequestPayload) {
+        if let Some(existing) = self.parts.iter_mut().find_map(|part| match part {
+            MessagePart::ToolApproval(state) if state.request.call_id == request.call_id => {
+                Some(state)
+            }
+            _ => None,
+        }) {
+            existing.request = request;
+            return;
+        }
+        self.text_open = false;
+        self.thinking_open = false;
+        self.parts
+            .push(MessagePart::ToolApproval(ToolApprovalState {
+                request,
+                status: ToolApprovalStatus::Pending,
+            }));
+    }
+
     pub(super) fn apply_custom(&mut self, chunk: &Value) {
+        if chunk.get("name").and_then(Value::as_str) == Some("tool_approval_requested") {
+            let source = chunk.get("value").unwrap_or(chunk);
+            if let Ok(payload) =
+                serde_json::from_value::<ToolApprovalRequestPayload>(source.clone())
+            {
+                self.push_tool_approval(payload);
+            }
+            return;
+        }
         if chunk.get("name").and_then(Value::as_str) == Some("context_compacted") {
             self.compacted_tokens = chunk
                 .pointer("/value/tokensAfter")
@@ -459,10 +497,16 @@ fn patch_destination(state: &mut Value, path: &str, value: Option<Value>, add: b
 
 pub(super) fn settle_tools(parts: &mut [MessagePart]) {
     for part in parts {
-        if let MessagePart::ToolCall(call) = part
-            && call.status.is_active()
-        {
-            call.status = ToolStatus::Stopped;
+        match part {
+            MessagePart::ToolCall(call) if call.status.is_active() => {
+                call.status = ToolStatus::Stopped;
+            }
+            MessagePart::ToolApproval(approval)
+                if approval.status == ToolApprovalStatus::Pending =>
+            {
+                approval.status = ToolApprovalStatus::Cancelled;
+            }
+            _ => {}
         }
     }
 }

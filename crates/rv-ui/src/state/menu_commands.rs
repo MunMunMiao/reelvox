@@ -6,6 +6,7 @@ use super::*;
 
 enum MenuActionRoute {
     Library,
+    WatchedWorklist,
     Settings(SettingsTab),
     Import(ImportDialogMode),
     CommandCenter(CommandCenterMode),
@@ -15,6 +16,8 @@ enum MenuActionRoute {
     PlaybackNext,
     PlaybackToggleMute,
     PlaybackMode(PlaybackMode),
+    AudioDspWindow,
+    AudioToggleDsp,
     ViewToggleEditLayout,
     ViewResetLayout,
     HelpWelcomeWalkthrough,
@@ -31,39 +34,9 @@ fn classify_menu_action(action: rv_core::MenuAction) -> MenuActionRoute {
         | WorklistDuplicate
         | WorklistDelete
         | WorklistRemoveSelected
-        | EditUndo
-        | ViewColumnReset
-        | ViewColumnToggleTitle
-        | ViewColumnToggleArtist
-        | ViewColumnToggleAlbum
-        | ViewColumnToggleAlbumArtist
-        | ViewColumnToggleGenre
-        | ViewColumnToggleTrackNo
-        | ViewColumnToggleDiscNo
-        | ViewColumnToggleYear
-        | ViewColumnToggleFormat
-        | ViewColumnToggleDuration
-        | ViewColumnToggleCover
-        | ViewColumnToggleSampleSpec
-        | ViewColumnToggleBitrate
-        | ViewColumnToggleSize
-        | ViewColumnTogglePath
-        | ViewColumnToggleAddedAt
-        | ViewFilterClear
-        | ViewFilterCoverAll
-        | ViewFilterCoverPresent
-        | ViewFilterCoverMissing
-        | ViewFilterFormatAll
-        | ViewFilterFormatFlac
-        | ViewFilterFormatMp3
-        | ViewFilterFormatM4a
-        | ViewFilterFormatAac
-        | ViewFilterFormatOpus
-        | ViewFilterFormatWav
-        | ViewFilterFormatOgg
-        | ViewFilterFormatAiff => Route::Library,
-        SettingsGeneral => Route::Settings(SettingsTab::General),
-        SettingsPlayback => Route::Settings(SettingsTab::Playback),
+        | EditUndo => Route::Library,
+        WorklistNewWatched => Route::WatchedWorklist,
+        SettingsGeneral => Route::Settings(SettingsTab::Appearance),
         SettingsAbout => Route::Settings(SettingsTab::About),
         ImportFolder => Route::Import(ImportDialogMode::Folder),
         ImportFiles => Route::Import(ImportDialogMode::Files),
@@ -78,8 +51,9 @@ fn classify_menu_action(action: rv_core::MenuAction) -> MenuActionRoute {
         PlaybackModeSequential => Route::PlaybackMode(PlaybackMode::Sequential),
         PlaybackModeRepeatAll => Route::PlaybackMode(PlaybackMode::RepeatAll),
         PlaybackModeRepeatOne => Route::PlaybackMode(PlaybackMode::RepeatOne),
-        PlaybackModeRandom => Route::PlaybackMode(PlaybackMode::Random),
         PlaybackModeShuffle => Route::PlaybackMode(PlaybackMode::Shuffle),
+        AudioDspWindow => Route::AudioDspWindow,
+        AudioToggleDsp => Route::AudioToggleDsp,
         ViewToggleEditLayout => Route::ViewToggleEditLayout,
         ViewResetLayout => Route::ViewResetLayout,
         HelpWelcomeWalkthrough => Route::HelpWelcomeWalkthrough,
@@ -100,17 +74,37 @@ fn classify_menu_action(action: rv_core::MenuAction) -> MenuActionRoute {
 }
 
 impl WorkbenchState {
+    /// Whether the DSP workspace master switch is enabled.
+    pub fn is_dsp_enabled(&self) -> bool {
+        self.app.dsp_workspace_settings().enabled
+    }
+
+    /// Toggle the DSP workspace master enabled state.
+    pub fn toggle_dsp_master(&mut self, cx: &mut Context<Self>) {
+        let next_enabled = !self.app.dsp_workspace_settings().enabled;
+        if let Err(error) = self.app.set_dsp_master_enabled(next_enabled) {
+            self.push_toast(error.to_string(), ToastTone::Err, cx);
+            return;
+        }
+        self.plugin_services.emit(HostEvent::DspSettingsChanged, cx);
+        self.reapply_appearance(cx);
+    }
+
     /// Menu template inputs for the current workbench route, canvas, and settings.
-    pub fn menu_state(&self) -> ApplicationMenuState<'_> {
+    pub fn menu_state(&self) -> ApplicationMenuState {
+        let active_watched = self
+            .active_worklist()
+            .is_some_and(rv_core::WorklistSummary::is_watched_folder);
         ApplicationMenuState {
             locale: self.settings.locale,
             theme: self.settings.theme,
             playback_mode: self.playback_snapshot.player_state.mode,
-            visible_columns: Some(self.settings.library.columns.as_slice()),
-            platform: current_platform(),
+            dsp_enabled: self.is_dsp_enabled(),
+            platform: self.app.app_capabilities().platform,
             is_dev: cfg!(any(feature = "devtools", debug_assertions)),
             editing_layout: self.is_editing_layout(),
             library_mounted: self.is_entry_mounted("library"),
+            active_worklist_is_watched: active_watched,
             welcome_active: self.is_welcome_active(),
         }
     }
@@ -127,6 +121,21 @@ impl WorkbenchState {
                     | MenuActionRoute::HelpWelcomeWalkthrough
             );
         }
+        if matches!(
+            action,
+            rv_core::MenuAction::WorklistRemoveSelected
+                | rv_core::MenuAction::ImportFolder
+                | rv_core::MenuAction::ImportFiles
+                | rv_core::MenuAction::ImportCue
+        ) && self
+            .active_worklist()
+            .is_some_and(rv_core::WorklistSummary::is_watched_folder)
+        {
+            return false;
+        }
+        if matches!(route, MenuActionRoute::ViewResetLayout) && !self.is_editing_layout() {
+            return false;
+        }
         self.is_entry_mounted("library") || !matches!(route, MenuActionRoute::Library)
     }
 
@@ -139,6 +148,7 @@ impl WorkbenchState {
             MenuActionRoute::Library => {
                 self.plugin_services.emit(HostEvent::MenuAction(action), cx)
             }
+            MenuActionRoute::WatchedWorklist => self.open_watched_folder_dialog(cx),
             MenuActionRoute::Settings(tab) => self.open_settings(tab, cx),
             MenuActionRoute::Import(mode) => self.open_import_dialog(mode, cx),
             MenuActionRoute::CommandCenter(mode) => self.open_command_center(mode, cx),
@@ -148,6 +158,10 @@ impl WorkbenchState {
             MenuActionRoute::PlaybackNext => self.play_next(cx),
             MenuActionRoute::PlaybackToggleMute => self.toggle_mute(cx),
             MenuActionRoute::PlaybackMode(mode) => self.set_playback_mode(mode, cx),
+            MenuActionRoute::AudioDspWindow => {
+                let _ = self.launch_default_entry("dsp.window", None, cx);
+            }
+            MenuActionRoute::AudioToggleDsp => self.toggle_dsp_master(cx),
             MenuActionRoute::ViewToggleEditLayout => self.toggle_edit_layout(cx),
             MenuActionRoute::ViewResetLayout => self.reset_workspace_layout(cx),
             MenuActionRoute::HelpWelcomeWalkthrough => self.open_welcome_walkthrough(cx),
@@ -168,7 +182,11 @@ impl WorkbenchState {
             "toggle-theme" => self.toggle_theme(cx),
             "reload" => self.reload_library(cx),
             #[cfg(any(feature = "devtools", debug_assertions))]
-            "devtools" => cx.defer(|cx| cx.dispatch_action(&gpui_kit::component::ToggleInspector)),
+            "devtools" => cx.defer(|cx| {
+                if let Some(window) = cx.active_window().or_else(|| cx.windows().first().copied()) {
+                    let _ = window.update(cx, |_, window, cx| window.toggle_inspector(cx));
+                }
+            }),
             _ => {}
         }
     }

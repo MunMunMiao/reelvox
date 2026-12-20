@@ -373,16 +373,51 @@ for script in "$MACOS" "$WINDOWS" "$LINUX"; do
   fi
 done
 
-components() {
-  grep -E '^  --enable-(protocol|demuxer|decoder|encoder|muxer|parser|filter)=' "$1"
+shared_components() {
+  grep -E '^  --enable-(protocol|demuxer|decoder|muxer|parser|filter)=' "$1"
 }
-mac=$(components "$MACOS")
-win=$(components "$WINDOWS")
-lin=$(components "$LINUX")
+encoder_arg() {
+  grep -E '^  --enable-encoder=' "$1"
+}
+mac=$(shared_components "$MACOS")
+win=$(shared_components "$WINDOWS")
+lin=$(shared_components "$LINUX")
 if [ -n "$mac" ] && [ "$mac" = "$win" ] && [ "$mac" = "$lin" ]; then
-  pass "build-macos.sh, build-windows.sh, and build-linux.sh configure identical components"
+  pass "build-macos.sh, build-windows.sh, and build-linux.sh configure identical shared components"
 else
-  fail "component lists differ across build-macos.sh, build-windows.sh, and build-linux.sh"
+  fail "shared component lists differ across build-macos.sh, build-windows.sh, and build-linux.sh"
+fi
+
+mac_enc=$(encoder_arg "$MACOS")
+win_enc=$(encoder_arg "$WINDOWS")
+lin_enc=$(encoder_arg "$LINUX")
+if [ "$mac_enc" = '  --enable-encoder="${FFMPEG_ENCODERS},aac_at"' ] &&
+   [ "$win_enc" = '  --enable-encoder="${FFMPEG_ENCODERS},aac_mf"' ] &&
+   [ "$lin_enc" = '  --enable-encoder="$FFMPEG_ENCODERS"' ]; then
+  pass "build scripts configure shared encoders plus platform hardware AAC (aac_at / aac_mf)"
+else
+  fail "encoder configure lines mismatch: mac='$mac_enc' win='$win_enc' lin='$lin_enc'"
+fi
+
+if grep -qF -- '--enable-audiotoolbox' "$MACOS"; then
+  pass "build-macos.sh enables --enable-audiotoolbox"
+else
+  fail "build-macos.sh missing --enable-audiotoolbox"
+fi
+
+if grep -qF -- '--enable-mediafoundation' "$WINDOWS"; then
+  pass "build-windows.sh enables --enable-mediafoundation"
+else
+  fail "build-windows.sh missing --enable-mediafoundation"
+fi
+
+if grep -qF 'macos-arm64)   csv="$csv,aac_at"' "$VERIFY" &&
+   grep -qF 'windows-amd64) csv="$csv,aac_mf"' "$VERIFY" &&
+   grep -qF 'mfplat.dll' "$VERIFY" &&
+   grep -qF 'oleaut32.dll' "$VERIFY"; then
+  pass "verify.sh checks platform AAC encoders and allows Media Foundation system DLLs"
+else
+  fail "verify.sh missing platform AAC encoder checks or Media Foundation DLL allowlist"
 fi
 
 # shellcheck source=../components.env
@@ -396,7 +431,7 @@ for var in FFMPEG_PROTOCOLS FFMPEG_DEMUXERS FFMPEG_DECODERS FFMPEG_ENCODERS FFMP
   fi
 done
 # tta and shorten are required by rv-media's import scanner whitelist; caf is required for Core Audio Format.
-for name in tta shorten; do
+for name in tta shorten mlp truehd; do
   case ",$FFMPEG_DEMUXERS," in
     *",$name,"*) pass "components.env demuxers include $name" ;;
     *) fail "components.env demuxers missing $name" ;;
@@ -410,16 +445,22 @@ case ",$FFMPEG_DEMUXERS," in
   *",caf,"*) pass "components.env demuxers include caf" ;;
   *) fail "components.env demuxers missing caf" ;;
 esac
-for encoder in libmp3lame libopus flac aac alac pcm_f32le; do
+case ",$FFMPEG_PARSERS," in
+  *",mlp,"*) pass "components.env parsers include mlp" ;;
+  *) fail "components.env parsers missing mlp" ;;
+esac
+for encoder in libmp3lame libopus flac aac alac pcm_f32le wavpack pcm_s16be pcm_s24be pcm_s32be pcm_f32be pcm_f64be; do
   case ",$FFMPEG_ENCODERS," in
     *",$encoder,"*) pass "components.env encoders include $encoder" ;;
     *) fail "components.env encoders missing $encoder" ;;
   esac
 done
-case ",$FFMPEG_MUXERS," in
-  *",pcm_f32le,"*) pass "components.env muxers include pcm_f32le" ;;
-  *) fail "components.env muxers missing pcm_f32le" ;;
-esac
+for muxer in pcm_f32le aiff w64 wv; do
+  case ",$FFMPEG_MUXERS," in
+    *",$muxer,"*) pass "components.env muxers include $muxer" ;;
+    *) fail "components.env muxers missing $muxer" ;;
+  esac
+done
 for forbidden in libx264 libx265 libxvid libfdk_aac libvidstab; do
   case ",$FFMPEG_ENCODERS,$FFMPEG_DECODERS," in
     *",$forbidden,"*) fail "components.env contains forbidden GPL codec $forbidden" ;;

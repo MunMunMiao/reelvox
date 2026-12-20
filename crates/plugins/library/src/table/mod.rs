@@ -2,8 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use gpui_kit::base::{ElementExt, TestSupportExt};
-use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
+use gpui_kit::base::{ElementExt, Scrollbar, TestSupportExt};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, Bounds, Context, Entity, ExternalPaths, FocusHandle, IntoElement,
@@ -11,10 +10,10 @@ use gpui_kit::{
     Rems, Role, ScrollHandle, ScrollStrategy, SharedString, Styled, Subscription,
     UniformListScrollHandle, Window, canvas, div, px, rems, uniform_list,
 };
+use rv_components::{AlertBanner, AlertTone, ToastTone};
 use rv_core::{ColumnId, TrackRow};
 use rv_i18n::{column_label, t};
 use rv_plugin_api::{HostEvent, PluginHost};
-use rv_ui_kit::components::{AlertBanner, AlertTone, ToastTone};
 use rv_ui_kit::theme::metrics;
 
 use crate::state::LibraryState;
@@ -29,7 +28,6 @@ mod empty_view;
 pub(crate) mod formatting;
 mod header;
 mod header_menu;
-mod inline_edit;
 mod keyboard;
 mod order;
 mod playback;
@@ -51,7 +49,6 @@ use empty_view::{EmptyOverlayPaint, render_empty_or_state_overlay};
 use formatting::{RowDisplayCache, cell_text};
 use header::{LiveSortStatus, render_header_row, table_sort_status};
 use header_menu::{HeaderMenuState, render_header_menu};
-use inline_edit::InlineEditSession;
 use rows::{RowPaintContext, render_track_row};
 
 const DEFAULT_TABLE_WIDTH_PX: f32 = 960.;
@@ -95,8 +92,6 @@ pub struct TrackTableView {
     drop_slot: Option<usize>,
     drag_pointer: Option<Point<Pixels>>,
     drag_frame_pending: bool,
-    inline_edit: Option<InlineEditSession>,
-    inline_error: Option<String>,
     row_menu: Option<RowContextMenuState>,
     header_menu: Option<HeaderMenuState>,
     canvas_menu: Option<CanvasContextMenuState>,
@@ -110,6 +105,7 @@ pub struct TrackTableView {
     last_located_seq: u64,
     pending_locate_focus: bool,
     rtl_hscroll_snapped: Rc<Cell<bool>>,
+    pending_covers: Rc<Cell<bool>>,
     type_find_buf: String,
     type_find_at: Option<std::time::Instant>,
     _state_sub: Subscription,
@@ -137,8 +133,11 @@ impl TrackTableView {
             cx.notify();
         });
         let bus = host.services().events(cx);
-        let bus_sub = cx.subscribe(&bus, |_, _, event, cx| {
-            if matches!(event, HostEvent::CoversChanged) {
+        let bus_sub = cx.subscribe(&bus, |this, _, event, cx| {
+            if matches!(event, HostEvent::CoversChanged)
+                && this.pending_covers.replace(false)
+                && this.cover_column_visible()
+            {
                 cx.notify();
             }
         });
@@ -160,8 +159,6 @@ impl TrackTableView {
             drop_slot: None,
             drag_pointer: None,
             drag_frame_pending: false,
-            inline_edit: None,
-            inline_error: None,
             row_menu: None,
             header_menu: None,
             canvas_menu: None,
@@ -175,6 +172,7 @@ impl TrackTableView {
             last_located_seq: 0,
             pending_locate_focus: false,
             rtl_hscroll_snapped: Rc::new(Cell::new(false)),
+            pending_covers: Rc::new(Cell::new(false)),
             type_find_buf: String::new(),
             type_find_at: None,
             _state_sub: state_sub,
@@ -192,6 +190,14 @@ impl TrackTableView {
         self.resolved_width_recomputes_for_test
     }
 
+    fn cover_column_visible(&self) -> bool {
+        self.cached_widths.is_empty()
+            || self
+                .cached_widths
+                .iter()
+                .any(|(col, _)| *col == ColumnId::Cover)
+    }
+
     pub(super) fn handle_clear_selection_click(
         &mut self,
         ev: &gpui_kit::MouseDownEvent,
@@ -199,16 +205,14 @@ impl TrackTableView {
         cx: &mut Context<Self>,
     ) {
         if ev.modifiers.shift
-            || ev.modifiers.platform
-            || ev.modifiers.control
-            || rv_ui_kit::components::has_active_popup(window, cx)
-            || rv_ui_kit::components::has_active_modal(window, cx)
+            || ev.modifiers.secondary(cx)
+            || rv_components::has_active_popup(window, cx)
+            || rv_components::has_active_modal(window, cx)
             || self.row_menu.is_some()
             || self.header_menu.is_some()
             || self.canvas_menu.is_some()
             || self.resize.is_some()
             || self.column_drag.is_some()
-            || self.inline_edit.is_some()
         {
             return;
         }
@@ -599,11 +603,11 @@ impl gpui_kit::Render for TrackTableView {
                 )
                 .compact()
                 .action(
-                    rv_ui_kit::components::MonoButton::new(
+                    rv_components::MonoButton::new(
                         "track-table-stale-retry",
                         t(locale, "library.error.retry"),
                     )
-                    .size(rv_ui_kit::components::MonoButtonSize::Xs)
+                    .size(rv_components::ControlSize::Compact)
                     .build(&theme, cx)
                     .on_click(move |_, _, cx| {
                         s_retry.update(cx, LibraryState::reload);
@@ -631,6 +635,7 @@ impl gpui_kit::Render for TrackTableView {
                 host: self.host.clone(),
                 view: cx.entity().clone(),
                 display_cache: Rc::clone(&self.display_cache),
+                pending_covers: Rc::clone(&self.pending_covers),
                 row_focus: self.row_focus.clone(),
                 row_count,
                 index_width,
@@ -639,7 +644,6 @@ impl gpui_kit::Render for TrackTableView {
                 theme,
                 locale,
                 drop_slot: self.drop_slot,
-                inline_edit: self.inline_edit.as_ref().map(InlineEditSession::paint),
             };
             let mut list =
                 uniform_list("library-track-list", row_count, move |range, window, cx| {
@@ -788,7 +792,6 @@ impl gpui_kit::Render for TrackTableView {
                     .child(
                         Scrollbar::vertical(&self.vscroll)
                             .id("track-table-vscroll")
-                            .mode(ScrollbarMode::Always)
                             .viewport_from_layout(),
                     ),
             )
@@ -796,12 +799,13 @@ impl gpui_kit::Render for TrackTableView {
                 div().absolute().inset_0().child(
                     Scrollbar::horizontal(&self.hscroll)
                         .id("track-table-hscroll-bar")
-                        .mode(ScrollbarMode::Always)
                         .viewport_from_layout(),
                 ),
             );
 
-        let accent = theme.accent;
+        let drop_ring = rv_ui_kit::elevation::focus_ring_on_surface(&theme);
+        let accent_soft = theme.accent_soft;
+        let is_watched = self.state.read(cx).is_active_worklist_watched();
         let host_drop = self.host.clone();
         let state_drop = self.state.clone();
         let mut root = div()
@@ -861,9 +865,16 @@ impl gpui_kit::Render for TrackTableView {
                     }
                 });
             })
-            // [DOMAIN_EXCEPTION] external file drag-over border
-            .drag_over::<ExternalPaths>(move |style, _, _, _| style.border_1().border_color(accent))
+            .when(!is_watched, |d| {
+                d.drag_over::<ExternalPaths>(move |style, _, _, _| {
+                    style.bg(accent_soft).shadow(drop_ring.clone())
+                })
+            })
             .on_drop::<ExternalPaths>(move |paths, _, cx| {
+                if state_drop.read(cx).is_active_worklist_watched() {
+                    state_drop.update(cx, |s, cx| s.push_watched_locked_toast(cx));
+                    return;
+                }
                 let files: Vec<String> = paths
                     .paths()
                     .iter()
@@ -891,18 +902,6 @@ impl gpui_kit::Render for TrackTableView {
                         .px(metrics::SPACE_8)
                         .py(metrics::SPACE_4)
                         .child(banner),
-                )
-            })
-            .when_some(self.inline_error.clone(), |d, msg| {
-                d.child(
-                    div()
-                        .flex_shrink_0()
-                        .px(metrics::SPACE_8)
-                        .py(metrics::SPACE_4)
-                        .child(
-                            AlertBanner::new("track-inline-error", AlertTone::Err, msg, "", theme)
-                                .compact(),
-                        ),
                 )
             })
             .when(active_worklist_id.is_some(), |d| {

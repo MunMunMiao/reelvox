@@ -80,6 +80,9 @@ impl WorkbenchState {
     }
 
     fn switch_worklist(&mut self, worklist_id: i64, cx: &mut Context<Self>) -> bool {
+        let was_watched = self
+            .active_worklist()
+            .is_some_and(WorklistSummary::is_watched_folder);
         let previous = self.active_worklist_id();
         if !self.worklists.iter().any(|list| list.id == worklist_id) {
             self.reload_worklists(cx);
@@ -97,6 +100,12 @@ impl WorkbenchState {
         self.sync_selection_slice(cx);
         self.pending_locate_track_id = pending_locate;
         self.publish_workspace(cx);
+        let now_watched = self
+            .active_worklist()
+            .is_some_and(WorklistSummary::is_watched_folder);
+        if was_watched != now_watched {
+            self.reapply_appearance(cx);
+        }
         true
     }
 
@@ -109,6 +118,66 @@ impl WorkbenchState {
     ) {
         let op = self.create_worklist_op(name, insert_at);
         self.spawn_library_write(op, Self::finish_create_worklist, cx);
+    }
+
+    /// Opens a native folder chooser (or the headless chooser dialog in tests) to create a
+    /// watched-folder playlist mirrored to a directory on disk.
+    pub fn open_watched_folder_dialog(&mut self, cx: &mut Context<Self>) {
+        if self.is_welcome_active() {
+            return;
+        }
+        if !self.native_dialogs {
+            self.open_import_dialog(ImportDialogMode::WatchedFolder, cx);
+            return;
+        }
+        self.spawn_app_task(
+            cx,
+            async move {
+                tokio::task::spawn_blocking(|| {
+                    rfd::FileDialog::new()
+                        .pick_folder()
+                        .map(|path| path.to_string_lossy().into_owned())
+                })
+                .await
+                .ok()
+                .flatten()
+            },
+            |state, chosen, cx| {
+                if let Some(root_path) = chosen {
+                    state.create_watched_worklist_from_path(root_path, cx);
+                }
+            },
+        );
+    }
+
+    /// Creates a watched-folder playlist bound to `root_path` and switches to it.
+    pub fn create_watched_worklist_from_path(&mut self, root_path: String, cx: &mut Context<Self>) {
+        let trimmed = root_path.trim().to_owned();
+        if trimmed.is_empty() {
+            return;
+        }
+        let derived_name = std::path::Path::new(&trimmed)
+            .file_name()
+            .and_then(|os| os.to_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.next_worklist_name());
+        let app = Arc::clone(&self.app);
+        self.spawn_app_task(
+            cx,
+            async move {
+                let created = app
+                    .create_watched_worklist(derived_name, trimmed, None)
+                    .await?;
+                Ok::<_, rv_core::RpcErrorPayload>((created, app.list_worklists().ok()))
+            },
+            |state, result, cx| {
+                if state.finish_create_worklist(result, cx) {
+                    state.reload_after_write(cx);
+                }
+            },
+        );
     }
 
     /// Test fixtures: [`Self::create_worklist`] completed on the calling thread.
@@ -133,6 +202,8 @@ impl WorkbenchState {
         let params = rv_core::CreateWorklistParams {
             name: name.unwrap_or_else(|| self.next_worklist_name()),
             insert_at,
+            watched_root_path: None,
+            column_preset_id: None,
         };
         move |app| with_worklists(app, app.create_worklist(&params))
     }

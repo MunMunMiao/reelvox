@@ -1,8 +1,74 @@
 //! Flat track-table columns. Width math matches `src/lib/library-columns.ts`.
 
-use crate::ids::{ColumnId, SortField};
+use crate::ids::{ColumnId, ColumnWidthMode, SortField};
 use crate::{is_ecmascript_whitespace, js_round};
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+
+/// Persisted column preset configured in `偏好设置 > 播放列表 > 列预设` (`Page 05 · 02`).
+///
+/// Only stores ordered visible columns and `Adaptive | Fixed` width mode (no per-column width inputs).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ColumnPreset {
+    pub id: i64,
+    pub name: String,
+    pub is_default: bool,
+    pub columns: Vec<ColumnId>,
+    #[serde(default)]
+    pub width_mode: ColumnWidthMode,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateColumnPresetParams {
+    pub name: String,
+    pub columns: Vec<ColumnId>,
+    #[serde(default)]
+    pub width_mode: ColumnWidthMode,
+    #[serde(default)]
+    pub set_as_default: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateColumnPresetParams {
+    pub id: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub columns: Option<Vec<ColumnId>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width_mode: Option<ColumnWidthMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_default: Option<bool>,
+}
+
+/// Per-playlist column configuration whose lifecycle is tied (`ON DELETE CASCADE`) to `worklist_id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorklistColumnOverride {
+    pub worklist_id: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset_id: Option<i64>,
+    pub columns: Vec<ColumnId>,
+    #[serde(default)]
+    pub width_mode: ColumnWidthMode,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetWorklistColumnsParams {
+    pub worklist_id: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset_id: Option<i64>,
+    pub columns: Vec<ColumnId>,
+    #[serde(default)]
+    pub width_mode: ColumnWidthMode,
+}
 
 pub const CORE_COLUMN_IDS: [ColumnId; 6] = [
     ColumnId::Cover,

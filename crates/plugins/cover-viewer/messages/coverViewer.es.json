@@ -4,10 +4,13 @@
   "coverViewer.empty": "Sin portada",
   "coverViewer.live.name": "Portada en vivo",
   "coverViewer.loading": "Cargando portada…",
+  "coverViewer.menu.actualSize": "Tamaño real 1:1",
+  "coverViewer.menu.fitWindow": "Ajustar a la ventana",
+  "coverViewer.menu.openInWindow": "Ver portada en ventana independiente",
   "coverViewer.menu.view": "Ver portada",
   "coverViewer.name": "Visor de portadas",
   "coverViewer.tab.count": "{count} pistas",
-  "coverViewer.tab.following": "♪ Portada",
+  "coverViewer.tab.following": "Portada",
   "coverViewer.track.name": "Visor de portadas",
   "coverViewer.untitled": "Sin título"
 }

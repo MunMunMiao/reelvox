@@ -1,15 +1,137 @@
-//! Virtualized transcript row model and incremental [`MessageScrollerState`] sync.
+//! Virtualized transcript row model and incremental [`TranscriptScrollerState`] sync.
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
-use gpui_kit::component::message_scroller::MessageScrollerState;
-use gpui_kit::{AppContext, Context, Entity, ListOffset, px};
+use gpui_kit::{
+    AppContext, Context, Entity, ListAlignment, ListOffset, ListScrollEvent, ListState, px,
+};
 
 use super::message_parts::{ActivityKind, result_batch};
 use super::transcript_cache::{CachedMessage, CachedSegment};
 use super::{ChatView, DiffFetch, VisibleError};
+use rv_core::ToolApprovalDecision;
+
+/// Extra overdraw around the visible transcript viewport so rapid scrolling stays smooth.
+const LIST_OVERDRAW: gpui_kit::Pixels = px(256.);
+
+/// Pure-GPUI bottom-aligned virtualized list state for the chat transcript.
+pub(crate) struct TranscriptScrollerState {
+    list: ListState,
+    following_tail: bool,
+}
+
+impl TranscriptScrollerState {
+    pub(crate) fn new(count: usize, cx: &mut Context<Self>) -> Self {
+        let list = ListState::new(count, ListAlignment::Bottom, LIST_OVERDRAW);
+        list.set_scroll_handler(cx.listener(|this, event: &ListScrollEvent, _, cx| {
+            let following = !event.is_scrolled;
+            if this.following_tail != following {
+                this.following_tail = following;
+                cx.notify();
+            }
+        }));
+        Self {
+            list,
+            following_tail: true,
+        }
+    }
+
+    pub(crate) fn list_state(&self) -> ListState {
+        self.list.clone()
+    }
+
+    pub(crate) fn item_count(&self) -> usize {
+        self.list.item_count()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn is_following_tail(&self) -> bool {
+        self.following_tail
+    }
+
+    pub(crate) fn is_scrolled_up(&self) -> bool {
+        !self.following_tail && self.list.item_count() > 0
+    }
+
+    pub(crate) fn logical_scroll_top(&self) -> ListOffset {
+        self.list.logical_scroll_top()
+    }
+
+    pub(crate) fn reset(&mut self, count: usize, cx: &mut Context<Self>) {
+        self.list.reset(count);
+        self.following_tail = true;
+        cx.notify();
+    }
+
+    pub(crate) fn splice(
+        &mut self,
+        old_range: std::ops::Range<usize>,
+        count: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.list.splice(old_range, count);
+        cx.notify();
+    }
+
+    pub(crate) fn remeasure(&mut self, cx: &mut Context<Self>) {
+        let len = self.list.item_count();
+        if len > 0 {
+            self.list.splice(0..len, len);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn remeasure_items(
+        &mut self,
+        range: std::ops::Range<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        let len = self.list.item_count();
+        let start = range.start.min(len);
+        let end = range.end.min(len);
+        if start < end {
+            self.list.splice(start..end, end - start);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn scroll_to_item(&mut self, index: usize, cx: &mut Context<Self>) {
+        let count = self.list.item_count();
+        if count == 0 || index >= count {
+            self.scroll_to_end(cx);
+        } else {
+            self.list.scroll_to(ListOffset {
+                item_ix: index,
+                offset_in_item: px(0.),
+            });
+            self.following_tail = false;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn scroll_to_offset(&mut self, offset: ListOffset, cx: &mut Context<Self>) {
+        let count = self.list.item_count();
+        if count == 0 || offset.item_ix >= count {
+            self.scroll_to_end(cx);
+        } else {
+            self.list.scroll_to(offset);
+            self.following_tail = false;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn scroll_to_end(&mut self, cx: &mut Context<Self>) {
+        let count = self.list.item_count();
+        self.list.scroll_to(ListOffset {
+            item_ix: count,
+            offset_in_item: px(0.),
+        });
+        self.following_tail = true;
+        cx.notify();
+    }
+}
 
 /// Keyboard scrolling inside the first transcript item: arrow keys move by a line-ish step,
 /// Page Up by a screenful-ish step, before falling back to whole items.
@@ -70,6 +192,8 @@ pub(super) struct TranscriptSyncInputs<'a> {
     pub diff_open: &'a HashSet<String>,
     pub details_open: &'a HashSet<String>,
     pub compaction_open: &'a HashSet<String>,
+    pub approval_args_open: &'a HashSet<String>,
+    pub resolved_approvals: &'a HashMap<String, ToolApprovalDecision>,
     pub diff_state: &'a HashMap<i64, DiffFetch>,
     pub undone_batches: &'a HashSet<i64>,
     pub undo_busy: &'a HashSet<i64>,
@@ -132,7 +256,7 @@ impl TranscriptScrollerSync {
 
     pub(super) fn sync(
         &mut self,
-        scroller: &gpui_kit::Entity<MessageScrollerState>,
+        scroller: &gpui_kit::Entity<TranscriptScrollerState>,
         inputs: &TranscriptSyncInputs<'_>,
         force_reset: bool,
         #[cfg(any(test, feature = "test-support"))] perf: &std::cell::RefCell<
@@ -413,6 +537,14 @@ fn message_fingerprint(
                             }
                         }
                     }
+                    CachedSegment::ToolApproval { approval } => {
+                        let call_id = &approval.request.call_id;
+                        inputs
+                            .approval_args_open
+                            .contains(call_id)
+                            .hash(&mut hasher);
+                        inputs.resolved_approvals.get(call_id).hash(&mut hasher);
+                    }
                     CachedSegment::Text { .. } => {}
                 }
             }
@@ -470,6 +602,8 @@ impl ChatView {
             diff_open: &view.diff_open,
             details_open: &view.details_open,
             compaction_open: &view.compaction_open,
+            approval_args_open: &view.approval_args_open,
+            resolved_approvals: &view.resolved_approvals,
             diff_state,
             undone_batches,
             undo_busy,
@@ -491,7 +625,7 @@ impl ChatView {
     pub(crate) fn ensure_transcript_scroller(
         &mut self,
         cx: &mut Context<Self>,
-    ) -> Entity<MessageScrollerState> {
+    ) -> Entity<TranscriptScrollerState> {
         if let Some(scroller) = &self.conversation.scroller {
             return scroller.clone();
         }
@@ -518,6 +652,8 @@ impl ChatView {
             diff_open: &self.conversation.diff_open,
             details_open: &self.conversation.details_open,
             compaction_open: &self.conversation.compaction_open,
+            approval_args_open: &self.conversation.approval_args_open,
+            resolved_approvals: &self.conversation.resolved_approvals,
             diff_state: &self.diff_state,
             undone_batches: &self.undone_batches,
             undo_busy: &self.undo_busy,
@@ -527,7 +663,7 @@ impl ChatView {
             image_source_ptr,
         };
         let count = self.conversation.scroller_sync.seed(&inputs);
-        let scroller = cx.new(|cx| MessageScrollerState::new(count, cx));
+        let scroller = cx.new(|cx| TranscriptScrollerState::new(count, cx));
         let sub = cx.observe(&scroller, |pane, scroller, cx| {
             if pane.conversation.scroller.as_ref() == Some(&scroller) {
                 let scrolled_up = scroller.read(cx).is_scrolled_up();

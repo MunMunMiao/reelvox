@@ -5,10 +5,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-// Used only by the platform-specific "reveal in file manager" paths below; on other
-// targets the import would be unused and `clippy -D warnings` fails the Linux build.
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+// Used only by the platform-specific "reveal in file manager" paths below.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 use std::process::Command;
+#[cfg(target_os = "linux")]
+use std::process::Stdio;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -382,6 +383,69 @@ fn reveal_with_os(path: &Path) -> Result<(), RpcErrorPayload> {
     }
 }
 
+#[cfg(any(test, target_os = "windows"))]
+pub(crate) fn is_windows_explorer_reveal_success(exit_code: Option<i32>) -> bool {
+    exit_code == Some(0) || exit_code == Some(1)
+}
+
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn file_uri_for_dbus_reveal(path: &Path) -> Option<String> {
+    let url = url::Url::from_file_path(path).ok()?;
+    // Percent-encode commas and quotes so `dbus-send` (`array:string:...` comma-delimited)
+    // and `gdbus` (`['...']` GVariant literal) never split or misparse special filenames,
+    // while standard `GFile` / `QUrl` URI decoders still resolve the exact file path.
+    let encoded = String::from(url)
+        .replace(',', "%2C")
+        .replace('\'', "%27")
+        .replace('"', "%22");
+    Some(encoded)
+}
+
+#[cfg(target_os = "linux")]
+fn try_reveal_file_via_dbus(path: &Path) -> bool {
+    let Some(uri) = file_uri_for_dbus_reveal(path) else {
+        return false;
+    };
+    let dbus_send_ok = Command::new("dbus-send")
+        .args([
+            "--session",
+            "--print-reply",
+            "--dest=org.freedesktop.FileManager1",
+            "--type=method_call",
+            "/org/freedesktop/FileManager1",
+            "org.freedesktop.FileManager1.ShowItems",
+        ])
+        .arg(format!("array:string:{uri}"))
+        .arg("string:")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    if dbus_send_ok {
+        return true;
+    }
+
+    Command::new("gdbus")
+        .args([
+            "call",
+            "--session",
+            "--dest",
+            "org.freedesktop.FileManager1",
+            "--object-path",
+            "/org/freedesktop/FileManager1",
+            "--method",
+            "org.freedesktop.FileManager1.ShowItems",
+        ])
+        .arg(format!("['{uri}']"))
+        .arg("''")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
 fn reveal_file(path: &Path) -> Result<(), RpcErrorPayload> {
     #[cfg(target_os = "macos")]
     {
@@ -402,20 +466,28 @@ fn reveal_file(path: &Path) -> Result<(), RpcErrorPayload> {
     #[cfg(target_os = "windows")]
     {
         let spec = format!("/select,{}", path.display());
-        let status = Command::new("explorer")
+        let status = Command::new("explorer.exe")
             .arg(spec)
             .status()
             .map_err(|error| io_error(error.to_string()))?;
-        if status.success() {
+        if is_windows_explorer_reveal_success(status.code()) {
             Ok(())
         } else {
             Err(internal_error(format!(
-                "explorer exited with {status} for {}",
+                "explorer.exe exited with {status} for {}",
                 path.display()
             )))
         }
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    {
+        if try_reveal_file_via_dbus(path) {
+            return Ok(());
+        }
+        let directory = path.parent().unwrap_or(path);
+        open::that_detached(directory).map_err(|error| io_error(error.to_string()))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         let directory = path.parent().unwrap_or(path);
         open::that_detached(directory).map_err(|error| io_error(error.to_string()))
@@ -621,10 +693,18 @@ struct PendingQuit {
 
 struct GuardInner {
     active: bool,
-    media_active_count: usize,
+    transcode_active_count: usize,
+    forensics_active_count: usize,
     confirmed_allow: bool,
     generation: u64,
     pending: Option<PendingQuit>,
+}
+
+impl GuardInner {
+    fn media_active_count(&self) -> usize {
+        self.transcode_active_count
+            .saturating_add(self.forensics_active_count)
+    }
 }
 
 /// Quit confirmation gate. One unacknowledged request auto-allows after the timeout.
@@ -644,7 +724,8 @@ impl QuitGuard {
         Self {
             inner: Arc::new(Mutex::new(GuardInner {
                 active: false,
-                media_active_count: 0,
+                transcode_active_count: 0,
+                forensics_active_count: 0,
                 confirmed_allow: false,
                 generation: 0,
                 pending: None,
@@ -654,25 +735,33 @@ impl QuitGuard {
 
     pub fn is_active(&self) -> bool {
         let inner = lock(&self.inner);
-        inner.active || inner.media_active_count > 0
+        inner.active || inner.media_active_count() > 0
     }
 
     pub fn has_active_media_jobs(&self) -> bool {
-        lock(&self.inner).media_active_count > 0
+        lock(&self.inner).media_active_count() > 0
     }
 
     pub fn set_active(&self, active: bool) {
         let mut inner = lock(&self.inner);
         inner.active = active;
-        if !active && inner.media_active_count == 0 {
+        if !active && inner.media_active_count() == 0 {
             inner.confirmed_allow = false;
         }
     }
 
-    pub(crate) fn set_media_active_count(&self, count: usize) {
+    pub(crate) fn set_transcode_active_count(&self, count: usize) {
         let mut inner = lock(&self.inner);
-        inner.media_active_count = count;
-        if !inner.active && count == 0 {
+        inner.transcode_active_count = count;
+        if !inner.active && inner.media_active_count() == 0 {
+            inner.confirmed_allow = false;
+        }
+    }
+
+    pub(crate) fn set_forensics_active_count(&self, count: usize) {
+        let mut inner = lock(&self.inner);
+        inner.forensics_active_count = count;
+        if !inner.active && inner.media_active_count() == 0 {
             inner.confirmed_allow = false;
         }
     }
@@ -684,7 +773,7 @@ impl QuitGuard {
     {
         let request_id = {
             let mut inner = lock(&self.inner);
-            if (!inner.active && inner.media_active_count == 0) || inner.confirmed_allow {
+            if (!inner.active && inner.media_active_count() == 0) || inner.confirmed_allow {
                 return false;
             }
             if inner.pending.is_some() {
@@ -728,13 +817,16 @@ impl QuitGuard {
     pub fn confirm(&self, request_id: &str, allow: bool) -> bool {
         let on_allow = {
             let mut inner = lock(&self.inner);
-            let Some(pending) = inner.pending.as_ref() else {
-                return false;
-            };
-            if pending.request_id != request_id {
+            let is_match = inner
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.request_id == request_id);
+            if !is_match {
                 return false;
             }
-            let pending = inner.pending.take().expect("pending checked");
+            let Some(pending) = inner.pending.take() else {
+                return false;
+            };
             cancel_timer(&pending.cancel);
             if allow {
                 inner.confirmed_allow = true;
@@ -755,7 +847,8 @@ impl QuitGuard {
             cancel_timer(&pending.cancel);
         }
         inner.active = false;
-        inner.media_active_count = 0;
+        inner.transcode_active_count = 0;
+        inner.forensics_active_count = 0;
         inner.confirmed_allow = false;
         inner.generation = inner.generation.wrapping_add(1);
     }
@@ -810,13 +903,15 @@ fn fire_timeout(inner: &Mutex<GuardInner>, request_id: &str, generation: u64) {
     }
     let (fired_id, on_allow) = {
         let mut guard = lock(inner);
-        let Some(pending) = guard.pending.as_ref() else {
-            return;
-        };
-        if pending.request_id != request_id || pending.generation != generation || pending.acked {
+        let is_match = guard.pending.as_ref().is_some_and(|pending| {
+            pending.request_id == request_id && pending.generation == generation && !pending.acked
+        });
+        if !is_match {
             return;
         }
-        let pending = guard.pending.take().expect("pending checked");
+        let Some(pending) = guard.pending.take() else {
+            return;
+        };
         let fired_id = pending.request_id.clone();
         guard.confirmed_allow = true;
         (fired_id, pending.on_allow)

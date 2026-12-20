@@ -4,18 +4,20 @@ use crate::actions::CloseWindow;
 use crate::state::{Modal, WorkbenchState};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{LogicalStyledExt, TestSupportExt, TestTextExt};
-use gpui_kit::component::Icon;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     Context, Entity, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     ObjectFit, ParentElement, PinchEvent, Pixels, Point, Rems, Render, RenderImage, ScrollEvent,
     SharedString, Styled, Subscription, WeakFocusHandle, Window, div, img, px, rems,
 };
-use rv_ui_kit::components::MonoButton;
-use rv_ui_kit::components::focus_scope::FocusScope;
+use rv_components::{Icon, MonoButton, MonoButtonVariant};
+use rv_ui_kit::cdk::a11y::FocusTrap;
 use rv_ui_kit::image_zoom::{
-    DOUBLE_CLICK_ZOOM, MAX_ZOOM, MIN_ZOOM, anchor_zoom, fitted_image_box, wheel_zoom_factor,
+    DISCRETE_ZOOM_SMOOTH_TAU_SECS, DOUBLE_CLICK_ZOOM, MAX_ZOOM, MIN_ZOOM,
+    PRECISE_ZOOM_SMOOTH_TAU_SECS, ZoomSmoother, anchor_zoom_in_viewport, clamp_pan,
+    clamp_viewport_pan, fitted_image_box, scroll_zoom_factor,
 };
+use rv_ui_kit::motion::should_animate;
 use rv_ui_kit::theme::metrics;
 use rv_ui_kit::theme::tabular_font_features;
 use std::sync::Arc;
@@ -29,8 +31,9 @@ const TITLE_MAX_W: Pixels = px(180.);
 const SUBTITLE_MAX_W: Pixels = px(120.);
 /// The zoom percentage keeps its width while digits change.
 const ZOOM_LABEL_MIN_W: Rems = rems(48. / rv_core::REM_BASE_PX);
-/// Corner tools (reset, close) are 28 px circles.
-const CORNER_TOOL_RADIUS: Pixels = px(14.);
+/// Corner tool (close) is a 28 px circle (`pill()`).
+/// Inner sprite corner radius inside the 1 px hairline border of `image-viewer-image`.
+const IMAGE_INNER_RADIUS: Pixels = px(rv_core::RADIUS_LG - 1.);
 /// Loading / missing-artwork glyph in an empty frame.
 const PLACEHOLDER_ICON_SIZE: Rems = rems(36. / rv_core::REM_BASE_PX);
 
@@ -41,11 +44,15 @@ pub struct ImageViewerWindow {
     backdrop_pressed: bool,
     drag_origin: Option<Point<Pixels>>,
     drag_pan: (f32, f32),
-    focus: FocusScope,
+    smoother: ZoomSmoother,
+    smooth_armed: bool,
+    last_model_transform: (f32, f32, f32),
+    focus: FocusTrap,
     previous_focus: Option<WeakFocusHandle>,
     did_focus: bool,
     seen_revision: u64,
     _cover_watch: Subscription,
+    _transform_watch: Subscription,
     _activation: Option<Subscription>,
 }
 
@@ -90,23 +97,40 @@ impl ImageViewerWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let focus = FocusScope::new(cx);
+        let focus = FocusTrap::new(cx);
         if native {
             focus.root.focus(window, cx);
         }
-        let cover_tick = state.read(cx).cover_tick().clone();
+        let (cover_tick, transform_tick, initial_transform) = {
+            let s = state.read(cx);
+            let m = s.image_viewer();
+            (
+                s.cover_tick().clone(),
+                s.viewer_transform_tick().clone(),
+                (m.zoom, m.pan_x, m.pan_y),
+            )
+        };
         let _cover_watch = cx.observe(&cover_tick, |_, _, cx| cx.notify());
+        let _transform_watch = cx.observe(&transform_tick, |_, _, cx| cx.notify());
         Self {
             state,
             native,
             backdrop_pressed: false,
             drag_origin: None,
             drag_pan: (0.0, 0.0),
+            smoother: ZoomSmoother::new(
+                initial_transform.0,
+                initial_transform.1,
+                initial_transform.2,
+            ),
+            smooth_armed: false,
+            last_model_transform: initial_transform,
             focus,
             previous_focus: None,
             did_focus: false,
             seen_revision: 0,
             _cover_watch,
+            _transform_watch,
             _activation: None,
         }
     }
@@ -116,63 +140,125 @@ impl ImageViewerWindow {
         cx.defer(move |cx| state.update(cx, |state, cx| state.close_image_viewer(cx)));
     }
 
-    fn apply_zoom(&mut self, next: f32, pan_x: f32, pan_y: f32, cx: &mut Context<Self>) {
+    fn source_image_size(&self, cx: &gpui_kit::App) -> (f32, f32) {
+        self.state
+            .read(cx)
+            .image_viewer_image()
+            .map_or((320.0, 320.0), |img| {
+                let size = img.size(0);
+                (size.width.0.max(1) as f32, size.height.0.max(1) as f32)
+            })
+    }
+
+    fn apply_zoom(
+        &mut self,
+        next: f32,
+        pan_x: f32,
+        pan_y: f32,
+        smooth_tau: Option<f32>,
+        cx: &mut Context<Self>,
+    ) {
         self.state.update(cx, |state, cx| {
             state.set_image_transform(next, pan_x, pan_y, cx);
         });
+        let model = self.state.read(cx).image_viewer();
+        let target = (model.zoom, model.pan_x, model.pan_y);
+        self.last_model_transform = target;
+        if let Some(tau) = smooth_tau
+            && should_animate(cx)
+        {
+            self.smoother.arm(tau, cx.background_executor().now());
+            self.smooth_armed = true;
+        } else {
+            self.smoother.snap(target.0, target.1, target.2);
+            self.smooth_armed = false;
+        }
     }
 
     fn apply_anchored_zoom(
         &mut self,
         target_zoom: f32,
         at: Point<Pixels>,
-        reset_any_subunit: bool,
+        smooth_tau: Option<f32>,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        let model = self.state.read(cx).image_viewer();
+        let (scale, pan_x, pan_y, source_w, source_h) = {
+            let state = self.state.read(cx);
+            let model = state.image_viewer();
+            let (w, h) = self.source_image_size(cx);
+            (model.zoom, model.pan_x, model.pan_y, w, h)
+        };
         let viewport = window.viewport_size();
-        let (zoom, pan_x, pan_y) = anchor_zoom(
-            model.zoom,
-            model.pan_x,
-            model.pan_y,
+        let (zoom, next_pan_x, next_pan_y) = anchor_zoom_in_viewport(
+            scale,
+            pan_x,
+            pan_y,
             target_zoom,
             at.x.as_f32(),
             at.y.as_f32(),
-            viewport.width.as_f32() / 2.0,
-            viewport.height.as_f32() / 2.0,
-            reset_any_subunit,
+            source_w,
+            source_h,
+            viewport.width.as_f32(),
+            viewport.height.as_f32(),
         );
-        self.apply_zoom(zoom, pan_x, pan_y, cx);
+        self.apply_zoom(zoom, next_pan_x, next_pan_y, smooth_tau, cx);
     }
 
     fn zoom_by(
         &mut self,
         factor: f32,
         anchor: Option<Point<Pixels>>,
-        reset_any_subunit: bool,
+        smooth_tau: Option<f32>,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        let model = self.state.read(cx).image_viewer();
+        let (scale, pan_x, pan_y) = {
+            let model = self.state.read(cx).image_viewer();
+            (model.zoom, model.pan_x, model.pan_y)
+        };
         if let Some(at) = anchor {
-            self.apply_anchored_zoom(model.zoom * factor, at, reset_any_subunit, window, cx);
+            self.apply_anchored_zoom(scale * factor, at, smooth_tau, window, cx);
             return;
         }
-        let next = (model.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
-        let (pan_x, pan_y) = if next <= 1.001 && (reset_any_subunit || factor < 1.0) {
+        let next = (scale * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+        let (next_pan_x, next_pan_y) = if next <= 1.001 && factor < 1.0 {
             (0.0, 0.0)
+        } else if factor < 1.0 {
+            let (source_w, source_h) = self.source_image_size(cx);
+            let viewport = window.viewport_size();
+            let (w, h) = fitted_image_box(
+                source_w,
+                source_h,
+                viewport.width.as_f32(),
+                viewport.height.as_f32(),
+                next,
+            );
+            clamp_viewport_pan(
+                pan_x,
+                pan_y,
+                w,
+                h,
+                viewport.width.as_f32(),
+                viewport.height.as_f32(),
+            )
         } else {
-            (model.pan_x, model.pan_y)
+            (pan_x, pan_y)
         };
-        self.apply_zoom(next, pan_x, pan_y, cx);
+        self.apply_zoom(next, next_pan_x, next_pan_y, smooth_tau, cx);
     }
 
     fn toggle_double_zoom(&mut self, at: Point<Pixels>, window: &Window, cx: &mut Context<Self>) {
         if self.state.read(cx).image_viewer().zoom > 1.05 {
-            self.apply_zoom(1.0, 0.0, 0.0, cx);
+            self.apply_zoom(1.0, 0.0, 0.0, Some(DISCRETE_ZOOM_SMOOTH_TAU_SECS), cx);
         } else {
-            self.apply_anchored_zoom(DOUBLE_CLICK_ZOOM, at, true, window, cx);
+            self.apply_anchored_zoom(
+                DOUBLE_CLICK_ZOOM,
+                at,
+                Some(DISCRETE_ZOOM_SMOOTH_TAU_SECS),
+                window,
+                cx,
+            );
         }
     }
 }
@@ -192,10 +278,13 @@ impl Render for ImageViewerWindow {
             self.seen_revision = state.viewer_revision();
             self.drag_origin = None;
             self.backdrop_pressed = false;
+            self.smoother.snap(model.zoom, model.pan_x, model.pan_y);
+            self.smooth_armed = false;
+            self.last_model_transform = (model.zoom, model.pan_x, model.pan_y);
         }
         if !visible {
             self.focus
-                .restore_focus(self.previous_focus.take(), window, cx);
+                .restore_focus_once(&mut self.previous_focus, window, cx);
             self.did_focus = false;
             self.drag_origin = None;
             self.backdrop_pressed = false;
@@ -246,6 +335,39 @@ impl ImageViewerWindow {
         let image = self.state.read(cx).image_viewer_image();
         let loading = self.state.read(cx).image_viewer_loading();
         let viewport = window.viewport_size();
+        let (source_w, source_h) = image.as_ref().map_or((320.0, 320.0), |img| {
+            let size = img.size(0);
+            (size.width.0.max(1) as f32, size.height.0.max(1) as f32)
+        });
+        let model_transform = (zoom, pan_x, pan_y);
+        let externally_changed = (self.last_model_transform.0 - model_transform.0).abs()
+            > f32::EPSILON
+            || (self.last_model_transform.1 - model_transform.1).abs() > f32::EPSILON
+            || (self.last_model_transform.2 - model_transform.2).abs() > f32::EPSILON;
+        let (render_zoom, render_pan_x, render_pan_y) =
+            if externally_changed || !self.smooth_armed || !should_animate(cx) {
+                self.last_model_transform = model_transform;
+                self.smoother.snap(zoom, pan_x, pan_y);
+                self.smooth_armed = false;
+                (zoom, pan_x, pan_y)
+            } else {
+                let (rz, rpx, rpy, animating) = self.smoother.step(
+                    zoom,
+                    pan_x,
+                    pan_y,
+                    source_w,
+                    source_h,
+                    viewport.width.as_f32(),
+                    viewport.height.as_f32(),
+                    cx.background_executor().now(),
+                );
+                if animating {
+                    window.request_animation_frame();
+                } else {
+                    self.smooth_armed = false;
+                }
+                (rz, rpx, rpy)
+            };
         let native = self.native;
         let native_blur = native && cfg!(any(target_os = "macos", target_os = "windows"));
         let white = theme.viewer_fg;
@@ -291,15 +413,27 @@ impl ImageViewerWindow {
                             cx.stop_propagation();
                         }
                         "+" | "=" => {
-                            this.zoom_by(1.25, None, false, window, cx);
+                            this.zoom_by(
+                                1.25,
+                                None,
+                                Some(DISCRETE_ZOOM_SMOOTH_TAU_SECS),
+                                window,
+                                cx,
+                            );
                             cx.stop_propagation();
                         }
                         "-" | "_" => {
-                            this.zoom_by(0.8, None, false, window, cx);
+                            this.zoom_by(
+                                0.8,
+                                None,
+                                Some(DISCRETE_ZOOM_SMOOTH_TAU_SECS),
+                                window,
+                                cx,
+                            );
                             cx.stop_propagation();
                         }
                         "0" => {
-                            this.apply_zoom(1.0, 0.0, 0.0, cx);
+                            this.apply_zoom(1.0, 0.0, 0.0, Some(DISCRETE_ZOOM_SMOOTH_TAU_SECS), cx);
                             cx.stop_propagation();
                         }
                         _ => {}
@@ -319,13 +453,20 @@ impl ImageViewerWindow {
                     .overflow_hidden()
                     .test_support()
                     .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
-                        // GPUI scroll-up is positive; the zoom helper uses DOM wheel signs.
-                        let delta_y = -event.delta.pixel_delta(WHEEL_LINE_HEIGHT).y.as_f32();
-                        let factor = wheel_zoom_factor(delta_y, event.modifiers.control);
+                        let factor = scroll_zoom_factor(
+                            event.delta,
+                            WHEEL_LINE_HEIGHT,
+                            event.modifiers.control,
+                        );
                         if (factor - 1.0).abs() < f32::EPSILON {
                             return;
                         }
-                        this.zoom_by(factor, Some(event.position), false, window, cx);
+                        let smooth_tau = if event.delta.precise() {
+                            Some(PRECISE_ZOOM_SMOOTH_TAU_SECS)
+                        } else {
+                            Some(DISCRETE_ZOOM_SMOOTH_TAU_SECS)
+                        };
+                        this.zoom_by(factor, Some(event.position), smooth_tau, window, cx);
                         cx.stop_propagation();
                     }))
                     .on_pinch(cx.listener(|this, event: &PinchEvent, window, cx| {
@@ -333,17 +474,31 @@ impl ImageViewerWindow {
                         if factor <= 0.0 {
                             return;
                         }
-                        this.zoom_by(factor, Some(event.position), true, window, cx);
+                        this.zoom_by(factor, Some(event.position), None, window, cx);
                         cx.stop_propagation();
                     }))
-                    .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
+                    .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
                         let Some(origin) = this.drag_origin else {
                             return;
                         };
                         let zoom = this.state.read(cx).image_viewer().zoom;
+                        let (source_w, source_h) = this.source_image_size(cx);
+                        let viewport = window.viewport_size();
+                        let viewport_w = viewport.width.as_f32();
+                        let viewport_h = viewport.height.as_f32();
+                        let (image_w, image_h) =
+                            fitted_image_box(source_w, source_h, viewport_w, viewport_h, zoom);
                         let dx = event.position.x.as_f32() - origin.x.as_f32();
                         let dy = event.position.y.as_f32() - origin.y.as_f32();
-                        this.apply_zoom(zoom, this.drag_pan.0 + dx, this.drag_pan.1 + dy, cx);
+                        let (pan_x, pan_y) = clamp_pan(
+                            this.drag_pan.0 + dx,
+                            this.drag_pan.1 + dy,
+                            image_w,
+                            image_h,
+                            viewport_w,
+                            viewport_h,
+                        );
+                        this.apply_zoom(zoom, pan_x, pan_y, None, cx);
                     }))
                     .on_mouse_up(
                         MouseButton::Left,
@@ -359,9 +514,9 @@ impl ImageViewerWindow {
                     )
                     .child(stage_image(
                         image,
-                        zoom,
-                        pan_x,
-                        pan_y,
+                        render_zoom,
+                        render_pan_x,
+                        render_pan_y,
                         viewport.width.as_f32(),
                         viewport.height.as_f32(),
                         loading,
@@ -389,8 +544,8 @@ impl ImageViewerWindow {
                                 this.flex_row_reverse()
                             })
                             .items_center()
-                            .gap_2()
-                            .px_3()
+                            .gap(metrics::SPACE_8)
+                            .px(metrics::SPACE_12)
                             .h(metrics::CONTROL_H_XL)
                             .rounded_full()
                             .bg(theme.viewer_surface.opacity(0.68))
@@ -433,16 +588,26 @@ impl ImageViewerWindow {
                                     .h(metrics::ICON_SIZE_MD)
                                     .bg(white.opacity(0.15)),
                             )
-                            .child(viewer_toolbar_tool(
-                                "image-viewer-zoom-out",
-                                IconName::ZoomOut,
-                                zoom_out,
-                                &theme,
-                                cx.listener(|this, _event, window, cx| {
+                            .child({
+                                let on_zoom_out = cx.listener(|this, _event, window, cx| {
                                     cx.stop_propagation();
-                                    this.zoom_by(0.8, None, false, window, cx);
-                                }),
-                            ))
+                                    this.zoom_by(
+                                        0.8,
+                                        None,
+                                        Some(DISCRETE_ZOOM_SMOOTH_TAU_SECS),
+                                        window,
+                                        cx,
+                                    );
+                                });
+                                viewer_toolbar_tool(
+                                    "image-viewer-zoom-out",
+                                    IconName::ZoomOut,
+                                    zoom_out,
+                                    &theme,
+                                    cx,
+                                    on_zoom_out,
+                                )
+                            })
                             .child(
                                 div()
                                     .id("image-viewer-zoom")
@@ -456,16 +621,46 @@ impl ImageViewerWindow {
                                     .child(zoom_label)
                                     .test_support(),
                             )
-                            .child(viewer_toolbar_tool(
-                                "image-viewer-zoom-in",
-                                IconName::ZoomIn,
-                                zoom_in,
-                                &theme,
-                                cx.listener(|this, _event, window, cx| {
+                            .child({
+                                let on_zoom_in = cx.listener(|this, _event, window, cx| {
                                     cx.stop_propagation();
-                                    this.zoom_by(1.25, None, false, window, cx);
-                                }),
-                            )),
+                                    this.zoom_by(
+                                        1.25,
+                                        None,
+                                        Some(DISCRETE_ZOOM_SMOOTH_TAU_SECS),
+                                        window,
+                                        cx,
+                                    );
+                                });
+                                viewer_toolbar_tool(
+                                    "image-viewer-zoom-in",
+                                    IconName::ZoomIn,
+                                    zoom_in,
+                                    &theme,
+                                    cx,
+                                    on_zoom_in,
+                                )
+                            })
+                            .child({
+                                let on_reset = cx.listener(|this, _event, _window, cx| {
+                                    cx.stop_propagation();
+                                    this.apply_zoom(
+                                        1.0,
+                                        0.0,
+                                        0.0,
+                                        Some(DISCRETE_ZOOM_SMOOTH_TAU_SECS),
+                                        cx,
+                                    );
+                                });
+                                viewer_toolbar_tool(
+                                    "image-viewer-reset",
+                                    IconName::RotateCcw,
+                                    reset_label,
+                                    &theme,
+                                    cx,
+                                    on_reset,
+                                )
+                            }),
                     )
                     .test_support(),
             )
@@ -475,7 +670,7 @@ impl ImageViewerWindow {
                     .top(metrics::SPACE_20)
                     .flex_row_dir(cx)
                     .items_center()
-                    .gap_2()
+                    .gap(metrics::SPACE_8)
                     .when(rv_core::is_rtl_locale(locale), |this| {
                         this.left(metrics::SPACE_20)
                     })
@@ -489,26 +684,20 @@ impl ImageViewerWindow {
                             cx.stop_propagation();
                         }),
                     )
-                    .child(viewer_tool(
-                        "image-viewer-reset",
-                        IconName::RotateCcw,
-                        reset_label,
-                        &theme,
-                        cx.listener(|this, _event, _window, cx| {
-                            cx.stop_propagation();
-                            this.apply_zoom(1.0, 0.0, 0.0, cx);
-                        }),
-                    ))
-                    .child(viewer_tool(
-                        "image-viewer-close",
-                        IconName::X,
-                        close_label,
-                        &theme,
-                        cx.listener(|this, _event, _window, cx| {
+                    .child({
+                        let on_close = cx.listener(|this, _event, _window, cx| {
                             cx.stop_propagation();
                             this.close_from_user(cx);
-                        }),
-                    )),
+                        });
+                        viewer_tool(
+                            "image-viewer-close",
+                            IconName::X,
+                            close_label,
+                            &theme,
+                            cx,
+                            on_close,
+                        )
+                    }),
             )
     }
 }
@@ -518,20 +707,13 @@ fn viewer_tool(
     icon: IconName,
     label: &'static str,
     theme: &rv_ui_kit::theme::MonoTheme,
+    cx: &gpui_kit::App,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
 ) -> impl IntoElement {
-    let white = theme.viewer_fg;
-    let theme = *theme;
     MonoButton::icon_only(id, icon, label)
-        .build_base(&theme)
-        .rounded(CORNER_TOOL_RADIUS)
-        .bg(theme.viewer_surface.opacity(0.80))
-        .text_color(white)
-        .hover(move |style| style.bg(theme.viewer_control_hover.opacity(0.86)))
-        .active(move |style| style.bg(theme.viewer_control_active.opacity(0.92)))
-        // [DOMAIN_EXCEPTION] image viewer dark-chrome hairline
-        .border_1()
-        .border_color(white.opacity(0.16))
+        .variant(MonoButtonVariant::Viewer)
+        .pill()
+        .build(theme, cx)
         .on_click(on_click)
 }
 
@@ -540,16 +722,13 @@ fn viewer_toolbar_tool(
     icon: IconName,
     label: &'static str,
     theme: &rv_ui_kit::theme::MonoTheme,
+    cx: &gpui_kit::App,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
 ) -> impl IntoElement {
-    let white = theme.viewer_fg;
     MonoButton::icon_only(id, icon, label)
-        .build_base(theme)
-        .rounded(metrics::RADIUS_LG)
-        .bg(gpui_kit::transparent_black())
-        .text_color(white.opacity(0.86))
-        .hover(move |style| style.bg(white.opacity(0.15)))
-        .active(move |style| style.bg(white.opacity(0.22)))
+        .variant(MonoButtonVariant::ViewerGhost)
+        .pill()
+        .build(theme, cx)
         .on_click(on_click)
 }
 
@@ -607,7 +786,6 @@ fn stage_image(
             rv_core::ElevationLevel::ViewerStage,
             &theme,
         ))
-        .overflow_hidden()
         .aria_label(SharedString::from(label))
         .on_mouse_down(
             MouseButton::Left,
@@ -619,9 +797,14 @@ fn stage_image(
                     this.toggle_double_zoom(event.position, window, cx);
                     return;
                 }
-                let model = this.state.read(cx).image_viewer();
+                let (zoom, pan_x, pan_y) = {
+                    let model = this.state.read(cx).image_viewer();
+                    (model.zoom, model.pan_x, model.pan_y)
+                };
+                this.smoother.snap(zoom, pan_x, pan_y);
+                this.smooth_armed = false;
                 this.drag_origin = Some(event.position);
-                this.drag_pan = (model.pan_x, model.pan_y);
+                this.drag_pan = (pan_x, pan_y);
             }),
         )
         .on_mouse_up(
@@ -633,7 +816,12 @@ fn stage_image(
             }),
         );
     let frame = if let Some(image) = image {
-        frame.child(img(image).size_full().object_fit(ObjectFit::Contain))
+        frame.child(
+            img(image)
+                .size_full()
+                .rounded(IMAGE_INNER_RADIUS)
+                .object_fit(ObjectFit::Contain),
+        )
     } else {
         let icon = if loading {
             IconName::Disc3

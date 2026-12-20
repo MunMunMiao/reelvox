@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use gpui_kit::{App, Context, Entity, Pixels, SharedString, Size, Window, px, size};
 use rv_app::{PlaybackUiSnapshot, TranscodeJobPhase, TranscodeJobRecord};
+use rv_components::ToastTone;
 use rv_core::{
     OpenToolWindowInput, PlaybackMode, TabRecord, WindowBounds as StoredBounds, WindowIdParams,
     WorkspaceState,
@@ -13,7 +14,6 @@ use rv_plugin_api::{
     HostEvent, Invocation, LaunchPlan, NowPlaying, PlayerSnapshot, PluginHost, ReopenAction,
     SurfaceKind,
 };
-use rv_ui_kit::components::ToastTone;
 
 use super::{CoverTick, ToolWindowRecord, WorkbenchState};
 use crate::app::SavedDisplay;
@@ -21,6 +21,8 @@ use crate::plugins::PluginRegistry;
 
 const MAIN_DISPLAY_KEY: &str = "main";
 const DEFAULT_TOOL_WINDOW_SIZE: Size<Pixels> = size(px(640.), px(520.));
+const DSP_TOOL_WINDOW_DEFAULT_SIZE: Size<Pixels> = size(px(640.), px(460.));
+const COMPACT_TOOL_BAR_HEIGHT: i32 = 28;
 
 pub(crate) fn player_snapshot_from_ui(snap: &PlaybackUiSnapshot) -> PlayerSnapshot {
     PlayerSnapshot {
@@ -48,6 +50,41 @@ pub(crate) fn player_snapshot_from_ui(snap: &PlaybackUiSnapshot) -> PlayerSnapsh
         duration: snap.player_state.duration,
         committed: snap.committed,
     }
+}
+
+/// Returns `true` when fields observed by shell/workbench views changed, ignoring pure playhead
+/// ticks (`position_sec` / `current_time`) that only `PlaybackProgressView` and `PlayerChanged`
+/// subscribers care about.
+fn playback_snapshot_changed_for_workbench(
+    prev: &PlaybackUiSnapshot,
+    next: &PlaybackUiSnapshot,
+) -> bool {
+    if prev.committed != next.committed || prev.playing_track != next.playing_track {
+        return true;
+    }
+    let a = &prev.player_state;
+    let b = &next.player_state;
+    a.status != b.status
+        || a.track_id != b.track_id
+        || a.title != b.title
+        || a.artist != b.artist
+        || a.album != b.album
+        || a.has_cover != b.has_cover
+        || a.cover_hash != b.cover_hash
+        || a.container != b.container
+        || a.codec != b.codec
+        || a.bit_depth != b.bit_depth
+        || a.sample_rate != b.sample_rate
+        || a.bitrate != b.bitrate
+        || a.duration.to_bits() != b.duration.to_bits()
+        || a.volume.to_bits() != b.volume.to_bits()
+        || a.muted != b.muted
+        || a.mode != b.mode
+        || a.queue != b.queue
+        || a.error_message != b.error_message
+        || a.signal_path != b.signal_path
+        || a.volume_locked != b.volume_locked
+        || a.volume_lock_reason != b.volume_lock_reason
 }
 
 pub(super) fn tool_display_key(entry_id: &str) -> String {
@@ -87,6 +124,10 @@ impl WorkbenchState {
 
     pub(crate) fn cover_tick(&self) -> &Entity<CoverTick> {
         &self.cover_tick
+    }
+
+    pub(crate) fn viewer_transform_tick(&self) -> &Entity<u64> {
+        &self.viewer_transform_tick
     }
 
     pub(crate) fn plugin_host(&self, tab_id: Option<SharedString>) -> PluginHost {
@@ -160,9 +201,38 @@ impl WorkbenchState {
                 (Some(cmd), Some(inv)) => entry.plan_command(cmd, inv.clone(), host, cx),
                 _ => entry.plan_default(host, cx),
             })?;
+        let default_size = match entry.manifest().surface {
+            SurfaceKind::ToolWindow { default_size } => default_size,
+            SurfaceKind::CanvasBlock { .. } => DEFAULT_TOOL_WINDOW_SIZE,
+        };
+        if command_id.is_none() {
+            return Some(self.open_tool_window_for_tab(
+                canonical_id,
+                plan,
+                None,
+                None,
+                default_size,
+                cx,
+            ));
+        }
         match entry.manifest().surface {
             SurfaceKind::CanvasBlock { .. } => {
-                self.open_canvas_block(canonical_id, plan, command_id, invocation, cx)
+                if let Some(existing) = self
+                    .workspace
+                    .find_tab_by_run_id(canonical_id, &plan.run_id)
+                    .cloned()
+                {
+                    Some(self.reopen_canvas_tab(existing, plan, command_id, invocation, cx))
+                } else {
+                    Some(self.open_tool_window_for_tab(
+                        canonical_id,
+                        plan,
+                        command_id,
+                        invocation,
+                        default_size,
+                        cx,
+                    ))
+                }
             }
             SurfaceKind::ToolWindow { default_size } => Some(self.open_tool_window_for_tab(
                 canonical_id,
@@ -182,6 +252,24 @@ impl WorkbenchState {
         cx: &mut Context<Self>,
     ) -> Option<String> {
         self.launch_planned_entry(entry_id, None, None, cx)
+    }
+
+    pub fn open_entry_in_tool_window(
+        &mut self,
+        entry_id: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        if self.is_welcome_active() {
+            return None;
+        }
+        let entry = PluginRegistry::global(cx).entry(entry_id)?.clone();
+        let canonical_id = entry.manifest().id;
+        let default_size = match entry.manifest().surface {
+            SurfaceKind::ToolWindow { default_size } => default_size,
+            SurfaceKind::CanvasBlock { .. } => DEFAULT_TOOL_WINDOW_SIZE,
+        };
+        let plan = self.with_host_write_queue(None, cx, |host, cx| entry.plan_default(host, cx))?;
+        Some(self.open_tool_window_for_tab(canonical_id, plan, None, None, default_size, cx))
     }
 
     pub fn run_plugin_command(
@@ -307,17 +395,22 @@ impl WorkbenchState {
             .tool_windows
             .values()
             .find(|rec| rec.tab.id == tab_id)?;
+        let bar_h = if rec.entry_id == rv_plugin_dsp::WINDOW_ID {
+            COMPACT_TOOL_BAR_HEIGHT
+        } else {
+            rv_core::TOP_BAR_HEIGHT
+        };
         if crate::app::is_tool_window_handle(&rec.window_id, window.window_handle(), cx) {
             let vp = window.viewport_size();
             return Some(size(
                 px(f32::from(vp.width).max(1.0)),
-                px((f32::from(vp.height) - rv_core::TOP_BAR_HEIGHT as f32).max(1.0)),
+                px((f32::from(vp.height) - bar_h as f32).max(1.0)),
             ));
         }
         rec.bounds.as_ref().map(|b| {
             size(
                 px(b.width.max(1) as f32),
-                px((b.height - i64::from(rv_core::TOP_BAR_HEIGHT)).max(1) as f32),
+                px((b.height - i64::from(bar_h)).max(1) as f32),
             )
         })
     }
@@ -391,13 +484,18 @@ impl WorkbenchState {
         let Some(rec) = self.tool_windows.get(window_id) else {
             return (None, None, DEFAULT_TOOL_WINDOW_SIZE);
         };
+        let fallback_size = if rec.entry_id == rv_plugin_dsp::WINDOW_ID {
+            DSP_TOOL_WINDOW_DEFAULT_SIZE
+        } else {
+            DEFAULT_TOOL_WINDOW_SIZE
+        };
         let default_size = PluginRegistry::global(cx)
             .entry(&rec.entry_id)
             .and_then(|entry| match entry.manifest().surface {
                 SurfaceKind::ToolWindow { default_size } => Some(default_size),
                 SurfaceKind::CanvasBlock { .. } => None,
             })
-            .unwrap_or(DEFAULT_TOOL_WINDOW_SIZE);
+            .unwrap_or(fallback_size);
         let saved = self.window_displays.get(&tool_display_key(&rec.entry_id));
         let bounds = saved
             .map(|s| s.bounds.clone())
@@ -563,10 +661,11 @@ impl WorkbenchState {
 
     pub(crate) fn sync_canvas_layout_slice(&mut self, cx: &mut Context<Self>) {
         let rtl = self.is_rtl();
+        let menu_h = self.in_window_menu_height();
         let workspace = self.workspace.clone();
         let entries = PluginRegistry::global(cx).entry_map();
         self.canvas_layout.update(cx, |slice, cx| {
-            slice.sync(rtl, &workspace, Some(&entries), cx);
+            slice.sync(rtl, menu_h, &workspace, Some(&entries), cx);
         });
     }
 
@@ -709,11 +808,16 @@ impl WorkbenchState {
     pub(crate) fn refresh_playback_snapshot(&mut self, cx: &mut Context<Self>) {
         let prev_mode = self.playback_snapshot.player_state.mode;
         let next = self.app.playback().snapshot();
+        let workbench_changed =
+            playback_snapshot_changed_for_workbench(&self.playback_snapshot, &next);
         let plugin_snap = player_snapshot_from_ui(&next);
         self.playback_snapshot = next;
-        self.plugin_services.snapshot.update(cx, |snapshot, _| {
-            snapshot.player = plugin_snap.clone();
-        });
+        let player_slice_changed = self.plugin_services.snapshot.read(cx).player != plugin_snap;
+        if player_slice_changed {
+            self.plugin_services.snapshot.update(cx, |snapshot, _| {
+                snapshot.player = plugin_snap.clone();
+            });
+        }
         let emit_player = match self.last_emitted_player.as_ref() {
             None => true,
             Some(prev) => {
@@ -731,7 +835,7 @@ impl WorkbenchState {
         }
         if self.playback_snapshot.player_state.mode != prev_mode {
             self.reapply_appearance(cx);
-        } else {
+        } else if workbench_changed {
             cx.notify();
         }
     }
@@ -808,7 +912,7 @@ impl WorkbenchState {
     }
 
     pub fn set_playback_mode(&mut self, mode: PlaybackMode, cx: &mut Context<Self>) {
-        let mut playback = self.settings.playback;
+        let mut playback = self.settings.playback.clone();
         if playback.mode == mode && self.playback_snapshot.player_state.mode == mode {
             return;
         }

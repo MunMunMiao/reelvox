@@ -1,6 +1,25 @@
-//! Popovers, skill picker, model choice, and composer/rename input events.
+//! Popovers, slash command/skill picker, attachment state, and composer/rename input events.
 
 use super::*;
+use rv_components::is_ime_composing;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SlashCommandKind {
+    Compact,
+    New,
+    Undo,
+    Clear,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SlashEntry {
+    Command {
+        kind: SlashCommandKind,
+        slash: &'static str,
+        description: String,
+    },
+    Skill(Box<SkillSummary>),
+}
 
 #[derive(Default)]
 pub(super) struct Composition {
@@ -83,16 +102,6 @@ impl ChatView {
         }
     }
 
-    pub(crate) fn toggle_plus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let was_open = self.plus_open;
-        self.dismiss_popovers(window, cx);
-        if !was_open {
-            self.plus_focus.focus(window, cx);
-            self.plus_open = true;
-        }
-        cx.notify();
-    }
-
     pub(crate) fn toggle_attach_tracks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.selected_track_count(cx) == 0 {
             return;
@@ -107,15 +116,161 @@ impl ChatView {
         cx.notify();
     }
 
-    pub(crate) fn open_skill_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.force_skill_picker = true;
-        self.slash_dismissed = false;
-        self.plus_open = false;
-        self.skill_scroll.set_offset(gpui_kit::Point::default());
-        self.skill_cursor = 0;
-        self.composer
-            .update(cx, |input, cx| input.focus(window, cx));
+    pub(crate) fn toggle_attach_playing(&mut self, cx: &mut Context<Self>) {
+        self.attach_playing_track = !self.attach_playing_track;
         cx.notify();
+    }
+
+    pub(crate) fn clear_playing_attachment(&mut self, cx: &mut Context<Self>) {
+        self.attach_playing_track = false;
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_attach_worklist(&mut self, cx: &mut Context<Self>) {
+        self.attach_worklist_summary = !self.attach_worklist_summary;
+        cx.notify();
+    }
+
+    pub(crate) fn clear_worklist_attachment(&mut self, cx: &mut Context<Self>) {
+        self.attach_worklist_summary = false;
+        cx.notify();
+    }
+
+    pub(crate) fn remove_attached_file(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index < self.attached_files.len() {
+            self.attached_files.remove(index);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn pick_attachment_files(&mut self, cx: &mut Context<Self>) {
+        if self.busy_action || !self.host.services().native_dialogs_enabled(cx) {
+            return;
+        }
+        self.spawn_io(
+            cx,
+            async move {
+                let handles = rfd::AsyncFileDialog::new().pick_files().await?;
+                let mut attached = Vec::with_capacity(handles.len());
+                for handle in handles {
+                    let path = handle.path().to_path_buf();
+                    let name = handle.file_name();
+                    let ext = path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let is_image = matches!(
+                        ext.as_str(),
+                        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "svg"
+                    );
+                    let content_snippet = if is_image {
+                        None
+                    } else {
+                        tokio::fs::read_to_string(&path).await.ok().map(|mut text| {
+                            const MAX_CHARS: usize = 16_384;
+                            if text.chars().count() > MAX_CHARS {
+                                text = text.chars().take(MAX_CHARS).collect();
+                            }
+                            text
+                        })
+                    };
+                    attached.push(AttachedFile {
+                        name,
+                        path: path.display().to_string(),
+                        content_snippet,
+                        is_image,
+                    });
+                }
+                Some(attached)
+            },
+            |pane, picked, cx| {
+                if let Some(files) = picked {
+                    for file in files {
+                        if !pane.attached_files.iter().any(|f| f.path == file.path) {
+                            pane.attached_files.push(file);
+                        }
+                    }
+                    cx.notify();
+                }
+            },
+        );
+    }
+
+    pub(crate) fn filtered_slash_commands(
+        &self,
+        cx: &App,
+    ) -> Vec<(SlashCommandKind, &'static str, String)> {
+        let query = if self.chat.draft.starts_with('/') {
+            self.chat.draft[1..].trim().to_lowercase()
+        } else {
+            String::new()
+        };
+        [
+            (
+                SlashCommandKind::Compact,
+                "/compact",
+                self.t(cx, "agent.slash.cmd.compact"),
+            ),
+            (
+                SlashCommandKind::New,
+                "/new",
+                self.t(cx, "agent.slash.cmd.new"),
+            ),
+            (
+                SlashCommandKind::Undo,
+                "/undo",
+                self.t(cx, "agent.slash.cmd.undo"),
+            ),
+            (
+                SlashCommandKind::Clear,
+                "/clear",
+                self.t(cx, "agent.slash.cmd.clear"),
+            ),
+        ]
+        .into_iter()
+        .filter(|(_, slash, desc)| {
+            query.is_empty()
+                || slash[1..].contains(&query)
+                || slash.contains(&query)
+                || desc.to_lowercase().contains(&query)
+        })
+        .collect()
+    }
+
+    pub(crate) fn filtered_slash_entries(&self, cx: &App) -> Vec<SlashEntry> {
+        let cmds = self.filtered_slash_commands(cx);
+        let skills = self.filtered_skills();
+        let mut entries = Vec::with_capacity(cmds.len() + skills.len());
+        for (kind, slash, description) in cmds {
+            entries.push(SlashEntry::Command {
+                kind,
+                slash,
+                description,
+            });
+        }
+        for skill in skills {
+            entries.push(SlashEntry::Skill(Box::new(skill)));
+        }
+        entries
+    }
+
+    pub(crate) fn execute_slash_command(&mut self, kind: SlashCommandKind, cx: &mut Context<Self>) {
+        self.clear_submitted_draft(cx);
+        self.skill_cursor = 0;
+        match kind {
+            SlashCommandKind::Compact => self.compact_active(cx),
+            SlashCommandKind::New => self.new_chat(cx),
+            SlashCommandKind::Undo => self.undo_latest_batch(cx),
+            SlashCommandKind::Clear => self.clear_display(cx),
+        }
+    }
+
+    pub(crate) fn execute_slash_entry(&mut self, entry: SlashEntry, cx: &mut Context<Self>) {
+        match entry {
+            SlashEntry::Command { kind, .. } => self.execute_slash_command(kind, cx),
+            SlashEntry::Skill(skill) => self.pick_skill(skill.name, cx),
+        }
     }
 
     #[cfg_attr(
@@ -129,7 +284,7 @@ impl ChatView {
     }
 
     pub(crate) fn move_skill_cursor(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let len = self.filtered_skills().len();
+        let len = self.filtered_slash_entries(cx).len();
         if len == 0 {
             return;
         }
@@ -175,20 +330,6 @@ impl ChatView {
             .open_settings_page(CHAT_PLUGIN, page, cx);
     }
 
-    pub(crate) fn toggle_model_popover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_streaming() || self.busy_action || self.effective_provider().is_none() {
-            return;
-        }
-        let was_open = self.model_open;
-        self.dismiss_popovers(window, cx);
-        if !was_open {
-            self.model_open = true;
-            self.model_scroll.set_offset(gpui_kit::Point::default());
-            self.model_menu_focus.focus(window, cx);
-        }
-        cx.notify();
-    }
-
     #[cfg(feature = "test-support")]
     pub fn choose_model(
         &mut self,
@@ -197,24 +338,24 @@ impl ChatView {
         model: String,
         cx: &mut Context<Self>,
     ) {
-        if self.is_streaming() || self.busy_action {
-            return;
-        }
-        let changed =
-            self.chat.provider_id != Some(provider_id) || self.chat.model.as_ref() != Some(&model);
-        self.chat.provider_id = Some(provider_id);
-        self.chat.reasoning_effort = rv_core::clamp_reasoning_effort(
-            rv_core::resolve_supported_reasoning_efforts(kind, &model),
-            self.chat.reasoning_effort,
-        );
-        self.chat.model = Some(model);
-        self.write_chat(cx);
-        if changed {
-            self.conversation.context_override = None;
-            self.conversation.persisted_context_tokens = 0;
-            self.reload_messages(false, cx);
-        }
-        cx.notify();
+        let effort = self
+            .providers
+            .iter()
+            .find(|p| p.id == provider_id)
+            .and_then(|p| {
+                super::model_effort::effective_effort_for_selection(
+                    p,
+                    &model,
+                    self.chat.reasoning_effort,
+                )
+            })
+            .or_else(|| {
+                rv_core::clamp_reasoning_effort(
+                    rv_core::resolve_supported_reasoning_efforts(kind, &model),
+                    self.chat.reasoning_effort,
+                )
+            });
+        self.choose_model_with_effort(provider_id, kind, model, effort, cx);
     }
 
     #[cfg_attr(
@@ -299,12 +440,19 @@ impl ChatView {
                 }
             }
             InputEvent::PressEnter { shift, .. } if !shift && composer::is_submit(event) => {
+                if is_ime_composing(input, cx)
+                    || self
+                        .composer_ime
+                        .intercept_enter(cx.background_executor().now())
+                {
+                    return;
+                }
                 if self.skill_popup_open() {
-                    let skills = self.filtered_skills();
-                    if !skills.is_empty() {
-                        let index = self.skill_cursor.min(skills.len() - 1);
-                        if let Some(skill) = skills.get(index).cloned() {
-                            self.pick_skill(skill.name, cx);
+                    let entries = self.filtered_slash_entries(cx);
+                    if !entries.is_empty() {
+                        let index = self.skill_cursor.min(entries.len() - 1);
+                        if let Some(entry) = entries.get(index).cloned() {
+                            self.execute_slash_entry(entry, cx);
                         }
                         return;
                     }
@@ -317,7 +465,7 @@ impl ChatView {
 
     pub(super) fn on_rename_event(
         &mut self,
-        _input: &Entity<InputState>,
+        input: &Entity<InputState>,
         event: &InputEvent,
         cx: &mut Context<Self>,
     ) {
@@ -334,7 +482,16 @@ impl ChatView {
                     self.host.services().note_text_editing(false, cx);
                 }
             }
-            InputEvent::PressEnter { shift: false, .. } => self.commit_rename(cx),
+            InputEvent::PressEnter { shift: false, .. } => {
+                if is_ime_composing(input, cx)
+                    || self
+                        .rename_ime
+                        .intercept_enter(cx.background_executor().now())
+                {
+                    return;
+                }
+                self.commit_rename(cx);
+            }
             InputEvent::Change => cx.notify(),
             _ => {}
         }
@@ -407,6 +564,7 @@ pub fn skill_key(skill: &SkillSummary) -> String {
     let source = match skill.source {
         rv_core::SkillSourceKind::Builtin => "builtin",
         rv_core::SkillSourceKind::User => "user",
+        rv_core::SkillSourceKind::Remote => "remote",
     };
     format!("{source}-{}", skill.name)
 }

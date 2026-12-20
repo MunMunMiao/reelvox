@@ -1,32 +1,31 @@
-//! Appearance tab: light/dark mode, UI font size, and the 10 built-in color themes.
+//! Appearance & Language tab: regionless language selector, light/dark mode, UI font size,
+//! and the 4 swatchless archival color themes.
 
-use gpui_kit::assets::IconName;
-use gpui_kit::base::{LogicalStyledExt as _, RadioGroup, TestSupportExt};
-use gpui_kit::component::Icon;
+use gpui_kit::base::RadioGroup;
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, FontWeight, IntoElement, Pixels, SharedString, div, px};
+use gpui_kit::{AnyElement, Context, IntoElement, SharedString, Window, div, px};
+use rv_components::{
+    ControlSize, FieldRow, MonoSelect, MonoSelectItem, SectionHeader, SettingsCard,
+    ThemePreviewCard,
+};
 use rv_core::{ColorThemeId, ThemePreference, UiFontSize};
-use rv_plugin_api::settings::{segmented_tabs_control, segmented_tabs_with_icons};
-use rv_ui_kit::components::badges::{BadgeVariant, StatusBadge};
-use rv_ui_kit::components::{FieldRow, SectionHeader, SelectableCard};
-use rv_ui_kit::theme::{MonoTheme, metrics};
+use rv_plugin_api::settings::segmented_tabs_control;
+use rv_ui_kit::theme::metrics;
 
 use super::SettingsDialogView;
 
-/// Dialog width breakpoint at or above which the color-theme picker uses two columns.
 const THEME_GRID_TWO_COL_MIN_W: f32 = 640.;
-/// Width of the miniature live workbench swatch inside each theme card.
-const SWATCH_W: Pixels = px(48.);
-/// Height of the miniature live workbench swatch inside each theme card.
-const SWATCH_H: Pixels = px(34.);
-/// Height of the top chrome strip inside the miniature workbench swatch.
-const SWATCH_CHROME_H: Pixels = px(8.);
-/// Diameter of the accent indicator dot inside the swatch chrome strip.
-const SWATCH_DOT_SIZE: Pixels = px(4.);
-/// Width of the left sidebar pane inside the miniature swatch's 3-pane bento body.
-const SWATCH_SIDE_W: Pixels = px(11.);
-/// Width of the accent pill pane inside the miniature swatch's 3-pane bento body.
-const SWATCH_ACCENT_W: Pixels = px(10.);
+const LOCALE_SELECT_W: gpui_kit::Pixels = px(196.);
+
+pub(super) type LocaleChoice = MonoSelectItem<rv_core::Locale>;
+
+pub(super) fn locale_choice(locale: rv_core::Locale) -> LocaleChoice {
+    LocaleChoice::new(
+        format!("settings-locale-{}", locale.code()),
+        locale.display_name(),
+        locale,
+    )
+}
 
 fn theme_grid_cols(dialog_width: f32) -> u16 {
     if dialog_width >= THEME_GRID_TWO_COL_MIN_W {
@@ -36,25 +35,24 @@ fn theme_grid_cols(dialog_width: f32) -> u16 {
     }
 }
 
-/// Rows for the Appearance tab: mode, font size, and the 10 built-in color themes.
 pub(super) fn render_rows(
     view: &mut SettingsDialogView,
     dialog_width: f32,
+    window: &mut Window,
     cx: &mut Context<SettingsDialogView>,
 ) -> Vec<AnyElement> {
     let state = view.state.clone();
-    let (theme, settings_theme, active_color_theme, active_font_size, is_dark, rtl) = {
+    let (theme, locale, settings_theme, active_color_theme, active_font_size, rtl) = {
         let snapshot = state.read(cx);
         (
             snapshot.mono_theme(),
+            snapshot.locale(),
             snapshot.settings().theme,
             snapshot.color_theme(),
             snapshot.ui_font_size(),
-            snapshot.is_dark(),
             snapshot.is_rtl(),
         )
     };
-    let locale = state.read(cx).locale();
     let text = move |key: &str| rv_i18n::t(locale, key).to_owned();
     let highlighted = view.highlighted_item.clone();
     let mark = |id: &str| highlighted.as_deref() == Some(id);
@@ -64,16 +62,29 @@ pub(super) fn render_rows(
     rows.push(
         SectionHeader::new(
             "settings-appearance-mode",
-            text("settings.appearance.modeGroup"),
+            text("settings.general.appearanceGroup"),
             theme,
         )
         .highlighted(mark("appearance"))
         .into_any_element(),
     );
 
-    view.reveal_row(&view.scroll, "theme", rows.len());
+    if view.locale_select.read(cx).selected_value() != Some(&locale) {
+        view.locale_select.update(cx, |select, cx| {
+            select.set_selected_value(&locale, window, cx);
+        });
+    }
+    let locale_control = MonoSelect::new(&view.locale_select, theme)
+        .id("settings-locale-trigger")
+        .size(ControlSize::Default)
+        .accessibility_label(text("settings.general.language"))
+        .w(LOCALE_SELECT_W);
+    let language_row = FieldRow::new("language", text("settings.general.language"), theme)
+        .highlighted(mark("language"))
+        .control(locale_control);
+
     let mode_state = state.clone();
-    let appearance = segmented_tabs_with_icons(
+    let appearance = segmented_tabs_control(
         (
             "settings-theme-options",
             text("settings.general.appearance"),
@@ -83,34 +94,26 @@ pub(super) fn render_rows(
                 "settings-theme-system",
                 text("shell.theme.system"),
                 ThemePreference::System,
-                Some(IconName::Monitor),
             ),
             (
                 "settings-theme-light",
                 text("shell.theme.light"),
                 ThemePreference::Light,
-                Some(IconName::Sun),
             ),
             (
                 "settings-theme-dark",
                 text("shell.theme.dark"),
                 ThemePreference::Dark,
-                Some(IconName::Moon),
             ),
         ],
         settings_theme,
         &theme,
         move |pref, cx| mode_state.update(cx, |state, cx| state.set_theme(pref, cx)),
     );
-    rows.push(
-        FieldRow::new("theme", text("settings.general.appearance"), theme)
-            .hint(Some(text("settings.general.appearanceHint").into()))
-            .highlighted(mark("theme"))
-            .control(appearance)
-            .into_any_element(),
-    );
+    let theme_row = FieldRow::new("theme", text("settings.general.appearance"), theme)
+        .highlighted(mark("theme"))
+        .control(appearance);
 
-    view.reveal_row(&view.scroll, "font-size", rows.len());
     let font_state = state.clone();
     let font_size_control = segmented_tabs_control(
         (
@@ -143,14 +146,24 @@ pub(super) fn render_rows(
         &theme,
         move |size, cx| font_state.update(cx, |state, cx| state.set_ui_font_size(size, cx)),
     );
+    let font_size_row = FieldRow::new("font-size", text("settings.appearance.fontSize"), theme)
+        .highlighted(mark("font-size"))
+        .control(font_size_control);
+
+    view.reveal_row(&view.scroll, "language", rows.len());
+    view.reveal_row(&view.scroll, "theme", rows.len());
+    view.reveal_row(&view.scroll, "font-size", rows.len());
     rows.push(
-        FieldRow::new("font-size", text("settings.appearance.fontSize"), theme)
-            .hint(Some(text("settings.appearance.fontSizeHint").into()))
-            .highlighted(mark("font-size"))
-            .control(font_size_control)
+        SettingsCard::new("settings-appearance-card", theme)
+            .inset_x(super::settings_inset_x(dialog_width))
+            .field_rows([language_row, theme_row, font_size_row])
             .into_any_element(),
     );
 
+    let any_theme_highlighted = mark("color-themes")
+        || ColorThemeId::ALL
+            .iter()
+            .any(|candidate| mark(&format!("color-theme-{}", candidate.as_str())));
     view.reveal_row(&view.scroll, "color-themes", rows.len());
     rows.push(
         SectionHeader::new(
@@ -158,21 +171,8 @@ pub(super) fn render_rows(
             text("settings.appearance.themesGroup"),
             theme,
         )
-        .highlighted(mark("color-themes"))
+        .highlighted(any_theme_highlighted)
         .into_any_element(),
-    );
-    rows.push(
-        div()
-            .id("settings-appearance-themes-hint")
-            .px(metrics::SPACE_24)
-            .pt(metrics::SPACE_4)
-            .pb(metrics::SPACE_10)
-            .text_start(cx)
-            .text_size(metrics::FONT_SIZE_SM)
-            .text_color(theme.fg_3)
-            .child(text("settings.appearance.themesHint"))
-            .test_support()
-            .into_any_element(),
     );
 
     for candidate in ColorThemeId::ALL {
@@ -193,17 +193,8 @@ pub(super) fn render_rows(
 
     for (index, candidate) in ColorThemeId::ALL.into_iter().enumerate() {
         let selected = candidate == active_color_theme;
-        let item_id = format!("color-theme-{}", candidate.as_str());
-        let search_matched = mark(&item_id) || mark("color-themes");
-        let preview = MonoTheme::resolve(candidate, settings_theme, is_dark);
-        let name = text(&format!("settings.theme.{}.name", candidate.as_str()));
-        let desc = text(&format!("settings.theme.{}.desc", candidate.as_str()));
-        let is_default = candidate == ColorThemeId::StudioStone;
-        let default_badge = is_default.then(|| text("settings.appearance.defaultBadge"));
-        let a11y_label = match &default_badge {
-            Some(badge) => format!("{name} ({badge}) · {desc}"),
-            None => format!("{name} · {desc}"),
-        };
+        let name = rv_i18n::color_theme_label(locale, candidate).to_owned();
+        let is_default = candidate == ColorThemeId::ArchivalStone;
         let col = index % usize::from(cols);
         let col_start = if rtl {
             (usize::from(cols) - col) as i16
@@ -213,164 +204,40 @@ pub(super) fn render_rows(
         let row_start = (index / usize::from(cols)) as i16 + 1;
         let card_state = state.clone();
 
-        let swatch = div()
-            .id(SharedString::from(format!(
-                "settings-theme-swatch-{}",
-                candidate.as_str()
-            )))
-            .w(SWATCH_W)
-            .h(SWATCH_H)
-            .flex_shrink_0()
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            .rounded(metrics::RADIUS_SM)
-            .bg(preview.bg_canvas)
-            // [DOMAIN_EXCEPTION] miniature theme preview swatch
-            .border_1()
-            .border_color(preview.card_border)
-            .child(
-                div()
-                    .h(SWATCH_CHROME_H)
-                    .w_full()
-                    .flex_row_dir(cx)
-                    .items_center()
-                    .px(metrics::SPACE_4)
-                    .bg(preview.bg_chrome)
-                    .border_b(px(1.))
-                    .border_color(preview.border)
-                    .child(
-                        div()
-                            .size(SWATCH_DOT_SIZE)
-                            .rounded_full()
-                            .bg(preview.accent_fill),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .w_full()
-                    .p(metrics::SPACE_2)
-                    .flex_row_dir(cx)
-                    .gap(metrics::SPACE_2)
-                    .child(
-                        div()
-                            .w(SWATCH_SIDE_W)
-                            .h_full()
-                            .rounded(metrics::RADIUS_2XS)
-                            .bg(preview.bg)
-                            // [DOMAIN_EXCEPTION] miniature theme preview swatch
-                            .border_1()
-                            .border_color(preview.card_border),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .h_full()
-                            .rounded(metrics::RADIUS_2XS)
-                            .bg(preview.bg)
-                            // [DOMAIN_EXCEPTION] miniature theme preview swatch
-                            .border_1()
-                            .border_color(preview.card_border),
-                    )
-                    .child(
-                        div()
-                            .w(SWATCH_ACCENT_W)
-                            .h_full()
-                            .rounded(metrics::RADIUS_2XS)
-                            .bg(preview.accent_fill),
-                    ),
-            )
-            .test_support();
+        let mut card = ThemePreviewCard::new(
+            SharedString::from(format!("settings-color-theme-{}", candidate.as_str())),
+            name,
+            candidate,
+            theme,
+        )
+        .checked(selected)
+        .preview_dark(theme.is_dark)
+        .show_preview(false)
+        .set_position(index + 1, ColorThemeId::ALL.len())
+        .on_select(move |_, cx| {
+            card_state.update(cx, |state, cx| state.set_color_theme(candidate, cx));
+        });
+        if is_default {
+            card = card.default_badge(
+                "settings-color-theme-default-badge",
+                text("settings.appearance.defaultBadge"),
+            );
+        }
 
         grid = grid.child(
-            SelectableCard::new(
-                SharedString::from(format!("settings-color-theme-{}", candidate.as_str())),
-                theme,
-            )
-            .col_start(col_start)
-            .row_start(row_start)
-            .text_start(cx)
-            .checked(selected)
-            .highlighted(search_matched)
-            .set_position(index + 1, ColorThemeId::ALL.len())
-            .accessibility_label(a11y_label)
-            .w_full()
-            .min_w(px(0.))
-            .overflow_hidden()
-            .flex_row_dir(cx)
-            .items_center()
-            .gap(metrics::SPACE_12)
-            .p(metrics::SPACE_12)
-            .on_change(move |_, _, cx| {
-                card_state.update(cx, |state, cx| state.set_color_theme(candidate, cx));
-            })
-            .child(swatch)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .overflow_hidden()
-                    .flex()
-                    .flex_col()
-                    .when(rtl, |this| this.items_end())
-                    .when(!rtl, |this| this.items_start())
-                    .gap(metrics::SPACE_2)
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w(px(0.))
-                            .flex_row_dir(cx)
-                            .flex_wrap()
-                            .items_center()
-                            .gap(metrics::SPACE_6)
-                            .child(
-                                div()
-                                    .min_w(px(0.))
-                                    .text_start(cx)
-                                    .text_size(metrics::FONT_SIZE_MD)
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.fg)
-                                    .child(name),
-                            )
-                            .when_some(default_badge, |row, badge| {
-                                row.child(StatusBadge::new(
-                                    "settings-color-theme-default-badge",
-                                    badge,
-                                    BadgeVariant::Ok,
-                                    theme,
-                                ))
-                            }),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w(px(0.))
-                            .text_start(cx)
-                            .text_size(metrics::FONT_SIZE_XS)
-                            .text_color(if search_matched && !selected {
-                                theme.fg_2
-                            } else {
-                                theme.fg_3
-                            })
-                            .child(desc),
-                    ),
-            )
-            .when(selected, |card| {
-                card.child(
-                    Icon::new(IconName::Check)
-                        .size(metrics::ICON_SIZE_SM)
-                        .flex_shrink_0()
-                        .text_color(theme.accent),
-                )
-            }),
+            div()
+                .col_start(col_start)
+                .row_start(row_start)
+                .w_full()
+                .min_w(px(0.))
+                .child(card),
         );
     }
 
     rows.push(
         div()
-            .px(metrics::SPACE_24)
+            .px(super::settings_inset_x(dialog_width))
+            .pt(metrics::SPACE_12)
             .pb(metrics::SPACE_24)
             .w_full()
             .child(grid)

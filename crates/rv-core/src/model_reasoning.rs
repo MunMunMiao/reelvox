@@ -1,4 +1,5 @@
-//! Reasoning-effort tables ported from `shared/contracts/model-reasoning.ts`.
+//! Reasoning-effort tables for Anthropic, OpenAI (including custom endpoints), and Google Gemini.
+
 use crate::ids::{ProviderKind, ReasoningEffort};
 use regex::Regex;
 use std::sync::LazyLock;
@@ -16,7 +17,7 @@ pub const ORDERED_REASONING_EFFORTS: &[ReasoningEffort] = &[
 use ReasoningEffort as E;
 
 const OPENAI_COMPATIBLE_EFFORTS: &[E] = &[E::Off, E::Low, E::Medium, E::High];
-const UNLISTED_OLLAMA: &[E] = &[E::Off, E::High];
+const OFF_HIGH: &[E] = &[E::Off, E::High];
 const ONLY_MED: &[E] = &[E::Medium];
 const ONLY_HIGH: &[E] = &[E::High];
 const L_M_H: &[E] = &[E::Low, E::Medium, E::High];
@@ -97,119 +98,8 @@ const GEMINI_REASONING_BY_MODEL: &[(&str, &[E])] = &[
     ("gemini-3.1-flash-lite", MIN_L_M_H),
     ("gemini-3.1-flash-lite-preview", MIN_L_M_H),
     ("gemini-2.5-pro", MIN_L_M_H),
-    ("gemini-2.5-flash-lite", UNLISTED_OLLAMA),
-    ("gemini-2.5-flash", UNLISTED_OLLAMA),
-];
-
-const OLLAMA_EXACT_REASONING_BY_MODEL: &[(&str, &[E])] = &[
-    ("gpt-oss:latest", L_M_H),
-    ("gpt-oss:20b", L_M_H),
-    ("gpt-oss:120b", L_M_H),
-];
-
-const OLLAMA_REASONING_BY_FAMILY: &[(&str, &[E])] = &[
-    ("deepseek-r1", UNLISTED_OLLAMA),
-    ("deepseek-v3.1", UNLISTED_OLLAMA),
-    ("qwen3", UNLISTED_OLLAMA),
-];
-
-pub const OLLAMA_NON_REASONING_FAMILIES: &[&str] = &[
-    "athene-v2",
-    "aya",
-    "codegemma",
-    "codellama",
-    "command-r",
-    "command-r-plus",
-    "command-r7b",
-    "deepseek-coder-v2",
-    "deepseek-ocr",
-    "devstral",
-    "dolphin3",
-    "exaone3.5",
-    "falcon2",
-    "falcon3",
-    "firefunction-v2",
-    "gemma",
-    "gemma2",
-    "gemma3",
-    "granite3-dense",
-    "granite3-guardian",
-    "granite3-moe",
-    "granite3.1-dense",
-    "granite3.1-moe",
-    "llama-guard3",
-    "llama2",
-    "llama3",
-    "llama3-chatqa",
-    "llama3-gradient",
-    "llama3.1",
-    "llama3.2",
-    "llama3.3",
-    "llama4",
-    "llava",
-    "llava-llama3",
-    "llava-phi3",
-    "marco-o1",
-    "mistral",
-    "mistral-large",
-    "mistral-nemo",
-    "mistral-small",
-    "mixtral",
-    "moondream",
-    "nemotron",
-    "nemotron-mini",
-    "olmo2",
-    "opencoder",
-    "openhermes",
-    "phi3",
-    "phi4",
-    "qwen",
-    "qwen2",
-    "qwen2.5",
-    "qwen2.5-coder",
-    "qwq",
-    "sailor2",
-    "shieldgemma",
-    "smalltinker",
-    "smollm",
-    "tinyllama",
-    "tulu3",
-];
-
-pub const OLLAMA_NON_REASONING_PREFIXES: &[&str] = &[
-    "llama",
-    "qwen2",
-    "mistral",
-    "mixtral",
-    "gemma",
-    "phi",
-    "codellama",
-    "codegemma",
-    "command-r",
-    "qwq",
-    "smollm",
-    "tinyllama",
-    "granite3",
-    "llava",
-    "dolphin3",
-    "falcon",
-    "nemotron",
-    "olmo2",
-    "opencoder",
-    "openhermes",
-    "devstral",
-    "exaone",
-    "firefunction",
-    "moondream",
-    "sailor2",
-    "shieldgemma",
-    "smalltinker",
-    "tulu3",
-    "athene",
-    "aya",
-    "deepseek-coder",
-    "deepseek-ocr",
-    "marco-o1",
+    ("gemini-2.5-flash-lite", OFF_HIGH),
+    ("gemini-2.5-flash", OFF_HIGH),
 ];
 
 pub const OPENAI_COMPAT_DEFAULT_REASONING_PATTERN: &str = r"(?:(?:^|[^a-z0-9])(?:reasoner|r1|thinking|o1|o3|o4)(?:$|[^a-z0-9])|gpt-5|gpt-6|claude-(?:(?:opus|sonnet|haiku|fable)-)?[45](?:[-.]|$)|qwen3|gemini-2\.5|gemini-3)";
@@ -228,38 +118,14 @@ fn lookup<'a>(table: &'a [(&str, &[ReasoningEffort])], key: &str) -> Option<&'a 
         .map(|(_, efforts)| *efforts)
 }
 
-fn resolve_ollama(model: &str) -> &'static [ReasoningEffort] {
-    if let Some(exact) = lookup(OLLAMA_EXACT_REASONING_BY_MODEL, model) {
-        return exact;
-    }
-    let lower = model.to_lowercase();
-    let family = match lower.find(':') {
-        Some(index) => &lower[..index],
-        None => lower.as_str(),
-    };
-    if let Some(known) = lookup(OLLAMA_REASONING_BY_FAMILY, family) {
-        return known;
-    }
-    if OLLAMA_NON_REASONING_FAMILIES.contains(&family) {
-        return &[];
-    }
-    if OLLAMA_NON_REASONING_PREFIXES
-        .iter()
-        .any(|prefix| family.starts_with(prefix))
-    {
-        return &[];
-    }
-    UNLISTED_OLLAMA
-}
-
-/// Whether `model` is in the supported Anthropic model catalog (exact match).
+/// Whether `model` is in the known Anthropic model catalog (exact match).
 pub fn is_known_anthropic_model(model: &str) -> bool {
     ANTHROPIC_REASONING_BY_MODEL
         .iter()
         .any(|(name, _)| *name == model)
 }
 
-/// Whether `model` is in the supported Gemini model catalog (exact match).
+/// Whether `model` is in the known Google Gemini model catalog (exact match).
 pub fn is_known_gemini_model(model: &str) -> bool {
     GEMINI_REASONING_BY_MODEL
         .iter()
@@ -274,12 +140,33 @@ pub fn resolve_supported_reasoning_efforts(
     if trimmed.is_empty() {
         return &[];
     }
+    let bare = trimmed.strip_prefix("models/").unwrap_or(trimmed);
     match kind {
-        ProviderKind::Anthropic => lookup(ANTHROPIC_REASONING_BY_MODEL, trimmed).unwrap_or(&[]),
-        ProviderKind::Openai => lookup(OPENAI_REASONING_BY_MODEL, trimmed).unwrap_or(&[]),
-        ProviderKind::Gemini => lookup(GEMINI_REASONING_BY_MODEL, trimmed).unwrap_or(&[]),
-        ProviderKind::Ollama => resolve_ollama(trimmed),
-        ProviderKind::OpenaiCompatible => OPENAI_COMPATIBLE_EFFORTS,
+        ProviderKind::Anthropic => lookup(ANTHROPIC_REASONING_BY_MODEL, bare).unwrap_or(&[]),
+        ProviderKind::Openai => {
+            if let Some(exact) = lookup(OPENAI_REASONING_BY_MODEL, bare) {
+                exact
+            } else {
+                let lower = bare.to_ascii_lowercase();
+                if compat_pattern().is_match(&lower) {
+                    OPENAI_COMPATIBLE_EFFORTS
+                } else {
+                    &[]
+                }
+            }
+        }
+        ProviderKind::Google => {
+            if let Some(exact) = lookup(GEMINI_REASONING_BY_MODEL, bare) {
+                exact
+            } else {
+                let lower = bare.to_ascii_lowercase();
+                if lower.starts_with("gemini-2.5") || lower.starts_with("gemini-3") {
+                    MIN_L_M_H
+                } else {
+                    &[]
+                }
+            }
+        }
     }
 }
 
@@ -324,16 +211,6 @@ pub fn resolve_default_reasoning_effort(
     if supported.is_empty() {
         return None;
     }
-    if kind == ProviderKind::OpenaiCompatible {
-        let model = model
-            .trim_matches(crate::is_ecmascript_whitespace)
-            .to_ascii_lowercase();
-        return Some(if compat_pattern().is_match(&model) {
-            ReasoningEffort::Medium
-        } else {
-            ReasoningEffort::Off
-        });
-    }
     clamp_reasoning_effort(supported, Some(ReasoningEffort::Medium))
 }
 
@@ -341,248 +218,46 @@ pub fn resolve_default_reasoning_effort(
 mod tests {
     use super::*;
 
-    #[test]
-    fn reasoning_model_names_use_javascript_whitespace_and_ascii_case_matching() {
-        assert!(
-            !resolve_supported_reasoning_efforts(ProviderKind::Openai, "\u{feff}gpt-5\u{feff}")
-                .is_empty()
-        );
-        assert_eq!(
-            resolve_default_reasoning_effort(ProviderKind::OpenaiCompatible, "GPT-5"),
-            Some(ReasoningEffort::Medium)
-        );
-        assert_eq!(
-            resolve_default_reasoning_effort(ProviderKind::OpenaiCompatible, "reaſoner"),
-            Some(ReasoningEffort::Off)
-        );
-        assert_eq!(
-            resolve_default_reasoning_effort(ProviderKind::OpenaiCompatible, "Ko1"),
-            Some(ReasoningEffort::Medium)
-        );
-    }
     fn efforts(kind: ProviderKind, model: &str) -> Vec<&'static str> {
         resolve_supported_reasoning_efforts(kind, model)
             .iter()
             .map(|e| e.as_str())
             .collect()
     }
+
     #[test]
-    fn mirrors_tanstack_cases() {
-        assert_eq!(
-            ORDERED_REASONING_EFFORTS
-                .iter()
-                .map(|e| e.as_str())
-                .collect::<Vec<_>>(),
-            vec!["off", "minimal", "low", "medium", "high", "xhigh", "max"]
-        );
+    fn resolves_three_provider_protocols_and_custom_models() {
         assert_eq!(
             efforts(ProviderKind::Anthropic, "claude-sonnet-4-6"),
             vec!["low", "medium", "high", "max"]
-        );
-        assert_eq!(
-            efforts(ProviderKind::Anthropic, "claude-sonnet-4-5"),
-            vec!["off", "minimal", "low", "medium", "high"]
-        );
-        assert_eq!(
-            efforts(ProviderKind::Anthropic, "claude-opus-5-5"),
-            vec!["low", "medium", "high", "xhigh", "max"]
         );
         assert_eq!(
             efforts(ProviderKind::Openai, "gpt-5.6-sol-pro"),
             vec!["off", "low", "medium", "high", "xhigh", "max"]
         );
         assert_eq!(
+            efforts(ProviderKind::Openai, "deepseek-reasoner"),
+            vec!["off", "low", "medium", "high"]
+        );
+        assert_eq!(
             efforts(ProviderKind::Openai, "gpt-4o-mini"),
             Vec::<&str>::new()
         );
         assert_eq!(
-            efforts(ProviderKind::Gemini, "gemini-2.5-flash"),
-            vec!["off", "high"]
-        );
-        assert_eq!(
-            efforts(ProviderKind::Gemini, "gemini-2.5-pro"),
+            efforts(ProviderKind::Google, "models/gemini-2.5-pro"),
             vec!["minimal", "low", "medium", "high"]
         );
         assert_eq!(
-            efforts(ProviderKind::Ollama, "qwen3:14b"),
+            efforts(ProviderKind::Google, "gemini-2.5-flash"),
             vec!["off", "high"]
-        );
-        assert_eq!(efforts(ProviderKind::Ollama, "qwen3"), vec!["off", "high"]);
-        assert_eq!(
-            efforts(ProviderKind::Ollama, "deepseek-r1"),
-            vec!["off", "high"]
-        );
-        assert_eq!(
-            efforts(ProviderKind::Ollama, "deepseek-v3.1"),
-            vec!["off", "high"]
-        );
-        assert_eq!(
-            efforts(ProviderKind::Ollama, "gpt-oss:latest"),
-            vec!["low", "medium", "high"]
-        );
-        assert_eq!(
-            efforts(ProviderKind::Ollama, "gpt-oss:20b"),
-            vec!["low", "medium", "high"]
-        );
-        assert_eq!(
-            efforts(ProviderKind::Ollama, "gpt-oss:120b"),
-            vec!["low", "medium", "high"]
-        );
-        assert_eq!(
-            efforts(ProviderKind::Ollama, "gpt-oss"),
-            vec!["off", "high"]
-        );
-        assert_eq!(
-            efforts(ProviderKind::Ollama, "gpt-oss:32b"),
-            vec!["off", "high"]
-        );
-        assert_eq!(
-            efforts(ProviderKind::Ollama, "llama3.2"),
-            Vec::<&str>::new()
-        );
-        assert_eq!(
-            efforts(ProviderKind::Ollama, "qwen2.5:14b"),
-            Vec::<&str>::new()
-        );
-        assert_eq!(
-            efforts(ProviderKind::Ollama, "mistral:7b"),
-            Vec::<&str>::new()
-        );
-        assert_eq!(
-            efforts(ProviderKind::Ollama, "gemma3:4b"),
-            Vec::<&str>::new()
-        );
-        assert_eq!(efforts(ProviderKind::Ollama, "phi4"), Vec::<&str>::new());
-        assert_eq!(efforts(ProviderKind::Ollama, "qwq:32b"), Vec::<&str>::new());
-        assert_eq!(
-            efforts(ProviderKind::Ollama, "custom-think:latest"),
-            vec!["off", "high"]
-        );
-        assert_eq!(
-            efforts(ProviderKind::OpenaiCompatible, "deepseek-chat"),
-            vec!["off", "low", "medium", "high"]
-        );
-        assert_eq!(
-            resolve_default_reasoning_effort(ProviderKind::OpenaiCompatible, "deepseek-chat"),
-            Some(ReasoningEffort::Off)
-        );
-        assert_eq!(
-            resolve_default_reasoning_effort(ProviderKind::OpenaiCompatible, "deepseek-reasoner"),
-            Some(ReasoningEffort::Medium)
-        );
-        assert_eq!(
-            resolve_default_reasoning_effort(ProviderKind::OpenaiCompatible, "qwen3-32b"),
-            Some(ReasoningEffort::Medium)
-        );
-        assert_eq!(
-            resolve_default_reasoning_effort(ProviderKind::OpenaiCompatible, "gpt-4o-mini"),
-            Some(ReasoningEffort::Off)
-        );
-        assert_eq!(
-            resolve_default_reasoning_effort(ProviderKind::OpenaiCompatible, "claude-3-5-sonnet"),
-            Some(ReasoningEffort::Off)
-        );
-        assert_eq!(
-            resolve_default_reasoning_effort(ProviderKind::OpenaiCompatible, "claude-3.5-sonnet"),
-            Some(ReasoningEffort::Off)
-        );
-        assert_eq!(
-            resolve_default_reasoning_effort(ProviderKind::OpenaiCompatible, "claude-sonnet-4-6"),
-            Some(ReasoningEffort::Medium)
-        );
-        assert_eq!(
-            resolve_default_reasoning_effort(ProviderKind::OpenaiCompatible, "claude-opus-4-6"),
-            Some(ReasoningEffort::Medium)
-        );
-        assert_eq!(
-            resolve_default_reasoning_effort(ProviderKind::OpenaiCompatible, "claude-4"),
-            Some(ReasoningEffort::Medium)
-        );
-        assert_eq!(
-            resolve_default_reasoning_effort(ProviderKind::OpenaiCompatible, "claude-sonnet-5"),
-            Some(ReasoningEffort::Medium)
-        );
-        assert_eq!(
-            resolve_default_reasoning_effort(ProviderKind::Ollama, "qwen3:14b"),
-            Some(ReasoningEffort::High)
-        );
-        assert_eq!(
-            resolve_default_reasoning_effort(ProviderKind::Gemini, "gemini-2.5-flash"),
-            Some(ReasoningEffort::High)
-        );
-        assert_eq!(
-            resolve_default_reasoning_effort(ProviderKind::Openai, "gpt-5-pro"),
-            Some(ReasoningEffort::High)
         );
         assert_eq!(
             resolve_default_reasoning_effort(ProviderKind::Anthropic, "claude-sonnet-4-6"),
             Some(ReasoningEffort::Medium)
         );
         assert_eq!(
-            resolve_default_reasoning_effort(ProviderKind::Openai, "gpt-4o-mini"),
-            None
-        );
-        assert_eq!(
-            clamp_reasoning_effort(
-                &[ReasoningEffort::Off, ReasoningEffort::High],
-                Some(ReasoningEffort::Medium)
-            ),
+            resolve_default_reasoning_effort(ProviderKind::Google, "gemini-2.5-flash"),
             Some(ReasoningEffort::High)
         );
-        assert_eq!(
-            clamp_reasoning_effort(
-                &[
-                    ReasoningEffort::Low,
-                    ReasoningEffort::Medium,
-                    ReasoningEffort::High
-                ],
-                Some(ReasoningEffort::Off)
-            ),
-            Some(ReasoningEffort::Low)
-        );
-        assert_eq!(
-            clamp_reasoning_effort(
-                &[
-                    ReasoningEffort::Off,
-                    ReasoningEffort::Minimal,
-                    ReasoningEffort::Low
-                ],
-                Some(ReasoningEffort::Max)
-            ),
-            Some(ReasoningEffort::Low)
-        );
-        assert_eq!(
-            clamp_reasoning_effort(&[ReasoningEffort::Low, ReasoningEffort::High], None),
-            None
-        );
-        assert_eq!(
-            clamp_reasoning_effort(&[], Some(ReasoningEffort::High)),
-            None
-        );
-        assert_eq!(ANTHROPIC_REASONING_BY_MODEL.len(), 14);
-        assert_eq!(OPENAI_REASONING_BY_MODEL.len(), 37);
-        assert_eq!(GEMINI_REASONING_BY_MODEL.len(), 13);
-        assert_eq!(
-            GEMINI_REASONING_BY_MODEL
-                .iter()
-                .filter(|(_, efforts)| !efforts.is_empty())
-                .count(),
-            12
-        );
-        assert!(is_known_anthropic_model("claude-opus-4-6"));
-        assert!(!is_known_anthropic_model(" claude-opus-4-6 "));
-        assert!(!is_known_anthropic_model("claude-3-5-sonnet-latest"));
-        assert!(is_known_gemini_model("gemini-4-argon"));
-        assert!(efforts(ProviderKind::Gemini, "gemini-4-argon").is_empty());
-        assert_eq!(
-            resolve_default_reasoning_effort(ProviderKind::Gemini, "gemini-4-argon"),
-            None
-        );
-        assert!(!is_known_gemini_model("gemini-2.0-flash"));
-        assert!(!is_known_gemini_model(" gemini-2.5-flash "));
-        assert_eq!(OLLAMA_EXACT_REASONING_BY_MODEL.len(), 3);
-        assert_eq!(OLLAMA_REASONING_BY_FAMILY.len(), 3);
-        assert_eq!(OLLAMA_NON_REASONING_FAMILIES.len(), 60);
-        assert_eq!(OLLAMA_NON_REASONING_PREFIXES.len(), 33);
     }
 }

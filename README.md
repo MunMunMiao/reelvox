@@ -2,7 +2,7 @@
 
 Reelvox is a native desktop audio library manager, tag editor, player,
 transcoder, and AI agent. The workspace is Rust (edition 2024): GPUI via
-`gpui-kit` 0.13.0, the agent runtime via `rig` 0.47.2, the library database via
+`gpui-kit` 1.0.0, the agent runtime via `rig` 0.47.2, the library database via
 `rusqlite` 0.43.0, and playback via `rodio` 0.23.0 / `cpal` 0.18.2. Tag reading
 and writing uses TagLib 2.3.2 (with utfcpp), linked statically through
 `rv-taglib`. Decode, probe, and transcode use audio-only LGPL FFmpeg and

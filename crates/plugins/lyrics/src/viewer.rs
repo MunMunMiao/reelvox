@@ -1,8 +1,6 @@
-//! Read-only lyrics viewer: active-line highlight, bilingual pairs, click-to-seek,
-//! timestamped lines, and the floating "return to current line" pill.
-//!
-//! The caller owns playback state and scroll state. This module only paints and dispatches
-//! pointer/scroll callbacks, so the same renderer serves the follow tab and pinned tabs.
+//! Read-only lyrics reading canvas: active-line highlight, bilingual pairs, click-to-seek,
+//! hover-revealed right-aligned `mm:ss` timestamps via [`RevealActions`], clean unsynced text,
+//! and the floating "return to current line" pill.
 
 use std::rc::Rc;
 
@@ -10,17 +8,22 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::{LayoutDirection, LogicalStyledExt as _, TestSupportExt, TestTextExt};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, FontWeight, IntoElement, ParentElement, Role, ScrollHandle, SharedString,
-    Styled, Window, div, px,
+    AnyElement, App, FontWeight, IntoElement, ParentElement, Pixels, Role, ScrollHandle,
+    SharedString, Styled, Window, div, px,
+};
+use rv_components::{
+    AlertBanner, AlertTone, ControlSize, EmptyDensity, EmptyState, Icon, MonoButton,
+    MonoButtonVariant, RevealActions, StatusDot, StatusDotSize, SurfaceCard,
 };
 use rv_media::lyrics::{LoadedLyrics, LrcDisplayGroup, LyricsKind};
 use rv_plugin_api::PluginHost;
-use rv_ui_kit::components::{
-    AlertBanner, AlertTone, EmptyDensity, EmptyState, MonoButton, MonoButtonSize, MonoButtonVariant,
-};
-use rv_ui_kit::theme::{MonoTheme, metrics, mono_font_family};
+use rv_ui_kit::theme::{MonoTheme, metrics, mono_font_family, tabular_font_features};
 
 use crate::state::{LyricsAlign, LyricsConfig};
+
+/// Instrumental gap threshold (`>= 6s`) before rendering the 3-dot interlude breathing indicator.
+const INTERLUDE_GAP_MS: i64 = 6_000;
+const ACTIVE_ACCENT_BAR_W: Pixels = px(3.);
 
 /// Everything the viewer needs for one frame.
 pub(crate) struct ViewerProps<'a> {
@@ -29,8 +32,11 @@ pub(crate) struct ViewerProps<'a> {
     pub loaded: Option<&'a LoadedLyrics>,
     pub groups: &'a [LrcDisplayGroup],
     pub active_index: Option<usize>,
+    pub hovered_index: Option<usize>,
     pub config: LyricsConfig,
     pub doc_offset_ms: i64,
+    pub play_ms: Option<i64>,
+    pub playing: bool,
     pub scroll_handle: &'a ScrollHandle,
     pub show_return_pill: bool,
     pub narrow: bool,
@@ -44,6 +50,7 @@ pub(crate) type ViewerAction = Rc<dyn Fn(&mut Window, &mut App)>;
 /// Viewer interactions owned by the caller.
 pub(crate) struct ViewerCallbacks {
     pub on_seek_secs: Rc<dyn Fn(f64, &mut Window, &mut App)>,
+    pub on_hover_line: Rc<dyn Fn(usize, bool, &mut Window, &mut App)>,
     pub on_return_active: ViewerAction,
     pub on_manual_scroll: ViewerAction,
     pub on_start_edit: ViewerAction,
@@ -156,7 +163,7 @@ fn empty_no_lyrics(
 ) -> AnyElement {
     let edit = MonoButton::new("lyrics-empty-edit", host.t("lyrics.empty.startEdit", cx))
         .variant(MonoButtonVariant::Secondary)
-        .size(MonoButtonSize::Sm)
+        .size(ControlSize::Default)
         .build(theme, cx)
         .on_click({
             let on_start_edit = callbacks.on_start_edit.clone();
@@ -171,7 +178,7 @@ fn empty_no_lyrics(
     if let Some(on_import_lrc) = &callbacks.on_import_lrc {
         let import = MonoButton::new("lyrics-empty-import", host.t("lyrics.empty.importLrc", cx))
             .variant(MonoButtonVariant::Ghost)
-            .size(MonoButtonSize::Sm)
+            .size(ControlSize::Default)
             .build(theme, cx)
             .on_click({
                 let on_import_lrc = on_import_lrc.clone();
@@ -192,6 +199,64 @@ fn empty_no_lyrics(
     .into_any_element()
 }
 
+fn has_long_intro_interlude(props: &ViewerProps<'_>) -> bool {
+    if props.active_index.is_some() {
+        return false;
+    }
+    let Some(play_ms) = props.play_ms else {
+        return false;
+    };
+    let Some(first_ms) = props.groups.first().and_then(|g| g.time_ms) else {
+        return false;
+    };
+    let offset_ms = props.doc_offset_ms + i64::from(props.config.offset_ms);
+    let effective_first = first_ms.saturating_sub(offset_ms).max(0);
+    effective_first >= INTERLUDE_GAP_MS && play_ms < effective_first
+}
+
+fn has_long_interlude_after(groups: &[LrcDisplayGroup], active_idx: usize) -> bool {
+    let Some(curr_ms) = groups.get(active_idx).and_then(|g| g.time_ms) else {
+        return false;
+    };
+    let Some(next_ms) = groups[active_idx + 1..].iter().find_map(|g| g.time_ms) else {
+        return false;
+    };
+    next_ms.saturating_sub(curr_ms) >= INTERLUDE_GAP_MS
+}
+
+fn interlude_breathing_indicator(
+    center: bool,
+    playing: bool,
+    theme: &MonoTheme,
+    cx: &App,
+) -> AnyElement {
+    let opacities = [0.82_f32, 0.56, 0.34];
+    let mut row = div()
+        .id("lyrics-interlude-dots")
+        .test_support()
+        .role(Role::Status)
+        .w_full()
+        .px(metrics::SPACE_12)
+        .py(metrics::SPACE_6)
+        .flex_row_dir(cx)
+        .items_center()
+        .gap(metrics::SPACE_6)
+        .when(center, |this| this.justify_center())
+        .when(!center, |this| this.justify_start());
+
+    for (dot_idx, &alpha) in opacities.iter().enumerate() {
+        row = row.child(
+            StatusDot::new(
+                SharedString::from(format!("lyrics-interlude-dot-{dot_idx}")),
+                theme.accent.opacity(alpha),
+            )
+            .size(StatusDotSize::Sm)
+            .pulse(playing),
+        );
+    }
+    row.into_any_element()
+}
+
 fn lyrics_body(
     props: &ViewerProps<'_>,
     callbacks: &ViewerCallbacks,
@@ -201,6 +266,38 @@ fn lyrics_body(
     cx: &App,
 ) -> AnyElement {
     let synced = loaded.kind == LyricsKind::Synced;
+    let center = props.config.align == LyricsAlign::Center;
+    let show_intro_interlude = synced && has_long_intro_interlude(props);
+    let interlude_after = synced
+        .then_some(props.active_index)
+        .flatten()
+        .filter(|&idx| has_long_interlude_after(props.groups, idx));
+
+    let mut items = Vec::with_capacity(props.groups.len() + 1);
+    if show_intro_interlude {
+        items.push(interlude_breathing_indicator(
+            center,
+            props.playing,
+            theme,
+            cx,
+        ));
+    }
+    for (index, group) in props.groups.iter().enumerate() {
+        if synced {
+            items.push(synced_row(index, group, props, callbacks, theme, cx));
+            if interlude_after == Some(index) {
+                items.push(interlude_breathing_indicator(
+                    center,
+                    props.playing,
+                    theme,
+                    cx,
+                ));
+            }
+        } else {
+            items.push(unsynced_row(index, group, props, theme, cx));
+        }
+    }
+
     div()
         .id("lyrics-viewer-list")
         .test_support()
@@ -222,13 +319,7 @@ fn lyrics_body(
                 .gap(metrics::SPACE_1)
                 .px(pad)
                 .py(pad)
-                .children(props.groups.iter().enumerate().map(|(index, group)| {
-                    if synced {
-                        synced_row(index, group, props, callbacks, theme, cx)
-                    } else {
-                        unsynced_row(index, group, props, theme, cx)
-                    }
-                })),
+                .children(items),
         )
         .into_any_element()
 }
@@ -242,6 +333,8 @@ fn synced_row(
     cx: &App,
 ) -> AnyElement {
     let active = props.active_index == Some(index);
+    let hovered = props.hovered_index == Some(index);
+    let show_timestamp = hovered || props.config.show_timestamps;
     let center = props.config.align == LyricsAlign::Center;
     let fg = if active {
         theme.fg
@@ -253,56 +346,99 @@ fn synced_row(
     } else {
         theme.fg_2
     };
-    let mut row = lyric_row(index, center, cx)
-        .border_s(metrics::SPACE_2, cx)
-        .border_color(if active {
-            theme.accent
-        } else {
-            gpui_kit::transparent_black()
-        })
-        .when(active, |row| row.bg(theme.bg_sel))
-        .when(group.time_ms.is_some(), |row| row.cursor_pointer());
 
-    if props.config.show_timestamps
-        && let Some(time_ms) = group.time_ms
-    {
-        row = row.child(timestamp_label(time_ms, theme, cx));
-    }
-
-    row = row.child(
-        div()
-            .min_w(px(0.))
-            .text_size(props.config.font_size.primary_px())
-            .font_weight(if active {
-                FontWeight::SEMIBOLD
-            } else {
-                FontWeight::NORMAL
-            })
-            .text_color(fg)
-            .child(group.primary.clone().test_text(group.primary.clone())),
-    );
+    let mut text_col = div()
+        .flex_1()
+        .min_w(px(0.))
+        .flex()
+        .flex_col()
+        .gap(metrics::SPACE_2)
+        .when(center, |col| col.items_center().text_center())
+        .when(!center, |col| col.items_start().text_start(cx))
+        .child(
+            div()
+                .min_w(px(0.))
+                .text_size(props.config.font_size.primary_px())
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(fg)
+                .child(group.primary.clone().test_text(group.primary.clone())),
+        );
 
     if props.config.show_bilingual
         && let Some(translation) = &group.translation
     {
-        row = row.child(
+        text_col = text_col.child(
             div()
                 .min_w(px(0.))
                 .text_size(props.config.font_size.secondary_px())
-                .text_color(theme.fg_2)
+                .text_color(if active { theme.accent } else { theme.fg_2 })
                 .child(translation.clone().test_text(translation.clone())),
         );
     }
 
+    let accent_bar = div()
+        .id(SharedString::from(format!("lyrics-line-bar-{index}")))
+        .test_support()
+        .w(ACTIVE_ACCENT_BAR_W)
+        .self_stretch()
+        .flex_shrink_0()
+        .rounded(metrics::RADIUS_FULL)
+        .bg(if active {
+            theme.accent
+        } else {
+            gpui_kit::transparent_black()
+        });
+
+    let on_hover = callbacks.on_hover_line.clone();
+    let mut row = div()
+        .id(format!("lyrics-line-{index}"))
+        .test_support()
+        .w_full()
+        .min_w(px(0.))
+        .px(metrics::SPACE_10)
+        .py(metrics::SPACE_6)
+        .rounded(metrics::RADIUS_SM)
+        .flex_row_dir(cx)
+        .items_center()
+        .gap(metrics::SPACE_8)
+        .when(!active && hovered, |row| row.bg(theme.bg_hover))
+        .when(group.time_ms.is_some(), |row| row.cursor_pointer())
+        .on_hover(move |&is_hovered, window, cx| {
+            on_hover(index, is_hovered, window, cx);
+        })
+        .child(accent_bar)
+        .child(text_col);
+
     if let Some(time_ms) = group.time_ms {
-        let on_seek_secs = callbacks.on_seek_secs.clone();
         let offset_ms = props.doc_offset_ms + i64::from(props.config.offset_ms);
         let effective_ms = time_ms.saturating_sub(offset_ms).max(0);
-        let secs = effective_ms as f64 / 1000.0;
+        let reveal = RevealActions::new(
+            SharedString::from(format!("lyrics-line-reveal-{index}")),
+            show_timestamp,
+        )
+        .immediate(props.config.show_timestamps)
+        .flex_shrink_0()
+        .when(show_timestamp, |bar| {
+            bar.child(hover_timestamp_label(
+                index,
+                effective_ms,
+                active,
+                theme,
+                cx,
+            ))
+        });
+        row = row.child(reveal);
+
+        let on_seek_secs = callbacks.on_seek_secs.clone();
+        let secs = effective_ms as f64 / 1_000.0;
         row = row.on_click(move |_, window, cx| on_seek_secs(secs, window, cx));
     }
 
-    row.test_support().into_any_element()
+    row.into_any_element()
 }
 
 fn unsynced_row(
@@ -313,14 +449,26 @@ fn unsynced_row(
     cx: &App,
 ) -> AnyElement {
     let center = props.config.align == LyricsAlign::Center;
-    let mut row = lyric_row(index, center, cx);
-    row = row.child(
-        div()
-            .min_w(px(0.))
-            .text_size(props.config.font_size.primary_px())
-            .text_color(theme.fg_2)
-            .child(group.primary.clone().test_text(group.primary.clone())),
-    );
+    let mut row = div()
+        .id(format!("lyrics-line-{index}"))
+        .test_support()
+        .w_full()
+        .min_w(px(0.))
+        .px(metrics::SPACE_12)
+        .py(metrics::SPACE_6)
+        .rounded(metrics::RADIUS_SM)
+        .flex()
+        .flex_col()
+        .gap(metrics::SPACE_2)
+        .when(center, |row| row.items_center().text_center())
+        .when(!center, |row| row.items_start().text_start(cx))
+        .child(
+            div()
+                .min_w(px(0.))
+                .text_size(props.config.font_size.primary_px())
+                .text_color(theme.fg_2)
+                .child(group.primary.clone().test_text(group.primary.clone())),
+        );
     if props.config.show_bilingual
         && let Some(translation) = &group.translation
     {
@@ -332,31 +480,47 @@ fn unsynced_row(
                 .child(translation.clone().test_text(translation.clone())),
         );
     }
-    row.test_support().into_any_element()
+    row.into_any_element()
 }
 
-fn lyric_row(index: usize, center: bool, cx: &App) -> gpui_kit::Stateful<gpui_kit::Div> {
-    div()
-        .id(format!("lyrics-line-{index}"))
-        .w_full()
-        .min_w(px(0.))
-        .px(metrics::SPACE_12)
-        .py(metrics::SPACE_6)
-        .rounded(metrics::RADIUS_SM)
-        .flex()
-        .flex_col()
-        .gap(metrics::SPACE_2)
-        .when(center, |row| row.items_center().text_center())
-        .when(!center, |row| row.items_start().text_start(cx))
-}
-
-fn timestamp_label(time_ms: i64, theme: &MonoTheme, cx: &App) -> AnyElement {
-    div()
-        .font_family(mono_font_family(cx))
-        .text_size(metrics::FONT_SIZE_XS)
-        .text_color(theme.fg_3)
-        .child(SharedString::from(format_timestamp(time_ms)))
-        .into_any_element()
+fn hover_timestamp_label(
+    index: usize,
+    time_ms: i64,
+    active: bool,
+    theme: &MonoTheme,
+    cx: &App,
+) -> AnyElement {
+    let label = format_hover_mm_ss(time_ms);
+    if active {
+        div()
+            .id(SharedString::from(format!("lyrics-line-time-{index}")))
+            .test_support()
+            .font_family(mono_font_family(cx))
+            .font_features(tabular_font_features())
+            .text_size(metrics::FONT_SIZE_XS)
+            .text_color(theme.accent)
+            .child(label.clone().test_text(label))
+            .into_any_element()
+    } else {
+        SurfaceCard::subtle(*theme)
+            .id(SharedString::from(format!("lyrics-line-time-{index}")))
+            .rounded(metrics::RADIUS_FULL)
+            .px(metrics::SPACE_6)
+            .py(metrics::SPACE_2)
+            .flex_row_dir(cx)
+            .items_center()
+            .gap(metrics::SPACE_4)
+            .child(Icon::new(IconName::Play).xsmall().text_color(theme.fg_2))
+            .child(
+                div()
+                    .font_family(mono_font_family(cx))
+                    .font_features(tabular_font_features())
+                    .text_size(metrics::FONT_SIZE_XS)
+                    .text_color(theme.fg_2)
+                    .child(label.clone().test_text(label)),
+            )
+            .into_any_element()
+    }
 }
 
 fn return_pill(
@@ -371,7 +535,7 @@ fn return_pill(
         host.t("lyrics.viewer.returnActive", cx),
     )
     .variant(MonoButtonVariant::Secondary)
-    .size(MonoButtonSize::Xs)
+    .size(ControlSize::Compact)
     .build(theme, cx)
     .on_click({
         let on_return_active = callbacks.on_return_active.clone();
@@ -386,30 +550,31 @@ fn return_pill(
         .into_any_element()
 }
 
-fn format_timestamp(time_ms: i64) -> String {
+fn format_hover_mm_ss(time_ms: i64) -> String {
     let time_ms = time_ms.max(0);
     let minutes = time_ms / 60_000;
     let seconds = (time_ms / 1_000) % 60;
-    let centis = (time_ms % 1_000) / 10;
-    format!("[{minutes:02}:{seconds:02}.{centis:02}]")
+    format!("{minutes:02}:{seconds:02}")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui_kit::base::test_support::texts;
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{AppContext, Context, Render, TestAppContext};
     use rv_core::{ColorThemeId, ThemePreference};
 
     struct SyncedRowHarness {
         active: bool,
+        hovered: bool,
     }
 
     impl Render for SyncedRowHarness {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             let tab_id = SharedString::from("lyrics-test");
             let group = LrcDisplayGroup {
-                time_ms: Some(1_000),
+                time_ms: Some(65_430),
                 primary: "First line".into(),
                 translation: None,
             };
@@ -420,8 +585,11 @@ mod tests {
                 loaded: None,
                 groups: std::slice::from_ref(&group),
                 active_index: self.active.then_some(0),
+                hovered_index: self.hovered.then_some(0),
                 config: LyricsConfig::default(),
                 doc_offset_ms: 0,
+                play_ms: None,
+                playing: false,
                 scroll_handle: &scroll,
                 show_return_pill: false,
                 narrow: false,
@@ -430,12 +598,13 @@ mod tests {
             };
             let callbacks = ViewerCallbacks {
                 on_seek_secs: Rc::new(|_, _, _| {}),
+                on_hover_line: Rc::new(|_, _, _, _| {}),
                 on_return_active: Rc::new(|_, _| {}),
                 on_manual_scroll: Rc::new(|_, _| {}),
                 on_start_edit: Rc::new(|_, _| {}),
                 on_import_lrc: None,
             };
-            let theme = MonoTheme::resolve(ColorThemeId::StudioStone, ThemePreference::Dark, true);
+            let theme = MonoTheme::resolve(ColorThemeId::default(), ThemePreference::Dark, true);
             div()
                 .size_full()
                 .child(synced_row(0, &group, &props, &callbacks, &theme, cx))
@@ -446,7 +615,10 @@ mod tests {
     fn active_stripe_mirrors_without_changing_row_geometry(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let (window, view) = rv_ui_kit::test_support::open_test_window(cx, None, |_, cx| {
-            cx.new(|_| SyncedRowHarness { active: false })
+            cx.new(|_| SyncedRowHarness {
+                active: false,
+                hovered: false,
+            })
         });
         for direction in [LayoutDirection::Ltr, LayoutDirection::Rtl] {
             cx.update(|cx| direction.set_global(cx));
@@ -468,26 +640,32 @@ mod tests {
                     if active {
                         let scale = window.scale_factor();
                         let theme = MonoTheme::resolve(
-                            ColorThemeId::StudioStone,
+                            ColorThemeId::default(),
                             ThemePreference::Dark,
                             true,
                         );
-                        let stripe = window
-                            .painted_quads()
-                            .into_iter()
-                            .find(|quad| {
-                                quad.bounds == bounds.scale(scale)
-                                    && quad.border_color == theme.accent
-                            })
-                            .expect("active lyric accent stripe");
-                        let mut expected = gpui_kit::Edges::all(px(0.).scale(scale));
-                        let accent = metrics::SPACE_2.to_pixels(window.rem_size()).scale(scale);
+                        let bar_bounds = window.find("lyrics-line-bar-0").bounds();
+                        assert!(
+                            (bar_bounds.size.width - ACTIVE_ACCENT_BAR_W).abs() <= px(0.5),
+                            "active bar must be 3px wide, got {:?}",
+                            bar_bounds.size.width
+                        );
                         if direction.is_rtl() {
-                            expected.right = accent;
+                            assert!(
+                                bar_bounds.center().x > bounds.center().x,
+                                "in RTL active accent bar mirrors to inline-start (right)"
+                            );
                         } else {
-                            expected.left = accent;
+                            assert!(
+                                bar_bounds.center().x < bounds.center().x,
+                                "in LTR active accent bar sits on inline-start (left)"
+                            );
                         }
-                        assert_eq!(stripe.border_widths, expected);
+                        let painted_bar = window.painted_quads().into_iter().any(|quad| {
+                            quad.bounds == bar_bounds.scale(scale)
+                                && quad.background == theme.accent.into()
+                        });
+                        assert!(painted_bar, "active lyric 3px vermilion accent bar painted");
                     }
                 })
                 .expect("lyrics test window");
@@ -495,12 +673,50 @@ mod tests {
         }
     }
 
+    #[gpui_kit::test]
+    fn synced_row_hides_timestamp_by_default_and_reveals_mm_ss_on_hover(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (window, view) = rv_ui_kit::test_support::open_test_window(cx, None, |_, cx| {
+            cx.new(|_| SyncedRowHarness {
+                active: false,
+                hovered: false,
+            })
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("lyrics-line-time-0").is_none());
+            let painted: Vec<String> = texts(window)
+                .into_iter()
+                .map(|t| t.text().to_owned())
+                .collect();
+            assert!(!painted.iter().any(|t| t.contains("01:05")));
+        })
+        .expect("default hidden timestamp");
+
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.hovered = true;
+                cx.notify();
+            });
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("lyrics-line-time-0").is_some());
+            let painted: Vec<String> = texts(window)
+                .into_iter()
+                .map(|t| t.text().to_owned())
+                .collect();
+            assert!(painted.iter().any(|t| t == "01:05"));
+        })
+        .expect("hover revealed mm:ss");
+    }
+
     #[test]
-    fn timestamps_use_centisecond_lrc_format() {
-        assert_eq!(format_timestamp(0), "[00:00.00]");
-        assert_eq!(format_timestamp(1_583), "[00:01.58]");
-        assert_eq!(format_timestamp(65_430), "[01:05.43]");
-        assert_eq!(format_timestamp(-10), "[00:00.00]");
+    fn hover_timestamps_use_mm_ss_format() {
+        assert_eq!(format_hover_mm_ss(0), "00:00");
+        assert_eq!(format_hover_mm_ss(1_583), "00:01");
+        assert_eq!(format_hover_mm_ss(65_430), "01:05");
+        assert_eq!(format_hover_mm_ss(-10), "00:00");
     }
 
     struct ViewerLocaleHost;
@@ -664,13 +880,7 @@ mod tests {
             _cx: &mut App,
         ) {
         }
-        fn push_toast(
-            &self,
-            _message: String,
-            _tone: rv_ui_kit::components::ToastTone,
-            _cx: &mut App,
-        ) {
-        }
+        fn push_toast(&self, _message: String, _tone: rv_components::ToastTone, _cx: &mut App) {}
         fn track_menu_items(
             &self,
             _ctx: &rv_plugin_api::MenuContext,
@@ -694,6 +904,7 @@ mod tests {
     struct EmptyNoLyricsHarness {
         with_import: bool,
         edit_clicks: Rc<std::cell::Cell<usize>>,
+        import_clicks: Rc<std::cell::Cell<usize>>,
     }
 
     impl Render for EmptyNoLyricsHarness {
@@ -707,8 +918,11 @@ mod tests {
                 loaded: None,
                 groups: &[],
                 active_index: None,
+                hovered_index: None,
                 config: LyricsConfig::default(),
                 doc_offset_ms: 0,
+                play_ms: None,
+                playing: false,
                 scroll_handle: &scroll,
                 show_return_pill: false,
                 narrow: false,
@@ -716,18 +930,22 @@ mod tests {
                 loading: false,
             };
             let edit_clicks = self.edit_clicks.clone();
+            let import_clicks = self.import_clicks.clone();
             let callbacks = ViewerCallbacks {
                 on_seek_secs: Rc::new(|_, _, _| {}),
+                on_hover_line: Rc::new(|_, _, _, _| {}),
                 on_return_active: Rc::new(|_, _| {}),
                 on_manual_scroll: Rc::new(|_, _| {}),
                 on_start_edit: Rc::new(move |_, _| {
                     edit_clicks.set(edit_clicks.get() + 1);
                 }),
-                on_import_lrc: self
-                    .with_import
-                    .then(|| Rc::new(|_: &mut Window, _: &mut App| {}) as ViewerAction),
+                on_import_lrc: self.with_import.then(|| {
+                    Rc::new(move |_: &mut Window, _: &mut App| {
+                        import_clicks.set(import_clicks.get() + 1);
+                    }) as ViewerAction
+                }),
             };
-            let theme = MonoTheme::resolve(ColorThemeId::StudioStone, ThemePreference::Dark, true);
+            let theme = MonoTheme::resolve(ColorThemeId::default(), ThemePreference::Dark, true);
             div()
                 .size_full()
                 .child(render_viewer(props, callbacks, &host, &theme, cx))
@@ -735,56 +953,59 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn empty_no_lyrics_omits_import_and_uses_live_copy_when_import_is_absent(
-        cx: &mut TestAppContext,
-    ) {
+    fn empty_no_lyrics_renders_write_edit_and_import_lrc_actions(cx: &mut TestAppContext) {
         let edit_clicks = Rc::new(std::cell::Cell::new(0));
+        let import_clicks = Rc::new(std::cell::Cell::new(0));
         cx.update(gpui_kit::init);
-        let (window, view) = rv_ui_kit::test_support::open_test_window(cx, None, |_, cx| {
+        let (window, _) = rv_ui_kit::test_support::open_test_window(cx, None, |_, cx| {
             cx.new(|_| EmptyNoLyricsHarness {
-                with_import: false,
+                with_import: true,
                 edit_clicks: edit_clicks.clone(),
+                import_clicks: import_clicks.clone(),
             })
         });
-        assert_eq!(empty_no_lyrics_desc_key(false), "lyrics.live.noLyricsDesc");
-        assert_eq!(empty_no_lyrics_desc_key(true), "lyrics.empty.noLyricsDesc");
-        let (live_desc, track_desc) = cx.read(|cx| {
-            let host = PluginHost::new(Rc::new(ViewerLocaleHost), None);
-            (
-                host.t("lyrics.live.noLyricsDesc", cx),
-                host.t("lyrics.empty.noLyricsDesc", cx),
-            )
-        });
-        assert_ne!(live_desc, track_desc);
-        assert!(!live_desc.contains(".lrc") || !live_desc.contains("Import"));
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             assert!(window.try_find("lyrics-empty-no-lyrics").is_some());
             assert!(window.try_find("lyrics-empty-edit").is_some());
-            assert!(
-                window.try_find("lyrics-empty-import").is_none(),
-                "live empty state must omit lyrics-empty-import"
-            );
+            assert!(window.try_find("lyrics-empty-import").is_some());
             window.click("lyrics-empty-edit", cx);
+            window.click("lyrics-empty-import", cx);
         })
-        .expect("live empty state");
+        .expect("empty lyrics actions");
         assert_eq!(edit_clicks.get(), 1);
+        assert_eq!(import_clicks.get(), 1);
+    }
 
-        cx.update(|cx| {
-            view.update(cx, |view, cx| {
-                view.with_import = true;
-                cx.notify();
-            });
-        });
-        cx.update_window(window, |_, window, cx| {
-            window.render_frame(cx);
-            assert!(window.try_find("lyrics-empty-no-lyrics").is_some());
-            assert!(window.try_find("lyrics-empty-edit").is_some());
-            assert!(
-                window.try_find("lyrics-empty-import").is_some(),
-                "track empty state keeps lyrics-empty-import"
-            );
-        })
-        .expect("track empty state");
+    #[test]
+    fn interlude_gap_detection_requires_at_least_six_seconds() {
+        let short_gap = vec![
+            LrcDisplayGroup {
+                time_ms: Some(1_000),
+                primary: "A".into(),
+                translation: None,
+            },
+            LrcDisplayGroup {
+                time_ms: Some(6_900),
+                primary: "B".into(),
+                translation: None,
+            },
+        ];
+        assert!(!has_long_interlude_after(&short_gap, 0));
+
+        let long_gap = vec![
+            LrcDisplayGroup {
+                time_ms: Some(1_000),
+                primary: "A".into(),
+                translation: None,
+            },
+            LrcDisplayGroup {
+                time_ms: Some(7_000),
+                primary: "B".into(),
+                translation: None,
+            },
+        ];
+        assert!(has_long_interlude_after(&long_gap, 0));
+        assert!(!has_long_interlude_after(&long_gap, 1));
     }
 }

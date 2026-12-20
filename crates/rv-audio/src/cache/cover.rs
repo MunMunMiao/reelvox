@@ -423,6 +423,9 @@ pub struct CoverCache {
     inner: Arc<CoverCacheInner>,
 }
 
+/// Alias matching the UI v2 `PlaybackSettings.cover_cache_limit_bytes` contract.
+pub type CoverArtCache = CoverCache;
+
 struct CoverCommit<'a> {
     key: CoverKey,
     dir: &'a Path,
@@ -496,6 +499,32 @@ impl CoverCache {
     pub fn limits(&self) -> (usize, u64) {
         let state = self.lock_state();
         (state.max_entries, state.max_bytes)
+    }
+
+    /// Updates the maximum cover-art cache byte budget (`PlaybackSettings.cover_cache_limit_bytes`)
+    /// while preserving `max_entries`, immediately evicting LRU entries if over budget.
+    pub fn set_max_bytes(&self, max_bytes: u64) {
+        let evicted = {
+            let mut state = self.lock_state();
+            state.max_bytes = max_bytes;
+            state.evict_overflow(&self.inner.dir, None, false)
+        };
+        self.unlink_evicted(evicted);
+    }
+
+    /// Returns the configured maximum byte budget of this cover cache.
+    pub fn max_bytes(&self) -> u64 {
+        self.lock_state().max_bytes
+    }
+
+    /// Returns the current on-disk byte usage across cached cover entries.
+    pub fn used_bytes(&self) -> Result<u64, AudioCacheError> {
+        Ok(self.status()?.bytes)
+    }
+
+    /// Returns the current deduplicated in-memory cover payload bytes.
+    pub fn memory_bytes(&self) -> u64 {
+        self.lock_state().memory_bytes
     }
 
     pub fn telemetry(&self) -> CoverCacheTelemetry {
@@ -1176,6 +1205,72 @@ struct ExtractedCover {
     stamp: DiskEntryStamp,
 }
 
+fn is_disc_artwork_container(audio_path: &Path) -> bool {
+    audio_path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("iso") || ext.eq_ignore_ascii_case("dff"))
+}
+
+/// Searches the parent directory of an SACD `.iso` or `.dff` disc image for external sibling
+/// cover artwork (`{cover,folder,front,album}.{jpg,jpeg,png,webp}`, case-insensitive).
+///
+/// Strictly returns `None` for all other extensions (such as `.mp3`, `.flac`, `.dsf`, `.wv`) so
+/// tracks without embedded artwork preserve `NoCover` semantics.
+pub fn find_disc_folder_artwork(audio_path: &Path) -> Option<(PathBuf, &'static str)> {
+    if !is_disc_artwork_container(audio_path) {
+        return None;
+    }
+    let parent = audio_path.parent()?;
+    let entries = fs::read_dir(parent).ok()?;
+
+    const STEMS: [&str; 4] = ["cover", "folder", "front", "album"];
+    const EXTS: [(&str, &str); 4] = [
+        ("jpg", "image/jpeg"),
+        ("jpeg", "image/jpeg"),
+        ("png", "image/png"),
+        ("webp", "image/webp"),
+    ];
+
+    let mut best: Option<(usize, usize, PathBuf, &'static str)> = None;
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        let Some(stem_rank) = STEMS.iter().position(|s| stem.eq_ignore_ascii_case(s)) else {
+            continue;
+        };
+        let Some((ext_rank, (_, mime))) = EXTS
+            .iter()
+            .enumerate()
+            .find(|(_, (candidate, _))| ext.eq_ignore_ascii_case(candidate))
+        else {
+            continue;
+        };
+        let replace = match &best {
+            None => true,
+            Some((best_stem, best_ext, best_path, _)) => {
+                (stem_rank, ext_rank, &path) < (*best_stem, *best_ext, best_path)
+            }
+        };
+        if replace {
+            best = Some((stem_rank, ext_rank, path, *mime));
+        }
+    }
+
+    best.map(|(_, _, path, mime)| (path, mime))
+}
+
 fn extract_and_write_cover(
     taglib: &dyn TaglibExecutor,
     audio_path: &Path,
@@ -1183,9 +1278,30 @@ fn extract_and_write_cover(
     meta_path: &Path,
     bin_path: &Path,
 ) -> Result<Option<ExtractedCover>, AudioCacheError> {
-    let (_, cover) = taglib
-        .read_primary_cover(audio_path)
-        .map_err(|err| AudioCacheError::Metadata(err.to_string()))?;
+    let cover = if is_disc_artwork_container(audio_path) {
+        match taglib.read_primary_cover(audio_path) {
+            Ok((_, Some(embedded))) => Some(embedded),
+            Ok((_, None)) | Err(_) => {
+                if !audio_path.is_file() {
+                    return Err(AudioCacheError::Io(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("Disc audio file is missing: {}", audio_path.display()),
+                    )));
+                }
+                if let Some((art_path, mime)) = find_disc_folder_artwork(audio_path) {
+                    let bytes = fs::read(art_path)?;
+                    Some((bytes, mime.to_owned()))
+                } else {
+                    None
+                }
+            }
+        }
+    } else {
+        let (_, cover) = taglib
+            .read_primary_cover(audio_path)
+            .map_err(|err| AudioCacheError::Metadata(err.to_string()))?;
+        cover
+    };
     let Some((bytes, mut mime)) = cover else {
         return Ok(None);
     };

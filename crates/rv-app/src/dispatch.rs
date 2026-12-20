@@ -6,15 +6,15 @@ use rv_core::{
     AddPathsParams, AppSettings, ApplyEditsResult, BatchEditPreview, BatchEditRequest,
     ConversationIdParams, ConversationSummary, ConversationsListParams, CountResult,
     CreateConversationInput, CreateMcpServerInput, CreateProviderInput, CreateWorklistParams,
-    DuplicateWorklistParams, EditBatchDiff, EditSource, FrontendLogEntry, IdParams,
-    InstallSkillParams, LibraryPage, LibraryQuery, ListValuesParams, LocateTrackParams,
-    McpServerStatus, McpServerSummary, McpToolInfo, McpToolsParams, MessagesListParams,
-    MoveTracksParams, NameParams, OkResult, OpenImageViewerInput, OpenToolWindowInput,
-    OpenedResult, Overview, PathParams, ProviderSummary, ProviderTestResult, RemovedCount,
-    RenameConversationParams, RenameWorklistParams, ReorderTracksParams, ReorderWorklistsParams,
-    RpcErrorPayload, ScanReport, SetApiKeyParams, SetCoverInput, SetMcpSecretParams,
-    SetSkillEnabledParams, SettingsPatch, SettingsResetParams, SettingsSnapshot, SkillDetail,
-    SkillSummary, SyncWorkspaceParams, TrackDetail, TrackEditPlan, TrackIdParams, TrackIdsParams,
+    DuplicateWorklistParams, EditBatchDiff, EditSource, FrontendLogEntry, IdParams, LibraryPage,
+    LibraryQuery, ListValuesParams, LocateTrackParams, McpServerStatus, McpServerSummary,
+    McpToolInfo, McpToolsParams, MessagesListParams, MoveTracksParams, NameParams, OkResult,
+    OpenImageViewerInput, OpenToolWindowInput, OpenedResult, Overview, PathParams, ProviderSummary,
+    ProviderTestResult, RemovedCount, RenameConversationParams, RenameWorklistParams,
+    ReorderTracksParams, ReorderWorklistsParams, RpcErrorPayload, ScanReport, SetApiKeyParams,
+    SetCoverInput, SetMcpSecretParams, SetSkillEnabledParams, SetWorklistColumnsParams,
+    SettingsPatch, SettingsResetParams, SettingsSnapshot, SkillDetail, SkillSummary,
+    SyncWorkspaceParams, TrackDetail, TrackEditPlan, TrackIdParams, TrackIdsParams,
     TrackWorklistsParams, TrackWorklistsResult, TranscodePreset, TranscodeStartParams,
     TranscodeTracksResult, UndoBatchParams, UndoBatchResult, UpdateMcpServerInput,
     UpdateProviderInput, UpdateTagsInput, ValueCount, ViewCounts, WindowIdParams,
@@ -197,11 +197,39 @@ impl AppService {
         &self,
         params: &CreateWorklistParams,
     ) -> Result<WorklistSummary, RpcErrorPayload> {
-        self.worklist_op(
-            self.repo().create_worklist(&params.name, params.insert_at),
-            rv_core::LibraryChangeReason::Worklists,
-            Vec::new(),
-        )
+        if let Some(watched_root) = params.watched_root_path.as_deref() {
+            return self.create_watched_worklist_blocking(
+                &params.name,
+                Path::new(watched_root),
+                params.column_preset_id,
+                params.insert_at,
+            );
+        }
+        let preset_override = if let Some(preset_id) = params.column_preset_id {
+            let presets = rpc(self.column_presets().list_presets())?;
+            let Some(found) = presets.into_iter().find(|p| p.id == preset_id) else {
+                return Err(not_found(
+                    format!("Column preset {preset_id} not found"),
+                    None,
+                ));
+            };
+            Some(found)
+        } else {
+            None
+        };
+        let created = rpc(self.repo().create_worklist(&params.name, params.insert_at))?;
+        if let Some(preset) = preset_override {
+            rpc(self
+                .column_presets()
+                .set_worklist_override(&SetWorklistColumnsParams {
+                    worklist_id: created.id,
+                    preset_id: Some(preset.id),
+                    columns: preset.columns,
+                    width_mode: preset.width_mode,
+                }))?;
+        }
+        self.library_changed(rv_core::LibraryChangeReason::Worklists, Vec::new());
+        Ok(created)
     }
 
     pub fn rename_worklist(
@@ -256,16 +284,24 @@ impl AppService {
         &self,
         params: &WorklistIdOnlyParams,
     ) -> Result<OkResult, RpcErrorPayload> {
-        self.worklist_op(
-            self.repo().delete_worklist(params.worklist_id),
-            rv_core::LibraryChangeReason::Worklists,
-            Vec::new(),
-        )?;
+        rpc(self.repo().delete_worklist(params.worklist_id))?;
+        self.sync_watched_folder_watcher();
+        self.library_changed(rv_core::LibraryChangeReason::Worklists, Vec::new());
         Ok(OkResult::OK)
     }
 
     pub async fn add_paths(&self, params: &AddPathsParams) -> Result<ScanReport, RpcErrorPayload> {
+        let worklist_id = params.worklist_id;
+        self.run_blocking(move |app| {
+            crate::worklist_ops::ensure_mutable_custom_worklist(app.repo(), worklist_id)
+        })
+        .await?;
+
         let paths = params.paths.iter().map(PathBuf::from).collect::<Vec<_>>();
+        let sacd_area_preference = self
+            .get_settings()
+            .map(|settings| settings.library.sacd_area_preference)
+            .unwrap_or_default();
         let report = self
             .media_operations()
             .scan(
@@ -274,6 +310,7 @@ impl AppService {
                 &paths,
                 Some(params.worklist_id),
                 params.full.unwrap_or(false),
+                sacd_area_preference,
             )
             .await
             .map_err(map_domain_error_to_rpc)?;
@@ -500,6 +537,9 @@ impl AppService {
         &self,
         params: &TranscodeStartParams,
     ) -> Result<TranscodeTracksResult, RpcErrorPayload> {
+        if let Some(mastering) = &params.mastering {
+            validate::validate_transcode_mastering(mastering)?;
+        }
         self.media_operations()
             .transcode(self.db(), params)
             .await
@@ -538,6 +578,10 @@ impl AppService {
             return Ok((snapshot.clone(), *has_ws));
         }
         let (mut settings, raw_workspace) = rpc(self.settings_service().get_with_raw_workspace())?;
+        if let rv_core::NetworkProxySettings::Custom(custom_proxy) = &mut settings.proxy {
+            custom_proxy.has_password =
+                rv_ai::has_global_proxy_password(self.secrets()).unwrap_or(false);
+        }
         let parsed = Self::try_parse_workspace_setting(raw_workspace.as_deref());
         let has_ws = parsed.is_some();
         settings.workspace = parsed.unwrap_or_default();
@@ -557,13 +601,20 @@ impl AppService {
     /// Writes `patch` and returns the settings it committed with that write's revision; the
     /// `SettingsChanged` it emits carries the same revision.
     pub fn set_settings(&self, patch: SettingsPatch) -> Result<SettingsSnapshot, RpcErrorPayload> {
+        if let Some(Some(playback)) = &patch.playback {
+            crate::dsp_ops::validate_dsp_workspace(&playback.dsp)?;
+        }
         if let Some(Some(workspace)) = &patch.workspace {
             validate::validate_workspace_schema(workspace)?;
             validate::response_bounds("settings.set", &json_of(&patch)?)
                 .map_err(|error| invalid_argument(error.detail.unwrap_or(error.message)))?;
         }
-        let (updated, revision) =
+        let (mut updated, revision) =
             self.update_settings(|| rpc(self.settings_service().set_with_raw_workspace(patch)))?;
+        if let rv_core::NetworkProxySettings::Custom(custom_proxy) = &mut updated.settings.proxy {
+            custom_proxy.has_password =
+                rv_ai::has_global_proxy_password(self.secrets()).unwrap_or(false);
+        }
         if !updated.changed_keys.is_empty() {
             self.emit(rv_core::BackendEvent::SettingsChanged(
                 rv_core::SettingsChangedPayload {
@@ -587,11 +638,15 @@ impl AppService {
         &self,
         params: &SettingsResetParams,
     ) -> Result<SettingsSnapshot, RpcErrorPayload> {
-        let (updated, revision) = self.update_settings(|| {
+        let (mut updated, revision) = self.update_settings(|| {
             rpc(self
                 .settings_service()
                 .reset_with_raw_workspace(params.keys.clone()))
         })?;
+        if let rv_core::NetworkProxySettings::Custom(custom_proxy) = &mut updated.settings.proxy {
+            custom_proxy.has_password =
+                rv_ai::has_global_proxy_password(self.secrets()).unwrap_or(false);
+        }
         self.emit(rv_core::BackendEvent::SettingsChanged(
             rv_core::SettingsChangedPayload {
                 keys: updated.changed_keys,
@@ -612,11 +667,9 @@ impl AppService {
         fn providers_set_api_key(params: &SetApiKeyParams) => |s| rpc(s.providers().set_api_key(params.id, &params.api_key));
         fn providers_clear_api_key(params: &IdParams) => |s| rpc(s.providers().clear_api_key(params.id));
         fn skills_remove(params: &NameParams) => |s| rpc(s.skills().remove(&params.name));
-        fn mcp_set_secret(params: &SetMcpSecretParams) => |s| rpc(s.mcp().set_secret(
+        fn mcp_set_secret(params: &SetMcpSecretParams) => |s| rpc(s.mcp().set_mcp_secret(
             params.id,
-            params.secret.token.as_deref(),
-            params.secret.headers.as_ref(),
-            params.secret.client_secret.as_deref(),
+            &params.secret,
         ));
     }
 
@@ -696,11 +749,9 @@ impl AppService {
     forward_rpc_mapped! {
         fn providers_create(input: CreateProviderInput) -> ProviderSummary => |s| s.providers().create_provider(input);
         fn providers_update(input: UpdateProviderInput) -> ProviderSummary => |s| s.providers().update_provider(input);
-        fn providers_set_default(params: &IdParams) -> ProviderSummary => |s| s.providers().set_default_provider(params.id);
         fn skills_get(params: &NameParams) -> SkillDetail => |s| s.skills().get(&params.name);
-        /// The built-in skill as shipped, even when a user skill with the same name overrides it.
+        /// The built-in skill as shipped.
         fn skills_get_builtin(params: &NameParams) -> SkillDetail => |s| s.skills().get_builtin(&params.name);
-        fn skills_install(params: &InstallSkillParams) -> SkillSummary => |s| s.skills().install(&params.source_path, params.overwrite.unwrap_or(false));
         fn skills_set_enabled(params: &SetSkillEnabledParams) -> SkillSummary => |s| s.skills().set_enabled(&params.name, params.enabled);
         fn agent_conversations_list(params: &ConversationsListParams) -> Vec<ConversationSummary> => |s| s.persistence().list_conversations(params.worklist_id);
         fn agent_conversation_create(input: CreateConversationInput) -> ConversationSummary => |s| s.persistence().create_conversation(input);
@@ -721,7 +772,6 @@ impl AppService {
     forward_rpc_mapped! {
         async
         fn providers_test_connection(params: &IdParams) -> ProviderTestResult => |s| s.providers().test_connection(params.id);
-        fn providers_list_models(params: &IdParams) -> Vec<String> => |s| s.providers().list_models(params.id, std::time::Duration::from_secs(10));
         fn agent_compact(params: &ConversationIdParams) -> rv_core::AgentCompactResult => |s| s.agent().compact_conversation(params.conversation_id);
         fn mcp_connect(params: &IdParams) -> McpServerStatus => |s| s.mcp().connect(params.id);
         fn mcp_disconnect(params: &IdParams) -> McpServerStatus => |s| s.mcp().disconnect(params.id);
@@ -798,7 +848,7 @@ impl AppService {
     }
 
     // Box every async arm. Debug builds do not reuse poll stack slots, so
-    // inlining all 16 RPC futures into this state machine overflows the
+    // inlining all RPC futures into this state machine overflows the
     // default 2 MiB test thread.
     async fn dispatch_known(&self, method: &str, params: Value) -> Result<Value, RpcErrorPayload> {
         macro_rules! arm {
@@ -861,8 +911,6 @@ impl AppService {
             }),
             "library.trackReveal" => blocking_ref (track_id => reveal_track),
             "library.trackWorklists" => blocking_ref (track_worklists => track_worklists),
-            "library.rootsList" => empty_blocking (list_roots),
-            "library.rootRemove" => blocking_ref (path_params => remove_root),
             "worklists.list" => empty_blocking (list_worklists),
             "worklists.create" => blocking_ref (create_worklist => create_worklist),
             "worklists.rename" => blocking_ref (rename_worklist => rename_worklist),
@@ -870,6 +918,20 @@ impl AppService {
             "worklists.duplicate" => blocking_ref (duplicate_worklist => duplicate_worklist),
             "worklists.clear" => blocking_ref (worklist_only => clear_worklist),
             "worklists.delete" => blocking_ref (worklist_only => delete_worklist),
+            "worklists.bindWatchedFolder" => blocking_ref (bind_watched_folder => bind_watched_folder_blocking),
+            "worklists.refreshWatchedFolder" => custom ({
+                let parsed = validate::worklist_only(&params)?;
+                self.json_blocking(move |app| app.refresh_watched_folder_blocking(parsed.worklist_id)).await
+            }),
+            "worklists.columnsGet" => custom ({
+                let parsed = validate::worklist_only(&params)?;
+                self.json_blocking(move |app| app.get_worklist_columns_blocking(parsed.worklist_id)).await
+            }),
+            "worklists.columnsSet" => blocking_ref (set_worklist_columns => set_worklist_columns_blocking),
+            "worklists.columnsClear" => custom ({
+                let parsed = validate::worklist_only(&params)?;
+                self.json_blocking(move |app| app.clear_worklist_columns_override_blocking(parsed.worklist_id)).await
+            }),
             "worklists.addPaths" => async_ref (add_paths => add_paths),
             "worklists.addTracks" => custom ({
                 let parsed = validate::worklist_tracks(&params, 0)?;
@@ -890,6 +952,13 @@ impl AppService {
                     .await?,
                 )
             }),
+            "columnPresets.list" => empty_blocking (list_column_presets_blocking),
+            "columnPresets.create" => blocking_ref (create_column_preset => create_column_preset_blocking),
+            "columnPresets.update" => blocking_ref (update_column_preset => update_column_preset_blocking),
+            "columnPresets.delete" => custom ({
+                let parsed = validate::id_params(&params)?;
+                self.json_blocking(move |app| app.delete_column_preset_blocking(parsed.id)).await
+            }),
             "edit.updateTags" => async_val (update_tags => update_tags),
             "edit.setCover" => async_val (set_cover => set_cover),
             "edit.undoBatch" => async_ref (batch_id => undo_batch),
@@ -900,6 +969,8 @@ impl AppService {
             "playback.playableInfo" => blocking_val (playable_track => playable_info),
             "playback.cacheStatus" => empty_blocking (playback_cache_status),
             "playback.cacheClear" => empty_blocking (playback_cache_clear),
+            "playback.coverCacheStatus" => empty_blocking (cover_art_cache_status),
+            "playback.coverCacheClear" => empty_blocking (clear_cover_cache),
             "media.resolveCover" => blocking_val (playable_track => resolve_cover),
             "media.resolveAudio" => blocking_val (playable_track => resolve_audio),
             "transcode.presetsList" => custom ({
@@ -910,11 +981,16 @@ impl AppService {
             "settings.get" => empty_blocking (settings_snapshot),
             "settings.set" => blocking_val (settings_patch => set_settings),
             "settings.reset" => blocking_ref (settings_reset => reset_settings),
-            // Tool versions (an FFmpeg probe on first use), log files, the diagnostics zip
-            // and the file manager all block: run them on the blocking pool.
+            "proxy.testConnection" => async_ref (proxy_test => test_proxy_connectivity),
+            // Tool versions (an FFmpeg probe on first use), capabilities, log files, the
+            // diagnostics zip and the file manager all block: run them on the blocking pool.
             "app.info" => custom ({
                 validate::empty(&params)?;
                 self.json_blocking(|app| Ok(app.app_info())).await
+            }),
+            "app.capabilities" => custom ({
+                validate::empty(&params)?;
+                self.json_blocking(|app| Ok(app.app_capabilities())).await
             }),
             "app.revealDataDir" => empty_blocking (reveal_data_dir),
             "app.logFrontend" => blocking_ref (frontend_log => log_frontend),
@@ -947,14 +1023,24 @@ impl AppService {
             "providers.create" => blocking_val (create_provider => providers_create),
             "providers.update" => blocking_val (update_provider => providers_update),
             "providers.delete" => blocking_ref (id_params => providers_delete),
-            "providers.setDefault" => blocking_ref (id_params => providers_set_default),
             "providers.setApiKey" => blocking_ref (set_api_key => providers_set_api_key),
             "providers.clearApiKey" => blocking_ref (id_params => providers_clear_api_key),
             "providers.testConnection" => async_ref (id_params => providers_test_connection),
-            "providers.listModels" => async_ref (id_params => providers_list_models),
+            "providers.fetchModels" => custom ({
+                let parsed = validate::id_params(&params)?;
+                json_of(&Box::pin(self.fetch_provider_models(parsed.id)).await?)
+            }),
+            "providers.upsertModel" => blocking_val (upsert_provider_model => upsert_provider_model_blocking),
+            "providers.deleteModel" => blocking_ref (delete_provider_model => delete_provider_model_blocking),
             "skills.list" => empty_blocking (skills_list),
             "skills.get" => blocking_ref (name_params => skills_get),
-            "skills.install" => blocking_ref (install_skill => skills_install),
+            "skills.saveUser" => blocking_val (save_user_skill => save_user_skill_blocking),
+            "skills.fetchRemote" => async_val (fetch_remote_skill => add_remote_skill),
+            "skills.refreshRemote" => custom ({
+                let parsed = validate::name_params(&params)?;
+                json_of(&Box::pin(self.sync_remote_skill(&parsed.name)).await?)
+            }),
+            "skills.updateRemoteSync" => blocking_val (update_remote_skill_sync => update_remote_skill_schedule_blocking),
             "skills.remove" => blocking_ref (name_params => skills_remove),
             "skills.setEnabled" => blocking_ref (set_skill_enabled => skills_set_enabled),
             "agent.conversationsList" => blocking_ref (conversations => agent_conversations_list),
@@ -968,6 +1054,7 @@ impl AppService {
                 json_of(&self.agent_status())
             }),
             "agent.cancel" => sync_ok (conversation_id => agent_cancel),
+            "agent.resolveToolApproval" => sync_ref (resolve_tool_approval => resolve_tool_approval),
             "mcp.list" => empty_blocking (mcp_list),
             "mcp.create" => blocking_val (create_mcp => mcp_create),
             "mcp.update" => blocking_val (update_mcp => mcp_update),

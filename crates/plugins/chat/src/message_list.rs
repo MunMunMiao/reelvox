@@ -4,26 +4,27 @@ use super::ChatView;
 use super::code_block::CodeBlockData;
 use super::message_actions::{assistant_footer, error_banner, track_actions_hover, user_bubble};
 use super::thinking_trace::render_activity;
+use super::tool_approval_card::render_tool_approval_card;
 use super::transcript_cache::{
     CachedCodeBlock, CachedMessage, CachedSegment, ResolvedMarkdownLink,
 };
 use super::transcript_scroller::{TranscriptRow, TranscriptSnapshot};
 use super::write_receipt::render_write_card;
 use gpui_kit::assets::IconName;
-use gpui_kit::base::text::MarkdownExtensions;
-use gpui_kit::base::{LayoutDirection, LogicalStyledExt, TestSupportExt, TestTextExt};
-use gpui_kit::component::button::ButtonRounded;
-use gpui_kit::component::highlighter::HighlightTheme;
-use gpui_kit::component::message_scroller::MessageScroller;
-use gpui_kit::component::shimmer::ShimmerText;
-use gpui_kit::component::text::{MarkdownNode, TextView, TextViewStyle, markdown_ast::Node};
+use gpui_kit::base::Scrollbar;
+use gpui_kit::base::text::{
+    MarkdownExtensions, MarkdownNode, TextView, TextViewStyle, markdown_ast::Node,
+};
+use gpui_kit::base::{LayoutDirection, LogicalStyledExt, TestSupportExt};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Entity, IntoElement, Pixels, Role, SharedString, StyleRefinement, div, px,
+    AnyElement, App, Entity, IntoElement, Pixels, Role, SharedString, StyleRefinement, div, list,
+    px,
 };
 use rv_app::is_safe_external_url;
-use rv_ui_kit::components::{
-    Disclosure, DisclosureChevron, MonoButton, MonoButtonSize, SurfaceCard,
+use rv_components::{
+    ControlSize, Disclosure, DisclosureChevron, Divider, DividerTone, FocusRevealLink, MonoButton,
+    ShimmerText, SurfaceCard,
 };
 use rv_ui_kit::theme::metrics;
 use rv_ui_kit::theme::{MonoTheme, tabular_font_features};
@@ -49,7 +50,8 @@ pub(crate) fn render_message_list(
         scroller.entity_id().as_u64()
     ));
 
-    let message_scroller = MessageScroller::new(scroller_id, scroller.clone(), {
+    let list_state = scroller.read(cx).list_state();
+    let scroller_list = list(list_state.clone(), {
         let pane_entity = pane_entity.clone();
         move |index, window, cx| {
             let Some(row) = snapshot.rows.get(index) else {
@@ -66,25 +68,36 @@ pub(crate) fn render_message_list(
             }
             div()
                 .w_full()
-                .max_w(super::TRANSCRIPT_MAX_W)
-                .mx_auto()
-                .child(render_transcript_row(
-                    &pane_entity,
-                    row,
-                    &snapshot.messages,
-                    window,
-                    cx,
-                ))
+                .px(metrics::SPACE_12)
+                .pb(metrics::SPACE_16)
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(super::TRANSCRIPT_MAX_W)
+                        .mx_auto()
+                        .child(render_transcript_row(
+                            &pane_entity,
+                            row,
+                            &snapshot.messages,
+                            window,
+                            cx,
+                        )),
+                )
                 .into_any_element()
         }
     })
-    .jump_button(false)
-    .with_list_style(
-        StyleRefinement::default()
-            .pt(metrics::SPACE_16)
-            .pb(metrics::SPACE_6),
-    )
-    .with_row_style(StyleRefinement::default().pb(metrics::SPACE_16));
+    .size_full()
+    .pt(metrics::SPACE_16)
+    .pb(metrics::SPACE_6);
+
+    let message_scroller = div()
+        .id(scroller_id)
+        .test_support()
+        .relative()
+        .size_full()
+        .min_h_0()
+        .child(scroller_list)
+        .child(Scrollbar::vertical(&list_state));
 
     let scroller_for_prepaint = scroller;
     let pane_for_prepaint = pane_entity;
@@ -147,9 +160,9 @@ pub(crate) fn render_message_list(
                                     IconName::ArrowDown,
                                     jump,
                                 )
-                                .size(MonoButtonSize::Md)
+                                .size(ControlSize::Large)
+                                .pill()
                                 .build(&theme, cx)
-                                .rounded(ButtonRounded::Size(metrics::RADIUS_FULL))
                                 .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
                                     cx.stop_propagation()
                                 })
@@ -186,8 +199,8 @@ fn render_transcript_row(
             };
             let load_view = pane_entity.clone();
             MonoButton::new("chat-load-earlier", label)
-                .size(MonoButtonSize::Xs)
-                .build_base(&theme)
+                .size(ControlSize::Compact)
+                .build(&theme, cx)
                 .disabled(loading_older)
                 .on_click(move |_, _, cx| load_view.update(cx, |pane, cx| pane.load_earlier(cx)))
                 .into_any_element()
@@ -208,7 +221,6 @@ fn render_transcript_row(
         },
         TranscriptRow::StreamingStatus { compacting } => {
             let pane = pane_entity.read(cx);
-            let theme = pane.theme(cx);
             let (id, key) = if *compacting {
                 ("chat-compacting-status", "agent.compaction.running")
             } else {
@@ -221,11 +233,8 @@ fn render_transcript_row(
                 .role(Role::Status)
                 .aria_label(SharedString::from(label.clone()))
                 .child(
-                    ShimmerText::new(label)
-                        .id(SharedString::from(format!("{id}-shimmer")))
-                        .duration(rv_ui_kit::motion::dur_shimmer())
-                        .text_size(metrics::FONT_SIZE_SM)
-                        .text_color(theme.fg_2),
+                    ShimmerText::new(SharedString::from(format!("{id}-shimmer")), label)
+                        .text_size(metrics::FONT_SIZE_SM),
                 )
                 .into_any_element()
         }
@@ -273,8 +282,6 @@ fn render_message(
             plain_text,
             streaming,
             usage,
-            latency_ms,
-            tps,
             ..
         } => assistant_message(
             pane_entity,
@@ -285,8 +292,6 @@ fn render_message(
                 plain_text: plain_text.clone(),
                 streaming: *streaming,
                 usage: usage.as_ref(),
-                latency_ms: *latency_ms,
-                tps: *tps,
                 is_last: is_last_assistant,
             },
             window,
@@ -324,14 +329,9 @@ fn compaction(
             .text_color(theme.fg_3),
     )
     .trigger_content(
-        div()
-            .flex_1()
-            .flex_row_dir(cx)
-            .items_center()
-            .gap_2()
-            .child(div().flex_1().h(px(1.)).bg(theme.border))
-            .child(div().px_2().child(label.clone().test_text(label)))
-            .child(div().flex_1().h(px(1.)).bg(theme.border)),
+        Divider::horizontal(theme)
+            .tone(DividerTone::Default)
+            .label(label),
     )
     .on_toggle(move |_, _, cx| {
         toggle_view.update(cx, |pane, cx| pane.toggle_compaction(&divider_id, cx))
@@ -342,7 +342,7 @@ fn compaction(
                 "agent-compaction-summary-{index}"
             )))
             .test_support()
-            .mt_1()
+            .mt(metrics::SPACE_4)
             .self_center()
             .text_size(metrics::FONT_SIZE_SM)
             .text_color(theme.fg_2)
@@ -357,8 +357,6 @@ pub(super) struct AssistantBits<'a> {
     pub(super) plain_text: SharedString,
     pub(super) streaming: bool,
     pub(super) usage: Option<&'a rv_core::ChatTurnUsage>,
-    pub(super) latency_ms: Option<u64>,
-    pub(super) tps: Option<f64>,
     pub(super) is_last: bool,
 }
 
@@ -409,6 +407,9 @@ fn assistant_message(
             ),
             CachedSegment::WriteCard { call } => {
                 render_write_card(pane_entity, pane_entity.read(cx), call, cx)
+            }
+            CachedSegment::ToolApproval { approval } => {
+                render_tool_approval_card(pane_entity, pane_entity.read(cx), approval, cx)
             }
             CachedSegment::Text {
                 id: text_id,
@@ -465,51 +466,37 @@ pub fn markdown_text_view_style(theme: &MonoTheme) -> TextViewStyle {
     markdown_text_view_style_at(theme, px(rv_core::REM_BASE_PX))
 }
 
-fn markdown_text_view_style_at(theme: &MonoTheme, rem_size: Pixels) -> TextViewStyle {
-    let mut style = TextViewStyle {
-        is_dark: theme.is_dark,
-        highlight_theme: if theme.is_dark {
-            HighlightTheme::default_dark()
-        } else {
-            HighlightTheme::default_light()
-        },
-        paragraph_gap: PARAGRAPH_GAP,
-        // The resolver's second argument is this base. Passing the live `1rem`
-        // makes each heading token scale with `UiFontSize`.
-        heading_base_font_size: rem_size,
-        heading_font_size: Some(std::sync::Arc::new(|level, rem_size| {
-            match level {
-                1 => metrics::FONT_SIZE_2XL,
-                2 => metrics::FONT_SIZE_XL,
-                3 => metrics::FONT_SIZE_LG,
-                _ => metrics::FONT_SIZE_LG,
-            }
-            .to_pixels(rem_size)
-        })),
-        ..TextViewStyle::default()
-    };
-    style.inline_code = gpui_kit::HighlightStyle {
-        background_color: Some(theme.bg_subtle),
-        ..Default::default()
-    };
-    style.table = StyleRefinement::default()
+fn markdown_text_view_style_at(theme: &MonoTheme, _rem_size: Pixels) -> TextViewStyle {
+    let mut table = StyleRefinement::default()
         .border_0()
         .bg(gpui_kit::transparent_black())
         .rounded(px(0.));
-    style.table.overflow.x = Some(gpui_kit::Overflow::Scroll);
-    style.table_head = StyleRefinement::default()
-        .bg(gpui_kit::transparent_black())
-        .text_color(theme.fg)
-        .px(metrics::SPACE_14)
-        .py(metrics::SPACE_8)
-        .font_features(tabular_font_features())
-        .font_weight(gpui_kit::FontWeight::SEMIBOLD);
-    style.table_cell = StyleRefinement::default()
-        .border_color(gpui_kit::transparent_black())
-        .px(metrics::SPACE_14)
-        .py(metrics::SPACE_8)
-        .font_features(tabular_font_features());
-    style
+    table.overflow.x = Some(gpui_kit::Overflow::Scroll);
+
+    TextViewStyle::default()
+        .with_dark(theme.is_dark)
+        .with_paragraph_gap(PARAGRAPH_GAP)
+        .with_inline_code(gpui_kit::HighlightStyle {
+            background_color: Some(theme.bg_subtle),
+            ..Default::default()
+        })
+        .with_table(table)
+        .with_table_head(
+            StyleRefinement::default()
+                .bg(gpui_kit::transparent_black())
+                .text_color(theme.fg)
+                .px(metrics::SPACE_14)
+                .py(metrics::SPACE_8)
+                .font_features(tabular_font_features())
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD),
+        )
+        .with_table_cell(
+            StyleRefinement::default()
+                .border_color(gpui_kit::transparent_black())
+                .px(metrics::SPACE_14)
+                .py(metrics::SPACE_8)
+                .font_features(tabular_font_features()),
+        )
 }
 
 #[expect(
@@ -559,35 +546,17 @@ fn markdown(
             let first = links.partition_point(|(offset, ..)| *offset < range.start);
             let last = links.partition_point(|(offset, ..)| *offset < range.end);
             (first < last).then(|| {
-                div().flex_row_dir(cx).children(links[first..last].iter().map(|(_, index, label, url)| {
-                    let app = app.clone();
-                    let url = url.clone();
-                    gpui_kit::base::Button::new(format!("{id}-{index}"))
-                        .role(Role::Link)
-                        .accessibility_label(label.clone())
-                        .cursor_pointer()
-                        .w_0()
-                        .h_0()
-                        .opacity(0.)
-                        .overflow_hidden()
-                        .text_size(metrics::FONT_SIZE_SM)
-                        .text_color(theme.accent)
-                        .focus_visible(move |style| {
-                            style
-                                .w_auto()
-                                .h_auto()
-                                .px_1()
-                                .opacity(1.)
-                                .bg(theme.bg_elev)
-                                .shadow(rv_ui_kit::elevation::focus_ring_shadows(&theme, theme.bg))
-                        })
-                        .child(label.clone())
-                        .on_click(move |event, _, _| {
-                            if !matches!(event, gpui_kit::ClickEvent::Keyboard(event) if event.button == gpui_kit::KeyboardButton::Space) {
+                div()
+                    .flex_row_dir(cx)
+                    .children(links[first..last].iter().map(|(_, index, label, url)| {
+                        let app = app.clone();
+                        let url = url.clone();
+                        FocusRevealLink::new(format!("{id}-{index}"), label.clone(), theme)
+                            .surface(theme.bg)
+                            .on_activate(move |_, _| {
                                 let _ = app.shell_hooks().open_external_url(url.as_ref());
-                            }
-                        })
-                }))
+                            })
+                    }))
             })
         }
     };

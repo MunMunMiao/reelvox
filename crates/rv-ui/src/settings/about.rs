@@ -1,4 +1,5 @@
-//! About tab: version matrix, logs, diagnostics export, and licences.
+//! About tab: version matrix, directories with inline clipboard copy, logs & diagnostics export,
+//! platform-pruned keyboard shortcuts (`MonoKbd`), and licences.
 
 use rv_ui_kit::theme::metrics;
 use std::sync::Arc;
@@ -6,24 +7,30 @@ use std::sync::Arc;
 use crate::state::WorkbenchState;
 use gpui_kit::base::{LogicalStyledExt as _, SelectableText, TestSupportExt, TestTextExt};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, ClipboardItem, Entity, IntoElement, Role, div, px};
+use gpui_kit::{AnyElement, Entity, IntoElement, Keystroke, Role, div, px};
 use rv_app::AppService;
-use rv_core::{AppInfo, DiagnosticSettings, LogLevel, LogsStatus, SettingsPatch};
-use rv_ui_kit::components::disclosure::Disclosure;
-use rv_ui_kit::components::{
-    BrandMark, FieldRow, MonoButton, MonoButtonSize, MonoButtonVariant, SectionHeader, SurfaceCard,
-    ToastTone,
+use rv_components::disclosure::Disclosure;
+use rv_components::{
+    AlertBanner, AlertTone, BadgeVariant, BrandMark, ControlSize, Divider, DividerTone, FieldRow,
+    KeyValueRow, KeyValueTable, KeyValueTableRow, MetricStatCard, MetricStatRow, MonoButton,
+    MonoButtonVariant, MonoClipboard, MonoKbd, SectionHeader, SettingsCard, StatusBadge,
+    SurfaceCard, ToastTone,
+};
+use rv_core::{
+    AppInfo, DiagnosticSettings, Locale, LogLevel, LogsStatus, SettingsPatch, SupportedPlatform,
 };
 use rv_ui_kit::theme::{MonoTheme, tabular_font_features};
 
-use super::SettingsDialogView;
 use super::chrome::Probe;
+use super::{SettingsDialogView, settings_bottom_spacer, settings_inset_x};
 use rv_plugin_api::settings::{retry_banner, segmented_tabs_control};
 use rv_ui_kit::format::format_bytes;
 
 /// Tallest an expanded licence text grows before it scrolls.
 const LICENCE_TEXT_MAX_H: gpui_kit::Pixels = px(240.);
 const ABOUT_BRAND_SIZE: gpui_kit::Rems = gpui_kit::rems(48. / rv_core::REM_BASE_PX);
+const ABOUT_KV_KEY_COL_W: gpui_kit::Rems = gpui_kit::rems(188. / rv_core::REM_BASE_PX);
+const SHORTCUT_KV_KEY_COL_W: gpui_kit::Rems = gpui_kit::rems(240. / rv_core::REM_BASE_PX);
 
 /// Lazy about-page data. Version probes run off the GPUI thread.
 pub(super) struct AboutPane {
@@ -44,6 +51,8 @@ pub(super) struct AboutPane {
     pub(super) export_done: Option<futures::channel::oneshot::Sender<bool>>,
     #[cfg(test)]
     pub(super) exported_path: Option<std::path::PathBuf>,
+    #[cfg(test)]
+    pub(super) test_platform: Option<SupportedPlatform>,
 }
 
 impl AboutPane {
@@ -61,8 +70,128 @@ impl AboutPane {
             export_done: None,
             #[cfg(test)]
             exported_path: None,
+            #[cfg(test)]
+            test_platform: None,
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ShortcutEntry {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub keystroke: &'static str,
+}
+
+/// Platform-pruned keyboard shortcuts matching `crate::actions::bind_global_keys_for_platform`.
+pub(super) fn platform_shortcuts(
+    platform: SupportedPlatform,
+    locale: Locale,
+) -> Vec<ShortcutEntry> {
+    let copy = rv_i18n::menu_copy(locale);
+    let mac = platform == SupportedPlatform::Darwin;
+    let mut list = vec![
+        ShortcutEntry {
+            id: "settings",
+            label: copy.settings,
+            keystroke: if mac { "cmd-," } else { "ctrl-," },
+        },
+        ShortcutEntry {
+            id: "command-palette",
+            label: copy.command_palette,
+            keystroke: if mac { "cmd-shift-p" } else { "ctrl-shift-p" },
+        },
+        ShortcutEntry {
+            id: "find-library",
+            label: copy.find_in_library,
+            keystroke: if mac { "cmd-k" } else { "ctrl-k" },
+        },
+        ShortcutEntry {
+            id: "add-folder",
+            label: copy.add_folder,
+            keystroke: if mac { "cmd-o" } else { "ctrl-o" },
+        },
+        ShortcutEntry {
+            id: "add-files",
+            label: copy.add_files,
+            keystroke: if mac { "cmd-shift-o" } else { "ctrl-shift-o" },
+        },
+        ShortcutEntry {
+            id: "new-list",
+            label: copy.new_list,
+            keystroke: if mac { "cmd-n" } else { "ctrl-n" },
+        },
+        ShortcutEntry {
+            id: "undo-tag-edit",
+            label: copy.undo_tag_edit,
+            keystroke: if mac { "cmd-shift-z" } else { "ctrl-shift-z" },
+        },
+        ShortcutEntry {
+            id: "play-pause",
+            label: copy.play_pause,
+            keystroke: "space",
+        },
+        ShortcutEntry {
+            id: "prev-track",
+            label: copy.prev_track,
+            keystroke: if mac { "cmd-left" } else { "ctrl-left" },
+        },
+        ShortcutEntry {
+            id: "next-track",
+            label: copy.next_track,
+            keystroke: if mac { "cmd-right" } else { "ctrl-right" },
+        },
+        ShortcutEntry {
+            id: "dsp-window",
+            label: copy.dsp_window,
+            keystroke: if mac { "cmd-d" } else { "ctrl-d" },
+        },
+        ShortcutEntry {
+            id: "toggle-dsp",
+            label: copy.enable_dsp,
+            keystroke: if mac { "alt-cmd-d" } else { "ctrl-alt-d" },
+        },
+        ShortcutEntry {
+            id: "fullscreen",
+            label: copy.toggle_fullscreen,
+            keystroke: if mac { "ctrl-cmd-f" } else { "f11" },
+        },
+        ShortcutEntry {
+            id: "devtools",
+            label: copy.dev_tools,
+            keystroke: if mac { "cmd-alt-i" } else { "ctrl-shift-i" },
+        },
+        ShortcutEntry {
+            id: "close-window",
+            label: copy.close_window,
+            keystroke: if mac { "cmd-w" } else { "ctrl-w" },
+        },
+        ShortcutEntry {
+            id: "quit",
+            label: copy.quit,
+            keystroke: if mac { "cmd-q" } else { "ctrl-q" },
+        },
+    ];
+    if mac {
+        list.extend([
+            ShortcutEntry {
+                id: "hide",
+                label: copy.hide,
+                keystroke: "cmd-h",
+            },
+            ShortcutEntry {
+                id: "hide-others",
+                label: copy.hide_others,
+                keystroke: "cmd-alt-h",
+            },
+            ShortcutEntry {
+                id: "minimize",
+                label: copy.minimize,
+                keystroke: "cmd-m",
+            },
+        ]);
+    }
+    list
 }
 
 fn refresh_logs(view: &mut SettingsDialogView, cx: &mut Context<SettingsDialogView>) {
@@ -108,49 +237,49 @@ fn start_probe(view: &mut SettingsDialogView, cx: &mut Context<SettingsDialogVie
     );
 }
 
-fn version_row(
-    id: &'static str,
-    label: String,
-    value: String,
+/// Header actions rendered in the top settings chrome when the About tab is active (Sketch Page 05·12).
+pub(super) fn render_header_actions(
+    view: &mut SettingsDialogView,
     theme: &MonoTheme,
-    cx: &gpui_kit::App,
-) -> AnyElement {
-    div()
-        .id(id)
-        .flex_row_dir(cx)
-        .items_center()
-        .justify_between()
-        .gap_2()
-        .px(metrics::SPACE_24)
-        .py(metrics::SPACE_10)
-        .border_b(px(1.))
-        .border_color(theme.border)
-        .text_size(metrics::FONT_SIZE_SM)
-        .text_color(theme.fg)
-        .role(Role::Group)
-        .aria_label(label.clone())
-        .aria_value(value.clone())
-        .a11y_synthetic_children(|builder| {
-            if let Some(id) = builder.parent_node().children().first().copied() {
-                builder.parent_node().set_labelled_by(vec![id]);
-            }
-        })
-        .child(
-            div()
-                .id(format!("{id}-label"))
-                .test_support()
-                .role(Role::Label)
-                .aria_label(label.clone())
-                .text_color(theme.fg_2)
-                .child(label),
+    cx: &mut Context<SettingsDialogView>,
+) -> Vec<AnyElement> {
+    let (locale, native) = {
+        let snapshot = view.state.read(cx);
+        (snapshot.locale(), snapshot.native_dialogs_enabled())
+    };
+    let exporting = view.about.exporting;
+    let mut actions = Vec::new();
+    if native {
+        actions.push(
+            MonoButton::new(
+                "about-export-diagnostics-choose",
+                rv_i18n::t(locale, "library.transcode.chooseFolder"),
+            )
+            .variant(MonoButtonVariant::Secondary)
+            .size(ControlSize::Default)
+            .build(theme, cx)
+            .disabled(exporting)
+            .on_click(cx.listener(|this, _event, _window, cx| {
+                export_chosen(this, cx);
+            }))
+            .into_any_element(),
+        );
+    }
+    actions.push(
+        MonoButton::new(
+            "about-export-diagnostics",
+            rv_i18n::t(locale, "settings.about.diagnostics.exportButton"),
         )
-        .child(
-            div()
-                .font_features(tabular_font_features())
-                .child(value.clone().test_text(value)),
-        )
-        .test_support()
-        .into_any_element()
+        .variant(MonoButtonVariant::Primary)
+        .size(ControlSize::Default)
+        .build(theme, cx)
+        .disabled(exporting)
+        .on_click(cx.listener(|this, _event, _window, cx| {
+            export_default(this, cx);
+        }))
+        .into_any_element(),
+    );
+    actions
 }
 
 struct RevealRow {
@@ -161,13 +290,13 @@ struct RevealRow {
     reveal_label: String,
 }
 
-fn reveal_row(
+fn reveal_kv_row(
     row: RevealRow,
     theme: &MonoTheme,
     state: Entity<WorkbenchState>,
     cx: &gpui_kit::App,
     reveal: impl Fn(&AppService) -> Result<(), String> + 'static + Clone,
-) -> AnyElement {
+) -> KeyValueRow {
     let RevealRow {
         id,
         button_id,
@@ -175,81 +304,36 @@ fn reveal_row(
         value,
         reveal_label,
     } = row;
-    let value_for_button = value.clone();
     let copy_label = state.read(cx).t("settings.about.copy");
     let copy_path_label = state.read(cx).t("library.contextMenu.copyPath");
-    div()
-        .id(id)
-        .w_full()
-        .flex_row_dir(cx)
-        .items_center()
-        .gap_2()
-        .px(metrics::SPACE_24)
-        .py(metrics::SPACE_10)
-        .border_b(px(1.))
-        .border_color(theme.border)
-        .min_w(px(0.))
-        .aria_label(value.clone())
-        .child(
-            div()
-                .flex_shrink_0()
-                .text_size(metrics::FONT_SIZE_SM)
-                .text_color(theme.fg_2)
-                .child(label),
+    KeyValueRow::new(id, label, value.clone(), *theme)
+        .mono_value(true)
+        .middle_truncate(true)
+        .trailing(
+            MonoClipboard::new(format!("{id}-copy"), *theme)
+                .size(ControlSize::Compact)
+                .value(value)
+                .tooltip(copy_label)
+                .accessibility_label(copy_path_label),
         )
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .overflow_hidden()
-                .flex_row_dir(cx)
-                .items_center()
-                .justify_flex_end()
-                .gap_2()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .text_end(cx)
-                        .text_size(metrics::FONT_SIZE_SM)
-                        .text_color(theme.fg)
-                        .child(value_for_button.clone().test_text(value_for_button)),
-                )
-                .child(
-                    MonoButton::new(format!("{id}-copy"), copy_label)
-                        .variant(MonoButtonVariant::Ghost)
-                        .size(MonoButtonSize::Xs)
-                        .build(theme, cx)
-                        .accessibility_label(copy_path_label)
-                        .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(value.clone()))
-                        }),
-                )
-                .child(
-                    MonoButton::new(button_id, reveal_label)
-                        .variant(MonoButtonVariant::Ghost)
-                        .size(MonoButtonSize::Xs)
-                        .build(theme, cx)
-                        .on_click(move |_event, _window, cx| {
-                            let app = Arc::clone(state.read(cx).app());
-                            if let Err(error) = reveal(&app) {
-                                state.update(cx, |state, cx| {
-                                    state.push_toast(error, ToastTone::Err, cx)
-                                });
-                            }
-                        }),
-                ),
+        .trailing(
+            MonoButton::new(button_id, reveal_label)
+                .variant(MonoButtonVariant::Secondary)
+                .size(ControlSize::Compact)
+                .build(theme, cx)
+                .on_click(move |_event, _window, cx| {
+                    let app = Arc::clone(state.read(cx).app());
+                    if let Err(error) = reveal(&app) {
+                        state.update(cx, |state, cx| state.push_toast(error, ToastTone::Err, cx));
+                    }
+                }),
         )
-        .test_support()
-        .into_any_element()
 }
 
 /// Rows for About & Diagnostics.
 pub(super) fn render_rows(
     view: &mut SettingsDialogView,
+    dialog_width: f32,
     cx: &mut Context<SettingsDialogView>,
 ) -> Vec<AnyElement> {
     if matches!(view.about.info, Probe::Idle) {
@@ -260,9 +344,22 @@ pub(super) fn render_rows(
         refresh_logs(view, cx);
     }
     let state = view.state.clone();
-    let theme = state.read(cx).mono_theme();
-    let locale = state.read(cx).locale();
+    let (theme, locale, caps) = {
+        let snapshot = state.read(cx);
+        (
+            snapshot.mono_theme(),
+            snapshot.locale(),
+            snapshot.app().app_capabilities(),
+        )
+    };
+    #[cfg(test)]
+    let platform = view.about.test_platform.unwrap_or(caps.platform);
+    #[cfg(not(test))]
+    let platform = caps.platform;
+    let ffmpeg_present = caps.media_codecs.ffmpeg_present;
+    let inset_x = settings_inset_x(dialog_width);
     let text = move |key: &str| rv_i18n::t(locale, key).to_owned();
+    let open_dir_label = rv_i18n::open_directory_label(locale).to_owned();
     let highlighted = view.highlighted_item.clone();
     let mark = |id: &str| highlighted.as_deref() == Some(id);
     let export_status = view.about.export_status.clone();
@@ -276,40 +373,49 @@ pub(super) fn render_rows(
         div()
             .id("about-brand-header")
             .test_support()
-            .flex_row_dir(cx)
-            .items_center()
-            .gap(metrics::SPACE_16)
-            .px(metrics::SPACE_24)
-            .py(metrics::SPACE_16)
-            .border_b(px(1.))
-            .border_color(theme.border)
-            .child(
-                BrandMark::new(ABOUT_BRAND_SIZE, theme)
-                    .id("about-brand-mark")
-                    .tile(true),
-            )
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
             .child(
                 div()
-                    .flex()
-                    .flex_col()
-                    .text_start(cx)
+                    .flex_row_dir(cx)
+                    .items_center()
+                    .gap(metrics::SPACE_16)
+                    .px(inset_x)
+                    .py(metrics::SPACE_16)
                     .child(
-                        div()
-                            .text_size(metrics::FONT_SIZE_2XL)
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .text_color(theme.fg)
-                            .child("Reelvox"),
+                        BrandMark::new(ABOUT_BRAND_SIZE, theme)
+                            .id("about-brand-mark")
+                            .tile(true),
                     )
                     .child(
                         div()
-                            .text_size(metrics::FONT_SIZE_SM)
-                            .text_color(theme.fg_2)
-                            .font_features(tabular_font_features())
-                            .child(version.to_owned().test_text(version.to_owned())),
+                            .flex()
+                            .flex_col()
+                            .text_start(cx)
+                            .child(
+                                div()
+                                    .text_size(metrics::FONT_SIZE_2XL)
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(theme.fg)
+                                    .child("Reelvox"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(metrics::FONT_SIZE_SM)
+                                    .text_color(theme.fg_2)
+                                    .font_features(tabular_font_features())
+                                    .child(version.to_owned().test_text(version.to_owned())),
+                            ),
                     ),
             )
+            .child(Divider::horizontal(theme).tone(DividerTone::Default))
             .into_any_element(),
     );
+
+    // -------------------------------------------------------------------------
+    // Components / Version Matrix (`KeyValueTable`)
+    // -------------------------------------------------------------------------
     view.reveal_row(&view.scroll, "versions", rows.len());
     view.reveal_row(&view.scroll, "about", rows.len());
     rows.push(
@@ -318,100 +424,86 @@ pub(super) fn render_rows(
             .into_any_element(),
     );
     let not_bundled = text("settings.about.notBundled");
-    let mut versions = Vec::new();
-    let paths = vec![
-        reveal_row(
-            RevealRow {
-                id: "about-data-dir",
-                button_id: "about-reveal-data-dir",
-                label: text("settings.about.openDataFolder"),
-                value: state.read(cx).app().data_dir().display().to_string(),
-                reveal_label: text("settings.about.openDataFolder"),
-            },
-            &theme,
-            state.clone(),
-            cx,
-            |app| {
-                app.reveal_data_dir()
-                    .map(|_| ())
-                    .map_err(|error| error.to_string())
-            },
-        ),
-        reveal_row(
-            RevealRow {
-                id: "about-logs-dir",
-                button_id: "about-reveal-logs-dir",
-                label: text("settings.about.diagnostics.dirLabel"),
-                value: state.read(cx).app().logs_dir().display().to_string(),
-                reveal_label: text("settings.about.diagnostics.openFolder"),
-            },
-            &theme,
-            state.clone(),
-            cx,
-            |app| {
-                app.reveal_logs_dir()
-                    .map(|_| ())
-                    .map_err(|error| error.to_string())
-            },
-        ),
-    ];
-    if let Probe::Ready(info) = &view.about.info {
-        for (id, label, value) in [
-            (
-                "about-app-version",
-                text("settings.about.version"),
-                info.app_version.clone(),
-            ),
-            (
-                "about-rust-version",
-                "Rust".to_owned(),
-                info.rust_version.clone(),
-            ),
-            (
-                "about-gpui-kit-version",
-                "GPUI Kit".to_owned(),
-                info.gpui_kit_version.clone(),
-            ),
-            (
-                "about-rig-version",
-                "rig".to_owned(),
-                info.rig_version.clone(),
-            ),
-            (
-                "about-taglib-version",
-                text("settings.about.taglib"),
-                info.taglib_version.clone(),
-            ),
-            (
-                "about-sqlite-version",
-                "SQLite".to_owned(),
-                info.sqlite_version.clone(),
-            ),
-            (
-                "about-ffmpeg-version",
-                text("settings.about.ffmpeg"),
-                info.ffmpeg_version
-                    .clone()
-                    .unwrap_or_else(|| not_bundled.clone()),
-            ),
-            (
-                "about-ffprobe-version",
-                text("settings.about.ffprobe"),
-                info.ffprobe_version
-                    .clone()
-                    .unwrap_or_else(|| not_bundled.clone()),
-            ),
-            (
-                "about-platform",
-                text("settings.about.platform"),
-                format!("{} ({})", info.platform, info.arch),
-            ),
-        ] {
-            versions.push(version_row(id, label, value, &theme, cx));
+    match &view.about.info {
+        Probe::Ready(info) => {
+            let mut table =
+                KeyValueTable::new("about-versions-card", theme).key_col_width(ABOUT_KV_KEY_COL_W);
+            for (id, label, value) in [
+                (
+                    "about-app-version",
+                    text("settings.about.version"),
+                    info.app_version.clone(),
+                ),
+                (
+                    "about-rust-version",
+                    "Rust".to_owned(),
+                    info.rust_version.clone(),
+                ),
+                (
+                    "about-gpui-kit-version",
+                    "GPUI Kit".to_owned(),
+                    info.gpui_kit_version.clone(),
+                ),
+                (
+                    "about-rig-version",
+                    "rig".to_owned(),
+                    info.rig_version.clone(),
+                ),
+                (
+                    "about-taglib-version",
+                    text("settings.about.taglib"),
+                    info.taglib_version.clone(),
+                ),
+                (
+                    "about-sqlite-version",
+                    "SQLite".to_owned(),
+                    info.sqlite_version.clone(),
+                ),
+                (
+                    "about-ffmpeg-version",
+                    text("settings.about.ffmpeg"),
+                    info.ffmpeg_version
+                        .clone()
+                        .unwrap_or_else(|| not_bundled.clone()),
+                ),
+                (
+                    "about-ffprobe-version",
+                    text("settings.about.ffprobe"),
+                    info.ffprobe_version
+                        .clone()
+                        .unwrap_or_else(|| not_bundled.clone()),
+                ),
+                (
+                    "about-platform",
+                    text("settings.about.platform"),
+                    info.platform_display(),
+                ),
+            ] {
+                let val_el = div()
+                    .id(format!("{id}-value"))
+                    .w_full()
+                    .text_end(cx)
+                    .font_features(tabular_font_features())
+                    .text_color(theme.fg)
+                    .truncate()
+                    .child(value.clone().test_text(value))
+                    .test_support();
+                table = table
+                    .row(KeyValueTableRow::new(id, label, val_el).label_id(format!("{id}-label")));
+            }
+            rows.push(
+                div()
+                    .px(inset_x)
+                    .pt(metrics::SPACE_4)
+                    .pb(metrics::SPACE_8)
+                    .w_full()
+                    .flex_shrink_0()
+                    .child(table)
+                    .into_any_element(),
+            );
         }
-    } else if let Probe::Failed(detail) = &view.about.info {
-        versions.push(
-            retry_banner(
+        Probe::Failed(detail) => {
+            let banner = retry_banner(
                 "about-info-error",
                 text("settings.about.error.title"),
                 format!("{}\n{detail}", text("settings.about.error.body")),
@@ -423,40 +515,88 @@ pub(super) fn render_rows(
                     cx.notify();
                 }),
             )
-            .mx(metrics::SPACE_24)
-            .into_any_element(),
-        );
-    } else {
-        versions.push(probe_notice(
-            "about-info-loading",
-            text("settings.about.loading"),
-            &theme,
-        ));
+            .mx(metrics::SPACE_12)
+            .my(metrics::SPACE_8);
+            rows.push(
+                SettingsCard::new("about-versions-card", theme)
+                    .inset_x(inset_x)
+                    .item(banner)
+                    .into_any_element(),
+            );
+        }
+        Probe::Idle | Probe::Loading => {
+            rows.push(
+                SettingsCard::new("about-versions-card", theme)
+                    .inset_x(inset_x)
+                    .item(probe_notice(
+                        "about-info-loading",
+                        text("settings.about.loading"),
+                        &theme,
+                    ))
+                    .into_any_element(),
+            );
+        }
     }
+
+    // -------------------------------------------------------------------------
+    // Directories Card (`KeyValueRow` + `MonoClipboard` + uniform "打开目录")
+    // -------------------------------------------------------------------------
+    let data_dir_row = reveal_kv_row(
+        RevealRow {
+            id: "about-data-dir",
+            button_id: "about-reveal-data-dir",
+            label: text("settings.about.dataDirLabel"),
+            value: state.read(cx).app().data_dir().display().to_string(),
+            reveal_label: open_dir_label.clone(),
+        },
+        &theme,
+        state.clone(),
+        cx,
+        |app| {
+            app.reveal_data_dir()
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        },
+    );
+    let logs_dir_row = reveal_kv_row(
+        RevealRow {
+            id: "about-logs-dir",
+            button_id: "about-reveal-logs-dir",
+            label: text("settings.about.logDirLabel"),
+            value: state.read(cx).app().logs_dir().display().to_string(),
+            reveal_label: open_dir_label,
+        },
+        &theme,
+        state.clone(),
+        cx,
+        |app| {
+            app.reveal_logs_dir()
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        },
+    );
+    view.reveal_row(&view.scroll, "data-folder", rows.len());
     rows.push(
         div()
             .flex()
             .flex_col()
             .flex_shrink_0()
-            .children(versions)
+            .child(
+                SectionHeader::new("data-folder", text("settings.about.dataDirLabel"), theme)
+                    .highlighted(mark("data-folder")),
+            )
+            .child(
+                SettingsCard::new("about-paths-card", theme)
+                    .inset_x(inset_x)
+                    .key_value_row(data_dir_row)
+                    .key_value_row(logs_dir_row),
+            )
             .into_any_element(),
     );
-    view.reveal_row(&view.scroll, "data-folder", rows.len());
-    rows.push(
-        SectionHeader::new("data-folder", text("settings.about.openDataFolder"), theme)
-            .highlighted(mark("data-folder"))
-            .into_any_element(),
-    );
-    rows.extend(paths);
-    rows.push(
-        SectionHeader::new(
-            "settings-diagnostics-section",
-            text("settings.about.diagnostics.title"),
-            theme,
-        )
-        .into_any_element(),
-    );
-    view.reveal_row(&view.scroll, "log-level", rows.len());
+
+    // -------------------------------------------------------------------------
+    // Logs & Diagnostics Card (`MetricStatRow` + `MetricStatCard` + status banner)
+    // -------------------------------------------------------------------------
     let level_state = state.clone();
     let levels = segmented_tabs_control(
         (
@@ -489,124 +629,186 @@ pub(super) fn render_rows(
             });
         },
     );
-    rows.push(
-        FieldRow::new(
-            "log-level",
-            text("settings.about.diagnostics.logLevel"),
-            theme,
-        )
-        .hint(Some(text("settings.about.diagnostics.logLevelHint").into()))
-        .highlighted(mark("log-level"))
-        .control(levels)
-        .into_any_element(),
-    );
-    let log_rows = match &view.about.logs {
+    let mut diag_card = SettingsCard::new("diagnostics", theme)
+        .inset_x(inset_x)
+        .highlighted(mark("diagnostics"))
+        .field_row(
+            FieldRow::new(
+                "log-level",
+                text("settings.about.diagnostics.logLevel"),
+                theme,
+            )
+            .highlighted(mark("log-level"))
+            .control(levels),
+        );
+    match &view.about.logs {
         Probe::Ready(logs) => {
             let retention = state.read(cx).t_args(
                 "settings.about.diagnostics.retentionValue",
                 &[("days", &logs.retention_days.to_string())],
             );
-            vec![
-                version_row(
-                    "about-log-files",
-                    text("settings.about.diagnostics.fileCountLabel"),
-                    logs.file_count.to_string(),
-                    &theme,
-                    cx,
-                ),
-                version_row(
-                    "about-log-size",
-                    text("settings.about.diagnostics.totalSizeLabel"),
-                    format_bytes(logs.total_bytes),
-                    &theme,
-                    cx,
-                ),
-                version_row(
-                    "about-log-retention",
-                    text("settings.about.diagnostics.retentionLabel"),
-                    retention,
-                    &theme,
-                    cx,
-                ),
-            ]
+            diag_card = diag_card.item(MetricStatRow::new(
+                "about-log-stats",
+                vec![
+                    MetricStatCard::new(
+                        "about-log-files",
+                        text("settings.about.diagnostics.fileCountLabel"),
+                        logs.file_count.to_string(),
+                        theme,
+                    ),
+                    MetricStatCard::new(
+                        "about-log-size",
+                        text("settings.about.diagnostics.totalSizeLabel"),
+                        format_bytes(logs.total_bytes),
+                        theme,
+                    ),
+                    MetricStatCard::new(
+                        "about-log-retention",
+                        text("settings.about.diagnostics.retentionLabel"),
+                        retention,
+                        theme,
+                    ),
+                ],
+            ));
         }
-        Probe::Failed(detail) => vec![
-            retry_banner(
-                "about-logs-error",
-                text("settings.about.diagnostics.errorTitle"),
-                format!("{}\n{detail}", text("settings.about.diagnostics.errorBody")),
-                text("settings.retry"),
+        Probe::Failed(detail) => {
+            diag_card = diag_card.item(
+                retry_banner(
+                    "about-logs-error",
+                    text("settings.about.diagnostics.errorTitle"),
+                    format!("{}\n{detail}", text("settings.about.diagnostics.errorBody")),
+                    text("settings.retry"),
+                    &theme,
+                    cx,
+                    cx.listener(|view, _event, _window, cx| {
+                        refresh_logs(view, cx);
+                        cx.notify();
+                    }),
+                )
+                .mx(metrics::SPACE_12)
+                .my(metrics::SPACE_8),
+            );
+        }
+        Probe::Idle | Probe::Loading => {
+            diag_card = diag_card.item(probe_notice(
+                "about-logs-loading",
+                text("settings.about.diagnostics.loading"),
                 &theme,
-                cx,
-                cx.listener(|view, _event, _window, cx| {
-                    refresh_logs(view, cx);
-                    cx.notify();
-                }),
-            )
-            .mx(metrics::SPACE_24)
-            .into_any_element(),
-        ],
-        Probe::Idle | Probe::Loading => vec![probe_notice(
-            "about-logs-loading",
-            text("settings.about.diagnostics.loading"),
-            &theme,
-        )],
-    };
+            ));
+        }
+    }
+    if let Some(status) = export_status {
+        let (tone, message) = match status {
+            Ok(message) => (AlertTone::Ok, message),
+            Err(message) => (AlertTone::Err, message),
+        };
+        diag_card = diag_card.item(div().px(metrics::SPACE_16).pb(metrics::SPACE_12).child(
+            AlertBanner::new("diagnostics-export-status", tone, "", message, theme).compact(),
+        ));
+    }
+
+    view.reveal_row(&view.scroll, "log-level", rows.len());
+    view.reveal_row(&view.scroll, "diagnostics", rows.len());
     rows.push(
         div()
             .flex()
             .flex_col()
             .flex_shrink_0()
-            .children(log_rows)
+            .child(
+                SectionHeader::new(
+                    "settings-diagnostics-section",
+                    text("settings.about.diagnostics.title"),
+                    theme,
+                )
+                .highlighted(mark("diagnostics")),
+            )
+            .child(diag_card)
             .into_any_element(),
     );
-    let diagnostics_marked = mark("diagnostics");
-    let mut diagnostics = SurfaceCard::recessed(theme)
-        .id("diagnostics")
-        .px(metrics::SPACE_24)
-        .py_2()
-        .text_size(metrics::FONT_SIZE_XS)
-        .text_color(theme.fg_2)
-        .when(diagnostics_marked, |card| {
-            card.bg(theme.accent_soft).border_override(theme.accent)
-        })
-        .child(text("settings.about.diagnostics.privacy"));
-    if let Some(status) = export_status {
-        let (message, color) = match status {
-            Ok(message) => (message, theme.ok),
-            Err(message) => (message, theme.err),
-        };
-        diagnostics = diagnostics.child(
-            div()
-                .id("diagnostics-export-status")
-                .role(Role::Status)
-                .text_size(metrics::FONT_SIZE_SM)
-                .text_color(color)
-                .aria_label(message.clone())
-                .child(message.clone().test_text(message))
-                .test_support(),
-        );
-    }
-    view.reveal_row(&view.scroll, "diagnostics", rows.len());
-    rows.push(diagnostics.into_any_element());
 
+    // -------------------------------------------------------------------------
+    // Platform-Pruned Keyboard Shortcuts (`KeyValueTable` + `MonoKbd`)
+    // -------------------------------------------------------------------------
+    let mut shortcuts_table =
+        KeyValueTable::new("about-shortcuts-card", theme).key_col_width(SHORTCUT_KV_KEY_COL_W);
+    for entry in platform_shortcuts(platform, locale) {
+        if let Ok(stroke) = Keystroke::parse(entry.keystroke) {
+            let kbd_cell = div().w_full().flex_row_dir(cx).justify_end().child(
+                MonoKbd::new(stroke, theme)
+                    .id(format!("about-shortcut-kbd-{}", entry.id))
+                    .platform(platform),
+            );
+            shortcuts_table = shortcuts_table.row(KeyValueTableRow::new(
+                format!("about-shortcut-{}", entry.id),
+                entry.label,
+                kbd_cell,
+            ));
+        }
+    }
+    view.reveal_row(&view.scroll, "shortcuts", rows.len());
+    rows.push(
+        div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .child(
+                SectionHeader::new(
+                    "settings-about-shortcuts",
+                    text("settings.about.shortcutsTitle"),
+                    theme,
+                )
+                .highlighted(mark("shortcuts")),
+            )
+            .child(
+                div()
+                    .px(inset_x)
+                    .pt(metrics::SPACE_4)
+                    .pb(metrics::SPACE_8)
+                    .w_full()
+                    .flex_shrink_0()
+                    .child(shortcuts_table),
+            )
+            .into_any_element(),
+    );
+
+    // -------------------------------------------------------------------------
+    // Licences Card (`SettingsCard` + `Disclosure` + `Divider`)
+    // -------------------------------------------------------------------------
+    let licences = licence_rows(view, &theme, ffmpeg_present, text, cx);
+    let mut licences_card = SettingsCard::new("about-licences-card", theme).inset_x(inset_x);
+    let licence_total = licences.len();
+    for (ix, row) in licences.into_iter().enumerate() {
+        licences_card = licences_card.item(row);
+        if ix + 1 < licence_total {
+            licences_card =
+                licences_card.item(Divider::horizontal(theme).tone(DividerTone::Subtle));
+        }
+    }
     view.reveal_row(&view.scroll, "licences", rows.len());
     rows.push(
-        SectionHeader::new(
-            "settings-licences",
-            text("settings.about.legal.title"),
-            theme,
-        )
-        .highlighted(mark("licences"))
-        .into_any_element(),
+        div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .child(
+                SectionHeader::new(
+                    "settings-licences",
+                    text("settings.about.legal.title"),
+                    theme,
+                )
+                .highlighted(mark("licences")),
+            )
+            .child(licences_card)
+            .into_any_element(),
     );
-    rows.extend(licence_rows(view, &theme, text, cx));
+    rows.push(settings_bottom_spacer());
     rows
 }
 
 fn licence_rows(
     view: &SettingsDialogView,
     theme: &MonoTheme,
+    ffmpeg_present: bool,
     text: impl Fn(&str) -> String,
     cx: &mut Context<SettingsDialogView>,
 ) -> Vec<AnyElement> {
@@ -648,6 +850,16 @@ fn licence_rows(
             include_str!("../../../../scripts/build-ffmpeg/LICENSES/OPUS-COPYING.txt"),
         ),
     ];
+    let ffmpeg_status_label = if ffmpeg_present {
+        text("settings.playback.encoderCapabilityAvailable")
+    } else {
+        text("settings.about.notBundled")
+    };
+    let ffmpeg_status_variant = if ffmpeg_present {
+        BadgeVariant::Ok
+    } else {
+        BadgeVariant::Neutral
+    };
     let view_entity = cx.entity();
     licenses
         .into_iter()
@@ -655,64 +867,88 @@ fn licence_rows(
             let open = view.about.open_licence == Some(id);
             let description = description.map(&text);
             let body_theme = *theme;
+            let mut disclosure = Disclosure::new(
+                format!("about-licence-card-{id}"),
+                format!("about-licence-{id}"),
+                *theme,
+            )
+            .open(open)
+            .trigger_style(
+                gpui_kit::StyleRefinement::default()
+                    .h(metrics::CONTROL_H_LG)
+                    .px(metrics::SPACE_0),
+            )
+            .on_toggle({
+                let view_entity = view_entity.clone();
+                move |next, _, cx| {
+                    view_entity.update(cx, |view, cx| {
+                        view.about.open_licence = next.then_some(id);
+                        cx.notify();
+                    });
+                }
+            })
+            .content_fn(move |_, cx| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(metrics::SPACE_4)
+                    .children(description.map(|description| {
+                        div()
+                            .text_size(metrics::FONT_SIZE_XS)
+                            .text_color(body_theme.fg_2)
+                            .child(description)
+                    }))
+                    .child(
+                        SurfaceCard::code(body_theme)
+                            .id(format!("about-licence-text-{id}"))
+                            .mb(metrics::SPACE_12)
+                            .font_family(rv_ui_kit::theme::mono_font_family(cx))
+                            .text_color(body_theme.fg_2)
+                            .role(Role::Document)
+                            .aria_label(name)
+                            .max_h(LICENCE_TEXT_MAX_H)
+                            .overflow_y_scroll()
+                            .p(metrics::SPACE_8)
+                            .text_size(metrics::FONT_SIZE_XS)
+                            .child(
+                                SelectableText::new("about-licence-body", license)
+                                    .test_text(license),
+                            ),
+                    )
+                    .into_any_element()
+            });
+
+            if id == "ffmpeg" {
+                disclosure = disclosure.aria_label(name).trigger_content(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex_row_dir(cx)
+                        .items_center()
+                        .justify_between()
+                        .gap(metrics::SPACE_8)
+                        .child(
+                            div()
+                                .text_size(metrics::FONT_SIZE_SM)
+                                .text_color(theme.fg)
+                                .truncate()
+                                .child(name.test_text(name)),
+                        )
+                        .child(StatusBadge::new(
+                            "about-licence-ffmpeg-status",
+                            ffmpeg_status_label.clone(),
+                            ffmpeg_status_variant,
+                            *theme,
+                        )),
+                );
+            } else {
+                disclosure = disclosure.label(name);
+            }
+
             div()
                 .flex_shrink_0()
-                .px(metrics::SPACE_24)
-                .border_b(px(1.))
-                .border_color(theme.border)
-                .child(
-                    Disclosure::new(
-                        format!("about-licence-card-{id}"),
-                        format!("about-licence-{id}"),
-                        *theme,
-                    )
-                    .open(open)
-                    .label(name)
-                    .trigger_style(
-                        gpui_kit::StyleRefinement::default()
-                            .h(metrics::CONTROL_H_LG)
-                            .px(metrics::SPACE_0),
-                    )
-                    .on_toggle({
-                        let view_entity = view_entity.clone();
-                        move |next, _, cx| {
-                            view_entity.update(cx, |view, cx| {
-                                view.about.open_licence = next.then_some(id);
-                                cx.notify();
-                            });
-                        }
-                    })
-                    .content_fn(move |_, cx| {
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .children(description.map(|description| {
-                                div()
-                                    .text_size(metrics::FONT_SIZE_XS)
-                                    .text_color(body_theme.fg_2)
-                                    .child(description)
-                            }))
-                            .child(
-                                SurfaceCard::code(body_theme)
-                                    .id(format!("about-licence-text-{id}"))
-                                    .mb_3()
-                                    .font_family(rv_ui_kit::theme::mono_font_family(cx))
-                                    .text_color(body_theme.fg_2)
-                                    .role(Role::Document)
-                                    .aria_label(name)
-                                    .max_h(LICENCE_TEXT_MAX_H)
-                                    .overflow_y_scroll()
-                                    .p_2()
-                                    .text_size(metrics::FONT_SIZE_XS)
-                                    .child(
-                                        SelectableText::new("about-licence-body", license)
-                                            .test_text(license),
-                                    ),
-                            )
-                            .into_any_element()
-                    }),
-                )
+                .px(metrics::SPACE_16)
+                .child(disclosure)
                 .into_any_element()
         })
         .collect()
@@ -722,7 +958,7 @@ fn probe_notice(id: &'static str, message: String, theme: &MonoTheme) -> AnyElem
     div()
         .id(id)
         .px(metrics::SPACE_24)
-        .py_2()
+        .py(metrics::SPACE_10)
         .text_size(metrics::FONT_SIZE_SM)
         .text_color(theme.fg_2)
         .aria_label(message.clone())

@@ -1,8 +1,8 @@
 use super::*;
 use crate::settings::{
-    Navigation, cancel_confirm, clear_inputs, focus_skill_item, focused_input, submit_on_enter,
+    ExitDetailCallback, Navigation, cancel_confirm, clear_inputs, focus_skill_item, focused_input,
+    submit_on_enter, subscribe_input_changes,
 };
-use gpui_kit::component::input::InputEvent;
 use gpui_kit::{Render, Subscription};
 use rv_plugin_api::settings::{SettingsPageChrome, SettingsPageView};
 
@@ -15,36 +15,45 @@ pub struct SkillsPage {
     pub(in crate::settings) navigation: Navigation,
     pub(in crate::settings) host: PluginHost,
     pub(super) pending_tab_focus: bool,
-    _inputs: [Subscription; 2],
+    _inputs: Vec<Subscription>,
 }
 
 debug_non_exhaustive!(SkillsPage);
 
 impl SkillsPage {
-    pub(in crate::settings) fn new(
+    pub(crate) fn new(
         host: PluginHost,
         focus: FocusHandle,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let skills = SkillsPane::new(host.services().locale(cx), window, cx);
-        let search = cx.subscribe(&skills.search, |_, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                cx.notify();
-            }
-        });
-        let install = cx.subscribe(&skills.install_path, |this, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                this.skills.install_error = None;
-                cx.notify();
-            }
-        });
+        let mut inputs = subscribe_input_changes([&skills.search], |_| {}, cx);
+        inputs.extend(subscribe_input_changes(
+            [
+                &skills.user_slug,
+                &skills.user_display_name,
+                &skills.user_description,
+            ],
+            |this: &mut Self| {
+                this.skills.user_errors = Default::default();
+                this.skills.error = None;
+            },
+            cx,
+        ));
+        inputs.extend(subscribe_input_changes(
+            [&skills.remote_url_input],
+            |this: &mut Self| {
+                this.skills.remote_modal_error = None;
+            },
+            cx,
+        ));
         let mut view = Self {
             skills,
             navigation: Navigation::new(focus),
             host,
             pending_tab_focus: false,
-            _inputs: [search, install],
+            _inputs: inputs,
         };
         preload(&mut view, cx);
         view
@@ -67,22 +76,47 @@ impl Render for SkillsPage {
         }
         self.skills
             .sync_placeholders(self.host.services().locale(cx), window, cx);
-        render(self, window, cx, self.navigation.narrow)
+        render(self, cx)
     }
 }
 
 impl SettingsPageView for SkillsPage {
     fn chrome(&mut self, narrow: bool, cx: &mut Context<Self>) -> SettingsPageChrome {
         self.navigation.narrow = narrow;
-        let breadcrumb = if self.skills.installing {
-            Some(self.host.t("skills.install.inlineTitle", cx))
+        let in_detail = self.skills.creating_user || self.skills.selected.is_some();
+        let breadcrumb = if self.skills.creating_user {
+            Some(self.host.t("skills.action.new", cx))
         } else {
-            self.skills.selected.as_ref().map(|(_, name)| name.clone())
+            self.skills.selected.as_ref().map(|(source, name)| {
+                self.skills
+                    .items
+                    .iter()
+                    .find(|s| s.source == *source && &s.name == name)
+                    .and_then(|s| s.display_name.clone())
+                    .unwrap_or_else(|| name.clone())
+            })
         };
+        let on_exit_detail: Option<ExitDetailCallback> = in_detail.then(|| {
+            let entity = cx.entity();
+            Box::new(move |window: &mut Window, cx: &mut App| {
+                entity.update(cx, |this, cx| exit_skill_detail(this, window, cx));
+            }) as ExitDetailCallback
+        });
+        let theme = self.host.services().theme(cx);
+        let modal = self
+            .skills
+            .remote_modal_open
+            .then(|| render_remote_fetch_modal(self, &theme, cx));
         SettingsPageChrome {
             breadcrumb,
-            ..SettingsPageChrome::default()
+            on_exit_detail,
+            actions: None,
+            modal,
         }
+    }
+
+    fn modal_open(&self) -> bool {
+        self.skills.remote_modal_open
     }
 
     fn navigate(&mut self, item: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
@@ -92,20 +126,36 @@ impl SettingsPageView for SkillsPage {
         } else {
             self.navigation.reset();
             self.pending_tab_focus = false;
-            self.skills.close_install();
+            self.skills.remote_modal_open = false;
+            self.skills.creating_user = false;
             self.skills.generation += 1;
             self.skills.selected = None;
             self.skills.detail = None;
             self.skills.filter = SkillFilter::All;
             self.skills.clear_error();
             self.skills.remove_armed = false;
-            clear_inputs([&self.skills.search, &self.skills.install_path], window, cx);
+            clear_inputs(
+                [&self.skills.search, &self.skills.remote_url_input],
+                window,
+                cx,
+            );
         }
         cx.notify();
     }
 
     fn focused_input(&self, window: &Window, cx: &App) -> Option<Entity<InputState>> {
-        focused_input([&self.skills.search, &self.skills.install_path], window, cx)
+        let pane = &self.skills;
+        focused_input(
+            [
+                &pane.search,
+                &pane.user_slug,
+                &pane.user_display_name,
+                &pane.user_description,
+                &pane.remote_url_input,
+            ],
+            window,
+            cx,
+        )
     }
 
     fn cancel_confirmation(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {

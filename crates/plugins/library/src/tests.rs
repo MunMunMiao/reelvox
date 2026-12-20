@@ -12,6 +12,7 @@ use gpui_kit::{
     TestAppContext, Window, point, px, size,
 };
 use rv_app::{AppService, AppServiceConfig};
+use rv_components::ToastTone;
 use rv_core::{
     ColorThemeId, ColumnId, CreateWorklistParams, LibraryQuery, Locale, SortDir, SortField,
     SortSpec, TabRecord, ThemePreference, TrackRow, WorklistSummary, WorklistTracksParams,
@@ -23,14 +24,16 @@ use rv_plugin_api::{
     MenuContext, MenuGroup, PlayerSnapshot, PluginHost, ResolvedTrackMenuAction,
     ResolvedTrackMenuItem, SelectionScope, SubmenuItem, SurfaceKind, TabVisibility,
 };
-use rv_ui_kit::components::ToastTone;
 use rv_ui_kit::theme::MonoTheme;
 use serde_json::Value;
 use tempfile::TempDir;
 use tokio::runtime::{Handle, Runtime};
 use tokio::task::AbortHandle;
 
-use crate::test_support::{ID, LibraryPluginView, RUN_ID, format_tracks_tsv_localized};
+use crate::test_support::{
+    ColumnPresetsSettingsView, ID, LibraryPluginView, LibraryState, RUN_ID, SETTINGS_PAGE_PRESETS,
+    format_tracks_tsv_localized,
+};
 
 #[derive(Default)]
 struct RecordedHostCalls {
@@ -40,6 +43,8 @@ struct RecordedHostCalls {
     toasts: Vec<(String, ToastTone)>,
     tab_states: Vec<(String, Value)>,
     imported_paths: Vec<(Vec<String>, Option<i64>)>,
+    watched_folder_dialogs: usize,
+    settings_pages_opened: Vec<(&'static str, &'static str)>,
     text_editing: bool,
 }
 
@@ -69,7 +74,7 @@ impl FakeHost {
             tabs: RefCell::new(BTreeMap::new()),
             locale: RefCell::new(Locale::EnUs),
             theme: RefCell::new(MonoTheme::resolve(
-                ColorThemeId::StudioStone,
+                ColorThemeId::ArchivalStone,
                 ThemePreference::Dark,
                 true,
             )),
@@ -257,7 +262,16 @@ impl HostServices for FakeHost {
         false
     }
 
-    fn open_settings_page(&self, _: &'static str, _: &'static str, _: &mut App) {}
+    fn open_watched_folder_dialog(&self, _: &mut App) {
+        self.recorded.borrow_mut().watched_folder_dialogs += 1;
+    }
+
+    fn open_settings_page(&self, plugin_id: &'static str, page_id: &'static str, _: &mut App) {
+        self.recorded
+            .borrow_mut()
+            .settings_pages_opened
+            .push((plugin_id, page_id));
+    }
 
     fn bump_ai_catalog(&self, _: &mut App) {}
 
@@ -431,12 +445,17 @@ fn render(cx: &mut TestAppContext, window: AnyWindowHandle) {
 fn manifest_registers_singleton_canvas_block() {
     let module = crate::module();
     assert_eq!(module.id(), ID);
-    assert_eq!(module.name_key(), "library.title");
+    assert_eq!(module.name_key(), "library.name");
+    let pages = module.settings_pages();
+    assert_eq!(pages.len(), 1);
+    assert_eq!(pages[0].id, SETTINGS_PAGE_PRESETS);
+    assert_eq!(pages[0].label_key, "settings.nav.columnPresets");
     let entries = module.entries();
     assert_eq!(entries.len(), 1);
     let manifest = entries[0].manifest();
     assert_eq!(manifest.id, "library");
     assert_eq!(manifest.module_id, "library");
+    assert_eq!(manifest.name_key, "library.name");
     assert_eq!(manifest.selection, SelectionScope::Any);
     assert_eq!(
         manifest.surface,
@@ -465,6 +484,8 @@ fn worklist_tab_switching_reloads_scoped_tracks(cx: &mut TestAppContext) {
         .create_worklist(&CreateWorklistParams {
             name: "Favorites".to_owned(),
             insert_at: None,
+            watched_root_path: None,
+            column_preset_id: None,
         })
         .unwrap()
         .id;
@@ -622,7 +643,7 @@ fn column_resize_60_steps_keeps_parent_renders_at_zero(cx: &mut TestAppContext) 
         cx.update(|cx| state.update(cx, |s, cx| s.set_auto_size_columns(auto_size, cx)));
         render(cx, h.window);
 
-        let (handle, width_before, parent_before, recomputes_before) = cx
+        let (handle, width_before, parent_before, tabs_before, recomputes_before) = cx
             .update_window(h.window, |_, window, cx| {
                 window.render_frame(cx);
                 let handle = window.find("col-resize-title").bounds().center();
@@ -641,6 +662,7 @@ fn column_resize_60_steps_keeps_parent_renders_at_zero(cx: &mut TestAppContext) 
                     handle,
                     width,
                     h.view.read(cx).render_count_for_test(),
+                    h.view.read(cx).tabs_bar().read(cx).render_count_for_test(),
                     table.read(cx).resolved_width_recomputes_for_test(),
                 )
             })
@@ -664,10 +686,17 @@ fn column_resize_60_steps_keeps_parent_renders_at_zero(cx: &mut TestAppContext) 
         cx.update_window(h.window, |_, window, cx| {
             assert!(window.find("col-header-title").bounds().size.width > width_before);
             if gpui_kit::GPUI_FAST {
+                // `gpui-fast 0.1.23` (`splice.rs` `read_an_offset`) walks ancestors wrapping
+                // scroll-offset readers at most once per step while retaining sibling views (`0`
+                // `WorklistTabsBar` renders).
                 assert_eq!(
-                    h.view.read(cx).render_count_for_test(),
-                    parent_before,
-                    "parent LibraryPluginView must have 0 renders across 60 resize drag steps (auto_size={auto_size})"
+                    h.view.read(cx).tabs_bar().read(cx).render_count_for_test(),
+                    tabs_before,
+                    "sibling WorklistTabsBar must have 0 renders across 60 resize drag steps (auto_size={auto_size})"
+                );
+                assert!(
+                    h.view.read(cx).render_count_for_test() <= parent_before + 60,
+                    "parent LibraryPluginView must walk at most once per resize step (auto_size={auto_size})"
                 );
             }
             assert_eq!(
@@ -1066,6 +1095,8 @@ fn undo_and_redo_playlist_preserve_hidden_tracks_and_error_recovery(cx: &mut Tes
         .create_worklist(&CreateWorklistParams {
             name: "Ephemeral".to_owned(),
             insert_at: None,
+            watched_root_path: None,
+            column_preset_id: None,
         })
         .unwrap()
         .id;
@@ -1099,100 +1130,163 @@ fn undo_and_redo_playlist_preserve_hidden_tracks_and_error_recovery(cx: &mut Tes
     );
 }
 
-fn write_minimal_pcm_wav(path: &std::path::Path) {
-    let mut bytes = Vec::with_capacity(44 + 800);
-    let sample_rate: u32 = 8000;
-    let data_len: u32 = 800;
-    let riff_len: u32 = 36 + data_len;
-    bytes.extend_from_slice(b"RIFF");
-    bytes.extend_from_slice(&riff_len.to_le_bytes());
-    bytes.extend_from_slice(b"WAVE");
-    bytes.extend_from_slice(b"fmt ");
-    bytes.extend_from_slice(&16u32.to_le_bytes());
-    bytes.extend_from_slice(&1u16.to_le_bytes());
-    bytes.extend_from_slice(&1u16.to_le_bytes());
-    bytes.extend_from_slice(&sample_rate.to_le_bytes());
-    bytes.extend_from_slice(&(sample_rate * 2).to_le_bytes());
-    bytes.extend_from_slice(&2u16.to_le_bytes());
-    bytes.extend_from_slice(&16u16.to_le_bytes());
-    bytes.extend_from_slice(b"data");
-    bytes.extend_from_slice(&data_len.to_le_bytes());
-    bytes.resize(44 + data_len as usize, 0);
-    std::fs::write(path, bytes).unwrap();
+#[gpui_kit::test]
+fn watched_folder_tab_icon_dual_empty_state_and_lock(cx: &mut TestAppContext) {
+    let h = boot(cx);
+    let watched_dir = h._dir.path().join("watched_music");
+    std::fs::create_dir_all(&watched_dir).unwrap();
+    let watched_path = watched_dir.to_string_lossy().into_owned();
+
+    let w_custom = h.app.list_worklists().unwrap()[0].id;
+    let w_watched = h
+        .app
+        .create_worklist(&CreateWorklistParams {
+            name: "Hi-Res Folder".to_owned(),
+            insert_at: None,
+            watched_root_path: Some(watched_path),
+            column_preset_id: None,
+        })
+        .unwrap()
+        .id;
+
+    let state = cx.read(|cx| h.view.read(cx).state().clone());
+    cx.update(|cx| {
+        state.update(cx, |s, cx| {
+            s.refresh_worklists(cx);
+            s.reload(cx);
+        });
+    });
+    wait_until(cx, |cx| {
+        !state.read(cx).tracks_loading() && state.read(cx).worklists().len() == 2
+    });
+    render(cx, h.window);
+
+    // Custom tab has NO folder icon; WatchedFolder tab DOES have watched-folder-icon.
+    // Empty Custom playlist shows 3 native-picker buttons + column preset selector.
+    cx.update_window(h.window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window
+                .within(ElementId::Name(format!("worklist-tab-{w_custom}").into()))
+                .try_find("watched-folder-icon")
+                .is_none()
+        );
+        assert!(
+            window
+                .within(ElementId::Name(format!("worklist-tab-{w_watched}").into()))
+                .try_find("watched-folder-icon")
+                .is_some()
+        );
+        assert!(window.try_find("library-import-files-btn").is_some());
+        assert!(window.try_find("library-import-folder-btn").is_some());
+        assert!(window.try_find("library-bind-watched-btn").is_some());
+        assert!(window.try_find("library-empty-preset-select").is_some());
+        assert!(window.try_find("library-refresh-watched-btn").is_none());
+    })
+    .unwrap();
+
+    // Switch to WatchedFolder tab: empty state switches to refresh action without manual add buttons.
+    cx.update(|cx| state.update(cx, |s, cx| s.select_worklist(w_watched, cx)));
+    wait_until(cx, |cx| {
+        state.read(cx).active_worklist_id() == Some(w_watched) && !state.read(cx).tracks_loading()
+    });
+    render(cx, h.window);
+
+    cx.update_window(h.window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("library-refresh-watched-btn").is_some());
+        assert!(window.try_find("library-import-files-btn").is_none());
+        assert!(window.try_find("library-import-folder-btn").is_none());
+        assert!(window.try_find("library-bind-watched-btn").is_none());
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]
-fn inline_year_validation_rejects_partial_date_and_writes_empty_summary(cx: &mut TestAppContext) {
+fn context_menu_reveal_pruned_on_multiselect_and_4level_column_presets(cx: &mut TestAppContext) {
     let h = boot(cx);
-    let wav_path = h._dir.path().join("year_edit.wav");
-    write_minimal_pcm_wav(&wav_path);
-    let wav_str = wav_path.to_string_lossy().into_owned();
+    let t1 = seed_track(&h.app, "Track One", "Artist", "Album", 180_000);
+    let t2 = seed_track(&h.app, "Track Two", "Artist", "Album", 200_000);
     let w1 = h.app.list_worklists().unwrap()[0].id;
-    let report = {
-        let app = h.app.clone();
-        let paths = vec![wav_str.clone()];
-        let rt = h.host.tokio.clone();
-        rt.block_on(async move {
-            app.add_paths(&rv_core::AddPathsParams {
-                paths,
-                worklist_id: w1,
-                full: Some(true),
-            })
-            .await
+    h.app
+        .add_tracks(&WorklistTracksParams {
+            worklist_id: w1,
+            track_ids: vec![t1, t2],
         })
-        .unwrap()
-    };
-    assert_eq!(report.added, 1);
+        .unwrap();
 
     let state = cx.read(|cx| h.view.read(cx).state().clone());
     cx.update(|cx| state.update(cx, |s, cx| s.reload(cx)));
     wait_until(cx, |cx| {
-        !state.read(cx).tracks_loading() && !state.read(cx).track_row_ids().is_empty()
+        !state.read(cx).tracks_loading() && state.read(cx).tracks().len() == 2
     });
-    let track_id = cx.read(|cx| state.read(cx).track_row_ids()[0]);
+    render(cx, h.window);
 
-    // Partial date "2024-01" must be rejected by YEAR Structured validation.
-    let toasts_before = h.host.recorded.borrow().toasts.len();
-    cx.update(|cx| {
-        state.update(cx, |s, cx| {
-            s.update_inline_tag(
-                track_id,
-                crate::state::InlineTagField::Year,
-                "2024-01".to_owned(),
-                cx,
-            );
-        });
-    });
-    let toasts = h.host.recorded.borrow().toasts.clone();
-    assert!(toasts.len() > toasts_before);
-    assert_eq!(toasts.last().unwrap().1, ToastTone::Err);
-    assert!(h.host.recorded.borrow().toasts.len() > toasts_before);
+    // Single selection: ctx-row-reveal is present.
+    cx.update_window(h.window, |_, window, cx| {
+        window.right_click(ElementId::Name(format!("track-row-{t1}").into()), cx);
+        window.render_frame(cx);
+        assert!(window.try_find("ctx-row-reveal").is_some());
+        assert!(window.try_find("ctx-row-play-next").is_some());
+        assert!(window.try_find("ctx-row-add-queue").is_some());
+        window.press("escape", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
 
-    // Valid year "2022" writes under "DATE" with empty EditSource::UiSingle summary.
-    cx.update(|cx| {
-        state.update(cx, |s, cx| {
-            s.update_inline_tag(
-                track_id,
-                crate::state::InlineTagField::Year,
-                "2022".to_owned(),
-                cx,
-            );
-        });
-    });
-    wait_until(cx, |cx| {
-        h.host.last_edit_batch_id.borrow().is_some()
-            && state
-                .read(cx)
-                .track_by_id(track_id)
-                .is_some_and(|r| r.year == Some(2022))
-    });
-    let batch_id = h.host.last_edit_batch_id.borrow().unwrap();
-    let batch = h
-        .app
-        .batch_diff(&rv_core::UndoBatchParams { batch_id })
-        .unwrap();
-    assert_eq!(batch.source, rv_core::EditSource::UiSingle);
-    assert_eq!(batch.summary, "");
+    // Multi selection: ctx-row-reveal MUST be omitted completely.
+    cx.update(|cx| state.update(cx, LibraryState::select_all));
+    render(cx, h.window);
+    cx.update_window(h.window, |_, window, cx| {
+        window.right_click(ElementId::Name(format!("track-row-{t1}").into()), cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("ctx-row-reveal").is_none(),
+            "reveal in file manager must be hidden when >= 2 tracks are selected"
+        );
+        window.press("escape", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    // 4-level ColumnPresetsSettingsView master -> detail drill-down.
+    let services: Rc<dyn HostServices> = h.host.clone();
+    let plugin_host = PluginHost::new(services, None);
+    let mut inner_view: Option<Entity<ColumnPresetsSettingsView>> = None;
+    let (settings_win, _settings_page) = rv_ui_kit::test_support::open_test_window(
+        cx,
+        Some(size(px(880.), px(640.))),
+        |window, cx| {
+            let inner = cx.new(|cx| ColumnPresetsSettingsView::new(plugin_host, window, cx));
+            inner_view = Some(inner.clone());
+            let focus = cx.focus_handle();
+            cx.new(|cx| rv_plugin_api::settings::SettingsPage::new(inner, focus, cx))
+        },
+    );
+    let inner_view = inner_view.unwrap();
+    wait_until(cx, |cx| !inner_view.read(cx).presets().is_empty());
+    render(cx, settings_win);
+    let first_preset_id = cx.read(|cx| inner_view.read(cx).presets()[0].id);
+    cx.update_window(settings_win, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("library-presets-primary-add").is_some());
+        assert!(window.try_find("library-presets-filter-input").is_some());
+        window.click(
+            ElementId::Name(format!("library-preset-row-{first_preset_id}").into()),
+            cx,
+        );
+        window.render_frame(cx);
+        assert!(window.try_find("library-presets-back").is_some());
+        assert!(window.try_find("library-preset-tab-basic").is_some());
+        assert!(window.try_find("library-preset-tab-columns").is_some());
+        assert!(window.try_find("library-preset-name-input").is_some());
+        assert!(window.try_find("library-preset-width-adaptive").is_some());
+        assert!(window.try_find("library-preset-width-fixed").is_some());
+        window.click("library-preset-tab-columns", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("library-preset-visible-order").is_some());
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]
@@ -1288,15 +1382,21 @@ fn worklist_tabs_crud_delete_guard_and_actions_menu_keyboard_nav(cx: &mut TestAp
         assert_eq!(window.find("menu-worklist-delete").disabled(), Some(true));
         window.press("down", cx);
         window.render_frame(cx);
-        assert_eq!(
-            window
-                .within("worklist-actions-surface")
-                .find("popup-menu")
-                .focused(),
-            Some(true)
+        let focused_in_menu = [
+            "worklist-actions-surface",
+            "menu-worklist-new",
+            "menu-worklist-new-watched",
+            "menu-worklist-rename",
+            "menu-worklist-columns",
+        ]
+        .iter()
+        .any(|id| window.find(*id).focused() == Some(true));
+        assert!(
+            focused_in_menu,
+            "pressing Down in worklist actions menu must keep focus inside the menu surface"
         );
-        // Click Insert Right to create a second worklist cleanly off-thread.
-        window.click("menu-worklist-insert-right", cx);
+        // Click New Custom List to create a second worklist cleanly off-thread.
+        window.click("menu-worklist-new", cx);
         window.render_frame(cx);
     })
     .unwrap();

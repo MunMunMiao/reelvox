@@ -4,10 +4,13 @@
   "coverViewer.empty": "لا توجد صورة غلاف",
   "coverViewer.live.name": "الغلاف المباشر",
   "coverViewer.loading": "جارٍ تحميل الغلاف…",
+  "coverViewer.menu.actualSize": "الحجم الفعلي 1:1",
+  "coverViewer.menu.fitWindow": "ملاءمة النافذة",
+  "coverViewer.menu.openInWindow": "عرض الغلاف في نافذة مستقلة",
   "coverViewer.menu.view": "عرض الغلاف",
   "coverViewer.name": "عارض الغلاف",
   "coverViewer.tab.count": "عدد المقاطع: {count}",
-  "coverViewer.tab.following": "♪ الغلاف",
+  "coverViewer.tab.following": "الغلاف",
   "coverViewer.track.name": "عارض الغلاف",
   "coverViewer.untitled": "بدون عنوان"
 }

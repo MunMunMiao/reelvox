@@ -1,24 +1,23 @@
-//! The peak-meter pane: live tap reads, ballistics, header readout, and the `⚙` popover.
+//! The peak-meter pane: live tap reads, ballistics, header readout, and the `•••` cascading menu.
 
-use gpui_kit::base::TestSupportExt;
+use gpui_kit::base::{LogicalStyledExt as _, TestSupportExt, TestTextExt as _};
 use gpui_kit::prelude::*;
-use gpui_kit::{
-    AnyElement, Context, IntoElement, Render, SharedString, Subscription, Window, div, px,
-};
+use gpui_kit::{Context, IntoElement, Render, SharedString, Subscription, WeakEntity, Window, div};
 use rv_audio::TapPoint;
 use rv_audio::analysis::{
     ChannelMode, FalloffSpeed, LatchResetMode, PeakHoldMode, PeakMeterEngine, channel_labels,
     extract_channel_frames,
 };
+use rv_components::{
+    OverflowMenuButton, PaneFooter, PaneHeader, PaneHeaderDensity, PlotCanvas, StatusDot,
+    StatusDotSize,
+};
 use rv_core::MeterPaletteChoice;
 use rv_plugin_api::PluginHost;
 use rv_plugin_api::realtime::{
-    RealtimeTapDriver, SettingsRows, analyzer_header, meter_palette_swatch, schedule_realtime_frame,
+    AnalyzerMenuBuilder, RealtimeTapDriver, meter_palette_stops, schedule_realtime_frame,
 };
-use rv_ui_kit::components::{
-    BlockSettingsSection, MonoButton, MonoButtonSize, MonoButtonVariant, PlotCanvas,
-};
-use rv_ui_kit::theme::{MonoTheme, metrics};
+use rv_ui_kit::theme::{MeterPalette, MonoTheme, metrics, mono_font_family};
 
 use crate::render::{MeterFrame, paint_meter};
 use crate::state::{MeterBarStyle, MeterOrientation, PeakMeterState};
@@ -43,11 +42,10 @@ pub struct PeakMeterView {
     last_voice_id: u64,
     last_channels: usize,
     engine: PeakMeterEngine,
-    config_open: bool,
     _events: Subscription,
 }
 
-rv_core::impl_debug_non_exhaustive!(PeakMeterView, tab_id, state, config_open);
+rv_core::impl_debug_non_exhaustive!(PeakMeterView, tab_id, state);
 
 impl PeakMeterView {
     pub(crate) fn new(tab_id: SharedString, host: PluginHost, cx: &mut Context<Self>) -> Self {
@@ -63,7 +61,6 @@ impl PeakMeterView {
             last_voice_id: 0,
             last_channels: 0,
             engine: PeakMeterEngine::new(DEFAULT_CHANNELS),
-            config_open: false,
             _events: subscription,
         }
     }
@@ -192,14 +189,6 @@ impl PeakMeterView {
         cx.notify();
     }
 
-    fn reset_config(&mut self, cx: &mut Context<Self>) {
-        self.state = PeakMeterState::default();
-        self.driver.invalidate_seq();
-        self.host.set_state(&self.state, cx);
-        self.engine.reset_hold_and_clip();
-        cx.notify();
-    }
-
     fn readout(&self, frame: &MeterFrame) -> String {
         let mut text = String::new();
         for (label, channel) in frame.labels.iter().zip(&frame.channels) {
@@ -220,62 +209,208 @@ impl PeakMeterView {
         text
     }
 
+    fn overflow_menu(
+        &self,
+        theme: MonoTheme,
+        trigger_id: String,
+        view: WeakEntity<Self>,
+        cx: &Context<Self>,
+    ) -> OverflowMenuButton {
+        let host = self.host.clone();
+        let label = self.host.t("peakMeter.config.title", cx);
+        OverflowMenuButton::new(trigger_id, label, theme, move |menu, _, cx| {
+            let Some(entity) = view.upgrade() else {
+                return menu;
+            };
+            let (tab, state, any_clipped) = {
+                let this = entity.read(cx);
+                (
+                    this.tab_id.to_string(),
+                    this.state.clone(),
+                    this.engine.channels().iter().any(|channel| channel.clipped),
+                )
+            };
+            let builder = AnalyzerMenuBuilder::new(&host, view.clone(), cx);
+            let menu_theme = builder.theme();
+            let opt = |group: &'static str| {
+                let tab = tab.clone();
+                move |slug: &str| option_id(&tab, group, slug)
+            };
+            let range_labels: [(i32, String, String); 4] = [48, 60, 72, 90].map(|range| {
+                let db = range.to_string();
+                (
+                    range,
+                    option_id(&tab, "range", &db),
+                    host.t_args("peakMeter.range.value", &[("db", &db)], cx),
+                )
+            });
+
+            menu.item(builder.action_item(
+                format!("{}-clear-clip", base_id(&tab)),
+                "peakMeter.menu.clearClip",
+                None,
+                !any_clipped,
+                |v, _, cx| v.reset_hold_and_clip(cx),
+            ))
+            .separator()
+            .submenu(builder.choice_table_submenu(
+                "peakMeter.config.tapPoint",
+                TAP_ENTRIES,
+                state.tap_point,
+                opt("tap"),
+                |v, t, cx| v.update_state(cx, |s| s.tap_point = t),
+            ))
+            .submenu(builder.choice_table_submenu(
+                "peakMeter.config.channelMode",
+                CHANNEL_ENTRIES,
+                state.channel_mode,
+                opt("channel"),
+                |v, m, cx| v.update_state(cx, |s| s.channel_mode = m),
+            ))
+            .submenu(builder.choice_table_submenu(
+                "peakMeter.config.barStyle",
+                BAR_ENTRIES,
+                state.bar_style,
+                opt("bar"),
+                |v, b, cx| v.update_state(cx, |s| s.bar_style = b),
+            ))
+            .submenu(builder.choice_table_submenu(
+                "peakMeter.config.orientation",
+                ORIENTATION_ENTRIES,
+                state.orientation,
+                opt("orientation"),
+                |v, o, cx| v.update_state(cx, |s| s.orientation = o),
+            ))
+            .submenu(builder.choice_submenu(
+                "peakMeter.config.range",
+                &[48, 60, 72, 90],
+                state.range_db,
+                move |range| {
+                    range_labels
+                        .iter()
+                        .find(|(r, _, _)| *r == range)
+                        .map_or_else(
+                            || (String::new(), format!("{range} dB")),
+                            |(_, id, label)| (id.clone(), label.clone()),
+                        )
+                },
+                |v, range, cx| v.update_state(cx, |s| s.range_db = range),
+            ))
+            .submenu(builder.choice_table_submenu(
+                "peakMeter.config.peakHold",
+                HOLD_ENTRIES,
+                state.peak_hold,
+                opt("hold"),
+                |v, h, cx| v.update_state(cx, |s| s.peak_hold = h),
+            ))
+            .submenu(builder.choice_table_submenu(
+                "peakMeter.config.falloff",
+                FALLOFF_ENTRIES,
+                state.falloff,
+                opt("falloff"),
+                |v, f, cx| v.update_state(cx, |s| s.falloff = f),
+            ))
+            .item(builder.toggle(
+                format!("{}-opt-showticks", base_id(&tab)),
+                "peakMeter.config.showTicks",
+                state.show_ticks,
+                |v, checked, cx| v.update_state(cx, |s| s.show_ticks = checked),
+            ))
+            .submenu(builder.swatched_table_submenu(
+                "peakMeter.config.palette",
+                PALETTE_ENTRIES,
+                state.palette,
+                opt("palette"),
+                move |choice| meter_palette_stops(choice, &menu_theme),
+                |v, c, cx| v.update_state(cx, |s| s.palette = c),
+            ))
+        })
+    }
+
+    fn footer_summary(&self, cx: &gpui_kit::App) -> SharedString {
+        let hold_key = HOLD_ENTRIES
+            .iter()
+            .find(|(v, _, _)| *v == self.state.peak_hold)
+            .map_or("peakMeter.hold.hold1_5s", |(_, _, k)| k);
+        let tap_key = TAP_ENTRIES
+            .iter()
+            .find(|(v, _, _)| *v == self.state.tap_point)
+            .map_or("peakMeter.tap.preFader", |(_, _, k)| k);
+        SharedString::from(format!(
+            "-{} dB · {} · {}",
+            self.state.range_db,
+            self.host.t(hold_key, cx),
+            self.host.t(tap_key, cx),
+        ))
+    }
+
     fn view(&mut self, theme: MonoTheme, cx: &mut Context<Self>) -> impl IntoElement {
         let tab_id = self.tab_id.clone();
         let root_id = format!("peak-meter-{tab_id}");
         let readout_id = format!("peak-meter-{tab_id}-readout");
         let canvas_id = format!("peak-meter-{tab_id}-canvas");
-        let clip_id = format!("peak-meter-{tab_id}-clip");
         let config_btn_id = format!("peak-meter-{tab_id}-config-btn");
-        let popover_id = format!("peak-meter-{tab_id}-config-popover");
-        let reset_id = format!("peak-meter-{tab_id}-reset");
+        let palette = darkroom_meter_palette(self.state.palette, theme);
 
         let frame = MeterFrame {
             state: self.state.clone(),
             channels: self.engine.channels().to_vec(),
             labels: self.lane_labels(),
-            palette: theme.meter_palette(self.state.palette),
+            palette,
             rem_size: metrics::app_rem_size(cx),
         };
+        let readout = SharedString::from(self.readout(&frame));
         let any_clipped = frame.channels.iter().any(|channel| channel.clipped);
-        let readout = self.readout(&frame);
-        let badge = if any_clipped {
-            self.host.t("peakMeter.clip", cx)
+        let signal_active = self.driver.snapshot.is_signal_active();
+        let status_color = if any_clipped {
+            theme.err
+        } else if signal_active {
+            theme.ok
         } else {
-            let peak = frame
-                .channels
-                .iter()
-                .map(|channel| channel.peak_db)
-                .fold(-120.0_f32, f32::max);
-            format_db_badge(peak)
+            theme.fg_3
         };
-        let clip_entity = cx.entity();
-        let clip_button = MonoButton::new(clip_id, badge)
-            .size(MonoButtonSize::Xs)
-            .variant(if any_clipped {
-                MonoButtonVariant::DangerGhost
-            } else {
-                MonoButtonVariant::Ghost
-            })
-            .build(&theme, cx)
-            .on_click(move |_, _, cx| {
-                clip_entity.update(cx, |view, cx| view.reset_hold_and_clip(cx));
-            });
+        let overflow = self.overflow_menu(theme, config_btn_id, cx.weak_entity(), cx);
+        let header = PaneHeader::new(format!("peak-meter-{tab_id}-header"), theme)
+            .density(PaneHeaderDensity::Compact)
+            .leading(
+                StatusDot::new(format!("peak-meter-{tab_id}-status-dot"), status_color)
+                    .size(StatusDotSize::Sm),
+            )
+            .leading(
+                div()
+                    .id(readout_id)
+                    .test_support()
+                    .min_w_0()
+                    .flex_1()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .font_family(mono_font_family(cx))
+                    .text_size(metrics::FONT_SIZE_XS)
+                    .text_color(theme.fg_2)
+                    .text_start(cx)
+                    .test_text(readout.clone())
+                    .child(readout),
+            )
+            .trailing(overflow);
 
-        let config_popover = self.config_popover(theme, popover_id, config_btn_id, reset_id, cx);
-        let header = analyzer_header(
-            format!("peak-meter-{tab_id}-header"),
-            readout,
-            readout_id,
-            Some(clip_button.into_any_element()),
-            config_popover,
-            &theme,
-            cx,
+        let footer_text = self.footer_summary(cx);
+        let footer = PaneFooter::new(format!("peak-meter-{tab_id}-footer"), theme).leading(
+            div()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .font_family(mono_font_family(cx))
+                .text_size(metrics::FONT_SIZE_2XS)
+                .text_color(theme.fg_3)
+                .text_start(cx)
+                .test_text(footer_text.clone())
+                .child(footer_text),
         );
 
         let canvas_entity = cx.entity();
         let a11y = self.host.t("peakMeter.canvas.a11y", cx);
-        let palette = frame.palette;
         let canvas = PlotCanvas::new(canvas_id, move |painter| paint_meter(painter, &frame))
             .bg(palette.bg)
             .a11y_label(a11y)
@@ -293,144 +428,8 @@ impl PeakMeterView {
             .text_color(theme.fg)
             .text_size(metrics::FONT_SIZE_XS)
             .child(header)
-            .child(div().flex_1().min_h(px(0.)).relative().child(canvas))
-    }
-
-    fn config_popover(
-        &self,
-        theme: MonoTheme,
-        popover_id: String,
-        trigger_id: String,
-        reset_id: String,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        let rows = SettingsRows::new(&self.host, cx);
-        let mut popover = rows
-            .popover(
-                (popover_id, trigger_id),
-                ("peakMeter.config.title", "peakMeter.config.title"),
-                self.config_open,
-                theme,
-                |view, open, cx| {
-                    view.config_open = open;
-                    cx.notify();
-                },
-            )
-            .reset(
-                reset_id,
-                rows.t("peakMeter.config.reset"),
-                rows.action(|view, cx| view.reset_config(cx)),
-            );
-        if self.config_open {
-            popover = popover.sections(self.config_sections(theme, cx));
-        }
-        popover.into_any_element()
-    }
-
-    fn config_sections(&self, theme: MonoTheme, cx: &Context<Self>) -> Vec<BlockSettingsSection> {
-        let tab = self.tab_id.as_ref();
-        let rows = SettingsRows::new(&self.host, cx);
-        let opt = |group: &'static str| move |slug: &str| option_id(tab, group, slug);
-
-        let display_section = rows
-            .section("peakMeter.config.sectionDisplay")
-            .row(rows.drill_swatched(
-                (trigger_id(tab, "palette"), "palette"),
-                "peakMeter.config.palette",
-                PALETTE_ENTRIES,
-                self.state.palette,
-                opt("palette"),
-                |c| meter_palette_swatch(c, &theme),
-                |v, c, cx| v.update_state(cx, |s| s.palette = c),
-            ))
-            .row(rows.segmented_table(
-                trigger_id(tab, "bar"),
-                "peakMeter.config.barStyle",
-                BAR_ENTRIES,
-                self.state.bar_style,
-                opt("bar"),
-                |v, b, cx| v.update_state(cx, |s| s.bar_style = b),
-            ))
-            .row(rows.drill_table(
-                (trigger_id(tab, "orientation"), "orientation"),
-                "peakMeter.config.orientation",
-                ORIENTATION_ENTRIES,
-                self.state.orientation,
-                opt("orientation"),
-                |v, o, cx| v.update_state(cx, |s| s.orientation = o),
-            ))
-            .row(rows.switch(
-                format!("{}-opt-showrms", base_id(tab)),
-                "peakMeter.config.showRms",
-                self.state.show_rms,
-                |v, checked, cx| v.update_state(cx, |s| s.show_rms = checked),
-            ))
-            .row(rows.switch(
-                format!("{}-opt-showticks", base_id(tab)),
-                "peakMeter.config.showTicks",
-                self.state.show_ticks,
-                |v, checked, cx| v.update_state(cx, |s| s.show_ticks = checked),
-            ));
-
-        let metering_section = rows
-            .section("peakMeter.config.sectionMetering")
-            .row(rows.segmented_table(
-                trigger_id(tab, "tap"),
-                "peakMeter.config.tapPoint",
-                TAP_ENTRIES,
-                self.state.tap_point,
-                opt("tap"),
-                |v, t, cx| v.update_state(cx, |s| s.tap_point = t),
-            ))
-            .row(rows.drill_table(
-                (trigger_id(tab, "channel"), "channel"),
-                "peakMeter.config.channelMode",
-                CHANNEL_ENTRIES,
-                self.state.channel_mode,
-                opt("channel"),
-                |v, m, cx| v.update_state(cx, |s| s.channel_mode = m),
-            ))
-            .row(rows.segmented_inline(
-                trigger_id(tab, "range"),
-                "peakMeter.config.range",
-                &[48, 60, 72, 90],
-                self.state.range_db,
-                |range| {
-                    let db = range.to_string();
-                    (
-                        option_id(tab, "range", &db),
-                        self.host
-                            .t_args("peakMeter.range.value", &[("db", &db)], cx),
-                    )
-                },
-                |v, range, cx| v.update_state(cx, |s| s.range_db = range),
-            ))
-            .row(rows.drill_table(
-                (trigger_id(tab, "hold"), "hold"),
-                "peakMeter.config.peakHold",
-                HOLD_ENTRIES,
-                self.state.peak_hold,
-                opt("hold"),
-                |v, h, cx| v.update_state(cx, |s| s.peak_hold = h),
-            ))
-            .row(rows.segmented_table(
-                trigger_id(tab, "falloff"),
-                "peakMeter.config.falloff",
-                FALLOFF_ENTRIES,
-                self.state.falloff,
-                opt("falloff"),
-                |v, f, cx| v.update_state(cx, |s| s.falloff = f),
-            ))
-            .row(rows.drill_table(
-                (trigger_id(tab, "latchreset"), "latchreset"),
-                "peakMeter.config.latchReset",
-                LATCH_RESET_ENTRIES,
-                self.state.latch_reset,
-                opt("latchreset"),
-                |v, l, cx| v.update_state(cx, |s| s.latch_reset = l),
-            ));
-
-        vec![display_section, metering_section]
+            .child(div().flex_1().min_h_0().relative().child(canvas))
+            .child(footer)
     }
 }
 
@@ -469,6 +468,56 @@ impl PeakMeterView {
     pub fn lane_labels_for_test(&self) -> Vec<&'static str> {
         self.lane_labels()
     }
+
+    pub fn reset_config_for_test(&mut self, cx: &mut Context<Self>) {
+        self.state = PeakMeterState::default();
+        self.driver.invalidate_seq();
+        self.host.set_state(&self.state, cx);
+        self.engine.reset_hold_and_clip();
+        cx.notify();
+    }
+}
+
+fn darkroom_meter_palette(choice: MeterPaletteChoice, theme: MonoTheme) -> MeterPalette {
+    let mut dark = theme.meter_palette(MeterPaletteChoice::DarkScope);
+    dark.bg = theme.brand_tile_bg;
+    match choice {
+        MeterPaletteChoice::DarkScope => dark,
+        MeterPaletteChoice::Monochrome => MeterPalette {
+            bg: theme.brand_tile_bg,
+            track: dark.track,
+            grid: dark.grid,
+            axis: dark.axis,
+            label: dark.label,
+            level_low: theme.viewer_fg.opacity(0.74),
+            level_mid: theme.accent,
+            level_warn: dark.level_warn,
+            level_clip: dark.level_clip,
+            rms_marker: theme.viewer_fg,
+            peak_cap: theme.accent,
+            series: [
+                theme.accent,
+                theme.viewer_fg.opacity(0.85),
+                dark.series[1],
+                dark.series[0],
+                dark.series[3],
+                dark.series[5],
+            ],
+        },
+        MeterPaletteChoice::Classic => {
+            let classic = theme.meter_palette(MeterPaletteChoice::Classic);
+            MeterPalette {
+                bg: theme.brand_tile_bg,
+                track: dark.track,
+                grid: dark.grid,
+                axis: dark.axis,
+                label: dark.label,
+                rms_marker: dark.rms_marker,
+                peak_cap: dark.peak_cap,
+                ..classic
+            }
+        }
+    }
 }
 
 fn format_db_into(out: &mut String, db: f32) {
@@ -480,24 +529,12 @@ fn format_db_into(out: &mut String, db: f32) {
     }
 }
 
-fn format_db_badge(db: f32) -> String {
-    if !db.is_finite() || db <= -119.5 {
-        "-∞ dB".to_owned()
-    } else {
-        format!("{db:.1} dB")
-    }
-}
-
 fn base_id(tab_id: &str) -> String {
     format!("peak-meter-{tab_id}")
 }
 
 fn option_id(tab_id: &str, group: &str, value: &str) -> String {
     format!("{}-opt-{group}-{value}", base_id(tab_id))
-}
-
-fn trigger_id(tab_id: &str, group: &str) -> String {
-    format!("{}-opt-{group}-trigger", base_id(tab_id))
 }
 
 const PALETTE_ENTRIES: &[(MeterPaletteChoice, &str, &str)] = &[
@@ -570,16 +607,4 @@ const FALLOFF_ENTRIES: &[(FalloffSpeed, &str, &str)] = &[
     (FalloffSpeed::Fast, "fast", "peakMeter.falloff.fast"),
     (FalloffSpeed::Medium, "medium", "peakMeter.falloff.medium"),
     (FalloffSpeed::Slow, "slow", "peakMeter.falloff.slow"),
-];
-const LATCH_RESET_ENTRIES: &[(LatchResetMode, &str, &str)] = &[
-    (
-        LatchResetMode::OnTrackChange,
-        "ontrackchange",
-        "peakMeter.latchReset.onTrackChange",
-    ),
-    (
-        LatchResetMode::Manual,
-        "manual",
-        "peakMeter.latchReset.manual",
-    ),
 ];

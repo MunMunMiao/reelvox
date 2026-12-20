@@ -2,17 +2,13 @@
 
 use super::ChatView;
 use super::message_list::AssistantBits;
-use super::message_parts::format_tokens_per_second;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{LogicalStyledExt, SelectableText, TestSupportExt, TestTextExt};
-use gpui_kit::component::Disableable as _;
-use gpui_kit::component::bubble::{Bubble, BubbleContent, BubbleVariant};
-use gpui_kit::component::message::MessageAlignment;
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, App, Entity, IntoElement, SharedString, div, px};
-use rv_ui_kit::components::{
-    AlertBanner, AlertTone, MonoButton, MonoButtonSize, MonoButtonVariant, MonoClipboard,
-    RevealActions,
+use gpui_kit::{AnyElement, App, Entity, IntoElement, SharedString, div};
+use rv_components::{
+    AlertBanner, AlertTone, ControlSize, MonoButton, MonoButtonVariant, MonoClipboard,
+    RevealActions, SurfaceCard,
 };
 use rv_ui_kit::theme::metrics;
 use rv_ui_kit::theme::{mono_font_family, tabular_font_features};
@@ -80,38 +76,30 @@ pub(super) fn user_bubble(
                 .aria_label(content_owned.clone())
                 .flex()
                 .flex_col()
+                .items_end()
                 .gap(metrics::SPACE_4)
                 .child(
-                    Bubble::new()
-                        .alignment(MessageAlignment::End)
-                        .with_variant(BubbleVariant::Secondary)
+                    SurfaceCard::subtle(theme)
                         .max_w(gpui_kit::relative(0.84))
-                        .content(
-                            BubbleContent::new()
-                                .rounded(metrics::RADIUS_LG)
-                                .border_0()
-                                .px(metrics::SPACE_16)
-                                .py(metrics::SPACE_12)
-                                .bg(theme.surface_bubble)
-                                .text_color(theme.fg)
-                                .text_size(metrics::FONT_SIZE_READING)
-                                .line_height(metrics::LINE_HEIGHT_MD)
-                                .child(
-                                    SelectableText::new(
-                                        SharedString::from(format!(
-                                            "agent-message-user-text-{index}"
-                                        )),
-                                        content_owned.clone(),
-                                    )
-                                    .text_style(
-                                        gpui_kit::TextStyleRefinement {
-                                            font_size: Some(metrics::FONT_SIZE_READING.into()),
-                                            color: Some(theme.fg),
-                                            white_space: Some(gpui_kit::WhiteSpace::Normal),
-                                            ..Default::default()
-                                        },
-                                    ),
-                                ),
+                        .rounded(metrics::RADIUS_LG)
+                        .px(metrics::SPACE_16)
+                        .py(metrics::SPACE_12)
+                        .text_color(theme.fg)
+                        .text_size(metrics::FONT_SIZE_READING)
+                        .line_height(metrics::LINE_HEIGHT_MD)
+                        .child(
+                            SelectableText::new(
+                                SharedString::from(format!("agent-message-user-text-{index}")),
+                                content_owned.clone(),
+                            )
+                            .text_style(
+                                gpui_kit::TextStyleRefinement {
+                                    font_size: Some(metrics::FONT_SIZE_READING.into()),
+                                    color: Some(theme.fg),
+                                    white_space: Some(gpui_kit::WhiteSpace::Normal),
+                                    ..Default::default()
+                                },
+                            ),
                         ),
                 )
                 .child(
@@ -152,8 +140,6 @@ pub(super) fn assistant_footer(
         id,
         plain_text,
         usage,
-        latency_ms,
-        tps,
         is_last,
         ..
     } = message;
@@ -188,7 +174,7 @@ pub(super) fn assistant_footer(
         .flex_wrap()
         .items_center()
         .justify_between()
-        .gap_2();
+        .gap(metrics::SPACE_8);
     if !plain_text.is_empty() || is_last {
         let mut actions = RevealActions::new(
             SharedString::from(format!("chat-reply-actions-{id}")),
@@ -197,7 +183,7 @@ pub(super) fn assistant_footer(
         .immediate(copied || actions_focused)
         .track_focus(&actions_focus)
         .items_center()
-        .gap_2();
+        .gap(metrics::SPACE_8);
         if !plain_text.is_empty() {
             let entity = pane_entity.clone();
             actions = actions.child(
@@ -219,7 +205,7 @@ pub(super) fn assistant_footer(
                     pane.t(cx, "agent.retry"),
                 )
                 .variant(MonoButtonVariant::Ghost)
-                .size(MonoButtonSize::Xs)
+                .size(ControlSize::Compact)
                 .build(&theme, cx)
                 .disabled(pane.is_streaming())
                 .on_click(move |_, _, cx| retry_view.update(cx, |pane, cx| pane.retry_last(cx))),
@@ -248,27 +234,16 @@ pub(super) fn assistant_footer(
                 pane.t(cx, "agent.reasoning.label")
             ));
         }
-        if let Some(ms) = latency_ms
-            && ms > 0
-        {
-            metrics.push(pane.t_args(cx, "agent.tool.duration", &[("ms", &ms.to_string())]));
-            if ms >= 50
-                && let Some(tps) =
-                    tps.filter(|tps| tps.is_finite() && *tps > 0.0 && *tps <= 10_000.0)
-            {
-                metrics.push(format_tokens_per_second(pane.locale(cx), tps));
-            }
-        }
         let label = metrics.join(" · ");
         let mut stat_row = div()
             .id(SharedString::from(format!("chat-usage-{id}")))
             .test_support()
-            .min_w(px(0.))
+            .min_w_0()
             .max_w_full()
             .flex_row_dir(cx)
             .flex_wrap()
             .items_center()
-            .gap_x_1()
+            .gap_x(metrics::SPACE_4)
             .font_family(mono_font_family(cx))
             .font_features(tabular_font_features())
             .text_size(metrics::FONT_SIZE_XS)
@@ -304,45 +279,50 @@ pub(super) fn error_banner(
     let details_view = pane_entity.clone();
     let copy_view = pane_entity.clone();
     let retry_view = pane_entity.clone();
-    let mut footer = div().w_full().flex().flex_col().gap_2().child(
-        div()
-            .flex_row_dir(cx)
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .child(
-                MonoButton::new(
-                    "chat-error-details-toggle",
-                    pane.t(cx, "agent.errorRow.details"),
-                )
-                .size(MonoButtonSize::Xs)
-                .build_base(&theme)
-                .aria_expanded(pane.conversation.error_details_open)
-                .on_click(move |_, _, cx| {
-                    details_view.update(cx, |pane, cx| pane.toggle_error_details(cx))
-                }),
-            )
-            .child(
-                MonoClipboard::new("chat-error-copy", theme)
-                    .value(error.details.clone())
-                    .label(if pane.error_copied {
-                        pane.t(cx, "agent.errorRow.copied")
-                    } else {
-                        pane.t(cx, "agent.errorRow.copy")
-                    })
-                    .on_copied(move |_, _, cx| {
-                        copy_view.update(cx, |pane, cx| pane.note_error_copied(cx))
-                    }),
-            )
-            .child(
-                MonoButton::new("chat-error-retry", pane.t(cx, "agent.retry"))
-                    .size(MonoButtonSize::Xs)
-                    .build_base(&theme)
+    let mut footer = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(metrics::SPACE_8)
+        .child(
+            div()
+                .flex_row_dir(cx)
+                .flex_wrap()
+                .items_center()
+                .gap(metrics::SPACE_8)
+                .child(
+                    MonoButton::new(
+                        "chat-error-details-toggle",
+                        pane.t(cx, "agent.errorRow.details"),
+                    )
+                    .size(ControlSize::Compact)
+                    .build(&theme, cx)
+                    .aria_expanded(pane.conversation.error_details_open)
                     .on_click(move |_, _, cx| {
-                        retry_view.update(cx, |pane, cx| pane.retry_last(cx))
+                        details_view.update(cx, |pane, cx| pane.toggle_error_details(cx))
                     }),
-            ),
-    );
+                )
+                .child(
+                    MonoClipboard::new("chat-error-copy", theme)
+                        .value(error.details.clone())
+                        .label(if pane.error_copied {
+                            pane.t(cx, "agent.errorRow.copied")
+                        } else {
+                            pane.t(cx, "agent.errorRow.copy")
+                        })
+                        .on_copied(move |_, _, cx| {
+                            copy_view.update(cx, |pane, cx| pane.note_error_copied(cx))
+                        }),
+                )
+                .child(
+                    MonoButton::new("chat-error-retry", pane.t(cx, "agent.retry"))
+                        .size(ControlSize::Compact)
+                        .build(&theme, cx)
+                        .on_click(move |_, _, cx| {
+                            retry_view.update(cx, |pane, cx| pane.retry_last(cx))
+                        }),
+                ),
+        );
     if pane.conversation.error_details_open {
         let details = error.details.clone();
         footer = footer.child(

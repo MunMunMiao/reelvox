@@ -13,26 +13,27 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
-use gpui_kit::base::{LogicalStyledExt as _, TestSupportExt as _};
+use gpui_kit::base::{LogicalStyledExt as _, TestSupportExt as _, TestTextExt as _};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, FocusHandle, IntoElement, ParentElement, Render, RenderImage,
-    SharedString, Subscription, Task, WeakEntity, Window, div, px,
+    App, Context, FocusHandle, IntoElement, ParentElement, Render, RenderImage, SharedString,
+    Subscription, Task, WeakEntity, Window, div,
 };
 use rv_audio::{DecodeCancelToken, PlayerStatus, SpectrogramData};
+use rv_components::{
+    AlertBanner, AlertTone, ControlSize, EmptyState, MonoButton, PaneFooter, PaneHeader,
+    PaneHeaderDensity, PlotCanvas, PlotPoint, PlotPointerEvent, PlotRect, PlotScrollEvent,
+    StatusDot, StatusDotSize,
+};
 use rv_core::TrackIdsParams;
 use rv_db::TrackQueryOptions;
-use rv_plugin_api::realtime::{analyzer_header, schedule_realtime_frame};
+use rv_plugin_api::realtime::schedule_realtime_frame;
 use rv_plugin_api::tasks::{TrackedTaskOptions, spawn_blocking, spawn_tracked_blocking};
 use rv_plugin_api::{
     DEFAULT_KEEP_ALIVE_TTL, HostEvent, KeepAliveId, KeepAliveKind, NowPlaying, PlayerSnapshot,
     PluginHost, TabVisibility,
 };
-use rv_ui_kit::components::{
-    AlertBanner, AlertTone, EmptyState, MonoButton, MonoButtonSize, MonoButtonVariant, PlotCanvas,
-    PlotPoint, PlotPointerEvent, PlotRect, PlotScrollEvent,
-};
-use rv_ui_kit::theme::metrics;
+use rv_ui_kit::theme::{metrics, mono_font_family};
 
 use crate::render::{self, TrackSlot, contains};
 use crate::state::{
@@ -95,7 +96,6 @@ pub struct SpectrogramView {
     pub(crate) wipe_pos: f32,
     drag: Option<DragState>,
     pub(crate) hover: Option<HoverData>,
-    pub(crate) config_open: bool,
     visible: bool,
     playing_time: Option<(i64, f64)>,
     playhead_task: Option<Task<()>>,
@@ -186,7 +186,6 @@ impl SpectrogramView {
             wipe_pos: 0.5,
             drag: None,
             hover: None,
-            config_open: false,
             visible,
             playing_time: None,
             playhead_task: None,
@@ -690,14 +689,16 @@ impl SpectrogramView {
         if before != after {
             self.restart_analysis(cx);
         }
+        self.ensure_playhead(cx);
         cx.notify();
     }
 
-    pub(crate) fn reset_defaults(&mut self, cx: &mut Context<Self>) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn reset_defaults_for_test(&mut self, cx: &mut Context<Self>) {
         self.edit(cx, |cfg| *cfg = SpectrogramConfig::default());
     }
 
-    fn swap_ab(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn swap_ab(&mut self, cx: &mut Context<Self>) {
         let (a, b) = (self.config.compare_a, self.config.compare_b);
         self.config.compare_a = b;
         self.config.compare_b = a;
@@ -750,6 +751,10 @@ impl SpectrogramView {
     }
 
     fn update_playing_time(&mut self, player: &PlayerSnapshot) -> bool {
+        if matches!(self.subject, SpectrogramSubject::Live { .. }) && !self.config.follow_playhead {
+            self.playing_time = None;
+            return false;
+        }
         self.playing_time = player
             .track_id()
             .filter(|id| {
@@ -757,6 +762,27 @@ impl SpectrogramView {
                     && self.slots.iter().any(|slot| slot.track_id == *id)
             })
             .map(|id| (id, player.current_time));
+        if matches!(self.subject, SpectrogramSubject::Live { .. })
+            && self.config.follow_playhead
+            && self.drag.is_none()
+            && let Some((track_id, current_time)) = self.playing_time
+        {
+            let slot_dur = self
+                .slots
+                .iter()
+                .find(|slot| slot.track_id == track_id)
+                .map_or(0.0, TrackSlot::expected_duration_sec);
+            let duration = if slot_dur > 0.0 {
+                slot_dur
+            } else {
+                player.duration
+            };
+            if duration > 0.0 {
+                let _ = self
+                    .viewport
+                    .follow_time_norm((current_time / duration) as f32);
+            }
+        }
         self.visible && self.playing_time.is_some() && player.status == PlayerStatus::Playing
     }
 

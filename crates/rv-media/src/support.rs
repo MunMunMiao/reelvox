@@ -638,6 +638,85 @@ pub fn split_js_whitespace(text: &str) -> Vec<&str> {
     parts
 }
 
+const MAX_DISC_COVER_BYTES: usize = 16 * 1024 * 1024;
+
+/// Finds sibling disc-folder artwork (`{cover,folder,front,album}.{jpg,jpeg,png,webp}`,
+/// case-insensitive) strictly for `.iso` (`sacd-iso`) and `.dff` (`dsdiff`) files.
+pub(crate) fn find_disc_folder_artwork(audio_path: &Path) -> Option<(PathBuf, &'static str)> {
+    let ext = audio_path.extension().and_then(|e| e.to_str())?;
+    if !ext.eq_ignore_ascii_case("iso") && !ext.eq_ignore_ascii_case("dff") {
+        return None;
+    }
+    let parent = audio_path.parent()?;
+    let entries = fs::read_dir(parent).ok()?;
+    let mut best: Option<((usize, usize, String), PathBuf, &'static str)> = None;
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Some(img_ext) = path.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        let stem_rank = if stem.eq_ignore_ascii_case("cover") {
+            0
+        } else if stem.eq_ignore_ascii_case("folder") {
+            1
+        } else if stem.eq_ignore_ascii_case("front") {
+            2
+        } else if stem.eq_ignore_ascii_case("album") {
+            3
+        } else {
+            continue;
+        };
+        let (ext_rank, mime) = if img_ext.eq_ignore_ascii_case("jpg") {
+            (0, "image/jpeg")
+        } else if img_ext.eq_ignore_ascii_case("jpeg") {
+            (1, "image/jpeg")
+        } else if img_ext.eq_ignore_ascii_case("png") {
+            (2, "image/png")
+        } else if img_ext.eq_ignore_ascii_case("webp") {
+            (3, "image/webp")
+        } else {
+            continue;
+        };
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_DISC_COVER_BYTES as u64 {
+            continue;
+        }
+        let key = (
+            stem_rank,
+            ext_rank,
+            entry.file_name().to_string_lossy().to_ascii_lowercase(),
+        );
+        if best.as_ref().is_none_or(|(best_key, _, _)| key < *best_key) {
+            best = Some((key, path, mime));
+        }
+    }
+    best.map(|(_, path, mime)| (path, mime))
+}
+
+pub(crate) fn read_disc_folder_artwork(audio_path: &Path) -> Option<(Vec<u8>, &'static str)> {
+    let (cover_path, mime) = find_disc_folder_artwork(audio_path)?;
+    let mut bytes = Vec::new();
+    let file = open_regular_file(&cover_path).ok()?;
+    file.take((MAX_DISC_COVER_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.is_empty() || bytes.len() > MAX_DISC_COVER_BYTES {
+        return None;
+    }
+    Some((bytes, mime))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

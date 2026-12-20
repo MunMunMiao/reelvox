@@ -18,9 +18,13 @@ fn playback_cache_and_reset_wait_for_committed_settings_to_apply() {
     let app = &test.app;
     let playback = PlaybackSettings {
         volume: 0.5,
-        transcode_fallback: false,
         cache_limit_bytes: Some(65_536),
         mode: PlaybackMode::RepeatOne,
+        decoder_preferences: rv_core::DecoderPreferences {
+            auto_fallback: false,
+            ..rv_core::DecoderPreferences::default()
+        },
+        ..PlaybackSettings::default()
     };
     let player_updates = app.audio_player().subscribe();
     let wait = Duration::from_secs(5);
@@ -29,7 +33,7 @@ fn playback_cache_and_reset_wait_for_committed_settings_to_apply() {
         let stalled = player_updates.borrow();
         let update = scope.spawn(|| {
             app.set_settings(SettingsPatch {
-                playback: Some(Some(playback)),
+                playback: Some(Some(playback.clone())),
                 ..SettingsPatch::default()
             })
             .unwrap()
@@ -200,7 +204,7 @@ async fn settings_recover_reset_and_diagnostics_zip_redacts_secrets() {
     let settings = test.app.dispatch("settings.get", json!({})).await.unwrap();
     assert_eq!(settings["locale"], "en-US");
     assert_eq!(settings["theme"], "system");
-    assert_eq!(settings["colorTheme"], "studio-stone");
+    assert_eq!(settings["colorTheme"], "archival-stone");
     assert_eq!(settings["uiFontSize"], "default");
 
     let mut events = test.app.subscribe_events();
@@ -213,7 +217,7 @@ async fn settings_recover_reset_and_diagnostics_zip_redacts_secrets() {
         .await
         .unwrap();
     assert_eq!(ignored["locale"], "en-US");
-    assert_eq!(ignored["colorTheme"], "studio-stone");
+    assert_eq!(ignored["colorTheme"], "archival-stone");
     assert_eq!(ignored["uiFontSize"], "default");
     assert!(events.try_recv().is_err());
 
@@ -221,12 +225,12 @@ async fn settings_recover_reset_and_diagnostics_zip_redacts_secrets() {
         .app
         .dispatch(
             "settings.set",
-            json!({"locale": "zh-Hans", "colorTheme": "phosphor-jade"}),
+            json!({"locale": "zh-Hans", "colorTheme": "silver-gelatin"}),
         )
         .await
         .unwrap();
     assert_eq!(updated["locale"], "zh-Hans");
-    assert_eq!(updated["colorTheme"], "phosphor-jade");
+    assert_eq!(updated["colorTheme"], "silver-gelatin");
     assert!(
         updated["revision"]
             .as_u64()
@@ -248,7 +252,7 @@ async fn settings_recover_reset_and_diagnostics_zip_redacts_secrets() {
         .await
         .unwrap();
     assert_eq!(reset["locale"], "en-US");
-    assert_eq!(reset["colorTheme"], "studio-stone");
+    assert_eq!(reset["colorTheme"], "archival-stone");
     match events.recv().await.expect("reset event") {
         BackendEvent::SettingsChanged(payload) => {
             assert!(payload.keys.contains(&rv_core::SettingsKey::Locale));
@@ -261,7 +265,7 @@ async fn settings_recover_reset_and_diagnostics_zip_redacts_secrets() {
         .app
         .dispatch(
             "settings.set",
-            json!({"playback": {"volume": 2.0, "transcodeFallback": true, "cacheLimitBytes": 1}}),
+            json!({"playback": {"volume": 2.0, "cacheLimitBytes": 1}}),
         )
         .await
         .unwrap_err();
@@ -827,11 +831,11 @@ fn color_theme_persists_across_reload_and_resets_with_all_keys() {
         let mut events = app.subscribe_events();
         let written = app
             .set_settings(SettingsPatch {
-                color_theme: Some(Some(ColorThemeId::PhosphorJade)),
+                color_theme: Some(Some(ColorThemeId::SilverGelatin)),
                 ..SettingsPatch::default()
             })
             .unwrap();
-        assert_eq!(written.settings.color_theme, ColorThemeId::PhosphorJade);
+        assert_eq!(written.settings.color_theme, ColorThemeId::SilverGelatin);
         match events.try_recv().unwrap() {
             BackendEvent::SettingsChanged(payload) => {
                 assert_eq!(payload.keys, [SettingsKey::ColorTheme]);
@@ -841,14 +845,14 @@ fn color_theme_persists_across_reload_and_resets_with_all_keys() {
         }
         assert_eq!(
             app.repo().get_setting("colorTheme").unwrap().as_deref(),
-            Some("\"phosphor-jade\"")
+            Some("\"silver-gelatin\"")
         );
     }
 
     let reloaded = AppService::open(AppServiceConfig::for_testing(dir.path())).unwrap();
     assert_eq!(
         reloaded.get_settings().unwrap().color_theme,
-        ColorThemeId::PhosphorJade
+        ColorThemeId::SilverGelatin
     );
     let mut events = reloaded.subscribe_events();
     let reset = reloaded
@@ -856,7 +860,7 @@ fn color_theme_persists_across_reload_and_resets_with_all_keys() {
             keys: SettingsKey::ALL.to_vec(),
         })
         .unwrap();
-    assert_eq!(reset.settings.color_theme, ColorThemeId::StudioStone);
+    assert_eq!(reset.settings.color_theme, ColorThemeId::ArchivalStone);
     match events.try_recv().unwrap() {
         BackendEvent::SettingsChanged(payload) => {
             assert!(payload.keys.contains(&SettingsKey::ColorTheme));
@@ -866,7 +870,7 @@ fn color_theme_persists_across_reload_and_resets_with_all_keys() {
     }
     assert_eq!(
         reloaded.get_settings().unwrap().color_theme,
-        ColorThemeId::StudioStone
+        ColorThemeId::ArchivalStone
     );
 }
 
@@ -1175,4 +1179,577 @@ fn initial_settings_cache_invalidates_on_direct_dml_and_ddl() {
         })
         .unwrap();
     assert_eq!(app.get_settings().unwrap().ui_font_size, UiFontSize::Large);
+}
+
+#[test]
+fn playback_settings_propagate_to_player_and_reset_restores_defaults() {
+    use rv_audio::AudioTrackSource;
+    use rv_core::{
+        DecoderBackendId, DecoderEnginePreference, DecoderPreferences, DitherMode, PlaybackMode,
+        PlaybackSettings, ResamplerPhaseMode, SettingsKey, SettingsPatch, SettingsResetParams,
+    };
+
+    let test = open_app();
+    let app = &test.app;
+
+    // Physical output device enumeration is reachable through AppService without an engine handle.
+    let _devices = app.list_audio_output_devices();
+
+    // Seed a 32-bit float WAV file so both Symphonia (Auto) and FfmpegSidecar (-f f32le) decode
+    // cleanly across bundled and system FFmpeg binaries.
+    let seed_wav = test.dir.path().join("seed.wav");
+    let f32_wav = test.dir.path().join("tone_f32.wav");
+    super::support::write_wav(&seed_wav, 4_000);
+    super::support::convert(&seed_wav, &f32_wav, &["-c:a", "pcm_f32le"]);
+
+    let start_rev = app.settings_snapshot().unwrap().revision;
+    let custom = PlaybackSettings {
+        resampler_phase: ResamplerPhaseMode::MinimumPhase,
+        dither_mode: DitherMode::Shibata,
+        seamless: rv_core::SeamlessPlaybackSettings {
+            mode: rv_core::SeamlessMode::Off,
+            trim_edge_silence: false,
+        },
+        decoder_preferences: DecoderPreferences {
+            lossless_pcm: DecoderEnginePreference::FfmpegSidecar,
+            uncompressed_pcm: DecoderEnginePreference::FfmpegSidecar,
+            ..DecoderPreferences::default()
+        },
+        ..PlaybackSettings::default()
+    };
+    let updated = app
+        .set_settings(SettingsPatch {
+            playback: Some(Some(custom.clone())),
+            ..SettingsPatch::default()
+        })
+        .unwrap();
+    assert_eq!(updated.revision, start_rev + 1);
+    assert_eq!(updated.settings.playback, custom);
+
+    let player = app.audio_player();
+    assert_eq!(player.resampler_phase(), ResamplerPhaseMode::MinimumPhase);
+    assert_eq!(player.dither_mode(), DitherMode::Shibata);
+    assert_eq!(player.seamless_playback().mode, rv_core::SeamlessMode::Off);
+
+    let source = AudioTrackSource {
+        track_id: Some(1),
+        file_path: f32_wav,
+        title: "Tone".into(),
+        artist: None,
+        album: None,
+        has_cover: false,
+        cover_hash: None,
+        container: "wav".into(),
+        codec: "pcm_f32le".into(),
+        bit_depth: Some(32),
+        sample_rate: Some(44_100),
+        bitrate: None,
+        duration_ms: 4_000,
+        cue_start_ms: None,
+        cue_end_ms: None,
+        replay_gain_db: None,
+        integrated_lufs: None,
+        subtrack: None,
+    };
+    assert!(app.transport().load_and_play(source.clone()));
+    let signal_path = app
+        .transport()
+        .state()
+        .signal_path
+        .expect("signal path after loading f32 wav");
+    assert_eq!(signal_path.decoder_backend, DecoderBackendId::FfmpegSidecar);
+
+    // Changing only volume/mode must keep DSP/decoder settings and active generation intact.
+    let generation_before = app.transport().playback_generation();
+    let volume_only = PlaybackSettings {
+        volume: 0.6,
+        mode: PlaybackMode::RepeatOne,
+        ..custom
+    };
+    let after_volume = app
+        .set_settings(SettingsPatch {
+            playback: Some(Some(volume_only)),
+            ..SettingsPatch::default()
+        })
+        .unwrap();
+    assert_eq!(after_volume.revision, start_rev + 2);
+    assert_eq!(app.transport().playback_generation(), generation_before);
+    assert!((app.transport().state().volume - 0.6).abs() < 1e-6);
+    assert_eq!(app.transport().state().mode, PlaybackMode::RepeatOne);
+    assert_eq!(player.resampler_phase(), ResamplerPhaseMode::MinimumPhase);
+    assert_eq!(player.dither_mode(), DitherMode::Shibata);
+
+    // Resetting Playback restores defaults cleanly and reverts Auto decoder selection.
+    let reset = app
+        .reset_settings(&SettingsResetParams {
+            keys: vec![SettingsKey::Playback],
+        })
+        .unwrap();
+    assert_eq!(reset.revision, start_rev + 3);
+    assert_eq!(reset.settings.playback, PlaybackSettings::default());
+    assert_eq!(player.resampler_phase(), ResamplerPhaseMode::LinearPhase);
+    assert_eq!(player.dither_mode(), DitherMode::Tpdf);
+    assert_eq!(
+        player.seamless_playback().mode,
+        rv_core::SeamlessMode::Gapless
+    );
+    assert!((app.transport().state().volume - 1.0).abs() < 1e-6);
+    assert_eq!(app.transport().state().mode, PlaybackMode::Sequential);
+
+    assert!(app.transport().load_and_play(source));
+    let reset_signal_path = app
+        .transport()
+        .state()
+        .signal_path
+        .expect("signal path after reset");
+    assert_eq!(
+        reset_signal_path.decoder_backend,
+        DecoderBackendId::Symphonia
+    );
+    app.transport().stop();
+}
+
+#[tokio::test]
+async fn settings_set_rpc_validates_and_persists_new_playback_fields() {
+    use rv_core::{DecoderEnginePreference, DitherMode, ResamplerPhaseMode, RpcErrorCode};
+
+    let test = open_app();
+    let app = &test.app;
+
+    // 1. Valid patch setting all new PlaybackSettings fields including pinned outputDeviceId.
+    let patched = app
+        .dispatch(
+            "settings.set",
+            json!({
+                "playback": {
+                    "volume": 0.75,
+                    "cacheLimitBytes": 131_072,
+                    "mode": "repeat-all",
+                    "outputDeviceId": "dev-1",
+                    "pauseOnDeviceDisconnect": false,
+                    "seamless": {
+                        "mode": {"kind": "off"},
+                        "trimEdgeSilence": false
+                    },
+                    "resamplerPhase": "gentle-roll-off",
+                    "ditherMode": "shibata",
+                    "decoderPreferences": {
+                        "losslessPcm": "ffmpeg-sidecar",
+                        "uncompressedPcm": "symphonia",
+                        "lossyAudio": "ffmpeg-sidecar",
+                        "autoFallback": false
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(patched["playback"]["outputDeviceId"], "dev-1");
+    assert_eq!(patched["playback"]["pauseOnDeviceDisconnect"], false);
+    assert_eq!(patched["playback"]["seamless"]["trimEdgeSilence"], false);
+    assert_eq!(patched["playback"]["resamplerPhase"], "gentle-roll-off");
+    assert_eq!(patched["playback"]["ditherMode"], "shibata");
+    assert_eq!(
+        patched["playback"]["decoderPreferences"]["losslessPcm"],
+        "ffmpeg-sidecar"
+    );
+    assert_eq!(
+        patched["playback"]["decoderPreferences"]["uncompressedPcm"],
+        "symphonia"
+    );
+    assert_eq!(
+        patched["playback"]["decoderPreferences"]["lossyAudio"],
+        "ffmpeg-sidecar"
+    );
+    assert_eq!(
+        patched["playback"]["decoderPreferences"]["autoFallback"],
+        false
+    );
+
+    let stored = app.get_settings().unwrap().playback;
+    assert_eq!(stored.output_device_id.as_deref(), Some("dev-1"));
+    assert!(!stored.pause_on_device_disconnect);
+    assert_eq!(stored.seamless.mode, rv_core::SeamlessMode::Off);
+    assert!(!stored.seamless.trim_edge_silence);
+    assert_eq!(stored.resampler_phase, ResamplerPhaseMode::GentleRollOff);
+    assert_eq!(stored.dither_mode, DitherMode::Shibata);
+    assert_eq!(
+        stored.decoder_preferences.lossless_pcm,
+        DecoderEnginePreference::FfmpegSidecar
+    );
+    assert_eq!(
+        stored.decoder_preferences.uncompressed_pcm,
+        DecoderEnginePreference::Symphonia
+    );
+    assert_eq!(
+        stored.decoder_preferences.lossy_audio,
+        DecoderEnginePreference::FfmpegSidecar
+    );
+    assert!(!stored.decoder_preferences.auto_fallback);
+
+    // 2. Patching `outputDeviceId: null` clears the pinned device back to System Default (`None`).
+    let cleared = app
+        .dispatch(
+            "settings.set",
+            json!({
+                "playback": {
+                    "volume": 0.75,
+                    "cacheLimitBytes": 131_072,
+                    "outputDeviceId": null
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(cleared["playback"].get("outputDeviceId").is_none());
+    assert_eq!(app.get_settings().unwrap().playback.output_device_id, None);
+
+    // 3. Invalid playback payloads must be rejected with InvalidArgument without overwriting.
+    for (case, payload) in [
+        (
+            "empty outputDeviceId",
+            json!({"playback": {"volume": 1.0, "cacheLimitBytes": null, "outputDeviceId": ""}}),
+        ),
+        (
+            "whitespace outputDeviceId",
+            json!({"playback": {"volume": 1.0, "cacheLimitBytes": null, "outputDeviceId": "   "}}),
+        ),
+        (
+            "invalid resamplerPhase",
+            json!({"playback": {"volume": 1.0, "cacheLimitBytes": null, "resamplerPhase": "bogus"}}),
+        ),
+        (
+            "invalid ditherMode",
+            json!({"playback": {"volume": 1.0, "cacheLimitBytes": null, "ditherMode": "bogus"}}),
+        ),
+        (
+            "invalid decoder engine",
+            json!({"playback": {"volume": 1.0, "cacheLimitBytes": null, "decoderPreferences": {"losslessPcm": "bogus"}}}),
+        ),
+        (
+            "null pauseOnDeviceDisconnect",
+            json!({"playback": {"volume": 1.0, "cacheLimitBytes": null, "pauseOnDeviceDisconnect": null}}),
+        ),
+        (
+            "null seamless",
+            json!({"playback": {"volume": 1.0, "cacheLimitBytes": null, "seamless": null}}),
+        ),
+        (
+            "null resamplerPhase",
+            json!({"playback": {"volume": 1.0, "cacheLimitBytes": null, "resamplerPhase": null}}),
+        ),
+        (
+            "null ditherMode",
+            json!({"playback": {"volume": 1.0, "cacheLimitBytes": null, "ditherMode": null}}),
+        ),
+        (
+            "null decoderPreferences",
+            json!({"playback": {"volume": 1.0, "cacheLimitBytes": null, "decoderPreferences": null}}),
+        ),
+        (
+            "null decoderPreferences.autoFallback",
+            json!({"playback": {"volume": 1.0, "cacheLimitBytes": null, "decoderPreferences": {"autoFallback": null}}}),
+        ),
+        (
+            "array-encoded decoderPreferences (empty)",
+            json!({"playback": {"volume": 1.0, "cacheLimitBytes": null, "decoderPreferences": []}}),
+        ),
+        (
+            "array-encoded decoderPreferences (positional)",
+            json!({"playback": {"volume": 1.0, "cacheLimitBytes": null, "decoderPreferences": ["auto", "auto", "auto", true]}}),
+        ),
+    ] {
+        let err = app
+            .dispatch("settings.set", payload)
+            .await
+            .expect_err(&format!("expected InvalidArgument for {case}"));
+        assert_eq!(err.code, RpcErrorCode::InvalidArgument, "{case}: {err:?}");
+    }
+    assert_eq!(app.get_settings().unwrap().playback.output_device_id, None);
+}
+
+fn write_multichannel_wav(
+    path: &std::path::Path,
+    channels: u16,
+    sample_rate: u32,
+    duration_ms: u32,
+) {
+    let frames = u64::from(sample_rate) * u64::from(duration_ms) / 1000;
+    let block_align = channels * 2;
+    let data_len = (frames * u64::from(block_align)) as u32;
+    let mut body = Vec::with_capacity(44 + data_len as usize);
+    body.extend_from_slice(b"RIFF");
+    body.extend_from_slice(&(36 + data_len).to_le_bytes());
+    body.extend_from_slice(b"WAVEfmt ");
+    body.extend_from_slice(&16_u32.to_le_bytes());
+    body.extend_from_slice(&1_u16.to_le_bytes());
+    body.extend_from_slice(&channels.to_le_bytes());
+    body.extend_from_slice(&sample_rate.to_le_bytes());
+    body.extend_from_slice(&(sample_rate * u32::from(block_align)).to_le_bytes());
+    body.extend_from_slice(&block_align.to_le_bytes());
+    body.extend_from_slice(&16_u16.to_le_bytes());
+    body.extend_from_slice(b"data");
+    body.extend_from_slice(&data_len.to_le_bytes());
+    for frame in 0..frames as usize {
+        let sample = (((frame as f64 / f64::from(sample_rate)) * 440.0 * std::f64::consts::TAU)
+            .sin()
+            * 8_000.0) as i16;
+        for _ in 0..channels {
+            body.extend_from_slice(&sample.to_le_bytes());
+        }
+    }
+    std::fs::write(path, body).expect("write multichannel wav");
+}
+
+#[tokio::test]
+async fn patching_exclusive_and_dsd_settings_updates_live_player_signal_path() {
+    use rv_audio::AudioTrackSource;
+    use rv_core::{
+        AacEncoderPreference, BitPerfectLockReason, DsdDecoderPreference, DsdTransportMode,
+        EncoderPreferences, FlacEncoderPreference, MultichannelOutputPolicy, OutputAccessMode,
+        PcmEncoderPreference, RpcErrorCode, SacdAreaPreference, SignalPathChannelMix,
+    };
+
+    let test = open_app();
+    let app = &test.app;
+
+    // Out-of-range DAC rate-switch delay (> 500 ms) is rejected at RPC validation.
+    let bad_delay = app
+        .dispatch(
+            "settings.set",
+            json!({
+                "playback": {
+                    "volume": 1.0,
+                    "cacheLimitBytes": 1024,
+                    "dacRateSwitchDelayMs": 750
+                }
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(bad_delay.code, RpcErrorCode::InvalidArgument);
+
+    let mc_wav = test.dir.path().join("surround6ch.wav");
+    write_multichannel_wav(&mc_wav, 6, 48_000, 1_500);
+
+    let mut custom_playback = app.get_settings().unwrap().playback;
+    custom_playback.output_access_mode = OutputAccessMode::ExclusiveBitPerfect;
+    custom_playback.dsd_transport_mode = DsdTransportMode::DopOnly;
+    custom_playback.dac_rate_switch_delay_ms = 250;
+    custom_playback.multichannel_policy = MultichannelOutputPolicy::AlwaysStereoDownmix;
+    custom_playback.mqa_passthrough = false;
+    custom_playback.decoder_preferences.dsd_audio = DsdDecoderPreference::PureRustDsd;
+    custom_playback.encoder_preferences = EncoderPreferences {
+        flac_encoder: FlacEncoderPreference::PureRustFlacenc,
+        aac_encoder: AacEncoderPreference::PlatformNative,
+        uncompressed_pcm_encoder: PcmEncoderPreference::PureRustPcm,
+    };
+
+    let mut custom_library = app.get_settings().unwrap().library;
+    custom_library.sacd_area_preference = SacdAreaPreference::ImportBoth;
+
+    let patched = app
+        .set_settings(SettingsPatch {
+            library: Some(Some(custom_library.clone())),
+            playback: Some(Some(custom_playback.clone())),
+            ..SettingsPatch::default()
+        })
+        .unwrap();
+    assert_eq!(patched.settings.library, custom_library);
+    assert_eq!(patched.settings.playback, custom_playback);
+
+    let player = app.audio_player();
+    assert_eq!(
+        player.output_access_mode(),
+        OutputAccessMode::ExclusiveBitPerfect
+    );
+    assert_eq!(player.dsd_transport_mode(), DsdTransportMode::DopOnly);
+    assert_eq!(player.dac_rate_switch_delay_ms(), 250);
+    assert_eq!(
+        player.multichannel_policy(),
+        MultichannelOutputPolicy::AlwaysStereoDownmix
+    );
+    assert!(!player.mqa_passthrough());
+
+    // Playing a 6-channel WAV with AlwaysStereoDownmix shows 6 -> 2 channel_mix in signal_path.
+    let source = AudioTrackSource {
+        track_id: Some(1),
+        file_path: mc_wav,
+        title: "Surround".into(),
+        artist: None,
+        album: None,
+        has_cover: false,
+        cover_hash: None,
+        container: "wav".into(),
+        codec: "pcm_s16le".into(),
+        bit_depth: Some(16),
+        sample_rate: Some(48_000),
+        bitrate: None,
+        duration_ms: 1_500,
+        cue_start_ms: None,
+        cue_end_ms: None,
+        replay_gain_db: None,
+        integrated_lufs: None,
+        subtrack: None,
+    };
+    assert!(app.transport().load_and_play(source));
+    let sp = app
+        .transport()
+        .state()
+        .signal_path
+        .expect("signal path after multichannel playback");
+    assert_eq!(
+        sp.channel_mix,
+        Some(SignalPathChannelMix {
+            from_channels: 6,
+            to_channels: 2,
+        })
+    );
+
+    // Patching multichannel_policy live rebuilds the active voice (unlike volume/delay-only patches),
+    // and keeps signal_path consistent with the headless stereo sink.
+    let gen_before_policy = app.transport().playback_generation();
+    let mut passthrough_playback = custom_playback.clone();
+    passthrough_playback.multichannel_policy = MultichannelOutputPolicy::MultichannelPassthrough;
+    app.set_settings(SettingsPatch {
+        playback: Some(Some(passthrough_playback.clone())),
+        ..SettingsPatch::default()
+    })
+    .unwrap();
+    assert_eq!(
+        player.multichannel_policy(),
+        MultichannelOutputPolicy::MultichannelPassthrough
+    );
+    assert!(app.transport().playback_generation() > gen_before_policy);
+    let sp_after = app
+        .transport()
+        .state()
+        .signal_path
+        .expect("signal path after live policy patch");
+    assert_eq!(
+        sp_after.channel_mix,
+        Some(SignalPathChannelMix {
+            from_channels: 6,
+            to_channels: 2,
+        })
+    );
+
+    // Changing only dac_rate_switch_delay_ms or volume must NOT reset the active stream.
+    let gen_before_delay_and_vol = app.transport().playback_generation();
+    let mut delay_and_vol = passthrough_playback;
+    delay_and_vol.dac_rate_switch_delay_ms = 500;
+    delay_and_vol.volume = 0.7;
+    app.set_settings(SettingsPatch {
+        playback: Some(Some(delay_and_vol)),
+        ..SettingsPatch::default()
+    })
+    .unwrap();
+    assert_eq!(player.dac_rate_switch_delay_ms(), 500);
+    assert_eq!(
+        app.transport().playback_generation(),
+        gen_before_delay_and_vol
+    );
+    assert!((app.transport().state().volume - 0.7).abs() < 1e-6);
+
+    // Volume-lock guard on PlaybackController & PlaybackUiSnapshot remembers desired PCM volume
+    // without overriding 0 dBFS (1.0) when volume_locked is true.
+    let mut locked_state = app.transport().state();
+    locked_state.volume = 1.0;
+    locked_state.volume_locked = true;
+    locked_state.volume_lock_reason = Some(BitPerfectLockReason::UserExclusiveBitPerfect);
+    app.playback().set_preview_for_test(locked_state, None);
+    let snap = app.playback().snapshot();
+    assert!(snap.volume_locked());
+    assert_eq!(
+        snap.volume_lock_reason(),
+        Some(BitPerfectLockReason::UserExclusiveBitPerfect)
+    );
+    app.playback().preview_volume(0.25);
+    app.playback().commit_volume(0.25);
+    let persisted = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if (app.get_settings().unwrap().playback.volume - 0.25).abs() < 1e-6 {
+                break app.get_settings().unwrap().playback.volume;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("commit_volume persisted user volume while locked");
+    assert!((persisted - 0.25).abs() < 1e-6);
+
+    // Narrow FFmpeg capability query does not panic and agrees with has_ffmpeg_encoder/muxer.
+    let caps = app.ffmpeg_capabilities();
+    assert_eq!(
+        app.has_ffmpeg_encoder("flac"),
+        caps.as_ref().is_some_and(|c| c.encoders.contains("flac"))
+    );
+    assert_eq!(
+        app.has_ffmpeg_muxer("wav"),
+        caps.as_ref().is_some_and(|c| c.muxers.contains("wav"))
+    );
+
+    app.dispose().await;
+}
+
+#[tokio::test]
+async fn apply_ai_dsp_preset_keeps_auto_anti_clip_preamp_within_workspace_bounds() {
+    use rv_core::{
+        DspChainNode, DspPreset, DspProcessorConfig, ParametricEqConfig, PeqBandConfig,
+        PeqChannelTarget, PeqFilterKind,
+    };
+
+    let test = open_app();
+    let app = &test.app;
+
+    let peq = ParametricEqConfig {
+        preamp_db: 0.0,
+        auto_preamp: true,
+        bands: vec![
+            PeqBandConfig {
+                enabled: true,
+                kind: PeqFilterKind::Peaking,
+                freq_hz: 1_000.0,
+                gain_db: 20.0,
+                q: 1.0,
+                channel: PeqChannelTarget::StereoLinked,
+            },
+            PeqBandConfig {
+                enabled: true,
+                kind: PeqFilterKind::Peaking,
+                freq_hz: 1_000.0,
+                gain_db: 20.0,
+                q: 1.0,
+                channel: PeqChannelTarget::StereoLinked,
+            },
+        ],
+        ..ParametricEqConfig::default()
+    };
+    let preset = DspPreset {
+        id: "stacked-boost".to_owned(),
+        name: "Stacked Boost".to_owned(),
+        nodes: vec![DspChainNode {
+            id: "peq-1".to_owned(),
+            enabled: true,
+            processor: DspProcessorConfig::ParametricEq(peq),
+        }],
+    };
+
+    let ws = app
+        .apply_ai_dsp_preset(preset, true)
+        .expect("apply_ai_dsp_preset");
+    let applied_preamp = match &ws.nodes[0].processor {
+        DspProcessorConfig::ParametricEq(cfg) => cfg.preamp_db,
+        other => panic!("expected ParametricEq, got {other:?}"),
+    };
+    assert!(
+        applied_preamp < -30.0,
+        "expected safe negative anti-clip preamp, got {applied_preamp}"
+    );
+    let revalidated = app.update_dsp_workspace(ws);
+    assert!(
+        revalidated.is_ok(),
+        "apply_ai_dsp_preset persisted a workspace that fails update_dsp_workspace: {revalidated:?}"
+    );
+    app.dispose().await;
 }

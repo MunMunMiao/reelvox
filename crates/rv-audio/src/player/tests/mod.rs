@@ -6,6 +6,7 @@
 //!   virtual clock (decision 13).
 
 use std::cell::RefCell;
+use std::num::{NonZeroU16, NonZeroU32};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,7 +14,8 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rv_core::{PlaybackMode, TrackRow};
+use rv_core::{DecoderPreferences, PlaybackMode, ResamplerPhaseMode, TrackRow};
+use rv_dsp::{BiquadEqBank, EqBand};
 
 use super::bench::NativeDspSource;
 use super::engine::{
@@ -23,10 +25,8 @@ use super::engine::{
 use super::feed::{FeedMode, InlineFeeds};
 use super::output::{Backend, FORCE_DEVICE_FAILURE, OutputPort, StreamHandle};
 use super::render::{RtOutput, rt_output};
-use super::sources::{BlockSampleInput, BlockSource, native_preamp, open_native};
-use super::stream::stream_window;
+use super::sources::{BlockSource, PipelineOpenParams, native_preamp, open_pipeline};
 use super::*;
-use crate::dsp::{BiquadEqBank, EqBand};
 
 mod realtime;
 mod seek;
@@ -54,6 +54,7 @@ fn headless_player() -> AudioPlayer {
         taglib: None,
         headless: true,
         ffmpeg_path: crate::test_support::configured_ffmpeg(),
+        ffprobe_path: None,
     })
 }
 
@@ -110,6 +111,8 @@ fn source_for(path: &Path, id: i64, seconds: f64) -> AudioTrackSource {
         cue_start_ms: None,
         cue_end_ms: None,
         replay_gain_db: None,
+        integrated_lufs: None,
+        subtrack: None,
     }
 }
 
@@ -130,18 +133,30 @@ fn wait_until(mut pred: impl FnMut() -> bool, timeout: Duration) -> bool {
     pred()
 }
 
-/// Reads a block source as a sample input: a short read means its end.
-impl BlockSampleInput for Box<dyn BlockSource> {
-    fn fill_block(&mut self, dst: &mut [f32]) -> (usize, bool) {
-        let channels = usize::from(self.channels().get().max(1));
-        let wanted = (dst.len() / channels) * channels;
-        let read = self.read_block(&mut dst[..wanted]);
-        (read, read < wanted)
+impl BlockSource for Box<dyn BlockSource> {
+    fn channels(&self) -> NonZeroU16 {
+        (**self).channels()
+    }
+
+    fn sample_rate(&self) -> NonZeroU32 {
+        (**self).sample_rate()
+    }
+
+    fn read_block(&mut self, dst: &mut [f64]) -> usize {
+        (**self).read_block(dst)
+    }
+
+    fn has_pre_dsp_tap(&self) -> bool {
+        (**self).has_pre_dsp_tap()
+    }
+
+    fn read_block_with_pre_dsp(&mut self, dst: &mut [f64], dst_pre_dsp: &mut [f32]) -> usize {
+        (**self).read_block_with_pre_dsp(dst, dst_pre_dsp)
     }
 }
 
 /// The reference chain a native voice must reproduce: the decoder at `seek_seconds` through the
-/// same DSP stage, pulled on this thread.
+/// same 64-bit DSP stage, pulled on this thread.
 fn build_native_source(
     source: &AudioTrackSource,
     seek_seconds: f64,
@@ -149,13 +164,28 @@ fn build_native_source(
     rms: Arc<AtomicU64>,
     limit_peaks: bool,
 ) -> Result<NativeDspSource<Box<dyn BlockSource>>, String> {
-    let pipeline = open_native(source, seek_seconds)?;
-    let channels = pipeline.channels().get();
-    let sample_rate = pipeline.sample_rate().get();
-    let eq = BiquadEqBank::new(f64::from(sample_rate), usize::from(channels), bands)
-        .map_err(|err| err.to_string())?;
+    let opened = open_pipeline(PipelineOpenParams {
+        source,
+        seek_seconds,
+        device_format: None,
+        resampler_phase: ResamplerPhaseMode::LinearPhase,
+        preferences: DecoderPreferences::default(),
+        ffmpeg_path: None,
+        ffprobe_path: None,
+        playback_cache: None,
+        cancel: None,
+        stream_error: None,
+    })?;
+    let channels = opened.source.channels();
+    let sample_rate = opened.source.sample_rate();
+    let eq = BiquadEqBank::new(
+        f64::from(sample_rate.get()),
+        usize::from(channels.get()),
+        bands,
+    )
+    .map_err(|err| err.to_string())?;
     Ok(NativeDspSource::new(
-        pipeline,
+        opened.source,
         eq,
         native_preamp(source),
         limit_peaks,
@@ -167,9 +197,10 @@ fn build_native_source(
 }
 
 /// The device side of a [`manual_engine`]: before every period it runs the inline feeders, then
-/// renders like the audio callback. As an iterator it hands out one rendered frame at a time.
+/// renders like the audio callback. As an iterator it hands out one rendered `f32` sample at a time.
 struct TestDevice {
     rt: RtOutput,
+    rt_sink: Arc<Mutex<Option<RtOutput>>>,
     feeds: InlineFeeds,
     /// `false` starves the voices: nothing refills their rings.
     feeding: bool,
@@ -178,9 +209,10 @@ struct TestDevice {
 }
 
 impl TestDevice {
-    fn new(rt: RtOutput, feeds: InlineFeeds) -> Self {
+    fn new(rt: RtOutput, rt_sink: Arc<Mutex<Option<RtOutput>>>, feeds: InlineFeeds) -> Self {
         Self {
             rt,
+            rt_sink,
             feeds,
             feeding: true,
             frame: Vec::new(),
@@ -190,10 +222,24 @@ impl TestDevice {
 
     /// One device period of `out.len()` samples.
     fn render(&mut self, out: &mut [f32]) {
+        if let Some(fresh_rt) = lock_mutex(&self.rt_sink).take() {
+            self.rt = fresh_rt;
+        }
         if self.feeding {
             self.feeds.pump();
         }
         self.rt.render(out);
+    }
+
+    /// One raw `u32` device period of `out.len()` words.
+    fn render_raw_u32(&mut self, out: &mut [u32]) {
+        if let Some(fresh_rt) = lock_mutex(&self.rt_sink).take() {
+            self.rt = fresh_rt;
+        }
+        if self.feeding {
+            self.feeds.pump();
+        }
+        self.rt.render_raw_u32_with_delay(out, Duration::ZERO);
     }
 
     /// Renders `samples` samples, a frame at a time, and returns them.
@@ -225,23 +271,31 @@ impl Iterator for TestDevice {
 /// An engine with no output thread and no device: tests drive it, and pull its output through
 /// the returned [`TestDevice`].
 fn manual_engine(player: &AudioPlayer) -> (OutputEngine, TestDevice) {
-    let (rings, rt) = rt_output(Some(&player.shared.tap_hub));
+    let (rings, rt) = rt_output(
+        Some(&player.shared.tap_hub),
+        Arc::clone(&player.shared.dither_mode),
+        2,
+        48_000,
+    );
     let feeds = InlineFeeds::default();
+    let rt_sink = Arc::new(Mutex::new(None));
     let mut engine = OutputEngine::new(Arc::clone(&player.shared), true);
     engine.feed_mode = FeedMode::Inline(feeds.clone());
+    engine.test_rt_sink = Some(Arc::clone(&rt_sink));
     engine.backend = Some(Backend::new(
         OutputPort::new(rings),
         StreamHandle::Null,
         None,
         None,
+        None,
     ));
-    (engine, TestDevice::new(rt, feeds))
+    (engine, TestDevice::new(rt, rt_sink, feeds))
 }
 
-fn stereo_48k() -> (rodio::ChannelCount, rodio::SampleRate) {
+fn stereo_48k() -> (NonZeroU16, NonZeroU32) {
     (
-        rodio::ChannelCount::new(2).unwrap(),
-        rodio::SampleRate::new(48_000).unwrap(),
+        NonZeroU16::new(2).unwrap(),
+        NonZeroU32::new(48_000).unwrap(),
     )
 }
 
@@ -254,12 +308,6 @@ const SIM_PERIOD: Duration = Duration::from_millis(10);
 const SIM_PERIOD_SAMPLES: usize = 480 * 2;
 
 /// Discrete-event simulation of the output thread and an audio device on a manual clock.
-///
-/// The engine, its commands, ticks, scheduling decisions and sample pipeline are the production
-/// ones; only time is virtual and the feeders run inline. The loop wakes exactly where
-/// `recv_next_cmd` would stop waiting (`OutputWait::wake_at`), a command is handled the instant
-/// it is sent (as a blocked `recv` returns it), and while the engine keeps the stream running the
-/// device pulls one 10 ms period every 10 ms and counts it as a stream callback.
 struct SimulatedOutput {
     player: AudioPlayer,
     engine: OutputEngine,
@@ -268,6 +316,10 @@ struct SimulatedOutput {
     loop_wake_at: Option<Instant>,
     callback_at: Option<Instant>,
     period: Vec<f32>,
+    /// Optional sample recording across `advance()` calls for gapless zero-silence verification.
+    recorded: Option<Vec<f32>>,
+    /// Optional raw `u32` word recording across `advance()` calls for DoP/NativeDSD verification.
+    raw_recorded: Option<Vec<u32>>,
     /// `player.state()` after every wake: what a polling observer can see between wakes.
     polled: Vec<PlayerStateSnapshot>,
 }
@@ -286,10 +338,20 @@ impl SimulatedOutput {
             loop_wake_at: None,
             callback_at: None,
             period: vec![0.0; SIM_PERIOD_SAMPLES],
+            recorded: None,
+            raw_recorded: None,
             polled: Vec::new(),
         };
         sim.park();
         sim
+    }
+
+    fn enable_recording(&mut self) {
+        self.recorded = Some(Vec::new());
+    }
+
+    fn enable_raw_recording(&mut self) {
+        self.raw_recorded = Some(Vec::new());
     }
 
     fn now(&self) -> Instant {
@@ -313,8 +375,6 @@ impl SimulatedOutput {
     fn park(&mut self) {
         self.engine.maybe_suspend_paused();
         self.loop_wake_at = self.engine.next_wait().wake_at(self.now());
-        // A wake at or before now would make `recv_next_cmd` return at once, forever: the
-        // real thread would busy-spin until wall time moved past the deadline.
         assert!(
             self.loop_wake_at.is_none_or(|at| at > self.now()),
             "the output loop would spin: its next wake {:?} is not after now {:?}",
@@ -348,7 +408,6 @@ impl SimulatedOutput {
     fn load(&mut self, source: AudioTrackSource, autoplay: bool) -> bool {
         self.send(|reply| Cmd::Load {
             source: Box::new(source),
-            allow_fallback: false,
             autoplay,
             start_seconds: 0.0,
             reply,
@@ -367,6 +426,19 @@ impl SimulatedOutput {
         self.send(|reply| Cmd::Stop { reply });
     }
 
+    fn disconnect_device(&mut self) {
+        self.wake(Some(Cmd::DeviceDisconnected));
+    }
+
+    fn set_available_devices(&mut self, devices: Option<Vec<String>>) {
+        self.engine.simulated_available_devices = devices;
+    }
+
+    fn set_output_device(&mut self, device_id: Option<String>) {
+        *lock_mutex(&self.player.shared.output_device_id) = device_id.clone();
+        self.send(|reply| Cmd::SwitchOutputDevice { device_id, reply });
+    }
+
     /// Lets `span` of virtual time pass with no commands, running every device callback and
     /// every loop wake that falls inside it in time order (a callback first on a tie).
     fn advance(&mut self, span: Duration) {
@@ -379,9 +451,34 @@ impl SimulatedOutput {
         {
             self.clock.set(at);
             if self.callback_at == Some(at) {
-                let mut period = std::mem::take(&mut self.period);
-                self.device.render(&mut period);
-                self.period = period;
+                let (ch, sr) = self
+                    .engine
+                    .backend
+                    .as_ref()
+                    .and_then(|b| b.device_format)
+                    .map_or((2usize, 48_000u32), |(c, r)| {
+                        (usize::from(c.get()), r.get())
+                    });
+                let period_samples =
+                    ((u64::from(sr) * SIM_PERIOD.as_millis() as u64 / 1000) as usize).max(1) * ch;
+                let is_raw = self.engine.is_active_voice_raw();
+                if is_raw {
+                    let mut raw_period = vec![0_u32; period_samples];
+                    self.device.render_raw_u32(&mut raw_period);
+                    if let Some(rec) = &mut self.raw_recorded {
+                        rec.extend_from_slice(&raw_period);
+                    }
+                } else {
+                    if self.period.len() != period_samples {
+                        self.period.resize(period_samples, 0.0);
+                    }
+                    let mut period = std::mem::take(&mut self.period);
+                    self.device.render(&mut period);
+                    if let Some(rec) = &mut self.recorded {
+                        rec.extend_from_slice(&period);
+                    }
+                    self.period = period;
+                }
                 self.engine
                     .shared
                     .stream_callbacks
@@ -413,7 +510,7 @@ fn replay_gain_calls_the_injected_taglib_with_an_interactive_deadline() {
         ..AudioPlayerConfig::default()
     });
     player.set_replay_gain(ReplayGainSettings {
-        mode: crate::ReplayGainMode::Track,
+        mode: rv_dsp::ReplayGainMode::Track,
         ..ReplayGainSettings::default()
     });
     let source = source_for(Path::new("no-gain.wav"), 1, 1.0);

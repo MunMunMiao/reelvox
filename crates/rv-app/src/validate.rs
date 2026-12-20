@@ -1,24 +1,28 @@
-//! Parameter checks that match the Zod request schemas in `shared/contracts/rpc.ts`.
+//! Parameter and response checks for every RPC contract in `rv_core::RPC_METHODS`.
 
 use rv_core::RpcErrorPayload;
 use rv_core::{
-    AddPathsParams, AgentStreamStartParams, BatchEditRequest, BatchRule, ConfirmQuitParams,
-    ConversationIdParams, ConversationsListParams, CoverEdit, CreateConversationInput,
-    CreateMcpServerInput, CreateProviderInput, CreateWorklistParams, DuplicateWorklistParams,
-    FrontendLogEntry, IdParams, InstallSkillParams, LibraryPage, LibraryQuery, ListValuesParams,
+    AddPathsParams, AgentStreamStartParams, BatchEditRequest, BatchRule, BindWatchedFolderParams,
+    ConfirmQuitParams, ConversationIdParams, ConversationsListParams, CoverEdit,
+    CreateColumnPresetParams, CreateConversationInput, CreateMcpServerInput, CreateProviderInput,
+    CreateWorklistParams, DeleteProviderModelParams, DuplicateWorklistParams,
+    FetchRemoteSkillInput, FrontendLogEntry, IdParams, LibraryPage, LibraryQuery, ListValuesParams,
     LocateTrackParams, McpToolsParams, MessagesListParams, MoveTracksParams, NameParams,
-    OpenImageViewerInput, OpenToolWindowInput, PathParams, QuitAckParams, RenameConversationParams,
-    RenameWorklistParams, ReorderTracksParams, ReorderWorklistsParams, SelectionCoverKind,
-    SelectionSharedField, SelectionSummary, SetApiKeyParams, SetCoverInput, SetMcpSecretParams,
-    SetSkillEnabledParams, SettingsPatch, SettingsResetParams, SyncWorkspaceParams, TrackDetail,
+    OpenImageViewerInput, OpenToolWindowInput, QuitAckParams, RenameConversationParams,
+    RenameWorklistParams, ReorderTracksParams, ReorderWorklistsParams, ResolveToolApprovalParams,
+    SaveUserSkillInput, SelectionCoverKind, SelectionSharedField, SelectionSummary,
+    SetApiKeyParams, SetCoverInput, SetMcpSecretParams, SetSkillEnabledParams,
+    SetWorklistColumnsParams, SettingsPatch, SettingsResetParams, SyncWorkspaceParams, TrackDetail,
     TrackIdParams, TrackIdsParams, TrackRow, TrackWorklistsParams, TranscodeStartParams,
-    UndoBatchParams, UpdateMcpServerInput, UpdateProviderInput, UpdateTagsInput, WindowBounds,
+    UndoBatchParams, UpdateColumnPresetParams, UpdateMcpServerInput, UpdateProviderInput,
+    UpdateRemoteSkillSyncInput, UpdateTagsInput, UpsertProviderModelInput, WindowBounds,
     WindowIdParams, WorklistIdOnlyParams, WorklistIdParams, WorklistTracksParams, WorkspaceState,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
 use crate::error::{invalid_argument, map_domain_error_to_rpc};
+use crate::ui_ops::ProxyTestInput;
 
 pub(crate) const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
 
@@ -354,6 +358,10 @@ macro_rules! flat_validators {
         if let Some(v) = &$p.$field { window_bounds($name, v)?; }
         flat_validators!(@checks $p; $($rest)*);
     };
+    (@checks $p:ident; opt_mastering $field:ident; $($rest:tt)*) => {
+        if let Some(v) = &$p.$field { validate_transcode_mastering(v)?; }
+        flat_validators!(@checks $p; $($rest)*);
+    };
 }
 
 flat_validators! {
@@ -362,10 +370,15 @@ flat_validators! {
     track_ids(TrackIdsParams) { ids ids: "ids", 0, Some(500); }
     track_id(TrackIdParams) { pos id: "id"; }
     track_worklists(TrackWorklistsParams) { pos track_id: "trackId"; }
-    path_params(PathParams) { non_empty path: "path"; }
-    create_worklist(CreateWorklistParams) nonnull ["insertAt"] {
+    create_worklist(CreateWorklistParams) nonnull ["insertAt", "watchedRootPath", "columnPresetId"] {
         non_empty name: "name";
         opt_nonneg insert_at: "insertAt";
+        opt_non_empty watched_root_path: "watchedRootPath";
+        opt_pos column_preset_id: "columnPresetId";
+    }
+    bind_watched_folder(BindWatchedFolderParams) {
+        pos worklist_id: "worklistId";
+        non_empty watched_root_path: "watchedRootPath";
     }
     rename_worklist(RenameWorklistParams) { pos worklist_id: "worklistId"; non_empty name: "name"; }
     reorder_worklists(ReorderWorklistsParams) { ids ordered_ids: "orderedIds", 1, None; }
@@ -381,10 +394,11 @@ flat_validators! {
         ids ordered_track_ids: "orderedTrackIds", 0, None;
     }
     batch_id(UndoBatchParams) { pos batch_id: "batchId"; }
-    transcode(TranscodeStartParams) nonnull ["destDir"] {
+    transcode(TranscodeStartParams) nested ["destDir", "mastering"] {
         pos worklist_id: "worklistId";
         ids track_ids: "trackIds", 1, None;
         opt_non_empty dest_dir: "destDir";
+        opt_mastering mastering;
     }
     quit_ack(QuitAckParams) { non_empty request_id: "requestId"; }
     confirm_quit(ConfirmQuitParams) { non_empty request_id: "requestId"; }
@@ -397,7 +411,6 @@ flat_validators! {
     id_params(IdParams) { pos id: "id"; }
     set_api_key(SetApiKeyParams) { pos id: "id"; non_empty api_key: "apiKey"; }
     name_params(NameParams) { non_empty name: "name"; }
-    install_skill(InstallSkillParams) nonnull ["overwrite"] { non_empty source_path: "sourcePath"; }
     set_skill_enabled(SetSkillEnabledParams) { non_empty name: "name"; }
     conversations(ConversationsListParams) nonnull ["worklistId"] { opt_pos worklist_id: "worklistId"; }
     rename_conversation(RenameConversationParams) {
@@ -405,7 +418,7 @@ flat_validators! {
         non_empty title: "title";
     }
     conversation_id(ConversationIdParams) { pos conversation_id: "conversationId"; }
-    set_mcp_secret(SetMcpSecretParams) nonnull ["token", "headers", "clientSecret"] { pos id: "id"; }
+    set_mcp_secret(SetMcpSecretParams) nonnull ["token", "headers", "clientSecret", "proxyPassword"] { pos id: "id"; }
     mcp_tools(McpToolsParams) nonnull ["id"] { opt_pos id: "id"; }
     set_cover(SetCoverInput) nested ["source"] {
         non_empty summary: "summary";
@@ -418,20 +431,90 @@ flat_validators! {
         non_empty title: "title";
         opt_bounds bounds: "bounds";
     }
-    create_provider(CreateProviderInput) nested ["baseUrl", "visibleModels", "options", "enabled", "isDefault", "apiKey"] {
+    create_provider(CreateProviderInput) nested ["kind", "apiUrl", "baseUrl", "options", "enabled", "apiKey"] {
         non_empty name: "name";
-        non_empty default_model: "defaultModel";
     }
-    update_provider(UpdateProviderInput) nested ["name", "baseUrl", "defaultModel", "visibleModels", "options", "enabled"] {
+    update_provider(UpdateProviderInput) nested ["name", "apiUrl", "baseUrl", "options", "enabled"] {
         pos id: "id";
         opt_non_empty name: "name";
-        opt_non_empty default_model: "defaultModel";
     }
-    update_mcp(UpdateMcpServerInput) nested ["name", "url", "enabled", "toolPolicy", "authKind", "allowInsecureHttp"] {
+    upsert_provider_model(UpsertProviderModelInput) nested ["originalModelId", "displayName", "supportedReasoningEfforts", "enabled"] {
+        pos provider_id: "providerId";
+        non_empty id: "id";
+        opt_non_empty original_model_id: "originalModelId";
+        opt_non_empty display_name: "displayName";
+    }
+    delete_provider_model(DeleteProviderModelParams) {
+        pos provider_id: "providerId";
+        non_empty model_id: "modelId";
+    }
+    save_user_skill(SaveUserSkillInput) nested ["originalName", "displayName", "allowedTools", "enabled"] {
+        non_empty name: "name";
+        non_empty description: "description";
+        non_empty markdown_body: "markdownBody";
+        opt_non_empty original_name: "originalName";
+        opt_non_empty display_name: "displayName";
+    }
+    fetch_remote_skill(FetchRemoteSkillInput) nested ["refreshSchedule"] {
+        non_empty url: "url";
+    }
+    update_remote_skill_sync(UpdateRemoteSkillSyncInput) {
+        non_empty name: "name";
+    }
+    resolve_tool_approval(ResolveToolApprovalParams) nested ["decision"] {
+        non_empty call_id: "callId";
+    }
+    proxy_test(ProxyTestInput) nested ["proxy", "targetUrl", "passwordOverride"] {
+        opt_non_empty target_url: "targetUrl";
+    }
+    update_mcp(UpdateMcpServerInput) nested ["name", "url", "enabled", "toolPolicy", "authKind", "proxyOverride", "allowInsecureHttp"] {
         pos id: "id";
         opt_non_empty name: "name";
         opt_non_empty url: "url";
     }
+}
+
+pub(crate) fn create_column_preset(
+    params: &Value,
+) -> Result<CreateColumnPresetParams, RpcErrorPayload> {
+    require_object(params)?;
+    let parsed: CreateColumnPresetParams = parse(params)?;
+    non_empty("name", &parsed.name)?;
+    if parsed.columns.is_empty() {
+        return Err(invalid_argument("columns: must contain at least 1 column"));
+    }
+    Ok(parsed)
+}
+
+pub(crate) fn update_column_preset(
+    params: &Value,
+) -> Result<UpdateColumnPresetParams, RpcErrorPayload> {
+    require_object(params)?;
+    nonnullable_fields(params, &["name", "columns", "isDefault"])?;
+    let parsed: UpdateColumnPresetParams = parse(params)?;
+    positive("id", parsed.id)?;
+    if let Some(name) = &parsed.name {
+        non_empty("name", name)?;
+    }
+    if let Some(columns) = &parsed.columns
+        && columns.is_empty()
+    {
+        return Err(invalid_argument("columns: must contain at least 1 column"));
+    }
+    Ok(parsed)
+}
+
+pub(crate) fn set_worklist_columns(
+    params: &Value,
+) -> Result<SetWorklistColumnsParams, RpcErrorPayload> {
+    require_object(params)?;
+    let parsed: SetWorklistColumnsParams = parse(params)?;
+    positive("worklistId", parsed.worklist_id)?;
+    optional_positive("presetId", parsed.preset_id)?;
+    if parsed.preset_id.is_none() && parsed.columns.is_empty() {
+        return Err(invalid_argument("columns: must contain at least 1 column"));
+    }
+    Ok(parsed)
 }
 
 pub(crate) fn add_paths(params: &Value) -> Result<AddPathsParams, RpcErrorPayload> {
@@ -530,20 +613,62 @@ pub(crate) fn playable_track(params: &Value) -> Result<i64, RpcErrorPayload> {
     Ok(parsed.track_id)
 }
 
+pub(crate) fn validate_transcode_mastering(
+    mastering: &rv_core::TranscodeMasteringOptions,
+) -> Result<(), RpcErrorPayload> {
+    if let Some(rate) = mastering.target_sample_rate_hz
+        && !matches!(rate, 44_100 | 48_000 | 88_200 | 96_000 | 176_400 | 192_000)
+    {
+        return Err(invalid_argument(
+            "mastering.targetSampleRateHz: must be one of 44100, 48000, 88200, 96000, 176400, 192000",
+        ));
+    }
+    if !matches!(mastering.dsd_pcm_gain_db, 0 | 6) {
+        return Err(invalid_argument("mastering.dsdPcmGainDb: must be 0 or 6"));
+    }
+    Ok(())
+}
+
 pub(crate) fn settings_patch(params: &Value) -> Result<SettingsPatch, RpcErrorPayload> {
     require_object(params)?;
-    if let Some(playback) = params.get("playback").and_then(Value::as_object)
-        && !playback.contains_key("cacheLimitBytes")
+    if let Some(playback_val) = params.get("playback")
+        && playback_val.is_object()
     {
-        return Err(invalid_argument("playback.cacheLimitBytes: required field"));
+        nonnullable_fields(playback_val, &["seamless", "dsp"])?;
+    }
+    if let Some(playback) = params.get("playback").and_then(Value::as_object) {
+        if !playback.contains_key("cacheLimitBytes") {
+            return Err(invalid_argument("playback.cacheLimitBytes: required field"));
+        }
+        if let Some(delay) = playback.get("dacRateSwitchDelayMs").and_then(Value::as_i64)
+            && !(0..=i64::from(rv_core::MAX_DAC_RATE_SWITCH_DELAY_MS)).contains(&delay)
+        {
+            return Err(invalid_argument(
+                "playback.dacRateSwitchDelayMs: must be an integer from 0 to 500",
+            ));
+        }
     }
     let mut parsed: SettingsPatch = parse(params)?;
-    if let Some(limit) = parsed
-        .playback
-        .flatten()
-        .and_then(|value| value.cache_limit_bytes)
-    {
-        nonnegative("playback.cacheLimitBytes", limit)?;
+    if let Some(Some(playback)) = &parsed.playback {
+        if let Some(device_id) = playback.output_device_id.as_deref()
+            && device_id.trim().is_empty()
+        {
+            return Err(invalid_argument(
+                "playback.outputDeviceId: must be non-empty",
+            ));
+        }
+        if let Some(limit) = playback.cache_limit_bytes {
+            nonnegative("playback.cacheLimitBytes", limit)?;
+        }
+        if let Some(cover_limit) = playback.cover_cache_limit_bytes {
+            nonnegative("playback.coverCacheLimitBytes", cover_limit)?;
+        }
+        if playback.dac_rate_switch_delay_ms > rv_core::MAX_DAC_RATE_SWITCH_DELAY_MS {
+            return Err(invalid_argument(
+                "playback.dacRateSwitchDelayMs: must be an integer from 0 to 500",
+            ));
+        }
+        crate::dsp_ops::validate_dsp_workspace(&playback.dsp)?;
     }
     if let Some(Some(workspace)) = &mut parsed.workspace {
         check_workspace_wire(&params["workspace"], workspace)?;
@@ -712,9 +837,15 @@ fn check_response_value(
         )))
     };
     if (parent == "playback" && field == "volume")
-        || (method == "providers.testConnection" && field == "latencyMs")
+        || (parent == "seamless" && field == "durationSecs")
+        || (matches!(method, "providers.testConnection" | "proxy.testConnection")
+            && field == "latencyMs")
     {
-        let max = if field == "volume" { 1.0 } else { f64::MAX };
+        let max = match field {
+            "volume" => 1.0,
+            "durationSecs" => 60.0,
+            _ => f64::MAX,
+        };
         return if value
             .as_f64()
             .is_some_and(|number| (0.0..=max).contains(&number))
@@ -738,15 +869,27 @@ fn check_response_value(
                 {
                     continue;
                 }
+                if (field, key.as_str()) == ("playback", "dsp")
+                    && matches!(method, "settings.get" | "settings.set" | "settings.reset")
+                {
+                    continue;
+                }
+                if (field, key.as_str()) == ("playback", "seamless")
+                    && matches!(method, "settings.get" | "settings.set" | "settings.reset")
+                {
+                    continue;
+                }
+                if key == "transcodePresets"
+                    && matches!(method, "settings.get" | "settings.set" | "settings.reset")
+                {
+                    continue;
+                }
                 if matches!(
                     (method, key.as_str()),
                     ("agent.messagesList", "message")
                         | ("mcp.tools", "inputSchema")
                         | (
-                            "providers.list"
-                                | "providers.create"
-                                | "providers.update"
-                                | "providers.setDefault",
+                            "providers.list" | "providers.create" | "providers.update",
                             "options"
                         )
                 ) {
@@ -767,9 +910,11 @@ fn check_response_value(
                 ("byContainer", _) => (0, safe),
                 ("fixedCanvasSize", "width") => (360, safe),
                 ("fixedCanvasSize", "height") => (220, safe),
+                ("columns", "width") => (24, 2400),
                 (
                     _,
                     "id"
+                    | "presetId"
                     | "batchId"
                     | "trackId"
                     | "keepTrackId"
@@ -804,15 +949,47 @@ fn check_response_value(
                 }
                 (
                     _,
-                    "durationMs" | "sizeBytes" | "total" | "all" | "needsAttention"
-                    | "recentlyAdded" | "missing" | "count" | "totalTracks" | "totalDurationMs"
-                    | "totalSize" | "trackCount" | "albumCount" | "position" | "totalFiles"
-                    | "added" | "updated" | "skipped" | "failed" | "markedMissing" | "moved"
-                    | "unchanged" | "completed" | "bytes" | "files" | "limitBytes"
-                    | "cacheLimitBytes" | "fileCount" | "totalBytes" | "logFileCount"
-                    | "modelCount" | "messageCount" | "messagesBefore" | "messagesAfter"
-                    | "tokensBefore" | "tokensAfter" | "activeStreams" | "toolCount"
-                    | "removedCount",
+                    "durationMs"
+                    | "sizeBytes"
+                    | "total"
+                    | "all"
+                    | "needsAttention"
+                    | "recentlyAdded"
+                    | "missing"
+                    | "count"
+                    | "totalTracks"
+                    | "totalDurationMs"
+                    | "totalSize"
+                    | "trackCount"
+                    | "albumCount"
+                    | "position"
+                    | "totalFiles"
+                    | "added"
+                    | "updated"
+                    | "skipped"
+                    | "failed"
+                    | "markedMissing"
+                    | "moved"
+                    | "unchanged"
+                    | "completed"
+                    | "bytes"
+                    | "files"
+                    | "limitBytes"
+                    | "cacheLimitBytes"
+                    | "coverCacheLimitBytes"
+                    | "fileCount"
+                    | "totalBytes"
+                    | "logFileCount"
+                    | "modelCount"
+                    | "messageCount"
+                    | "messagesBefore"
+                    | "messagesAfter"
+                    | "tokensBefore"
+                    | "tokensAfter"
+                    | "activeStreams"
+                    | "toolCount"
+                    | "removedCount"
+                    | "deviceCount",
                 ) => (0, safe),
                 _ => (-safe, safe),
             };
@@ -1112,12 +1289,16 @@ pub(crate) fn create_mcp(params: &Value) -> Result<CreateMcpServerInput, RpcErro
             "toolPolicy",
             "authKind",
             "clientId",
+            "proxyOverride",
             "allowInsecureHttp",
             "secret",
         ],
     )?;
     if let Some(secret) = params.get("secret") {
-        nonnullable_fields(secret, &["token", "headers", "clientSecret"])?;
+        nonnullable_fields(
+            secret,
+            &["token", "headers", "clientSecret", "proxyPassword"],
+        )?;
     }
     let parsed: CreateMcpServerInput = parse(params)?;
     non_empty("name", &parsed.name)?;

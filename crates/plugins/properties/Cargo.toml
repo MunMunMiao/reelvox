@@ -12,7 +12,6 @@ test-support = []
 
 [dependencies]
 base64.workspace = true
-futures.workspace = true
 gpui-kit.workspace = true
 rv-app.workspace = true
 rv-core.workspace = true
@@ -20,6 +19,7 @@ rv-i18n.workspace = true
 rv-media.workspace = true
 rv-plugin-api.workspace = true
 rv-ui-kit.workspace = true
+rv-components.workspace = true
 rfd.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -30,6 +30,7 @@ uuid.workspace = true
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
 image.workspace = true
+rv-ui-kit = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 
 [lints]

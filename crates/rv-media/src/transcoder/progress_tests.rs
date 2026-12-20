@@ -37,6 +37,7 @@ fn batch_fixture() -> (tempfile::TempDir, LibraryDatabase, TranscodeTracksReques
         dest_dir: Some(dir.path().join("out")),
         preset_id: TranscodePresetId::Wav,
         cancel: Some(Arc::new(AtomicBool::new(false))),
+        ..Default::default()
     };
     (dir, db, request)
 }

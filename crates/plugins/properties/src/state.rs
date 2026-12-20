@@ -6,40 +6,54 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
-#[cfg_attr(
-    not(feature = "test-support"),
-    expect(unreachable_pub, reason = "Used by shell test fixtures")
-)]
 pub const PROPERTIES_PLUGIN: &str = "properties";
 
-#[cfg_attr(
-    not(feature = "test-support"),
-    expect(unreachable_pub, reason = "Used by shell test fixtures")
-)]
+/// Unified 3-tab selector for the foobar2000-style Properties inspector (`元数据 | 文件详情 | 封面`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PropertiesSubTab {
+    #[default]
+    Metadata,
+    FileDetails,
+    Cover,
+}
+
+impl PropertiesSubTab {
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Metadata => 0,
+            Self::FileDetails => 1,
+            Self::Cover => 2,
+        }
+    }
+
+    pub const fn from_index(index: usize) -> Self {
+        match index {
+            1 => Self::FileDetails,
+            2 => Self::Cover,
+            _ => Self::Metadata,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PropertiesTabState {
     pub track_ids: Vec<i64>,
     pub worklist_id: Option<i64>,
     pub mode: PropertiesMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub_tab: Option<PropertiesSubTab>,
     pub single_sub_tab: SingleSubTab,
     pub batch_sub_tab: BatchSubTab,
     #[serde(deserialize_with = "decode_draft")]
     pub draft: Option<PersistedTrackDraft>,
 }
 
-#[cfg_attr(
-    not(feature = "test-support"),
-    expect(
-        unreachable_pub,
-        reason = "Part of the tab state exposed to shell test fixtures"
-    )
-)]
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersistedTrackDraft {
     track_id: i64,
-    // Resolving one version leaves the other writers' drafts available in the same tab.
     #[serde(flatten)]
     primary: TrackDraftVersion,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -89,7 +103,6 @@ impl PersistedTrackDraft {
     }
 
     pub(crate) fn has_edits(&self) -> bool {
-        // Edits held in the pane, such as artwork, can leave canonical fields empty.
         self.versions()
             .any(|draft| draft.edit.is_some() || !draft.fields.is_empty())
     }
@@ -98,14 +111,9 @@ impl PersistedTrackDraft {
 fn decode_draft<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<PersistedTrackDraft>, D::Error> {
-    // An unbound draft can be dropped while retaining the rest of the tab.
     Ok(serde_json::from_value(Value::deserialize(deserializer)?).ok())
 }
 
-#[cfg_attr(
-    not(feature = "test-support"),
-    expect(unreachable_pub, reason = "Used by shell test fixtures")
-)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum PropertiesMode {
@@ -114,10 +122,6 @@ pub enum PropertiesMode {
     Edit,
 }
 
-#[cfg_attr(
-    not(feature = "test-support"),
-    expect(unreachable_pub, reason = "Used by shell test fixtures")
-)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SingleSubTab {
@@ -127,10 +131,6 @@ pub enum SingleSubTab {
     File,
 }
 
-#[cfg_attr(
-    not(feature = "test-support"),
-    expect(unreachable_pub, reason = "Used by shell test fixtures")
-)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum BatchSubTab {
@@ -141,10 +141,6 @@ pub enum BatchSubTab {
 }
 
 impl PropertiesTabState {
-    #[cfg_attr(
-        not(feature = "test-support"),
-        expect(unreachable_pub, reason = "Used by shell test fixtures")
-    )]
     pub fn from_record(record: &TabRecord) -> Option<Self> {
         if record.plugin != PROPERTIES_PLUGIN {
             return None;
@@ -156,6 +152,35 @@ impl PropertiesTabState {
             return Some(Self::default());
         }
         Some(state)
+    }
+
+    pub fn effective_sub_tab(&self) -> PropertiesSubTab {
+        if let Some(sub) = self.sub_tab {
+            return sub;
+        }
+        if self.single_track_id().is_some() {
+            match self.single_sub_tab {
+                SingleSubTab::File => PropertiesSubTab::FileDetails,
+                SingleSubTab::Common | SingleSubTab::AllTags => PropertiesSubTab::Metadata,
+            }
+        } else {
+            match self.batch_sub_tab {
+                BatchSubTab::Cover => PropertiesSubTab::Cover,
+                BatchSubTab::Common | BatchSubTab::Rules => PropertiesSubTab::Metadata,
+            }
+        }
+    }
+
+    pub fn set_effective_sub_tab(&mut self, sub: PropertiesSubTab) {
+        self.sub_tab = Some(sub);
+        self.single_sub_tab = match sub {
+            PropertiesSubTab::Metadata | PropertiesSubTab::Cover => SingleSubTab::Common,
+            PropertiesSubTab::FileDetails => SingleSubTab::File,
+        };
+        self.batch_sub_tab = match sub {
+            PropertiesSubTab::Cover => BatchSubTab::Cover,
+            PropertiesSubTab::Metadata | PropertiesSubTab::FileDetails => BatchSubTab::Common,
+        };
     }
 
     pub(crate) fn single_track_id(&self) -> Option<i64> {
@@ -196,7 +221,6 @@ impl PropertiesTabState {
             versions.remove(index);
         }
         versions.extend(replacement);
-        // Every writer publishes the same order, with drafts of unknown origin last.
         versions.sort_by_key(|draft| (draft.writer().is_none(), draft.writer()));
         let mut versions = versions.into_iter();
         self.draft = versions.next().map(|primary| PersistedTrackDraft {

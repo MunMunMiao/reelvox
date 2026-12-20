@@ -15,19 +15,24 @@ const CRATE_TIERS: &[(&str, i8)] = &[
     ("rv-i18n", 1),
     ("rv-db", 1),
     ("rv-secrets", 1),
+    ("rv-codec", 1),
+    ("rv-dsp", 1),
     ("rv-media", 2),
     ("rv-audio", 2),
     ("rv-ai", 2),
     ("rv-app", 3),
     ("rv-ui-kit", 4),
-    ("rv-plugin-api", 5),
-    ("rv-ui", 7),
+    ("rv-components", 5),
+    ("rv-plugin-api", 6),
+    ("rv-ui", 8),
 ];
 const REQUIRED_NON_UI_CRATES: &[&str] = &[
     "rv-core",
     "rv-i18n",
     "rv-db",
     "rv-secrets",
+    "rv-codec",
+    "rv-dsp",
     "rv-taglib",
     "rv-media",
     "rv-audio",
@@ -35,6 +40,7 @@ const REQUIRED_NON_UI_CRATES: &[&str] = &[
     "rv-app",
 ];
 const DOMAIN_ENGINE_CRATES: &[&str] = &["rv-media", "rv-audio", "rv-ai"];
+const UI_PRIMITIVE_CRATES: &[&str] = &["rv-ui-kit", "rv-components"];
 const TOOLING_CRATES: &[&str] = &["xtask"];
 
 fn tier(name: &str) -> Option<i8> {
@@ -42,7 +48,7 @@ fn tier(name: &str) -> Option<i8> {
         .iter()
         .find(|(crate_name, _)| *crate_name == name)
         .map(|(_, tier)| *tier)
-        .or_else(|| name.starts_with("rv-plugin-").then_some(6))
+        .or_else(|| name.starts_with("rv-plugin-").then_some(7))
 }
 
 fn validate_metadata(meta: &Value) -> Vec<(PathBuf, String)> {
@@ -60,7 +66,7 @@ fn validate_metadata(meta: &Value) -> Vec<(PathBuf, String)> {
     let missing: BTreeSet<_> = REQUIRED_NON_UI_CRATES
         .iter()
         .copied()
-        .chain(["rv-ui"])
+        .chain(["rv-ui-kit", "rv-components", "rv-plugin-api", "rv-ui"])
         .filter(|name| !packages.contains_key(name))
         .collect();
     if !missing.is_empty() {
@@ -87,7 +93,22 @@ fn validate_metadata(meta: &Value) -> Vec<(PathBuf, String)> {
         for dep in package["dependencies"].as_array().into_iter().flatten() {
             let dep_name = dep["name"].as_str().unwrap_or("");
             let kind = dep["kind"].as_str().unwrap_or("normal");
-            if dep_name.starts_with("gpui") && !matches!(src_tier, Some(4..=7)) {
+            if dep_name == "gpui-component" {
+                errors.push((manifest.clone(), format!(
+                    "{name} ({kind} dep) depends on forbidden `gpui-component`; Reelvox UI v2 builds strictly on `GPUI + gpui-base + rv-ui-kit`"
+                )));
+            }
+            if dep_name == "gpui-kit"
+                && (dep["uses_default_features"].as_bool() == Some(true)
+                    || dep["features"]
+                        .as_array()
+                        .is_some_and(|feats| feats.iter().any(|f| f.as_str() == Some("component"))))
+            {
+                errors.push((manifest.clone(), format!(
+                    "{name} ({kind} dep) enables `gpui-kit` default/component features; `gpui-component` is permanently banned in Reelvox UI v2 (`default-features = false` without `\"component\"`)"
+                )));
+            }
+            if dep_name.starts_with("gpui") && !matches!(src_tier, Some(4..=8)) {
                 errors.push((manifest.clone(), format!(
                     "{name} ({kind} dep) depends on `{dep_name}`; only UI-layer crates may depend on `gpui*`"
                 )));
@@ -115,6 +136,15 @@ fn validate_metadata(meta: &Value) -> Vec<(PathBuf, String)> {
                 errors.push((
                     manifest.clone(),
                     format!("`{name}` ({kind} dep) must not cross-depend on `rv-app`"),
+                ));
+                continue;
+            }
+            if UI_PRIMITIVE_CRATES.contains(&name) && dep_name == "rv-app" {
+                errors.push((
+                    manifest.clone(),
+                    format!(
+                        "`{name}` ({kind} dep) is a UI primitive crate and must not depend on `rv-app`"
+                    ),
                 ));
                 continue;
             }
@@ -242,6 +272,8 @@ mod tests {
             {"name": "rv-i18n", "dependencies": [{"name": "rv-core", "kind": null}]},
             {"name": "rv-db", "dependencies": [{"name": "rv-core", "kind": null}]},
             {"name": "rv-secrets", "dependencies": [{"name": "rv-core", "kind": null}]},
+            {"name": "rv-codec", "dependencies": [{"name": "rv-core", "kind": null}]},
+            {"name": "rv-dsp", "dependencies": [{"name": "rv-core", "kind": null}]},
             {"name": "rv-media", "dependencies": [{"name": "rv-core", "kind": null}, {"name": "rv-db", "kind": null}]},
             {"name": "rv-audio", "dependencies": [{"name": "rv-core", "kind": null}]},
             {"name": "rv-ai", "dependencies": [{"name": "rv-core", "kind": null}]},
@@ -249,11 +281,14 @@ mod tests {
             {"name": "rv-ui-kit", "dependencies": [
                 {"name": "rv-core", "kind": null}, {"name": "rv-i18n", "kind": null}, {"name": "gpui-kit", "kind": null}
             ]},
+            {"name": "rv-components", "dependencies": [
+                {"name": "rv-core", "kind": null}, {"name": "rv-ui-kit", "kind": null}, {"name": "gpui-kit", "kind": null}
+            ]},
             {"name": "rv-plugin-api", "dependencies": [
-                {"name": "rv-ui-kit", "kind": null}, {"name": "gpui-kit", "kind": null}
+                {"name": "rv-ui-kit", "kind": null}, {"name": "rv-components", "kind": null}, {"name": "gpui-kit", "kind": null}
             ]},
             {"name": "rv-ui", "dependencies": [
-                {"name": "rv-app", "kind": null}, {"name": "rv-ui-kit", "kind": null}, {"name": "gpui-kit", "kind": null}
+                {"name": "rv-app", "kind": null}, {"name": "rv-ui-kit", "kind": null}, {"name": "rv-components", "kind": null}, {"name": "gpui-kit", "kind": null}
             ]}
         ]})
     }
@@ -282,17 +317,71 @@ mod tests {
         let errors = validate_metadata(&meta);
         assert!(errors.is_empty(), "{errors:?}");
 
+        add_dep(&mut meta, "rv-ui-kit", "gpui-component", Value::Null);
+        let errors = validate_metadata(&meta);
+        assert!(
+            errors
+                .iter()
+                .any(|(_, error)| error.contains("forbidden `gpui-component`")),
+            "{errors:?}"
+        );
+
+        let mut meta = valid_meta();
         add_dep(&mut meta, "rv-ui-kit", "rv-ui", Value::Null);
         let errors = validate_metadata(&meta);
         assert!(
             errors.iter().any(|(_, error)| error
-                .contains("layering violation: `rv-ui-kit` (tier 4) depends on `rv-ui` (tier 7")),
+                .contains("layering violation: `rv-ui-kit` (tier 4) depends on `rv-ui` (tier 8")),
+            "{errors:?}"
+        );
+
+        let mut meta = valid_meta();
+        add_dep(&mut meta, "rv-ui-kit", "rv-components", Value::Null);
+        let errors = validate_metadata(&meta);
+        assert!(
+            errors.iter().any(|(_, error)| error.contains(
+                "layering violation: `rv-ui-kit` (tier 4) depends on `rv-components` (tier 5"
+            )),
+            "{errors:?}"
+        );
+
+        let mut meta = valid_meta();
+        add_dep(&mut meta, "rv-ui-kit", "rv-app", Value::Null);
+        let errors = validate_metadata(&meta);
+        assert!(
+            errors
+                .iter()
+                .any(|(_, error)| error.contains("must not depend on `rv-app`")),
             "{errors:?}"
         );
     }
 
     #[test]
-    fn plugin_api_sits_between_kit_and_rv_ui() {
+    fn components_sits_between_kit_and_plugin_api() {
+        assert_eq!(tier("rv-components"), Some(5));
+        for (dep, needle) in [
+            (
+                "rv-plugin-api",
+                "layering violation: `rv-components` (tier 5) depends on `rv-plugin-api` (tier 6",
+            ),
+            (
+                "rv-ui",
+                "layering violation: `rv-components` (tier 5) depends on `rv-ui` (tier 8",
+            ),
+            ("rv-app", "must not depend on `rv-app`"),
+        ] {
+            let mut meta = valid_meta();
+            add_dep(&mut meta, "rv-components", dep, Value::Null);
+            let errors = validate_metadata(&meta);
+            assert!(
+                errors.iter().any(|(_, error)| error.contains(needle)),
+                "dep={dep}: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn plugin_api_sits_between_components_and_rv_ui() {
         let mut meta = valid_meta();
         let errors = validate_metadata(&meta);
         assert!(errors.is_empty(), "{errors:?}");
@@ -301,23 +390,29 @@ mod tests {
         let errors = validate_metadata(&meta);
         assert!(
             errors.iter().any(|(_, error)| error.contains(
-                "layering violation: `rv-plugin-api` (tier 5) depends on `rv-ui` (tier 7, kind=normal)"
+                "layering violation: `rv-plugin-api` (tier 6) depends on `rv-ui` (tier 8, kind=normal)"
             )),
             "{errors:?}"
         );
     }
 
     #[test]
-    fn plugin_crates_are_tier_six_and_isolated() {
+    fn plugin_crates_are_tier_seven_and_isolated() {
         let mut meta = valid_meta();
         meta["packages"].as_array_mut().unwrap().extend([
             json!({"name": "rv-plugin-foo", "dependencies": []}),
             json!({"name": "rv-plugin-bar", "dependencies": []}),
         ]);
-        for dependency in ["rv-plugin-api", "rv-ui-kit", "rv-media", "gpui-kit"] {
+        for dependency in [
+            "rv-plugin-api",
+            "rv-components",
+            "rv-ui-kit",
+            "rv-media",
+            "gpui-kit",
+        ] {
             add_dep(&mut meta, "rv-plugin-foo", dependency, Value::Null);
         }
-        assert_eq!(tier("rv-plugin-foo"), Some(6));
+        assert_eq!(tier("rv-plugin-foo"), Some(7));
         let errors = validate_metadata(&meta);
         assert!(errors.is_empty(), "{errors:?}");
 
@@ -392,6 +487,8 @@ mod tests {
             ("rv-media", "rv-audio"),
             ("rv-audio", "rv-ai"),
             ("rv-ai", "rv-media"),
+            ("rv-codec", "rv-dsp"),
+            ("rv-dsp", "rv-db"),
             ("rv-taglib", "rv-core"),
         ] {
             let mut meta = valid_meta();

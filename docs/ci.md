@@ -2,7 +2,7 @@
 
 本文件说明 `.github/workflows/` 下的三个纯 Rust GPUI 桌面工作区 GitHub Actions 工作流（`ci.yml`、`ffmpeg.yml`、`bundle.yml`）、仓库级反漂移门禁 `scripts/guardrails.sh`、可选签名密钥，以及在本地 macOS 上复现 CI 检查的完整命令。
 
-> **架构基线说明**：当前工作区已完全迁移为纯 Rust（edition 2024）+ `gpui-kit` 0.13.0 桌面应用（`reelvox` 二进制位于 `crates/rv-ui`）。仓库中不再存在 `src-tauri`、Node/npm、Vite、Paraglide 或 `rv-api`；多语言目录由 `crates/rv-i18n/build.rs` 在编译期直接合并 `messages/parts/<area>.<locale>.json` 到 `$OUT_DIR`。工程规范详见根目录 [AGENTS.md](../AGENTS.md)。
+> **架构基线说明**：当前工作区已完全迁移为纯 Rust（edition 2024）+ `gpui-kit` 1.0.0 桌面应用（`reelvox` 二进制位于 `crates/rv-ui`）。仓库中不再存在 `src-tauri`、Node/npm、Vite、Paraglide 或 `rv-api`；多语言目录由 `crates/rv-i18n/build.rs` 在编译期直接合并 `messages/parts/<area>.<locale>.json` 到 `$OUT_DIR`。工程规范详见根目录 [AGENTS.md](../AGENTS.md)。
 
 这些工作流均只使用 GitHub Actions，权限最小化为只读仓库（`permissions: contents: read`），不自动创建 GitHub Release，也不自动对外发布安装包。
 

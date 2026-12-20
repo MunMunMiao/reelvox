@@ -280,10 +280,19 @@ impl WorkbenchState {
         worklists: Vec<WorklistSummary>,
         cx: &mut Context<Self>,
     ) {
+        let was_watched = self
+            .active_worklist()
+            .is_some_and(WorklistSummary::is_watched_folder);
         let _previous = std::mem::replace(&mut self.worklists, worklists);
         self.queue_worklist_check = false;
         self.sync_worklist_query();
         self.sync_plugin_worklists(cx);
+        let now_watched = self
+            .active_worklist()
+            .is_some_and(WorklistSummary::is_watched_folder);
+        if was_watched != now_watched {
+            self.reapply_appearance(cx);
+        }
     }
 
     fn sync_worklist_query(&mut self) {

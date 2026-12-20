@@ -127,9 +127,13 @@ impl SpectrogramView {
         let compare = self.slots.len() >= 2;
         let diff = compare && matches!(config.compare_layout, CompareLayout::Diff);
         let light_plot = config.is_light_plot(theme.is_dark, diff);
+        let mut overlay = theme.spectrogram_overlay(light_plot);
+        if !light_plot {
+            overlay.bg = theme.brand_tile_bg;
+        }
         FrameData {
             tracks: self.render_tracks(cx),
-            overlay: theme.spectrogram_overlay(light_plot),
+            overlay,
             config,
             viewport: self.viewport,
             wipe_pos: self.wipe_pos,

@@ -520,3 +520,77 @@ async fn ffprobe_reads_legacy_reference_audio_formats() {
         assert_eq!(info.bit_depth, bit_depth, "{name}");
     }
 }
+
+#[tokio::test]
+async fn pure_rust_rf64_and_w64_probe_succeeds_without_ffprobe() {
+    use rv_codec::{AudioStreamEncoder, SampleBuffer, open_w64_encoder};
+    use rv_core::{AudioSampleFormat, AudioStreamSpec};
+
+    let scratch = Scratch::new();
+    let missing_ffprobe = scratch.path("nonexistent-ffprobe-binary");
+
+    // 1. Sony Wave64 (.w64) written via pure-Rust encoder, probed with absent ffprobe.
+    let w64_path = scratch.path("pure.w64");
+    let mut w64_enc: Box<dyn AudioStreamEncoder> = open_w64_encoder(
+        &w64_path,
+        AudioStreamSpec {
+            sample_rate: 96_000,
+            channels: 2,
+            bits_per_sample: Some(24),
+            sample_format: AudioSampleFormat::S24,
+        },
+    )
+    .unwrap();
+    w64_enc
+        .write_block(&SampleBuffer::S24(vec![0_i32; 48_000 * 2]))
+        .unwrap();
+    w64_enc.finalize().unwrap();
+
+    let w64_info = probe_audio_file(&w64_path, Some(&missing_ffprobe))
+        .await
+        .expect("pure-Rust W64 probe must succeed without ffprobe");
+    assert_eq!(w64_info.container, "w64");
+    assert_eq!(w64_info.codec, "pcm_s24le");
+    assert_eq!(w64_info.sample_rate, Some(96_000));
+    assert_eq!(w64_info.channels, Some(2));
+    assert_eq!(w64_info.bit_depth, Some(24));
+    assert_eq!(w64_info.duration_ms, 500);
+
+    // 2. EBU RF64 (.rf64) header probed with absent ffprobe.
+    let rf64_path = scratch.path("pure.rf64");
+    let frames = 44_100_u64;
+    let data_bytes = frames * 4;
+    let riff_bytes = 36 + 36 + data_bytes;
+    let mut rf64 = Vec::with_capacity(usize::try_from(riff_bytes + 8).unwrap());
+    rf64.extend_from_slice(b"RF64");
+    rf64.extend_from_slice(&0xFFFF_FFFF_u32.to_le_bytes());
+    rf64.extend_from_slice(b"WAVE");
+    rf64.extend_from_slice(b"ds64");
+    rf64.extend_from_slice(&28_u32.to_le_bytes());
+    rf64.extend_from_slice(&riff_bytes.to_le_bytes());
+    rf64.extend_from_slice(&data_bytes.to_le_bytes());
+    rf64.extend_from_slice(&frames.to_le_bytes());
+    rf64.extend_from_slice(&0_u32.to_le_bytes());
+    rf64.extend_from_slice(b"fmt ");
+    rf64.extend_from_slice(&16_u32.to_le_bytes());
+    rf64.extend_from_slice(&1_u16.to_le_bytes());
+    rf64.extend_from_slice(&2_u16.to_le_bytes());
+    rf64.extend_from_slice(&44_100_u32.to_le_bytes());
+    rf64.extend_from_slice(&(44_100_u32 * 4).to_le_bytes());
+    rf64.extend_from_slice(&4_u16.to_le_bytes());
+    rf64.extend_from_slice(&16_u16.to_le_bytes());
+    rf64.extend_from_slice(b"data");
+    rf64.extend_from_slice(&0xFFFF_FFFF_u32.to_le_bytes());
+    rf64.resize(rf64.len() + usize::try_from(data_bytes).unwrap(), 0);
+    fs::write(&rf64_path, rf64).unwrap();
+
+    let rf64_info = probe_audio_file(&rf64_path, Some(&missing_ffprobe))
+        .await
+        .expect("pure-Rust RF64 probe must succeed without ffprobe");
+    assert_eq!(rf64_info.container, "rf64");
+    assert_eq!(rf64_info.codec, "pcm_s16le");
+    assert_eq!(rf64_info.sample_rate, Some(44_100));
+    assert_eq!(rf64_info.channels, Some(2));
+    assert_eq!(rf64_info.bit_depth, Some(16));
+    assert_eq!(rf64_info.duration_ms, 1_000);
+}

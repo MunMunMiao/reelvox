@@ -51,8 +51,10 @@ fn transport_and_spectrogram_are_narrow_without_engine_handles() {
     let test = open_app();
     let app = &test.app;
     let transport = app.transport();
-    let _: fn(&PlayerTransport, rv_audio::AudioTrackSource, bool, f64) -> bool =
+    let _: fn(&PlayerTransport, rv_audio::AudioTrackSource, f64) -> bool =
         PlayerTransport::load_and_play_at;
+    let _: fn(&PlayerTransport, rv_audio::AudioTrackSource) -> bool =
+        PlayerTransport::load_and_play;
     let _: fn(&PlayerTransport, f64, u64) -> bool = PlayerTransport::seek_and_play_if_generation;
     // Nothing is loaded, so the generation-guarded seek is rejected rather than panicking.
     assert!(!transport.seek_and_play_if_generation(1.0, transport.playback_generation()));
@@ -81,8 +83,9 @@ async fn narrow_methods_read_transcript_checkpoint_provider_and_cover_cache() {
         .dispatch(
             "providers.create",
             json!({
-                "kind": "openai-compatible", "name": "Narrow", "baseUrl": "http://127.0.0.1:9",
-                "defaultModel": "gpt-4o-mini"
+                "kind": "openai",
+                "name": "Narrow",
+                "apiUrl": "http://127.0.0.1:9"
             }),
         )
         .await
@@ -91,16 +94,15 @@ async fn narrow_methods_read_transcript_checkpoint_provider_and_cover_cache() {
     let conversation = app
         .dispatch(
             "agent.conversationCreate",
-            json!({ "providerId": provider_id }),
+            json!({ "providerId": provider_id, "model": "gpt-4o-mini" }),
         )
         .await
         .unwrap();
     let conversation_id = conversation["id"].as_i64().unwrap();
 
-    assert_eq!(
-        app.providers_get(provider_id).await.unwrap().default_model,
-        "gpt-4o-mini"
-    );
+    let loaded_provider = app.providers_get(provider_id).await.unwrap();
+    assert_eq!(loaded_provider.name, "Narrow");
+    assert_eq!(loaded_provider.kind, rv_core::ProviderKind::Openai);
     assert_eq!(
         app.providers_get_blocking(provider_id + 1_000)
             .unwrap_err()

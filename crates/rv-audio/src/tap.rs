@@ -38,11 +38,14 @@ const PLL_SNAP_THRESHOLD_SECS: f64 = 0.015;
 /// Fractional drift correction applied per hardware callback within [`PLL_SNAP_THRESHOLD_SECS`].
 const PLL_CORRECTION_GAIN: f64 = 0.10;
 
-/// Which side of the volume/mute gain a snapshot reads.
+/// Which stage of the audio pipeline a snapshot reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum TapPoint {
-    /// ReplayGain + EQ + peak limiting, before the main volume/mute.
+    /// Decoded/feeder audio immediately before callback DSP stages (when `BitPerfectRaw` or DSP
+    /// is bypassed, `PreDsp == PreFader`).
+    PreDsp,
+    /// ReplayGain + DSP + PEQ + peak limiting, before the main volume/mute.
     #[default]
     PreFader,
     /// The samples as sent to the device, after the volume/mute gain.
@@ -98,9 +101,12 @@ impl AudioTapSnapshot {
     }
 }
 
-/// One fixed-size block of Pre-fader samples plus the gain and audible playback timestamp.
+/// One fixed-size block of Pre-DSP and Pre-fader samples plus the gain and audible playback
+/// timestamp.
 #[derive(Clone, Copy)]
 struct TapBlock {
+    pre_dsp_samples: [f32; TAP_BLOCK_SAMPLES],
+    has_pre_dsp: bool,
     samples: [f32; TAP_BLOCK_SAMPLES],
     /// Valid interleaved `f32` count; always a whole number of frames.
     len: u16,
@@ -123,6 +129,7 @@ const PACE_MIN_STEP_FRAMES: u64 = 64;
 
 #[derive(Debug, Default)]
 struct TapHistory {
+    pre_dsp: VecDeque<f32>,
     pre: VecDeque<f32>,
     post: VecDeque<f32>,
     channels: usize,
@@ -144,8 +151,13 @@ struct TapHistory {
 
 impl TapHistory {
     /// Appends one block, flushing everything first when the format or generation changed.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "hot-path tap ingestion passes slice views and stream metadata without wrapper structs"
+    )]
     fn push_block(
         &mut self,
+        pre_dsp_samples: Option<&[f32]>,
         samples: &[f32],
         gain: f32,
         (channels, sample_rate): (usize, u32),
@@ -162,6 +174,7 @@ impl TapHistory {
             || self.voice_id != voice_id
             || self.generation != generation
         {
+            self.pre_dsp.clear();
             self.pre.clear();
             self.post.clear();
             self.channels = channels;
@@ -178,12 +191,17 @@ impl TapHistory {
         }
         let batch_start = self.total_frames;
         let gain = if gain.is_finite() { gain } else { 0.0 };
+        let pre_dsp = pre_dsp_samples
+            .filter(|pre| pre.len() >= usable)
+            .unwrap_or(samples);
+        self.pre_dsp.extend(&pre_dsp[..usable]);
         self.pre.extend(&samples[..usable]);
         self.post
             .extend(samples[..usable].iter().map(|s| *s * gain));
         let cap = TAP_HISTORY_MAX_FRAMES * channels;
         if self.pre.len() > cap {
             let excess = self.pre.len() - cap;
+            self.pre_dsp.drain(..excess);
             self.pre.drain(..excess);
             self.post.drain(..excess);
         }
@@ -418,6 +436,7 @@ impl AudioTapHub {
             while consumer.pop().is_ok() {}
         }
         let history = &mut state.history;
+        history.pre_dsp.clear();
         history.pre.clear();
         history.post.clear();
         history.reset_pacing();
@@ -460,7 +479,9 @@ impl AudioTapHub {
                     continue;
                 }
                 let len = usize::from(block.len).min(TAP_BLOCK_SAMPLES);
+                let pre_dsp = block.has_pre_dsp.then_some(&block.pre_dsp_samples[..len]);
                 drained_frames = drained_frames.saturating_add(history.push_block(
+                    pre_dsp,
                     &block.samples[..len],
                     block.gain,
                     (usize::from(block.channels), block.sample_rate),
@@ -491,6 +512,7 @@ impl AudioTapHub {
             return;
         }
         let source = match point {
+            TapPoint::PreDsp => &history.pre_dsp,
             TapPoint::PreFader => &history.pre,
             TapPoint::PostFader => &history.post,
         };
@@ -603,6 +625,35 @@ impl TapWriter {
         voice_generation: u64,
         first_frame_play_at: Option<Instant>,
     ) {
+        self.push_samples_with_pre_dsp_timed(
+            None,
+            samples,
+            channels,
+            sample_rate,
+            gain,
+            voice_id,
+            voice_generation,
+            first_frame_play_at,
+        );
+    }
+
+    /// Packs whole frames (both optional `pre_dsp_samples` and `samples` [Post-DSP / Pre-Fader])
+    /// into blocks tagged with their predicted hardware playback instant. Zero heap allocations.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "zero-allocation RT tap writer avoids temporary heap wrappers"
+    )]
+    pub(crate) fn push_samples_with_pre_dsp_timed(
+        &mut self,
+        pre_dsp_samples: Option<&[f32]>,
+        samples: &[f32],
+        channels: usize,
+        sample_rate: u32,
+        gain: f32,
+        voice_id: u64,
+        voice_generation: u64,
+        first_frame_play_at: Option<Instant>,
+    ) {
         if TapStreamState::from_stamp(self.render_stamp) == TapStreamState::Closed
             || self.active_consumers.load(Ordering::Relaxed) == 0
             || channels == 0
@@ -614,10 +665,13 @@ impl TapWriter {
         if usable == 0 {
             return;
         }
+        let pre_dsp_slice = pre_dsp_samples.filter(|pre| pre.len() >= usable);
         let generation = (self.stream_seq << 32) ^ voice_generation;
         let per_block = (TAP_BLOCK_SAMPLES / channels) * channels;
         let rate = u64::from(sample_rate.max(1));
         let mut block = TapBlock {
+            pre_dsp_samples: [0.0; TAP_BLOCK_SAMPLES],
+            has_pre_dsp: pre_dsp_slice.is_some(),
             samples: [0.0; TAP_BLOCK_SAMPLES],
             len: 0,
             channels: channels as u16,
@@ -633,6 +687,9 @@ impl TapWriter {
         while offset < usable {
             let len = per_block.min(usable - offset);
             block.len = len as u16;
+            if let Some(pre) = pre_dsp_slice {
+                block.pre_dsp_samples[..len].copy_from_slice(&pre[offset..offset + len]);
+            }
             block.samples[..len].copy_from_slice(&samples[offset..offset + len]);
             block.play_at = first_frame_play_at.map(|base| {
                 let offset_frames = (offset / channels) as u64;
@@ -699,6 +756,7 @@ impl AudioTap {
         let mut state = lock(&self.hub.state);
         state.set_stream_state(stream_state);
         state.history.push_block(
+            None,
             samples,
             gain,
             (channels, sample_rate),
@@ -948,6 +1006,7 @@ mod tests {
             ramp.push(v);
         }
         let pushed = history.push_block(
+            None,
             &ramp,
             1.0,
             (2, rate),
@@ -989,5 +1048,37 @@ mod tests {
             TAP_HISTORY_MAX_FRAMES - frames_96k >= 16_384,
             "96 kHz delay clamp must preserve >= 16384 frames behind playhead, got delay {clamp_96k:?}"
         );
+    }
+
+    #[test]
+    fn pre_dsp_tap_tracks_separate_stream_and_defaults_to_pre_fader_when_absent() {
+        let (tap, _lease, mut writer) = subscribed();
+        writer.set_stream_state(TapStreamState::Active);
+        let mut out = AudioTapSnapshot::default();
+
+        // When pre_dsp is provided, PreDsp and PreFader diverge cleanly.
+        writer.push_samples_with_pre_dsp_timed(
+            Some(&[0.25, -0.25]),
+            &[0.5, -0.5],
+            2,
+            48_000,
+            0.5,
+            9,
+            1,
+            None,
+        );
+        tap.read_snapshot(TapPoint::PreDsp, 8, &mut out);
+        assert_eq!(out.samples, vec![0.25, -0.25]);
+        tap.read_snapshot(TapPoint::PreFader, 8, &mut out);
+        assert_eq!(out.samples, vec![0.5, -0.5]);
+        tap.read_snapshot(TapPoint::PostFader, 8, &mut out);
+        assert_eq!(out.samples, vec![0.25, -0.25]);
+
+        // When pre_dsp is absent (e.g. BitPerfectRaw), PreDsp == PreFader.
+        writer.push_samples(&[0.75, -0.75], 2, 48_000, 0.5, 9, 2);
+        tap.read_snapshot(TapPoint::PreDsp, 8, &mut out);
+        assert_eq!(out.samples, vec![0.75, -0.75]);
+        tap.read_snapshot(TapPoint::PreFader, 8, &mut out);
+        assert_eq!(out.samples, vec![0.75, -0.75]);
     }
 }

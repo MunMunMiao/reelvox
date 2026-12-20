@@ -16,6 +16,7 @@ rv-app.workspace = true
 rv-core.workspace = true
 rv-plugin-api.workspace = true
 rv-ui-kit.workspace = true
+rv-components.workspace = true
 rfd.workspace = true
 serde.workspace = true
 tracing.workspace = true

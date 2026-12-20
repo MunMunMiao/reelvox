@@ -116,7 +116,7 @@ pub fn boot_first_run_state(
     configure(&mut config);
     let app = Arc::new(AppService::open(config).expect("app service"));
     cx.update(|cx| {
-        gpui_kit::init(cx);
+        rv_components::init(cx);
         cx.set_reduce_motion(true);
         crate::init_devtools(cx);
         let state = cx.new(|cx| WorkbenchState::new_with_library_loading(app, runtime, true, cx));
@@ -156,7 +156,7 @@ pub fn boot_state(
         .expect("seed default test workspace");
     }
     cx.update(|cx| {
-        gpui_kit::init(cx);
+        rv_components::init(cx);
         cx.set_reduce_motion(true);
         crate::init_devtools(cx);
         let state = cx.new(|cx| WorkbenchState::new_with_library_loading(app, runtime, true, cx));
@@ -493,6 +493,8 @@ pub fn create_worklist(cx: &mut TestAppContext, state: &Entity<WorkbenchState>, 
             .create_worklist(&CreateWorklistParams {
                 name: name.to_owned(),
                 insert_at: None,
+                watched_root_path: None,
+                column_preset_id: None,
             })
             .expect("worklist");
         state.update(cx, |state, cx| state.reload_library(cx));

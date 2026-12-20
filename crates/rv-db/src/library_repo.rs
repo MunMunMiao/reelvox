@@ -28,7 +28,8 @@ use rv_core::{
     LibraryPage, LibraryQuery, LibraryRootRow, ListField, MetricOp, MissingField, Overview,
     PasteTracksParams, PasteTracksResult, ReorderWorklistParams, SearchColumn, SelectionSummary,
     SortDir, SortField, SortSpec, TrackDetail, TrackRow, ValueCount, ViewCounts,
-    WorklistMembershipCount, WorklistOrderResult, WorklistSummary, is_ecmascript_whitespace,
+    WorklistMembershipCount, WorklistMode, WorklistOrderResult, WorklistSummary,
+    is_ecmascript_whitespace,
 };
 use std::borrow::Cow;
 use std::cmp::Reverse;
@@ -315,7 +316,7 @@ impl LibraryRepository {
                 .iter()
                 .filter_map(|item| report.track_ids_by_key.get(&item.track_key).copied())
                 .collect();
-            add_tracks_to_worklist_on_conn(tx, t, worklist_id, &ids)?;
+            append_tracks_to_worklist_unchecked_on_conn(tx, t, worklist_id, &ids)?;
             Ok(report)
         })
     }
@@ -412,6 +413,54 @@ impl LibraryRepository {
         })
     }
 
+    /// Returns `true` if any stored track belongs to an external or embedded CUE sheet.
+    pub fn has_cue_tracks(&self) -> DbResult<bool> {
+        let telemetry = self.handle.telemetry();
+        self.handle.with_read(|conn| {
+            let mut stmt = conn.prepare_cached(
+                r#"SELECT EXISTS(SELECT 1 FROM "tracks" WHERE "cue_path" IS NOT NULL)"#,
+            )?;
+            let exists = stmt.query_row((), |row| row.get::<_, i64>(0))? != 0;
+            telemetry.record_db_query(usize::from(exists));
+            Ok(exists)
+        })
+    }
+
+    /// Deletes every track matching any of `keys` (`"track_key"`) in chunked transactions.
+    pub fn remove_tracks_by_keys(&self, keys: &[String]) -> DbResult<usize> {
+        if keys.is_empty() {
+            return Ok(0);
+        }
+        self.tx_op(MetricOp::DbRemoveTracks, |tx, t| {
+            remove_tracks_by_keys_on_conn(tx, t, keys)
+        })
+    }
+
+    /// Deletes every embedded-CUE subtrack whose `"path"` and `"cue_path"` both equal `path`.
+    pub fn remove_embedded_cue_tracks_for_path(&self, path: &str) -> DbResult<usize> {
+        self.tx_op(MetricOp::DbRemoveTracks, |tx, t| {
+            let mut stmt =
+                tx.prepare_cached(r#"DELETE FROM "tracks" WHERE "path" = ?1 AND "cue_path" = ?1"#)?;
+            let deleted = stmt.execute([path])?;
+            t.record_db_write(deleted);
+            Ok(deleted)
+        })
+    }
+
+    /// Lists all embedded-CUE `"track_key"` values whose `"path"` and `"cue_path"` equal `path`.
+    pub fn list_embedded_cue_track_keys(&self, path: &str) -> DbResult<Vec<String>> {
+        let telemetry = self.handle.telemetry();
+        self.handle.with_read(|conn| {
+            query_vec_cached(
+                conn,
+                telemetry,
+                r#"SELECT "track_key" FROM "tracks" WHERE "path" = ?1 AND "cue_path" = ?1"#,
+                [path],
+                |row| row.get(0),
+            )
+        })
+    }
+
     /// View counts for the library or one worklist. Computed with [`Self::overview`] in one
     /// grouped pass and cached until the data changes (see `library_stats`), so text, sort and
     /// filter changes do not recompute them.
@@ -470,6 +519,9 @@ impl LibraryRepository {
         pub fn list_worklists(&self) -> DbResult<Vec<WorklistSummary>> = read_op(DbListWorklists, list_worklists_on_conn);
         pub fn list_track_worklist_ids(&self, track_id: i64) -> DbResult<Vec<i64>> = read_op(DbListTrackWorklistIds, list_track_worklist_ids_on_conn);
         pub fn create_worklist(&self, name: &str, insert_at: Option<i64>) -> DbResult<WorklistSummary> = tx_op(DbCreateWorklist, create_worklist_on_conn);
+        pub fn create_watched_worklist(&self, name: &str, root_path: &str, insert_at: Option<i64>) -> DbResult<WorklistSummary> = tx_op(DbCreateWorklist, create_watched_worklist_on_conn);
+        pub fn bind_worklist_watched_folder(&self, worklist_id: i64, root_path: &str) -> DbResult<WorklistSummary> = tx_op(DbRenameWorklist, bind_worklist_watched_folder_on_conn);
+        pub fn sync_watched_folder_membership(&self, worklist_id: i64) -> DbResult<WorklistSummary> = tx_op(DbAddTracksToWorklist, sync_watched_folder_membership_on_conn);
         pub fn rename_worklist(&self, worklist_id: i64, name: &str) -> DbResult<WorklistSummary> = write_op(DbRenameWorklist, rename_worklist_on_conn);
         pub fn reorder_worklists(&self, ordered_ids: &[i64]) -> DbResult<()> = tx_op(DbReorderWorklists, reorder_worklists_on_conn);
         pub fn duplicate_worklist(&self, source_id: i64, new_name: &str) -> DbResult<WorklistSummary> = tx_op(DbDuplicateWorklist, duplicate_worklist_on_conn);
@@ -1771,6 +1823,28 @@ fn remove_tracks_on_conn(
     Ok(total)
 }
 
+fn remove_tracks_by_keys_on_conn(
+    conn: &Connection,
+    telemetry: &InvocationMetricsRegistry,
+    keys: &[String],
+) -> DbResult<usize> {
+    if keys.is_empty() {
+        return Ok(0);
+    }
+    let mut total = 0;
+    for chunk in keys.chunks(400) {
+        let sql = format!(
+            r#"DELETE FROM "tracks" WHERE "track_key" IN ({})"#,
+            placeholders(chunk.len())
+        );
+        let mut stmt = conn.prepare_cached(&sql)?;
+        let deleted = stmt.execute(rusqlite::params_from_iter(chunk.iter()))?;
+        telemetry.record_db_write(deleted);
+        total += deleted;
+    }
+    Ok(total)
+}
+
 pub(crate) fn prefer_tracks_driving_worklist(
     conn: &Connection,
     telemetry: &InvocationMetricsRegistry,
@@ -2183,21 +2257,31 @@ fn artist_sort_key(text: &str) -> impl Ord + use<> {
 }
 
 fn read_worklist(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorklistSummary> {
+    let kind_raw: String = row.get(4)?;
+    let watched_root_path: Option<String> = row.get(5)?;
+    let kind = if kind_raw == "watched-folder" || watched_root_path.is_some() {
+        WorklistMode::WatchedFolder
+    } else {
+        WorklistMode::Custom
+    };
     Ok(WorklistSummary {
         id: row.get(0)?,
         name: row.get(1)?,
         position: row.get(2)?,
         is_default: flag(row.get(3)?),
-        created_at: row.get(4)?,
-        updated_at: row.get(5)?,
-        track_count: row.get(6)?,
+        kind,
+        watched_root_path,
+        created_at: row.get(6)?,
+        updated_at: row.get(7)?,
+        track_count: row.get(8)?,
     })
 }
 
 macro_rules! worklist_select_sql {
     ($tail:literal) => {
         concat!(
-            r#"SELECT "w"."id", "w"."name", "w"."position", "w"."is_default", "w"."created_at", "w"."updated_at",
+            r#"SELECT "w"."id", "w"."name", "w"."position", "w"."is_default",
+                      "w"."kind", "w"."watched_root_path", "w"."created_at", "w"."updated_at",
                       (SELECT COUNT(*) FROM "worklist_tracks" "wt" WHERE "wt"."worklist_id" = "w"."id") AS "track_count"
                FROM "worklists" "w" "#,
             $tail
@@ -2371,12 +2455,116 @@ fn duplicate_worklist_on_conn(
     get_worklist_or_throw(conn, telemetry, created.id)
 }
 
+fn reject_watched_manual_edit(worklist: &WorklistSummary) -> DbResult<()> {
+    if worklist.is_watched_folder() {
+        Err(DatabaseError::constraint(
+            "Watched-folder playlists mirror disk directories automatically and do not accept manual track changes",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+fn create_watched_worklist_on_conn(
+    conn: &Connection,
+    telemetry: &InvocationMetricsRegistry,
+    name: &str,
+    root_path: &str,
+    insert_at: Option<i64>,
+) -> DbResult<WorklistSummary> {
+    let trimmed_root = root_path.trim_matches(is_ecmascript_whitespace);
+    if trimmed_root.is_empty() {
+        return Err(DatabaseError::invalid_input(
+            "Watched folder path must not be empty",
+        ));
+    }
+    let created = create_worklist_on_conn(conn, telemetry, name, insert_at)?;
+    bind_worklist_watched_folder_on_conn(conn, telemetry, created.id, trimmed_root)
+}
+
+fn bind_worklist_watched_folder_on_conn(
+    conn: &Connection,
+    telemetry: &InvocationMetricsRegistry,
+    worklist_id: i64,
+    root_path: &str,
+) -> DbResult<WorklistSummary> {
+    let trimmed_root = root_path.trim_matches(is_ecmascript_whitespace);
+    if trimmed_root.is_empty() {
+        return Err(DatabaseError::invalid_input(
+            "Watched folder path must not be empty",
+        ));
+    }
+    get_worklist_or_throw(conn, telemetry, worklist_id)?;
+    let now = now_iso();
+    conn.execute(
+        r#"UPDATE "worklists" SET "kind" = 'watched-folder', "watched_root_path" = ?1, "updated_at" = ?2 WHERE "id" = ?3"#,
+        rusqlite::params![trimmed_root, now, worklist_id],
+    )?;
+    telemetry.record_db_write(1);
+    sync_watched_folder_membership_on_conn(conn, telemetry, worklist_id)
+}
+
+fn sync_watched_folder_membership_on_conn(
+    conn: &Connection,
+    telemetry: &InvocationMetricsRegistry,
+    worklist_id: i64,
+) -> DbResult<WorklistSummary> {
+    let summary = get_worklist_or_throw(conn, telemetry, worklist_id)?;
+    let Some(root_path) = summary.watched_root_path.as_deref() else {
+        return Ok(summary);
+    };
+    let patterns = below_root_patterns(root_path, cfg!(windows) || root_path.contains('\\'));
+    let slash_pat = patterns.first().map_or("", String::as_str);
+    let bslash_pat = patterns.get(1).map_or(slash_pat, String::as_str);
+    let now = now_iso();
+    let pruned = conn.execute(
+        r#"DELETE FROM "worklist_tracks"
+           WHERE "worklist_id" = ?1
+             AND "track_id" IN (
+               SELECT "t"."id" FROM "tracks" "t"
+               WHERE "t"."missing" != 0
+                  OR NOT ("t"."path" = ?2 OR "t"."path" LIKE ?3 ESCAPE '\' OR "t"."path" LIKE ?4 ESCAPE '\')
+             )"#,
+        rusqlite::params![worklist_id, root_path, slash_pat, bslash_pat],
+    )?;
+    let max_pos: Option<i64> = conn.query_row(
+        r#"SELECT MAX("position") FROM "worklist_tracks" WHERE "worklist_id" = ?1"#,
+        [worklist_id],
+        |r| r.get(0),
+    )?;
+    let base_pos = max_pos.unwrap_or(-1) + 1;
+    let added = conn.execute(
+        r#"INSERT OR IGNORE INTO "worklist_tracks" ("worklist_id", "track_id", "position", "added_at")
+           SELECT ?1,
+                  "t"."id",
+                  ?2 + ROW_NUMBER() OVER (ORDER BY "t"."path" ASC, "t"."id" ASC) - 1,
+                  ?3
+           FROM "tracks" "t"
+           WHERE "t"."missing" = 0
+             AND ("t"."path" = ?4 OR "t"."path" LIKE ?5 ESCAPE '\' OR "t"."path" LIKE ?6 ESCAPE '\')
+             AND NOT EXISTS (
+               SELECT 1 FROM "worklist_tracks" "wt"
+               WHERE "wt"."worklist_id" = ?1 AND "wt"."track_id" = "t"."id"
+             )"#,
+        rusqlite::params![worklist_id, base_pos, now, root_path, slash_pat, bslash_pat],
+    )?;
+    if pruned > 0 || added > 0 {
+        conn.execute(
+            r#"UPDATE "worklists" SET "updated_at" = ?1 WHERE "id" = ?2"#,
+            rusqlite::params![now, worklist_id],
+        )?;
+    }
+    telemetry.record_db_write(pruned + added);
+    get_worklist_or_throw(conn, telemetry, worklist_id)
+}
+
 fn clear_worklist_on_conn(
     conn: &Connection,
     telemetry: &InvocationMetricsRegistry,
     worklist_id: i64,
 ) -> DbResult<()> {
-    get_worklist_or_throw(conn, telemetry, worklist_id)?;
+    let wl = get_worklist_or_throw(conn, telemetry, worklist_id)?;
+    reject_watched_manual_edit(&wl)?;
     let now = now_iso();
     let mut del_stmt =
         conn.prepare_cached(r#"DELETE FROM "worklist_tracks" WHERE "worklist_id" = ?1"#)?;
@@ -2406,6 +2594,17 @@ fn delete_worklist_on_conn(
 }
 
 fn add_tracks_to_worklist_on_conn(
+    conn: &Connection,
+    telemetry: &InvocationMetricsRegistry,
+    worklist_id: i64,
+    track_ids: &[i64],
+) -> DbResult<usize> {
+    let wl = get_worklist_or_throw(conn, telemetry, worklist_id)?;
+    reject_watched_manual_edit(&wl)?;
+    append_tracks_to_worklist_unchecked_on_conn(conn, telemetry, worklist_id, track_ids)
+}
+
+fn append_tracks_to_worklist_unchecked_on_conn(
     conn: &Connection,
     telemetry: &InvocationMetricsRegistry,
     worklist_id: i64,
@@ -2480,7 +2679,8 @@ fn remove_tracks_from_worklist_on_conn(
     worklist_id: i64,
     track_ids: &[i64],
 ) -> DbResult<usize> {
-    get_worklist_or_throw(conn, telemetry, worklist_id)?;
+    let wl = get_worklist_or_throw(conn, telemetry, worklist_id)?;
+    reject_watched_manual_edit(&wl)?;
     if track_ids.is_empty() {
         return Ok(0);
     }

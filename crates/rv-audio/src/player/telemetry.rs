@@ -3,14 +3,12 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use rv_codec::decoder_telemetry;
 use serde::{Deserialize, Serialize};
 
 use crate::cache::{
     GLOBAL_COVER_CACHE_DEDUPED, GLOBAL_COVER_CACHE_EVICTIONS, GLOBAL_COVER_CACHE_HITS,
     GLOBAL_COVER_CACHE_MISSES,
-};
-use crate::decoder::{
-    GLOBAL_FFMPEG_ACTIVE, GLOBAL_FFMPEG_FRAMES_DECODED, GLOBAL_FFMPEG_REAPED, GLOBAL_FFMPEG_SPAWNED,
 };
 
 pub(super) static GLOBAL_NATIVE_DECODES: AtomicU64 = AtomicU64::new(0);
@@ -55,6 +53,7 @@ pub struct AudioTelemetrySnapshot {
 pub fn global_audio_telemetry() -> AudioTelemetrySnapshot {
     let seek_count = GLOBAL_SEEK_COUNT.load(Ordering::Relaxed);
     let seek_total_us = GLOBAL_SEEK_TOTAL_US.load(Ordering::Relaxed);
+    let dec = decoder_telemetry();
     AudioTelemetrySnapshot {
         native_decodes: GLOBAL_NATIVE_DECODES.load(Ordering::Relaxed),
         ffmpeg_fallback_decodes: GLOBAL_FFMPEG_FALLBACK_DECODES.load(Ordering::Relaxed),
@@ -66,12 +65,12 @@ pub fn global_audio_telemetry() -> AudioTelemetrySnapshot {
         max_seek_latency_us: GLOBAL_SEEK_MAX_US.load(Ordering::Relaxed),
         frames_processed: GLOBAL_NATIVE_FRAMES_PROCESSED
             .load(Ordering::Relaxed)
-            .saturating_add(GLOBAL_FFMPEG_FRAMES_DECODED.load(Ordering::Relaxed)),
+            .saturating_add(dec.ffmpeg_frames_decoded),
         buffer_underruns: GLOBAL_BUFFER_UNDERRUNS.load(Ordering::Relaxed),
         hardware_overruns: GLOBAL_HARDWARE_OVERRUNS.load(Ordering::Relaxed),
-        ffmpeg_processes_spawned: GLOBAL_FFMPEG_SPAWNED.load(Ordering::Relaxed),
-        ffmpeg_processes_reaped: GLOBAL_FFMPEG_REAPED.load(Ordering::Relaxed),
-        ffmpeg_processes_active: GLOBAL_FFMPEG_ACTIVE.load(Ordering::Relaxed),
+        ffmpeg_processes_spawned: dec.ffmpeg_processes_spawned,
+        ffmpeg_processes_reaped: dec.ffmpeg_processes_reaped,
+        ffmpeg_processes_active: dec.ffmpeg_processes_active,
         cover_cache_hits: GLOBAL_COVER_CACHE_HITS.load(Ordering::Relaxed),
         cover_cache_misses: GLOBAL_COVER_CACHE_MISSES.load(Ordering::Relaxed),
         cover_cache_deduped_reads: GLOBAL_COVER_CACHE_DEDUPED.load(Ordering::Relaxed),
@@ -92,9 +91,6 @@ pub(super) struct PlayerTelemetry {
     pub(super) frames_processed: Arc<AtomicU64>,
     pub(super) buffer_underruns: Arc<AtomicU64>,
     pub(super) hardware_overruns: Arc<AtomicU64>,
-    pub(super) stream_workers_spawned: Arc<AtomicU64>,
-    pub(super) stream_workers_reaped: Arc<AtomicU64>,
-    pub(super) stream_workers_active: Arc<AtomicU64>,
 }
 
 impl PlayerTelemetry {
@@ -113,6 +109,7 @@ impl PlayerTelemetry {
     pub(super) fn snapshot(&self) -> AudioTelemetrySnapshot {
         let seek_count = self.seek_count.load(Ordering::Relaxed);
         let seek_total = self.seek_total_us.load(Ordering::Relaxed);
+        let dec = decoder_telemetry();
         AudioTelemetrySnapshot {
             native_decodes: self.native_decodes.load(Ordering::Relaxed),
             ffmpeg_fallback_decodes: self.ffmpeg_fallback_decodes.load(Ordering::Relaxed),
@@ -125,9 +122,9 @@ impl PlayerTelemetry {
             frames_processed: self.frames_processed.load(Ordering::Relaxed),
             buffer_underruns: self.buffer_underruns.load(Ordering::Relaxed),
             hardware_overruns: self.hardware_overruns.load(Ordering::Relaxed),
-            ffmpeg_processes_spawned: self.stream_workers_spawned.load(Ordering::Relaxed),
-            ffmpeg_processes_reaped: self.stream_workers_reaped.load(Ordering::Relaxed),
-            ffmpeg_processes_active: self.stream_workers_active.load(Ordering::Relaxed),
+            ffmpeg_processes_spawned: dec.ffmpeg_processes_spawned,
+            ffmpeg_processes_reaped: dec.ffmpeg_processes_reaped,
+            ffmpeg_processes_active: dec.ffmpeg_processes_active,
             cover_cache_hits: GLOBAL_COVER_CACHE_HITS.load(Ordering::Relaxed),
             cover_cache_misses: GLOBAL_COVER_CACHE_MISSES.load(Ordering::Relaxed),
             cover_cache_deduped_reads: GLOBAL_COVER_CACHE_DEDUPED.load(Ordering::Relaxed),
@@ -147,8 +144,5 @@ impl PlayerTelemetry {
         self.frames_processed.store(0, Ordering::Relaxed);
         self.buffer_underruns.store(0, Ordering::Relaxed);
         self.hardware_overruns.store(0, Ordering::Relaxed);
-        self.stream_workers_spawned.store(0, Ordering::Relaxed);
-        self.stream_workers_reaped.store(0, Ordering::Relaxed);
-        self.stream_workers_active.store(0, Ordering::Relaxed);
     }
 }

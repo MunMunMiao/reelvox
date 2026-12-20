@@ -1,18 +1,19 @@
-//! Streamable HTTP MCP client, server catalog, and agent tools.
+//! Streamable HTTP/HTTPS network MCP client, visual server catalog, 3-state tool policies,
+//! `Auto` authentication discovery, per-server proxy overrides, and aggregate health.
 //!
-//! `rmcp`'s streamable-HTTP feature is not enabled in this workspace, so the
-//! transport is a small `reqwest` client that still satisfies
-//! `Transport<RoleClient>`.
+//! Only network Streamable HTTP/HTTPS MCP servers are supported (`stdio` and raw JSON imports
+//! are rejected by design).
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::StreamExt;
-
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use rig::completion::message::ToolName;
-use rig::tool::DynamicTool;
+use rig::tool::{DynamicTool, ToolExecutionError, ToolOutput};
 use rig_rmcp::rmcp::RoleClient;
 use rig_rmcp::rmcp::ServiceExt;
 use rig_rmcp::rmcp::model::ClientJsonRpcMessage;
@@ -20,26 +21,26 @@ use rig_rmcp::rmcp::service::{RxJsonRpcMessage, TxJsonRpcMessage};
 use rig_rmcp::rmcp::transport::Transport;
 use rig_rmcp::{McpConnection, McpTool};
 use rv_core::{
-    CreateMcpServerInput, McpAuthKind, McpConnectionState, McpServerStatus, McpServerSummary,
-    McpToolInfo, McpTransport, RpcErrorCode, UpdateMcpServerInput,
+    CreateMcpServerInput, McpAggregateHealth, McpAuthKind, McpConnectionState, McpProxySetting,
+    McpSecretInput, McpServerStatus, McpServerSummary, McpToolInfo, McpToolInputField,
+    McpToolPolicy, McpTransport, RpcErrorCode, ToolApprovalDecision, UpdateMcpServerInput,
 };
 use rv_db::{LibraryDatabase, OptionalExtension};
 use rv_secrets::SecretStore;
-use serde_json::json;
-use serde_json::{Map, Value};
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
 use tokio::sync::{Notify, watch};
 use url::Url;
 
 use crate::error::{ServiceError, ServiceResult};
-use crate::mcp_import::{
-    is_valid_mcp_header_name, is_valid_mcp_header_value, parse_mcp_import_json,
-};
 use crate::oauth::{self, McpOAuthProvider};
+use crate::proxy::{MCP_PROXY_SECRET_NAMESPACE, build_mcp_http_client, load_global_proxy_settings};
 use crate::url_policy::{UrlProblem, mcp_url_problem};
 
 const MAX_SCHEMA_DEPTH: usize = 24;
 const MAX_SCHEMA_PROPERTIES: usize = 128;
 const MAX_MCP_TOOL_NAME_CHARS: usize = 64;
+const MAX_MCP_TITLE_CHARS: usize = 128;
 const MAX_MCP_DESCRIPTION_CHARS: usize = 512;
 const MAX_SCHEMA_DESCRIPTION_CHARS: usize = 256;
 const MAX_SSE_BUFFER_BYTES: usize = 4 * 1024 * 1024;
@@ -47,31 +48,117 @@ const MAX_SSE_RETRY_MS: u64 = 10_000;
 const MAX_INBOX_MESSAGES: usize = 1_024;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
-macro_rules! map_mcp_row {
+/// Header names accepted by visual MCP custom headers: ASCII letters, digits, and `-`.
+pub fn is_valid_mcp_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
+/// Header values accepted by visual MCP custom headers: valid HTTP header values with no
+/// CR, LF, or NUL control characters.
+pub fn is_valid_mcp_header_value(value: &str) -> bool {
+    !value.bytes().any(|byte| matches!(byte, b'\r' | b'\n' | 0))
+        && HeaderValue::from_str(value).is_ok()
+}
+
+#[derive(Deserialize)]
+struct StoredPolicyWrapper(
+    #[serde(deserialize_with = "rv_core::deserialize_mcp_tool_policy_map")]
+    BTreeMap<String, McpToolPolicy>,
+);
+
+fn parse_stored_tool_policy(raw: &str) -> BTreeMap<String, McpToolPolicy> {
+    serde_json::from_str::<StoredPolicyWrapper>(raw)
+        .map(|w| w.0)
+        .unwrap_or_default()
+}
+
+fn parse_stored_proxy_override(raw: &str, has_proxy_password: bool) -> McpProxySetting {
+    let mut parsed = serde_json::from_str::<McpProxySetting>(raw).unwrap_or_default();
+    if let McpProxySetting::Custom(cfg) = &mut parsed {
+        cfg.has_password = has_proxy_password;
+    }
+    parsed
+}
+
+const MCP_SELECT_COLS: &str = r#"SELECT "id", "name", "transport", "url", "enabled", "tool_policy",
+    "auth_kind", "proxy_setting_json", "client_id", "allow_insecure_http",
+    "secret_configured", "header_names"
+    FROM "mcp_servers""#;
+
+struct RawMcpRow {
+    id: i64,
+    name: String,
+    transport: String,
+    url: String,
+    enabled: bool,
+    tool_policy_raw: String,
+    auth_kind_raw: String,
+    proxy_setting_raw: String,
+    client_id: Option<String>,
+    allow_insecure_http: bool,
+    secret_configured: bool,
+    header_names_raw: String,
+}
+
+macro_rules! map_raw_mcp_row {
     ($row:expr) => {{
         let row = $row;
-        let url: Option<String> = row.get(2)?;
-        let auth_kind: String = row.get(5)?;
-        let policy: String = row.get(4)?;
-        let headers: String = row.get(9)?;
-        let enabled: i64 = row.get(3)?;
-        let allow: i64 = row.get(7)?;
-        let secret: i64 = row.get(8)?;
-        Ok(McpServerSummary {
+        Ok(RawMcpRow {
             id: row.get(0)?,
             name: row.get(1)?,
-            transport: McpTransport::StreamableHttp,
-            url: url.unwrap_or_default(),
-            enabled: enabled == 1,
-            tool_policy: serde_json::from_str(&policy).unwrap_or_default(),
-            auth_kind: parse_auth(&auth_kind),
-            client_id: row.get(6)?,
-            allow_insecure_http: allow == 1,
-            secret_configured: secret == 1,
-            header_names: serde_json::from_str(&headers).unwrap_or_default(),
+            transport: row.get(2)?,
+            url: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+            enabled: row.get::<_, i64>(4)? == 1,
+            tool_policy_raw: row.get(5)?,
+            auth_kind_raw: row.get(6)?,
+            proxy_setting_raw: row.get(7)?,
+            client_id: row.get(8)?,
+            allow_insecure_http: row.get::<_, i64>(9)? == 1,
+            secret_configured: row.get::<_, i64>(10)? == 1,
+            header_names_raw: row.get(11)?,
         })
     }};
 }
+
+impl RawMcpRow {
+    fn into_summary(self, has_proxy_password: bool) -> McpServerSummary {
+        McpServerSummary {
+            id: self.id,
+            name: self.name,
+            transport: McpTransport::StreamableHttp,
+            url: self.url,
+            enabled: self.enabled,
+            tool_policy: parse_stored_tool_policy(&self.tool_policy_raw),
+            auth_kind: parse_auth(&self.auth_kind_raw),
+            proxy_override: parse_stored_proxy_override(
+                &self.proxy_setting_raw,
+                has_proxy_password,
+            ),
+            client_id: self.client_id,
+            allow_insecure_http: self.allow_insecure_http,
+            secret_configured: self.secret_configured,
+            header_names: serde_json::from_str(&self.header_names_raw).unwrap_or_default(),
+        }
+    }
+}
+
+/// Async approval gate injected by `AgentService` to mediate `McpToolPolicy::NeedsApproval` calls.
+pub(crate) type McpApprovalFuture =
+    Pin<Box<dyn Future<Output = Result<ToolApprovalDecision, ToolExecutionError>> + Send>>;
+
+pub(crate) struct McpApprovalRequest {
+    pub server_id: i64,
+    pub server_name: String,
+    pub raw_name: String,
+    pub display_title: String,
+    pub arguments: BTreeMap<String, Value>,
+}
+
+pub(crate) type McpApprovalGate =
+    Arc<dyn Fn(McpApprovalRequest) -> McpApprovalFuture + Send + Sync>;
 
 #[derive(Debug, thiserror::Error)]
 pub enum TransportError {
@@ -132,10 +219,18 @@ impl StreamableHttpTransport {
             crate::loopback::same_origin_redirects(),
             None,
         );
+        Self::with_client(url, headers, client)
+    }
+
+    pub fn with_client(
+        url: impl Into<String>,
+        headers: HeaderMap,
+        client: reqwest::Client,
+    ) -> Self {
         Self {
             shared: Arc::new(HttpShared {
                 client,
-                url,
+                url: url.into(),
                 headers,
                 oauth: None,
                 session_id: Mutex::new(None),
@@ -168,8 +263,6 @@ impl Transport<RoleClient> for StreamableHttpTransport {
         let shared = self.shared.clone();
         async move {
             loop {
-                // Register interest before inspecting the inbox so `close`
-                // cannot notify between the empty check and the wait.
                 let notified = shared.notify.notified();
                 tokio::pin!(notified);
                 if let Some(message) =
@@ -750,9 +843,13 @@ fn parse_one(text: &str) -> Result<RxJsonRpcMessage<RoleClient>, TransportError>
     serde_json::from_str(text).map_err(|error| http_error(format!("Invalid MCP JSON-RPC: {error}")))
 }
 
+#[derive(Clone)]
 struct CachedTool {
     raw_name: String,
+    display_title: String,
     description: String,
+    is_read_only: bool,
+    inputs: Vec<McpToolInputField>,
     input_schema: Value,
     definition: rig_rmcp::rmcp::model::Tool,
 }
@@ -760,11 +857,13 @@ struct CachedTool {
 struct ActiveConnection {
     connection: McpConnection,
     tools: Vec<CachedTool>,
+    negotiated_auth: McpAuthKind,
 }
 
 struct RecordedState {
     state: McpConnectionState,
     last_error: Option<String>,
+    negotiated_auth: Option<McpAuthKind>,
 }
 
 type ConnectionLease = Arc<Mutex<bool>>;
@@ -773,6 +872,18 @@ struct ConnectionAttempt {
     server: McpServerSummary,
     lease: ConnectionLease,
     previous: Option<McpConnection>,
+}
+
+enum OpenConnectionOutcome {
+    Connected {
+        connection: McpConnection,
+        tools: Vec<CachedTool>,
+        negotiated_auth: McpAuthKind,
+    },
+    AuthRequired {
+        message: String,
+        negotiated_auth: Option<McpAuthKind>,
+    },
 }
 
 pub struct McpManager {
@@ -808,29 +919,47 @@ impl McpManager {
     }
 
     pub fn list_servers(&self) -> ServiceResult<Vec<McpServerSummary>> {
-        self.db
-            .with_conn(|conn| {
-                let mut stmt = conn.prepare_cached(
-                    r#"SELECT "id", "name", "url", "enabled", "tool_policy", "auth_kind", "client_id",
-                              "allow_insecure_http", "secret_configured", "header_names"
-                       FROM "mcp_servers" ORDER BY "id" ASC"#,
-                )?;
-                let rows = stmt
-                    .query_map([], |row| map_mcp_row!(row))?
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(rows)
+        let proxy_keys: BTreeSet<String> = self
+            .secrets
+            .list_keys(MCP_PROXY_SECRET_NAMESPACE)?
+            .into_iter()
+            .collect();
+        let rows = self.db.with_conn(|conn| {
+            let mut stmt =
+                conn.prepare_cached(&format!(r#"{MCP_SELECT_COLS} ORDER BY "id" ASC"#))?;
+            let rows = stmt
+                .query_map([], |r| map_raw_mcp_row!(r))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })?;
+        Ok(rows
+            .into_iter()
+            .filter(|row| row.transport == "streamable-http")
+            .map(|row| {
+                let has_pw = proxy_keys.contains(&row.id.to_string());
+                row.into_summary(has_pw)
             })
-            .map_err(Into::into)
+            .collect())
     }
 
     pub fn get_server(&self, id: i64) -> ServiceResult<McpServerSummary> {
+        let raw = self.fetch_raw_server(id)?;
+        if raw.transport != "streamable-http" {
+            return Err(ServiceError::invalid_arg(format!(
+                "MCP server \"{}\" uses unsupported transport \"{}\"; only Streamable HTTP/HTTPS is supported",
+                raw.name, raw.transport
+            )));
+        }
+        let has_pw = self
+            .secrets
+            .has_secret(MCP_PROXY_SECRET_NAMESPACE, &id.to_string())?;
+        Ok(raw.into_summary(has_pw))
+    }
+
+    fn fetch_raw_server(&self, id: i64) -> ServiceResult<RawMcpRow> {
         let row = self.db.with_conn(|conn| {
-            let mut stmt = conn.prepare_cached(
-                r#"SELECT "id", "name", "url", "enabled", "tool_policy", "auth_kind", "client_id",
-                          "allow_insecure_http", "secret_configured", "header_names"
-                   FROM "mcp_servers" WHERE "id" = ?1"#,
-            )?;
-            stmt.query_row([id], |row| map_mcp_row!(row))
+            let mut stmt = conn.prepare_cached(&format!(r#"{MCP_SELECT_COLS} WHERE "id" = ?1"#))?;
+            stmt.query_row([id], |r| map_raw_mcp_row!(r))
                 .optional()
                 .map_err(rv_db::DatabaseError::from)
         })?;
@@ -847,7 +976,11 @@ impl McpManager {
         self.assert_unique(&name, None)?;
         let allow = input.allow_insecure_http.unwrap_or(false);
         let url = validate_mcp_url(&input.url, allow)?;
-        let auth = input.auth_kind.unwrap_or(McpAuthKind::None);
+        let auth = input.auth_kind.unwrap_or(McpAuthKind::Auto);
+        let proxy_override = input.proxy_override.clone().unwrap_or_default();
+        validate_mcp_proxy_setting(&proxy_override)?;
+        let proxy_json = serde_json::to_string(&proxy_override)
+            .unwrap_or_else(|_| r#"{"mode":"follow-global"}"#.to_owned());
         let enabled = input.enabled.unwrap_or(true);
         let client_id = input
             .client_id
@@ -859,8 +992,9 @@ impl McpManager {
             conn.prepare_cached(
                 r#"INSERT INTO "mcp_servers"
                    ("name", "transport", "command", "args", "url", "enabled", "tool_policy", "auth_kind",
-                    "registration", "client_id", "cimd_url", "allow_insecure_http", "secret_configured", "header_names")
-                   VALUES (?1, 'streamable-http', NULL, '[]', ?2, ?3, ?4, ?5, 'dynamic', ?6, NULL, ?7, 0, '[]')"#,
+                    "proxy_setting_json", "registration", "client_id", "cimd_url", "allow_insecure_http",
+                    "secret_configured", "header_names")
+                   VALUES (?1, 'streamable-http', NULL, '[]', ?2, ?3, ?4, ?5, ?6, 'dynamic', ?7, NULL, ?8, 0, '[]')"#,
             )?
             .execute((
                 &name,
@@ -869,20 +1003,19 @@ impl McpManager {
                 serde_json::to_string(&input.tool_policy.clone().unwrap_or_default())
                     .unwrap_or_else(|_| "{}".to_owned()),
                 auth_str(auth),
+                &proxy_json,
                 client_id.as_deref(),
                 i64::from(allow),
             ))?;
             Ok(conn.last_insert_rowid())
         })?;
         if let Some(secret) = &input.secret
-            && let Err(error) = self.set_secret(
-                id,
-                secret.token.as_deref(),
-                secret.headers.as_ref(),
-                secret.client_secret.as_deref(),
-            )
+            && let Err(error) = self.set_mcp_secret(id, secret)
         {
             let _ = self.secrets.delete_namespace(&format!("mcp:{id}"));
+            let _ = self
+                .secrets
+                .delete_secret(MCP_PROXY_SECRET_NAMESPACE, &id.to_string());
             let _ = self.db.with_conn(|conn| {
                 conn.prepare_cached(r#"DELETE FROM "mcp_servers" WHERE "id" = ?1"#)?
                     .execute([id])?;
@@ -899,6 +1032,7 @@ impl McpManager {
                     McpConnectionState::Disabled
                 },
                 last_error: None,
+                negotiated_auth: None,
             },
         );
         self.get_server(id)
@@ -928,6 +1062,16 @@ impl McpManager {
         let url = validate_mcp_url(input.url.as_deref().unwrap_or(&current.url), allow)?;
         let enabled = input.enabled;
         let auth = input.auth_kind.map(auth_str);
+        let proxy_json = match &input.proxy_override {
+            Some(proxy_setting) => {
+                validate_mcp_proxy_setting(proxy_setting)?;
+                Some(
+                    serde_json::to_string(proxy_setting)
+                        .unwrap_or_else(|_| r#"{"mode":"follow-global"}"#.to_owned()),
+                )
+            }
+            None => None,
+        };
         let policy = input
             .tool_policy
             .as_ref()
@@ -962,6 +1106,12 @@ impl McpManager {
                 )?
                 .execute((auth, input.id))?;
             }
+            if let Some(proxy_json) = &proxy_json {
+                conn.prepare_cached(
+                    r#"UPDATE "mcp_servers" SET "proxy_setting_json" = ?1 WHERE "id" = ?2"#,
+                )?
+                .execute((proxy_json, input.id))?;
+            }
             if let Some(client_id) = &client_id {
                 conn.prepare_cached(
                     r#"UPDATE "mcp_servers" SET "client_id" = ?1 WHERE "id" = ?2"#,
@@ -973,6 +1123,7 @@ impl McpManager {
         let updated = self.get_server(input.id)?;
         if updated.url != current.url
             || updated.auth_kind != current.auth_kind
+            || updated.proxy_override != current.proxy_override
             || updated.client_id != current.client_id
             || enabled == Some(false)
         {
@@ -988,13 +1139,13 @@ impl McpManager {
             } else {
                 McpConnectionState::Disabled
             };
-            self.set_status(&updated, state, None);
+            self.set_status(&updated, state, None, None);
             drop(leases);
             if let Some(connection) = connection {
                 Self::close_detached(connection);
             }
         } else if updated.enabled && !current.enabled {
-            self.set_status(&updated, McpConnectionState::Disconnected, None);
+            self.set_status(&updated, McpConnectionState::Disconnected, None, None);
         }
         Ok(updated)
     }
@@ -1002,7 +1153,7 @@ impl McpManager {
     pub async fn delete_server(&self, id: i64) -> ServiceResult<()> {
         let connection = {
             let mut leases = crate::lock_unpoisoned(&self.leases, "MCP leases");
-            self.get_server(id)?;
+            self.fetch_raw_server(id)?;
             let mut lease = leases
                 .get(&id)
                 .map(|lease| crate::lock_unpoisoned(lease, "MCP lease"));
@@ -1013,6 +1164,9 @@ impl McpManager {
                     .execute([id])?;
                 Ok(())
             })?;
+            let _ = self
+                .secrets
+                .delete_secret(MCP_PROXY_SECRET_NAMESPACE, &id.to_string());
             if let Some(lease) = lease.as_deref_mut() {
                 *lease = false;
             }
@@ -1030,12 +1184,35 @@ impl McpManager {
         Ok(())
     }
 
+    /// Configures Bearer token, custom headers, OAuth client secret, and/or per-server custom
+    /// proxy password (`SecretStore` namespace `"mcp-proxy"`, key `<server_id>`).
+    pub fn set_mcp_secret(&self, id: i64, secret: &McpSecretInput) -> ServiceResult<()> {
+        self.set_secret_inner(
+            id,
+            secret.token.as_deref(),
+            secret.headers.as_ref(),
+            secret.client_secret.as_deref(),
+            secret.proxy_password.as_deref(),
+        )
+    }
+
     pub fn set_secret(
         &self,
         id: i64,
         token: Option<&str>,
         headers: Option<&BTreeMap<String, String>>,
         client_secret: Option<&str>,
+    ) -> ServiceResult<()> {
+        self.set_secret_inner(id, token, headers, client_secret, None)
+    }
+
+    fn set_secret_inner(
+        &self,
+        id: i64,
+        token: Option<&str>,
+        headers: Option<&BTreeMap<String, String>>,
+        client_secret: Option<&str>,
+        proxy_password: Option<&str>,
     ) -> ServiceResult<()> {
         let _leases = crate::lock_unpoisoned(&self.leases, "MCP leases");
         self.get_server(id)?;
@@ -1091,6 +1268,15 @@ impl McpManager {
                 self.secrets.set_secret(&ns, "clientSecret", secret)?;
             }
         }
+        if let Some(proxy_pw) = proxy_password {
+            if proxy_pw.is_empty() {
+                self.secrets
+                    .delete_secret(MCP_PROXY_SECRET_NAMESPACE, &id.to_string())?;
+            } else {
+                self.secrets
+                    .set_secret(MCP_PROXY_SECRET_NAMESPACE, &id.to_string(), proxy_pw)?;
+            }
+        }
         let keys = self.secrets.list_keys(&ns)?;
         let oauth_keys = self
             .secrets
@@ -1116,14 +1302,108 @@ impl McpManager {
         Ok(())
     }
 
+    /// Sets the 3-state [`McpToolPolicy`] for a single tool on `server_id` and persists it to SQLite.
+    pub fn set_mcp_tool_policy(
+        &self,
+        server_id: i64,
+        tool_name: &str,
+        policy: McpToolPolicy,
+    ) -> ServiceResult<McpServerSummary> {
+        let clean_tool = tool_name.trim();
+        if clean_tool.is_empty() {
+            return Err(ServiceError::invalid_arg("MCP tool name must be non-empty"));
+        }
+        let mut server = self.get_server(server_id)?;
+        server.tool_policy.insert(clean_tool.to_owned(), policy);
+        let policy_json =
+            serde_json::to_string(&server.tool_policy).unwrap_or_else(|_| "{}".to_owned());
+        self.db.with_conn(|conn| {
+            conn.prepare_cached(r#"UPDATE "mcp_servers" SET "tool_policy" = ?1 WHERE "id" = ?2"#)?
+                .execute((&policy_json, server_id))?;
+            Ok(())
+        })?;
+        self.get_server(server_id)
+    }
+
+    /// Batch-sets the 3-state [`McpToolPolicy`] for every tool in either the read-only group
+    /// (`is_read_only_group == true`) or the write/action group (`is_read_only_group == false`)
+    /// on `server_id`.
+    pub fn set_mcp_group_policy(
+        &self,
+        server_id: i64,
+        is_read_only_group: bool,
+        policy: McpToolPolicy,
+    ) -> ServiceResult<McpServerSummary> {
+        let mut server = self.get_server(server_id)?;
+        let matching_names: Vec<String> = {
+            let connections = crate::lock_unpoisoned(&self.connections, "connections");
+            if let Some(conn) = connections.get(&server_id) {
+                conn.tools
+                    .iter()
+                    .filter(|tool| tool.is_read_only == is_read_only_group)
+                    .map(|tool| tool.raw_name.clone())
+                    .collect()
+            } else {
+                server
+                    .tool_policy
+                    .keys()
+                    .filter(|name| has_read_only_name_prefix(name) == is_read_only_group)
+                    .cloned()
+                    .collect()
+            }
+        };
+        for name in matching_names {
+            server.tool_policy.insert(name, policy);
+        }
+        let policy_json =
+            serde_json::to_string(&server.tool_policy).unwrap_or_else(|_| "{}".to_owned());
+        self.db.with_conn(|conn| {
+            conn.prepare_cached(r#"UPDATE "mcp_servers" SET "tool_policy" = ?1 WHERE "id" = ?2"#)?
+                .execute((&policy_json, server_id))?;
+            Ok(())
+        })?;
+        self.get_server(server_id)
+    }
+
+    /// Computes the 3-color aggregate MCP status (`Hidden / Healthy / Degraded / AllFailed`)
+    /// across all enabled MCP servers.
+    pub fn mcp_aggregate_health(&self) -> ServiceResult<McpAggregateHealth> {
+        let servers = self.list_servers()?;
+        let statuses = self.statuses()?;
+        Ok(McpAggregateHealth::from_servers(&servers, &statuses))
+    }
+
+    pub(crate) fn effective_policy_for(
+        &self,
+        server_id: i64,
+        raw_name: &str,
+        is_read_only: bool,
+    ) -> McpToolPolicy {
+        self.get_server(server_id)
+            .ok()
+            .and_then(|srv| srv.tool_policy.get(raw_name).copied())
+            .unwrap_or_else(|| McpToolPolicy::default_for_read_only(is_read_only))
+    }
+
     fn begin_connection(
         &self,
         id: i64,
         oauth: Option<watch::Sender<bool>>,
     ) -> ServiceResult<ConnectionAttempt> {
         let mut leases = crate::lock_unpoisoned(&self.leases, "MCP leases");
-        let server = self.get_server(id)?;
-        if oauth.is_some() && server.auth_kind != McpAuthKind::Oauth {
+        let raw = self.fetch_raw_server(id)?;
+        let raw_transport = raw.transport.clone();
+        if raw_transport != "streamable-http" {
+            return Err(ServiceError::invalid_arg(format!(
+                "MCP server \"{}\" uses unsupported transport \"{raw_transport}\"; stdio is not supported",
+                raw.name
+            )));
+        }
+        let has_pw = self
+            .secrets
+            .has_secret(MCP_PROXY_SECRET_NAMESPACE, &id.to_string())?;
+        let server = raw.into_summary(has_pw);
+        if oauth.is_some() && !matches!(server.auth_kind, McpAuthKind::Oauth | McpAuthKind::Auto) {
             return Err(ServiceError::invalid_arg(format!(
                 "MCP server \"{}\" does not use OAuth authentication",
                 server.name
@@ -1144,7 +1424,7 @@ impl McpManager {
             *crate::lock_unpoisoned(&previous, "MCP lease") = false;
         }
         let previous = self.take_connection(id);
-        self.set_status(&server, McpConnectionState::Connecting, None);
+        self.set_status(&server, McpConnectionState::Connecting, None, None);
         Ok(ConnectionAttempt {
             server,
             lease,
@@ -1159,11 +1439,10 @@ impl McpManager {
             previous,
         } = self.begin_connection(id, None)?;
         Self::close_connection(previous).await;
-        let result = self
-            .open_connection(&server, lease.clone())
-            .await
-            .map_err(ConnectError::into_service);
-        self.finish_connection(id, &lease, result, false)
+        let outcome = self
+            .open_connection_negotiated(&server, lease.clone())
+            .await;
+        self.finish_connection(id, &lease, outcome, false)
     }
 
     pub async fn disconnect(&self, id: i64) -> ServiceResult<McpServerStatus> {
@@ -1176,7 +1455,7 @@ impl McpManager {
             }
             let connection = self.take_connection(id);
             (
-                self.set_status(&server, McpConnectionState::Disconnected, None),
+                self.set_status(&server, McpConnectionState::Disconnected, None, None),
                 connection,
             )
         };
@@ -1207,14 +1486,19 @@ impl McpManager {
                 cancels.remove(&id);
             }
         }
-        self.finish_connection(id, &lease, result, true)
+        let outcome = result.map(|(connection, tools)| OpenConnectionOutcome::Connected {
+            connection,
+            tools,
+            negotiated_auth: McpAuthKind::Oauth,
+        });
+        self.finish_connection(id, &lease, outcome, true)
     }
 
     fn finish_connection(
         &self,
         id: i64,
         lease: &ConnectionLease,
-        result: ServiceResult<(McpConnection, Vec<CachedTool>)>,
+        result: ServiceResult<OpenConnectionOutcome>,
         oauth: bool,
     ) -> ServiceResult<McpServerStatus> {
         let mut leases = crate::lock_unpoisoned(&self.leases, "MCP leases");
@@ -1223,7 +1507,7 @@ impl McpManager {
             .is_some_and(|current| Arc::ptr_eq(current, lease))
         {
             drop(leases);
-            if let Ok((connection, _)) = result {
+            if let Ok(OpenConnectionOutcome::Connected { connection, .. }) = result {
                 Self::close_detached(connection);
             }
             return Err(if oauth {
@@ -1234,28 +1518,60 @@ impl McpManager {
         }
         let server = self.get_server(id)?;
         match result {
-            Ok((connection, tools)) => {
+            Ok(OpenConnectionOutcome::Connected {
+                connection,
+                tools,
+                negotiated_auth,
+            }) => {
                 if oauth {
                     self.mark_secret(id)?;
                 }
-                crate::lock_unpoisoned(&self.connections, "connections")
-                    .insert(id, ActiveConnection { connection, tools });
-                Ok(self.set_status(&server, McpConnectionState::Connected, None))
+                crate::lock_unpoisoned(&self.connections, "connections").insert(
+                    id,
+                    ActiveConnection {
+                        connection,
+                        tools,
+                        negotiated_auth,
+                    },
+                );
+                Ok(self.set_status(
+                    &server,
+                    McpConnectionState::Connected,
+                    None,
+                    Some(negotiated_auth),
+                ))
+            }
+            Ok(OpenConnectionOutcome::AuthRequired {
+                message,
+                negotiated_auth,
+            }) => {
+                leases.remove(&id);
+                *crate::lock_unpoisoned(lease, "MCP lease") = false;
+                Ok(self.set_status(
+                    &server,
+                    McpConnectionState::AuthRequired,
+                    Some(message),
+                    negotiated_auth,
+                ))
             }
             Err(error) => {
                 leases.remove(&id);
                 *crate::lock_unpoisoned(lease, "MCP lease") = false;
                 if !oauth && error.code == RpcErrorCode::McpAuthRequired {
+                    let negotiated =
+                        (server.auth_kind != McpAuthKind::Auto).then_some(server.auth_kind);
                     return Ok(self.set_status(
                         &server,
                         McpConnectionState::AuthRequired,
                         Some(error.message),
+                        negotiated,
                     ));
                 }
                 self.set_status(
                     &server,
                     McpConnectionState::Error,
                     Some(error.message.clone()),
+                    None,
                 );
                 let (code, action) = if oauth {
                     (RpcErrorCode::McpOauthFailed, "OAuth failed for")
@@ -1290,6 +1606,7 @@ impl McpManager {
                         state: McpConnectionState::Disabled,
                         tool_count: 0,
                         last_error: None,
+                        negotiated_auth: None,
                     };
                 }
                 let recorded = states.get(&server.id);
@@ -1306,6 +1623,9 @@ impl McpManager {
                     },
                     tool_count: connected.map(|conn| conn.tools.len() as i64).unwrap_or(0),
                     last_error: recorded.and_then(|state| state.last_error.clone()),
+                    negotiated_auth: connected
+                        .map(|conn| conn.negotiated_auth)
+                        .or_else(|| recorded.and_then(|state| state.negotiated_auth)),
                 }
             })
             .collect())
@@ -1325,12 +1645,20 @@ impl McpManager {
             };
             let prefix = normalize_mcp_prefix(&server.name);
             for tool in &conn.tools {
+                let policy = server
+                    .tool_policy
+                    .get(&tool.raw_name)
+                    .copied()
+                    .unwrap_or_else(|| McpToolPolicy::default_for_read_only(tool.is_read_only));
                 out.push(McpToolInfo {
                     server_id: server.id,
                     qualified_name: format!("mcp_{prefix}__{}", tool.raw_name),
                     raw_name: tool.raw_name.clone(),
+                    display_title: tool.display_title.clone(),
                     description: tool.description.clone(),
-                    enabled: server.tool_policy.get(&tool.raw_name).copied() != Some(false),
+                    is_read_only: tool.is_read_only,
+                    policy,
+                    inputs: tool.inputs.clone(),
                     input_schema: tool.input_schema.clone(),
                 });
             }
@@ -1339,6 +1667,21 @@ impl McpManager {
     }
 
     pub fn build_agent_tools(&self) -> ServiceResult<Vec<DynamicTool>> {
+        self.build_agent_tools_inner(None, None)
+    }
+
+    pub(crate) fn build_agent_tools_with_gate(
+        self: &Arc<Self>,
+        gate: McpApprovalGate,
+    ) -> ServiceResult<Vec<DynamicTool>> {
+        self.build_agent_tools_inner(Some(Arc::clone(self)), Some(gate))
+    }
+
+    fn build_agent_tools_inner(
+        &self,
+        manager_arc: Option<Arc<Self>>,
+        gate: Option<McpApprovalGate>,
+    ) -> ServiceResult<Vec<DynamicTool>> {
         let servers = self.list_servers()?;
         let connections = crate::lock_unpoisoned(&self.connections, "connections");
         let mut tools = Vec::new();
@@ -1350,9 +1693,15 @@ impl McpManager {
                 continue;
             };
             let prefix = normalize_mcp_prefix(&server.name);
-            let mut seen_names = std::collections::HashSet::new();
+            let mut seen_names = HashSet::new();
             for cached in &conn.tools {
-                if server.tool_policy.get(&cached.raw_name).copied() == Some(false) {
+                let initial_policy = server
+                    .tool_policy
+                    .get(&cached.raw_name)
+                    .copied()
+                    .unwrap_or_else(|| McpToolPolicy::default_for_read_only(cached.is_read_only));
+                if initial_policy == McpToolPolicy::Disabled {
+                    // Disabled tools are completely excluded from LLM context.
                     continue;
                 }
                 let Some(safe_tool_name) = sanitize_mcp_tool_name(&cached.raw_name) else {
@@ -1381,44 +1730,26 @@ impl McpManager {
                 }
                 let mcp_tool = McpTool::new(definition, &conn.connection).with_name(name);
                 if let Ok(dynamic) = DynamicTool::try_from(mcp_tool) {
-                    // A remote server decides how large its results (text and structured
-                    // content) and errors are; bound them before they reach the model.
-                    tools.push(crate::output_cap::bounded_tool(dynamic));
+                    let bounded = crate::output_cap::bounded_tool(dynamic);
+                    if let Some(gate) = &gate {
+                        tools.push(wrap_tool_with_policy_gate(
+                            bounded,
+                            manager_arc.clone(),
+                            Arc::clone(gate),
+                            server.id,
+                            server.name.clone(),
+                            cached.raw_name.clone(),
+                            cached.display_title.clone(),
+                            cached.is_read_only,
+                            initial_policy,
+                        ));
+                    } else {
+                        tools.push(bounded);
+                    }
                 }
             }
         }
         Ok(tools)
-    }
-
-    pub fn import_servers_from_json(&self, raw: &str) -> ServiceResult<Vec<McpServerSummary>> {
-        let import = parse_mcp_import_json(raw)
-            .map_err(|error| ServiceError::invalid_arg(error.to_string()))?;
-        let existing = self.list_servers()?;
-        let mut seen_names: HashSet<String> =
-            existing.iter().map(|item| item.name.clone()).collect();
-        let mut seen_prefixes: HashSet<String> = existing
-            .iter()
-            .map(|item| normalize_mcp_prefix(&item.name))
-            .collect();
-        for input in &import.servers {
-            let name = input.name.trim();
-            if !seen_names.insert(name.to_owned()) {
-                return Err(ServiceError::already_exists(format!(
-                    "MCP server \"{name}\" already exists"
-                )));
-            }
-            let prefix = normalize_mcp_prefix(name);
-            if !seen_prefixes.insert(prefix.clone()) {
-                return Err(ServiceError::already_exists(format!(
-                    "MCP server name \"{name}\" collides with prefix \"{prefix}\""
-                )));
-            }
-        }
-        let mut created = Vec::with_capacity(import.servers.len());
-        for input in import.servers {
-            created.push(self.create_server(input)?);
-        }
-        Ok(created)
     }
 
     pub async fn dispose(&self) {
@@ -1444,7 +1775,6 @@ impl McpManager {
 
     fn close_detached(connection: McpConnection) {
         let close = Self::close_connection(Some(connection));
-        // `block_in_place` panics on a current-thread runtime (`#[tokio::test]`).
         match tokio::runtime::Handle::try_current() {
             Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
                 tokio::task::block_in_place(|| handle.block_on(close));
@@ -1475,9 +1805,142 @@ impl McpManager {
             .map(|active| active.connection)
     }
 
-    async fn open_connection(
+    fn http_client_for_server(
         &self,
         server: &McpServerSummary,
+        target_url: Option<&str>,
+        redirect: reqwest::redirect::Policy,
+        timeout: Option<Duration>,
+    ) -> ServiceResult<reqwest::Client> {
+        let global = load_global_proxy_settings(&self.db)?;
+        build_mcp_http_client(
+            server.id,
+            &server.proxy_override,
+            &global,
+            Some(&self.secrets),
+            target_url,
+            redirect,
+            timeout,
+        )
+    }
+
+    async fn open_connection_negotiated(
+        &self,
+        server: &McpServerSummary,
+        lease: ConnectionLease,
+    ) -> ServiceResult<OpenConnectionOutcome> {
+        if server.auth_kind != McpAuthKind::Auto {
+            let (connection, tools) = self
+                .open_connection_with_auth(server, server.auth_kind, lease)
+                .await
+                .map_err(ConnectError::into_service)?;
+            return Ok(OpenConnectionOutcome::Connected {
+                connection,
+                tools,
+                negotiated_auth: server.auth_kind,
+            });
+        }
+
+        // `McpAuthKind::Auto`:
+        // 1. Prefer any already-configured credentials (bound OAuth tokens -> Bearer token -> Headers).
+        let ns = format!("mcp:{}", server.id);
+        if self
+            .oauth_provider(server)
+            .and_then(|p| p.bound_token_state(&server.url))
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            match self
+                .open_connection_with_auth(server, McpAuthKind::Oauth, lease.clone())
+                .await
+            {
+                Ok((connection, tools)) => {
+                    return Ok(OpenConnectionOutcome::Connected {
+                        connection,
+                        tools,
+                        negotiated_auth: McpAuthKind::Oauth,
+                    });
+                }
+                Err(ConnectError::Transport(TransportError::AuthRequired { .. })) => {}
+                Err(other) => return Err(other.into_service()),
+            }
+        }
+        if self.secrets.has_secret(&ns, "token")? {
+            let (connection, tools) = self
+                .open_connection_with_auth(server, McpAuthKind::Token, lease)
+                .await
+                .map_err(ConnectError::into_service)?;
+            return Ok(OpenConnectionOutcome::Connected {
+                connection,
+                tools,
+                negotiated_auth: McpAuthKind::Token,
+            });
+        }
+        if self.secrets.has_secret(&ns, "headers")? {
+            let (connection, tools) = self
+                .open_connection_with_auth(server, McpAuthKind::Headers, lease)
+                .await
+                .map_err(ConnectError::into_service)?;
+            return Ok(OpenConnectionOutcome::Connected {
+                connection,
+                tools,
+                negotiated_auth: McpAuthKind::Headers,
+            });
+        }
+
+        // 2. Probe endpoint without authentication:
+        //    - Open `200` -> `Connected` (`negotiated_auth = None`).
+        //    - `401 WWW-Authenticate` -> attempt RFC 9728 / OAuth 2.1 discovery:
+        //      if metadata exists -> `AuthRequired` (`negotiated_auth = Some(Oauth)`),
+        //      otherwise prompt for Bearer Token / Custom Headers!
+        match self
+            .open_connection_with_auth(server, McpAuthKind::None, lease.clone())
+            .await
+        {
+            Ok((connection, tools)) => Ok(OpenConnectionOutcome::Connected {
+                connection,
+                tools,
+                negotiated_auth: McpAuthKind::None,
+            }),
+            Err(ConnectError::Transport(TransportError::AuthRequired { www_authenticate })) => {
+                let provider = self.oauth_provider(server)?.with_lease(lease);
+                if provider
+                    .discover(&server.url, Some(&www_authenticate))
+                    .await
+                    .is_ok()
+                {
+                    Ok(OpenConnectionOutcome::AuthRequired {
+                        message: "OAuth 2.1 authorization required".to_owned(),
+                        negotiated_auth: Some(McpAuthKind::Oauth),
+                    })
+                } else {
+                    let hint_auth = www_authenticate
+                        .to_ascii_lowercase()
+                        .contains("bearer")
+                        .then_some(McpAuthKind::Token);
+                    let msg = if www_authenticate.is_empty() {
+                        "Authentication required: configure a Bearer token or custom headers"
+                            .to_owned()
+                    } else {
+                        format!(
+                            "Authentication required (www-authenticate: {www_authenticate}): configure a Bearer token or custom headers"
+                        )
+                    };
+                    Ok(OpenConnectionOutcome::AuthRequired {
+                        message: msg,
+                        negotiated_auth: hint_auth,
+                    })
+                }
+            }
+            Err(other) => Err(other.into_service()),
+        }
+    }
+
+    async fn open_connection_with_auth(
+        &self,
+        server: &McpServerSummary,
+        effective_auth: McpAuthKind,
         lease: ConnectionLease,
     ) -> Result<(McpConnection, Vec<CachedTool>), ConnectError> {
         let headers = {
@@ -1485,14 +1948,27 @@ impl McpManager {
             if !*current {
                 return Err(ServiceError::conflict("MCP connection was superseded").into());
             }
-            self.build_headers(server)?
+            self.build_headers(server, effective_auth)?
         };
-        let mut transport = StreamableHttpTransport::new(&server.url, headers);
-        if server.auth_kind == McpAuthKind::Oauth {
+        let http_client = self.http_client_for_server(
+            server,
+            Some(&server.url),
+            crate::loopback::same_origin_redirects(),
+            None,
+        )?;
+        let mut transport = StreamableHttpTransport::with_client(&server.url, headers, http_client);
+        if effective_auth == McpAuthKind::Oauth {
+            let oauth_http = self.http_client_for_server(
+                server,
+                None,
+                crate::loopback::same_origin_redirects(),
+                Some(Duration::from_secs(20)),
+            )?;
             transport = transport.with_oauth(OAuthTransportAuth {
                 db: self.db.clone(),
                 secrets: self.secrets.clone(),
                 server: server.clone(),
+                oauth_http,
                 lease,
                 verified: tokio::sync::Mutex::new(None),
                 last_token: Mutex::new(None),
@@ -1522,12 +1998,15 @@ impl McpManager {
         cancel: &watch::Receiver<bool>,
         lease: ConnectionLease,
     ) -> ServiceResult<(McpConnection, Vec<CachedTool>)> {
-        let mut provider = self.oauth_provider(server).with_lease(lease.clone());
+        let mut provider = self.oauth_provider(server)?.with_lease(lease.clone());
         provider.set_interactive(true);
         let (session, redirect) = oauth::start_callback_server(None).await?;
         provider.bind_expected_state(session.expected_state());
         provider.set_redirect_url(redirect.clone()).await;
-        let challenge = match self.open_connection(server, lease.clone()).await {
+        let challenge = match self
+            .open_connection_with_auth(server, McpAuthKind::Oauth, lease.clone())
+            .await
+        {
             Ok(connection) => return Ok(connection),
             Err(ConnectError::Transport(TransportError::AuthRequired { www_authenticate })) => {
                 www_authenticate
@@ -1546,7 +2025,7 @@ impl McpManager {
             .await?;
         provider.save_tokens(&tokens)?;
         session.close();
-        self.open_connection(server, lease)
+        self.open_connection_with_auth(server, McpAuthKind::Oauth, lease)
             .await
             .map_err(ConnectError::into_service)
     }
@@ -1562,20 +2041,31 @@ impl McpManager {
         Ok(())
     }
 
-    fn oauth_provider(&self, server: &McpServerSummary) -> McpOAuthProvider<'_> {
-        McpOAuthProvider::new(
+    fn oauth_provider(&self, server: &McpServerSummary) -> ServiceResult<McpOAuthProvider<'_>> {
+        let oauth_http = self.http_client_for_server(
+            server,
+            None,
+            crate::loopback::same_origin_redirects(),
+            Some(Duration::from_secs(20)),
+        )?;
+        Ok(McpOAuthProvider::new(
             server.id,
             server.name.clone(),
             server.client_id.clone(),
             &self.secrets,
             self.on_open_external.clone(),
         )
+        .with_http_client(oauth_http))
     }
 
-    fn build_headers(&self, server: &McpServerSummary) -> ServiceResult<HeaderMap> {
+    fn build_headers(
+        &self,
+        server: &McpServerSummary,
+        effective_auth: McpAuthKind,
+    ) -> ServiceResult<HeaderMap> {
         let ns = format!("mcp:{}", server.id);
         let mut headers = HeaderMap::new();
-        match server.auth_kind {
+        match effective_auth {
             McpAuthKind::Token => {
                 let token = self.secrets.get_secret(&ns, "token")?.ok_or_else(|| {
                     ServiceError::mcp_auth_required(format!(
@@ -1598,7 +2088,7 @@ impl McpManager {
                     insert_header(&mut headers, &key, &value);
                 }
             }
-            McpAuthKind::None | McpAuthKind::Oauth => {}
+            McpAuthKind::Auto | McpAuthKind::None | McpAuthKind::Oauth => {}
         }
         Ok(headers)
     }
@@ -1608,12 +2098,14 @@ impl McpManager {
         server: &McpServerSummary,
         state: McpConnectionState,
         last_error: Option<String>,
+        negotiated_auth: Option<McpAuthKind>,
     ) -> McpServerStatus {
         crate::lock_unpoisoned(&self.states, "states").insert(
             server.id,
             RecordedState {
                 state,
                 last_error: last_error.clone(),
+                negotiated_auth,
             },
         );
         let tool_count = crate::lock_unpoisoned(&self.connections, "connections")
@@ -1626,6 +2118,7 @@ impl McpManager {
             state,
             tool_count,
             last_error,
+            negotiated_auth,
         };
         (self.emit)(rv_core::BackendEvent::McpStatus(
             rv_core::McpStatusPayload {
@@ -1659,10 +2152,86 @@ impl McpManager {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "captures the server and tool metadata required to emit ToolApprovalRequestPayload"
+)]
+fn wrap_tool_with_policy_gate(
+    inner: DynamicTool,
+    manager: Option<Arc<McpManager>>,
+    gate: McpApprovalGate,
+    server_id: i64,
+    server_name: String,
+    raw_name: String,
+    display_title: String,
+    is_read_only: bool,
+    fallback_policy: McpToolPolicy,
+) -> DynamicTool {
+    let definition = inner.definition();
+    let annotations = definition.annotations.clone();
+    let live = inner.clone();
+    DynamicTool::new_with_context(
+        definition.name,
+        definition.description,
+        definition.parameters,
+        move |context, args| {
+            let inner = inner.clone();
+            let manager = manager.clone();
+            let gate = Arc::clone(&gate);
+            let server_name = server_name.clone();
+            let raw_name = raw_name.clone();
+            let display_title = display_title.clone();
+            Box::pin(async move {
+                let policy = manager.as_ref().map_or(fallback_policy, |mgr| {
+                    mgr.effective_policy_for(server_id, &raw_name, is_read_only)
+                });
+                match policy {
+                    McpToolPolicy::Disabled => Ok(ToolOutput::text(format!(
+                        "MCP tool \"{display_title}\" ({raw_name}) is disabled by user policy."
+                    ))),
+                    McpToolPolicy::AlwaysAllow => inner.run_with(context, args).await,
+                    McpToolPolicy::NeedsApproval => {
+                        let arguments: BTreeMap<String, Value> = args
+                            .as_object()
+                            .map(|obj| obj.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+                            .unwrap_or_default();
+                        let decision = gate(McpApprovalRequest {
+                            server_id,
+                            server_name,
+                            raw_name: raw_name.clone(),
+                            display_title: display_title.clone(),
+                            arguments,
+                        })
+                        .await?;
+                        match decision {
+                            ToolApprovalDecision::AllowOnce | ToolApprovalDecision::AlwaysAllow => {
+                                inner.run_with(context, args).await
+                            }
+                            ToolApprovalDecision::Reject => Ok(ToolOutput::text(format!(
+                                "User declined execution of MCP tool \"{display_title}\" ({raw_name})."
+                            ))),
+                        }
+                    }
+                }
+            })
+        },
+    )
+    .with_annotations(annotations)
+    .with_liveness(move || live.is_live())
+}
+
+fn validate_mcp_proxy_setting(proxy: &McpProxySetting) -> ServiceResult<()> {
+    if let McpProxySetting::Custom(cfg) = proxy {
+        cfg.proxy_url().map_err(ServiceError::invalid_arg)?;
+    }
+    Ok(())
+}
+
 struct OAuthTransportAuth {
     db: LibraryDatabase,
     secrets: Arc<SecretStore>,
     server: McpServerSummary,
+    oauth_http: reqwest::Client,
     lease: ConnectionLease,
     verified: tokio::sync::Mutex<Option<oauth::OAuthBinding>>,
     last_token: Mutex<Option<String>>,
@@ -1683,6 +2252,7 @@ impl OAuthTransportAuth {
         )
         .with_lease(self.lease.clone())
         .with_scope_id(Arc::as_ptr(self.db.connection()) as usize)
+        .with_http_client(self.oauth_http.clone())
     }
 
     async fn access_token(&self) -> ServiceResult<Option<String>> {
@@ -1746,9 +2316,6 @@ impl OAuthTransportAuth {
         {
             return Ok(None);
         }
-        // Fast single-flight exit: if a concurrent request already rotated `previous_token`
-        // to a fresh unexpired access token while we waited on `flight.lock`, return
-        // immediately without repeating OAuth metadata discovery or `/token` POSTs!
         if tokens.access_token != previous_token && !currently_expired {
             return Ok(Some(tokens.access_token));
         }
@@ -1858,22 +2425,211 @@ async fn cache_tools(connection: McpConnection) -> Result<Vec<CachedTool>, Trans
             let definition = tool.definition().clone();
             let raw_name = definition.name.to_string();
             let _ = sanitize_mcp_tool_name(&raw_name)?;
+            let def_json = serde_json::to_value(&definition).unwrap_or(Value::Null);
+            let display_title = extract_mcp_display_title(&raw_name, &def_json);
+            let is_read_only = detect_mcp_tool_read_only(&raw_name, &def_json);
             let description =
                 sanitize_mcp_description(definition.description.as_deref().unwrap_or(""));
             let schema_value = definition.schema_as_json_value();
             let sanitized = to_json_schema(&schema_value);
+            let inputs = extract_mcp_tool_inputs(&sanitized);
             let object = sanitized.as_object().cloned().unwrap_or_default();
             let mut rebuilt = definition.clone();
             rebuilt.input_schema = Arc::new(object);
             rebuilt.description = (!description.is_empty()).then(|| description.clone().into());
             Some(CachedTool {
                 raw_name,
+                display_title,
                 description,
+                is_read_only,
+                inputs,
                 input_schema: sanitized,
                 definition: rebuilt,
             })
         })
         .collect())
+}
+
+/// Humanizes a raw tool identifier (e.g. `"get_track_tags"` or `"readConsoleLogs"`) into a clean
+/// visual title (`"Get Track Tags"`, `"Read Console Logs"`).
+pub fn humanize_mcp_tool_name(raw_name: &str) -> String {
+    let mut words: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut prev_lower = false;
+
+    for ch in raw_name.trim().chars() {
+        if matches!(ch, '_' | '-' | '.' | '/' | ' ') {
+            if !current.is_empty() {
+                words.push(capitalize_word(&current));
+                current.clear();
+            }
+            prev_lower = false;
+        } else if ch.is_ascii_uppercase() && prev_lower && !current.is_empty() {
+            words.push(capitalize_word(&current));
+            current.clear();
+            current.push(ch);
+            prev_lower = false;
+        } else {
+            prev_lower = ch.is_ascii_lowercase();
+            current.push(ch);
+        }
+    }
+    if !current.is_empty() {
+        words.push(capitalize_word(&current));
+    }
+    if words.is_empty() {
+        raw_name.trim().to_owned()
+    } else {
+        words.join(" ")
+    }
+}
+
+fn capitalize_word(word: &str) -> String {
+    let mut chars = word.chars();
+    let Some(first) = chars.next() else {
+        return String::new();
+    };
+    let mut out = String::with_capacity(word.len());
+    out.extend(first.to_uppercase());
+    out.push_str(&chars.as_str().to_ascii_lowercase());
+    out
+}
+
+fn extract_mcp_display_title(raw_name: &str, def_json: &Value) -> String {
+    let annotated = def_json
+        .pointer("/annotations/title")
+        .and_then(Value::as_str)
+        .or_else(|| def_json.get("title").and_then(Value::as_str))
+        .map(|raw| sanitize_untrusted_text(raw, MAX_MCP_TITLE_CHARS))
+        .filter(|s| !s.is_empty());
+    annotated.unwrap_or_else(|| humanize_mcp_tool_name(raw_name))
+}
+
+/// Checks whether a tool name begins with a read-only verb prefix (`get_`, `list_`, `read_`,
+/// `search_`, `find_`, `inspect_`, plus kebab-case and camelCase equivalents).
+pub fn has_read_only_name_prefix(raw_name: &str) -> bool {
+    let trimmed = raw_name.trim();
+    for prefix in ["get", "list", "read", "search", "find", "inspect"] {
+        if trimmed.len() >= prefix.len() && trimmed[..prefix.len()].eq_ignore_ascii_case(prefix) {
+            let rest = &trimmed[prefix.len()..];
+            if rest.is_empty()
+                || rest.starts_with('_')
+                || rest.starts_with('-')
+                || rest
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| ch.is_ascii_uppercase())
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn detect_mcp_tool_read_only(raw_name: &str, def_json: &Value) -> bool {
+    let destructive = def_json
+        .pointer("/annotations/destructiveHint")
+        .and_then(Value::as_bool)
+        == Some(true);
+    if destructive {
+        return false;
+    }
+    if let Some(hint) = def_json
+        .pointer("/annotations/readOnlyHint")
+        .and_then(Value::as_bool)
+    {
+        return hint;
+    }
+    has_read_only_name_prefix(raw_name)
+}
+
+/// Extracts structured visual parameter metadata from a sanitized MCP JSON Schema.
+pub fn extract_mcp_tool_inputs(sanitized_schema: &Value) -> Vec<McpToolInputField> {
+    let Some(props) = sanitized_schema
+        .get("properties")
+        .and_then(Value::as_object)
+    else {
+        return Vec::new();
+    };
+    let required_set: HashSet<&str> = sanitized_schema
+        .get("required")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+
+    let mut fields: Vec<McpToolInputField> = props
+        .iter()
+        .map(|(name, prop)| {
+            let required = required_set.contains(name.as_str());
+            let type_label = schema_type_label(prop);
+            let description = prop
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            McpToolInputField {
+                name: name.clone(),
+                type_label,
+                required,
+                description,
+            }
+        })
+        .collect();
+
+    fields.sort_by(|a, b| {
+        b.required
+            .cmp(&a.required)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    fields
+}
+
+fn schema_type_label(prop: &Value) -> String {
+    let Some(obj) = prop.as_object() else {
+        return "any".to_owned();
+    };
+    if let Some(kind) = obj.get("type") {
+        if let Some(s) = kind.as_str() {
+            if s == "array"
+                && let Some(item_type) = obj
+                    .get("items")
+                    .and_then(|items| items.get("type"))
+                    .and_then(Value::as_str)
+            {
+                return format!("{item_type}[]");
+            }
+            return s.to_owned();
+        }
+        if let Some(arr) = kind.as_array() {
+            let parts: Vec<&str> = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|t| *t != "null")
+                .collect();
+            if !parts.is_empty() {
+                return parts.join(" | ");
+            }
+        }
+    }
+    if obj.get("enum").is_some() {
+        return "enum".to_owned();
+    }
+    for union_key in ["oneOf", "anyOf"] {
+        if let Some(arr) = obj.get(union_key).and_then(Value::as_array) {
+            let labels: Vec<String> = arr
+                .iter()
+                .map(schema_type_label)
+                .filter(|t| t != "any" && t != "null")
+                .collect();
+            if !labels.is_empty() {
+                return labels.join(" | ");
+            }
+        }
+    }
+    "any".to_owned()
 }
 
 /// Validates/sanitizes an untrusted MCP tool name into a bounded `[A-Za-z0-9_-]{1,64}`
@@ -1916,7 +2672,6 @@ fn sanitize_untrusted_text(raw: &str, max_chars: usize) -> String {
     if raw.is_empty() {
         return String::new();
     }
-    // Strip control chars and Unicode bidirectional override characters.
     let mut cleaned = String::with_capacity(raw.len().min(max_chars + 64));
     let mut prev_space = false;
     for ch in raw.chars() {
@@ -1946,7 +2701,6 @@ fn sanitize_untrusted_text(raw: &str, max_chars: usize) -> String {
         }
     }
     let mut text = cleaned.trim().to_owned();
-    // Neutralize prompt-injection structural delimiters & role-spoofing markers.
     for marker in [
         "<|im_start|>",
         "<|im_end|>",
@@ -2010,10 +2764,16 @@ pub fn normalize_mcp_prefix(name: &str) -> String {
     }
 }
 
-/// The normalized MCP server URL, or why [`mcp_url_problem`] rejects it.
+/// The normalized Streamable HTTP/HTTPS MCP server URL, or why [`mcp_url_problem`] rejects it.
 pub fn validate_mcp_url(raw_url: &str, allow_insecure_http: bool) -> ServiceResult<String> {
     let trimmed = raw_url.trim();
     let invalid = |message: String| ServiceError::invalid_arg(message);
+    if trimmed.to_ascii_lowercase().starts_with("stdio:") {
+        return Err(invalid(
+            "Local stdio MCP servers are not supported; enter a Streamable HTTP/HTTPS URL"
+                .to_owned(),
+        ));
+    }
     match mcp_url_problem(raw_url, allow_insecure_http) {
         Some(UrlProblem::Required) => Err(invalid("MCP server URL must be non-empty".to_owned())),
         Some(UrlProblem::Invalid) => Err(invalid(match Url::parse(trimmed) {
@@ -2119,7 +2879,7 @@ fn sanitize_node(raw: &Value, depth: usize) -> Option<Value> {
         && list.iter().all(Value::is_string)
     {
         let surviving_props = out.get("properties").and_then(Value::as_object);
-        let mut seen = std::collections::HashSet::with_capacity(list.len());
+        let mut seen = HashSet::with_capacity(list.len());
         let filtered: Vec<Value> = list
             .iter()
             .filter_map(Value::as_str)
@@ -2211,6 +2971,7 @@ fn copy_schema_or_bool(
 
 fn auth_str(kind: McpAuthKind) -> &'static str {
     match kind {
+        McpAuthKind::Auto => "auto",
         McpAuthKind::None => "none",
         McpAuthKind::Token => "token",
         McpAuthKind::Headers => "headers",
@@ -2220,9 +2981,59 @@ fn auth_str(kind: McpAuthKind) -> &'static str {
 
 fn parse_auth(raw: &str) -> McpAuthKind {
     match raw {
-        "token" => McpAuthKind::Token,
+        "none" => McpAuthKind::None,
+        "token" | "bearer" => McpAuthKind::Token,
         "headers" => McpAuthKind::Headers,
         "oauth" => McpAuthKind::Oauth,
-        _ => McpAuthKind::None,
+        _ => McpAuthKind::Auto,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn humanizes_tool_names_and_extracts_read_only_and_schema_inputs() {
+        assert_eq!(humanize_mcp_tool_name("get_track_tags"), "Get Track Tags");
+        assert_eq!(
+            humanize_mcp_tool_name("readConsoleLogs"),
+            "Read Console Logs"
+        );
+        assert!(has_read_only_name_prefix("get_tracks"));
+        assert!(has_read_only_name_prefix("list-albums"));
+        assert!(has_read_only_name_prefix("inspectNode"));
+        assert!(!has_read_only_name_prefix("getter"));
+        assert!(!has_read_only_name_prefix("write_tags"));
+
+        let schema = to_json_schema(&json!({
+            "type": "object",
+            "properties": {
+                "limit": {"type": "integer", "description": "Max items"},
+                "trackIds": {"type": "array", "items": {"type": "integer"}, "description": "Target IDs"},
+                "query": {"type": "string", "description": "Search query"}
+            },
+            "required": ["query", "trackIds"]
+        }));
+        let inputs = extract_mcp_tool_inputs(&schema);
+        assert_eq!(inputs.len(), 3);
+        assert_eq!(inputs[0].name, "query");
+        assert!(inputs[0].required);
+        assert_eq!(inputs[0].type_label, "string");
+        assert_eq!(inputs[1].name, "trackIds");
+        assert!(inputs[1].required);
+        assert_eq!(inputs[1].type_label, "integer[]");
+        assert_eq!(inputs[2].name, "limit");
+        assert!(!inputs[2].required);
+        assert_eq!(inputs[2].type_label, "integer");
+    }
+
+    #[test]
+    fn rejects_stdio_urls_and_invalid_headers() {
+        assert!(validate_mcp_url("stdio://usr/local/bin/mcp", true).is_err());
+        assert!(is_valid_mcp_header_name("X-Api-Key"));
+        assert!(!is_valid_mcp_header_name("Bad Header"));
+        assert!(is_valid_mcp_header_value("Bearer abc.123"));
+        assert!(!is_valid_mcp_header_value("line1\r\nX-Evil: 1"));
     }
 }

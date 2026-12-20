@@ -289,9 +289,9 @@ fn path_validation_wal_and_memory_pragmas() {
 }
 
 fn fresh_schema_inventory(db: &LibraryDatabase) {
-    assert_eq!(CORE_TABLES_DDL.len(), 12);
+    assert_eq!(CORE_TABLES_DDL.len(), 18);
     assert_eq!(FTS_SCHEMA.len(), 4);
-    assert_eq!(LIBRARY_INDEXES_DDL.len(), 35);
+    assert_eq!(LIBRARY_INDEXES_DDL.len(), 36);
     let tables = names(
         db,
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
@@ -303,6 +303,7 @@ fn fresh_schema_inventory(db: &LibraryDatabase) {
     assert_eq!(
         tables,
         vec![
+            "column_presets",
             "conversations",
             "edit_batches",
             "edit_items",
@@ -310,10 +311,15 @@ fn fresh_schema_inventory(db: &LibraryDatabase) {
             "library_roots",
             "mcp_servers",
             "messages",
+            "provider_models",
             "providers",
             "settings",
+            "skill_resources",
+            "skills",
+            "track_forensics",
             "tracks",
             "tracks_fts",
+            "worklist_column_overrides",
             "worklist_tracks",
             "worklists",
         ]
@@ -345,6 +351,7 @@ fn fresh_schema_inventory(db: &LibraryDatabase) {
         "conversations_worklist_id_idx",
         "edit_items_batch_id_idx",
         "edit_items_track_id_idx",
+        "idx_track_forensics_verdict",
         "messages_conversation_id_idx",
         "tracks_added_at_idx",
         "tracks_added_desc_id",
@@ -1689,7 +1696,7 @@ fn settings_round_trip_validation_and_reset() {
     assert_eq!(initial, AppSettings::default());
     assert_eq!(initial.locale, Locale::EnUs);
     assert_eq!(initial.theme, ThemePreference::System);
-    assert_eq!(initial.color_theme, ColorThemeId::StudioStone);
+    assert_eq!(initial.color_theme, ColorThemeId::ArchivalStone);
     assert_eq!(initial.ui_font_size, UiFontSize::Default);
 
     repository.set_setting("locale", "\"zh-Hans\"").unwrap();
@@ -1710,7 +1717,15 @@ fn settings_round_trip_validation_and_reset() {
     assert_eq!(service.get().unwrap().theme, ThemePreference::System);
     assert_eq!(
         service.get().unwrap().color_theme,
-        ColorThemeId::StudioStone
+        ColorThemeId::ArchivalStone
+    );
+    // Legacy v1 palette strings seamlessly migrate to ArchivalStone.
+    repository
+        .set_setting("colorTheme", "\"phosphor-jade\"")
+        .unwrap();
+    assert_eq!(
+        service.get().unwrap().color_theme,
+        ColorThemeId::ArchivalStone
     );
     assert_eq!(service.get().unwrap().ui_font_size, UiFontSize::Default);
     repository.set_setting("uiFontSize", "{").unwrap();
@@ -1752,18 +1767,25 @@ fn settings_round_trip_validation_and_reset() {
         .set(SettingsPatch {
             locale: Some(Some(Locale::ZhHans)),
             theme: Some(Some(ThemePreference::Dark)),
-            color_theme: Some(Some(ColorThemeId::PhosphorJade)),
+            color_theme: Some(Some(ColorThemeId::WalnutBrass)),
             ui_font_size: Some(Some(UiFontSize::Large)),
             library: Some(Some(library)),
             playback: Some(Some(PlaybackSettings {
                 volume: 0.75,
-                transcode_fallback: false,
                 cache_limit_bytes: Some(128_000_000),
                 mode: rv_core::PlaybackMode::Sequential,
+                decoder_preferences: rv_core::DecoderPreferences {
+                    auto_fallback: false,
+                    ..rv_core::DecoderPreferences::default()
+                },
+                ..PlaybackSettings::default()
             })),
-            startup: Some(Some(rv_core::StartupSettings {
-                restore_workspace: false,
+            proxy: Some(Some(rv_core::NetworkProxySettings::Direct)),
+            lyrics: Some(Some(rv_core::LyricsSettings {
+                read_source: rv_core::LyricsReadSource::EmbeddedOnly,
+                ..rv_core::LyricsSettings::default()
             })),
+            transcode_presets: Some(Some(vec![])),
             diagnostics: Some(Some(rv_core::DiagnosticSettings {
                 log_level: LogLevel::Debug,
             })),
@@ -1779,13 +1801,23 @@ fn settings_round_trip_validation_and_reset() {
             SettingsKey::UiFontSize,
             SettingsKey::Library,
             SettingsKey::Playback,
-            SettingsKey::Startup,
+            SettingsKey::Proxy,
+            SettingsKey::Lyrics,
+            SettingsKey::TranscodePresets,
             SettingsKey::Diagnostics,
         ]
     );
     assert_eq!(updated.settings.locale, Locale::ZhHans);
-    assert_eq!(updated.settings.color_theme, ColorThemeId::PhosphorJade);
+    assert_eq!(updated.settings.color_theme, ColorThemeId::WalnutBrass);
     assert_eq!(updated.settings.ui_font_size, UiFontSize::Large);
+    assert_eq!(
+        updated.settings.proxy,
+        rv_core::NetworkProxySettings::Direct
+    );
+    assert_eq!(
+        updated.settings.lyrics.read_source,
+        rv_core::LyricsReadSource::EmbeddedOnly
+    );
     assert_eq!(updated.settings.diagnostics.log_level, LogLevel::Debug);
     assert_eq!(
         updated.settings.library.column_widths.get("title"),
@@ -1803,7 +1835,7 @@ fn settings_round_trip_validation_and_reset() {
         .unwrap();
     assert!(ignored.changed_keys.is_empty());
     assert_eq!(ignored.settings.locale, Locale::ZhHans);
-    assert_eq!(ignored.settings.color_theme, ColorThemeId::PhosphorJade);
+    assert_eq!(ignored.settings.color_theme, ColorThemeId::WalnutBrass);
     assert_eq!(ignored.settings.ui_font_size, UiFontSize::Large);
 
     let rejected = service
@@ -1821,9 +1853,9 @@ fn settings_round_trip_validation_and_reset() {
             .set(SettingsPatch {
                 playback: Some(Some(PlaybackSettings {
                     volume: f64::NAN,
-                    transcode_fallback: true,
                     cache_limit_bytes: Some(-1),
                     mode: rv_core::PlaybackMode::Sequential,
+                    ..PlaybackSettings::default()
                 })),
                 ..SettingsPatch::default()
             })
@@ -1858,7 +1890,7 @@ fn settings_round_trip_validation_and_reset() {
     assert_eq!(reset.settings.locale, Locale::EnUs);
     assert_eq!(reset.settings.diagnostics.log_level, LogLevel::Info);
     assert_eq!(reset.settings.theme, ThemePreference::Dark);
-    assert_eq!(reset.settings.color_theme, ColorThemeId::PhosphorJade);
+    assert_eq!(reset.settings.color_theme, ColorThemeId::WalnutBrass);
     assert_eq!(reset.settings.ui_font_size, UiFontSize::Large);
 
     // Every ColorThemeId persists under `"colorTheme"` and resets cleanly via SettingsKey::ALL.
@@ -1908,7 +1940,7 @@ fn settings_round_trip_validation_and_reset() {
     assert!(reset_all.changed_keys.contains(&SettingsKey::UiFontSize));
     assert_eq!(reset_all.changed_keys.len(), SettingsKey::ALL.len());
     assert_eq!(reset_all.settings, AppSettings::default());
-    assert_eq!(reset_all.settings.color_theme, ColorThemeId::StudioStone);
+    assert_eq!(reset_all.settings.color_theme, ColorThemeId::ArchivalStone);
     assert_eq!(reset_all.settings.ui_font_size, UiFontSize::Default);
     assert!(repository.get_setting("uiFontSize").unwrap().is_none());
 }
@@ -2406,7 +2438,7 @@ fn settings_playback_raw_workspace_and_track_cover_source_match_full_queries() {
     pb.cache_limit_bytes = Some(4096);
     settings
         .set(SettingsPatch {
-            playback: Some(Some(pb)),
+            playback: Some(Some(pb.clone())),
             ..SettingsPatch::default()
         })
         .unwrap();
@@ -2868,4 +2900,166 @@ fn reorder_worklist_tracks_handles_unknowns_duplicates_and_suffix_cross_referenc
         repo.worklist_track_ids(wl.id).unwrap(),
         vec![ids[0], ids[2], ids[1], ids[3]]
     );
+}
+
+#[test]
+fn cue_track_presence_and_key_or_embedded_removals_are_scoped_and_chunked() {
+    let (db, repo) = repo();
+    assert!(!repo.has_cue_tracks().unwrap());
+
+    let standalone = track("/lib/album.flac", "file:/lib/album.flac");
+    repo.upsert_tracks(std::slice::from_ref(&standalone))
+        .unwrap();
+    assert!(!repo.has_cue_tracks().unwrap());
+
+    let mut embedded_1 = track("/lib/album.flac", "cue:/lib/album.flac#1");
+    embedded_1.cue_path = Some("/lib/album.flac".to_owned());
+    embedded_1.cue_track_no = Some(1);
+    let mut embedded_2 = track("/lib/album.flac", "cue:/lib/album.flac#2");
+    embedded_2.cue_path = Some("/lib/album.flac".to_owned());
+    embedded_2.cue_track_no = Some(2);
+    let mut external = track("/lib/album.flac", "cue:/lib/album.cue#1");
+    external.cue_path = Some("/lib/album.cue".to_owned());
+    external.cue_track_no = Some(1);
+
+    repo.upsert_tracks(&[embedded_1.clone(), embedded_2.clone(), external.clone()])
+        .unwrap();
+    assert!(repo.has_cue_tracks().unwrap());
+    assert_eq!(
+        repo.list_embedded_cue_track_keys("/lib/album.flac")
+            .unwrap(),
+        vec![
+            "cue:/lib/album.flac#1".to_owned(),
+            "cue:/lib/album.flac#2".to_owned()
+        ]
+    );
+
+    // Removing embedded CUE tracks for `/lib/album.flac` leaves standalone and external `.cue` rows intact.
+    assert_eq!(
+        repo.remove_embedded_cue_tracks_for_path("/lib/album.flac")
+            .unwrap(),
+        2
+    );
+    assert!(
+        repo.list_embedded_cue_track_keys("/lib/album.flac")
+            .unwrap()
+            .is_empty()
+    );
+    assert!(repo.has_cue_tracks().unwrap());
+    assert_eq!(repo.view_counts(None).unwrap().all, 2);
+
+    // Remove the external CUE row by key and confirm `has_cue_tracks` becomes false.
+    assert_eq!(
+        repo.remove_tracks_by_keys(&[external.track_key.clone()])
+            .unwrap(),
+        1
+    );
+    assert!(!repo.has_cue_tracks().unwrap());
+    assert_eq!(repo.remove_tracks_by_keys(&[]).unwrap(), 0);
+
+    // Chunked (>400) key deletion and atomic rollback on failure.
+    let batch: Vec<NewTrack> = (0..450)
+        .map(|i| {
+            let path = format!("/chunk/t_{i:03}.flac");
+            track(&path, &format!("file:{path}"))
+        })
+        .collect();
+    repo.upsert_tracks(&batch).unwrap();
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "CREATE TRIGGER reject_chunk_delete BEFORE DELETE ON tracks
+             WHEN OLD.track_key = 'file:/chunk/t_425.flac'
+             BEGIN SELECT RAISE(ABORT, 'chunk delete rejected'); END;",
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let keys: Vec<String> = batch.iter().map(|t| t.track_key.clone()).collect();
+    assert!(repo.remove_tracks_by_keys(&keys).is_err());
+    // Because the transaction rolled back, the first chunk (`t_000`) must still exist.
+    assert_eq!(repo.view_counts(None).unwrap().all, 451);
+
+    // Deleting keys without triggering the abort removes all non-protected rows across chunks.
+    let safe_keys: Vec<String> = keys
+        .into_iter()
+        .filter(|k| k != "file:/chunk/t_425.flac")
+        .collect();
+    assert_eq!(repo.remove_tracks_by_keys(&safe_keys).unwrap(), 449);
+    assert_eq!(repo.view_counts(None).unwrap().all, 2);
+}
+
+#[test]
+fn v7_watched_folder_worklists_and_column_preset_cascades() {
+    let (db, repo) = repo();
+    let presets = crate::ColumnPresetsService::new(db.clone());
+    let initial_presets = presets.list_presets().unwrap();
+    assert_eq!(initial_presets.len(), 1);
+    assert!(initial_presets[0].is_default);
+    assert_eq!(
+        initial_presets[0].width_mode,
+        rv_core::ColumnWidthMode::Adaptive
+    );
+
+    // Create a custom preset and make it default.
+    let second = presets
+        .create_preset(&rv_core::CreateColumnPresetParams {
+            name: "Classical".to_owned(),
+            columns: vec![ColumnId::Title, ColumnId::Artist, ColumnId::Format],
+            width_mode: rv_core::ColumnWidthMode::Fixed,
+            set_as_default: true,
+        })
+        .unwrap();
+    assert!(second.is_default);
+    let after_create = presets.list_presets().unwrap();
+    assert_eq!(after_create[0].id, second.id);
+    assert!(after_create[0].is_default);
+    assert!(!after_create[1].is_default);
+
+    // Insert tracks inside and outside `/music/jazz`.
+    repo.upsert_tracks(&[
+        track("/music/jazz/a.flac", "file:/music/jazz/a.flac"),
+        track("/music/jazz/sub/b.flac", "file:/music/jazz/sub/b.flac"),
+        track("/music/rock/c.flac", "file:/music/rock/c.flac"),
+    ])
+    .unwrap();
+    let all_tracks = repo.query_tracks(&LibraryQuery::default()).unwrap();
+    let rock_id = all_tracks
+        .rows
+        .iter()
+        .find(|t| t.path == "/music/rock/c.flac")
+        .unwrap()
+        .id;
+
+    // Create a watched-folder worklist: auto-populates `/music/jazz/*` and blocks manual add/remove.
+    let watched = repo
+        .create_watched_worklist("Jazz", "/music/jazz", None)
+        .unwrap();
+    assert_eq!(watched.kind, rv_core::WorklistMode::WatchedFolder);
+    assert_eq!(watched.watched_root_path.as_deref(), Some("/music/jazz"));
+    assert_eq!(watched.track_count, 2);
+    assert_eq!(
+        repo.add_tracks_to_worklist(watched.id, &[rock_id])
+            .expect_err("watched-folder rejects manual add")
+            .code,
+        DatabaseErrorCode::Constraint
+    );
+    assert_eq!(
+        repo.remove_tracks_from_worklist(watched.id, &[rock_id])
+            .expect_err("watched-folder rejects manual remove")
+            .code,
+        DatabaseErrorCode::Constraint
+    );
+
+    // Attach a per-worklist column override and confirm deleting the worklist cascades it away.
+    let ov = presets
+        .set_worklist_override(&rv_core::SetWorklistColumnsParams {
+            worklist_id: watched.id,
+            preset_id: None,
+            columns: vec![ColumnId::Title, ColumnId::Duration],
+            width_mode: rv_core::ColumnWidthMode::Fixed,
+        })
+        .unwrap();
+    assert_eq!(ov.columns, vec![ColumnId::Title, ColumnId::Duration]);
+    repo.delete_worklist(watched.id).unwrap();
+    assert!(presets.get_worklist_override(watched.id).unwrap().is_none());
 }

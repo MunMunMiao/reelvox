@@ -29,7 +29,7 @@ use std::path::Path;
 
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
 
-use super::ui_roots::{THEME_FILE, production_files, ui_source_roots};
+use super::ui_roots::{KIT_COMPONENTS_DIR, THEME_FILE, production_files, ui_source_roots};
 use crate::Report;
 use crate::token::{Source, Sources, ident, punct};
 
@@ -55,6 +55,8 @@ enum Kind {
     Size,
     Color,
     Motion,
+    TailwindSpacing,
+    TailwindRadius,
 }
 
 impl Kind {
@@ -72,8 +74,51 @@ impl Kind {
             Self::Motion => {
                 "raw animation duration literal; use `rv_ui_kit::motion::{dur_*, delay_hover_reveal, transition_*, spring_*}` (only `rv_ui_kit::motion` defines timings)"
             }
+            Self::TailwindSpacing => {
+                "raw Tailwind spacing shorthand; use `rv_ui_kit::theme::metrics::SPACE_*` (`px(metrics::SPACE_*)`, `gap(metrics::SPACE_*)`, etc.) outside `rv-ui-kit` / `rv-components`"
+            }
+            Self::TailwindRadius => {
+                "raw Tailwind radius shorthand; use `rv_ui_kit::theme::metrics::RADIUS_*` (`.rounded(metrics::RADIUS_*)`) outside `rv-ui-kit` / `rv-components`"
+            }
         }
     }
+}
+
+fn is_tailwind_spacing_shorthand(name: &str) -> bool {
+    let Some((prefix, suffix)) = name.rsplit_once('_') else {
+        return false;
+    };
+    let valid_prefix = matches!(
+        prefix,
+        "p" | "px"
+            | "py"
+            | "pt"
+            | "pb"
+            | "pl"
+            | "pr"
+            | "m"
+            | "mx"
+            | "my"
+            | "mt"
+            | "mb"
+            | "ml"
+            | "mr"
+            | "gap"
+            | "gap_x"
+            | "gap_y"
+    );
+    if !valid_prefix {
+        return false;
+    }
+    matches!(suffix, "0p5" | "1p5" | "2p5" | "3p5")
+        || suffix.parse::<u32>().is_ok_and(|n| (1..=16).contains(&n))
+}
+
+fn is_tailwind_radius_shorthand(name: &str) -> bool {
+    matches!(
+        name,
+        "rounded_sm" | "rounded_md" | "rounded_lg" | "rounded_xl" | "rounded_2xl" | "rounded_3xl"
+    )
 }
 
 #[derive(Default, Debug)]
@@ -93,6 +138,8 @@ struct Context {
     color_allowed: bool,
     /// The motion module may define raw animation durations.
     motion_allowed: bool,
+    /// Whether zero-arg Tailwind spacing/radius shorthands are banned (all business UI crates outside `rv-ui-kit` / `rv-components`).
+    ban_tailwind_shorthands: bool,
     /// Inside an animation/motion constructor's arguments.
     motion: bool,
 }
@@ -263,6 +310,19 @@ fn scan_stream(stream: TokenStream, context: Context, sites: &mut Sites) {
             continue;
         };
         if method {
+            if context.ban_tailwind_shorthands && args.stream().is_empty() {
+                let name_str = name.to_string();
+                let line = name.span().start().line;
+                if is_tailwind_spacing_shorthand(&name_str) {
+                    sites
+                        .violations
+                        .push((line, Kind::TailwindSpacing, format!(".{name_str}()")));
+                } else if is_tailwind_radius_shorthand(&name_str) {
+                    sites
+                        .violations
+                        .push((line, Kind::TailwindRadius, format!(".{name_str}()")));
+                }
+            }
             continue;
         }
         let line = name.span().start().line;
@@ -391,13 +451,19 @@ fn scalable_pixel_tokens(stream: TokenStream) -> Vec<(usize, String)> {
     found
 }
 
-fn scan(source: &Source, color_allowed: bool, motion_allowed: bool) -> Sites {
+fn scan(
+    source: &Source,
+    color_allowed: bool,
+    motion_allowed: bool,
+    ban_tailwind_shorthands: bool,
+) -> Sites {
     let mut sites = Sites::default();
     let context = Context {
         in_const: false,
         type_size: false,
         color_allowed,
         motion_allowed,
+        ban_tailwind_shorthands,
         motion: false,
     };
     scan_stream(source.production_tokens(), context, &mut sites);
@@ -417,10 +483,12 @@ fn check_with_caps(sources: &Sources, caps: &[(&str, usize, &str)], report: &mut
     for (path, source) in files {
         scanned += 1;
         let rel = path.strip_prefix(root).unwrap_or(path);
+        let in_ui_kit = rel.starts_with(KIT_COMPONENTS_DIR) || rel.starts_with("crates/rv-ui-kit/");
         let sites = scan(
             source,
             rel == Path::new(THEME_FILE),
             rel == Path::new(MOTION_FILE),
+            !in_ui_kit,
         );
         if rel == Path::new(THEME_FILE) {
             for (line, name) in scalable_pixel_tokens(source.production_tokens()) {
@@ -541,6 +609,7 @@ mod tests {
             &Source::parse(text).expect("valid Rust tokens"),
             false,
             false,
+            true,
         )
     }
 
@@ -671,7 +740,7 @@ mod tests {
         assert_eq!(report.errors.len(), 1, "{:#?}", report.errors);
         assert!(report.errors[0].starts_with("crates/rv-ui-kit/src/theme.rs:3: `px(13.)`"));
         // Components are Layer-2 consumers of tokens, not a token source.
-        let report = report_for(&[("crates/rv-ui-kit/src/components/modal_dialog.rs", theme)]);
+        let report = report_for(&[("crates/rv-components/src/modal_dialog.rs", theme)]);
         assert_eq!(report.errors.len(), 3, "{:#?}", report.errors);
     }
 
@@ -854,7 +923,7 @@ mod tests {
 const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(200);
 const COPIED_RESET_DELAY: Duration = Duration::from_millis(1400);
 "#;
-        let report = report_for(&[("crates/rv-ui-kit/src/components/marquee_text.rs", code)]);
+        let report = report_for(&[("crates/rv-components/src/marquee_text.rs", code)]);
         assert!(report.errors.is_empty(), "{:#?}", report.errors);
     }
 
@@ -987,6 +1056,24 @@ pub const MOTION_SLIDE_SM: Pixels = px(4.);
                 }
             }
         }
+    }
+
+    #[test]
+    fn raw_tailwind_spacing_and_radius_shorthands_are_rejected_in_business_crates() {
+        let report = report_for(&[
+            (
+                "crates/plugins/demo/src/view.rs",
+                "fn view() { div().p_4().gap_2().rounded_lg(); }",
+            ),
+            (
+                "crates/rv-components/src/card.rs",
+                "fn ok() { div().p_4().gap_2().rounded_lg(); }",
+            ),
+        ]);
+        assert_eq!(report.errors.len(), 3, "{:?}", report.errors);
+        assert!(report.errors[0].contains("`.p_4()`"));
+        assert!(report.errors[1].contains("`.gap_2()`"));
+        assert!(report.errors[2].contains("`.rounded_lg()`"));
     }
 
     #[test]

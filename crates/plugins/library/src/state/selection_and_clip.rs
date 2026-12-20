@@ -2,51 +2,16 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use gpui_kit::{AppContext as _, Context};
+use rv_components::ToastTone;
 use rv_core::{
-    AppSettings, ColumnId, EditSource, FieldAction, LibrarySettings, PasteMode, PasteTracksParams,
-    ReorderWorklistParams, RpcErrorPayload, SelectionOutput, SettingsPatch, SettingsSnapshot,
-    SortDir, SortField, SortSpec, TagValuePolicy, TrackClipboard, TrackClipboardMode,
-    TrackEditPlan, UndoBatchParams, UpdateTagsInput, WorklistReorder, normalize_visible_columns,
-    validate_tag_value,
+    AppSettings, ColumnId, ColumnWidthMode, LibrarySettings, PasteMode, PasteTracksParams,
+    ReorderWorklistParams, RpcErrorPayload, SelectionOutput, SetWorklistColumnsParams,
+    SettingsPatch, SettingsSnapshot, SortDir, SortField, SortSpec, TrackClipboard,
+    TrackClipboardMode, UndoBatchParams, WorklistReorder, normalize_visible_columns,
 };
 use rv_i18n::{t, t_args};
-use rv_ui_kit::components::ToastTone;
 
 use super::{LibraryState, PLAYLIST_HISTORY_LIMIT, PlaylistUndoEntry};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InlineTagField {
-    Title,
-    Artist,
-    Album,
-    AlbumArtist,
-    Genre,
-    Year,
-    TrackNo,
-    DiscNo,
-}
-
-impl InlineTagField {
-    pub(crate) fn tag_key(self) -> &'static str {
-        match self {
-            Self::Title => "TITLE",
-            Self::Artist => "ARTIST",
-            Self::Album => "ALBUM",
-            Self::AlbumArtist => "ALBUMARTIST",
-            Self::Genre => "GENRE",
-            Self::Year => "DATE",
-            Self::TrackNo => "TRACKNUMBER",
-            Self::DiscNo => "DISCNUMBER",
-        }
-    }
-
-    pub(crate) fn validation_key(self) -> &'static str {
-        match self {
-            Self::Year => "YEAR",
-            _ => self.tag_key(),
-        }
-    }
-}
 
 fn trim_history(entries: &mut Vec<PlaylistUndoEntry>) {
     if entries.len() > PLAYLIST_HISTORY_LIMIT {
@@ -123,6 +88,70 @@ impl LibraryState {
         cx.notify();
     }
 
+    pub fn play_next_tracks(&mut self, track_ids: Vec<i64>, cx: &mut Context<Self>) {
+        self.enqueue_playback_tracks(track_ids, true, cx);
+    }
+
+    pub fn append_tracks_to_queue(&mut self, track_ids: Vec<i64>, cx: &mut Context<Self>) {
+        self.enqueue_playback_tracks(track_ids, false, cx);
+    }
+
+    fn enqueue_playback_tracks(
+        &mut self,
+        track_ids: Vec<i64>,
+        play_next: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let ids: Vec<i64> = track_ids.into_iter().filter(|&id| id > 0).collect();
+        let Some(&first_id) = ids.first() else {
+            return;
+        };
+
+        let queue_empty = self.app.transport().state().queue.is_empty();
+        if queue_empty {
+            let query = self.query.clone();
+            self.app
+                .playback()
+                .play_or_toggle_track(first_id, Some(query));
+        }
+
+        let ids_for_queue = if queue_empty { ids[1..].to_vec() } else { ids };
+        if !ids_for_queue.is_empty() {
+            drop(self.app.playback().run_serialized(move |app| {
+                let snap = app.transport().state();
+                let Some(template) = snap.queue.first().copied() else {
+                    return;
+                };
+                let mut next_queue = (*snap.queue).clone();
+                let insert_at = if play_next {
+                    snap.track_id
+                        .and_then(|curr_id| next_queue.iter().position(|q| q.id == curr_id))
+                        .map(|ix| (ix + 1).min(next_queue.len()))
+                        .unwrap_or(next_queue.len())
+                } else {
+                    next_queue.len()
+                };
+                let new_items = ids_for_queue.into_iter().map(|id| {
+                    let mut item = template;
+                    item.id = id;
+                    item
+                });
+                next_queue.splice(insert_at..insert_at, new_items);
+                app.transport().set_queue(next_queue);
+            }));
+        }
+
+        let locale = self.host.services().locale(cx);
+        let key = if play_next {
+            "library.contextMenu.queuedNextToast"
+        } else {
+            "library.contextMenu.queuedEndToast"
+        };
+        self.host
+            .services()
+            .push_toast(t(locale, key).to_owned(), ToastTone::Ok, cx);
+    }
+
     pub fn copy_tracks(
         &mut self,
         track_ids: Vec<i64>,
@@ -133,6 +162,10 @@ impl LibraryState {
             return;
         };
         if track_ids.is_empty() {
+            return;
+        }
+        if matches!(mode, TrackClipboardMode::Cut) && self.is_worklist_watched(from_worklist_id) {
+            self.push_watched_locked_toast(cx);
             return;
         }
         let rows: Vec<_> = track_ids
@@ -159,6 +192,10 @@ impl LibraryState {
         let Some(target_worklist_id) = self.active_worklist_id else {
             return;
         };
+        if self.is_worklist_watched(target_worklist_id) {
+            self.push_watched_locked_toast(cx);
+            return;
+        }
         if self.order_commits_in_flight.contains(&target_worklist_id) {
             return;
         }
@@ -432,110 +469,6 @@ impl LibraryState {
         .detach();
     }
 
-    pub fn update_inline_tag(
-        &mut self,
-        track_id: i64,
-        field: InlineTagField,
-        raw_value: String,
-        cx: &mut Context<Self>,
-    ) {
-        self.update_inline_tag_with_callback(track_id, field, raw_value, cx, |_, _, _| {});
-    }
-
-    pub(crate) fn update_inline_tag_with_callback(
-        &mut self,
-        track_id: i64,
-        field: InlineTagField,
-        raw_value: String,
-        cx: &mut Context<Self>,
-        on_done: impl FnOnce(&mut Self, Result<(), String>, &mut Context<Self>) + 'static,
-    ) {
-        let validation_key = field.validation_key();
-        let tag_key = field.tag_key();
-        let policy = match field {
-            InlineTagField::Year | InlineTagField::TrackNo | InlineTagField::DiscNo => {
-                TagValuePolicy::Structured
-            }
-            _ => TagValuePolicy::Raw,
-        };
-        if let Err(err) = validate_tag_value(validation_key, &raw_value, policy) {
-            let message = err.to_string();
-            self.host
-                .services()
-                .push_toast(message.clone(), ToastTone::Err, cx);
-            on_done(self, Err(message), cx);
-            return;
-        }
-
-        let trimmed = raw_value.trim();
-        let action = if trimmed.is_empty() {
-            FieldAction::Clear
-        } else {
-            FieldAction::Set {
-                values: vec![trimmed.to_owned()],
-            }
-        };
-        let mut fields = BTreeMap::new();
-        fields.insert(tag_key.to_owned(), action);
-
-        let input = UpdateTagsInput {
-            source: Some(EditSource::UiSingle),
-            summary: String::new(),
-            edits: vec![TrackEditPlan {
-                track_id,
-                fields,
-                cover: None,
-            }],
-        };
-
-        let app = self.app.clone();
-        let host = self.host.clone();
-        rv_plugin_api::tasks::spawn_task(
-            &host,
-            cx,
-            async move {
-                let res = app.update_tags(input).await;
-                let rev = app.library_session().current_write_revision();
-                (res, rev)
-            },
-            move |state, (result, write_rev), cx| match result {
-                Ok(res) => {
-                    let locale = state.host.services().locale(cx);
-                    state
-                        .host
-                        .services()
-                        .set_last_edit_batch_id(Some(res.batch_id), cx);
-                    if res.unsaved_warnings.is_empty() {
-                        state.host.services().push_toast(
-                            t(locale, "library.inlineEdit.toast.saved").to_owned(),
-                            ToastTone::Ok,
-                            cx,
-                        );
-                        state.finish_background_write(write_rev, false, cx);
-                        on_done(state, Ok(()), cx);
-                    } else {
-                        let msg =
-                            t(locale, "library.inlineEdit.unsaved.readBackMismatch").to_owned();
-                        state
-                            .host
-                            .services()
-                            .push_toast(msg.clone(), ToastTone::Err, cx);
-                        state.finish_background_write(write_rev, false, cx);
-                        on_done(state, Err(msg), cx);
-                    }
-                }
-                Err(err) => {
-                    let msg = err.message;
-                    state
-                        .host
-                        .services()
-                        .push_toast(msg.clone(), ToastTone::Err, cx);
-                    on_done(state, Err(msg), cx);
-                }
-            },
-        );
-    }
-
     pub fn undo_last_edit_batch(&mut self, cx: &mut Context<Self>) {
         let Some(batch_id) = self.host.services().last_edit_batch_id(cx) else {
             return;
@@ -575,27 +508,44 @@ impl LibraryState {
     }
 
     pub fn toggle_column(&mut self, col: ColumnId, cx: &mut Context<Self>) {
-        let mut library = self.settings.library.clone();
-        if let Some(pos) = library.columns.iter().position(|c| *c == col) {
-            if library.columns.len() <= 1 {
+        let mut cols = self.effective_columns.clone();
+        if let Some(pos) = cols.iter().position(|c| *c == col) {
+            if cols.len() <= 1 {
                 return;
             }
-            library.columns.remove(pos);
+            cols.remove(pos);
         } else {
-            library.columns.push(col);
+            cols.push(col);
         }
-        library.columns = normalize_visible_columns(&library.columns);
-        self.persist_library_settings(library, cx);
+        let normalized = normalize_visible_columns(&cols);
+        self.apply_worklist_or_library_columns(normalized, self.effective_auto_size, cx);
     }
 
     pub fn set_columns_order(&mut self, cols: Vec<ColumnId>, cx: &mut Context<Self>) {
-        let mut library = self.settings.library.clone();
-        library.columns = normalize_visible_columns(&cols);
-        self.persist_library_settings(library, cx);
+        let normalized = normalize_visible_columns(&cols);
+        self.apply_worklist_or_library_columns(normalized, self.effective_auto_size, cx);
     }
 
     pub fn reset_columns(&mut self, cx: &mut Context<Self>) {
         let library = AppSettings::default().library;
+        if let Some(worklist_id) = self.active_worklist_id {
+            let app = self.app.clone();
+            let task = cx.background_spawn(async move {
+                let _ = app.clear_worklist_columns_override_blocking(worklist_id);
+                app.get_worklist_columns_blocking(worklist_id).ok()
+            });
+            cx.spawn(async move |this, cx| {
+                let ov = task.await;
+                let _ = this.update(cx, |state, cx| {
+                    if state.active_worklist_id == Some(worklist_id) {
+                        state.worklist_column_override = ov;
+                        state.recompute_effective_columns();
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
         self.persist_library_settings(library, cx);
     }
 
@@ -612,13 +562,66 @@ impl LibraryState {
     }
 
     pub fn set_auto_size_columns(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.apply_worklist_or_library_columns(self.effective_columns.clone(), enabled, cx);
+    }
+
+    fn apply_worklist_or_library_columns(
+        &mut self,
+        cols: Vec<ColumnId>,
+        auto_size: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.effective_columns = cols.clone();
+        self.effective_auto_size = auto_size;
         let mut library = self.settings.library.clone();
-        library.auto_size_columns = enabled;
+        library.columns = cols.clone();
+        library.auto_size_columns = auto_size;
+
+        let default_preset_id = self
+            .column_presets
+            .iter()
+            .find(|p| p.is_default)
+            .or_else(|| self.column_presets.first())
+            .map(|p| p.id);
+        let has_explicit_worklist_override = self
+            .worklist_column_override
+            .as_ref()
+            .is_some_and(|ov| ov.preset_id != default_preset_id);
+        if let Some(worklist_id) = self.active_worklist_id
+            && has_explicit_worklist_override
+        {
+            let width_mode = if auto_size {
+                ColumnWidthMode::Adaptive
+            } else {
+                ColumnWidthMode::Fixed
+            };
+            let params = SetWorklistColumnsParams {
+                worklist_id,
+                preset_id: None,
+                columns: cols,
+                width_mode,
+            };
+            let app = self.app.clone();
+            let task =
+                cx.background_spawn(async move { app.set_worklist_columns_blocking(&params) });
+            cx.spawn(async move |this, cx| {
+                if let Ok(ov) = task.await {
+                    let _ = this.update(cx, |state, cx| {
+                        if state.active_worklist_id == Some(worklist_id) {
+                            state.worklist_column_override = Some(ov);
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .detach();
+        }
         self.persist_library_settings(library, cx);
     }
 
     fn persist_library_settings(&mut self, library: LibrarySettings, cx: &mut Context<Self>) {
         self.settings.library = library.clone();
+        self.recompute_effective_columns();
         self.settings_revision = self.settings_revision.wrapping_add(1);
         self.settings_writes.pending_library = Some(library);
         self.pump_settings_writes(cx);
@@ -663,6 +666,7 @@ impl LibraryState {
                     && let Some(confirmed) = &self.settings_writes.confirmed_settings
                 {
                     self.settings.library = confirmed.library.clone();
+                    self.recompute_effective_columns();
                     self.settings_revision = self.settings_revision.wrapping_add(1);
                 }
                 self.host
@@ -706,5 +710,6 @@ impl LibraryState {
             self.settings_revision = self.settings_revision.wrapping_add(1);
         }
         self.settings = next;
+        self.recompute_effective_columns();
     }
 }

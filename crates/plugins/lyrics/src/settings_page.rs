@@ -1,27 +1,28 @@
-//! Application Settings → Lyrics page.
+//! Application Settings → Lyrics page (`settings.nav.lyricsGeneral`).
 //!
-//! Two independently persisted choices decide every lyrics read and write: where to read from
-//! and where to save to. The page writes `AppService::set_lyrics_settings` immediately and
-//! broadcasts [`HostEvent::PluginSettingsChanged`], so an open tab's `⚙` popover reflects the
-//! change without reopening anything.
+//! Renders 3 grouped cards (`RadioListCard` for read priority & save target, plus a
+//! `SettingsCard` with `MonoDropdownSelect` for external `.lrc` encoding & timestamp precision)
+//! inside a [`ScrollArea`].
 
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::base::LogicalStyledExt as _;
-use gpui_kit::component::input::InputState;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyView, App, Context, Entity, FocusHandle, IntoElement, ParentElement, Render, Styled,
-    Subscription, Window, div, px,
+    AnyView, App, Context, Entity, FocusHandle, IntoElement, ParentElement, Render, ScrollHandle,
+    Styled, Subscription, Window, div, px,
 };
-use rv_core::RpcErrorPayload;
-use rv_media::lyrics::{LyricsPluginSettings, LyricsReadSource, LyricsSaveTarget};
+use rv_components::{
+    ControlSize, FieldRow, InputState, MonoButton, MonoButtonVariant, MonoDropdownSelect,
+    RadioListCard, RadioListOption, ScrollArea, SectionHeader, SelectOption, SettingsCard,
+    ToastTone,
+};
+use rv_core::{
+    LrcFileEncoding, LrcTimestampPrecision, LyricsReadSource, LyricsSaveTarget, LyricsSettings,
+    RpcErrorPayload,
+};
 use rv_plugin_api::settings::{SettingsPage, SettingsPageChrome, SettingsPageView};
 use rv_plugin_api::tasks::spawn_blocking;
 use rv_plugin_api::{HostEvent, PluginHost, SettingsSearchContribution};
-use rv_ui_kit::components::{
-    FieldRow, MonoButton, MonoButtonSize, MonoButtonVariant, SectionHeader, ToastTone,
-    compact_select_end,
-};
 use rv_ui_kit::theme::metrics;
 
 use crate::state::{LYRICS_PLUGIN, LyricsSettingsSync};
@@ -47,6 +48,7 @@ pub const LYRICS_SETTINGS_PAGE_ID: &str = "general";
 pub struct LyricsSettingsPage {
     host: PluginHost,
     settings_sync: LyricsSettingsSync,
+    scroll: ScrollHandle,
     _events: Subscription,
 }
 
@@ -65,13 +67,14 @@ impl LyricsSettingsPage {
         let mut page = Self {
             host,
             settings_sync: LyricsSettingsSync::default(),
+            scroll: ScrollHandle::new(),
             _events: subscription,
         };
         page.load_settings(cx);
         page
     }
 
-    fn settings(&self) -> LyricsPluginSettings {
+    fn settings(&self) -> LyricsSettings {
         self.settings_sync.current()
     }
 
@@ -91,7 +94,7 @@ impl LyricsSettingsPage {
     fn finish_load(
         &mut self,
         generation: u64,
-        result: Result<LyricsPluginSettings, RpcErrorPayload>,
+        result: Result<LyricsSettings, RpcErrorPayload>,
         cx: &mut Context<Self>,
     ) {
         let Ok(loaded) = result else {
@@ -102,7 +105,7 @@ impl LyricsSettingsPage {
         }
     }
 
-    fn apply(&mut self, next: LyricsPluginSettings, cx: &mut Context<Self>) {
+    fn apply(&mut self, next: LyricsSettings, cx: &mut Context<Self>) {
         if next == self.settings() {
             return;
         }
@@ -112,12 +115,7 @@ impl LyricsSettingsPage {
         cx.notify();
     }
 
-    fn flush_write(
-        &mut self,
-        generation: u64,
-        settings: LyricsPluginSettings,
-        cx: &mut Context<Self>,
-    ) {
+    fn flush_write(&mut self, generation: u64, settings: LyricsSettings, cx: &mut Context<Self>) {
         let app = self.host.services().app(cx);
         spawn_blocking(
             &self.host,
@@ -130,7 +128,7 @@ impl LyricsSettingsPage {
     fn finish_write(
         &mut self,
         generation: u64,
-        result: Result<LyricsPluginSettings, RpcErrorPayload>,
+        result: Result<LyricsSettings, RpcErrorPayload>,
         cx: &mut Context<Self>,
     ) {
         match result {
@@ -177,6 +175,18 @@ impl LyricsSettingsPage {
         next.save_target = value;
         self.apply(next, cx);
     }
+
+    fn set_lrc_encoding(&mut self, value: LrcFileEncoding, cx: &mut Context<Self>) {
+        let mut next = self.settings();
+        next.lrc_encoding = value;
+        self.apply(next, cx);
+    }
+
+    fn set_timestamp_precision(&mut self, value: LrcTimestampPrecision, cx: &mut Context<Self>) {
+        let mut next = self.settings();
+        next.timestamp_precision = value;
+        self.apply(next, cx);
+    }
 }
 
 impl Render for LyricsSettingsPage {
@@ -184,90 +194,149 @@ impl Render for LyricsSettingsPage {
         let theme = self.host.services().theme(cx);
         let settings = self.settings();
 
-        let read_trigger = MonoButton::new(
-            "lyrics-settings-read-source",
-            read_source_label(settings.read_source, &self.host, cx),
-        )
-        .size(MonoButtonSize::Xs)
-        .build(&theme, cx);
+        let read_title = self.host.t("lyrics.settings.readSource", cx);
         let read_view = cx.weak_entity();
-        let read_control = compact_select_end(
-            read_trigger,
-            read_options(settings.read_source, &self.host, cx),
+        let read_card = RadioListCard::new(
+            "lyrics-settings-read-source",
+            "lyrics-settings-read-source-group",
+            read_title.clone(),
+            read_radio_options(settings.read_source, &self.host, cx),
             theme,
-            move |value, cx| {
-                let _ = read_view.update(cx, |page, cx| page.set_read_source(value, cx));
-            },
-        );
-
-        let save_trigger = MonoButton::new(
-            "lyrics-settings-save-target",
-            save_target_label(settings.save_target, &self.host, cx),
         )
-        .size(MonoButtonSize::Xs)
-        .build(&theme, cx);
+        .on_select(move |value, _, cx| {
+            let _ = read_view.update(cx, |page, cx| page.set_read_source(value, cx));
+        });
+
+        let save_title = self.host.t("lyrics.settings.saveTarget", cx);
         let save_view = cx.weak_entity();
-        let save_control = compact_select_end(
-            save_trigger,
-            save_options(settings.save_target, &self.host, cx),
+        let save_card = RadioListCard::new(
+            "lyrics-settings-save-target",
+            "lyrics-settings-save-target-group",
+            save_title.clone(),
+            save_radio_options(settings.save_target, &self.host, cx),
             theme,
-            move |value, cx| {
-                let _ = save_view.update(cx, |page, cx| page.set_save_target(value, cx));
-            },
-        );
+        )
+        .on_select(move |value, _, cx| {
+            let _ = save_view.update(cx, |page, cx| page.set_save_target(value, cx));
+        });
+
+        let encoding_view = cx.weak_entity();
+        let encoding_control = MonoDropdownSelect::new(
+            "lyrics-settings-lrc-encoding",
+            lrc_encoding_label(settings.lrc_encoding, &self.host, cx),
+            encoding_options(settings.lrc_encoding, &self.host, cx),
+            theme,
+        )
+        .size(ControlSize::Default)
+        .align_end()
+        .on_select(move |value, _, cx| {
+            let _ = encoding_view.update(cx, |page, cx| page.set_lrc_encoding(value, cx));
+        });
+
+        let precision_view = cx.weak_entity();
+        let precision_control = MonoDropdownSelect::new(
+            "lyrics-settings-timestamp-precision",
+            timestamp_precision_label(settings.timestamp_precision, &self.host, cx),
+            precision_options(settings.timestamp_precision, &self.host, cx),
+            theme,
+        )
+        .size(ControlSize::Default)
+        .align_end()
+        .on_select(move |value, _, cx| {
+            let _ = precision_view.update(cx, |page, cx| page.set_timestamp_precision(value, cx));
+        });
+
+        let format_card = SettingsCard::new("lyrics-settings-format-card", theme)
+            .field_row(
+                FieldRow::new(
+                    "lyrics-settings-lrc-encoding-row",
+                    self.host.t("lyrics.settings.lrcEncoding", cx),
+                    theme,
+                )
+                .control(encoding_control),
+            )
+            .field_row(
+                FieldRow::new(
+                    "lyrics-settings-timestamp-precision-row",
+                    self.host.t("lyrics.settings.timestampPrecision", cx),
+                    theme,
+                )
+                .control(precision_control),
+            );
 
         let reset = MonoButton::new(
             "lyrics-settings-reset",
             self.host.t("lyrics.settings.reset", cx),
         )
         .variant(MonoButtonVariant::Secondary)
-        .size(MonoButtonSize::Sm)
+        .size(ControlSize::Default)
         .build(&theme, cx)
-        .on_click(cx.listener(|page, _, _, cx| page.apply(LyricsPluginSettings::default(), cx)));
+        .on_click(cx.listener(|page, _, _, cx| page.apply(LyricsSettings::default(), cx)));
+
+        let sections = div()
+            .w_full()
+            .py(metrics::SPACE_12)
+            .flex()
+            .flex_col()
+            .gap(metrics::SPACE_12)
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(metrics::SPACE_4)
+                    .child(SectionHeader::new(
+                        "lyrics-settings-read-section",
+                        read_title,
+                        theme,
+                    ))
+                    .child(read_card),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(metrics::SPACE_4)
+                    .child(SectionHeader::new(
+                        "lyrics-settings-save-section",
+                        save_title,
+                        theme,
+                    ))
+                    .child(save_card),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(metrics::SPACE_4)
+                    .child(SectionHeader::new(
+                        "lyrics-settings-storage",
+                        self.host.t("lyrics.settings.storageTitle", cx),
+                        theme,
+                    ))
+                    .child(format_card),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .px(metrics::SPACE_24)
+                    .pb(metrics::SPACE_12)
+                    .flex_row_dir(cx)
+                    .justify_end()
+                    .child(reset),
+            );
 
         div()
             .id("lyrics-settings-page")
             .test_support()
             .size_full()
             .min_w(px(0.))
-            .overflow_y_scroll()
+            .min_h(px(0.))
             .flex()
             .flex_col()
-            .gap_4()
-            .child(SectionHeader::new(
-                "lyrics-settings-storage",
-                self.host.t("lyrics.settings.storageTitle", cx),
-                theme,
-            ))
-            .child(
-                FieldRow::new(
-                    "lyrics-settings-read-source-row",
-                    self.host.t("lyrics.settings.readSource", cx),
-                    theme,
-                )
-                .hint(Some(
-                    self.host.t("lyrics.settings.readSourceHint", cx).into(),
-                ))
-                .control(read_control),
-            )
-            .child(
-                FieldRow::new(
-                    "lyrics-settings-save-target-row",
-                    self.host.t("lyrics.settings.saveTarget", cx),
-                    theme,
-                )
-                .hint(Some(
-                    self.host.t("lyrics.settings.saveTargetHint", cx).into(),
-                ))
-                .control(save_control),
-            )
-            .child(
-                div()
-                    .px(metrics::SPACE_24)
-                    .flex_row_dir(cx)
-                    .justify_end()
-                    .child(reset),
-            )
+            .child(ScrollArea::new("lyrics-settings-scroll", self.scroll.clone()).child(sections))
     }
 }
 
@@ -304,8 +373,8 @@ pub(crate) fn settings_search_entries(
             page_id: LYRICS_SETTINGS_PAGE_ID,
             item_id: "lyrics-read-source".to_owned(),
             title: host.t("lyrics.settings.readSource", cx),
-            subtitle: Some(host.t("lyrics.settings.readSourceHint", cx)),
-            keywords: ["lyrics", "read", "source", "lrc", "tag"]
+            subtitle: None,
+            keywords: ["lyrics", "read", "source", "priority", "lrc", "tag"]
                 .into_iter()
                 .map(str::to_owned)
                 .collect(),
@@ -314,8 +383,28 @@ pub(crate) fn settings_search_entries(
             page_id: LYRICS_SETTINGS_PAGE_ID,
             item_id: "lyrics-save-target".to_owned(),
             title: host.t("lyrics.settings.saveTarget", cx),
-            subtitle: Some(host.t("lyrics.settings.saveTargetHint", cx)),
+            subtitle: None,
             keywords: ["lyrics", "save", "target", "lrc", "tag"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+        },
+        SettingsSearchContribution {
+            page_id: LYRICS_SETTINGS_PAGE_ID,
+            item_id: "lyrics-lrc-encoding".to_owned(),
+            title: host.t("lyrics.settings.lrcEncoding", cx),
+            subtitle: None,
+            keywords: ["lyrics", "lrc", "encoding", "utf-8", "bom"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+        },
+        SettingsSearchContribution {
+            page_id: LYRICS_SETTINGS_PAGE_ID,
+            item_id: "lyrics-timestamp-precision".to_owned(),
+            title: host.t("lyrics.settings.timestampPrecision", cx),
+            subtitle: None,
+            keywords: ["lyrics", "lrc", "timestamp", "precision", "milliseconds"]
                 .into_iter()
                 .map(str::to_owned)
                 .collect(),
@@ -325,27 +414,27 @@ pub(crate) fn settings_search_entries(
 
 fn read_source_label(value: LyricsReadSource, host: &PluginHost, cx: &App) -> String {
     let key = match value {
-        LyricsReadSource::EmbeddedFirst => "lyrics.settings.readEmbeddedFirst",
-        LyricsReadSource::SidecarFirst => "lyrics.settings.readSidecarFirst",
+        LyricsReadSource::EmbeddedFirstThenLrc => "lyrics.settings.readEmbeddedFirst",
+        LyricsReadSource::LrcFirstThenEmbedded => "lyrics.settings.readSidecarFirst",
         LyricsReadSource::EmbeddedOnly => "lyrics.settings.readEmbeddedOnly",
-        LyricsReadSource::SidecarOnly => "lyrics.settings.readSidecarOnly",
+        LyricsReadSource::ExternalLrcOnly => "lyrics.settings.readSidecarOnly",
     };
     host.t(key, cx)
 }
 
-fn read_options(
+fn read_radio_options(
     current: LyricsReadSource,
     host: &PluginHost,
     cx: &App,
-) -> Vec<(String, String, LyricsReadSource, bool)> {
+) -> Vec<RadioListOption<LyricsReadSource>> {
     [
         (
             "lyrics-settings-read-embedded-first",
-            LyricsReadSource::EmbeddedFirst,
+            LyricsReadSource::EmbeddedFirstThenLrc,
         ),
         (
             "lyrics-settings-read-sidecar-first",
-            LyricsReadSource::SidecarFirst,
+            LyricsReadSource::LrcFirstThenEmbedded,
         ),
         (
             "lyrics-settings-read-embedded-only",
@@ -353,13 +442,13 @@ fn read_options(
         ),
         (
             "lyrics-settings-read-sidecar-only",
-            LyricsReadSource::SidecarOnly,
+            LyricsReadSource::ExternalLrcOnly,
         ),
     ]
     .into_iter()
     .map(|(id, value)| {
-        (
-            id.to_owned(),
+        RadioListOption::new(
+            id,
             read_source_label(value, host, cx),
             value,
             value == current,
@@ -371,36 +460,103 @@ fn read_options(
 fn save_target_label(value: LyricsSaveTarget, host: &PluginHost, cx: &App) -> String {
     let key = match value {
         LyricsSaveTarget::EmbeddedOnly => "lyrics.settings.saveEmbeddedOnly",
-        LyricsSaveTarget::SidecarOnly => "lyrics.settings.saveSidecarOnly",
-        LyricsSaveTarget::EmbeddedAndSidecar => "lyrics.settings.saveBoth",
+        LyricsSaveTarget::ExternalLrcOnly => "lyrics.settings.saveSidecarOnly",
+        LyricsSaveTarget::EmbeddedAndLrc => "lyrics.settings.saveBoth",
     };
     host.t(key, cx)
 }
 
-fn save_options(
+fn save_radio_options(
     current: LyricsSaveTarget,
     host: &PluginHost,
     cx: &App,
-) -> Vec<(String, String, LyricsSaveTarget, bool)> {
+) -> Vec<RadioListOption<LyricsSaveTarget>> {
     [
+        (
+            "lyrics-settings-save-both",
+            LyricsSaveTarget::EmbeddedAndLrc,
+        ),
         (
             "lyrics-settings-save-embedded-only",
             LyricsSaveTarget::EmbeddedOnly,
         ),
         (
             "lyrics-settings-save-sidecar-only",
-            LyricsSaveTarget::SidecarOnly,
-        ),
-        (
-            "lyrics-settings-save-both",
-            LyricsSaveTarget::EmbeddedAndSidecar,
+            LyricsSaveTarget::ExternalLrcOnly,
         ),
     ]
     .into_iter()
     .map(|(id, value)| {
-        (
-            id.to_owned(),
+        RadioListOption::new(
+            id,
             save_target_label(value, host, cx),
+            value,
+            value == current,
+        )
+    })
+    .collect()
+}
+
+fn lrc_encoding_label(value: LrcFileEncoding, host: &PluginHost, cx: &App) -> String {
+    let key = match value {
+        LrcFileEncoding::Utf8NoBom => "lyrics.settings.lrcEncodingNoBom",
+        LrcFileEncoding::Utf8WithBom => "lyrics.settings.lrcEncodingBom",
+    };
+    host.t(key, cx)
+}
+
+fn encoding_options(
+    current: LrcFileEncoding,
+    host: &PluginHost,
+    cx: &App,
+) -> Vec<SelectOption<LrcFileEncoding>> {
+    [
+        (
+            "lyrics-settings-encoding-no-bom",
+            LrcFileEncoding::Utf8NoBom,
+        ),
+        ("lyrics-settings-encoding-bom", LrcFileEncoding::Utf8WithBom),
+    ]
+    .into_iter()
+    .map(|(id, value)| {
+        SelectOption::new(
+            id,
+            lrc_encoding_label(value, host, cx),
+            value,
+            value == current,
+        )
+    })
+    .collect()
+}
+
+fn timestamp_precision_label(value: LrcTimestampPrecision, host: &PluginHost, cx: &App) -> String {
+    let key = match value {
+        LrcTimestampPrecision::TwoDigits => "lyrics.settings.precisionTwoDigits",
+        LrcTimestampPrecision::ThreeDigits => "lyrics.settings.precisionThreeDigits",
+    };
+    host.t(key, cx)
+}
+
+fn precision_options(
+    current: LrcTimestampPrecision,
+    host: &PluginHost,
+    cx: &App,
+) -> Vec<SelectOption<LrcTimestampPrecision>> {
+    [
+        (
+            "lyrics-settings-precision-two",
+            LrcTimestampPrecision::TwoDigits,
+        ),
+        (
+            "lyrics-settings-precision-three",
+            LrcTimestampPrecision::ThreeDigits,
+        ),
+    ]
+    .into_iter()
+    .map(|(id, value)| {
+        SelectOption::new(
+            id,
+            timestamp_precision_label(value, host, cx),
             value,
             value == current,
         )

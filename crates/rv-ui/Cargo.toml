@@ -17,9 +17,9 @@ path = "src/main.rs"
 
 [features]
 default = ["gpui-fast"]
-gpui-fast = ["gpui-kit/gpui-fast", "rv-ui-kit/gpui-fast"]
+gpui-fast = ["gpui-kit/gpui-fast", "rv-ui-kit/gpui-fast", "rv-components/gpui-fast"]
 devtools = ["dep:gpui-devtools", "gpui-kit/inspector", "gpui-kit/profiler"]
-test-support = ["gpui-kit/test-support", "rv-app/test-support", "rv-ui-kit/test-support", "rv-plugin-chat/test-support", "rv-plugin-cover-viewer/test-support", "rv-plugin-library/test-support", "rv-plugin-lyrics/test-support", "rv-plugin-oscilloscope/test-support", "rv-plugin-peak-meter/test-support", "rv-plugin-player/test-support", "rv-plugin-properties/test-support", "rv-plugin-spectrogram/test-support", "rv-plugin-spectrum/test-support", "rv-plugin-transcode/test-support", "dep:tempfile"]
+test-support = ["gpui-kit/test-support", "rv-app/test-support", "rv-ui-kit/test-support", "rv-components/test-support", "rv-plugin-chat/test-support", "rv-plugin-cover-viewer/test-support", "rv-plugin-dsp/test-support", "rv-plugin-forensics/test-support", "rv-plugin-library/test-support", "rv-plugin-lyrics/test-support", "rv-plugin-oscilloscope/test-support", "rv-plugin-peak-meter/test-support", "rv-plugin-player/test-support", "rv-plugin-properties/test-support", "rv-plugin-spectrogram/test-support", "rv-plugin-spectrum/test-support", "rv-plugin-transcode/test-support", "dep:tempfile"]
 
 [[test]]
 name = "plugins"
@@ -41,11 +41,14 @@ required-features = ["test-support"]
 rv-core.workspace = true
 rv-i18n.workspace = true
 rv-ui-kit.workspace = true
+rv-components.workspace = true
 rv-plugin-api.workspace = true
 rv-plugin-chat.workspace = true
 rv-plugin-library.workspace = true
 rv-plugin-player.workspace = true
 rv-plugin-cover-viewer.workspace = true
+rv-plugin-dsp.workspace = true
+rv-plugin-forensics.workspace = true
 rv-plugin-lyrics.workspace = true
 rv-plugin-oscilloscope.workspace = true
 rv-plugin-peak-meter.workspace = true
@@ -74,10 +77,12 @@ tempfile = { workspace = true, optional = true }
 
 [dev-dependencies]
 rv-ai.workspace = true
+rv-codec.workspace = true
 base64.workspace = true
 rv-secrets.workspace = true
 gpui-kit = { workspace = true, features = ["test-support"] }
 rv-ui-kit = { workspace = true, features = ["test-support"] }
+rv-components = { workspace = true, features = ["test-support"] }
 # Tests and the playground fixtures seed the library through the engine handles.
 rv-app = { workspace = true, features = ["test-support"] }
 rv-plugin-properties = { workspace = true, features = ["test-support"] }

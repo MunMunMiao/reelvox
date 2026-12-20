@@ -168,11 +168,17 @@ fn overlay(settings: &mut AppSettings, patch: &SettingsPatch) {
     if let Some(Some(library)) = &patch.library {
         settings.library = library.clone();
     }
-    if let Some(Some(playback)) = patch.playback {
-        settings.playback = playback;
+    if let Some(Some(playback)) = &patch.playback {
+        settings.playback = playback.clone();
     }
-    if let Some(Some(startup)) = patch.startup {
-        settings.startup = startup;
+    if let Some(Some(proxy)) = &patch.proxy {
+        settings.proxy = proxy.clone();
+    }
+    if let Some(Some(lyrics)) = patch.lyrics {
+        settings.lyrics = lyrics;
+    }
+    if let Some(Some(transcode_presets)) = &patch.transcode_presets {
+        settings.transcode_presets = transcode_presets.clone();
     }
     if let Some(Some(diagnostics)) = patch.diagnostics {
         settings.diagnostics = diagnostics;
@@ -260,9 +266,13 @@ impl WorkbenchState {
             } => {
                 let patch = SettingsPatch::clone(patch);
                 let preserve_gain = *preserve_live_gain
-                    && patch.playback.flatten().is_some_and(|playback| {
-                        self.settings_sync.confirmed.playback.volume == playback.volume
-                    });
+                    && patch
+                        .playback
+                        .as_ref()
+                        .and_then(|p| p.as_ref())
+                        .is_some_and(|playback| {
+                            self.settings_sync.confirmed.playback.volume == playback.volume
+                        });
                 Box::new(move |app| {
                     let player = app.transport();
                     let live = preserve_gain.then(|| player.state());

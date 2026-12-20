@@ -32,14 +32,14 @@ pub fn build_preset_workspace(preset: LayoutPresetId) -> WorkspaceState {
             resize_mode: CanvasResizeMode::FollowNoOverflow,
             fixed_canvas_size: None,
             items: vec![
-                block("preset-classic-library", "tab-library-main", 0, 0, 32, 28),
+                block("preset-classic-library", "tab-library-main", 0, 0, 32, 29),
                 CanvasItem::Group {
                     id: "preset-classic-right".to_owned(),
                     tab_ids: vec!["tab-lyrics-live".to_owned(), "tab-chat-new".to_owned()],
                     active_tab_id: "tab-lyrics-live".to_owned(),
-                    rect: GridRect::new(32, 0, 16, 28),
+                    rect: GridRect::new(32, 0, 16, 29),
                 },
-                block("preset-classic-player", "tab-player-live", 0, 28, 48, 4),
+                block("preset-classic-player", "tab-player-live", 0, 29, 48, 3),
             ],
             tabs: BTreeMap::from([
                 make_tab("tab-library-main", "library", "main"),
@@ -74,15 +74,15 @@ pub fn build_preset_workspace(preset: LayoutPresetId) -> WorkspaceState {
             resize_mode: CanvasResizeMode::FollowNoOverflow,
             fixed_canvas_size: None,
             items: vec![
-                block("preset-master-player", "tab-player-live", 0, 0, 48, 4),
-                block("preset-master-library", "tab-library-main", 0, 4, 28, 20),
+                block("preset-master-player", "tab-player-live", 0, 0, 48, 3),
+                block("preset-master-library", "tab-library-main", 0, 3, 28, 21),
                 block(
                     "preset-master-spectrogram",
                     "tab-spectrogram-live",
                     28,
-                    4,
+                    3,
                     20,
-                    20,
+                    21,
                 ),
                 block("preset-master-spectrum", "tab-spectrum-live", 0, 24, 18, 8),
                 block(

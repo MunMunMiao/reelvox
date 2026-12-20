@@ -1,5 +1,5 @@
 use gpui_kit::App;
-use rv_core::{TabRecord, TranscodePresetId};
+use rv_core::{TabRecord, TranscodeConflictPolicy, TranscodeMasteringOptions, TranscodePresetId};
 use rv_plugin_api::{PluginHost, tab_store::tab_store};
 use serde::{Deserialize, Serialize};
 
@@ -10,9 +10,15 @@ struct WarnedInvalidState;
 #[serde(rename_all = "camelCase", default)]
 pub struct TranscodeDispatchState {
     pub preset_id: TranscodePresetId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset_config_id: Option<String>,
+    #[serde(default)]
+    pub conflict_policy: TranscodeConflictPolicy,
     pub dest_dir: String,
     pub target_track_ids: Vec<i64>,
     pub worklist_id: Option<i64>,
+    pub mastering: TranscodeMasteringOptions,
+    pub mastering_open: bool,
 }
 
 impl TranscodeDispatchState {

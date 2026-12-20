@@ -5,9 +5,9 @@ use std::path::{Path, PathBuf};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use gpui_kit::{App, SharedString};
 use rv_app::{MediaOperation, MediaPhase};
+use rv_components::{CoverArt, CoverSize, ToastTone};
 use rv_core::{RpcErrorCode, RpcErrorPayload, TrackRow};
 use rv_plugin_api::{DEFAULT_KEEP_ALIVE_TTL, PluginHost, tasks::spawn_atomic_write};
-use rv_ui_kit::components::{CoverArt, CoverSize, ToastTone};
 use tokio::sync::{broadcast::error::RecvError, oneshot};
 
 pub(crate) fn read_cover_file(path: &Path) -> Option<(Vec<u8>, &'static str)> {

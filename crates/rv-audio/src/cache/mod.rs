@@ -17,15 +17,16 @@ mod cover;
 mod playback;
 
 pub use cover::{
-    CachedCoverFile, CachedCoverResult, CoverCache, CoverCacheStatus, CoverCacheTelemetry,
-    DEFAULT_COVER_CACHE_MAX_BYTES, DEFAULT_COVER_CACHE_MAX_ENTRIES, SharedCachedCover,
+    CachedCoverFile, CachedCoverResult, CoverArtCache, CoverCache, CoverCacheStatus,
+    CoverCacheTelemetry, DEFAULT_COVER_CACHE_MAX_BYTES, DEFAULT_COVER_CACHE_MAX_ENTRIES,
+    SharedCachedCover, find_disc_folder_artwork,
 };
 pub(crate) use cover::{
     GLOBAL_COVER_CACHE_DEDUPED, GLOBAL_COVER_CACHE_EVICTIONS, GLOBAL_COVER_CACHE_HITS,
     GLOBAL_COVER_CACHE_MISSES,
 };
-pub(crate) use playback::DecodedPcm;
 pub use playback::PlaybackCache;
+pub(crate) use playback::{DecodedPcm, PcmCacheFill};
 
 /// Failures while reading, writing, or interpreting cache entries.
 #[derive(Debug, Error)]

@@ -2,9 +2,11 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
-use rv_core::{BackendEvent, LibraryChangeReason};
+use rv_core::{
+    BackendEvent, LibraryChangeReason, LyricsReadSource, LyricsSaveTarget, LyricsSettings,
+};
 use rv_db::NewTrack;
-use rv_media::lyrics::{LyricsKind, LyricsPluginSettings, LyricsReadSource, LyricsSaveTarget};
+use rv_media::lyrics::LyricsKind;
 
 use super::support::{open_app, write_wav};
 
@@ -69,12 +71,13 @@ fn lyrics_settings_default_round_trip_and_corrupt_fallback() {
     let app = &test.app;
     assert_eq!(
         app.get_lyrics_settings().expect("defaults"),
-        LyricsPluginSettings::default()
+        LyricsSettings::default()
     );
 
-    let settings = LyricsPluginSettings {
-        read_source: LyricsReadSource::SidecarFirst,
-        save_target: LyricsSaveTarget::EmbeddedAndSidecar,
+    let settings = LyricsSettings {
+        read_source: LyricsReadSource::LrcFirstThenEmbedded,
+        save_target: LyricsSaveTarget::EmbeddedAndLrc,
+        ..LyricsSettings::default()
     };
     assert_eq!(
         app.set_lyrics_settings(settings).expect("persist"),
@@ -83,11 +86,12 @@ fn lyrics_settings_default_round_trip_and_corrupt_fallback() {
     assert_eq!(app.get_lyrics_settings().expect("reload"), settings);
 
     app.repo()
-        .set_setting("plugin.lyrics", "{not json")
+        .set_setting("lyrics", "{not json")
         .expect("corrupt row");
+    app.invalidate_settings_cache();
     assert_eq!(
         app.get_lyrics_settings().expect("fallback"),
-        LyricsPluginSettings::default()
+        LyricsSettings::default()
     );
 }
 
@@ -109,7 +113,7 @@ async fn save_lyrics_emits_library_changed_for_sidecar_only_and_cue() {
         track_id,
         LyricsKind::Synced,
         "[00:01.00]A".to_owned(),
-        LyricsSaveTarget::SidecarOnly,
+        Some(LyricsSaveTarget::ExternalLrcOnly),
     )
     .await
     .expect("save sidecar");
@@ -120,6 +124,10 @@ async fn save_lyrics_emits_library_changed_for_sidecar_only_and_cue() {
         std::fs::read(audio.with_extension("lrc")).expect("sidecar"),
         b"[00:01.00]A"
     );
+
+    let resolved = app.read_track_lyrics(track_id).await.expect("read lyrics");
+    assert!(resolved.selected_from_sidecar);
+    assert_eq!(resolved.active_synced_lrc.as_deref(), Some("[00:01.00]A"));
 
     let cue = test.dir.path().join("Album.cue");
     std::fs::write(&cue, b"FILE \"song.wav\" WAVE\n").expect("cue file");
@@ -133,7 +141,7 @@ async fn save_lyrics_emits_library_changed_for_sidecar_only_and_cue() {
         cue_track_id,
         LyricsKind::Synced,
         "[00:02.00]B".to_owned(),
-        LyricsSaveTarget::SidecarOnly,
+        Some(LyricsSaveTarget::ExternalLrcOnly),
     )
     .await
     .expect("save cue sidecar");

@@ -6,8 +6,8 @@ use crate::library_repo::{delete_setting_on_conn, set_setting_on_conn};
 use crate::schema::{DatabaseError, DbResult};
 use rusqlite::OptionalExtension;
 use rv_core::{
-    AppSettings, InvocationMetricsRegistry, LibrarySettings, MetricOp, PlaybackSettings,
-    SettingsKey, SettingsPatch, WorkspaceState,
+    AppSettings, InvocationMetricsRegistry, LibrarySettings, MetricOp, NetworkProxySettings,
+    PlaybackSettings, SettingsKey, SettingsPatch, TranscodePresetConfig, WorkspaceState,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -96,6 +96,16 @@ impl SettingsService {
             {
                 return Err(DatabaseError::invalid_input(message));
             }
+            if let Some(Some(proxy)) = patch.proxy.as_ref()
+                && let Some(message) = proxy_error(proxy)
+            {
+                return Err(DatabaseError::invalid_input(message));
+            }
+            if let Some(Some(presets)) = patch.transcode_presets.as_ref()
+                && let Some(message) = transcode_presets_error(presets)
+            {
+                return Err(DatabaseError::invalid_input(message));
+            }
             if let Some(Some(workspace)) = patch.workspace.as_ref()
                 && !workspace_ok(workspace)
             {
@@ -119,7 +129,9 @@ impl SettingsService {
                 save_opt!(patch.ui_font_size, SettingsKey::UiFontSize);
                 save_opt!(patch.library, SettingsKey::Library);
                 save_opt!(patch.playback, SettingsKey::Playback);
-                save_opt!(patch.startup, SettingsKey::Startup);
+                save_opt!(patch.proxy, SettingsKey::Proxy);
+                save_opt!(patch.lyrics, SettingsKey::Lyrics);
+                save_opt!(patch.transcode_presets, SettingsKey::TranscodePresets);
                 save_opt!(patch.diagnostics, SettingsKey::Diagnostics);
                 save_opt!(patch.workspace, SettingsKey::Workspace);
                 let (settings, raw_workspace) =
@@ -190,7 +202,7 @@ fn load_settings_inner(
     let rows = stmt.query_map((), |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
     })?;
-    let mut raw_map = HashMap::with_capacity(9);
+    let mut raw_map = HashMap::with_capacity(11);
     let mut row_count = 0usize;
     for row in rows {
         let (key, value) = row?;
@@ -233,7 +245,16 @@ fn load_settings_inner(
             defaults.playback,
             playback_ok,
         ),
-        startup: decode_field(&raw_map, SettingsKey::Startup, defaults.startup, |_| true),
+        proxy: decode_field(&raw_map, SettingsKey::Proxy, defaults.proxy, |p| {
+            proxy_error(p).is_none()
+        }),
+        lyrics: decode_field(&raw_map, SettingsKey::Lyrics, defaults.lyrics, |_| true),
+        transcode_presets: decode_field(
+            &raw_map,
+            SettingsKey::TranscodePresets,
+            defaults.transcode_presets,
+            |p| transcode_presets_error(p).is_none(),
+        ),
         diagnostics: decode_field(
             &raw_map,
             SettingsKey::Diagnostics,
@@ -253,7 +274,9 @@ fn settings_key_name(key: SettingsKey) -> &'static str {
         SettingsKey::UiFontSize => "uiFontSize",
         SettingsKey::Library => "library",
         SettingsKey::Playback => "playback",
-        SettingsKey::Startup => "startup",
+        SettingsKey::Proxy => "proxy",
+        SettingsKey::Lyrics => "lyrics",
+        SettingsKey::TranscodePresets => "transcodePresets",
         SettingsKey::Diagnostics => "diagnostics",
         SettingsKey::Workspace => "workspace",
     }
@@ -325,11 +348,39 @@ fn playback_error(playback: &PlaybackSettings) -> Option<&'static str> {
     if playback.cache_limit_bytes.is_some_and(|value| value < 0) {
         return Some("playback.cacheLimitBytes must be a non-negative integer");
     }
+    if playback
+        .cover_cache_limit_bytes
+        .is_some_and(|value| value < 0)
+    {
+        return Some("playback.coverCacheLimitBytes must be a non-negative integer");
+    }
     None
 }
 
 fn playback_ok(playback: &PlaybackSettings) -> bool {
     playback_error(playback).is_none()
+}
+
+fn proxy_error(proxy: &NetworkProxySettings) -> Option<&'static str> {
+    if let NetworkProxySettings::Custom(cfg) = proxy
+        && let Err(msg) = cfg.proxy_url()
+    {
+        return Some(msg);
+    }
+    None
+}
+
+fn transcode_presets_error(presets: &[TranscodePresetConfig]) -> Option<&'static str> {
+    let mut ids = HashSet::with_capacity(presets.len());
+    for preset in presets {
+        if preset.id.trim().is_empty() || preset.name.trim().is_empty() {
+            return Some("transcode preset id and name must not be empty");
+        }
+        if !ids.insert(preset.id.as_str()) {
+            return Some("transcode preset ids must be unique");
+        }
+    }
+    None
 }
 
 fn workspace_ok(state: &WorkspaceState) -> bool {

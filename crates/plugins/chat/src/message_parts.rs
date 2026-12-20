@@ -11,7 +11,10 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Instant;
 
 use rv_ai::{StoredMessage, message_text};
-use rv_core::{AgentMessageRow, ChatTurnUsage, Locale, RunUsageAccumulator};
+use rv_core::{
+    AgentMessageRow, ChatTurnUsage, Locale, RunUsageAccumulator, ToolApprovalDecision,
+    ToolApprovalRequestPayload,
+};
 use rv_i18n::{t, t_args};
 use serde_json::{Map, Value};
 
@@ -28,12 +31,14 @@ pub(crate) use reducer::PROVISIONAL_MESSAGE_ID;
 )]
 pub use reducer::{RunOutcome, StreamReducer};
 pub(crate) use rv_ai::estimate_active_context_tokens as estimate_context_tokens;
-pub(crate) use stored::parse_stored;
 #[cfg_attr(
     not(feature = "test-support"),
     expect(unreachable_pub, reason = "Exposed to chat integration tests")
 )]
-pub use stored::{agent_message_rows_to_messages, format_context_budget};
+pub use stored::agent_message_rows_to_messages;
+#[cfg(feature = "test-support")]
+pub use stored::format_context_budget;
+pub(crate) use stored::parse_stored;
 use stored::{attach_tool_result, push_assistant_parts};
 pub(crate) use write_output::{format_json_text, parse_json_object};
 #[cfg_attr(
@@ -151,8 +156,31 @@ pub struct ToolCallState {
     not(feature = "test-support"),
     expect(unreachable_pub, reason = "Exposed to chat integration tests")
 )]
+/// Lifecycle of an inline MCP tool approval card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolApprovalStatus {
+    Pending,
+    Resolved(ToolApprovalDecision),
+    Cancelled,
+}
+
+#[cfg_attr(
+    not(feature = "test-support"),
+    expect(unreachable_pub, reason = "Exposed to chat integration tests")
+)]
+/// State of an inline MCP tool approval request inside an assistant turn.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolApprovalState {
+    pub request: ToolApprovalRequestPayload,
+    pub status: ToolApprovalStatus,
+}
+
+#[cfg_attr(
+    not(feature = "test-support"),
+    expect(unreachable_pub, reason = "Exposed to chat integration tests")
+)]
 /// Ordered content inside one chat bubble.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum MessagePart {
     Text(String),
     Thinking {
@@ -165,6 +193,7 @@ pub enum MessagePart {
         content: Value,
     },
     ToolCall(ToolCallState),
+    ToolApproval(ToolApprovalState),
 }
 
 #[cfg_attr(
@@ -240,7 +269,7 @@ pub enum ActivityKind {
     expect(unreachable_pub, reason = "Exposed to chat integration tests")
 )]
 /// Visual segment of an assistant message.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum MessageSegment {
     ActivityGroup {
         id: String,
@@ -249,6 +278,10 @@ pub enum MessageSegment {
     WriteCard {
         id: String,
         call: ToolCallState,
+    },
+    ToolApproval {
+        id: String,
+        approval: ToolApprovalState,
     },
     Text {
         id: String,
@@ -333,6 +366,13 @@ pub fn group_message_parts(parts: &[MessagePart]) -> Vec<MessageSegment> {
                     content: content.clone(),
                 },
             }),
+            MessagePart::ToolApproval(approval) => {
+                flush(&mut pending, &mut segments, &mut activity_seq);
+                segments.push(MessageSegment::ToolApproval {
+                    id: format!("approval-{}", approval.request.call_id),
+                    approval: approval.clone(),
+                });
+            }
             MessagePart::Text(content) if !content.trim().is_empty() => {
                 flush(&mut pending, &mut segments, &mut activity_seq);
                 segments.push(MessageSegment::Text {
@@ -415,10 +455,7 @@ pub fn short_model_name(model: &str) -> String {
     }
 }
 
-#[cfg_attr(
-    not(feature = "test-support"),
-    expect(unreachable_pub, reason = "Exposed to chat integration tests")
-)]
+#[cfg(feature = "test-support")]
 /// Tokens per second with the localized `tok/s` unit.
 pub fn format_tokens_per_second(locale: Locale, tps: f64) -> String {
     format!(
@@ -481,20 +518,6 @@ pub(crate) fn effort_label(locale: Locale, effort: rv_core::ReasoningEffort) -> 
         rv_core::ReasoningEffort::High => "agent.effort.high",
         rv_core::ReasoningEffort::Xhigh => "agent.effort.xhigh",
         rv_core::ReasoningEffort::Max => "agent.effort.max",
-    };
-    t(locale, key).to_owned()
-}
-
-/// Localized thinking-effort description.
-pub(crate) fn effort_description(locale: Locale, effort: rv_core::ReasoningEffort) -> String {
-    let key = match effort {
-        rv_core::ReasoningEffort::Off => "agent.effort.desc.off",
-        rv_core::ReasoningEffort::Minimal => "agent.effort.desc.minimal",
-        rv_core::ReasoningEffort::Low => "agent.effort.desc.low",
-        rv_core::ReasoningEffort::Medium => "agent.effort.desc.medium",
-        rv_core::ReasoningEffort::High => "agent.effort.desc.high",
-        rv_core::ReasoningEffort::Xhigh => "agent.effort.desc.xhigh",
-        rv_core::ReasoningEffort::Max => "agent.effort.desc.max",
     };
     t(locale, key).to_owned()
 }

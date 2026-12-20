@@ -7,16 +7,15 @@
 //! file or FFT setting misses the cache.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use rv_audio::{
     DecodeCancelToken, ProgressiveSpectrogramBuilder, SpectrogramData, SpectrogramRequest,
-    WindowKind, compute_spectrogram, compute_spectrogram_streaming, is_native_rodio_format,
-    sanitize_spectrogram_fft_size,
+    WindowKind, compute_spectrogram, compute_spectrogram_streaming, sanitize_spectrogram_fft_size,
 };
-use rv_core::{RpcErrorCode, RpcErrorPayload};
-use rv_media::{probe_audio_file, resolve_ffmpeg_binary};
+use rv_core::{RpcErrorCode, RpcErrorPayload, VirtualSubtrackLocator};
+use rv_media::{resolve_ffmpeg_binary, resolve_ffprobe_binary};
 
 use crate::error::{map_domain_error_to_rpc, redact_rpc_payload};
 use crate::service::{AppService, file_stamp, readable_file};
@@ -141,13 +140,6 @@ impl SpectrogramCache {
     }
 }
 
-/// What the async pre-step learned: whether an `ffprobe` pass is still needed for the
-/// FFmpeg fallback, and the resolved native rate/channels when it is not.
-struct ProbePlan {
-    file_path: PathBuf,
-    needs_probe: bool,
-}
-
 #[derive(Clone, Copy)]
 struct SpectrogramSpec {
     track_id: i64,
@@ -156,8 +148,7 @@ struct SpectrogramSpec {
 }
 
 impl AppService {
-    /// Analyses a track on the blocking pool. The async form probes a CUE or non-native file
-    /// first; the `_blocking` form is for callers already on a blocking thread.
+    /// Analyses a track on the blocking pool.
     pub async fn analyze_spectrogram<F>(
         &self,
         track_id: i64,
@@ -180,14 +171,6 @@ impl AppService {
             return Ok(seeded);
         }
 
-        let plan = self
-            .run_blocking(move |app| app.probe_plan(track_id))
-            .await?;
-        let probe = if plan.needs_probe {
-            probe_native_format(&plan.file_path).await
-        } else {
-            (None, None)
-        };
         let spec = SpectrogramSpec {
             track_id,
             fft_size,
@@ -195,7 +178,7 @@ impl AppService {
         };
         self.run_blocking(move |app| {
             let mut on_progress = on_progress;
-            app.analyze_spectrogram_inner(spec, &cancel, probe, &mut on_progress, None)
+            app.analyze_spectrogram_inner(spec, &cancel, &mut on_progress, None)
         })
         .await
     }
@@ -265,13 +248,7 @@ impl AppService {
             on_progress(1.0);
             return Ok(seeded);
         }
-        let plan = self.probe_plan(spec.track_id)?;
-        let probe = if plan.needs_probe {
-            probe_native_format_blocking(&plan.file_path)
-        } else {
-            (None, None)
-        };
-        self.analyze_spectrogram_inner(spec, cancel, probe, on_progress, on_snapshot)
+        self.analyze_spectrogram_inner(spec, cancel, on_progress, on_snapshot)
     }
 
     /// Hint to asynchronously prepare at most one warm standby spectrogram worker subprocess.
@@ -301,7 +278,6 @@ impl AppService {
         &self,
         spec: SpectrogramSpec,
         cancel: &DecodeCancelToken,
-        probe: (Option<u32>, Option<u16>),
         on_progress: &mut dyn FnMut(f32),
         on_snapshot: Option<&mut dyn FnMut(Arc<SpectrogramData>)>,
     ) -> Result<Arc<SpectrogramData>, RpcErrorPayload> {
@@ -349,26 +325,21 @@ impl AppService {
         let expected_duration_ms =
             duration_ms.or_else(|| Some(row.duration_ms as f64).filter(|duration| *duration > 0.0));
         let stamp_matches = file_size == row.size_bytes && file_mtime == row.mtime;
-        let native =
-            is_native_rodio_format(&row.container, &row.codec, row.cue_start_ms, row.cue_end_ms);
-        let mut source_sample_rate = if stamp_matches {
+        let source_sample_rate = if stamp_matches {
             row.sample_rate.and_then(|value| u32::try_from(value).ok())
         } else {
             None
         };
-        let mut source_channels = if stamp_matches {
+        let source_channels = if stamp_matches {
             row.channels.and_then(|value| u16::try_from(value).ok())
         } else {
             None
         };
-        if !native {
-            source_sample_rate = source_sample_rate.or(probe.0);
-            source_channels = source_channels.or(probe.1);
-        }
 
         let request = SpectrogramRequest {
             file_path: path.to_path_buf(),
             ffmpeg_path: resolve_ffmpeg_binary().ok(),
+            ffprobe_path: resolve_ffprobe_binary().ok(),
             source_sample_rate,
             source_channels,
             start_ms,
@@ -377,6 +348,7 @@ impl AppService {
             fft_size,
             window,
             max_columns: SPECTROGRAM_MAX_COLUMNS,
+            subtrack: VirtualSubtrackLocator::from_track_key(&track.track_key).map(|(_, loc)| loc),
         };
         let data = match (self.workers().spectrogram_runner(), on_snapshot) {
             (Some(runner), Some(on_snapshot)) => {
@@ -411,44 +383,6 @@ impl AppService {
         self.spectrogram_cache().insert(key, Arc::clone(&data));
         Ok(data)
     }
-
-    /// Reads what a probe would need to know: the file is present, and whether the FFmpeg
-    /// fallback lacks a trustworthy native rate/channels.
-    fn probe_plan(&self, track_id: i64) -> Result<ProbePlan, RpcErrorPayload> {
-        let track = self.track_detail(track_id)?;
-        let row = &track.row;
-        let path = Path::new(&row.path);
-        if row.missing || !readable_file(path) {
-            return Err(unavailable(&row.path));
-        }
-        let (file_size, file_mtime) = file_stamp(path)?;
-        let stamp_matches = file_size == row.size_bytes && file_mtime == row.mtime;
-        let native =
-            is_native_rodio_format(&row.container, &row.codec, row.cue_start_ms, row.cue_end_ms);
-        let needs_probe =
-            !native && (!stamp_matches || row.sample_rate.is_none() || row.channels.is_none());
-        Ok(ProbePlan {
-            file_path: path.to_path_buf(),
-            needs_probe,
-        })
-    }
-}
-
-async fn probe_native_format(path: &Path) -> (Option<u32>, Option<u16>) {
-    match probe_audio_file(path, None).await {
-        Ok(info) => (
-            info.sample_rate.and_then(|value| u32::try_from(value).ok()),
-            info.channels.and_then(|value| u16::try_from(value).ok()),
-        ),
-        Err(_) => (None, None),
-    }
-}
-
-fn probe_native_format_blocking(path: &Path) -> (Option<u32>, Option<u16>) {
-    let Ok(handle) = tokio::runtime::Handle::try_current() else {
-        return (None, None);
-    };
-    handle.block_on(probe_native_format(path))
 }
 
 fn cancelled() -> RpcErrorPayload {

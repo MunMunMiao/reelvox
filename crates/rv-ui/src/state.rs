@@ -5,7 +5,9 @@
 
 mod canvas_workspace;
 mod close_confirm;
+mod cover_decode;
 mod cover_images;
+mod cover_store;
 mod events;
 mod image_viewer;
 mod import;
@@ -26,12 +28,15 @@ mod worklists;
 
 pub(crate) use canvas_workspace::sanitize_workspace;
 pub(crate) use close_confirm::dirty_tab_close_dialog;
-pub use cover_images::CoverTick;
-pub(crate) use cover_images::viewer_source_allowed;
-use cover_images::{
-    CachedCover, CachedThumb, CoverCacheStore, CoverKey, decode_cover_full_and_thumb,
-    decode_inline_image, inline_image_payload, media_cover_request, read_verified_cover_bytes,
+pub(crate) use cover_decode::viewer_source_allowed;
+use cover_decode::{
+    decode_cover_full_and_thumb, decode_inline_image, inline_image_payload, media_cover_request,
+    read_verified_cover_bytes,
 };
+pub use cover_images::CoverTick;
+pub(crate) use cover_images::{CoverResolveContext, SharedCoverCache};
+pub(crate) use cover_store::CoverTier;
+use cover_store::{CachedCover, CachedThumb, CoverKey};
 pub(crate) use modal_stack::Modal;
 #[cfg(test)]
 pub(crate) use modal_stack::SEARCH_DEBOUNCE;
@@ -62,18 +67,18 @@ use gpui_kit::{
     AnyWindowHandle, AppContext, Context, Entity, RenderImage, SharedString, Task, WeakEntity,
 };
 use rv_app::{AppService, PlaybackUiSnapshot, TranscodeJobRecord};
+use rv_components::ToastTone;
 use rv_core::{
     AddPathsParams, AppSettings, AttentionReason, BackendEvent, ColorThemeId, ColumnId,
     LayoutPresetId, LibraryFilters, LibraryPage, LibraryQuery, LibraryRootRow, LibraryView,
     OpenImageViewerInput, Overview, PlaybackMode, ScanReport, SelectionSummary, SettingsPatch,
     SettingsResetParams, SortDir, SortField, SortSpec, SyncWorkspaceParams, ThemePreference,
     TrackIdsParams, TrackRow, ViewCounts, WorklistIdParams, WorklistSummary, WorklistTracksParams,
-    WorkspaceState, current_platform,
+    WorkspaceState,
 };
 use rv_db::{FTS_MIN_CHARS, MAX_QUERY_LIMIT, MAX_TABLE_QUERY_LIMIT, TrackQueryOptions};
 use rv_i18n::{self, ApplicationMenuState};
 use rv_plugin_api::HostEventBus;
-use rv_ui_kit::components::ToastTone;
 use rv_ui_kit::theme::{self, MonoTheme};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
@@ -168,6 +173,7 @@ pub struct WorkbenchState {
     auto_quit_on_confirm: bool,
     settings_open: bool,
     settings_tab: SettingsTab,
+    pending_settings_item: Option<String>,
     import_dialog: ImportDialogModel,
     import_revision: u64,
     #[cfg(test)]
@@ -192,8 +198,9 @@ pub struct WorkbenchState {
     last_backend_event: Option<BackendEvent>,
     library_revision: u64,
     library_content_revision: u64,
-    covers: CoverCacheStore,
+    covers: SharedCoverCache,
     cover_tick: Entity<CoverTick>,
+    viewer_transform_tick: Entity<u64>,
     canvas_layout: Entity<CanvasLayoutSlice>,
     pub(crate) tab_runtime: TabRuntime,
     shared_viewport: SharedViewport,
@@ -258,7 +265,7 @@ impl WorkbenchState {
         });
         let settings_sync = settings_writes::SettingsSync::new(&snapshot);
         let settings = snapshot.settings;
-        let workspace_published = has_persisted_workspace && settings.startup.restore_workspace;
+        let workspace_published = has_persisted_workspace;
         let system_dark = false;
         let mono = MonoTheme::resolve(settings.color_theme, settings.theme, system_dark);
         let registry = PluginRegistry::global(cx);
@@ -268,14 +275,7 @@ impl WorkbenchState {
                 sanitize_workspace(WorkspaceState::from_preset(LayoutPresetId::Blank), registry),
             )
         } else {
-            let ws = sanitize_workspace(
-                if settings.startup.restore_workspace {
-                    settings.workspace.clone()
-                } else {
-                    WorkspaceState::default()
-                },
-                registry,
-            );
+            let ws = sanitize_workspace(settings.workspace.clone(), registry);
             (
                 ShellRoute::Workbench {
                     editing_layout: false,
@@ -310,11 +310,17 @@ impl WorkbenchState {
             }
         );
         let entries_map = registry.entry_map();
+        let initial_menu_h = if app.app_capabilities().uses_in_window_menu_bar() {
+            crate::menu::IN_WINDOW_MENU_BAR_HEIGHT_PX
+        } else {
+            0.0
+        };
         let canvas_layout = cx.new(|cx| {
             CanvasLayoutSlice::from_workspace(
                 Arc::clone(&shared_viewport),
                 initial_rtl,
                 initial_editing,
+                initial_menu_h,
                 &workspace,
                 Some(&entries_map),
                 cx,
@@ -332,6 +338,9 @@ impl WorkbenchState {
             native_dialogs: false,
             last_edit_batch_id: None,
         });
+        let covers = SharedCoverCache::default();
+        let cover_tick = cx.new(|_| CoverTick(0));
+        let viewer_transform_tick = cx.new(|_| 0u64);
         let plugin_services = Rc::new(WorkbenchHost {
             state: cx.weak_entity(),
             app: Arc::clone(&app),
@@ -345,6 +354,8 @@ impl WorkbenchState {
             track_titles: cx.new(|_| HashMap::new()),
             search_query: cx.new(|_| None),
             modal_open: cx.new(|_| false),
+            covers: covers.clone(),
+            cover_tick: cover_tick.clone(),
             pending_ops: Default::default(),
         });
         let mut state = Self {
@@ -432,7 +443,8 @@ impl WorkbenchState {
             quit_confirmed: false,
             auto_quit_on_confirm: false,
             settings_open: false,
-            settings_tab: SettingsTab::General,
+            settings_tab: SettingsTab::Appearance,
+            pending_settings_item: None,
             import_dialog: ImportDialogModel::default(),
             import_revision: 0,
             #[cfg(test)]
@@ -447,7 +459,7 @@ impl WorkbenchState {
             command_center_mode: CommandCenterMode::Search,
             command_center_query: String::new(),
             command_center_suspended_search: None,
-            toasts: ToastManager::new(rv_ui_kit::components::toast_motion()),
+            toasts: ToastManager::new(rv_components::toast_motion()),
             retry_toast_timers: HashMap::new(),
             next_toast_id: 1,
             toast_pump_active: false,
@@ -456,8 +468,9 @@ impl WorkbenchState {
             last_backend_event: None,
             library_revision: 0,
             library_content_revision: 0,
-            covers: CoverCacheStore::default(),
-            cover_tick: cx.new(|_| CoverTick(0)),
+            covers,
+            cover_tick,
+            viewer_transform_tick,
             canvas_layout,
             tab_runtime: TabRuntime::default(),
             shared_viewport,
@@ -489,7 +502,7 @@ impl WorkbenchState {
         })
         .detach();
         state.sync_quit_guard(cx);
-        if cx.has_global::<gpui_kit::component::Theme>() {
+        if cx.has_global::<rv_ui_kit::theme::ShellTheme>() {
             state.reapply_appearance(cx);
         }
         if synchronous {

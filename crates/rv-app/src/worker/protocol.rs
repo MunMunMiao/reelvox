@@ -9,6 +9,7 @@ use rv_audio::{
     AudioDecodeErrorCode, SpectrogramColumnBatch, SpectrogramData, SpectrogramDataParts,
     SpectrogramRequest, SpectrogramStats, WindowKind,
 };
+use rv_core::VirtualSubtrackLocator;
 use rv_taglib::{
     TaglibAudioSummary, TaglibErrorKind, TaglibMetadata, TaglibPicture, TaglibPictureInput,
     TaglibWriteResult,
@@ -382,6 +383,8 @@ impl WireHeader for SpectrogramWorkerRequest {
 pub(super) struct SpectrogramRequestWire {
     file_path: WirePath,
     ffmpeg_path: Option<WirePath>,
+    #[serde(default)]
+    ffprobe_path: Option<WirePath>,
     source_sample_rate: Option<u32>,
     source_channels: Option<u16>,
     start_ms: Option<f64>,
@@ -390,6 +393,8 @@ pub(super) struct SpectrogramRequestWire {
     fft_size: usize,
     window: WindowKind,
     max_columns: usize,
+    #[serde(default)]
+    subtrack: Option<VirtualSubtrackLocator>,
 }
 
 impl From<&SpectrogramRequest> for SpectrogramRequestWire {
@@ -397,6 +402,7 @@ impl From<&SpectrogramRequest> for SpectrogramRequestWire {
         Self {
             file_path: request.file_path.as_path().into(),
             ffmpeg_path: request.ffmpeg_path.as_deref().map(WirePath::from),
+            ffprobe_path: request.ffprobe_path.as_deref().map(WirePath::from),
             source_sample_rate: request.source_sample_rate,
             source_channels: request.source_channels,
             start_ms: request.start_ms,
@@ -405,6 +411,7 @@ impl From<&SpectrogramRequest> for SpectrogramRequestWire {
             fft_size: request.fft_size,
             window: request.window,
             max_columns: request.max_columns,
+            subtrack: request.subtrack,
         }
     }
 }
@@ -414,6 +421,7 @@ impl From<SpectrogramRequestWire> for SpectrogramRequest {
         Self {
             file_path: request.file_path.into(),
             ffmpeg_path: request.ffmpeg_path.map(PathBuf::from),
+            ffprobe_path: request.ffprobe_path.map(PathBuf::from),
             source_sample_rate: request.source_sample_rate,
             source_channels: request.source_channels,
             start_ms: request.start_ms,
@@ -422,6 +430,7 @@ impl From<SpectrogramRequestWire> for SpectrogramRequest {
             fft_size: request.fft_size,
             window: request.window,
             max_columns: request.max_columns,
+            subtrack: request.subtrack,
         }
     }
 }

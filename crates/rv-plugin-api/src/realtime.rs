@@ -1,34 +1,32 @@
-//! Shared chrome for autonomous real-time analyzer plugins.
+//! Shared chrome, cascading `•••` overflow menu helpers, and real-time tap driver for analyzer plugins.
 //!
-//! Peak meter, spectrum, oscilloscope, and spectrogram tabs each render a compact readout header
-//! paired with a [`BlockSettingsPopover`]. Keeping
-//! the header and live palette swatch helpers here guarantees one geometry, accessibility
-//! contract, and RTL behaviour across every analyzer pane.
+//! Peak meter, spectrum, oscilloscope, and spectrogram tabs each render a compact single-line
+//! readout header paired with a top-right `•••` cascading [`rv_components::MonoMenu`] (zero inline toolbar clutter,
+//! zero click-to-drill popovers).
 
 use std::rc::Rc;
 use std::time::Instant;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::base::{LogicalStyledExt as _, TestSupportExt, TestTextExt};
-use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::base::LogicalStyledExt as _;
 use gpui_kit::{
-    AnyElement, AnyView, App, AppContext as _, Context, Div, ElementId, InteractiveElement as _,
+    AnyElement, AnyView, App, AppContext as _, Context, ElementId, Hsla, IntoElement as _,
     ParentElement as _, Pixels, Render, SharedString, Size, Styled as _, Subscription, WeakEntity,
-    Window, div, px,
+    Window, div,
 };
 use rv_app::{AudioTap, AudioTapLease, AudioTapSnapshot, TapPoint};
+use rv_components::{MonoPopupMenuItem, MonoSubmenu};
 use rv_core::{MeterPaletteChoice, SpectrogramPaletteChoice};
-use rv_ui_kit::components::{
-    BlockSettingsOption, BlockSettingsPopover, BlockSettingsRow, BlockSettingsSection,
-    BlockSettingsSegment, BlockSettingsSwatch,
-};
-use rv_ui_kit::theme::{MonoTheme, metrics, mono_font_family, spectrogram_palette_stops};
+use rv_ui_kit::theme::{MonoTheme, metrics, spectrogram_palette_stops};
 
 use crate::{
     EntryManifest, HostEvent, LaunchPlan, LauncherContribution, PluginCategory, PluginEntry,
     PluginHost, PluginModule, SelectionScope, SimplePluginModule, SurfaceKind, TabVisibility,
     encode_state,
 };
+
+/// Size of a compact palette dot inside a cascading menu row.
+const SWATCH_DOT_SIZE: gpui_kit::Rems = gpui_kit::rems(0.5);
 
 /// Static descriptor for an autonomous single-entry real-time analyzer plugin.
 #[derive(Debug, Clone, Copy)]
@@ -117,346 +115,191 @@ pub fn realtime_analyzer_module<V: Render + 'static, S: Default + serde::Seriali
     )
 }
 
-/// Compact analyzer header: truncating monospace readout plus an optional badge/toolbar and the
-/// `⚙` [`BlockSettingsPopover`] trigger. The readout
-/// stays single-line so it clips cleanly instead of reflowing narrow panes.
-pub fn analyzer_header(
-    id: impl Into<ElementId>,
-    readout: impl Into<SharedString>,
-    readout_id: impl Into<ElementId>,
-    trailing: Option<AnyElement>,
-    config_control: AnyElement,
-    theme: &MonoTheme,
-    cx: &App,
-) -> Div {
-    let readout = readout.into();
-    div().w_full().bg(theme.bg).child(
-        div()
-            .id(id)
-            .test_support()
-            .flex_row_dir(cx)
-            .items_center()
-            .justify_between()
-            .gap(metrics::SPACE_4)
-            .h(metrics::CONTROL_H_MD)
-            .px(metrics::SPACE_8)
-            .border_b(px(1.))
-            .border_color(theme.border)
-            .child(
-                div()
-                    .id(readout_id)
-                    .test_support()
-                    .min_w_0()
-                    .flex_1()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .font_family(mono_font_family(cx))
-                    .text_size(metrics::FONT_SIZE_XS)
-                    .text_color(theme.fg_2)
-                    .text_start(cx)
-                    .test_text(readout.clone())
-                    .child(readout),
-            )
-            .child(
-                div()
-                    .flex_row_dir(cx)
-                    .flex_shrink_0()
-                    .items_center()
-                    .gap(metrics::SPACE_4)
-                    .when_some(trailing, |this, badge| this.child(badge))
-                    .child(config_control),
-            ),
-    )
+/// Renders a miniature multi-stop color strip for palette submenu items.
+pub fn palette_stops_strip(stops: impl IntoIterator<Item = Hsla>, cx: &App) -> AnyElement {
+    div()
+        .flex_row_dir(cx)
+        .items_center()
+        .gap(metrics::SPACE_2)
+        .children(stops.into_iter().map(|color| {
+            div()
+                .size(SWATCH_DOT_SIZE)
+                .rounded_full()
+                .bg(color)
+                .flex_shrink_0()
+        }))
+        .into_any_element()
 }
 
-/// Live 3-stop palette swatch derived from the active theme's real-time meter palette.
-pub fn meter_palette_swatch(choice: MeterPaletteChoice, theme: &MonoTheme) -> BlockSettingsSwatch {
+/// Live 3-stop palette colors derived from the active theme's real-time meter palette.
+pub fn meter_palette_stops(choice: MeterPaletteChoice, theme: &MonoTheme) -> [Hsla; 3] {
     let palette = theme.meter_palette(choice);
-    BlockSettingsSwatch::from_stops([palette.level_low, palette.level_mid, palette.level_warn])
+    [palette.level_low, palette.level_mid, palette.level_warn]
 }
 
-/// Live 5-stop heatmap swatch sampled from [`rv_core::spectrogram_palette_rgb`].
-pub fn spectrogram_palette_swatch(
+/// Live 5-stop heatmap colors sampled from [`rv_core::spectrogram_palette_rgb`].
+pub fn spectrogram_palette_colors(
     choice: SpectrogramPaletteChoice,
     light_theme: bool,
-) -> BlockSettingsSwatch {
-    BlockSettingsSwatch::from_stops(spectrogram_palette_stops(choice, light_theme))
+) -> [Hsla; 5] {
+    spectrogram_palette_stops(choice, light_theme)
 }
 
-/// Fluent helper for building [`BlockSettingsRow`] entries bound to a view entity.
-pub struct SettingsRows<'a, V> {
-    host: &'a PluginHost,
+/// Fluent helper for constructing true 2-level cascading [`rv_components::MonoMenu`] / [`MonoSubmenu`] items
+/// bound to a mounted analyzer view entity `V`.
+pub struct AnalyzerMenuBuilder<V> {
+    locale: rv_core::Locale,
+    theme: MonoTheme,
     view: WeakEntity<V>,
-    cx: &'a App,
 }
 
-impl<V> std::fmt::Debug for SettingsRows<'_, V> {
+impl<V> Clone for AnalyzerMenuBuilder<V> {
+    fn clone(&self) -> Self {
+        Self {
+            locale: self.locale,
+            theme: self.theme,
+            view: self.view.clone(),
+        }
+    }
+}
+
+impl<V> std::fmt::Debug for AnalyzerMenuBuilder<V> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
-            .debug_struct("SettingsRows")
+            .debug_struct("AnalyzerMenuBuilder")
+            .field("locale", &self.locale)
             .finish_non_exhaustive()
     }
 }
 
-impl<'a, V: 'static> SettingsRows<'a, V> {
-    pub fn new(host: &'a PluginHost, cx: &'a Context<V>) -> Self {
+impl<V: 'static> AnalyzerMenuBuilder<V> {
+    pub fn new(host: &PluginHost, view: WeakEntity<V>, cx: &App) -> Self {
         Self {
-            host,
-            view: cx.entity().downgrade(),
-            cx,
+            locale: host.services().locale(cx),
+            theme: host.services().theme(cx),
+            view,
         }
+    }
+
+    pub fn theme(&self) -> MonoTheme {
+        self.theme
     }
 
     pub fn t(&self, key: &str) -> String {
-        self.host.t(key, self.cx)
+        rv_i18n::t(self.locale, key).to_owned()
     }
 
-    pub fn section(&self, title_key: &str) -> BlockSettingsSection {
-        BlockSettingsSection::titled(self.t(title_key))
-    }
-
-    pub fn popover(
-        &self,
-        ids: (String, String),
-        title_keys: (&str, &str),
-        open: bool,
-        theme: MonoTheme,
-        on_open: impl Fn(&mut V, bool, &mut Context<V>) + 'static,
-    ) -> BlockSettingsPopover {
-        let view = self.view.clone();
-        BlockSettingsPopover::new(
-            ids.0,
-            ids.1,
-            self.t(title_keys.0),
-            self.t(title_keys.1),
-            theme,
-        )
-        .open(open)
-        .back_label(self.t("shell.blockSettings.back"))
-        .on_open_change(move |next, _, cx| {
-            let _ = view.update(cx, |this, cx| on_open(this, next, cx));
-        })
-    }
-
-    pub fn action(
-        &self,
-        handler: impl Fn(&mut V, &mut Context<V>) + 'static,
-    ) -> impl Fn(&mut Window, &mut App) + 'static {
-        let view = self.view.clone();
-        move |_, cx| {
-            let _ = view.update(cx, |this, cx| handler(this, cx));
-        }
-    }
-
-    pub fn switch(
+    /// Creates a top-level checkable toggle item inside the cascading menu.
+    pub fn toggle(
         &self,
         id: impl Into<ElementId>,
         label_key: &str,
         checked: bool,
         on_change: impl Fn(&mut V, bool, &mut Context<V>) + 'static,
-    ) -> BlockSettingsRow {
+    ) -> MonoPopupMenuItem {
         let view = self.view.clone();
-        BlockSettingsRow::switch(id, self.t(label_key), checked, move |next, _, cx| {
-            let _ = view.update(cx, |this, cx| on_change(this, next, cx));
-        })
-    }
-
-    fn segmented_inner<T: Copy + PartialEq + 'static>(
-        &self,
-        id: impl Into<ElementId>,
-        label_key: &str,
-        choices: &[T],
-        current: T,
-        inline: bool,
-        describe: impl Fn(T) -> (String, String),
-        on_select: impl Fn(&mut V, T, &mut Context<V>) + 'static,
-    ) -> BlockSettingsRow {
-        let values: Vec<T> = choices.to_vec();
-        let selected_index = values.iter().position(|v| *v == current).unwrap_or(0);
-        let segments = values
-            .iter()
-            .copied()
-            .map(|value| {
-                let (seg_id, seg_label) = describe(value);
-                BlockSettingsSegment::new(seg_id, seg_label)
+        MonoPopupMenuItem::new(id, self.t(label_key), self.theme)
+            .checked(checked)
+            .on_click(move |_, _, cx| {
+                let _ = view.update(cx, |this, cx| on_change(this, !checked, cx));
             })
-            .collect();
+    }
+
+    /// Creates a top-level one-shot action item inside the cascading menu.
+    pub fn action_item(
+        &self,
+        id: impl Into<ElementId>,
+        label_key: &str,
+        icon: Option<IconName>,
+        disabled: bool,
+        on_click: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
+    ) -> MonoPopupMenuItem {
         let view = self.view.clone();
-        let cb = move |ix: usize, _: &mut Window, cx: &mut App| {
-            if let Some(&value) = values.get(ix) {
-                let _ = view.update(cx, |this, cx| on_select(this, value, cx));
-            }
-        };
-        if inline {
-            BlockSettingsRow::segmented_inline(id, self.t(label_key), segments, selected_index, cb)
-        } else {
-            BlockSettingsRow::segmented(id, self.t(label_key), segments, selected_index, cb)
-        }
-    }
-
-    pub fn segmented<T: Copy + PartialEq + 'static>(
-        &self,
-        id: impl Into<ElementId>,
-        label_key: &str,
-        choices: &[T],
-        current: T,
-        describe: impl Fn(T) -> (String, String),
-        on_select: impl Fn(&mut V, T, &mut Context<V>) + 'static,
-    ) -> BlockSettingsRow {
-        self.segmented_inner(id, label_key, choices, current, false, describe, on_select)
-    }
-
-    pub fn segmented_inline<T: Copy + PartialEq + 'static>(
-        &self,
-        id: impl Into<ElementId>,
-        label_key: &str,
-        choices: &[T],
-        current: T,
-        describe: impl Fn(T) -> (String, String),
-        on_select: impl Fn(&mut V, T, &mut Context<V>) + 'static,
-    ) -> BlockSettingsRow {
-        self.segmented_inner(id, label_key, choices, current, true, describe, on_select)
-    }
-
-    pub fn segmented_table<T: Copy + PartialEq + 'static>(
-        &self,
-        id: impl Into<ElementId>,
-        label_key: &str,
-        entries: &[(T, &str, &str)],
-        current: T,
-        opt_id: impl Fn(&str) -> String,
-        on_select: impl Fn(&mut V, T, &mut Context<V>) + 'static,
-    ) -> BlockSettingsRow {
-        let values: Vec<T> = entries.iter().map(|(v, _, _)| *v).collect();
-        let selected_index = values.iter().position(|v| *v == current).unwrap_or(0);
-        let segments = entries
-            .iter()
-            .map(|(_, slug, key)| BlockSettingsSegment::new(opt_id(slug), self.t(key)))
-            .collect();
-        let view = self.view.clone();
-        BlockSettingsRow::segmented(
-            id,
-            self.t(label_key),
-            segments,
-            selected_index,
-            move |ix, _, cx| {
-                if let Some(&value) = values.get(ix) {
-                    let _ = view.update(cx, |this, cx| on_select(this, value, cx));
-                }
-            },
-        )
-    }
-
-    pub fn drill<T: Copy + PartialEq + 'static>(
-        &self,
-        target: (String, &'static str),
-        label_key: &str,
-        choices: &[T],
-        current: T,
-        describe: impl Fn(T) -> (String, String),
-        on_select: impl Fn(&mut V, T, &mut Context<V>) + 'static,
-    ) -> BlockSettingsRow {
-        let on_select = Rc::new(on_select);
-        let current_label = describe(current).1;
-        let options = choices
-            .iter()
-            .copied()
-            .map(|value| {
-                let (opt_id, opt_label) = describe(value);
-                let view = self.view.clone();
-                let on_select = Rc::clone(&on_select);
-                BlockSettingsOption::new(opt_id, opt_label, value == current, move |_, cx| {
-                    let _ = view.update(cx, |this, cx| on_select(this, value, cx));
-                })
+        MonoPopupMenuItem::new(id, self.t(label_key), self.theme)
+            .icon(icon)
+            .disabled(disabled)
+            .on_click(move |_, window, cx| {
+                let _ = view.update(cx, |this, cx| on_click(this, window, cx));
             })
-            .collect();
-        BlockSettingsRow::drill(
-            target.0,
-            target.1,
-            self.t(label_key),
-            current_label,
-            None,
-            options,
-        )
     }
 
-    fn drill_table_inner<T: Copy + PartialEq + 'static>(
+    /// Creates a real 2nd-level cascading [`MonoSubmenu`] for choosing one of `choices`.
+    pub fn choice_submenu<T: Copy + PartialEq + 'static>(
         &self,
-        target: (String, &'static str),
         label_key: &str,
-        entries: &[(T, &str, &str)],
+        choices: &[T],
         current: T,
-        opt_id: impl Fn(&str) -> String,
-        swatch: Option<&dyn Fn(T) -> BlockSettingsSwatch>,
+        describe: impl Fn(T) -> (String, String),
         on_select: impl Fn(&mut V, T, &mut Context<V>) + 'static,
-    ) -> BlockSettingsRow {
+    ) -> MonoSubmenu {
         let on_select = Rc::new(on_select);
-        let current_label = entries
-            .iter()
-            .find(|(v, _, _)| *v == current)
-            .or_else(|| entries.first())
-            .map_or_else(String::new, |(_, _, key)| self.t(key));
-        let options = entries
-            .iter()
-            .map(|&(value, slug, key)| {
-                let view = self.view.clone();
-                let on_select = Rc::clone(&on_select);
-                let opt = BlockSettingsOption::new(
-                    opt_id(slug),
-                    self.t(key),
-                    value == current,
-                    move |_, cx| {
+        let mut submenu = MonoSubmenu::new(self.t(label_key));
+        for &value in choices {
+            let (opt_id, opt_label) = describe(value);
+            let view = self.view.clone();
+            let on_select = Rc::clone(&on_select);
+            submenu = submenu.item(
+                MonoPopupMenuItem::new(opt_id, opt_label, self.theme)
+                    .checked(value == current)
+                    .on_click(move |_, _, cx| {
                         let _ = view.update(cx, |this, cx| on_select(this, value, cx));
-                    },
-                );
-                match swatch {
-                    Some(f) => opt.swatch(Some(f(value))),
-                    None => opt,
-                }
-            })
-            .collect();
-        BlockSettingsRow::drill(
-            target.0,
-            target.1,
-            self.t(label_key),
-            current_label,
-            swatch.map(|f| f(current)),
-            options,
-        )
+                    }),
+            );
+        }
+        submenu
     }
 
-    pub fn drill_table<T: Copy + PartialEq + 'static>(
+    /// Creates a 2nd-level cascading [`MonoSubmenu`] from static `(value, slug, i18n_key)` rows.
+    pub fn choice_table_submenu<T: Copy + PartialEq + 'static>(
         &self,
-        target: (String, &'static str),
         label_key: &str,
         entries: &[(T, &str, &str)],
         current: T,
         opt_id: impl Fn(&str) -> String,
         on_select: impl Fn(&mut V, T, &mut Context<V>) + 'static,
-    ) -> BlockSettingsRow {
-        self.drill_table_inner(target, label_key, entries, current, opt_id, None, on_select)
+    ) -> MonoSubmenu {
+        let on_select = Rc::new(on_select);
+        let mut submenu = MonoSubmenu::new(self.t(label_key));
+        for &(value, slug, key) in entries {
+            let view = self.view.clone();
+            let on_select = Rc::clone(&on_select);
+            submenu = submenu.item(
+                MonoPopupMenuItem::new(opt_id(slug), self.t(key), self.theme)
+                    .checked(value == current)
+                    .on_click(move |_, _, cx| {
+                        let _ = view.update(cx, |this, cx| on_select(this, value, cx));
+                    }),
+            );
+        }
+        submenu
     }
 
-    pub fn drill_swatched<T: Copy + PartialEq + 'static>(
+    /// Creates a 2nd-level cascading [`MonoSubmenu`] whose items show a trailing color-stop swatch.
+    pub fn swatched_table_submenu<T: Copy + PartialEq + 'static, const N: usize>(
         &self,
-        target: (String, &'static str),
         label_key: &str,
         entries: &[(T, &str, &str)],
         current: T,
         opt_id: impl Fn(&str) -> String,
-        swatch: impl Fn(T) -> BlockSettingsSwatch,
+        stops_for: impl Fn(T) -> [Hsla; N],
         on_select: impl Fn(&mut V, T, &mut Context<V>) + 'static,
-    ) -> BlockSettingsRow {
-        self.drill_table_inner(
-            target,
-            label_key,
-            entries,
-            current,
-            opt_id,
-            Some(&swatch),
-            on_select,
-        )
+    ) -> MonoSubmenu {
+        let on_select = Rc::new(on_select);
+        let mut submenu = MonoSubmenu::new(self.t(label_key));
+        for &(value, slug, key) in entries {
+            let view = self.view.clone();
+            let on_select = Rc::clone(&on_select);
+            let stops = stops_for(value);
+            submenu = submenu.item(
+                MonoPopupMenuItem::new(opt_id(slug), self.t(key), self.theme)
+                    .checked(value == current)
+                    .trailing(move |_, cx| palette_stops_strip(stops, cx))
+                    .on_click(move |_, _, cx| {
+                        let _ = view.update(cx, |this, cx| on_select(this, value, cx));
+                    }),
+            );
+        }
+        submenu
     }
 }
 
@@ -471,10 +314,6 @@ pub fn schedule_realtime_frame(keep_animating: bool, window: &mut Window) {
 pub const STARTUP_PUMP_FRAMES: u8 = 8;
 
 /// Bounded startup frame-pump counter shared by real-time analyzer panes.
-///
-/// When playback starts or switches tracks, `HostEvent::PlayerChanged` can arrive before the
-/// audio thread pushes the first block into the tap. Arming the pump keeps requesting animation
-/// frames for up to [`STARTUP_PUMP_FRAMES`] vsyncs, disarming immediately once real motion begins.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct StartupPump(u8);
 
@@ -499,8 +338,6 @@ impl StartupPump {
     }
 
     /// Combines analyzer motion with any remaining startup pump frames.
-    ///
-    /// Returns `true` when the pane should schedule another animation frame.
     pub fn step(&mut self, active_motion: bool) -> bool {
         if active_motion {
             self.0 = 0;

@@ -23,8 +23,10 @@ pub struct TrackStamp {
     pub has_error: bool,
 }
 
-/// A stored track's scan state when CUE sheets are scanned too. The `cue_*`, tag and
-/// `cue_tags_json` fields are `None` for standalone files.
+/// A stored track's scan state when CUE sheets or virtual subtracks (`sacd:`, `dff:`) are
+/// scanned too. The `cue_*`, tag and `cue_tags_json` fields are `None` for standalone `file:`
+/// tracks; virtual `sacd:` and `dff:` rows populate the metadata and `cue_tags_json` fields while
+/// keeping `cue_*` as `None`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrackScanState {
     pub path: String,
@@ -52,7 +54,7 @@ pub struct TrackScanState {
     pub cover_hash: Option<String>,
     pub missing: bool,
     pub has_error: bool,
-    /// The CUE track's `tags` JSON.
+    /// The CUE or virtual (`sacd:` / `dff:`) track's `tags` JSON.
     pub cue_tags_json: Option<String>,
 }
 
@@ -110,16 +112,16 @@ impl LibraryRepository {
                           CASE WHEN "cue_path" IS NOT NULL THEN "cue_end_ms" ELSE NULL END,
                           "size", "mtime", "container", "codec", "duration_ms", "bitrate",
                           "sample_rate", "channels", "bit_depth",
-                          CASE WHEN "cue_path" IS NOT NULL THEN "title" ELSE NULL END,
-                          CASE WHEN "cue_path" IS NOT NULL THEN "artist" ELSE NULL END,
-                          CASE WHEN "cue_path" IS NOT NULL THEN "album" ELSE NULL END,
-                          CASE WHEN "cue_path" IS NOT NULL THEN "album_artist" ELSE NULL END,
-                          CASE WHEN "cue_path" IS NOT NULL THEN "genre" ELSE NULL END,
-                          CASE WHEN "cue_path" IS NOT NULL THEN "year" ELSE NULL END,
-                          CASE WHEN "cue_path" IS NOT NULL THEN "comment" ELSE NULL END,
+                          CASE WHEN "cue_path" IS NOT NULL OR "track_key" GLOB 'sacd:*' OR "track_key" GLOB 'dff:*' THEN "title" ELSE NULL END,
+                          CASE WHEN "cue_path" IS NOT NULL OR "track_key" GLOB 'sacd:*' OR "track_key" GLOB 'dff:*' THEN "artist" ELSE NULL END,
+                          CASE WHEN "cue_path" IS NOT NULL OR "track_key" GLOB 'sacd:*' OR "track_key" GLOB 'dff:*' THEN "album" ELSE NULL END,
+                          CASE WHEN "cue_path" IS NOT NULL OR "track_key" GLOB 'sacd:*' OR "track_key" GLOB 'dff:*' THEN "album_artist" ELSE NULL END,
+                          CASE WHEN "cue_path" IS NOT NULL OR "track_key" GLOB 'sacd:*' OR "track_key" GLOB 'dff:*' THEN "genre" ELSE NULL END,
+                          CASE WHEN "cue_path" IS NOT NULL OR "track_key" GLOB 'sacd:*' OR "track_key" GLOB 'dff:*' THEN "year" ELSE NULL END,
+                          CASE WHEN "cue_path" IS NOT NULL OR "track_key" GLOB 'sacd:*' OR "track_key" GLOB 'dff:*' THEN "comment" ELSE NULL END,
                           "has_cover", "cover_hash",
                           "missing", ("scan_error" IS NOT NULL),
-                          CASE WHEN "cue_path" IS NOT NULL THEN "tags" ELSE NULL END
+                          CASE WHEN "cue_path" IS NOT NULL OR "track_key" GLOB 'sacd:*' OR "track_key" GLOB 'dff:*' THEN "tags" ELSE NULL END
                    FROM "tracks""#,
             )?;
             let mut rows = statement.query([])?;
@@ -160,8 +162,8 @@ impl LibraryRepository {
         })
     }
 
-    /// Rewrites stored root paths, track paths, CUE paths and `file:`/`cue:` track keys that
-    /// match the GLOB `pattern` to `respell(path)`, in one transaction.
+    /// Rewrites stored root paths, track paths, CUE paths and `file:`/`cue:`/`sacd:`/`dff:`
+    /// track keys that match the GLOB `pattern` to `respell(path)`, in one transaction.
     ///
     /// A track whose respelled key already belongs to another track is merged into that one:
     /// the newer of the two rows' metadata wins, worklist memberships of both are kept (earliest
@@ -181,11 +183,19 @@ impl LibraryRepository {
                     r#"SELECT "id", "path", "track_key", "cue_path" FROM "tracks"
                        WHERE "path" GLOB ?1 OR "cue_path" GLOB ?1
                           OR "track_key" GLOB ?2 OR "track_key" GLOB ?3
-                       ORDER BY ("track_key" GLOB ?2 OR "track_key" GLOB ?3)"#,
+                          OR "track_key" GLOB ?4 OR "track_key" GLOB ?5
+                       ORDER BY ("track_key" GLOB ?2 OR "track_key" GLOB ?3
+                              OR "track_key" GLOB ?4 OR "track_key" GLOB ?5)"#,
                 )?;
                 statement
                     .query_map(
-                        params![pattern, format!("file:{pattern}"), format!("cue:{pattern}")],
+                        params![
+                            pattern,
+                            format!("file:{pattern}"),
+                            format!("cue:{pattern}"),
+                            format!("sacd:{pattern}#*"),
+                            format!("dff:{pattern}#*"),
+                        ],
                         |row| {
                             Ok((
                                 row.get::<_, i64>(0)?,
@@ -203,6 +213,13 @@ impl LibraryRepository {
                 let ordinary_key = match key.split_once(':') {
                     Some((kind @ ("file" | "cue"), spelling)) => {
                         format!("{kind}:{}", respell(spelling))
+                    }
+                    Some((kind @ ("sacd" | "dff"), spelling)) => {
+                        if let Some((path_part, suffix)) = spelling.rsplit_once('#') {
+                            format!("{kind}:{}#{suffix}", respell(path_part))
+                        } else {
+                            format!("{kind}:{}", respell(spelling))
+                        }
                     }
                     _ => key.clone(),
                 };
@@ -340,4 +357,471 @@ fn merge_track(
     )?
     .execute(params![legacy, ordinary])?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+    use std::collections::{BTreeMap, HashMap};
+
+    use crate::{LibraryDatabase, LibraryRepository, NewTrack};
+
+    fn virtual_track(
+        path: &str,
+        track_key: &str,
+        container: &str,
+        codec: &str,
+        title: &str,
+    ) -> NewTrack {
+        let mut tags = BTreeMap::new();
+        tags.insert("TITLE".to_owned(), vec![title.to_owned()]);
+        tags.insert("ARTIST".to_owned(), vec!["DSD Artist".to_owned()]);
+        tags.insert("CUSTOM".to_owned(), vec!["virtual".to_owned()]);
+        NewTrack {
+            path: path.to_owned(),
+            track_key: track_key.to_owned(),
+            cue_path: None,
+            cue_track_no: None,
+            cue_start_ms: None,
+            cue_end_ms: None,
+            size: 4_096_000,
+            mtime: 1_700_000_000,
+            container: container.to_owned(),
+            codec: codec.to_owned(),
+            duration_ms: 215_000,
+            bitrate: Some(5_644),
+            sample_rate: Some(2_822_400),
+            channels: Some(2),
+            bit_depth: Some(1),
+            title: Some(title.to_owned()),
+            artist: Some("DSD Artist".to_owned()),
+            album: Some("SACD Album".to_owned()),
+            album_artist: Some("SACD Album Artist".to_owned()),
+            genre: Some("Classical".to_owned()),
+            year: Some(2004),
+            track_no: Some(1),
+            track_total: Some(10),
+            disc_no: Some(1),
+            disc_total: Some(1),
+            comment: Some("Virtual subtrack".to_owned()),
+            has_cover: true,
+            cover_hash: Some("coverhash1".to_owned()),
+            tags,
+            writable: false,
+            scan_error: None,
+        }
+    }
+
+    fn ordinary_test_windows_path(path: &str) -> Cow<'_, str> {
+        if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+            Cow::Owned(format!(r"\\{rest}"))
+        } else if let Some(rest) = path.strip_prefix(r"\\?\") {
+            Cow::Owned(rest.to_owned())
+        } else {
+            Cow::Borrowed(path)
+        }
+    }
+
+    #[test]
+    fn for_each_track_scan_state_populates_metadata_and_tags_for_sacd_and_dff_virtual_rows() {
+        let db = LibraryDatabase::open_in_memory().expect("memory db");
+        let repo = LibraryRepository::new(db);
+
+        let file_row = virtual_track(
+            "/music/standalone.flac",
+            "file:/music/standalone.flac",
+            "flac",
+            "flac",
+            "Standalone Song",
+        );
+        let mut cue_row = virtual_track(
+            "/music/sheet.flac",
+            "cue:/music/sheet.cue#1",
+            "flac",
+            "flac",
+            "CUE Song",
+        );
+        cue_row.cue_path = Some("/music/sheet.cue".to_owned());
+        cue_row.cue_track_no = Some(1);
+        cue_row.cue_start_ms = Some(0);
+        cue_row.cue_end_ms = Some(120_000);
+
+        let sacd_stereo = virtual_track(
+            "/music/disc.iso",
+            "sacd:/music/disc.iso#stereo:1",
+            "sacd-iso",
+            "dst",
+            "SACD Stereo 1",
+        );
+        let sacd_multi = virtual_track(
+            "/music/disc.iso",
+            "sacd:/music/disc.iso#multi:2",
+            "sacd-iso",
+            "dsd",
+            "SACD Multi 2",
+        );
+        let dff_track = virtual_track(
+            "/music/master.dff",
+            "dff:/music/master.dff#track:3",
+            "dsdiff",
+            "dsd",
+            "DFF Chapter 3",
+        );
+
+        repo.upsert_tracks(&[file_row, cue_row, sacd_stereo, sacd_multi, dff_track])
+            .expect("upsert");
+
+        let mut states = HashMap::new();
+        repo.for_each_track_scan_state(|state| {
+            states.insert(state.track_key.clone(), state);
+        })
+        .expect("scan state");
+
+        let file_state = &states["file:/music/standalone.flac"];
+        assert_eq!(file_state.cue_path, None);
+        assert_eq!(file_state.cue_start_ms, None);
+        assert_eq!(file_state.cue_end_ms, None);
+        assert_eq!(file_state.title, None);
+        assert_eq!(file_state.artist, None);
+        assert_eq!(file_state.album, None);
+        assert_eq!(file_state.album_artist, None);
+        assert_eq!(file_state.genre, None);
+        assert_eq!(file_state.year, None);
+        assert_eq!(file_state.comment, None);
+        assert_eq!(file_state.cue_tags_json, None);
+        assert_eq!(file_state.duration_ms, 215_000);
+
+        let cue_state = &states["cue:/music/sheet.cue#1"];
+        assert_eq!(cue_state.cue_path.as_deref(), Some("/music/sheet.cue"));
+        assert_eq!(cue_state.cue_start_ms, Some(0));
+        assert_eq!(cue_state.cue_end_ms, Some(120_000));
+        assert_eq!(cue_state.title.as_deref(), Some("CUE Song"));
+        assert!(cue_state.cue_tags_json.is_some());
+
+        for (key, expected_title, expected_container, expected_codec) in [
+            (
+                "sacd:/music/disc.iso#stereo:1",
+                "SACD Stereo 1",
+                "sacd-iso",
+                "dst",
+            ),
+            (
+                "sacd:/music/disc.iso#multi:2",
+                "SACD Multi 2",
+                "sacd-iso",
+                "dsd",
+            ),
+            (
+                "dff:/music/master.dff#track:3",
+                "DFF Chapter 3",
+                "dsdiff",
+                "dsd",
+            ),
+        ] {
+            let state = &states[key];
+            assert_eq!(state.cue_path, None);
+            assert_eq!(state.cue_start_ms, None);
+            assert_eq!(state.cue_end_ms, None);
+            assert_eq!(state.container, expected_container);
+            assert_eq!(state.codec, expected_codec);
+            assert_eq!(state.duration_ms, 215_000);
+            assert_eq!(state.sample_rate, Some(2_822_400));
+            assert_eq!(state.bit_depth, Some(1));
+            assert_eq!(state.title.as_deref(), Some(expected_title));
+            assert_eq!(state.artist.as_deref(), Some("DSD Artist"));
+            assert_eq!(state.album.as_deref(), Some("SACD Album"));
+            assert_eq!(state.album_artist.as_deref(), Some("SACD Album Artist"));
+            assert_eq!(state.genre.as_deref(), Some("Classical"));
+            assert_eq!(state.year, Some(2004));
+            assert_eq!(state.comment.as_deref(), Some("Virtual subtrack"));
+            let tags_json = state.cue_tags_json.as_deref().expect("tags json");
+            let parsed: BTreeMap<String, Vec<String>> =
+                serde_json::from_str(tags_json).expect("valid tags json");
+            assert_eq!(
+                parsed.get("CUSTOM").map(Vec::as_slice),
+                Some(["virtual".to_owned()].as_slice())
+            );
+        }
+    }
+
+    #[test]
+    fn respell_stored_paths_rewrites_and_merges_sacd_and_dff_track_keys() {
+        let db = LibraryDatabase::open_in_memory().expect("memory db");
+        let repo = LibraryRepository::new(db.clone());
+
+        // 1. Standalone rewrites (including `#` inside the filesystem path itself).
+        let sacd_rewrite = virtual_track(
+            r"\\?\C:\Music\Disc#1.iso",
+            r"sacd:\\?\C:\Music\Disc#1.iso#stereo:1",
+            "sacd-iso",
+            "dst",
+            "SACD Rewrite",
+        );
+        let dff_rewrite = virtual_track(
+            r"\\?\UNC\server\share\Master#A.dff",
+            r"dff:\\?\UNC\server\share\Master#A.dff#track:4",
+            "dsdiff",
+            "dsd",
+            "DFF Rewrite",
+        );
+
+        // 2. Collision/merge pairs: legacy spelling collides with an already-ordinary track_key.
+        let mut sacd_legacy_dup = virtual_track(
+            r"\\?\UNC\server\share\Dup.iso",
+            r"sacd:\\?\UNC\server\share\Dup.iso#multi:2",
+            "sacd-iso",
+            "dsd",
+            "SACD Legacy Newer",
+        );
+        sacd_legacy_dup.mtime = 2_000_000_000;
+        let mut sacd_ordinary_dup = virtual_track(
+            r"\\server\share\Dup.iso",
+            r"sacd:\\server\share\Dup.iso#multi:2",
+            "sacd-iso",
+            "dsd",
+            "SACD Ordinary Older",
+        );
+        sacd_ordinary_dup.mtime = 1_000_000_000;
+
+        // Also test ordering when ordinary track_key already has clean key but legacy `path`.
+        let mut dff_legacy_dup = virtual_track(
+            r"\\?\C:\Music\Dup.dff",
+            r"dff:\\?\C:\Music\Dup.dff#track:1",
+            "dsdiff",
+            "dsd",
+            "DFF Legacy Older",
+        );
+        dff_legacy_dup.mtime = 1_000_000_000;
+        let mut dff_ordinary_dup = virtual_track(
+            r"\\?\C:\Music\Dup.dff",
+            r"dff:C:\Music\Dup.dff#track:1",
+            "dsdiff",
+            "dsd",
+            "DFF Ordinary Newer",
+        );
+        dff_ordinary_dup.mtime = 2_000_000_000;
+
+        let report = repo
+            .upsert_tracks(&[
+                sacd_rewrite.clone(),
+                dff_rewrite.clone(),
+                sacd_legacy_dup.clone(),
+                sacd_ordinary_dup.clone(),
+                dff_legacy_dup.clone(),
+                dff_ordinary_dup.clone(),
+            ])
+            .expect("upsert");
+
+        let sacd_rewrite_id = report.track_ids_by_key[&sacd_rewrite.track_key];
+        let dff_rewrite_id = report.track_ids_by_key[&dff_rewrite.track_key];
+        let sacd_legacy_id = report.track_ids_by_key[&sacd_legacy_dup.track_key];
+        let sacd_ordinary_id = report.track_ids_by_key[&sacd_ordinary_dup.track_key];
+        let dff_legacy_id = report.track_ids_by_key[&dff_legacy_dup.track_key];
+        let dff_ordinary_id = report.track_ids_by_key[&dff_ordinary_dup.track_key];
+
+        // Make legacy SACD newer in `updated_at` so merge prefers its metadata, while
+        // ordinary DFF stays newer so merge keeps ordinary DFF's metadata.
+        db.with_conn_mut(|conn| {
+            conn.execute(
+                r#"UPDATE "tracks" SET "updated_at" = '2026-12-12T02:00:00Z' WHERE "id" = ?1"#,
+                [sacd_legacy_id],
+            )?;
+            conn.execute(
+                r#"UPDATE "tracks" SET "updated_at" = '2026-12-12T01:00:00Z' WHERE "id" = ?1"#,
+                [sacd_ordinary_id],
+            )?;
+            conn.execute(
+                r#"UPDATE "tracks" SET "updated_at" = '2026-12-12T01:00:00Z' WHERE "id" = ?1"#,
+                [dff_legacy_id],
+            )?;
+            conn.execute(
+                r#"UPDATE "tracks" SET "updated_at" = '2026-12-12T02:00:00Z' WHERE "id" = ?1"#,
+                [dff_ordinary_id],
+            )?;
+            Ok(())
+        })
+        .expect("timestamps");
+
+        let custom_wl = repo.create_worklist("SACD/DFF Keep", None).expect("wl");
+        repo.add_tracks_to_worklist(custom_wl.id, &[sacd_legacy_id, dff_legacy_id])
+            .expect("add worklist");
+
+        let mut merged_pairs = Vec::new();
+        repo.respell_stored_paths(
+            r"\\[?]\*",
+            |path| {
+                assert!(
+                    !path.contains("#stereo:")
+                        && !path.contains("#multi:")
+                        && !path.contains("#track:"),
+                    "respell must receive only the filesystem path portion, got: {path}"
+                );
+                ordinary_test_windows_path(path)
+            },
+            |_tx, from_id, into_id| {
+                merged_pairs.push((from_id, into_id));
+                Ok(())
+            },
+        )
+        .expect("respell windows");
+
+        // Idempotent second call performs no further merges.
+        repo.respell_stored_paths(
+            r"\\[?]\*",
+            ordinary_test_windows_path,
+            |_tx, from_id, into_id| {
+                merged_pairs.push((from_id, into_id));
+                Ok(())
+            },
+        )
+        .expect("respell idempotent");
+
+        assert_eq!(
+            merged_pairs,
+            vec![
+                (sacd_legacy_id, sacd_ordinary_id),
+                (dff_legacy_id, dff_ordinary_id),
+            ]
+        );
+
+        let rows = repo
+            .get_tracks(&[
+                sacd_rewrite_id,
+                dff_rewrite_id,
+                sacd_ordinary_id,
+                sacd_legacy_id,
+                dff_ordinary_id,
+                dff_legacy_id,
+            ])
+            .expect("get_tracks");
+        assert_eq!(rows.len(), 4);
+
+        let sacd_rewritten = rows
+            .iter()
+            .find(|t| t.row.id == sacd_rewrite_id)
+            .expect("sacd rewrite");
+        assert_eq!(sacd_rewritten.row.path, r"C:\Music\Disc#1.iso");
+        assert_eq!(
+            sacd_rewritten.track_key,
+            r"sacd:C:\Music\Disc#1.iso#stereo:1"
+        );
+
+        let dff_rewritten = rows
+            .iter()
+            .find(|t| t.row.id == dff_rewrite_id)
+            .expect("dff rewrite");
+        assert_eq!(dff_rewritten.row.path, r"\\server\share\Master#A.dff");
+        assert_eq!(
+            dff_rewritten.track_key,
+            r"dff:\\server\share\Master#A.dff#track:4"
+        );
+
+        let sacd_merged = rows
+            .iter()
+            .find(|t| t.row.id == sacd_ordinary_id)
+            .expect("sacd merged");
+        assert_eq!(sacd_merged.row.path, r"\\server\share\Dup.iso");
+        assert_eq!(
+            sacd_merged.track_key,
+            r"sacd:\\server\share\Dup.iso#multi:2"
+        );
+        assert_eq!(sacd_merged.row.title.as_deref(), Some("SACD Legacy Newer"));
+        assert_eq!(
+            repo.list_track_worklist_ids(sacd_ordinary_id).expect("wl"),
+            vec![custom_wl.id]
+        );
+
+        let dff_merged = rows
+            .iter()
+            .find(|t| t.row.id == dff_ordinary_id)
+            .expect("dff merged");
+        assert_eq!(dff_merged.row.path, r"C:\Music\Dup.dff");
+        assert_eq!(dff_merged.track_key, r"dff:C:\Music\Dup.dff#track:1");
+        assert_eq!(dff_merged.row.title.as_deref(), Some("DFF Ordinary Newer"));
+        assert_eq!(
+            repo.list_track_worklist_ids(dff_ordinary_id).expect("wl"),
+            vec![custom_wl.id]
+        );
+
+        // 3. Unix slash exact-path GLOB pattern (without trailing `*`) also matches `sacd:`/`dff:`
+        // keys where `path` was already updated and only `track_key` still holds the old path.
+        let unix_sacd = virtual_track(
+            "/new/sacd/album.iso",
+            "sacd:/old/sacd/album.iso#stereo:3",
+            "sacd-iso",
+            "dst",
+            "Unix SACD",
+        );
+        let unix_dff = virtual_track(
+            "/new/dff/album.dff",
+            "dff:/old/dff/album.dff#track:5",
+            "dsdiff",
+            "dsd",
+            "Unix DFF",
+        );
+        let unix_report = repo
+            .upsert_tracks(&[unix_sacd.clone(), unix_dff.clone()])
+            .expect("upsert unix");
+        let unix_sacd_id = unix_report.track_ids_by_key[&unix_sacd.track_key];
+        let unix_dff_id = unix_report.track_ids_by_key[&unix_dff.track_key];
+
+        repo.respell_stored_paths(
+            "/old/*",
+            |path| match path.strip_prefix("/old/") {
+                Some(rest) => Cow::Owned(format!("/new/{rest}")),
+                None => Cow::Borrowed(path),
+            },
+            |_tx, _, _| Ok(()),
+        )
+        .expect("respell unix");
+
+        let unix_rows = repo
+            .get_tracks(&[unix_sacd_id, unix_dff_id])
+            .expect("unix rows");
+        assert_eq!(unix_rows[0].track_key, "sacd:/new/sacd/album.iso#stereo:3");
+        assert_eq!(unix_rows[1].track_key, "dff:/new/dff/album.dff#track:5");
+
+        // 4. Directory AND filename containing `#` must preserve the full path before `#stereo:`/`#track:`.
+        let hash_dir_sacd = virtual_track(
+            "/old/Live #1/Sub #A/Disc#2.iso",
+            "sacd:/old/Live #1/Sub #A/Disc#2.iso#stereo:1",
+            "sacd-iso",
+            "dsd",
+            "Hash Dir SACD",
+        );
+        let hash_dir_dff = virtual_track(
+            "/old/Live #1/Sub #A/File#9.dff",
+            "dff:/old/Live #1/Sub #A/File#9.dff#track:2",
+            "dsdiff",
+            "dst",
+            "Hash Dir DFF",
+        );
+        let hash_report = repo
+            .upsert_tracks(&[hash_dir_sacd.clone(), hash_dir_dff.clone()])
+            .expect("upsert hash dir");
+        let h_sacd_id = hash_report.track_ids_by_key[&hash_dir_sacd.track_key];
+        let h_dff_id = hash_report.track_ids_by_key[&hash_dir_dff.track_key];
+
+        repo.respell_stored_paths(
+            "/old/*",
+            |path| match path.strip_prefix("/old/") {
+                Some(rest) => Cow::Owned(format!("/new/{rest}")),
+                None => Cow::Borrowed(path),
+            },
+            |_tx, _, _| Ok(()),
+        )
+        .expect("respell hash dir");
+
+        let hash_rows = repo.get_tracks(&[h_sacd_id, h_dff_id]).expect("hash rows");
+        assert_eq!(hash_rows[0].row.path, "/new/Live #1/Sub #A/Disc#2.iso");
+        assert_eq!(
+            hash_rows[0].track_key,
+            "sacd:/new/Live #1/Sub #A/Disc#2.iso#stereo:1"
+        );
+        assert_eq!(hash_rows[1].row.path, "/new/Live #1/Sub #A/File#9.dff");
+        assert_eq!(
+            hash_rows[1].track_key,
+            "dff:/new/Live #1/Sub #A/File#9.dff#track:2"
+        );
+    }
 }

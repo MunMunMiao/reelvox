@@ -26,7 +26,13 @@ pub(crate) fn render_square_widget(
 ) -> impl IntoElement {
     let pad = metrics::SPACE_8;
     let pad_px = pad.to_pixels(ctx.rem_size);
-    let budget = compute_deck_budget(ctx.pane_size.height, pad, &ctx.plan, ctx.rem_size);
+    let budget = compute_deck_budget(
+        ctx.pane_size.height,
+        pad,
+        &ctx.plan,
+        ctx.display.volume_locked,
+        ctx.rem_size,
+    );
     let popover_in_header = ctx.plan.volume_placement == VolumePlacement::Popover;
     let deck_w = ctx.pane_size.width.min(SQUARE_DECK_MAX_W);
     let trigger_w = if popover_in_header {
@@ -73,17 +79,23 @@ pub(crate) fn render_square_widget(
                 .child(render_info_body(&ctx, info, title_size, false, cx)),
         )
         .when(popover_in_header, |this| {
-            this.child(div().id("player-square-volume").flex_shrink_0().child(
-                volume::render_popover_volume(
-                    ctx.display,
-                    ctx.volume_slider,
-                    ctx.volume_popover_open,
-                    ctx.mute_tooltip_suppressed,
-                    ctx.plan.compact_buttons,
-                    ctx.theme,
-                    cx,
-                ),
-            ))
+            this.child(
+                div()
+                    .id("player-square-volume")
+                    .flex_shrink_0()
+                    .flex_row_dir(cx)
+                    .items_center()
+                    .gap(metrics::SPACE_4)
+                    .child(volume::render_popover_volume(
+                        ctx.display,
+                        ctx.volume_slider,
+                        ctx.volume_popover_open,
+                        ctx.mute_tooltip_suppressed,
+                        ctx.plan.compact_buttons,
+                        ctx.theme,
+                        cx,
+                    )),
+            )
         });
 
     div()

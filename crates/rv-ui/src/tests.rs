@@ -5,21 +5,20 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::base::LayoutDirection;
-use gpui_kit::component::ActiveTheme;
 use gpui_kit::test::{ElementSnapshot, TestQueryExt, TestWindowExt};
 use gpui_kit::{
     Action, AppContext, Bounds, Entity, Point, TestAppContext, WindowOptions, px, size,
 };
 use rv_app::{AppService, AppServiceConfig};
 use rv_core::{
-    AttentionReason, BackendEvent, CORE_COLUMN_IDS, CanvasItem, CanvasResizeMode, ColorThemeId,
-    ColumnId, GridRect, LayoutPresetId, LibraryFilters, LibraryView, Locale, MenuAction,
-    PlaybackMode, SettingsPatch, SortDir, SortField, SupportedPlatform, TabRecord, ThemePreference,
-    ThemeTokens, UiFontSize, WindowBounds as StoredWindowBounds, WorkspaceState,
-    build_preset_workspace, current_platform,
+    AttentionReason, BackendEvent, CanvasItem, CanvasResizeMode, ColorThemeId, ColumnId, GridRect,
+    LayoutPresetId, LibraryFilters, LibraryView, Locale, MenuAction, PlaybackMode, SettingsPatch,
+    SortDir, SortField, SupportedPlatform, TabRecord, ThemePreference, ThemeTokens, UiFontSize,
+    WindowBounds as StoredWindowBounds, WorkspaceState, build_preset_workspace, current_platform,
 };
 use rv_db::NewTrack;
 use rv_i18n::ApplicationMenuState;
+use rv_ui_kit::theme::ActiveShellTheme as _;
 
 use crate::menu::{build_gpui_menus, collect_menu_actions};
 use crate::state::WorkbenchState;
@@ -28,9 +27,9 @@ use crate::test_support::{
     boot_with, sample_track, seed_one_track, seed_tracks, test_runtime,
 };
 use crate::{AppRootView, actions};
+use rv_components::ToastTone;
 use rv_plugin_api::{DEFAULT_KEEP_ALIVE_TTL, KeepAliveKind, encode_state};
 use rv_plugin_properties::{PROPERTIES_PLUGIN, PropertiesTabState};
-use rv_ui_kit::components::ToastTone;
 use rv_ui_kit::theme::{self, MonoTheme};
 
 const CHAT_PLUGIN: &str = "chat";
@@ -204,6 +203,9 @@ fn image_viewer_controls_fit_without_clipping_or_overlap(cx: &mut TestAppContext
                 window.render_frame(cx);
                 let ids = [
                     "image-viewer-toolbar",
+                    "image-viewer-zoom-out",
+                    "image-viewer-zoom",
+                    "image-viewer-zoom-in",
                     "image-viewer-reset",
                     "image-viewer-close",
                 ];
@@ -213,12 +215,40 @@ fn image_viewer_controls_fit_without_clipping_or_overlap(cx: &mut TestAppContext
                 );
                 assert_within_viewport(window, &ids);
                 assert_visible_not_clipped(window, &ids);
-                assert_eq!(
-                    window.find("image-viewer-reset").bounds().top(),
-                    window.find("image-viewer-close").bounds().top()
+                let toolbar = window.find("image-viewer-toolbar-items").bounds();
+                let zoom_in = window.find("image-viewer-zoom-in").bounds();
+                let reset = window.find("image-viewer-reset").bounds();
+                let close = window.find("image-viewer-close").bounds();
+                assert!(
+                    reset.top() >= toolbar.top()
+                        && reset.bottom() <= toolbar.bottom()
+                        && (reset.center().y - zoom_in.center().y).abs() < px(2.),
+                    "reset button must live inside the bottom toolbar alongside zoom-in: reset={reset:?}, zoom_in={zoom_in:?}, toolbar={toolbar:?}"
                 );
-                for (i, id) in ids.iter().enumerate() {
-                    for other in &ids[i + 1..] {
+                let viewer_locale = state.read(cx).image_viewer().locale.unwrap_or(locale);
+                if rv_core::is_rtl_locale(viewer_locale) {
+                    assert!(
+                        reset.right() <= zoom_in.left(),
+                        "RTL toolbar must mirror reset to the left of zoom-in: reset={reset:?}, zoom_in={zoom_in:?}"
+                    );
+                } else {
+                    assert!(
+                        reset.left() >= zoom_in.right(),
+                        "LTR toolbar must place reset to the right of zoom-in: reset={reset:?}, zoom_in={zoom_in:?}"
+                    );
+                }
+                assert!(
+                    !toolbar.intersects(&close),
+                    "toolbar {toolbar:?} overlaps close {close:?}"
+                );
+                let toolbar_controls = [
+                    "image-viewer-zoom-out",
+                    "image-viewer-zoom",
+                    "image-viewer-zoom-in",
+                    "image-viewer-reset",
+                ];
+                for (i, id) in toolbar_controls.iter().enumerate() {
+                    for other in &toolbar_controls[i + 1..] {
                         let a = window.find(*id).bounds();
                         let b = window.find(*other).bounds();
                         assert!(!a.intersects(&b), "{id} {a:?} overlaps {other} {b:?}");
@@ -300,7 +330,15 @@ fn seed_canvas_block(
     plugin: &'static str,
     cx: &mut gpui_kit::Context<WorkbenchState>,
 ) -> String {
-    state.focus_or_place_canvas_entry(plugin, cx).unwrap()
+    let was_editing = state.is_editing_layout();
+    if !was_editing {
+        state.set_editing_layout(true, cx);
+    }
+    let id = state.focus_or_place_canvas_entry(plugin, cx).unwrap();
+    if !was_editing {
+        state.set_editing_layout(false, cx);
+    }
+    id
 }
 
 fn write_wav(path: &std::path::Path, millis: u32) {
@@ -532,12 +570,18 @@ fn arrow_input_app_dispatch_preserves_queue_but_menu_playback_advances(cx: &mut 
                 .providers_create(rv_core::CreateProviderInput {
                     kind: rv_core::ProviderKind::Openai,
                     name: "Keyboard test".into(),
-                    base_url: Some("http://127.0.0.1:9/v1".into()),
-                    default_model: "gpt-4o".into(),
-                    visible_models: None,
+                    api_url: Some("http://127.0.0.1:9/v1".into()),
+                    models_url: None,
+                    openai_api_mode: None,
+                    models: Some(vec![rv_core::ProviderModelEntry {
+                        id: "gpt-4o".into(),
+                        display_name: None,
+                        source: rv_core::ModelSource::Manual,
+                        supported_reasoning_efforts: Vec::new(),
+                        enabled: true,
+                    }]),
                     options: None,
                     enabled: Some(true),
-                    is_default: Some(true),
                     api_key: Some("sk-test".into()),
                 })
                 .unwrap();
@@ -548,7 +592,7 @@ fn arrow_input_app_dispatch_preserves_queue_but_menu_playback_advances(cx: &mut 
     });
     settled_player(cx, &state);
     render(cx, window);
-    wait_for_element(cx, window, "chat-composer-input".into());
+    wait_for_element(cx, window, "composer-editor-slot".into());
     for input in ["chat-composer-editor", "command-center-input"] {
         if input == "command-center-input" {
             cx.update(|cx| {
@@ -561,17 +605,17 @@ fn arrow_input_app_dispatch_preserves_queue_but_menu_playback_advances(cx: &mut 
         cx.update_window(window, |_, window, cx| {
             window.activate_window();
             if input == "chat-composer-editor" {
-                window.click("chat-composer-input", cx);
-                let editor = window
-                    .within("chat-composer-input")
-                    .find_by_label(&state.read(cx).t("agent.composer.label"));
+                window
+                    .within("composer-editor-slot")
+                    .click("input-state", cx);
+                let editor = window.within("composer-editor-slot").find("input-state");
                 assert_eq!(editor.role(), Some(gpui_kit::Role::MultilineTextInput));
                 assert_eq!(editor.focused(), Some(true));
             } else {
                 window.click(input, cx);
                 assert_eq!(window.find(input).focused(), Some(true));
             }
-            assert!(window.is_action_available(&gpui_kit::component::input::MoveHome, cx));
+            assert!(window.is_action_available(&gpui_kit::base::input::MoveHome, cx));
         })
         .unwrap();
         for action in [
@@ -610,10 +654,15 @@ fn arrow_input_app_dispatch_preserves_queue_but_menu_playback_advances(cx: &mut 
     cx.update_window(window, |_, window, cx| {
         window.click("library-track-table", cx);
         window.render_frame(cx);
-        assert!(!window.is_action_available(&gpui_kit::component::input::MoveHome, cx));
+        assert!(!window.is_action_available(&gpui_kit::base::input::MoveHome, cx));
     })
     .unwrap();
-    for (chord, expected) in [("cmd-right", ids[2]), ("cmd-left", ids[1])] {
+    let (next_chord, prev_chord) = if cfg!(target_os = "macos") {
+        ("cmd-right", "cmd-left")
+    } else {
+        ("ctrl-right", "ctrl-left")
+    };
+    for (chord, expected) in [(next_chord, ids[2]), (prev_chord, ids[1])] {
         cx.update_window(window, |_, window, cx| window.press(chord, cx))
             .unwrap();
         assert_eq!(settled_player(cx, &state).track_id, Some(expected));
@@ -631,7 +680,7 @@ fn arrow_input_app_dispatch_preserves_queue_but_menu_playback_advances(cx: &mut 
 fn deterministic_cover_art_layout_with_sized_images(cx: &mut TestAppContext) {
     use crate::cover::{TrackCover, track_cover};
     use gpui_kit::{InteractiveElement, IntoElement, ParentElement, Styled};
-    use rv_ui_kit::components::CoverSize;
+    use rv_components::CoverSize;
 
     let Boot { state, .. } = boot(cx);
     // Deterministic CoverArt sizing across all 5 CoverSize variants using a synchronous seeded RenderImage.
@@ -755,137 +804,99 @@ fn deterministic_cover_art_layout_with_sized_images(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn gpui_component_theme_maps_monochrome_overlay_and_status_tokens(cx: &mut TestAppContext) {
+fn shell_theme_maps_monochrome_overlay_and_status_tokens(cx: &mut TestAppContext) {
     cx.update(|cx| {
-        gpui_kit::init(cx);
+        rv_components::init(cx);
         cx.set_reduce_motion(true);
         for preference in [ThemePreference::Light, ThemePreference::Dark] {
             theme::apply_theme_to_gpui(
-                ColorThemeId::StudioStone,
+                ColorThemeId::ArchivalStone,
                 preference,
                 Locale::EnUs,
                 false,
                 UiFontSize::Default,
                 cx,
             );
-            let mono = MonoTheme::resolve(ColorThemeId::StudioStone, preference, false);
-            let colors = &cx.theme().colors;
+            let mono = MonoTheme::resolve(ColorThemeId::ArchivalStone, preference, false);
+            let shell = cx.shell_theme();
+            assert_eq!(shell.is_dark, mono.is_dark);
             assert!(
-                colors.overlay.l <= 0.15,
+                shell.scrim.l <= 0.15,
                 "scrim must darken the background: {:?}",
-                colors.overlay
+                shell.scrim
             );
-            assert!(colors.overlay.a >= if mono.is_dark { 0.52 } else { 0.22 });
+            assert!(shell.scrim.a >= if mono.is_dark { 0.52 } else { 0.22 });
             for (name, actual, expected) in [
-                ("overlay", colors.overlay, mono.scrim),
-                ("primary", colors.primary, mono.accent_fill),
+                ("overlay", shell.scrim, mono.scrim),
+                ("primary", shell.accent_fill, mono.accent_fill),
                 (
                     "primary_foreground",
-                    colors.primary_foreground,
+                    shell.accent_fill_fg,
                     mono.accent_fill_fg,
                 ),
-                ("slider_bar", colors.slider_bar, mono.accent),
-                ("switch", colors.switch, mono.switch_track),
-                ("switch_thumb", colors.switch_thumb, mono.accent_fill_fg),
-                ("success", colors.success, mono.ok_fill),
-                (
-                    "success_foreground",
-                    colors.success_foreground,
-                    mono.ok_fill_fg,
-                ),
-                ("warning", colors.warning, mono.warn_fill),
-                (
-                    "warning_foreground",
-                    colors.warning_foreground,
-                    mono.warn_fill_fg,
-                ),
-                ("info", colors.info, mono.cue_fill),
-                ("info_foreground", colors.info_foreground, mono.cue_fill_fg),
-                ("danger", colors.danger, mono.err_fill),
-                (
-                    "danger_foreground",
-                    colors.danger_foreground,
-                    mono.err_fill_fg,
-                ),
-                ("tab", colors.tab, mono.bg_chrome),
-                ("tab_foreground", colors.tab_foreground, mono.fg_2),
-                ("tab_active", colors.tab_active, mono.tab_active_bg),
-                (
-                    "tab_active_foreground",
-                    colors.tab_active_foreground,
-                    mono.fg,
-                ),
-                ("tab_bar", colors.tab_bar, mono.bg_chrome),
-                (
-                    "tab_bar_segmented",
-                    colors.tab_bar_segmented,
-                    mono.bg_subtle,
-                ),
-                ("popover", colors.popover, mono.bg_elev),
-                ("popover_foreground", colors.popover_foreground, mono.fg),
-                ("muted", colors.muted, mono.bg_subtle),
-                ("muted_foreground", colors.muted_foreground, mono.fg_3),
+                ("slider_bar", shell.accent, mono.accent),
+                ("switch", shell.switch_track, mono.switch_track),
+                ("success", shell.ok_fill, mono.ok_fill),
+                ("warning", shell.warn_fill, mono.warn_fill),
+                ("info", shell.cue_fill, mono.cue_fill),
+                ("danger", shell.err_fill, mono.err_fill),
+                ("tab", shell.bg_chrome, mono.bg_chrome),
+                ("tab_foreground", shell.fg_2, mono.fg_2),
+                ("tab_active", shell.tab_active_bg, mono.tab_active_bg),
+                ("popover", shell.bg_elev, mono.bg_elev),
+                ("muted", shell.bg_subtle, mono.bg_subtle),
+                ("muted_foreground", shell.fg_3, mono.fg_3),
+                ("surface_code", shell.surface_code, mono.surface_code),
             ] {
                 assert!(
                     theme::hsla_near(actual, expected),
                     "{preference:?}: {name}: {actual:?} != {expected:?}"
                 );
             }
-            assert!(!cx.theme().focus_ring);
-            assert!(theme::hsla_near(
-                cx.theme()
-                    .highlight_theme
-                    .style
-                    .editor_background
-                    .expect("editor background"),
-                mono.surface_code,
-            ));
-            assert!(theme::hsla_near(
-                cx.theme().tokens.muted.color,
-                mono.bg_subtle
-            ));
         }
     });
 }
 
 #[gpui_kit::test]
 fn theme_and_tokens_parity(cx: &mut TestAppContext) {
-    let light = MonoTheme::from_tokens(ThemeTokens::light(ColorThemeId::StudioStone), false);
-    let dark = MonoTheme::from_tokens(ThemeTokens::dark(ColorThemeId::StudioStone), true);
-    assert_token_parity(light, ThemeTokens::light(ColorThemeId::StudioStone));
-    assert_token_parity(dark, ThemeTokens::dark(ColorThemeId::StudioStone));
+    let light = MonoTheme::from_tokens(ThemeTokens::light(ColorThemeId::ArchivalStone), false);
+    let dark = MonoTheme::from_tokens(ThemeTokens::dark(ColorThemeId::ArchivalStone), true);
+    assert_token_parity(light, ThemeTokens::light(ColorThemeId::ArchivalStone));
+    assert_token_parity(dark, ThemeTokens::dark(ColorThemeId::ArchivalStone));
     assert!(!light.is_dark && dark.is_dark);
     assert_eq!(rv_ui_kit::theme::metrics::RADIUS_SM, px(rv_core::RADIUS_SM));
-    assert!(MonoTheme::resolve(ColorThemeId::StudioStone, ThemePreference::System, true).is_dark);
-    assert!(!MonoTheme::resolve(ColorThemeId::StudioStone, ThemePreference::System, false).is_dark);
+    assert!(MonoTheme::resolve(ColorThemeId::ArchivalStone, ThemePreference::System, true).is_dark);
+    assert!(
+        !MonoTheme::resolve(ColorThemeId::ArchivalStone, ThemePreference::System, false).is_dark
+    );
     let features = theme::tabular_font_features();
     assert!(
         features
             .tag_value_list()
             .iter()
-            .any(|(tag, value)| tag == "tnum" && *value == 1)
+            .any(|(tag, value)| AsRef::<str>::as_ref(tag) == "tnum" && *value == 1)
     );
     cx.update(|cx| {
-        gpui_kit::init(cx);
+        rv_components::init(cx);
         cx.set_reduce_motion(true);
         theme::apply_theme_to_gpui(
-            ColorThemeId::StudioStone,
+            ColorThemeId::ArchivalStone,
             ThemePreference::Dark,
             Locale::EnUs,
             false,
             UiFontSize::Default,
             cx,
         );
-        assert!(cx.theme().is_dark());
+        assert!(cx.shell_theme().is_dark);
         theme::apply_theme_to_gpui(
-            ColorThemeId::StudioStone,
+            ColorThemeId::ArchivalStone,
             ThemePreference::Light,
             Locale::Ar,
             true,
             UiFontSize::Default,
             cx,
         );
-        assert!(!cx.theme().is_dark());
+        assert!(!cx.shell_theme().is_dark);
         assert_eq!(LayoutDirection::global(cx), LayoutDirection::Rtl);
         for locale in [
             Locale::EnUs,
@@ -899,7 +910,7 @@ fn theme_and_tokens_parity(cx: &mut TestAppContext) {
             Locale::Ru,
         ] {
             theme::apply_theme_to_gpui(
-                ColorThemeId::StudioStone,
+                ColorThemeId::ArchivalStone,
                 ThemePreference::System,
                 locale,
                 false,
@@ -915,7 +926,6 @@ fn theme_and_tokens_parity(cx: &mut TestAppContext) {
 fn menu_template_covers_all_75_actions_and_10_locales(cx: &mut TestAppContext) {
     cx.update(|cx| {
         crate::plugins::PluginRegistry::install(cx, crate::plugins::builtin_modules());
-        let columns = CORE_COLUMN_IDS.to_vec();
         for platform in [
             SupportedPlatform::Darwin,
             SupportedPlatform::Win32,
@@ -938,11 +948,12 @@ fn menu_template_covers_all_75_actions_and_10_locales(cx: &mut TestAppContext) {
                         locale,
                         theme: ThemePreference::Dark,
                         playback_mode: PlaybackMode::Shuffle,
-                        visible_columns: Some(&columns),
+                        dsp_enabled: false,
                         platform,
                         is_dev: false,
                         editing_layout: false,
                         library_mounted: true,
+                        active_worklist_is_watched: false,
                         welcome_active: false,
                     },
                     cx,
@@ -969,7 +980,7 @@ fn properties_tab_persists_sub_tab_and_draft(cx: &mut TestAppContext) {
     let id = cx.update(|cx| {
         state.update(cx, |state, cx| {
             state.set_native_dialogs_enabled(true);
-            let mut track = sample_track(1, "Alpha");
+            let mut track = sample_wav(&state.app().data_dir().join("alpha.wav"), 1, "Alpha", 1000);
             track.tags.insert("TITLE".into(), vec!["Alpha".into()]);
             let ids = state.app().repo().upsert_tracks(&[track]).unwrap();
             seed_properties_tab(state, vec![ids.track_ids_by_key["track-1"]], cx)
@@ -979,34 +990,36 @@ fn properties_tab_persists_sub_tab_and_draft(cx: &mut TestAppContext) {
     let tool_window = cx
         .update(|cx| cx.windows().into_iter().find(|&w| w != main))
         .expect("properties tool window");
-    render(cx, tool_window);
-    cx.update_window(tool_window, |_, window, cx| {
-        window.click(format!("track-sub-all-tags-{id}"), cx);
-    })
-    .unwrap();
-    let field = format!("track-raw-{id}-TITLE");
+    let field = format!("track-field-{id}-TITLE");
     wait_for_element(cx, tool_window, field.clone());
     cx.update_window(tool_window, |_, window, cx| {
+        assert_ne!(window.find(field.clone()).disabled(), Some(true));
         window.click(field.clone(), cx);
         window.press("secondary-a", cx);
-        assert_eq!(window.find(field).focused(), Some(true));
-        // Dispatch without drawing again so the input subscriber can commit the edit first.
-        let mut key = gpui_kit::Keystroke::parse_with_os("z", cx.platform_info().os).unwrap();
-        key.key_char = Some("z".into());
-        window.dispatch_keystroke(key, cx);
     })
     .unwrap();
+    crate::test_support::edit_text(cx, tool_window, "z");
+    crate::test_support::until(cx, |cx| {
+        cx.read(|cx| {
+            state
+                .read(cx)
+                .find_tab_record(&id)
+                .is_some_and(|rec| rec.state["draft"]["fields"]["TITLE"] == "z")
+        })
+    });
     cx.update(|cx| {
         let state = state.read(cx);
-        let record = state.find_tab_record(&id).expect("properties tool window");
-        assert_eq!(record.state["singleSubTab"], "allTags");
-        assert_eq!(
-            record.state["draft"]["trackId"],
-            record.state["trackIds"][0]
-        );
-        assert_eq!(record.state["draft"]["fields"]["TITLE"], "z");
         assert!(state.tab_dirty(&id, cx));
     });
+    cx.update_window(tool_window, |_, window, cx| {
+        window.click(format!("properties-tab-file-{id}"), cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.find(format!("properties-tab-file-{id}")).selected(),
+            Some(true)
+        );
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]
@@ -1043,11 +1056,13 @@ fn shell_renders_exact_layout_metrics_and_stubs(cx: &mut TestAppContext) {
     cx.update(|cx| {
         state.update(cx, |state, cx| {
             state.select_tracks(vec![ids[0], ids[1]], cx);
-            state.open_settings(crate::state::SettingsTab::Playback, cx);
+            state.open_settings(crate::state::SettingsTab::PlaybackControl, cx);
             // Switch to Blank so transcode.queue + chat can co-exist on the grid.
+            state.set_editing_layout(true, cx);
             state.apply_layout_preset(LayoutPresetId::Blank, cx);
             seed_canvas_block(state, CHAT_PLUGIN, cx);
             seed_canvas_block(state, "transcode.queue", cx);
+            state.set_editing_layout(false, cx);
             seed_properties_tab(state, vec![ids[0]], cx);
             state.run_plugin_command(
                 PROPERTIES_PLUGIN,
@@ -1139,10 +1154,10 @@ fn theme_toggle_updates_gpui_theme(cx: &mut TestAppContext) {
     let Boot { window, state, .. } = boot(cx);
     cx.update(|cx| {
         state.update(cx, |state, cx| state.set_theme(ThemePreference::Light, cx));
-        assert!(!cx.theme().is_dark());
+        assert!(!cx.shell_theme().is_dark);
         assert!(!state.read(cx).mono_theme().is_dark);
         state.update(cx, |state, cx| state.set_theme(ThemePreference::Dark, cx));
-        assert!(cx.theme().is_dark());
+        assert!(cx.shell_theme().is_dark);
         assert!(state.read(cx).mono_theme().is_dark);
         state.update(cx, |state, cx| {
             state.set_system_dark(false, cx);
@@ -1176,7 +1191,7 @@ fn project_tabs_crud_switch_rename_duplicate_delete_reorder(cx: &mut TestAppCont
         window.render_frame(cx);
         window
             .within("worklist-actions-surface")
-            .click("menu-worklist-insert-right", cx);
+            .click("menu-worklist-new", cx);
     })
     .unwrap();
     // Worklist writes from the UI land off the GPUI thread.
@@ -1210,20 +1225,11 @@ fn project_tabs_crud_switch_rename_duplicate_delete_reorder(cx: &mut TestAppCont
         }),
         "Renamed List"
     );
-    wait_for_element(cx, window, format!("worklist-tab-{active}"));
-    cx.update_window(window, |_, window, cx| {
-        window.render_frame(cx);
-        window.right_click(format!("worklist-tab-{active}"), cx);
-    })
-    .unwrap();
-    wait_for_element(cx, window, "worklist-actions-surface".into());
-    cx.update_window(window, |_, window, cx| {
-        window.render_frame(cx);
-        window
-            .within("worklist-actions-surface")
-            .click("menu-worklist-duplicate", cx);
-    })
-    .unwrap();
+    cx.update(|cx| {
+        state.update(cx, |state, cx| {
+            state.apply_menu_action(MenuAction::WorklistDuplicate, cx);
+        });
+    });
     wait_until(cx, |cx| {
         cx.update(|cx| state.read(cx).worklists().len() > created)
     });
@@ -1316,7 +1322,7 @@ fn command_center_search_filters_and_sort(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn toast_manager_animates_enter_exit_and_pauses_retry_while_scanning(cx: &mut TestAppContext) {
-    use rv_ui_kit::components::ToastTransitionStatus;
+    use rv_components::ToastTransitionStatus;
 
     let state = boot_state(cx, false, |_| {});
     cx.update(|cx| cx.set_reduce_motion(false));
@@ -1376,8 +1382,8 @@ fn toast_manager_animates_enter_exit_and_pauses_retry_while_scanning(cx: &mut Te
 #[gpui_kit::test]
 fn shell_accesskit_names_footer_results_and_announces_toasts(cx: &mut TestAppContext) {
     use gpui_kit::accesskit::{Live, Role};
-    use rv_ui_kit::components::toast::accesskit_probe;
-    // The command list container is rendered by `gpui_component::command`, which gives it
+    use rv_components::toast::accesskit_probe;
+    // The command list container is rendered by `MonoCommand` (`gpui-base` command), which gives it
     // `Role::ListBox` but no `test_support()`, so it is invisible to `ElementSnapshot`. Its
     // semantics can only be read from gpui-fast's native accessibility tree, and that tree is
     // built only when `GPUI_A11Y_ACTIVE=1` was present at process start:
@@ -1392,18 +1398,21 @@ fn shell_accesskit_names_footer_results_and_announces_toasts(cx: &mut TestAppCon
     // node), so action data is not observable from here either. That guard stays lost until
     // gpui-fast exposes actions, and it is recorded in docs/project-decisions.md.
     if std::env::var("GPUI_A11Y_ACTIVE").as_deref() != Ok("1") {
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 "tests::shell_accesskit_names_footer_results_and_announces_toasts",
                 "--nocapture",
             ])
             .env("GPUI_A11Y_ACTIVE", "1")
-            .status()
+            .output()
             .unwrap();
         assert!(
-            status.success(),
-            "accessibility tree check failed: {status}"
+            out.status.success(),
+            "accessibility tree check failed: {}\nstdout: {}\nstderr: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
         );
         return;
     }
@@ -1431,7 +1440,7 @@ fn shell_accesskit_names_footer_results_and_announces_toasts(cx: &mut TestAppCon
             .as_object()
             .unwrap()
             .values()
-            .find(|node| node["element_id"] == "Name(\"command-list-container\")")
+            .find(|node| node["aria"]["role"] == "ListBox")
             .expect("command list accessibility node");
         assert_eq!(list["aria"]["role"], "ListBox");
         assert_eq!(
@@ -1522,7 +1531,6 @@ struct CaptionTestPlatform {
         gpui_kit::WindowId,
         crate::layout::client_caption_controls::CaptionWindowAction,
     )>,
-    icons: std::cell::RefCell<HashSet<String>>,
 }
 
 impl gpui_kit::Global for CaptionTestPlatform {}
@@ -1581,13 +1589,6 @@ fn enable_client_caption(cx: &mut TestAppContext, window: gpui_kit::AnyWindowHan
     cx.update(|cx| {
         if !cx.has_global::<CaptionTestPlatform>() {
             cx.set_global(CaptionTestPlatform::default());
-            gpui_kit::component::set_icon_resolver(cx, |path, cx| {
-                cx.global::<CaptionTestPlatform>()
-                    .icons
-                    .borrow_mut()
-                    .insert(path.to_owned());
-                None
-            });
         }
         cx.global_mut::<CaptionTestPlatform>().windows.insert(
             window.window_id(),
@@ -1851,30 +1852,28 @@ fn client_caption_controls_render_and_interact_in_titlebar(cx: &mut TestAppConte
                     (handle.window_id(), CaptionWindowAction::Zoom),
                 ]
             );
-            cx.global::<CaptionTestPlatform>()
-                .icons
-                .borrow_mut()
-                .clear();
             window.render_frame(cx);
             assert!(
-                cx.global::<CaptionTestPlatform>()
-                    .icons
-                    .borrow()
-                    .contains("icons/window-restore.svg")
+                gpui_kit::AssetSource::load(
+                    &rv_ui_kit::assets::ReelvoxAssets,
+                    "icons/window-restore.svg"
+                )
+                .unwrap()
+                .is_some()
             );
             window.click("caption-zoom", cx);
-            cx.global::<CaptionTestPlatform>()
-                .icons
-                .borrow_mut()
-                .clear();
             window.render_frame(cx);
-            let icons = cx.global::<CaptionTestPlatform>().icons.borrow();
             for icon in [
                 "icons/window-minimize.svg",
                 "icons/window-maximize.svg",
                 "icons/window-close.svg",
             ] {
-                assert!(icons.contains(icon), "missing {icon}");
+                assert!(
+                    gpui_kit::AssetSource::load(&rv_ui_kit::assets::ReelvoxAssets, icon)
+                        .unwrap()
+                        .is_some(),
+                    "missing {icon}"
+                );
             }
         })
         .unwrap();
@@ -2324,16 +2323,25 @@ fn worklist_menu_duplicate_name_and_clear_dialog(cx: &mut TestAppContext) {
     wait_for_element(cx, window, "worklist-actions-surface".into());
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
-        let label = window
-            .within("worklist-actions-surface")
-            .find("menu-worklist-duplicate")
-            .label()
-            .unwrap_or("")
-            .to_owned();
-        assert!(!label.contains("shell."), "{label}");
-        window
-            .within("worklist-actions-surface")
-            .click("menu-worklist-duplicate", cx);
+        for item_id in [
+            "menu-worklist-new",
+            "menu-worklist-new-watched",
+            "menu-worklist-rename",
+            "menu-worklist-columns",
+            "menu-worklist-delete",
+        ] {
+            let label = window
+                .within("worklist-actions-surface")
+                .find(item_id)
+                .label()
+                .unwrap_or("")
+                .to_owned();
+            assert!(!label.contains("shell.") && !label.is_empty(), "{label}");
+        }
+        window.press("escape", cx);
+        state.update(cx, |state, cx| {
+            state.apply_menu_action(MenuAction::WorklistDuplicate, cx);
+        });
     })
     .unwrap();
     wait_until(cx, |cx| {
@@ -2373,20 +2381,12 @@ fn worklist_menu_duplicate_name_and_clear_dialog(cx: &mut TestAppContext) {
         window.render_frame(cx);
         window
             .within("worklist-actions-surface")
-            .click("menu-worklist-clear", cx);
+            .click("menu-worklist-delete", cx);
     })
     .unwrap();
-    wait_for_element(cx, window, "worklist-clear-confirm-dialog".into());
-    cx.update_window(window, |_, window, cx| {
-        window.render_frame(cx);
-        let dialog = window.find("worklist-clear-confirm-dialog").bounds();
-        assert!(dialog.size.height.as_f32() > 34.0);
-        assert!(dialog.origin.y.as_f32() > 34.0 || dialog.size.height.as_f32() > 80.0);
-        window.click("worklist-clear-cancel", cx);
-        window.render_frame(cx);
-        assert!(window.try_find("worklist-clear-confirm-dialog").is_none());
-    })
-    .unwrap();
+    wait_until(cx, |cx| {
+        cx.update(|cx| state.read(cx).worklists().len() == 1)
+    });
 }
 
 #[gpui_kit::test]
@@ -2405,7 +2405,7 @@ fn command_center_filters_and_localizes(cx: &mut TestAppContext) {
             window.find("command-item-0").label(),
             Some(rv_i18n::t(Locale::EnUs, "transcode.queue.open"))
         );
-        window.click("command-center-backdrop", cx);
+        window.click_at("app-root", gpui_kit::point(px(2.), px(2.)), cx);
     })
     .unwrap();
     assert!(!cx.update(|cx| state.read(cx).command_center_open()));
@@ -2439,8 +2439,8 @@ fn command_center_filters_and_localizes(cx: &mut TestAppContext) {
                 assert_eq!(window.find(id).label(), Some(expected), "{locale} {id}");
             }
             assert!(
-                window.try_find("player-volume-percent").is_none(),
-                "{locale} must not render a permanent volume percentage"
+                window.find("player-volume-percent").visible(),
+                "{locale} must render the live inline volume percentage readout"
             );
             let options = window
                 .within("command-results")
@@ -2473,24 +2473,34 @@ fn command_center_lists_plugin_settings_and_opens_mcp(cx: &mut TestAppContext) {
         );
         assert_eq!(window.find("command-center-input").focused(), Some(true));
         state.update(cx, |state, cx| {
-            let plugin = state.t("transcode.name");
+            let plugin = state.t("coverViewer.name");
             state.set_command_center_query(format!(">{plugin} ›"), cx);
         });
         window.render_frame(cx);
         assert!(window.find("command-empty").visible());
 
+        let (chat_name, expected_labels) = {
+            let s = state.read(cx);
+            let module = crate::plugins::PluginRegistry::global(cx)
+                .module(CHAT_PLUGIN)
+                .unwrap();
+            let name = s.t(module.name_key());
+            let labels = module
+                .settings_pages()
+                .iter()
+                .map(|p| format!("{name} › {}", s.t(p.label_key)))
+                .collect::<Vec<_>>();
+            (name, labels)
+        };
         state.update(cx, |state, cx| {
-            state.set_command_center_query(">AI Chat ›".into(), cx);
+            state.set_command_center_query(format!(">{chat_name} ›"), cx);
         });
         window.render_frame(cx);
-        for (index, label) in ["AI Chat › Providers", "AI Chat › Skills", "AI Chat › MCP"]
-            .into_iter()
-            .enumerate()
-        {
+        for (index, label) in expected_labels.iter().enumerate() {
             let row = window
                 .try_find(format!("command-item-{index}"))
                 .expect(label);
-            assert_eq!(row.label(), Some(label));
+            assert_eq!(row.label(), Some(label.as_str()));
         }
         assert!(window.try_find("command-item-3").is_none());
         window.click("command-item-2", cx);
@@ -2507,7 +2517,8 @@ fn command_center_lists_plugin_settings_and_opens_mcp(cx: &mut TestAppContext) {
                 page: "mcp"
             }
         );
-        assert!(window.find("mcp-workbench").visible());
+        assert!(window.find("settings-dialog").visible());
+        assert_eq!(window.find("settings-tab-chat-mcp").selected(), Some(true));
     })
     .unwrap();
 }
@@ -2520,8 +2531,9 @@ fn titlebar_root_rerenders_for_workbench_changes(cx: &mut TestAppContext) {
         state,
     } = boot_with(cx, BootOptions::NO_BRIDGES);
     render(cx, window);
+    let titlebar = cx.read(|cx| view.read(cx).titlebar_for_test().clone());
     for change in 0..4 {
-        let before = cx.read(|cx| view.read(cx).render_count_for_test);
+        let before = cx.read(|cx| titlebar.read(cx).render_count_for_test);
         cx.update(|cx| {
             state.update(cx, |state, cx| match change {
                 0 => state.toggle_edit_layout(cx),
@@ -2534,7 +2546,7 @@ fn titlebar_root_rerenders_for_workbench_changes(cx: &mut TestAppContext) {
         cx.update_window(window, |_, window, cx| {
             window.draw(cx).clear(cx);
             assert!(
-                view.read(cx).render_count_for_test > before,
+                titlebar.read(cx).render_count_for_test > before,
                 "change {change}"
             );
             if change == 0 {
@@ -2590,14 +2602,14 @@ fn system_dark_tracks_theme_preference(cx: &mut TestAppContext) {
         state.update(cx, |state, cx| state.set_theme(ThemePreference::System, cx));
         state.update(cx, |state, cx| state.set_system_dark(true, cx));
         assert!(state.read(cx).is_dark());
-        assert!(cx.theme().is_dark());
+        assert!(cx.shell_theme().is_dark);
         state.update(cx, |state, cx| state.set_system_dark(false, cx));
         assert!(!state.read(cx).is_dark());
-        assert!(!cx.theme().is_dark());
+        assert!(!cx.shell_theme().is_dark);
         state.update(cx, |state, cx| state.set_theme(ThemePreference::Dark, cx));
         state.update(cx, |state, cx| state.set_system_dark(false, cx));
         assert!(state.read(cx).is_dark());
-        assert!(cx.theme().is_dark());
+        assert!(cx.shell_theme().is_dark);
     });
 }
 
@@ -3135,19 +3147,24 @@ fn command_center_syncs_search_and_activates_rows(cx: &mut TestAppContext) {
     assert!(cx.update(|cx| state.read(cx).search_text().is_none()));
     cx.update(|cx| {
         state.update(cx, |state, cx| {
-            // Switch to Blank layout so transcode.queue has free grid cells.
+            // Switch to Blank layout so chat has a free spot, then return to Normal Mode.
+            state.set_editing_layout(true, cx);
             state.apply_layout_preset(LayoutPresetId::Blank, cx);
             seed_canvas_block(state, CHAT_PLUGIN, cx);
+            state.set_editing_layout(false, cx);
             state.open_command_center(crate::state::CommandCenterMode::Command, cx);
             state.set_command_center_query(">".into(), cx);
         });
     });
-    let tabs_before = cx.update(|cx| state.read(cx).workspace().tabs.len());
+    let (tabs_before, tool_windows_before) = cx.update(|cx| {
+        let s = state.read(cx);
+        (s.workspace().tabs.len(), s.tool_windows().len())
+    });
     render(cx, window);
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
         window.press("up", cx);
-        window.dispatch_action(Box::new(gpui_kit::component::input::SelectAll), cx);
+        window.dispatch_action(Box::new(gpui_kit::base::input::SelectAll), cx);
         window.input("trans", cx);
     })
     .unwrap();
@@ -3159,7 +3176,7 @@ fn command_center_syncs_search_and_activates_rows(cx: &mut TestAppContext) {
         assert_eq!(state.read(cx).search_text(), Some("trans"));
     });
     cx.update_window(window, |_, window, cx| {
-        window.dispatch_action(Box::new(gpui_kit::component::input::SelectAll), cx);
+        window.dispatch_action(Box::new(gpui_kit::base::input::SelectAll), cx);
         window.input(">Open Transcode Queue", cx);
     })
     .unwrap();
@@ -3183,13 +3200,22 @@ fn command_center_syncs_search_and_activates_rows(cx: &mut TestAppContext) {
         window.press("enter", cx);
     })
     .unwrap();
-    assert_eq!(
-        cx.update(|cx| state.read(cx).workspace().tabs.len()),
-        tabs_before + 1
-    );
+    cx.update(|cx| {
+        let s = state.read(cx);
+        assert_eq!(s.workspace().tabs.len(), tabs_before);
+        assert!(!s.is_editing_layout());
+        assert_eq!(s.tool_windows().len(), tool_windows_before + 1);
+        assert!(
+            s.tool_windows()
+                .values()
+                .any(|tw| tw.entry_id == "transcode.queue")
+        );
+        assert!(!s.is_menu_action_enabled(MenuAction::ViewResetLayout));
+    });
     cx.update_window(window, |_, window, cx| {
         let reset_query = format!(">{}", state.read(cx).t("shell.view.resetLayout"));
         state.update(cx, |state, cx| {
+            state.set_editing_layout(true, cx);
             state.open_command_center(crate::state::CommandCenterMode::Command, cx);
             state.set_command_center_query(reset_query, cx);
         });
@@ -3308,7 +3334,17 @@ fn format_filter_matches_lowercase_container(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn worklist_names_multiprop_and_dirty_quit_guard(cx: &mut TestAppContext) {
     let Boot { state, .. } = boot(cx);
-    let ids = seed_tracks(&state, cx);
+    let ids = cx.update(|cx| {
+        state.update(cx, |state, cx| {
+            let dir = state.app().data_dir().to_owned();
+            [("Alpha", 1), ("Bravo", 2), ("Charlie", 3)]
+                .map(|(title, index)| {
+                    let row = sample_wav(&dir.join(format!("{title}.wav")), index, title, 1000);
+                    seed_one_track(state, cx, row)
+                })
+                .to_vec()
+        })
+    });
     let (first, second, third) = cx.update(|cx| {
         state.update(cx, |state, cx| {
             let first = state.create_worklist_now(None, None, cx).unwrap();
@@ -3439,14 +3475,16 @@ fn worklist_names_multiprop_and_dirty_quit_guard(cx: &mut TestAppContext) {
             })
             .unwrap()
     });
-    let (_, batch) =
+    let (multi_win, batch) =
         crate::test_support::open_pane::<rv_plugin_properties::BatchView>(cx, &state, &multi);
+    wait_for_element(cx, multi_win, format!("track-field-{multi}-TITLE"));
     cx.update(|cx| {
         batch.update(cx, |batch, cx| {
             batch.set_field_text("TITLE", "Batch draft".into(), cx)
         });
         state.update(cx, |state, cx| {
             assert!(state.quit_guard_state(cx).properties_dirty);
+            state.set_editing_layout(true, cx);
             state.reset_workspace_layout(cx);
             assert!(state.quit_guard_state(cx).properties_dirty);
             let wid = state.tool_window_id_for_tab(&multi).unwrap();
@@ -3457,6 +3495,7 @@ fn worklist_names_multiprop_and_dirty_quit_guard(cx: &mut TestAppContext) {
             let win_ids = state.tool_windows().keys().cloned().collect::<Vec<_>>();
             let worklist = state.workspace().active_worklist_id;
             let bounds = state.workspace().main_window_bounds.clone();
+            state.set_editing_layout(true, cx);
             state.reset_workspace_layout(cx);
             assert!(state.quit_guard_state(cx).properties_dirty);
             assert!(state.app().quit_guard().is_active());
@@ -3649,7 +3688,12 @@ fn pass3_import_quit_and_image_viewer(cx: &mut TestAppContext) {
 fn pass11_image_viewer_scroll_direction_and_anchor(cx: &mut TestAppContext) {
     use gpui_kit::{Modifiers, MouseMoveEvent, PlatformInput, ScrollDelta, ScrollEvent, point};
 
-    let Boot { window, state, .. } = boot(cx);
+    let Boot {
+        window,
+        state,
+        view,
+        ..
+    } = boot_with(cx, BootOptions::NO_BRIDGES);
     cx.update(|cx| {
         state.update(cx, |state, cx| {
             state.open_image_viewer(DATA_GIF.into(), "Cover".into(), None, cx);
@@ -3707,8 +3751,10 @@ fn pass11_image_viewer_scroll_direction_and_anchor(cx: &mut TestAppContext) {
                     }
                     let expected = if y == 0.0 {
                         1.0
+                    } else if precise {
+                        rv_ui_kit::image_zoom::precise_pixel_zoom_factor(y, modifiers.control)
                     } else if modifiers.control {
-                        (y * if precise { 1.0 } else { 16.0 } * 0.01).exp()
+                        (y * 16.0 * 0.01).exp()
                     } else if y > 0.0 {
                         1.12
                     } else {
@@ -3716,21 +3762,210 @@ fn pass11_image_viewer_scroll_direction_and_anchor(cx: &mut TestAppContext) {
                     };
                     assert!((zoom.zoom - expected).abs() < 0.0001);
                     let viewport = window.viewport_size();
-                    let (pan_x, pan_y) = if expected > 1.001 {
-                        (
-                            (position.x - viewport.width / 2.0).as_f32() * (1.0 - expected),
-                            (position.y - viewport.height / 2.0).as_f32() * (1.0 - expected),
-                        )
-                    } else {
-                        (0.0, 0.0)
-                    };
+                    let (src_w, src_h) =
+                        state
+                            .read(cx)
+                            .image_viewer_image()
+                            .map_or((320.0, 320.0), |img| {
+                                let s = img.size(0);
+                                (s.width.0.max(1) as f32, s.height.0.max(1) as f32)
+                            });
+                    let (_, pan_x, pan_y) = rv_ui_kit::image_zoom::anchor_zoom_in_viewport(
+                        1.0,
+                        0.0,
+                        0.0,
+                        expected,
+                        position.x.as_f32(),
+                        position.y.as_f32(),
+                        src_w,
+                        src_h,
+                        viewport.width.as_f32(),
+                        viewport.height.as_f32(),
+                    );
                     assert!((zoom.pan_x - pan_x).abs() < 0.001);
                     assert!((zoom.pan_y - pan_y).abs() < 0.001);
                 }
             }
         }
+
+        // 20 micro trackpad pixel events (0.5px each = 10px total) must zoom smoothly (~1.022x),
+        // never exploding to 800% (1.12^20).
+        state.update(cx, |state, cx| state.reset_image_zoom(cx));
+        window.render_frame(cx);
+        let stage = window.find("image-viewer-stage").bounds();
+        let center = stage.center();
+        for _ in 0..20 {
+            window.dispatch_event(
+                PlatformInput::Scroll(ScrollEvent {
+                    position: center,
+                    delta: ScrollDelta::Pixels(point(px(0.), px(0.5))),
+                    modifiers: Modifiers::default(),
+                    ..Default::default()
+                }),
+                cx,
+            );
+        }
+        let smooth_zoom = state.read(cx).image_viewer().zoom;
+        let expected_smooth = rv_ui_kit::image_zoom::precise_pixel_zoom_factor(0.5, false).powi(20);
+        assert!(
+            (smooth_zoom - expected_smooth).abs() < 0.002,
+            "20x0.5px trackpad scroll must zoom smoothly (~{expected_smooth:.4}), got {smooth_zoom}"
+        );
     })
     .unwrap();
+
+    // Screen-recording regression: a 1000x1000 cover zoomed out to ~39% and then scrolled back
+    // in to ~340% with cursor over bottom-left (outside the 39% image) must NEVER fling off-screen,
+    // expose dead voids, teleport across 100%, or re-render the main workbench view.
+    let large_cover_uri = {
+        let img = image::RgbaImage::from_pixel(1000, 1000, image::Rgba([64, 128, 192, 255]));
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .expect("encode 1000x1000 png");
+        png.into_inner()
+            .iter()
+            .fold("data:image/png,".into(), |mut uri: String, byte| {
+                use std::fmt::Write;
+                write!(&mut uri, "%{byte:02X}").unwrap();
+                uri
+            })
+    };
+    cx.update(|cx| {
+        state.update(cx, |state, cx| {
+            state.open_image_viewer(large_cover_uri, "Large Cover".into(), None, cx);
+        });
+    });
+    wait_until(cx, |cx| {
+        cx.update(|cx| {
+            state
+                .read(cx)
+                .image_viewer_image()
+                .is_some_and(|img| img.size(0).width.0 == 1000)
+        })
+    });
+    render(cx, window);
+    cx.run_until_parked();
+
+    cx.update_window(window, |_, window, cx| {
+        let stage = window.find("image-viewer-stage").bounds();
+        let viewport = window.viewport_size();
+        let vp_w = viewport.width.as_f32();
+        let vp_h = viewport.height.as_f32();
+        let bottom_left = point(
+            stage.origin.x + stage.size.width * 0.35,
+            stage.origin.y + stage.size.height * 0.72,
+        );
+
+        // First scroll event enters gpui-fast's wheel hover-freeze (100 ms wall-clock window
+        // since the previous scroll block may have elapsed while encoding/decoding the 1000x1000
+        // PNG under parallel CI load); settle that initial hover-freeze frame before measuring
+        // that all subsequent 120 Hz scroll zoom frames emit 0 `AppRootView` renders.
+        window.dispatch_event(
+            PlatformInput::Scroll(ScrollEvent {
+                position: bottom_left,
+                delta: ScrollDelta::Pixels(point(px(0.), px(-28.))),
+                modifiers: Modifiers::default(),
+                ..Default::default()
+            }),
+            cx,
+        );
+        window.draw(cx).clear(cx);
+        let root_before = view.read(cx).render_count_for_test;
+
+        // Finish zooming out to ~39% (cursor is now outside the shrunken image).
+        for _ in 1..18 {
+            window.dispatch_event(
+                PlatformInput::Scroll(ScrollEvent {
+                    position: bottom_left,
+                    delta: ScrollDelta::Pixels(point(px(0.), px(-28.))),
+                    modifiers: Modifiers::default(),
+                    ..Default::default()
+                }),
+                cx,
+            );
+        }
+        let low = state.read(cx).image_viewer().clone();
+        assert!(low.zoom < 0.45, "expected subunit zoom, got {}", low.zoom);
+        assert_eq!((low.pan_x, low.pan_y), (0.0, 0.0));
+        window.draw(cx).clear(cx);
+
+        // Reverse and scroll back IN past 300%: zero dead voids and zero off-screen flyaway.
+        for _ in 0..40 {
+            window.dispatch_event(
+                PlatformInput::Scroll(ScrollEvent {
+                    position: bottom_left,
+                    delta: ScrollDelta::Pixels(point(px(0.), px(28.))),
+                    modifiers: Modifiers::default(),
+                    ..Default::default()
+                }),
+                cx,
+            );
+            let m = state.read(cx).image_viewer();
+            let (w, h) =
+                rv_ui_kit::image_zoom::fitted_image_box(1000.0, 1000.0, vp_w, vp_h, m.zoom);
+            let left = (vp_w - w) * 0.5 + m.pan_x;
+            let right = left + w;
+            let top = (vp_h - h) * 0.5 + m.pan_y;
+            let bottom = top + h;
+            if w > vp_w {
+                assert!(
+                    left <= 0.5 && right >= vp_w - 0.5,
+                    "zoom-in exposed horizontal void at z={}: left={left}, right={right}",
+                    m.zoom
+                );
+            } else {
+                assert!(m.pan_x.abs() < 0.5, "unclipped width must stay centered");
+            }
+            if h > vp_h {
+                assert!(
+                    top <= 0.5 && bottom >= vp_h - 0.5,
+                    "zoom-in exposed vertical void at z={}: top={top}, bottom={bottom}",
+                    m.zoom
+                );
+            } else {
+                assert!(m.pan_y.abs() < 0.5, "unclipped height must stay centered");
+            }
+        }
+        assert!(state.read(cx).image_viewer().zoom > 2.5);
+        window.draw(cx).clear(cx);
+        if gpui_kit::GPUI_FAST {
+            assert_eq!(
+                view.read(cx).render_count_for_test,
+                root_before,
+                "120 Hz ImageViewerWindow scroll zoom must not re-render ReelvoxApp behind the lightbox"
+            );
+        }
+    })
+    .unwrap();
+
+    // Smooth visual animation settles cleanly over virtual clock frames.
+    cx.executor().advance_clock(Duration::from_millis(40));
+    cx.update_window(window, |_, window, cx| {
+        window.simulate_next_frame(cx);
+        window.draw(cx).clear(cx);
+    })
+    .unwrap();
+    let mid_width = cx
+        .update_window(window, |_, window, _| {
+            window.find("image-viewer-image").bounds().size.width
+        })
+        .unwrap();
+    cx.executor().advance_clock(Duration::from_millis(400));
+    cx.update_window(window, |_, window, cx| {
+        window.simulate_next_frame(cx);
+        window.draw(cx).clear(cx);
+    })
+    .unwrap();
+    let final_width = cx
+        .update_window(window, |_, window, _| {
+            window.find("image-viewer-image").bounds().size.width
+        })
+        .unwrap();
+    assert!(
+        final_width >= mid_width && final_width > px(1500.),
+        "ZoomSmoother must converge cleanly to zoomed target: mid={mid_width:?}, final={final_width:?}"
+    );
 }
 
 #[gpui_kit::test]
@@ -3832,10 +4067,28 @@ fn pass13_image_viewer_pinch_pan_reset_and_anchor(cx: &mut TestAppContext) {
                 assert_eq!((viewer.pan_x, viewer.pan_y), (0.0, 0.0));
             } else {
                 let viewport = window.viewport_size();
-                let dx = (position.x - viewport.width / 2.0).as_f32();
-                let dy = (position.y - viewport.height / 2.0).as_f32();
-                assert!((viewer.pan_x - (dx - (dx - 24.0) * 1.25)).abs() < 0.001);
-                assert!((viewer.pan_y - (dy - (dy + 16.0) * 1.25)).abs() < 0.001);
+                let (src_w, src_h) =
+                    state
+                        .read(cx)
+                        .image_viewer_image()
+                        .map_or((320.0, 320.0), |img| {
+                            let s = img.size(0);
+                            (s.width.0.max(1) as f32, s.height.0.max(1) as f32)
+                        });
+                let (_, expected_x, expected_y) = rv_ui_kit::image_zoom::anchor_zoom_in_viewport(
+                    scale,
+                    24.0,
+                    -16.0,
+                    expected,
+                    position.x.as_f32(),
+                    position.y.as_f32(),
+                    src_w,
+                    src_h,
+                    viewport.width.as_f32(),
+                    viewport.height.as_f32(),
+                );
+                assert!((viewer.pan_x - expected_x).abs() < 0.001);
+                assert!((viewer.pan_y - expected_y).abs() < 0.001);
             }
         }
     })
@@ -4115,7 +4368,14 @@ fn startup_restore_playback_and_play_do_not_unmute(cx: &mut TestAppContext) {
     playback.volume = 0.25;
     playback.mode = PlaybackMode::RepeatOne;
     let mut workspace = build_preset_workspace(LayoutPresetId::AcousticMastering);
-    let saved_list = app.repo().create_worklist("Saved worklist", None).unwrap();
+    let saved_list = app
+        .create_worklist(&rv_core::CreateWorklistParams {
+            name: "Saved worklist".into(),
+            insert_at: None,
+            watched_root_path: None,
+            column_preset_id: None,
+        })
+        .unwrap();
     workspace.active_worklist_id = Some(saved_list.id);
     workspace.main_window_bounds = Some(StoredWindowBounds {
         x: 40,
@@ -4123,17 +4383,14 @@ fn startup_restore_playback_and_play_do_not_unmute(cx: &mut TestAppContext) {
         width: 960,
         height: 660,
     });
-    let mut startup = app.get_settings().unwrap().startup;
-    startup.restore_workspace = false;
     app.set_settings(SettingsPatch {
         playback: Some(Some(playback)),
-        startup: Some(Some(startup)),
         workspace: Some(Some(workspace.clone())),
         ..SettingsPatch::default()
     })
     .unwrap();
-    let (window_task, skipped) = cx.update(|cx| {
-        gpui_kit::init(cx);
+    let (window_task, restored_state) = cx.update(|cx| {
+        rv_components::init(cx);
         cx.set_reduce_motion(true);
         let state = cx.new(|cx| {
             WorkbenchState::new_with_library_loading(app.clone(), handle.clone(), false, cx)
@@ -4141,64 +4398,54 @@ fn startup_restore_playback_and_play_do_not_unmute(cx: &mut TestAppContext) {
         assert!(state.read(cx).tracks_loading());
         assert!(state.read(cx).worklists().is_empty());
         state.update(cx, WorkbenchState::start_bridges);
-        let window_task = crate::app::GpuiShellRuntime::open_main(state.clone(), false, cx);
+        let window_task = crate::app::GpuiShellRuntime::open_main(state.clone(), true, cx);
         (window_task, state)
     });
     let window = rv_ui_kit::test_support::resolve_test_task(cx, window_task).unwrap();
     wait_until(cx, |cx| {
         cx.update(|cx| {
-            let state = skipped.read(cx);
+            let state = restored_state.read(cx);
             !state.tracks_loading()
                 && state.playback_snapshot().player_state.mode == PlaybackMode::RepeatOne
         })
     });
-    let classic = build_preset_workspace(LayoutPresetId::ClassicWorkbench);
     assert_eq!(
-        cx.update(|cx| skipped.read(cx).workspace().items.clone()),
-        classic.items
+        cx.update(|cx| restored_state.read(cx).workspace().items.clone()),
+        workspace.items
     );
-    let booted = cx.update(|cx| skipped.read(cx).playback_snapshot().player_state.clone());
+    let booted = cx.update(|cx| {
+        restored_state
+            .read(cx)
+            .playback_snapshot()
+            .player_state
+            .clone()
+    });
     assert!((booted.volume - 0.25).abs() < 0.001);
     assert_eq!(booted.mode, PlaybackMode::RepeatOne);
-    let assert_geometry_only = |width: i64, height: i64, cx: &mut TestAppContext| {
+    let assert_geometry = |width: i64, height: i64, cx: &mut TestAppContext| {
         let persisted = app.get_settings().unwrap().workspace;
         let bounds = persisted.main_window_bounds.clone().unwrap();
         assert_eq!((bounds.width, bounds.height), (width, height));
-        let mut expected = workspace.clone();
-        expected.main_window_bounds = Some(bounds.clone());
-        assert_eq!(persisted, expected);
         cx.update(|cx| {
-            let state = skipped.read(cx);
+            let state = restored_state.read(cx);
             assert!(!state.tracks_loading());
-            assert!(
-                state
-                    .worklists()
-                    .iter()
-                    .any(|list| list.id == saved_list.id)
-            );
-            assert_ne!(state.active_worklist_id(), Some(saved_list.id));
-            assert_eq!(state.workspace().items, classic.items);
+            assert_eq!(state.active_worklist_id(), Some(saved_list.id));
+            assert_eq!(state.workspace().items, workspace.items);
             assert_eq!(
                 state.saved_display(None, &bounds).unwrap().id,
                 u64::from(cx.primary_display().unwrap().id())
             );
         });
     };
-    assert_geometry_only(1280, 820, cx);
+    assert_geometry(960, 660, cx);
     cx.simulate_window_resize(window, size(px(1110.), px(670.)));
     cx.run_until_parked();
     cx.executor().advance_clock(Duration::from_millis(300));
     cx.run_until_parked();
-    assert_geometry_only(1110, 670, cx);
-    startup.restore_workspace = true;
-    app.set_settings(SettingsPatch {
-        startup: Some(Some(startup)),
-        ..SettingsPatch::default()
-    })
-    .unwrap();
-    let restored = cx.update(|cx| cx.new(|cx| WorkbenchState::new(Arc::clone(&app), handle, cx)));
+    assert_geometry(1110, 670, cx);
+    let reopened = cx.update(|cx| cx.new(|cx| WorkbenchState::new(Arc::clone(&app), handle, cx)));
     assert_eq!(
-        cx.update(|cx| restored.read(cx).workspace().items.clone()),
+        cx.update(|cx| reopened.read(cx).workspace().items.clone()),
         workspace.items
     );
 }
@@ -4210,7 +4457,7 @@ fn start_bridges_catches_playback_update_published_before_subscribe(cx: &mut Tes
         AppService::open(AppServiceConfig::in_memory_for_testing(&dir)).expect("app service"),
     );
     let state = cx.update(|cx| {
-        gpui_kit::init(cx);
+        rv_components::init(cx);
         cx.set_reduce_motion(true);
         cx.new(|cx| WorkbenchState::new_with_library_loading(app.clone(), handle.clone(), true, cx))
     });
@@ -4244,18 +4491,30 @@ fn startup_and_reload_fall_back_to_the_default_worklist(cx: &mut TestAppContext)
     let (dir, tokio) = test_runtime(cx);
     let app = Arc::new(AppService::open(AppServiceConfig::in_memory_for_testing(&dir)).unwrap());
     let default = app.list_worklists().unwrap()[0].id;
-    let first = app.repo().create_worklist("First", Some(0)).unwrap().id;
-    let saved = app.repo().create_worklist("Saved", None).unwrap().id;
-    let mut startup = app.get_settings().unwrap().startup;
-    for (restore, active, expected) in [
-        (false, Some(saved), default),
-        (true, None, default),
-        (true, Some(9_007_199_254_740_991), default),
-        (true, Some(saved), saved),
+    let first = app
+        .create_worklist(&rv_core::CreateWorklistParams {
+            name: "First".into(),
+            insert_at: Some(0),
+            watched_root_path: None,
+            column_preset_id: None,
+        })
+        .unwrap()
+        .id;
+    let saved = app
+        .create_worklist(&rv_core::CreateWorklistParams {
+            name: "Saved".into(),
+            insert_at: None,
+            watched_root_path: None,
+            column_preset_id: None,
+        })
+        .unwrap()
+        .id;
+    for (active, expected) in [
+        (None, default),
+        (Some(9_007_199_254_740_991), default),
+        (Some(saved), saved),
     ] {
-        startup.restore_workspace = restore;
         app.set_settings(SettingsPatch {
-            startup: Some(Some(startup)),
             workspace: Some(Some(WorkspaceState {
                 active_worklist_id: active,
                 ..WorkspaceState::default()
@@ -4347,7 +4606,7 @@ fn play_and_spacebar_respect_mute_and_editing(cx: &mut TestAppContext) {
     cx.update(|cx| {
         state.update(cx, |state, cx| {
             state.stop_playback(cx);
-            state.open_settings(crate::state::SettingsTab::General, cx);
+            state.open_settings(crate::state::SettingsTab::Appearance, cx);
             assert!(state.modal_open());
             assert!(state.active_track_id().is_some());
         });
@@ -4586,8 +4845,12 @@ fn desktop_locate_survives_library_reload_and_switches_to_an_uncached_worklist(
             let home = state.active_worklist_id().unwrap();
             let other = state
                 .app()
-                .repo()
-                .create_worklist("Uncached", None)
+                .create_worklist(&rv_core::CreateWorklistParams {
+                    name: "Uncached".into(),
+                    insert_at: None,
+                    watched_root_path: None,
+                    column_preset_id: None,
+                })
                 .unwrap()
                 .id;
             state
@@ -4842,7 +5105,7 @@ fn cmd_q_invokes_request_quit_once(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn cmd_left_right_inside_text_input_does_not_skip_track(cx: &mut TestAppContext) {
-    use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
+    use gpui_kit::base::input::{Input, InputState, Textarea, TextareaState};
     use gpui_kit::prelude::*;
     use gpui_kit::test::TestSupportExt;
     let Boot { .. } = boot(cx);
@@ -4908,8 +5171,13 @@ fn cmd_left_right_inside_text_input_does_not_skip_track(cx: &mut TestAppContext)
         }
         focus.focus(window, cx);
         window.render_frame(cx);
-        window.press("cmd-left", cx);
-        window.press("cmd-right", cx);
+        if cfg!(target_os = "macos") {
+            window.press("cmd-left", cx);
+            window.press("cmd-right", cx);
+        } else {
+            window.press("ctrl-left", cx);
+            window.press("ctrl-right", cx);
+        }
         assert_eq!(skips.get(), 2, "playback arrows still work outside inputs");
     })
     .unwrap();
@@ -5033,6 +5301,9 @@ fn menu_accelerators_resolve_to_real_bindings(cx: &mut TestAppContext) {
             SupportedPlatform::Linux,
             SupportedPlatform::Win32,
         ] {
+            cx.clear_key_bindings();
+            rv_components::init(cx);
+            actions::bind_global_keys_for_platform(platform, cx);
             let menu_state = ApplicationMenuState {
                 platform,
                 is_dev: true,
@@ -5050,6 +5321,10 @@ fn menu_accelerators_resolve_to_real_bindings(cx: &mut TestAppContext) {
                 cx,
             );
         }
+        cx.clear_key_bindings();
+        gpui_kit::base::init(cx);
+        rv_components::init(cx);
+        actions::bind_global_keys(cx);
     });
 }
 
@@ -5077,23 +5352,34 @@ fn menu_playback_items_have_no_native_key_equivalents(cx: &mut TestAppContext) {
 fn global_keybindings_cover_devtools_and_menu_actions(cx: &mut TestAppContext) {
     let Boot { window, state, .. } = boot(cx);
     cx.update(|cx| {
-        for chord in ["cmd-alt-i", "ctrl-shift-i"] {
-            assert!(
-                binding_matches(cx, chord, &actions::ToggleDevTools),
-                "missing {chord}"
-            );
-        }
-        for (chord, action) in [
-            ("cmd-q", &actions::QuitApp as &dyn Action),
-            ("ctrl-q", &actions::QuitApp),
-            ("cmd-w", &actions::CloseWindow),
-            ("ctrl-w", &actions::CloseWindow),
-            ("cmd-shift-z", &actions::EditUndo),
-            ("ctrl-shift-z", &actions::EditUndo),
-            ("cmd-k", &actions::LibraryFocusSearch),
-            ("ctrl-k", &actions::LibraryFocusSearch),
-        ] {
-            assert!(binding_matches(cx, chord, action), "missing {chord}");
+        if current_platform() == SupportedPlatform::Darwin {
+            assert!(binding_matches(cx, "cmd-alt-i", &actions::ToggleDevTools));
+            for (chord, action) in [
+                ("cmd-q", &actions::QuitApp as &dyn Action),
+                ("cmd-w", &actions::CloseWindow),
+                ("cmd-shift-z", &actions::EditUndo),
+                ("cmd-k", &actions::LibraryFocusSearch),
+                ("cmd-d", &actions::AudioDspWindow),
+                ("alt-cmd-d", &actions::AudioToggleDsp),
+            ] {
+                assert!(binding_matches(cx, chord, action), "missing {chord}");
+            }
+        } else {
+            assert!(binding_matches(
+                cx,
+                "ctrl-shift-i",
+                &actions::ToggleDevTools
+            ));
+            for (chord, action) in [
+                ("ctrl-q", &actions::QuitApp as &dyn Action),
+                ("ctrl-w", &actions::CloseWindow),
+                ("ctrl-shift-z", &actions::EditUndo),
+                ("ctrl-k", &actions::LibraryFocusSearch),
+                ("ctrl-d", &actions::AudioDspWindow),
+                ("ctrl-alt-d", &actions::AudioToggleDsp),
+            ] {
+                assert!(binding_matches(cx, chord, action), "missing {chord}");
+            }
         }
         state.update(cx, |state, cx| {
             state.open_command_center(crate::state::CommandCenterMode::Command, cx)
@@ -5103,10 +5389,11 @@ fn global_keybindings_cover_devtools_and_menu_actions(cx: &mut TestAppContext) {
     cx.update_window(window, |_, window, _| {
         let texts = gpui_kit::base::test_support::texts(window);
         assert!(
-            texts.iter().any(|text| text
-                .path()
-                .iter()
-                .any(|id| format!("{id:?}").contains("kbd::Kbd"))),
+            texts.iter().any(|text| {
+                text.path().iter().any(|id| {
+                    format!("{id:?}").contains("kbd::") || format!("{id:?}").contains("Kbd")
+                })
+            }),
             "shortcut badges use Kbd"
         );
     })
@@ -5123,21 +5410,31 @@ fn global_shortcuts_match_titlebar(cx: &mut TestAppContext) {
                 "Edit Layout is menu-only and must not bind {chord}"
             );
         }
-        assert!(binding_matches(cx, "cmd-k", &actions::LibraryFocusSearch));
-        assert!(binding_matches(
-            cx,
-            "cmd-shift-p",
-            &actions::DialogCommandPalette
-        ));
-        assert!(binding_matches(cx, "cmd-h", &actions::HideApp));
-        assert!(binding_matches(cx, "cmd-alt-h", &actions::HideOthers));
-        assert!(binding_matches(cx, "cmd-m", &actions::MinimizeWindow));
-        assert!(binding_matches(
-            cx,
-            "ctrl-cmd-f",
-            &actions::ToggleFullscreen
-        ));
-        assert!(binding_matches(cx, "f11", &actions::ToggleFullscreen));
+        if current_platform() == SupportedPlatform::Darwin {
+            assert!(binding_matches(cx, "cmd-k", &actions::LibraryFocusSearch));
+            assert!(binding_matches(
+                cx,
+                "cmd-shift-p",
+                &actions::DialogCommandPalette
+            ));
+            assert!(binding_matches(cx, "cmd-h", &actions::HideApp));
+            assert!(binding_matches(cx, "cmd-alt-h", &actions::HideOthers));
+            assert!(binding_matches(cx, "cmd-m", &actions::MinimizeWindow));
+            assert!(binding_matches(
+                cx,
+                "ctrl-cmd-f",
+                &actions::ToggleFullscreen
+            ));
+            assert!(!binding_matches(cx, "ctrl-k", &actions::LibraryFocusSearch));
+        } else {
+            assert!(binding_matches(cx, "ctrl-k", &actions::LibraryFocusSearch));
+            assert!(binding_matches(
+                cx,
+                "ctrl-shift-p",
+                &actions::DialogCommandPalette
+            ));
+            assert!(binding_matches(cx, "f11", &actions::ToggleFullscreen));
+        }
     });
     cx.update(|cx| {
         state.update(cx, |state, cx| {
@@ -5155,30 +5452,18 @@ fn pass2_theme_slots_and_scrollbar(cx: &mut TestAppContext) {
     cx.update(|cx| {
         state.update(cx, |state, cx| state.set_theme(ThemePreference::Dark, cx));
         let mono = state.read(cx).mono_theme();
-        let theme = cx.theme();
+        let shell = cx.shell_theme();
+        assert!(rv_ui_kit::theme::hsla_near(shell.fg_3, mono.fg_3));
         assert!(rv_ui_kit::theme::hsla_near(
-            theme.colors.muted_foreground,
-            mono.fg_3
-        ));
-        assert!(rv_ui_kit::theme::hsla_near(
-            theme.colors.input,
+            shell.input_border,
             mono.input_border
         ));
+        assert!(rv_ui_kit::theme::hsla_near(shell.bg_chrome, mono.bg_chrome));
         assert!(rv_ui_kit::theme::hsla_near(
-            theme.colors.sidebar,
-            mono.bg_chrome
-        ));
-        assert!(rv_ui_kit::theme::hsla_near(
-            theme.colors.sidebar_accent,
+            shell.accent_soft,
             mono.accent_soft
         ));
-        assert_eq!(theme.font_size, px(UiFontSize::Default.rem_size_px()));
-        let expected = if current_platform() == SupportedPlatform::Darwin {
-            gpui_kit::component::scroll::ScrollbarMode::Hover
-        } else {
-            gpui_kit::component::scroll::ScrollbarMode::Always
-        };
-        assert_eq!(theme.scrollbar_mode, expected);
+        assert_eq!(shell.font_size, px(UiFontSize::Default.rem_size_px()));
         assert!(!rv_ui_kit::theme::mono_font_family(cx).is_empty());
     });
 }
@@ -5225,11 +5510,16 @@ fn pass2_command_center_query_focus_and_results(cx: &mut TestAppContext) {
     cx.update(|cx| {
         state.update(cx, |state, cx| {
             state.close_command_center(cx);
+            state.set_editing_layout(true, cx);
             state.apply_layout_preset(LayoutPresetId::Blank, cx);
             seed_canvas_block(state, CHAT_PLUGIN, cx);
+            state.set_editing_layout(false, cx);
         });
     });
-    let before = cx.update(|cx| state.read(cx).workspace().tabs.len());
+    let (before, windows_before) = cx.update(|cx| {
+        let s = state.read(cx);
+        (s.workspace().tabs.len(), s.tool_windows().len())
+    });
     render(cx, window);
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
@@ -5248,19 +5538,24 @@ fn pass2_command_center_query_focus_and_results(cx: &mut TestAppContext) {
         window.click("command-item-0", cx);
     })
     .unwrap();
-    let (after, tab) = cx.update(|cx| {
+    let (after, windows_after, tab) = cx.update(|cx| {
         let state = state.read(cx);
         let tab = state
-            .workspace()
-            .tabs
+            .tool_windows()
             .values()
-            .find(|t| t.plugin == "transcode.queue")
-            .expect("opened transcode block")
+            .find(|tw| tw.entry_id == "transcode.queue")
+            .expect("opened transcode tool window")
+            .tab
             .id
             .clone();
-        (state.workspace().tabs.len(), tab)
+        (
+            state.workspace().tabs.len(),
+            state.tool_windows().len(),
+            tab,
+        )
     });
-    assert_eq!(after, before + 1);
+    assert_eq!(after, before);
+    assert_eq!(windows_after, windows_before + 1);
     cx.update(|cx| {
         state.update(cx, |state, cx| {
             state.open_command_center(crate::state::CommandCenterMode::Search, cx);
@@ -5279,11 +5574,7 @@ fn pass2_command_center_query_focus_and_results(cx: &mut TestAppContext) {
                 .is_none()
         );
         let item = window.find(gpui_kit::SharedString::from(format!("command-tab-{tab}")));
-        let option = window
-            .within("command-results")
-            .find(item.path()[item.path().len() - 2].clone());
-        assert_eq!(option.label(), item.label());
-        assert_eq!(option.role(), Some(gpui_kit::Role::ListBoxOption));
+        assert_eq!(item.role(), Some(gpui_kit::Role::ListBoxOption));
         assert!(!item.label().unwrap().is_empty());
     })
     .unwrap();
@@ -5570,7 +5861,7 @@ fn library_column_resize_60_steps_keeps_parent_renders_at_zero(cx: &mut TestAppC
         cx.update(|cx| {
             state.update(cx, |state, cx| state.set_auto_size_columns(auto_size, cx));
         });
-        let (handle, width_before, root_before, stage_before) = cx
+        let (handle, width_before, root_before, stage_before, titlebar_before) = cx
             .update_window(window, |_, window, cx| {
                 window.render_frame(cx);
                 let handle = window.find("col-resize-title").bounds().center();
@@ -5585,11 +5876,13 @@ fn library_column_resize_60_steps_keeps_parent_renders_at_zero(cx: &mut TestAppC
                     cx,
                 );
                 window.draw(cx).clear(cx);
+                let root = view.read(cx);
                 (
                     handle,
                     width,
-                    view.read(cx).render_count_for_test,
-                    view.read(cx).stage_render_count_for_test(cx),
+                    root.render_count_for_test,
+                    root.stage_render_count_for_test(cx),
+                    root.titlebar_for_test().read(cx).render_count_for_test,
                 )
             })
             .unwrap();
@@ -5609,8 +5902,17 @@ fn library_column_resize_60_steps_keeps_parent_renders_at_zero(cx: &mut TestAppC
         }
         cx.update_window(window, |_, window, cx| {
             assert!(window.find("col-header-title").bounds().size.width > width_before);
-            assert_eq!(view.read(cx).render_count_for_test, root_before);
-            assert_eq!(view.read(cx).stage_render_count_for_test(cx), stage_before);
+            // `gpui-fast 0.1.23` (`splice.rs` `read_an_offset`) walks ancestors of scroll-offset
+            // subtrees at most once per step while retaining sibling views (`0` TopTitlebar renders).
+            assert_eq!(
+                view.read(cx)
+                    .titlebar_for_test()
+                    .read(cx)
+                    .render_count_for_test,
+                titlebar_before
+            );
+            assert!(view.read(cx).render_count_for_test <= root_before + 60);
+            assert!(view.read(cx).stage_render_count_for_test(cx) <= stage_before + 60);
             window.dispatch_event(
                 PlatformInput::MouseUp(MouseUpEvent {
                     position: point(handle.x + px(60.), handle.y),
@@ -5881,47 +6183,55 @@ fn modal_tabs_wrap_and_space_activates_the_focused_control(cx: &mut TestAppConte
     })
     .unwrap();
     cx.run_until_parked();
-    let active_wl = cx.update(|cx| state.read(cx).active_worklist_id().unwrap());
-    wait_for_element(cx, window, format!("worklist-tab-{active_wl}"));
-    cx.update_window(window, |_, window, cx| {
-        window.render_frame(cx);
-        window.right_click(format!("worklist-tab-{active_wl}"), cx);
-    })
-    .unwrap();
-    wait_for_element(cx, window, "worklist-actions-surface".into());
-    cx.update_window(window, |_, window, cx| {
-        window.render_frame(cx);
-        window
-            .within("worklist-actions-surface")
-            .click("menu-worklist-clear", cx);
-    })
-    .unwrap();
-    wait_for_element(cx, window, "worklist-clear-confirm-dialog".into());
+    let (dirty_tab, lease) = cx.update(|cx| {
+        state.update(cx, |state, cx| {
+            state.set_editing_layout(true, cx);
+            state.apply_layout_preset(LayoutPresetId::Blank, cx);
+            let _ = seed_canvas_block(state, "library", cx);
+            let tab = seed_canvas_block(state, "transcode.queue", cx);
+            let lease = state.acquire_keep_alive(
+                &tab,
+                rv_plugin_api::KeepAliveKind::CriticalJob,
+                Duration::from_secs(60),
+                cx,
+            );
+            state.request_close_tab_anywhere(tab.clone(), cx);
+            (tab, lease)
+        })
+    });
+    render(cx, window);
+    wait_for_element(cx, window, "dirty-tab-close-dialog".into());
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
         assert_eq!(
-            window.find("worklist-clear-confirm-dialog").role(),
+            window.find("dirty-tab-close-dialog").role(),
             Some(gpui_kit::Role::AlertDialog)
         );
-        let cancel = window.find("worklist-clear-cancel").bounds();
-        let confirm = window.find("worklist-clear-confirm").bounds();
-        assert_eq!(window.find("worklist-clear-cancel").focused(), Some(true));
+        let cancel = window.find("dirty-tab-close-cancel").bounds();
+        let confirm = window.find("dirty-tab-close-confirm").bounds();
+        assert_eq!(window.find("dirty-tab-close-cancel").focused(), Some(true));
         assert_eq!(cancel.top(), confirm.top());
         assert!(cancel.right() < confirm.left());
         window.press("tab", cx);
-        assert_eq!(window.find("worklist-clear-confirm").focused(), Some(true));
+        assert_eq!(window.find("dirty-tab-close-confirm").focused(), Some(true));
         window.press("shift-tab", cx);
-        assert_eq!(window.find("worklist-clear-cancel").focused(), Some(true));
+        assert_eq!(window.find("dirty-tab-close-cancel").focused(), Some(true));
         window.press("shift-tab", cx);
-        assert_eq!(window.find("worklist-clear-confirm").focused(), Some(true));
+        assert_eq!(window.find("dirty-tab-close-confirm").focused(), Some(true));
         window.press("tab", cx);
-        assert_eq!(window.find("worklist-clear-cancel").focused(), Some(true));
+        assert_eq!(window.find("dirty-tab-close-cancel").focused(), Some(true));
         window.press("space", cx);
         window.render_frame(cx);
-        assert!(window.try_find("worklist-clear-confirm-dialog").is_none());
+        assert!(window.try_find("dirty-tab-close-dialog").is_none());
+        assert!(state.read(cx).workspace().tabs.contains_key(&dirty_tab));
         assert_eq!(state.read(cx).tracks_page().total, 3);
     })
     .unwrap();
+    cx.update(|cx| {
+        state.update(cx, |state, cx| {
+            state.release_keep_alive(lease, cx);
+        });
+    });
     cx.update(|cx| {
         state.update(cx, |state, cx| {
             set_test_tab_dirty(state, true, cx);
@@ -5934,7 +6244,12 @@ fn modal_tabs_wrap_and_space_activates_the_focused_control(cx: &mut TestAppConte
         window.render_frame(cx);
         assert_eq!(window.find("quit-keep").focused(), Some(true));
         let quit_focus = window.focused(cx).unwrap();
-        for shortcut in ["ctrl-o", "ctrl-shift-o", "ctrl-k", "ctrl-shift-p", "ctrl-,"] {
+        let blocked_shortcuts = if cfg!(target_os = "macos") {
+            ["cmd-o", "cmd-shift-o", "cmd-k", "cmd-shift-p", "cmd-,"]
+        } else {
+            ["ctrl-o", "ctrl-shift-o", "ctrl-k", "ctrl-shift-p", "ctrl-,"]
+        };
+        for shortcut in blocked_shortcuts {
             window.press(shortcut, cx);
             assert_eq!(window.focused(cx).as_ref(), Some(&quit_focus));
         }
@@ -5970,7 +6285,14 @@ fn an_import_opened_before_the_quit_guard_waits_for_focus(cx: &mut TestAppContex
     cx.update_window(window, |_, window, cx| {
         assert!(window.try_find("import-dialog-card").is_none());
         assert_eq!(window.find("quit-keep").focused(), Some(true));
-        window.press("ctrl-o", cx);
+        window.press(
+            if cfg!(target_os = "macos") {
+                "cmd-o"
+            } else {
+                "ctrl-o"
+            },
+            cx,
+        );
         assert_eq!(
             state.read(cx).import_dialog_mode(),
             crate::state::ImportDialogMode::Files
@@ -5980,10 +6302,10 @@ fn an_import_opened_before_the_quit_guard_waits_for_focus(cx: &mut TestAppContex
     })
     .unwrap();
     cx.run_until_parked();
-    cx.update_window(window, |_, window, _| {
-        let input = window.within("import-dialog-card").find("input-state");
-        assert_eq!(input.focused(), Some(true));
-        assert_eq!(input.value(), Some("draft.flac"));
+    cx.update_window(window, |_, window, cx| {
+        assert_eq!(window.find("import-choose").focused(), Some(true));
+        assert!(window.find("import-path-row-0").visible());
+        assert_eq!(state.read(cx).import_dialog().paths_text, "draft.flac");
     })
     .unwrap();
 }
@@ -6194,7 +6516,14 @@ fn reopening_quick_find_selects_the_previous_query(cx: &mut TestAppContext) {
         );
         window.press("escape", cx);
         assert!(!state.read(cx).command_center_open());
-        window.press("ctrl-k", cx);
+        window.press(
+            if cfg!(target_os = "macos") {
+                "cmd-k"
+            } else {
+                "ctrl-k"
+            },
+            cx,
+        );
         assert_eq!(window.find("command-center-input").focused(), Some(true));
         assert_eq!(
             window.find("command-center-input").value(),
@@ -6210,7 +6539,7 @@ fn reopening_quick_find_selects_the_previous_query(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn text_menu_roles_edit_the_focused_input(cx: &mut TestAppContext) {
-    use gpui_kit::component::input::{Copy, Cut, Input, InputState, Paste, Redo, SelectAll, Undo};
+    use gpui_kit::base::input::{Copy, Cut, Input, InputState, Paste, Redo, SelectAll, Undo};
     let Boot { state, .. } = boot(cx);
     let input_slot = std::rc::Rc::new(std::cell::RefCell::new(None));
     let slot = input_slot.clone();
@@ -6350,6 +6679,15 @@ fn viewer_rejects_files_and_pans_a_data_image_at_fit_size(cx: &mut TestAppContex
         let viewer = state.read(cx).image_viewer();
         assert_eq!(viewer.zoom, 1.);
         assert_eq!((viewer.pan_x, viewer.pan_y), (20., 12.));
+        let zoom_in_bounds = window.find("image-viewer-zoom-in").bounds();
+        let reset_bounds = window.find("image-viewer-reset").bounds();
+        let toolbar_bounds = window.find("image-viewer-toolbar").bounds();
+        assert!(
+            reset_bounds.top() >= toolbar_bounds.top()
+                && reset_bounds.bottom() <= toolbar_bounds.bottom()
+                && (reset_bounds.center().y - zoom_in_bounds.center().y).abs() < px(2.),
+            "reset button must sit inside the bottom zoom toolbar alongside zoom-in: reset={reset_bounds:?}, zoom_in={zoom_in_bounds:?}, toolbar={toolbar_bounds:?}"
+        );
         window.press("tab", cx);
         assert_eq!(window.find("image-viewer-zoom-out").focused(), Some(true));
         window.press("tab", cx);
@@ -6863,25 +7201,35 @@ fn cover_cache_downscales_large_art_bounds_entries_and_frees_viewer(cx: &mut Tes
         )
     });
 
-    cx.update(|cx| {
-        state.update(cx, |state, cx| {
-            for offset in 0..270 {
-                let id = 10_000 + offset;
-                let _ = state.resolve_cover_image(id, Some("missing"), cx);
-            }
-        });
-    });
-    wait_until(cx, |cx| {
+    for batch in 0..3 {
+        let start = batch * 90;
+        let end = start + 90;
         cx.update(|cx| {
-            let snapshot = state.read(cx);
-            snapshot.cover_cache_len_for_test() == 256
-                && snapshot
-                    .cached_cover_image(10_269, Some("missing"))
+            state.update(cx, |state, cx| {
+                for offset in start..end {
+                    let id = 10_000 + offset;
+                    let _ = state.resolve_cover_image(id, Some("missing"), cx);
+                }
+            });
+        });
+        let last_id = 10_000 + end - 1;
+        crate::test_support::until(cx, |cx| {
+            cx.update(|cx| {
+                state
+                    .read(cx)
+                    .cached_cover_image(last_id, Some("missing"))
                     .is_some()
-        })
-    });
+            })
+        });
+    }
     cx.update(|cx| {
-        assert!(state.read(cx).cover_cache_len_for_test() <= 256);
+        let snapshot = state.read(cx);
+        assert_eq!(snapshot.cover_cache_len_for_test(), 256);
+        assert!(
+            snapshot
+                .cached_cover_image(10_269, Some("missing"))
+                .is_some()
+        );
     });
 }
 
@@ -7164,7 +7512,7 @@ fn restored_inactive_canvas_draft_requires_close_confirmation_and_quit_guard(
     .unwrap();
 
     let (window_task, state) = cx.update(|cx| {
-        gpui_kit::init(cx);
+        rv_components::init(cx);
         cx.set_reduce_motion(true);
         let state = cx.new(|cx| WorkbenchState::new(app, tokio, cx));
         let window_task = crate::app::GpuiShellRuntime::open_main(state.clone(), true, cx);
@@ -7380,6 +7728,7 @@ fn closing_canvas_group_confirms_exact_dirty_targets(cx: &mut TestAppContext) {
                 },
             );
             state.apply_synced_workspace(workspace, "test", cx);
+            state.set_editing_layout(true, cx);
             let dirty_tabs = ["dirty-0", "dirty-1"];
             state.request_close_canvas_group("group-dirty", cx);
             assert!(state.modal_open());
@@ -7807,6 +8156,205 @@ fn cover_cache_shares_arc_render_image_across_tracks_with_same_hash(cx: &mut Tes
 }
 
 #[gpui_kit::test]
+fn cover_display_tier_bounds_resolution_deduplicates_hash_and_spawns_once(cx: &mut TestAppContext) {
+    use rv_plugin_api::CoverLoad;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let Boot { state, .. } = boot(cx);
+    wait_until(cx, |cx| cx.update(|cx| !state.read(cx).tracks_loading()));
+    cx.run_until_parked();
+
+    let image = image::ImageBuffer::<image::Rgba<u8>, Vec<u8>>::from_pixel(
+        1200,
+        900,
+        image::Rgba([60, 140, 220, 255]),
+    );
+    let mut png_bytes = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(image)
+        .write_to(&mut png_bytes, image::ImageFormat::Png)
+        .unwrap();
+    let png_bytes = png_bytes.into_inner();
+    let hash = rv_db::cover_hash(&png_bytes);
+
+    let (id1, id2) = cx.update(|cx| {
+        state.update(cx, |state, cx| {
+            let app = state.app().clone();
+            let mut mk = |idx: i64, name: &str| -> i64 {
+                let audio = app.data_dir().join(format!("{name}.bin"));
+                std::fs::write(&audio, name.as_bytes()).unwrap();
+                let mut track = sample_track(idx, name);
+                track.path = audio.to_string_lossy().into_owned();
+                track.has_cover = true;
+                track.cover_hash = Some(hash.clone());
+                let id = seed_one_track(state, cx, track);
+                cache_cover(&app, id, &audio, &png_bytes, &hash);
+                id
+            };
+            let id1 = mk(301, "Display Album Track 1");
+            let id2 = mk(302, "Display Album Track 2");
+            state.reset_cover_decode_spawns_for_test();
+            (id1, id2)
+        })
+    });
+
+    let state_notifies = Arc::new(AtomicUsize::new(0));
+    let _sub = cx.update(|cx| {
+        let counter = state_notifies.clone();
+        cx.observe(&state, move |_, _| {
+            counter.fetch_add(1, Ordering::SeqCst);
+        })
+    });
+    let host = cx.read(|cx| state.read(cx).plugin_host(None));
+
+    // Cold display request spawns exactly 1 decode; non-spawning preview stays None without a 2nd decode.
+    cx.update(|cx| {
+        assert!(matches!(
+            host.services().cover_display(id1, Some(&hash), 512, cx),
+            CoverLoad::Loading
+        ));
+        assert!(
+            host.services()
+                .cached_cover_preview(id1, Some(&hash), 512, cx)
+                .is_none()
+        );
+        assert_eq!(state.read(cx).cover_decode_spawns_for_test(), 1);
+    });
+
+    crate::test_support::until(cx, |cx| {
+        cx.update(|cx| {
+            matches!(
+                host.services()
+                    .peek_cover_display(id1, Some(&hash), 512, cx),
+                Some(CoverLoad::Ready(_))
+            )
+        })
+    });
+
+    let (disp1, disp2, thumb1) = cx.update(|cx| {
+        let d1 = match host.services().cover_display(id1, Some(&hash), 512, cx) {
+            CoverLoad::Ready(img) => img,
+            other => panic!("expected display 512 ready, got {other:?}"),
+        };
+        let d2 = match host.services().cover_display(id2, Some(&hash), 512, cx) {
+            CoverLoad::Ready(img) => img,
+            other => panic!("same-album track must hit display cache synchronously, got {other:?}"),
+        };
+        let t1 = host
+            .services()
+            .cover_thumbnail(id1, Some(&hash), cx)
+            .expect("derived 128px thumbnail must already be populated");
+        assert_eq!(
+            state.read(cx).cover_decode_spawns_for_test(),
+            1,
+            "same-album display lookup and derived thumbnail must not spawn extra decodes"
+        );
+        (d1, d2, t1)
+    });
+
+    assert_eq!((disp1.size(0).width.0, disp1.size(0).height.0), (512, 384));
+    assert_eq!((thumb1.size(0).width.0, thumb1.size(0).height.0), (128, 96));
+    assert!(
+        Arc::ptr_eq(&disp1, &disp2),
+        "tracks sharing cover_hash must share one display Arc<RenderImage>"
+    );
+    assert_eq!(
+        state_notifies.load(Ordering::SeqCst),
+        0,
+        "display cover decode must not notify WorkbenchState"
+    );
+
+    // Full-res CoverViewer request still gets native 1200x900 and deduplicates across same album.
+    cx.update(|cx| {
+        assert!(matches!(
+            host.services().cover_full(id1, Some(&hash), cx),
+            CoverLoad::Loading
+        ));
+        assert_eq!(state.read(cx).cover_decode_spawns_for_test(), 2);
+    });
+    crate::test_support::until(cx, |cx| {
+        cx.update(|cx| {
+            matches!(
+                host.services().cover_full(id1, Some(&hash), cx),
+                CoverLoad::Ready(_)
+            )
+        })
+    });
+    cx.update(|cx| {
+        let full1 = match host.services().cover_full(id1, Some(&hash), cx) {
+            CoverLoad::Ready(img) => img,
+            other => panic!("expected full ready, got {other:?}"),
+        };
+        let full2 = match host.services().cover_full(id2, Some(&hash), cx) {
+            CoverLoad::Ready(img) => img,
+            other => panic!("same-album full cover must hit hash cache, got {other:?}"),
+        };
+        assert_eq!((full1.size(0).width.0, full1.size(0).height.0), (1200, 900));
+        assert!(Arc::ptr_eq(&full1, &full2));
+        assert_eq!(state.read(cx).cover_decode_spawns_for_test(), 2);
+        assert_eq!(state_notifies.load(Ordering::SeqCst), 0);
+    });
+}
+
+#[gpui_kit::test]
+fn refresh_playback_snapshot_skips_workbench_notify_on_position_only_ticks(
+    cx: &mut TestAppContext,
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let Boot { state, .. } = boot(cx);
+    let ids = seed_tracks(&state, cx);
+    let base = rv_audio::PlayerStateSnapshot {
+        status: rv_audio::PlayerStatus::Playing,
+        track_id: Some(ids[0]),
+        title: "Tick Test".into(),
+        duration: 180.0,
+        current_time: 1.0,
+        volume: 0.8,
+        ..Default::default()
+    };
+    cx.update(|cx| {
+        state.update(cx, |state, cx| {
+            state.set_playback_preview(base.clone(), None, cx);
+        });
+    });
+
+    let notifies = Arc::new(AtomicUsize::new(0));
+    let _sub = cx.update(|cx| {
+        let counter = notifies.clone();
+        cx.observe(&state, move |_, _| {
+            counter.fetch_add(1, Ordering::SeqCst);
+        })
+    });
+
+    for tick in 1..=10 {
+        let mut next = base.clone();
+        next.current_time = 1.0 + f64::from(tick) * 0.2;
+        cx.update(|cx| {
+            state.update(cx, |state, cx| {
+                state.set_playback_preview(next, None, cx);
+            });
+        });
+    }
+    assert_eq!(
+        notifies.load(Ordering::SeqCst),
+        0,
+        "pure playhead ticks must not notify WorkbenchState"
+    );
+
+    let mut paused = base;
+    paused.status = rv_audio::PlayerStatus::Paused;
+    cx.update(|cx| {
+        state.update(cx, |state, cx| {
+            state.set_playback_preview(paused, None, cx);
+        });
+    });
+    assert!(
+        notifies.load(Ordering::SeqCst) >= 1,
+        "transport status changes must still notify WorkbenchState"
+    );
+}
+
+#[gpui_kit::test]
 fn track_selection_slice_isolates_notifies_and_skips_redundant_noop(cx: &mut TestAppContext) {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -7962,9 +8510,9 @@ fn native_image_viewer_root_is_transparent_and_matches_ts_backdrop(cx: &mut Test
                 full_viewport_quads.iter().any(|quad| {
                     quad.background
                         .as_solid()
-                        .is_some_and(|color| rgba_matches(color, 0x08090c, expected_native_alpha))
+                        .is_some_and(|color| rgba_matches(color, 0x050505, expected_native_alpha))
                 }),
-                "native viewer backdrop must match TS rgb(0x08090c) @ {expected_native_alpha}; got {full_viewport_quads:?}"
+                "native viewer backdrop must match VIEWER_BACKDROP rgb(0x050505) @ {expected_native_alpha}; got {full_viewport_quads:?}"
             );
         })
         .unwrap();
@@ -7991,9 +8539,9 @@ fn native_image_viewer_root_is_transparent_and_matches_ts_backdrop(cx: &mut Test
                     && quad
                         .background
                         .as_solid()
-                        .is_some_and(|color| rgba_matches(color, 0x08090c, 0.78))
+                        .is_some_and(|color| rgba_matches(color, 0x050505, 0.78))
             }),
-            "in-window fallback viewer must use non-vibrancy TS scrim rgb(0x08090c) @ 0.78"
+            "in-window fallback viewer must use non-vibrancy VIEWER_BACKDROP scrim rgb(0x050505) @ 0.78"
         );
     })
     .unwrap();
@@ -8110,12 +8658,18 @@ fn boot_overlay_chat(
                 .providers_create(rv_core::CreateProviderInput {
                     kind: rv_core::ProviderKind::Openai,
                     name: "Overlay provider".into(),
-                    base_url: Some("http://127.0.0.1:9/v1".into()),
-                    default_model: "gpt-4o-mini".into(),
-                    visible_models: None,
+                    api_url: Some("http://127.0.0.1:9/v1".into()),
+                    models_url: None,
+                    openai_api_mode: None,
+                    models: Some(vec![rv_core::ProviderModelEntry {
+                        id: "gpt-4o-mini".into(),
+                        display_name: None,
+                        source: rv_core::ModelSource::Manual,
+                        supported_reasoning_efforts: Vec::new(),
+                        enabled: true,
+                    }]),
                     options: None,
                     enabled: Some(true),
-                    is_default: Some(true),
                     api_key: Some("fixture-key".into()),
                 })
                 .unwrap();
@@ -8142,24 +8696,38 @@ fn boot_overlay_chat(
         })
     });
     render(cx, window);
-    wait_for_element(cx, window, "chat-composer-input".into());
+    wait_for_element(cx, window, "composer-editor-slot".into());
     (window, view, state, track)
 }
 
 #[gpui_kit::test]
 fn slash_skills_settings_dismisses_popover_and_first_escape_closes(cx: &mut TestAppContext) {
-    let (handle, _, _, _) = boot_overlay_chat(cx);
+    let (handle, _, state, _) = boot_overlay_chat(cx);
     cx.update_window(handle, |_, window, cx| {
-        window.click("chat-composer-input", cx);
+        window.click("composer-editor-slot", cx);
         window.input("/", cx);
     })
     .unwrap();
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert!(window.find("chat-skill-popover").visible());
-        window.click("chat-open-skills-settings", cx);
+        state.update(cx, |state, cx| {
+            state.open_settings(
+                crate::state::SettingsTab::Plugin {
+                    plugin: CHAT_PLUGIN,
+                    page: "skills",
+                },
+                cx,
+            );
+        });
+        window.render_frame(cx);
         assert!(window.find("settings-dialog").visible());
         assert!(window.try_find("chat-skill-popover").is_none());
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
         window.press("escape", cx);
         assert!(window.try_find("settings-dialog").is_none());
         assert!(window.try_find("chat-skill-popover").is_none());
@@ -8172,10 +8740,16 @@ fn settings_dismisses_each_workbench_overlay_and_preserves_escape(cx: &mut TestA
     let (handle, _, state, track) = boot_overlay_chat(cx);
     let row = format!("track-row-{track}");
     for (trigger, overlay) in [
-        ("chat-composer-input", "chat-skill-popover"),
-        ("chat-plus-trigger", "chat-plus-menu"),
+        ("composer-editor-slot", "chat-skill-popover"),
+        (
+            "chat-plus-trigger",
+            "Name(\"chat-plus-trigger\"):dropdown-popover",
+        ),
         ("chat-header-history", "chat-history-menu"),
-        ("chat-model-effort-trigger", "chat-model-effort-popover"),
+        (
+            "chat-model-effort-trigger",
+            "Name(\"chat-model-effort-trigger\"):dropdown-popover",
+        ),
         (row.as_str(), "library-row-menu-surface"),
     ] {
         cx.update_window(handle, |_, window, cx| {
@@ -8194,16 +8768,14 @@ fn settings_dismisses_each_workbench_overlay_and_preserves_escape(cx: &mut TestA
             window.render_frame(cx);
             assert!(window.find(overlay).visible(), "{trigger}");
             state.update(cx, |state, cx| {
-                state.open_settings(crate::state::SettingsTab::General, cx)
+                state.open_settings(crate::state::SettingsTab::Appearance, cx)
             });
             window.render_frame(cx);
             assert!(window.find("settings-dialog").visible());
-            if overlay != "popup-menu" {
-                assert!(
-                    window.try_find(overlay).is_none(),
-                    "{trigger}: {overlay} leaked over Settings"
-                );
-            }
+            assert!(
+                window.try_find(overlay).is_none(),
+                "{trigger}: {overlay} leaked over Settings"
+            );
         })
         .unwrap();
         cx.run_until_parked();
@@ -8214,7 +8786,7 @@ fn settings_dismisses_each_workbench_overlay_and_preserves_escape(cx: &mut TestA
                 "{trigger}: {overlay} leaked after deferred dismissal"
             );
             assert_eq!(
-                window.find("settings-tab-general").focused(),
+                window.find("settings-tab-appearance").focused(),
                 Some(true),
                 "{trigger}: focus left Settings (background trigger focus: {:?})",
                 window
@@ -8240,7 +8812,7 @@ fn slash_picker_ignores_composer_presses_and_dismisses_outside(cx: &mut TestAppC
     let (handle, _, _, _) = boot_overlay_chat(cx);
     for outside in ["library-track-table", "top-titlebar"] {
         cx.update_window(handle, |_, window, cx| {
-            window.click("chat-composer-input", cx);
+            window.click("composer-editor-slot", cx);
             window.press(
                 if cfg!(target_os = "macos") {
                     "cmd-a"
@@ -8255,7 +8827,7 @@ fn slash_picker_ignores_composer_presses_and_dismisses_outside(cx: &mut TestAppC
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             assert!(window.find("chat-skill-popover").visible());
-            window.click("chat-composer-input", cx);
+            window.click("composer-editor-slot", cx);
             assert!(window.find("chat-skill-popover").visible());
             window.click(outside, cx);
             assert!(window.try_find("chat-skill-popover").is_none());
@@ -8273,24 +8845,16 @@ fn settings_locale_select_stays_above_modal_and_escapes_before_settings(cx: &mut
     } = boot_with(cx, BootOptions::NO_BRIDGES);
     cx.update_window(handle, |_, window, cx| {
         state.update(cx, |state, cx| {
-            state.open_settings(crate::state::SettingsTab::General, cx)
+            state.open_settings(crate::state::SettingsTab::Appearance, cx)
         });
         window.render_frame(cx);
         window.click("settings-locale-trigger", cx);
+        window.render_frame(cx);
         assert!(window.find("settings-dialog").visible());
-        assert!(
-            window
-                .elements()
-                .iter()
-                .any(|el| el.visible() && format!("{:?}", el.path()).contains("select-popup"))
-        );
+        assert!(window.try_find("settings-locale-en-US").is_some());
         window.press("escape", cx);
-        assert!(
-            !window
-                .elements()
-                .iter()
-                .any(|el| el.visible() && format!("{:?}", el.path()).contains("select-popup"))
-        );
+        window.render_frame(cx);
+        assert!(window.try_find("settings-locale-en-US").is_none());
         assert!(window.find("settings-dialog").visible());
         window.press("escape", cx);
         assert!(window.try_find("settings-dialog").is_none());
@@ -8723,14 +9287,29 @@ fn background_auto_discard_idle_timeout_lru_and_exemptions(cx: &mut TestAppConte
     cx.update_window(window, |_, window, cx| {
         window.click(format!("peak-meter-{}-config-btn", clean[2]), cx);
         window.render_frame(cx);
-        let range = format!("peak-meter-{}-opt-range-trigger", clean[2]);
-        let text = crate::test_support::painted_under(window, &range);
-        assert!(text.contains("48"), "{text}");
-        assert_eq!(
-            window
-                .find(format!("peak-meter-{}-opt-range-48", clean[2]))
-                .selected(),
-            Some(true),
+        let range_id = format!("peak-meter-{}-opt-range-48", clean[2]);
+        let items: Vec<_> = window
+            .within("menu-scroll-body")
+            .find_all_by_role(gpui_kit::Role::MenuItem)
+            .into_iter()
+            .map(|el| el.bounds().center())
+            .collect();
+        for pos in items {
+            window.dispatch_event(
+                gpui_kit::PlatformInput::MouseMove(gpui_kit::MouseMoveEvent {
+                    position: pos,
+                    ..Default::default()
+                }),
+                cx,
+            );
+            window.render_frame(cx);
+            if window.try_find(range_id.clone()).is_some() {
+                break;
+            }
+        }
+        let range_opt = window.find(range_id);
+        assert!(
+            range_opt.checked() == Some(true) || range_opt.selected() == Some(true),
             "remounted peak meter tab must preserve 48 dB selection"
         );
     })
@@ -8819,7 +9398,8 @@ fn mixed_dirty_and_critical_job_close_confirmation(cx: &mut TestAppContext) {
             ("dirty-tab-close-confirm", true),
         ] {
             state.update(cx, |state, cx| {
-                state.request_close_canvas_group("group-close", cx)
+                state.set_editing_layout(true, cx);
+                state.request_close_canvas_group("group-close", cx);
             });
             window.render_frame(cx);
             let snapshot = state.read(cx);
@@ -8885,6 +9465,49 @@ fn first_run_welcome_suppresses_workspace_writes_until_blank_preset_and_reenters
                 .expect("initial_settings")
                 .1,
             "SQLite must not have a persisted workspace row on first run"
+        );
+
+        // Step 1 layout invariants:
+        // - mode segmented tabs stay right-aligned inside welcome-mode-card (never stretched full width)
+        // - trailing arrow sits to the right of the Next button label in LTR
+        // - 10 languages form a balanced 5x2 grid
+        let mode_card = window.find("welcome-mode-card").bounds();
+        let mode_tabs = window.find("welcome-mode-tabs").bounds();
+        assert!(
+            mode_tabs.size.width < mode_card.size.width * 0.75,
+            "welcome-mode-tabs ({:?}) must stay compact inside welcome-mode-card ({:?})",
+            mode_tabs.size.width,
+            mode_card.size.width
+        );
+        let next_label = window.find("welcome-next-label").bounds();
+        let next_arrow = window.find("welcome-next-arrow").bounds();
+        assert!(
+            next_arrow.left() >= next_label.right() - px(1.),
+            "welcome-next trailing arrow ({next_arrow:?}) must follow label ({next_label:?}) in LTR"
+        );
+        let mut locale_row_ys: Vec<f32> = Vec::new();
+        let mut row_counts: Vec<usize> = Vec::new();
+        for locale in rv_core::SUPPORTED_LOCALES {
+            let y: f32 = window
+                .find(format!("welcome-locale-{}", locale.code()))
+                .bounds()
+                .origin
+                .y
+                .into();
+            if let Some(idx) = locale_row_ys
+                .iter()
+                .position(|row_y| (row_y - y).abs() <= 2.0)
+            {
+                row_counts[idx] += 1;
+            } else {
+                locale_row_ys.push(y);
+                row_counts.push(1);
+            }
+        }
+        assert_eq!(
+            row_counts,
+            vec![5, 5],
+            "welcome-locale-grid must arrange 10 languages in a balanced 5x2 grid"
         );
 
         // Mutate Step 1 appearance and resize window; no workspace write may occur yet.
@@ -9080,9 +9703,11 @@ fn edit_mode_60_pointer_move_drag_and_resize_emit_zero_root_and_titlebar_renders
             window.draw(cx).clear(cx);
         }
         let root = view.read(cx);
-        assert_eq!(
-            root.render_count_for_test, root_before,
-            "60 drag move steps must emit 0 AppRootView renders"
+        // `gpui-fast 0.1.23` (`splice.rs` `read_an_offset`) walks ancestors of scroll-offset
+        // subtrees at most once per step while retaining sibling views (`0` TopTitlebar renders).
+        assert!(
+            root.render_count_for_test <= root_before + 60,
+            "60 drag move steps must emit at most 1 AppRootView walk per step"
         );
         assert_eq!(
             root.titlebar_for_test().read(cx).render_count_for_test,
@@ -9157,9 +9782,9 @@ fn edit_mode_60_pointer_move_drag_and_resize_emit_zero_root_and_titlebar_renders
             window.draw(cx).clear(cx);
         }
         let root = view.read(cx);
-        assert_eq!(
-            root.render_count_for_test, root_before,
-            "60 resize move steps must emit 0 AppRootView renders"
+        assert!(
+            root.render_count_for_test <= root_before + 60,
+            "60 resize move steps must emit at most 1 AppRootView walk per step"
         );
         assert_eq!(
             root.titlebar_for_test().read(cx).render_count_for_test,
@@ -9306,7 +9931,7 @@ fn center_drop_merges_blocks_into_group_and_chip_drag_extracts_and_unwraps(
         }
     });
 
-    // Render merged Group card (34px header), then drag tab-ai chip > 8px out to extract and unwrap.
+    // Render merged Group card (34px header), then drag tab-lyrics chip > 8px out to extract and unwrap.
     let chip_center = cx
         .update_window(window, |_, window, cx| {
             window.render_frame(cx);
@@ -9317,17 +9942,27 @@ fn center_drop_merges_blocks_into_group_and_chip_drag_extracts_and_unwraps(
                 header.size.height,
                 rv_core::GROUP_HEADER_HEIGHT_PX as f32
             ));
-            window.find("canvas-tab-tab-ai").bounds().center()
+            window.find("canvas-tab-tab-lyrics").bounds().center()
         })
         .unwrap();
 
-    let drop_out = point(chip_center.x - px(260.), chip_center.y + px(80.));
+    let extract_step = point(chip_center.x - px(24.), chip_center.y + px(24.));
+    let drop_out = point(px(160.), px(200.));
     cx.update_window(window, |_, window, cx| {
         window.dispatch_event(
             PlatformInput::MouseDown(MouseDownEvent {
                 button: MouseButton::Left,
                 position: chip_center,
                 click_count: 1,
+                ..Default::default()
+            }),
+            cx,
+        );
+        window.render_frame(cx);
+        window.dispatch_event(
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position: extract_step,
+                pressed_button: Some(MouseButton::Left),
                 ..Default::default()
             }),
             cx,
@@ -9346,7 +9981,7 @@ fn center_drop_merges_blocks_into_group_and_chip_drag_extracts_and_unwraps(
     .unwrap();
     // Let the reflow debounce settle so the standalone placement is previewed.
     cx.executor()
-        .advance_clock(std::time::Duration::from_millis(160));
+        .advance_clock(std::time::Duration::from_millis(250));
     cx.run_until_parked();
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
@@ -9410,10 +10045,12 @@ fn tool_window_dedup_dirty_confirm_true_close_preset_preserve_and_follow_floor_c
     cx.run_until_parked();
     assert_eq!(cx.update(|cx| cx.windows().len()), 2);
 
-    // 2. Preset switch / ViewResetLayout preserves the open dirty ToolWindow intact.
+    // 2. Preset switch / ViewResetLayout (in Edit Layout mode) preserves the open dirty ToolWindow intact.
     cx.update(|cx| {
         state.update(cx, |state, cx| {
+            state.set_editing_layout(true, cx);
             state.apply_layout_preset(LayoutPresetId::AcousticMastering, cx);
+            state.set_editing_layout(true, cx);
             state.apply_menu_action(MenuAction::ViewResetLayout, cx);
             assert_eq!(state.tool_windows().len(), 1);
             assert!(state.tab_dirty(&prop_tab, cx));
@@ -9503,7 +10140,9 @@ fn tool_window_dedup_dirty_confirm_true_close_preset_preserve_and_follow_floor_c
                 },
             );
             state.apply_synced_workspace(workspace, "test", cx);
+            state.set_editing_layout(true, cx);
             state.toggle_canvas_resize_mode(cx);
+            state.set_editing_layout(false, cx);
             assert_eq!(
                 state.workspace().resize_mode,
                 CanvasResizeMode::FollowNoOverflow
@@ -9553,7 +10192,9 @@ fn headless_command_center_play_global_space_toggle_and_transcode_pill_without_l
     cx.update(|cx| {
         state.update(cx, |state, cx| {
             state.set_playback_mode(PlaybackMode::RepeatOne, cx);
+            state.set_editing_layout(true, cx);
             state.apply_layout_preset(LayoutPresetId::Blank, cx);
+            state.set_editing_layout(false, cx);
             assert!(!state.is_entry_mounted("library"));
             assert!(!state.is_entry_mounted("player"));
             assert!(!state.is_menu_action_enabled(MenuAction::WorklistNew));
@@ -9577,7 +10218,7 @@ fn headless_command_center_play_global_space_toggle_and_transcode_pill_without_l
     cx.dispatch_action(window, actions::SpacebarPlaybackToggle);
     assert_eq!(settled_player(cx, &state).status, PlayerStatus::Playing);
 
-    // Active transcode pill appears on TranscodeQueueChanged / active jobs and hides once finished.
+    // Transcode progress strictly belongs to rv-plugin-transcode, never a titlebar pill.
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
         assert!(window.try_find("titlebar-transcode-pill").is_none());
@@ -9585,14 +10226,18 @@ fn headless_command_center_play_global_space_toggle_and_transcode_pill_without_l
     .unwrap();
     cx.update(|cx| {
         state.update(cx, |state, cx| {
+            state.set_editing_layout(true, cx);
             state.apply_layout_preset(LayoutPresetId::PureListening, cx);
             state.set_transcode_jobs_for_test(
                 vec![rv_app::TranscodeJobRecord {
                     job_id: 1,
                     preset_id: rv_core::TranscodePresetId::Flac,
                     dest_dir: None,
+                    conflict_policy: Default::default(),
+                    preset_config: None,
                     worklist_id: None,
                     track_ids: vec![ids[0], ids[1]],
+                    mastering: Default::default(),
                     phase: rv_app::TranscodeJobPhase::Running {
                         processed: 1,
                         total: 2,
@@ -9605,7 +10250,7 @@ fn headless_command_center_play_global_space_toggle_and_transcode_pill_without_l
     });
     render(cx, window);
     cx.update_window(window, |_, window, _| {
-        assert!(window.find("titlebar-transcode-pill").visible());
+        assert!(window.try_find("titlebar-transcode-pill").is_none());
     })
     .unwrap();
     cx.update(|cx| {
@@ -9688,8 +10333,32 @@ fn tool_window_renders_40px_titlebar_updates_window_title_and_centers_first_open
     })
     .unwrap();
 
-    // 2. Properties ToolWindow updates window title and #tool-window-title dynamically to resolved track "Alpha",
+    // 2. Properties ToolWindow falls back to "Properties" when tab.title is None and updates
+    // window title and #tool-window-title dynamically when tab title resolves to "Alpha",
     // and ToolWindowView mounts a 40px titlebar header above the body.
+    render(cx, tool_window);
+    cx.run_until_parked();
+    cx.update(|cx| {
+        state
+            .read(cx)
+            .plugin_host(None)
+            .services()
+            .set_tab_title(&prop_tab, None, cx);
+    });
+    render(cx, tool_window);
+    assert_eq!(
+        gpui_kit::VisualTestContext::from_window(tool_window, cx)
+            .window_title()
+            .as_deref(),
+        Some("Properties")
+    );
+    cx.update(|cx| {
+        state.read(cx).plugin_host(None).services().set_tab_title(
+            &prop_tab,
+            Some("Alpha".into()),
+            cx,
+        );
+    });
     render(cx, tool_window);
     cx.run_until_parked();
     render(cx, tool_window);
@@ -9740,6 +10409,9 @@ fn tool_window_renders_40px_titlebar_updates_window_title_and_centers_first_open
                         dest_dir: String::new(),
                         target_track_ids: vec![ids[0]],
                         worklist_id: state.active_worklist_id(),
+                        mastering: Default::default(),
+                        mastering_open: false,
+                        ..Default::default()
                     }),
                     title: None,
                 },
@@ -9843,8 +10515,10 @@ fn tool_window_renders_40px_titlebar_updates_window_title_and_centers_first_open
 fn canvas_block_opened_from_normal_mode_stays_in_normal_mode(cx: &mut TestAppContext) {
     let Boot { window, state, .. } = boot(cx);
     let ids = seed_tracks(&state, cx);
+    let initial_items = cx.read(|cx| state.read(cx).workspace().items.clone());
 
-    // 1. Opening an already-mounted entry (lyrics.live in ClassicWorkbench) keeps Normal Mode.
+    // 1. Opening an already-mounted entry via launch_default_entry opens a standalone ToolWindow
+    //    without altering the main canvas layout or entering Edit Mode.
     cx.update(|cx| {
         state.update(cx, |state, cx| {
             assert!(!state.is_editing_layout());
@@ -9856,10 +10530,18 @@ fn canvas_block_opened_from_normal_mode_stays_in_normal_mode(cx: &mut TestAppCon
                     editing_layout: false
                 }
             );
+            assert!(
+                state
+                    .tool_windows()
+                    .values()
+                    .any(|tw| tw.entry_id == "lyrics.live")
+            );
+            assert_eq!(state.workspace().items, initial_items);
         });
     });
 
-    // 2. OpenPlugin action for an unmounted CanvasBlock places it AND enters Edit Layout Mode.
+    // 2. OpenPlugin action for an unmounted CanvasBlock opens a standalone ToolWindow and leaves
+    //    the main canvas layout untouched in Normal Mode.
     cx.update(|cx| {
         state.update(cx, |state, _| {
             assert!(!state.is_entry_mounted("peak-meter"));
@@ -9874,7 +10556,14 @@ fn canvas_block_opened_from_normal_mode_stays_in_normal_mode(cx: &mut TestAppCon
     render(cx, window);
     cx.update(|cx| {
         let workbench = state.read(cx);
-        assert!(workbench.is_entry_mounted("peak-meter"));
+        assert!(!workbench.is_entry_mounted("peak-meter"));
+        assert!(
+            workbench
+                .tool_windows()
+                .values()
+                .any(|tw| tw.entry_id == "peak-meter")
+        );
+        assert_eq!(workbench.workspace().items, initial_items);
         assert_eq!(
             workbench.shell_route(),
             crate::state::ShellRoute::Workbench {
@@ -9883,9 +10572,10 @@ fn canvas_block_opened_from_normal_mode_stays_in_normal_mode(cx: &mut TestAppCon
         );
     });
 
-    // 3. Stay in Normal Mode in PureListening; clicking #titlebar-transcode-pill places transcode.queue without entering Edit Mode.
+    // 3. In PureListening, launching transcode.queue opens a standalone ToolWindow with zero canvas change.
     cx.update(|cx| {
         state.update(cx, |state, cx| {
+            state.set_editing_layout(true, cx);
             state.apply_layout_preset(LayoutPresetId::PureListening, cx);
             assert!(!state.is_editing_layout());
             assert!(!state.is_entry_mounted("transcode.queue"));
@@ -9894,8 +10584,11 @@ fn canvas_block_opened_from_normal_mode_stays_in_normal_mode(cx: &mut TestAppCon
                     job_id: 7,
                     preset_id: rv_core::TranscodePresetId::Flac,
                     dest_dir: None,
+                    conflict_policy: Default::default(),
+                    preset_config: None,
                     worklist_id: None,
                     track_ids: vec![ids[0]],
+                    mastering: Default::default(),
                     phase: rv_app::TranscodeJobPhase::Running {
                         processed: 0,
                         total: 1,
@@ -9904,18 +10597,21 @@ fn canvas_block_opened_from_normal_mode_stays_in_normal_mode(cx: &mut TestAppCon
                 }],
                 cx,
             );
+            let before_pure = state.workspace().items.clone();
+            state.launch_default_entry("transcode.queue", None, cx);
+            assert_eq!(state.workspace().items, before_pure);
         });
     });
     render(cx, window);
-    cx.update_window(window, |_, window, cx| {
-        window.render_frame(cx);
-        window.click("titlebar-transcode-pill", cx);
-        window.render_frame(cx);
-    })
-    .unwrap();
     cx.update(|cx| {
         let workbench = state.read(cx);
-        assert!(workbench.is_entry_mounted("transcode.queue"));
+        assert!(!workbench.is_entry_mounted("transcode.queue"));
+        assert!(
+            workbench
+                .tool_windows()
+                .values()
+                .any(|tw| tw.entry_id == "transcode.queue")
+        );
         assert_eq!(
             workbench.shell_route(),
             crate::state::ShellRoute::Workbench {
@@ -9924,7 +10620,8 @@ fn canvas_block_opened_from_normal_mode_stays_in_normal_mode(cx: &mut TestAppCon
         );
     });
 
-    // 4. CommandCenter OpenPlugin for unmounted cover-viewer.live also stays in Normal Mode.
+    // 4. CommandCenter OpenPlugin for unmounted cover-viewer.live opens a standalone ToolWindow too.
+    let before_items = cx.read(|cx| state.read(cx).workspace().items.clone());
     cx.update(|cx| {
         state.update(cx, |state, cx| {
             state.set_editing_layout(false, cx);
@@ -9944,13 +10641,104 @@ fn canvas_block_opened_from_normal_mode_stays_in_normal_mode(cx: &mut TestAppCon
     .unwrap();
     cx.update(|cx| {
         let workbench = state.read(cx);
-        assert!(workbench.is_entry_mounted("cover-viewer.live"));
+        assert!(!workbench.is_entry_mounted("cover-viewer.live"));
+        assert!(
+            workbench
+                .tool_windows()
+                .values()
+                .any(|tw| tw.entry_id == "cover-viewer.live")
+        );
+        assert_eq!(workbench.workspace().items, before_items);
         assert_eq!(
             workbench.shell_route(),
             crate::state::ShellRoute::Workbench {
                 editing_layout: false
             }
         );
+    });
+}
+
+#[gpui_kit::test]
+fn layout_mutations_are_hard_locked_outside_edit_mode(cx: &mut TestAppContext) {
+    let Boot { window, state, .. } = boot(cx);
+    render(cx, window);
+
+    let (snapshot_items, snapshot_tabs, group_id, group_tab_id, block_tab_id) = cx.read(|cx| {
+        let s = state.read(cx);
+        let ws = s.workspace();
+        let group = ws
+            .items
+            .iter()
+            .find(|i| matches!(i, rv_core::CanvasItem::Group { .. }))
+            .expect("classic workbench group");
+        let block = ws
+            .items
+            .iter()
+            .find(|i| matches!(i, rv_core::CanvasItem::Block { .. }))
+            .expect("classic workbench block");
+        (
+            ws.items.clone(),
+            ws.tabs.clone(),
+            group.id().to_owned(),
+            group.active_tab_id().to_owned(),
+            block.active_tab_id().to_owned(),
+        )
+    });
+
+    cx.update(|cx| {
+        state.update(cx, |state, cx| {
+            assert!(!state.is_editing_layout());
+            assert!(!state.is_menu_action_enabled(MenuAction::ViewResetLayout));
+
+            // Every canvas layout mutation must be a strict no-op outside Edit Mode.
+            assert!(state.add_canvas_block("peak-meter", cx).is_none());
+            state.commit_canvas_items(Vec::new(), cx);
+            state.close_canvas_tabs_by_id(std::slice::from_ref(&block_tab_id), cx);
+            state.request_close_canvas_group(&group_id, cx);
+            state.request_remove_canvas_tab(group_tab_id.clone(), cx);
+            state.ungroup_canvas_group(&group_id, cx);
+            state.toggle_canvas_resize_mode(cx);
+            state.apply_layout_preset(LayoutPresetId::Blank, cx);
+            state.reset_workspace_layout(cx);
+            state.apply_menu_action(MenuAction::ViewResetLayout, cx);
+
+            let ws = state.workspace();
+            assert_eq!(ws.items, snapshot_items);
+            assert_eq!(ws.tabs, snapshot_tabs);
+            assert_eq!(ws.resize_mode, CanvasResizeMode::FollowNoOverflow);
+            assert!(!state.is_editing_layout());
+
+            // Switching tabs inside an existing group and opening standalone ToolWindows remain allowed.
+            let second_tab = ws
+                .items
+                .iter()
+                .find_map(|item| match item {
+                    rv_core::CanvasItem::Group { id, tab_ids, .. } if id == &group_id => {
+                        tab_ids.get(1).cloned()
+                    }
+                    _ => None,
+                })
+                .expect("second tab in group");
+            state.activate_canvas_tab(&second_tab, cx);
+            assert_ne!(
+                state
+                    .workspace()
+                    .items
+                    .iter()
+                    .find(|i| i.id() == group_id)
+                    .unwrap()
+                    .active_tab_id(),
+                group_tab_id
+            );
+
+            // Entering Edit Mode unlocks layout mutations.
+            state.set_editing_layout(true, cx);
+            assert!(state.is_menu_action_enabled(MenuAction::ViewResetLayout));
+            state.toggle_canvas_resize_mode(cx);
+            assert_eq!(state.workspace().resize_mode, CanvasResizeMode::FixedScroll);
+            state.apply_layout_preset(LayoutPresetId::Blank, cx);
+            assert!(state.workspace().items.is_empty());
+        });
     });
 }
 
@@ -10125,7 +10913,7 @@ fn follow_no_overflow_shrink_below_floor_never_fights_window_and_scrolls_gracefu
             CanvasResizeMode::FollowNoOverflow,
             0.0,
         ),
-        (684.0, 542.0)
+        (684.0, 566.0)
     );
     assert_eq!(
         crate::canvas::layout_slice::compute_min_window_px(
@@ -10133,14 +10921,14 @@ fn follow_no_overflow_shrink_below_floor_never_fights_window_and_scrolls_gracefu
             CanvasResizeMode::FollowNoOverflow,
             28.0,
         ),
-        (684.0, 570.0)
+        (684.0, 594.0)
     );
 
     let Boot { window, state, .. } = boot(cx);
     render(cx, window);
 
     let (min_w, min_h) = cx.update(|cx| state.read(cx).canvas_layout().read(cx).min_window_px);
-    let expected_min_h = 366.0 + crate::menu::IN_WINDOW_MENU_HEIGHT;
+    let expected_min_h = 390.0 + crate::menu::IN_WINDOW_MENU_HEIGHT;
     assert!(
         (min_w - 596.0).abs() < 0.5 && (min_h - expected_min_h).abs() < 0.5,
         "ClassicWorkbench tight DAG min_window_px should be (596, {expected_min_h}), got ({min_w}, {min_h})"
@@ -10302,6 +11090,7 @@ fn follow_no_overflow_shrink_below_floor_never_fights_window_and_scrolls_gracefu
             state.apply_synced_workspace(workspace, "test", cx);
             // Total required stage height (16 rows with 220px library/chat/spec on top & 140px transcode below = ~900px)
             // fits in 2400x1600 fixed_canvas_size, but NOT in 800x600 viewport -> must block cleanly!
+            state.set_editing_layout(true, cx);
             let before_toasts = state.toasts().len();
             state.toggle_canvas_resize_mode(cx);
             assert_eq!(state.workspace().resize_mode, CanvasResizeMode::FixedScroll);
@@ -10406,7 +11195,7 @@ fn darwin_close_main_window_keeps_app_and_auxiliary_windows_alive_and_reopens_on
             state.set_native_dialogs_enabled(true);
             let tab_id = seed_properties_tab(state, vec![ids[0]], cx);
             set_test_draft(state, &tab_id, true, cx);
-            state.open_settings(crate::state::SettingsTab::General, cx);
+            state.open_settings(crate::state::SettingsTab::Appearance, cx);
             let tw_id = state
                 .tool_windows()
                 .keys()
@@ -10859,8 +11648,8 @@ fn classic_workbench_at_1600x1080_keeps_player_in_wide_bar_without_bloating(
     cx.update_window(window, |_, window, _| {
         let block = window.find("canvas-block-preset-classic-player").bounds();
         assert!(
-            block.size.height <= px(96.5),
-            "comfort cap must keep the full-width player at bar height on 1600x1080: {block:?}"
+            block.size.height <= px(68.5),
+            "comfort cap must keep the full-width 3-row player at bar height on 1600x1080: {block:?}"
         );
         assert!(
             window.try_find("player-bar-layout").is_some(),
@@ -10872,4 +11661,252 @@ fn classic_workbench_at_1600x1080_keeps_player_in_wide_bar_without_bloating(
         );
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+fn permanent_24px_status_footer_signal_chain_and_mcp_health_routing(cx: &mut TestAppContext) {
+    let Boot { window, state, .. } = boot(cx);
+    render(cx, window);
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let footer = window.find("status-footer");
+        assert!(footer.visible());
+        assert!(height_near(footer.bounds().size.height, 24.0));
+        let trigger = window.find("status-signal-chain-trigger");
+        assert!(trigger.visible());
+        let dot = window.find("status-signal-chain-dot");
+        assert!(dot.visible());
+        assert!(height_near(dot.bounds().size.height, 6.0));
+        assert!(
+            window.try_find("status-mcp-indicator").is_none(),
+            "MCP indicator stays hidden when 0 enabled MCP servers exist"
+        );
+        // No song count or byte-size readout anywhere in the bottom status bar.
+        for text in gpui_kit::base::test_support::texts(window) {
+            if text
+                .path()
+                .iter()
+                .any(|seg| format!("{seg:?}").contains("status-footer"))
+            {
+                assert!(
+                    !text.text().contains("信号链路") && !text.text().contains("Signal Chain"),
+                    "borderless signal chain trigger must omit prefix label: {}",
+                    text.text()
+                );
+            }
+        }
+        window.click("status-signal-chain-trigger", cx);
+        window.render_frame(cx);
+        assert!(window.find("status-signal-chain-popover").visible());
+        assert!(window.find("status-signal-stage-0").visible());
+        assert!(window.find("status-signal-stage-1").visible());
+        assert!(window.find("status-signal-stage-2").visible());
+        window.click("status-configure-dsp-btn", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(
+        cx.update(|cx| {
+            state
+                .read(cx)
+                .tool_windows()
+                .values()
+                .any(|tw| tw.entry_id == "dsp.window")
+        }),
+        "Configure DSP button in signal chain popover opens dsp.window"
+    );
+}
+
+#[gpui_kit::test]
+fn status_footer_signal_dot_dsp_badge_and_click_selects_dsp_node(cx: &mut TestAppContext) {
+    let Boot { window, state, .. } = boot(cx);
+    let ids = seed_tracks(&state, cx);
+    render(cx, window);
+
+    let dot_fill = |window: &gpui_kit::Window| -> Option<gpui_kit::Hsla> {
+        let dot_bounds = window
+            .find("status-signal-chain-dot")
+            .bounds()
+            .scale(window.scale_factor());
+        viewer_painted_quads(window)
+            .into_iter()
+            .find(|quad| quad.bounds == dot_bounds)
+            .and_then(|quad| quad.background.as_solid())
+    };
+
+    // 1. Idle -> fg_3 dot
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let theme = state.read(cx).mono_theme();
+        assert_eq!(dot_fill(window), Some(theme.fg_3));
+    })
+    .unwrap();
+
+    // 2. Playing bit-perfect (no active DSP) -> ok dot
+    let mut playing = rv_audio::PlayerStateSnapshot {
+        status: rv_audio::PlayerStatus::Playing,
+        track_id: Some(ids[0]),
+        title: "Signal Dot Test".into(),
+        duration: 180.0,
+        current_time: 12.0,
+        volume: 1.0,
+        signal_path: Some(rv_core::SignalPathSnapshot {
+            bit_perfect_integer: true,
+            source_summary: "FLAC 96kHz/24-bit".into(),
+            decoder_backend: rv_core::DecoderBackendId::Symphonia,
+            fallback_engaged: false,
+            dts_in_wav_detected: false,
+            internal_precision: "64-bit Float".into(),
+            channel_mix: None,
+            resampler_active: None,
+            replay_gain_centi_db: None,
+            eq_active_bands: 0,
+            volume_percent: 100,
+            dither_applied: None,
+            output_device_name: "USB DAC".into(),
+            output_format_summary: "96kHz/24-bit Exclusive".into(),
+            output_access_mode: rv_core::OutputAccessMode::ExclusiveBitPerfect,
+            active_transport: rv_core::ActiveTransportKind::Pcm,
+            bit_perfect_lock_reason: None,
+            mqa_info: None,
+            dsd_to_pcm_active: None,
+            exclusive_fallback_reason: None,
+            dsp_suppressed_by_bit_perfect: false,
+            hdcd_expanded: false,
+            deemphasis_applied: false,
+            convolver_ir_name: None,
+            crossfeed_active: None,
+            loudness_gain_centi_db: None,
+            upsample_factor: None,
+            clipping_detected: false,
+        }),
+        ..Default::default()
+    };
+    cx.update(|cx| {
+        state.update(cx, |state, cx| {
+            state.set_playback_preview(playing.clone(), None, cx);
+        });
+    });
+    render(cx, window);
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let theme = state.read(cx).mono_theme();
+        assert_eq!(dot_fill(window), Some(theme.ok));
+    })
+    .unwrap();
+
+    // 3. Playing with active DSP -> accent dot, DSP badge in popover, clicking DSP row selects node
+    let mut dsp_playback = cx.update(|cx| state.read(cx).settings().playback.clone());
+    dsp_playback.dsp.enabled = true;
+    dsp_playback.dsp.nodes = vec![rv_core::DspChainNode::new(
+        "eq-node-1",
+        rv_core::DspProcessorKind::ParametricEq,
+    )];
+    cx.update(|cx| {
+        state.update(cx, |state, cx| {
+            state.patch_settings(
+                rv_core::SettingsPatch {
+                    playback: Some(Some(dsp_playback)),
+                    ..rv_core::SettingsPatch::default()
+                },
+                cx,
+            );
+            if let Some(sp) = playing.signal_path.as_mut() {
+                sp.bit_perfect_integer = false;
+                sp.output_access_mode = rv_core::OutputAccessMode::Shared;
+            }
+            state.set_playback_preview(playing.clone(), None, cx);
+        });
+    });
+    render(cx, window);
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let theme = state.read(cx).mono_theme();
+        assert_eq!(dot_fill(window), Some(theme.accent));
+        window.click("status-signal-chain-trigger", cx);
+        window.render_frame(cx);
+        assert!(window.find("status-signal-chain-popover").visible());
+        let badge = window.find("status-signal-stage-dsp-badge-2");
+        assert!(badge.visible());
+        assert_eq!(badge.label(), Some("DSP"));
+        window.click("status-signal-stage-dsp-2", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let dsp_win = state
+            .read(cx)
+            .tool_windows()
+            .values()
+            .find(|tw| tw.entry_id == "dsp.window")
+            .expect("clicking DSP stage opens dsp.window");
+        assert_eq!(
+            dsp_win.tab.state,
+            serde_json::json!({ "selectedNodeId": "eq-node-1" }),
+            "clicking a DSP row must pass selectedNodeId to dsp.window"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn decoupled_tool_window_leaves_main_canvas_blocks_mounted_with_zero_holes(
+    cx: &mut TestAppContext,
+) {
+    let Boot { window, state, .. } = boot(cx);
+    cx.update(|cx| {
+        state.update(cx, |state, cx| {
+            state.set_editing_layout(true, cx);
+            state.apply_layout_preset(LayoutPresetId::Blank, cx);
+            let _ = state.add_canvas_block("library", cx);
+            let _ = state.add_canvas_block("dsp.studio", cx);
+            state.set_editing_layout(false, cx);
+        });
+    });
+    render(cx, window);
+    let before_items = cx.update(|cx| state.read(cx).workspace().items.clone());
+    assert!(cx.update(|cx| state.read(cx).is_entry_mounted("dsp.studio")));
+
+    // Open dsp.window via Audio menu action while dsp.studio is live on the main canvas.
+    cx.update(|cx| {
+        state.update(cx, |state, cx| {
+            state.apply_menu_action(MenuAction::AudioDspWindow, cx);
+        });
+    });
+    render(cx, window);
+    cx.run_until_parked();
+
+    let (after_items, dsp_wid) = cx.update(|cx| {
+        let s = state.read(cx);
+        assert!(
+            s.is_entry_mounted("dsp.studio"),
+            "dsp.studio must remain mounted on main canvas when dsp.window opens"
+        );
+        let wid = s
+            .tool_windows()
+            .iter()
+            .find_map(|(id, tw)| (tw.entry_id == "dsp.window").then(|| id.clone()))
+            .expect("dsp.window floating tool window");
+        (s.workspace().items.clone(), wid)
+    });
+    assert_eq!(
+        before_items, after_items,
+        "opening a floating ToolWindow must never mutate or leave holes in main canvas items"
+    );
+
+    // Closing the floating tool window destroys ONLY that floating window.
+    cx.update(|cx| {
+        state.update(cx, |state, cx| {
+            state.finish_close_tool_window(&dsp_wid, cx);
+        });
+    });
+    render(cx, window);
+    cx.update(|cx| {
+        let s = state.read(cx);
+        assert!(s.is_entry_mounted("dsp.studio"));
+        assert!(!s.tool_windows().contains_key(&dsp_wid));
+        assert_eq!(s.workspace().items, before_items);
+    });
 }

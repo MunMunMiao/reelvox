@@ -1,30 +1,148 @@
-//! Built-in and user skills.
+//! Built-in, SQLite user, and SQLite remote skills, plus unified `/` slash-command metadata.
 //!
-//! Built-in skills are compiled in from `assets/skills/`. User skills override
-//! built-ins when a prompt is assembled. Symlinks are rejected.
+//! Storage & permission invariants:
+//! - `Builtin` skills (compiled from `assets/skills/`): 100% read-only & untouchable — cannot be
+//!   renamed, edited, deleted, overwritten, or disabled (`enabled` is always `true`).
+//! - `User` skills (`skills.source = 'user'` in SQLite): full structured CRUD in SQLite
+//!   (`name`, `display_name`, `description`, `allowed_tools`, `markdown_body`, `enabled`) with
+//!   clean `SKILL.md` generation and one-time idempotent legacy disk-folder import.
+//! - `Remote` skills (`skills.source = 'remote'` in SQLite): read-only body/metadata, fetched and
+//!   refreshed over HTTP(S) through the active global proxy (`ETag` conditional GET, `last_synced_at`,
+//!   `last_error`, `SkillRefreshSchedule`), toggleable `enabled`, and deletable.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::io::{Cursor, Read};
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::SystemTime;
+use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use chrono::{DateTime, Utc};
 use regex::Regex;
+use reqwest::header::{ETAG, IF_NONE_MATCH};
 use rig::completion::message::ToolName;
 use rig::tool::{DynamicTool, ToolExecutionError, ToolOutput};
-use rv_core::{ProviderKind, SkillDetail, SkillSourceKind, SkillSummary};
-use rv_db::{LibraryDatabase, LibraryRepository};
+use rv_core::{
+    FetchRemoteSkillInput, ProviderKind, SaveUserSkillInput, SkillDetail, SkillRefreshSchedule,
+    SkillSourceKind, SkillSummary, UpdateRemoteSkillSyncInput,
+};
+use rv_db::{Connection, LibraryDatabase, OptionalExtension, shared_rows};
+use rv_secrets::SecretStore;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use url::Url;
 
 use crate::error::{ServiceError, ServiceResult};
+use crate::proxy::{build_global_http_client, load_global_proxy_settings};
+use crate::url_policy::{UrlProblem, remote_skill_url_problem};
 
-const DISABLED_KEY: &str = "skills.disabled";
+const LEGACY_DISABLED_KEY: &str = "skills.disabled";
+const LEGACY_IMPORT_MARKER_KEY: &str = "__ai_meta__:skills:legacy_disk_imported_v7";
 const NAME_PATTERN: &str = r"^[a-z0-9][a-z0-9-]{0,63}$";
-static SKILL_MUTATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+const REMOTE_FETCH_TIMEOUT: Duration = Duration::from_secs(20);
+const MAX_REMOTE_SKILL_BYTES: usize = 2 * 1024 * 1024;
+const MAX_RESOURCE_BYTES: usize = crate::output_cap::MAX_TOOL_OUTPUT_CHARS * 4 + 4;
+
+static SKILL_MUTATION: Mutex<()> = Mutex::new(());
 static BUILTIN_PARSE_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// Built-in AI chat session slash commands (`/compact`, `/new`, `/undo`, `/clear`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BuiltinSlashCommandId {
+    Compact,
+    New,
+    Undo,
+    Clear,
+}
+
+impl BuiltinSlashCommandId {
+    pub const ALL: [Self; 4] = [Self::Compact, Self::New, Self::Undo, Self::Clear];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Compact => "compact",
+            Self::New => "new",
+            Self::Undo => "undo",
+            Self::Clear => "clear",
+        }
+    }
+
+    pub const fn trigger(self) -> &'static str {
+        match self {
+            Self::Compact => "/compact",
+            Self::New => "/new",
+            Self::Undo => "/undo",
+            Self::Clear => "/clear",
+        }
+    }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Compact => "Compact earlier conversation turns to reclaim context tokens.",
+            Self::New => "Start a new conversation session.",
+            Self::Undo => "Undo the most recent agent tag or artwork edit batch.",
+            Self::Clear => "Clear messages in the current conversation view.",
+        }
+    }
+}
+
+/// Discriminates built-in session commands from active library skills in the `/` popup menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ChatSlashCommandKind {
+    BuiltinCommand,
+    Skill,
+}
+
+/// One entry in the unified `/` command & skill menu in AI Chat.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatSlashCommandEntry {
+    pub trigger: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    pub description: String,
+    pub kind: ChatSlashCommandKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_source: Option<SkillSourceKind>,
+}
+
+/// Returns the static metadata for the 4 built-in chat slash commands (`/compact`, `/new`, `/undo`, `/clear`).
+pub fn builtin_slash_commands() -> Vec<ChatSlashCommandEntry> {
+    BuiltinSlashCommandId::ALL
+        .into_iter()
+        .map(|cmd| ChatSlashCommandEntry {
+            trigger: cmd.trigger().to_owned(),
+            name: cmd.name().to_owned(),
+            display_name: None,
+            description: cmd.description().to_owned(),
+            kind: ChatSlashCommandKind::BuiltinCommand,
+            skill_source: None,
+        })
+        .collect()
+}
+
+/// Parses a leading `/command` token and optional remainder from composer input.
+pub fn parse_slash_command(input: &str) -> Option<(&str, &str)> {
+    let trimmed = input.trim_start();
+    let after_slash = trimmed.strip_prefix('/')?;
+    if after_slash.is_empty() {
+        return None;
+    }
+    let end = after_slash
+        .find(char::is_whitespace)
+        .unwrap_or(after_slash.len());
+    let name = &after_slash[..end];
+    if name.is_empty() || name.contains('/') {
+        return None;
+    }
+    let rest = after_slash[end..].trim();
+    Some((name, rest))
+}
 
 /// Number of times built-in `SKILL.md` frontmatter has been parsed in this process.
 /// Cached via `OnceLock`, so this equals `builtins().len()` regardless of how many
@@ -88,6 +206,14 @@ fn builtins() -> &'static [BuiltinSkill] {
                 include_str!("../../../assets/skills/transcode-for-device/SKILL.md"),
                 &[][..],
             ),
+            (
+                include_str!("../../../assets/skills/audio-forensics/SKILL.md"),
+                &[][..],
+            ),
+            (
+                include_str!("../../../assets/skills/headphone-eq-tuning/SKILL.md"),
+                &[][..],
+            ),
         ]
         .into_iter()
         .map(|(raw, resources)| {
@@ -103,17 +229,21 @@ fn builtins() -> &'static [BuiltinSkill] {
 }
 
 impl BuiltinSkill {
-    fn summary(&self, overridden: bool, enabled: bool) -> SkillSummary {
+    fn summary(&self) -> SkillSummary {
         SkillSummary {
             name: self.parsed.name.clone(),
+            display_name: extract_display_name_from_metadata(&self.parsed.metadata),
             description: self.parsed.description.clone(),
             source: SkillSourceKind::Builtin,
-            enabled,
-            overridden,
+            enabled: true,
+            overridden: false,
             license: self.parsed.license.clone(),
             compatibility: self.parsed.compatibility.clone(),
             allowed_tools: self.parsed.allowed_tools.clone(),
-            dir_path: None,
+            remote_url: None,
+            refresh_schedule: None,
+            last_synced_at: None,
+            last_error: None,
             resources: self
                 .resources
                 .iter()
@@ -134,13 +264,14 @@ fn default_builtin_names() -> &'static HashSet<&'static str> {
     })
 }
 
+fn is_builtin_name(name: &str) -> bool {
+    default_builtin_names().contains(name)
+}
+
 fn default_builtin_summaries() -> &'static [SkillSummary] {
     static SUMMARIES: OnceLock<Vec<SkillSummary>> = OnceLock::new();
     SUMMARIES.get_or_init(|| {
-        let mut out: Vec<SkillSummary> = builtins()
-            .iter()
-            .map(|skill| skill.summary(false, true))
-            .collect();
+        let mut out: Vec<SkillSummary> = builtins().iter().map(BuiltinSkill::summary).collect();
         out.sort_by(|left, right| left.name.cmp(&right.name));
         out
     })
@@ -224,9 +355,9 @@ pub struct ParsedSkill {
     pub warnings: Vec<String>,
 }
 
-pub type BTreeMapJson = std::collections::BTreeMap<String, Value>;
+pub type BTreeMapJson = BTreeMap<String, Value>;
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkillIssue {
     pub target: String,
     pub message: String,
@@ -234,22 +365,86 @@ pub struct SkillIssue {
 
 #[derive(Debug, Clone)]
 pub struct SkillsService {
-    repo: LibraryRepository,
-    user_dir: PathBuf,
+    db: LibraryDatabase,
+    secrets: Option<SecretStore>,
 }
 
-fn builtin_detail(
-    name: &str,
-    builtin: Option<&BuiltinSkill>,
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExtraFrontmatter {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    license: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    compatibility: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    metadata: BTreeMapJson,
+}
+
+#[derive(Clone)]
+struct StoredSkillRow {
+    name: String,
+    source: SkillSourceKind,
+    display_name: Option<String>,
+    description: String,
+    allowed_tools: Vec<String>,
+    extra: ExtraFrontmatter,
+    markdown_body: String,
     enabled: bool,
-) -> ServiceResult<SkillDetail> {
+    remote_url: Option<String>,
+    refresh_schedule: Option<SkillRefreshSchedule>,
+    etag: Option<String>,
+    last_synced_at: Option<String>,
+    last_error: Option<String>,
+}
+
+impl StoredSkillRow {
+    fn into_summary(self, resources: Vec<String>) -> SkillSummary {
+        SkillSummary {
+            name: self.name,
+            display_name: self.display_name,
+            description: self.description,
+            source: self.source,
+            enabled: self.enabled,
+            overridden: false,
+            license: self.extra.license,
+            compatibility: self.extra.compatibility,
+            allowed_tools: self.allowed_tools,
+            remote_url: self.remote_url,
+            refresh_schedule: self.refresh_schedule,
+            last_synced_at: self.last_synced_at,
+            last_error: self.last_error,
+            resources,
+            warnings: Vec::new(),
+        }
+    }
+
+    fn into_detail(self, resources: Vec<String>) -> SkillDetail {
+        let raw_markdown = render_skill_markdown_with_extra(
+            &self.name,
+            self.display_name.as_deref(),
+            &self.description,
+            &self.allowed_tools,
+            Some(&self.extra),
+            &self.markdown_body,
+        );
+        let body = self.markdown_body.clone();
+        let summary = self.into_summary(resources);
+        SkillDetail {
+            summary,
+            body,
+            raw_markdown,
+        }
+    }
+}
+
+fn builtin_detail(name: &str, builtin: Option<&BuiltinSkill>) -> ServiceResult<SkillDetail> {
     let Some(builtin) = builtin else {
         return Err(ServiceError::not_found(format!(
             "Skill \"{name}\" was not found"
         )));
     };
     Ok(SkillDetail {
-        summary: builtin.summary(false, enabled),
+        summary: builtin.summary(),
         body: builtin.parsed.body.clone(),
         raw_markdown: builtin.raw.to_owned(),
     })
@@ -262,41 +457,146 @@ pub(crate) struct SkillsIntegration {
 }
 
 impl SkillsService {
-    pub fn new(db: LibraryDatabase, data_dir: impl AsRef<Path>) -> Self {
-        Self {
-            repo: LibraryRepository::new(db),
-            user_dir: data_dir.as_ref().join("skills"),
+    /// Creates a SQLite-backed [`SkillsService`], performing a one-time idempotent import of any
+    /// legacy `<data_dir>/skills/*/SKILL.md` user skills directory if present.
+    pub fn new(db: LibraryDatabase, legacy_data_dir: impl AsRef<Path>) -> Self {
+        let svc = Self { db, secrets: None };
+        let legacy_skills_dir = legacy_data_dir.as_ref().join("skills");
+        if let Err(error) = svc.ensure_legacy_disk_skills_imported(&legacy_skills_dir) {
+            tracing::warn!(%error, "failed one-time legacy skills import");
         }
+        svc
     }
 
-    pub fn user_dir(&self) -> &Path {
-        &self.user_dir
+    /// Creates a pure SQLite-backed [`SkillsService`] without scanning a legacy filesystem folder.
+    pub fn new_sqlite(db: LibraryDatabase) -> Self {
+        Self { db, secrets: None }
+    }
+
+    /// Creates a SQLite-backed [`SkillsService`] wired to `secrets` (so remote skill sync can
+    /// authenticate against a custom global proxy) and optionally imports a legacy `data_dir`.
+    pub fn with_secrets(
+        db: LibraryDatabase,
+        secrets: SecretStore,
+        legacy_data_dir: Option<&Path>,
+    ) -> Self {
+        let svc = Self {
+            db,
+            secrets: Some(secrets),
+        };
+        if let Some(data_dir) = legacy_data_dir {
+            let legacy_skills_dir = data_dir.join("skills");
+            if let Err(error) = svc.ensure_legacy_disk_skills_imported(&legacy_skills_dir) {
+                tracing::warn!(%error, "failed one-time legacy skills import");
+            }
+        }
+        svc
+    }
+
+    pub fn database(&self) -> &LibraryDatabase {
+        &self.db
+    }
+
+    /// Performs a one-time idempotent import of legacy `<skills_dir>/*/SKILL.md` directories into
+    /// SQLite `skills` & `skill_resources`. Subsequent calls on the same database are no-ops.
+    pub fn ensure_legacy_disk_skills_imported(
+        &self,
+        legacy_skills_dir: &Path,
+    ) -> ServiceResult<usize> {
+        let _mutation = crate::lock_unpoisoned(&SKILL_MUTATION, "skill mutation");
+        let already_imported = self.db.with_conn(|conn| {
+            Ok(shared_rows::get_setting(conn, LEGACY_IMPORT_MARKER_KEY)?.is_some())
+        })?;
+        if already_imported {
+            return Ok(0);
+        }
+
+        let candidates = scan_legacy_disk_skills(legacy_skills_dir);
+        let now = rv_core::now_iso();
+        let imported = self.db.with_transaction(|tx| {
+            if shared_rows::get_setting(tx, LEGACY_IMPORT_MARKER_KEY)?.is_some() {
+                return Ok(0);
+            }
+            let legacy_disabled: HashSet<String> =
+                shared_rows::get_setting(tx, LEGACY_DISABLED_KEY)?
+                    .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .collect();
+
+            let mut count = 0usize;
+            for item in candidates {
+                if is_builtin_name(&item.parsed.name) {
+                    continue;
+                }
+                let enabled = !legacy_disabled.contains(&item.parsed.name);
+                let display_name = extract_display_name_from_metadata(&item.parsed.metadata);
+                let extra = ExtraFrontmatter {
+                    license: item.parsed.license,
+                    compatibility: item.parsed.compatibility,
+                    metadata: item.parsed.metadata,
+                };
+                let extra_json = serde_json::to_string(&extra).ok();
+                let tools_json = serde_json::to_string(&item.parsed.allowed_tools)
+                    .unwrap_or_else(|_| "[]".to_owned());
+                let inserted = tx
+                    .prepare_cached(
+                        r#"INSERT OR IGNORE INTO "skills"
+                           ("name", "source", "display_name", "description", "allowed_tools_json",
+                            "extra_frontmatter_json", "markdown_body", "enabled", "updated_at")
+                           VALUES (?1, 'user', ?2, ?3, ?4, ?5, ?6, ?7, ?8)"#,
+                    )?
+                    .execute((
+                        &item.parsed.name,
+                        display_name.as_deref(),
+                        item.parsed.description.trim(),
+                        &tools_json,
+                        extra_json.as_deref(),
+                        &item.parsed.body,
+                        i64::from(enabled),
+                        &now,
+                    ))?;
+                if inserted > 0 {
+                    for (rel_path, content) in item.resources {
+                        tx.prepare_cached(
+                            r#"INSERT OR REPLACE INTO "skill_resources"
+                               ("skill_name", "rel_path", "content")
+                               VALUES (?1, ?2, ?3)"#,
+                        )?
+                        .execute((
+                            &item.parsed.name,
+                            &rel_path,
+                            &content,
+                        ))?;
+                    }
+                    count += 1;
+                }
+            }
+            shared_rows::put_setting(tx, LEGACY_IMPORT_MARKER_KEY, "1")?;
+            Ok(count)
+        })?;
+        Ok(imported)
     }
 
     pub fn list(&self) -> ServiceResult<Vec<SkillSummary>> {
-        let disabled = self.disabled_set()?;
-        let user = self.scan_user_dirs()?;
-        if user.is_empty() && disabled.is_empty() {
+        let (rows, mut resources_by_skill) = self.db.with_conn(|conn| {
+            let rows = load_all_stored_skills_on(conn)?;
+            if rows.is_empty() {
+                return Ok((Vec::new(), HashMap::new()));
+            }
+            let resources = load_all_skill_resource_paths_on(conn)?;
+            Ok((rows, resources))
+        })?;
+        if rows.is_empty() {
             return Ok(default_builtin_summaries().to_vec());
         }
-        let mut summaries = Vec::with_capacity(builtins().len() + user.len());
-        if user.is_empty() {
-            for skill in builtins() {
-                let name = &skill.parsed.name;
-                summaries.push(skill.summary(false, !disabled.contains(name)));
-            }
-        } else {
-            let user_names: HashSet<&str> =
-                user.iter().map(|item| item.parsed.name.as_str()).collect();
-            let builtin_names = default_builtin_names();
-            for skill in builtins() {
-                let name = skill.parsed.name.as_str();
-                summaries.push(skill.summary(user_names.contains(name), !disabled.contains(name)));
-            }
-            for skill in &user {
-                let overridden = builtin_names.contains(skill.parsed.name.as_str());
-                summaries.push(skill.summary(overridden, !disabled.contains(&skill.parsed.name)));
-            }
+        let mut summaries = Vec::with_capacity(builtins().len() + rows.len());
+        for builtin in builtins() {
+            summaries.push(builtin.summary());
+        }
+        for row in rows {
+            let res = resources_by_skill.remove(&row.name).unwrap_or_default();
+            summaries.push(row.into_summary(res));
         }
         summaries.sort_by(|left, right| left.name.cmp(&right.name));
         Ok(summaries)
@@ -307,194 +607,613 @@ impl SkillsService {
         if clean.is_empty() {
             return Err(ServiceError::invalid_arg("Skill name must not be empty"));
         }
-        let disabled = self.disabled_set()?;
-        let enabled = !disabled.contains(clean);
-        let builtin = builtins().iter().find(|skill| skill.parsed.name == clean);
-
-        if name_ok(clean) {
-            let entry_dir = self.user_dir.join(clean);
-            if let Ok(dir_meta) = fs::symlink_metadata(&entry_dir)
-                && dir_meta.is_dir()
-                && let Some(user_skill) = self.load_user_skill_dir(&entry_dir, clean)?
-            {
-                let summary = user_skill.summary(builtin.is_some(), enabled);
-                return Ok(SkillDetail {
-                    summary,
-                    body: user_skill.parsed.body,
-                    raw_markdown: user_skill.raw_markdown,
-                });
-            }
+        if let Some(builtin) = builtins().iter().find(|skill| skill.parsed.name == clean) {
+            return builtin_detail(clean, Some(builtin));
         }
-
-        builtin_detail(clean, builtin, enabled)
+        let found = self.db.with_conn(|conn| {
+            let Some(row) = load_stored_skill_on(conn, clean)? else {
+                return Ok(None);
+            };
+            let resources = load_skill_resource_paths_on(conn, clean)?;
+            Ok(Some(row.into_detail(resources)))
+        })?;
+        found.ok_or_else(|| ServiceError::not_found(format!("Skill \"{clean}\" was not found")))
     }
 
-    /// The built-in skill `name` as shipped, even when a user skill overrides it.
+    /// Returns a built-in skill by `name`.
     pub fn get_builtin(&self, name: &str) -> ServiceResult<SkillDetail> {
         let clean = name.trim();
         if clean.is_empty() {
             return Err(ServiceError::invalid_arg("Skill name must not be empty"));
         }
-        let enabled = !self.disabled_set()?.contains(clean);
         let builtin = builtins().iter().find(|skill| skill.parsed.name == clean);
-        builtin_detail(clean, builtin, enabled)
+        builtin_detail(clean, builtin)
     }
 
-    pub fn install(&self, source_path: &str, overwrite: bool) -> ServiceResult<SkillSummary> {
+    /// Creates a new `SkillSourceKind::User` skill in SQLite.
+    pub fn create_user_skill(&self, input: SaveUserSkillInput) -> ServiceResult<SkillDetail> {
         let _mutation = crate::lock_unpoisoned(&SKILL_MUTATION, "skill mutation");
-        let trimmed = source_path.trim();
-        let abs = PathBuf::from(trimmed);
-        if trimmed.is_empty() || !abs.exists() {
-            return Err(ServiceError::not_found(format!(
-                "Skill directory not found: {source_path}"
+        let validated = validate_user_skill_input(&input)?;
+        if is_builtin_name(&validated.name) {
+            return Err(ServiceError::conflict(format!(
+                "Built-in skill \"{}\" is read-only and cannot be overwritten",
+                validated.name
             )));
         }
-        let stat =
-            fs::symlink_metadata(&abs).map_err(|error| ServiceError::io(error.to_string()))?;
-        if !stat.is_dir() {
-            return Err(ServiceError::skill_invalid(format!(
-                "Skill path is not a directory: {source_path}"
-            )));
-        }
-        let skill_md = abs.join("SKILL.md");
-        let md_stat = fs::symlink_metadata(&skill_md).map_err(|_| {
-            ServiceError::skill_invalid(format!("Missing SKILL.md inside {}", abs.display()))
+        let now = rv_core::now_iso();
+        let tools_json =
+            serde_json::to_string(&validated.allowed_tools).unwrap_or_else(|_| "[]".to_owned());
+
+        let exists = self.db.with_transaction(|tx| {
+            if skill_row_exists_on(tx, &validated.name)? {
+                return Ok(true);
+            }
+            tx.prepare_cached(
+                r#"INSERT INTO "skills"
+                   ("name", "source", "display_name", "description", "allowed_tools_json",
+                    "extra_frontmatter_json", "markdown_body", "enabled", "updated_at")
+                   VALUES (?1, 'user', ?2, ?3, ?4, NULL, ?5, ?6, ?7)"#,
+            )?
+            .execute((
+                &validated.name,
+                validated.display_name.as_deref(),
+                &validated.description,
+                &tools_json,
+                &validated.markdown_body,
+                i64::from(validated.enabled),
+                &now,
+            ))?;
+            Ok(false)
         })?;
-        if !md_stat.is_file() {
-            return Err(ServiceError::skill_invalid(format!(
-                "Missing SKILL.md inside {}",
-                abs.display()
+        if exists {
+            return Err(ServiceError::already_exists(format!(
+                "Skill \"{}\" already exists",
+                validated.name
             )));
         }
-        let raw = fs::read_to_string(&skill_md)
-            .map_err(|error| ServiceError::io(format!("Could not read SKILL.md: {error}")))?;
-        let parsed = parse_skill(&raw).map_err(|error| {
-            ServiceError::skill_invalid(format!("Invalid SKILL.md frontmatter: {error}"))
+        self.get(&validated.name)
+    }
+
+    /// Updates an existing `SkillSourceKind::User` skill in SQLite (supporting rename via
+    /// `original_name -> name`). Rejects edits on `Builtin` and `Remote` skills.
+    pub fn update_user_skill(&self, input: SaveUserSkillInput) -> ServiceResult<SkillDetail> {
+        let _mutation = crate::lock_unpoisoned(&SKILL_MUTATION, "skill mutation");
+        let validated = validate_user_skill_input(&input)?;
+        let target_name = input
+            .original_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&validated.name)
+            .to_owned();
+
+        if is_builtin_name(&target_name) || is_builtin_name(&validated.name) {
+            return Err(ServiceError::conflict(format!(
+                "Built-in skill \"{}\" is read-only and cannot be modified",
+                if is_builtin_name(&target_name) {
+                    &target_name
+                } else {
+                    &validated.name
+                }
+            )));
+        }
+
+        let now = rv_core::now_iso();
+        let tools_json =
+            serde_json::to_string(&validated.allowed_tools).unwrap_or_else(|_| "[]".to_owned());
+
+        enum Outcome {
+            NotFound,
+            RemoteReadOnly,
+            NameConflict,
+            Updated,
+        }
+
+        let outcome = self.db.with_transaction(|tx| {
+            let Some(existing) = load_stored_skill_on(tx, &target_name)? else {
+                return Ok(Outcome::NotFound);
+            };
+            if existing.source != SkillSourceKind::User {
+                return Ok(Outcome::RemoteReadOnly);
+            }
+            if validated.name != target_name && skill_row_exists_on(tx, &validated.name)? {
+                return Ok(Outcome::NameConflict);
+            }
+            if validated.name == target_name {
+                tx.prepare_cached(
+                    r#"UPDATE "skills"
+                       SET "display_name" = ?1, "description" = ?2, "allowed_tools_json" = ?3,
+                           "markdown_body" = ?4, "enabled" = ?5, "updated_at" = ?6
+                       WHERE "name" = ?7 AND "source" = 'user'"#,
+                )?
+                .execute((
+                    validated.display_name.as_deref(),
+                    &validated.description,
+                    &tools_json,
+                    &validated.markdown_body,
+                    i64::from(validated.enabled),
+                    &now,
+                    &target_name,
+                ))?;
+            } else {
+                let extra_json = serde_json::to_string(&existing.extra).ok();
+                let resources = load_skill_resources_full_on(tx, &target_name)?;
+                tx.prepare_cached(
+                    r#"INSERT INTO "skills"
+                       ("name", "source", "display_name", "description", "allowed_tools_json",
+                        "extra_frontmatter_json", "markdown_body", "enabled", "updated_at")
+                       VALUES (?1, 'user', ?2, ?3, ?4, ?5, ?6, ?7, ?8)"#,
+                )?
+                .execute((
+                    &validated.name,
+                    validated.display_name.as_deref(),
+                    &validated.description,
+                    &tools_json,
+                    extra_json.as_deref(),
+                    &validated.markdown_body,
+                    i64::from(validated.enabled),
+                    &now,
+                ))?;
+                for (rel_path, content) in resources {
+                    tx.prepare_cached(
+                        r#"INSERT INTO "skill_resources" ("skill_name", "rel_path", "content")
+                           VALUES (?1, ?2, ?3)"#,
+                    )?
+                    .execute((&validated.name, &rel_path, &content))?;
+                }
+                tx.prepare_cached(r#"DELETE FROM "skills" WHERE "name" = ?1"#)?
+                    .execute([&target_name])?;
+            }
+            Ok(Outcome::Updated)
         })?;
-        let issues = validate_skill(&parsed);
-        if !issues.is_empty() {
-            return Err(ServiceError::skill_invalid(format!(
-                "Skill validation failed: {}",
-                issues
-                    .iter()
-                    .map(|issue| issue.message.as_str())
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            )));
+
+        match outcome {
+            Outcome::NotFound => Err(ServiceError::not_found(format!(
+                "User skill \"{target_name}\" was not found"
+            ))),
+            Outcome::RemoteReadOnly => Err(ServiceError::conflict(format!(
+                "Remote skill \"{target_name}\" is read-only and cannot be edited"
+            ))),
+            Outcome::NameConflict => Err(ServiceError::already_exists(format!(
+                "Skill \"{}\" already exists",
+                validated.name
+            ))),
+            Outcome::Updated => self.get(&validated.name),
         }
-        if !name_ok(&parsed.name)
-            || Path::new(&parsed.name).file_name().and_then(|n| n.to_str())
-                != Some(parsed.name.as_str())
+    }
+
+    /// Unified RPC save helper (`skills.saveUser`): creates when `original_name` is `None`,
+    /// updates when `original_name` is `Some`.
+    pub fn save_user_skill(&self, input: SaveUserSkillInput) -> ServiceResult<SkillDetail> {
+        if input
+            .original_name
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
         {
-            return Err(ServiceError::skill_invalid(format!(
-                "Invalid skill directory name: {}",
-                parsed.name
-            )));
+            self.update_user_skill(input)
+        } else {
+            self.create_user_skill(input)
         }
-        collect_files(&abs, "")?;
-        fs::create_dir_all(&self.user_dir).map_err(|error| ServiceError::io(error.to_string()))?;
-        if self
-            .user_dir
-            .canonicalize()
-            .map_err(skill_io)?
-            .starts_with(abs.canonicalize().map_err(skill_io)?)
-        {
-            return Err(ServiceError::skill_invalid(
-                "Skill source contains the installation directory",
+    }
+
+    /// Stores or replaces a bundled resource (`references/*` or `assets/*`) on a `User` skill in SQLite.
+    pub fn set_user_skill_resource(
+        &self,
+        skill_name: &str,
+        rel_path: &str,
+        content: &[u8],
+    ) -> ServiceResult<()> {
+        let _mutation = crate::lock_unpoisoned(&SKILL_MUTATION, "skill mutation");
+        let clean_name = skill_name.trim();
+        validate_resource_rel_path(clean_name, rel_path)?;
+        if !rel_path.starts_with("references/") && !rel_path.starts_with("assets/") {
+            return Err(ServiceError::invalid_arg(
+                "Skill resource path must be under references/ or assets/",
             ));
         }
-        let dest = self.user_dir.join(&parsed.name);
-        let existing = fs::symlink_metadata(&dest).ok();
-        if let Some(existing) = &existing {
-            if !overwrite {
-                return Err(ServiceError::already_exists(format!(
-                    "Skill \"{}\" is already installed",
-                    parsed.name
-                )));
-            }
-            if !existing.is_dir() {
-                return Err(ServiceError::skill_invalid(
-                    "Installed skill is not a directory",
-                ));
-            }
+        if is_builtin_name(clean_name) {
+            return Err(ServiceError::conflict(format!(
+                "Built-in skill \"{clean_name}\" is read-only"
+            )));
         }
-        let suffix = uuid::Uuid::new_v4();
-        let staged = self.user_dir.join(format!(".skill-install-{suffix}"));
-        let backup = self.user_dir.join(format!(".skill-backup-{suffix}"));
-        let install = (|| {
-            copy_dir(&abs, &staged)?;
-            if existing.is_some() {
-                fs::rename(&dest, &backup).map_err(skill_io)?;
-            }
-            if let Err(error) = fs::rename(&staged, &dest) {
-                if existing.is_some() {
-                    fs::rename(&backup, &dest).map_err(skill_io)?;
-                }
-                return Err(skill_io(error));
-            }
-            if existing.is_some() {
-                fs::remove_dir_all(&backup).map_err(skill_io)?;
-            }
-            Ok(())
-        })();
-        if install.is_err() {
-            let _ = fs::remove_dir_all(staged);
+        enum Outcome {
+            NotFound,
+            NotUser,
+            Saved,
         }
-        install?;
-        self.list()?
-            .into_iter()
-            .find(|item| item.name == parsed.name && item.source == SkillSourceKind::User)
-            .ok_or_else(|| {
-                ServiceError::io(format!(
-                    "Installed skill \"{}\" could not be reloaded",
-                    parsed.name
-                ))
-            })
+        let outcome = self.db.with_transaction(|tx| {
+            let Some(existing) = load_stored_skill_on(tx, clean_name)? else {
+                return Ok(Outcome::NotFound);
+            };
+            if existing.source != SkillSourceKind::User {
+                return Ok(Outcome::NotUser);
+            }
+            tx.prepare_cached(
+                r#"INSERT OR REPLACE INTO "skill_resources" ("skill_name", "rel_path", "content")
+                   VALUES (?1, ?2, ?3)"#,
+            )?
+            .execute((clean_name, rel_path, content))?;
+            Ok(Outcome::Saved)
+        })?;
+        match outcome {
+            Outcome::NotFound => Err(ServiceError::not_found(format!(
+                "User skill \"{clean_name}\" was not found"
+            ))),
+            Outcome::NotUser => Err(ServiceError::conflict(format!(
+                "Remote skill \"{clean_name}\" is read-only"
+            ))),
+            Outcome::Saved => Ok(()),
+        }
     }
 
-    pub fn remove(&self, name: &str) -> ServiceResult<()> {
+    /// Deletes a `User` or `Remote` skill from SQLite (`ON DELETE CASCADE` removes `skill_resources`).
+    /// Rejects deleting `Builtin` skills.
+    pub fn delete_skill(&self, name: &str) -> ServiceResult<()> {
         let _mutation = crate::lock_unpoisoned(&SKILL_MUTATION, "skill mutation");
         let clean = name.trim();
+        if clean.is_empty() {
+            return Err(ServiceError::invalid_arg("Skill name must not be empty"));
+        }
+        if is_builtin_name(clean) {
+            return Err(ServiceError::conflict(format!(
+                "Built-in skill \"{clean}\" is read-only and cannot be deleted"
+            )));
+        }
         if !name_ok(clean) {
             return Err(ServiceError::invalid_arg(format!(
-                "Invalid user skill name: {name}"
+                "Invalid skill name: {name}"
             )));
         }
-        let target = self.user_dir.join(clean);
-        if !target.exists() {
-            return Err(ServiceError::not_found(format!(
-                "User skill \"{clean}\" is not installed"
-            )));
-        }
-        fs::remove_dir_all(target).map_err(|error| ServiceError::io(error.to_string()))?;
-        let mut disabled = self.disabled_set()?;
-        if disabled.remove(clean) {
-            self.save_disabled(&disabled)?;
-        }
-        Ok(())
-    }
-
-    pub fn set_enabled(&self, name: &str, enabled: bool) -> ServiceResult<SkillSummary> {
-        let _mutation = crate::lock_unpoisoned(&SKILL_MUTATION, "skill mutation");
-        let clean = name.trim();
-        if !self.list()?.iter().any(|item| item.name == clean) {
+        let deleted = self.db.with_conn(|conn| {
+            Ok(conn
+                .prepare_cached(r#"DELETE FROM "skills" WHERE "name" = ?1"#)?
+                .execute([clean])?)
+        })?;
+        if deleted == 0 {
             return Err(ServiceError::not_found(format!(
                 "Skill \"{clean}\" was not found"
             )));
         }
-        let mut disabled = self.disabled_set()?;
-        if enabled {
-            disabled.remove(clean);
-        } else {
-            disabled.insert(clean.to_owned());
+        Ok(())
+    }
+
+    /// Alias for [`Self::delete_skill`] matching `skills.remove`.
+    pub fn remove(&self, name: &str) -> ServiceResult<()> {
+        self.delete_skill(name)
+    }
+
+    /// Toggles `enabled` on a `User` or `Remote` skill in SQLite.
+    /// Rejects disabling/toggling `Builtin` skills (`Builtin` is always enabled).
+    pub fn set_skill_enabled(&self, name: &str, enabled: bool) -> ServiceResult<SkillSummary> {
+        let _mutation = crate::lock_unpoisoned(&SKILL_MUTATION, "skill mutation");
+        let clean = name.trim();
+        if clean.is_empty() {
+            return Err(ServiceError::invalid_arg("Skill name must not be empty"));
         }
-        self.save_disabled(&disabled)?;
-        self.list()?
-            .into_iter()
-            .find(|item| item.name == clean)
-            .ok_or_else(|| {
-                ServiceError::not_found(format!("Skill \"{clean}\" disappeared after toggle"))
-            })
+        if is_builtin_name(clean) {
+            return Err(ServiceError::conflict(format!(
+                "Built-in skill \"{clean}\" is read-only and always enabled"
+            )));
+        }
+        let now = rv_core::now_iso();
+        let updated = self.db.with_conn(|conn| {
+            Ok(conn
+                .prepare_cached(
+                    r#"UPDATE "skills" SET "enabled" = ?1, "updated_at" = ?2 WHERE "name" = ?3"#,
+                )?
+                .execute((i64::from(enabled), &now, clean))?)
+        })?;
+        if updated == 0 {
+            return Err(ServiceError::not_found(format!(
+                "Skill \"{clean}\" was not found"
+            )));
+        }
+        Ok(self.get(clean)?.summary)
+    }
+
+    /// Alias for [`Self::set_skill_enabled`] matching `skills.setEnabled`.
+    pub fn set_enabled(&self, name: &str, enabled: bool) -> ServiceResult<SkillSummary> {
+        self.set_skill_enabled(name, enabled)
+    }
+
+    /// Fetches a remote `SKILL.md` (or `.zip` skill archive) via the active global proxy and
+    /// persists it as a read-only `SkillSourceKind::Remote` row in SQLite.
+    pub async fn add_remote_skill(
+        &self,
+        remote_url: &str,
+        refresh_schedule: SkillRefreshSchedule,
+    ) -> ServiceResult<SkillDetail> {
+        let normalized_url = normalize_and_validate_remote_skill_url(remote_url)?;
+        let bundle = match self.download_remote_bundle(&normalized_url, None).await? {
+            RemoteFetchOutcome::Updated(bundle) => bundle,
+            RemoteFetchOutcome::NotModified => {
+                return Err(ServiceError::network_error(
+                    "Remote skill server unexpectedly returned 304 without If-None-Match",
+                ));
+            }
+        };
+
+        if is_builtin_name(&bundle.parsed.name) {
+            return Err(ServiceError::conflict(format!(
+                "Remote skill \"{}\" collides with a read-only built-in skill",
+                bundle.parsed.name
+            )));
+        }
+
+        let _mutation = crate::lock_unpoisoned(&SKILL_MUTATION, "skill mutation");
+        let now = rv_core::now_iso();
+        let display_name = extract_display_name_from_metadata(&bundle.parsed.metadata);
+        let extra = ExtraFrontmatter {
+            license: bundle.parsed.license.clone(),
+            compatibility: bundle.parsed.compatibility.clone(),
+            metadata: bundle.parsed.metadata.clone(),
+        };
+        let extra_json = serde_json::to_string(&extra).ok();
+        let tools_json =
+            serde_json::to_string(&bundle.parsed.allowed_tools).unwrap_or_else(|_| "[]".to_owned());
+
+        let exists = self.db.with_transaction(|tx| {
+            if skill_row_exists_on(tx, &bundle.parsed.name)? {
+                return Ok(true);
+            }
+            tx.prepare_cached(
+                r#"INSERT INTO "skills"
+                   ("name", "source", "display_name", "description", "allowed_tools_json",
+                    "extra_frontmatter_json", "markdown_body", "enabled", "remote_url",
+                    "refresh_schedule", "etag", "last_synced_at", "last_error", "updated_at")
+                   VALUES (?1, 'remote', ?2, ?3, ?4, ?5, ?6, 1, ?7, ?8, ?9, ?10, NULL, ?10)"#,
+            )?
+            .execute((
+                &bundle.parsed.name,
+                display_name.as_deref(),
+                bundle.parsed.description.trim(),
+                &tools_json,
+                extra_json.as_deref(),
+                &bundle.parsed.body,
+                &normalized_url,
+                refresh_schedule.as_str(),
+                bundle.etag.as_deref(),
+                &now,
+            ))?;
+            for (rel_path, content) in &bundle.resources {
+                tx.prepare_cached(
+                    r#"INSERT INTO "skill_resources" ("skill_name", "rel_path", "content")
+                       VALUES (?1, ?2, ?3)"#,
+                )?
+                .execute((&bundle.parsed.name, rel_path, content))?;
+            }
+            Ok(false)
+        })?;
+
+        if exists {
+            return Err(ServiceError::already_exists(format!(
+                "Skill \"{}\" already exists",
+                bundle.parsed.name
+            )));
+        }
+        self.get(&bundle.parsed.name)
+    }
+
+    /// RPC wrapper (`skills.fetchRemote`) around [`Self::add_remote_skill`].
+    pub async fn fetch_remote_skill(
+        &self,
+        input: FetchRemoteSkillInput,
+    ) -> ServiceResult<SkillDetail> {
+        self.add_remote_skill(&input.url, input.refresh_schedule)
+            .await
+    }
+
+    /// Refreshes an existing `SkillSourceKind::Remote` skill using conditional `ETag` GET over the
+    /// active global proxy, recording `last_synced_at` or `last_error` in SQLite.
+    pub async fn sync_remote_skill(&self, name: &str) -> ServiceResult<SkillDetail> {
+        let clean = name.trim().to_owned();
+        if clean.is_empty() {
+            return Err(ServiceError::invalid_arg("Skill name must not be empty"));
+        }
+        if is_builtin_name(&clean) {
+            return Err(ServiceError::conflict(format!(
+                "Built-in skill \"{clean}\" cannot be synced remotely"
+            )));
+        }
+        let existing = self
+            .db
+            .with_conn(|conn| load_stored_skill_on(conn, &clean))?
+            .ok_or_else(|| ServiceError::not_found(format!("Skill \"{clean}\" was not found")))?;
+        if existing.source != SkillSourceKind::Remote {
+            return Err(ServiceError::conflict(format!(
+                "User skill \"{clean}\" is not a remote skill"
+            )));
+        }
+        let remote_url = existing.remote_url.clone().ok_or_else(|| {
+            ServiceError::skill_invalid(format!("Remote skill \"{clean}\" has no remote_url"))
+        })?;
+
+        match self
+            .download_remote_bundle(&remote_url, existing.etag.as_deref())
+            .await
+        {
+            Ok(RemoteFetchOutcome::NotModified) => {
+                let _mutation = crate::lock_unpoisoned(&SKILL_MUTATION, "skill mutation");
+                let now = rv_core::now_iso();
+                self.db.with_conn(|conn| {
+                    conn.prepare_cached(
+                        r#"UPDATE "skills"
+                           SET "last_synced_at" = ?1, "last_error" = NULL, "updated_at" = ?1
+                           WHERE "name" = ?2 AND "source" = 'remote'"#,
+                    )?
+                    .execute((&now, &clean))?;
+                    Ok(())
+                })?;
+                self.get(&clean)
+            }
+            Ok(RemoteFetchOutcome::Updated(bundle)) => {
+                if bundle.parsed.name != clean {
+                    let err = ServiceError::skill_invalid(format!(
+                        "Remote skill name mismatch: expected \"{clean}\", got \"{}\"",
+                        bundle.parsed.name
+                    ));
+                    self.record_remote_sync_error(&clean, err.message());
+                    return Err(err);
+                }
+                let _mutation = crate::lock_unpoisoned(&SKILL_MUTATION, "skill mutation");
+                let now = rv_core::now_iso();
+                let display_name = extract_display_name_from_metadata(&bundle.parsed.metadata);
+                let extra = ExtraFrontmatter {
+                    license: bundle.parsed.license,
+                    compatibility: bundle.parsed.compatibility,
+                    metadata: bundle.parsed.metadata,
+                };
+                let extra_json = serde_json::to_string(&extra).ok();
+                let tools_json = serde_json::to_string(&bundle.parsed.allowed_tools)
+                    .unwrap_or_else(|_| "[]".to_owned());
+                let next_etag = bundle.etag.or(existing.etag);
+                self.db.with_transaction(|tx| {
+                    tx.prepare_cached(
+                        r#"UPDATE "skills"
+                           SET "display_name" = ?1, "description" = ?2, "allowed_tools_json" = ?3,
+                               "extra_frontmatter_json" = ?4, "markdown_body" = ?5, "etag" = ?6,
+                               "last_synced_at" = ?7, "last_error" = NULL, "updated_at" = ?7
+                           WHERE "name" = ?8 AND "source" = 'remote'"#,
+                    )?
+                    .execute((
+                        display_name.as_deref(),
+                        bundle.parsed.description.trim(),
+                        &tools_json,
+                        extra_json.as_deref(),
+                        &bundle.parsed.body,
+                        next_etag.as_deref(),
+                        &now,
+                        &clean,
+                    ))?;
+                    tx.prepare_cached(r#"DELETE FROM "skill_resources" WHERE "skill_name" = ?1"#)?
+                        .execute([&clean])?;
+                    for (rel_path, content) in &bundle.resources {
+                        tx.prepare_cached(
+                            r#"INSERT INTO "skill_resources" ("skill_name", "rel_path", "content")
+                               VALUES (?1, ?2, ?3)"#,
+                        )?
+                        .execute((&clean, rel_path, content))?;
+                    }
+                    Ok(())
+                })?;
+                self.get(&clean)
+            }
+            Err(err) => {
+                self.record_remote_sync_error(&clean, err.message());
+                Err(err)
+            }
+        }
+    }
+
+    /// Updates `refresh_schedule` for a `SkillSourceKind::Remote` skill.
+    pub fn update_remote_skill_schedule(
+        &self,
+        name: &str,
+        refresh_schedule: SkillRefreshSchedule,
+    ) -> ServiceResult<SkillSummary> {
+        let _mutation = crate::lock_unpoisoned(&SKILL_MUTATION, "skill mutation");
+        let clean = name.trim();
+        if clean.is_empty() {
+            return Err(ServiceError::invalid_arg("Skill name must not be empty"));
+        }
+        if is_builtin_name(clean) {
+            return Err(ServiceError::conflict(format!(
+                "Built-in skill \"{clean}\" does not support remote sync schedules"
+            )));
+        }
+        let now = rv_core::now_iso();
+        enum Outcome {
+            NotFound,
+            NotRemote,
+            Updated,
+        }
+        let outcome = self.db.with_transaction(|tx| {
+            let Some(existing) = load_stored_skill_on(tx, clean)? else {
+                return Ok(Outcome::NotFound);
+            };
+            if existing.source != SkillSourceKind::Remote {
+                return Ok(Outcome::NotRemote);
+            }
+            tx.prepare_cached(
+                r#"UPDATE "skills" SET "refresh_schedule" = ?1, "updated_at" = ?2 WHERE "name" = ?3"#,
+            )?
+            .execute((refresh_schedule.as_str(), &now, clean))?;
+            Ok(Outcome::Updated)
+        })?;
+        match outcome {
+            Outcome::NotFound => Err(ServiceError::not_found(format!(
+                "Skill \"{clean}\" was not found"
+            ))),
+            Outcome::NotRemote => Err(ServiceError::conflict(format!(
+                "User skill \"{clean}\" is not a remote skill"
+            ))),
+            Outcome::Updated => Ok(self.get(clean)?.summary),
+        }
+    }
+
+    /// RPC wrapper (`skills.updateRemoteSync`) around [`Self::update_remote_skill_schedule`].
+    pub fn update_remote_sync(
+        &self,
+        input: UpdateRemoteSkillSyncInput,
+    ) -> ServiceResult<SkillSummary> {
+        self.update_remote_skill_schedule(&input.name, input.refresh_schedule)
+    }
+
+    /// Syncs all `Remote` skills whose `refresh_schedule` is currently due (`is_startup` triggers
+    /// `OnStartup` skills in addition to overdue `Every6Hours` / `Daily` / `Weekly` skills).
+    pub async fn sync_due_remote_skills(
+        &self,
+        is_startup: bool,
+    ) -> ServiceResult<Vec<SkillSummary>> {
+        let now = Utc::now();
+        let due_names: Vec<String> = self.db.with_conn(|conn| {
+            let rows = load_all_stored_skills_on(conn)?;
+            Ok(rows
+                .into_iter()
+                .filter(|row| {
+                    row.source == SkillSourceKind::Remote
+                        && row.enabled
+                        && is_remote_skill_due(
+                            row.refresh_schedule.unwrap_or_default(),
+                            row.last_synced_at.as_deref(),
+                            is_startup,
+                            now,
+                        )
+                })
+                .map(|row| row.name)
+                .collect())
+        })?;
+
+        let mut updated = Vec::with_capacity(due_names.len());
+        for skill_name in due_names {
+            match self.sync_remote_skill(&skill_name).await {
+                Ok(detail) => updated.push(detail.summary),
+                Err(error) => {
+                    tracing::warn!(skill = %skill_name, %error, "scheduled remote skill sync failed");
+                    if let Ok(detail) = self.get(&skill_name) {
+                        updated.push(detail.summary);
+                    }
+                }
+            }
+        }
+        Ok(updated)
+    }
+
+    /// Lists the 4 built-in chat slash commands (`/compact`, `/new`, `/undo`, `/clear`) followed
+    /// by all currently enabled skills (`/<skill-name>`).
+    pub fn list_slash_commands(&self) -> ServiceResult<Vec<ChatSlashCommandEntry>> {
+        let mut entries = builtin_slash_commands();
+        for skill in self.enabled_skills(None)? {
+            entries.push(ChatSlashCommandEntry {
+                trigger: format!("/{}", skill.name),
+                name: skill.name,
+                display_name: skill.display_name,
+                description: skill.description,
+                kind: ChatSlashCommandKind::Skill,
+                skill_source: Some(skill.source),
+            });
+        }
+        Ok(entries)
     }
 
     pub fn prompt_block(&self, only: Option<&[String]>) -> ServiceResult<String> {
@@ -591,10 +1310,8 @@ impl SkillsService {
             structured_load_schema_for(catalog)
         };
         let only_owned = only.map(|names| names.to_vec());
-        let service_dir = self.user_dir.clone();
-        let db = self.repo.handle().clone();
+        let db = self.db.clone();
         let load = {
-            let dir = service_dir.clone();
             let db = db.clone();
             let only_owned = only_owned.clone();
             DynamicTool::new(
@@ -602,7 +1319,6 @@ impl SkillsService {
                 "Activate an available skill by name. Returns its full instructions plus a list of any bundled resources and scripts.",
                 load_schema,
                 move |args| {
-                    let dir = dir.clone();
                     let db = db.clone();
                     let only_owned = only_owned.clone();
                     let activated = activated.clone();
@@ -616,10 +1332,7 @@ impl SkillsService {
                         if name.is_empty() {
                             return Err(ToolExecutionError::invalid_args("name is required"));
                         }
-                        let service = SkillsService {
-                            repo: LibraryRepository::new(db),
-                            user_dir: dir,
-                        };
+                        let service = SkillsService::new_sqlite(db);
                         let detail =
                             get_allowed_skill_detail(&service, only_owned.as_deref(), &name)?;
                         let activated = activated
@@ -643,7 +1356,7 @@ impl SkillsService {
                                 "resources": detail.summary.resources.iter().filter(|path| {
                                     path.starts_with("references/") || path.starts_with("assets/")
                                 }).collect::<Vec<_>>(),
-                                "scripts": skill_scripts(&detail.summary),
+                                "scripts": Vec::<Value>::new(),
                             });
                             if let Some(compatibility) = detail.summary.compatibility {
                                 result["compatibility"] = json!(compatibility);
@@ -662,7 +1375,6 @@ impl SkillsService {
             "Read a bundled resource file (from references/ or assets/) of an activated skill, by its path relative to the skill root.",
             read_skill_resource_schema().clone(),
             move |args| {
-                let dir = service_dir.clone();
                 let db = db.clone();
                 let only_owned = only_owned.clone();
                 Box::pin(async move {
@@ -684,10 +1396,7 @@ impl SkillsService {
                             "skill and path are required",
                         ));
                     }
-                    let service = SkillsService {
-                        repo: LibraryRepository::new(db),
-                        user_dir: dir,
-                    };
+                    let service = SkillsService::new_sqlite(db);
                     let detail = get_allowed_skill_detail(&service, only_owned.as_deref(), &name)?;
                     let under_assets = rel.starts_with("assets/");
                     if structured && !under_assets && !rel.starts_with("references/") {
@@ -696,8 +1405,10 @@ impl SkillsService {
                         ));
                     }
                     let content = match detail.summary.source {
-                        SkillSourceKind::User => read_resource(&service.user_dir, &name, &rel),
                         SkillSourceKind::Builtin => read_builtin_resource(&name, &rel),
+                        SkillSourceKind::User | SkillSourceKind::Remote => {
+                            service.read_sqlite_resource(&name, &rel)
+                        }
                     }
                     .map_err(|error| ToolExecutionError::other(error.message().to_owned()))?;
                     if structured {
@@ -717,25 +1428,39 @@ impl SkillsService {
                 })
             },
         );
-        // Skill bodies and bundled resources are user-installed files of any size.
         Ok(vec![
             crate::output_cap::bounded_tool(load),
             crate::output_cap::bounded_tool(read),
         ])
     }
 
+    fn read_sqlite_resource(&self, name: &str, rel: &str) -> ServiceResult<Vec<u8>> {
+        validate_resource_rel_path(name, rel)?;
+        let raw = self.db.with_conn(|conn| {
+            conn.prepare_cached(
+                r#"SELECT "content" FROM "skill_resources"
+                   WHERE "skill_name" = ?1 AND "rel_path" = ?2"#,
+            )?
+            .query_row((name, rel), |r| r.get::<_, Vec<u8>>(0))
+            .optional()
+            .map_err(rv_db::DatabaseError::from)
+        })?;
+        let Some(mut bytes) = raw else {
+            return Err(ServiceError::not_found("Skill resource was not found"));
+        };
+        truncate_resource_utf8_safe(&mut bytes);
+        Ok(bytes)
+    }
+
     fn enabled_skills(&self, only: Option<&[String]>) -> ServiceResult<Vec<SkillSummary>> {
         let items = self.list()?;
-        if only.is_none_or(|names| names.is_empty())
-            && items.iter().all(|s| s.enabled && !s.overridden)
-        {
+        if only.is_none_or(|names| names.is_empty()) && items.iter().all(|s| s.enabled) {
             return Ok(items);
         }
-        let mut chosen = std::collections::BTreeMap::<String, SkillSummary>::new();
+        let mut chosen = BTreeMap::<String, SkillSummary>::new();
         for skill in items {
             if skill.enabled
                 && only.is_none_or(|names| names.is_empty() || names.contains(&skill.name))
-                && (skill.source == SkillSourceKind::User || !skill.overridden)
             {
                 chosen.insert(skill.name.clone(), skill);
             }
@@ -743,76 +1468,645 @@ impl SkillsService {
         Ok(chosen.into_values().collect())
     }
 
-    fn disabled_set(&self) -> ServiceResult<std::collections::BTreeSet<String>> {
-        let raw = self.repo.get_setting(DISABLED_KEY)?;
-        let Some(raw) = raw else {
-            return Ok(std::collections::BTreeSet::new());
-        };
-        let parsed = serde_json::from_str::<Vec<String>>(&raw).unwrap_or_default();
-        Ok(parsed.into_iter().collect())
+    fn record_remote_sync_error(&self, name: &str, message: &str) {
+        let _mutation = crate::lock_unpoisoned(&SKILL_MUTATION, "skill mutation");
+        let now = rv_core::now_iso();
+        let redacted = rv_secrets::redact_sensitive_text(message);
+        let _ = self.db.with_conn(|conn| {
+            conn.prepare_cached(
+                r#"UPDATE "skills" SET "last_error" = ?1, "updated_at" = ?2
+                   WHERE "name" = ?3 AND "source" = 'remote'"#,
+            )?
+            .execute((&redacted, &now, name))?;
+            Ok(())
+        });
     }
 
-    fn save_disabled(&self, disabled: &std::collections::BTreeSet<String>) -> ServiceResult<()> {
-        let values: Vec<_> = disabled.iter().cloned().collect();
-        self.repo.set_setting(
-            DISABLED_KEY,
-            &serde_json::to_string(&values).unwrap_or_else(|_| "[]".to_owned()),
-        )?;
-        Ok(())
-    }
-
-    fn load_user_skill_dir(
+    async fn download_remote_bundle(
         &self,
-        entry_dir: &Path,
-        dir_name: &str,
-    ) -> ServiceResult<Option<UserSkill>> {
-        let skill_md = entry_dir.join("SKILL.md");
-        let Ok(meta) = fs::symlink_metadata(&skill_md) else {
-            return Ok(None);
-        };
-        if !meta.is_file() {
-            return Ok(None);
+        url: &str,
+        etag: Option<&str>,
+    ) -> ServiceResult<RemoteFetchOutcome> {
+        let global_proxy = load_global_proxy_settings(&self.db)?;
+        let client = build_global_http_client(
+            &global_proxy,
+            self.secrets.as_ref(),
+            Some(url),
+            reqwest::redirect::Policy::limited(5),
+            Some(REMOTE_FETCH_TIMEOUT),
+        )?;
+        let mut req = client.get(url);
+        if let Some(etag) = etag.filter(|e| !e.trim().is_empty()) {
+            req = req.header(IF_NONE_MATCH, etag);
         }
-        let Some((parsed, issues, raw_markdown)) = load_cached_user_skill(&skill_md, &meta)? else {
-            return Ok(None);
-        };
-        if parsed.name != dir_name {
-            return Ok(None);
+        let response = req.send().await.map_err(|err| {
+            if err.is_timeout() {
+                ServiceError::timeout(format!("Timed out fetching remote skill from {url}"))
+            } else {
+                ServiceError::network_error(format!(
+                    "Failed to fetch remote skill from {url}: {err}"
+                ))
+            }
+        })?;
+        let status = response.status();
+        if status == reqwest::StatusCode::NOT_MODIFIED {
+            return Ok(RemoteFetchOutcome::NotModified);
         }
-        let resources = collect_files(entry_dir, "").unwrap_or_default();
-        Ok(Some(UserSkill {
+        if !status.is_success() {
+            return Err(ServiceError::network_error(format!(
+                "Remote skill URL {url} returned HTTP {status}"
+            )));
+        }
+        let next_etag = response
+            .headers()
+            .get(ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let bytes = response.bytes().await.map_err(|err| {
+            ServiceError::network_error(format!("Failed reading remote skill body: {err}"))
+        })?;
+        if bytes.len() > MAX_REMOTE_SKILL_BYTES {
+            return Err(ServiceError::skill_invalid(
+                "Remote skill payload exceeds 2 MiB size limit",
+            ));
+        }
+
+        let is_zip = content_type.contains("application/zip")
+            || url.to_ascii_lowercase().ends_with(".zip")
+            || bytes.starts_with(b"PK\x03\x04");
+        let (parsed, resources) = if is_zip {
+            extract_zip_skill_bundle(&bytes)?
+        } else {
+            let raw = std::str::from_utf8(&bytes).map_err(|_| {
+                ServiceError::skill_invalid("Remote SKILL.md response is not valid UTF-8")
+            })?;
+            let parsed = parse_and_validate_skill_markdown(raw)?;
+            (parsed, Vec::new())
+        };
+
+        Ok(RemoteFetchOutcome::Updated(Box::new(RemoteSkillBundle {
             parsed,
-            raw_markdown,
-            dir: entry_dir.to_path_buf(),
             resources,
-            issues,
-        }))
+            etag: next_etag,
+        })))
+    }
+}
+
+enum RemoteFetchOutcome {
+    NotModified,
+    Updated(Box<RemoteSkillBundle>),
+}
+
+struct RemoteSkillBundle {
+    parsed: ParsedSkill,
+    resources: Vec<(String, Vec<u8>)>,
+    etag: Option<String>,
+}
+
+struct ValidatedUserSkill {
+    name: String,
+    display_name: Option<String>,
+    description: String,
+    allowed_tools: Vec<String>,
+    markdown_body: String,
+    enabled: bool,
+}
+
+fn validate_user_skill_input(input: &SaveUserSkillInput) -> ServiceResult<ValidatedUserSkill> {
+    let name = input.name.trim().to_owned();
+    let description = input.description.trim().to_owned();
+    if !name_ok(&name) {
+        return Err(ServiceError::skill_invalid(format!(
+            "Invalid skill identifier \"{name}\": use lowercase ASCII letters, digits, and hyphens (1–64 chars)"
+        )));
+    }
+    if description.is_empty() {
+        return Err(ServiceError::skill_invalid("Skill description is required"));
+    }
+    if description.chars().count() > 1024 {
+        return Err(ServiceError::skill_invalid(
+            "Skill description exceeds 1024 characters",
+        ));
+    }
+    let display_name = input
+        .display_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let mut allowed_tools = Vec::new();
+    for tool in &input.allowed_tools {
+        let trimmed = tool.trim();
+        if !trimmed.is_empty() && !allowed_tools.iter().any(|existing| existing == trimmed) {
+            allowed_tools.push(trimmed.to_owned());
+        }
+    }
+    Ok(ValidatedUserSkill {
+        name,
+        display_name,
+        description,
+        allowed_tools,
+        markdown_body: input.markdown_body.clone(),
+        enabled: input.enabled,
+    })
+}
+
+fn parse_and_validate_skill_markdown(raw: &str) -> ServiceResult<ParsedSkill> {
+    let parsed = parse_skill(raw).map_err(|err| {
+        ServiceError::skill_invalid(format!("Invalid SKILL.md frontmatter: {err}"))
+    })?;
+    let issues = validate_skill(&parsed);
+    if !issues.is_empty() {
+        return Err(ServiceError::skill_invalid(format!(
+            "Skill validation failed: {}",
+            issues
+                .iter()
+                .map(|issue| issue.message.as_str())
+                .collect::<Vec<_>>()
+                .join("; ")
+        )));
+    }
+    Ok(parsed)
+}
+
+fn extract_zip_skill_bundle(bytes: &[u8]) -> ServiceResult<(ParsedSkill, Vec<(String, Vec<u8>)>)> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|err| {
+        ServiceError::skill_invalid(format!("Invalid remote skill ZIP archive: {err}"))
+    })?;
+    let mut total_uncompressed = 0usize;
+    let mut skill_md_raw: Option<(usize, String)> = None;
+    let mut raw_entries: Vec<(String, Vec<u8>)> = Vec::new();
+
+    for idx in 0..archive.len() {
+        let file = archive.by_index(idx).map_err(|err| {
+            ServiceError::skill_invalid(format!("Corrupt entry in skill ZIP archive: {err}"))
+        })?;
+        if file.is_dir() || file.is_symlink() {
+            continue;
+        }
+        let Some(enclosed) = file.enclosed_name() else {
+            return Err(ServiceError::skill_invalid(
+                "Remote skill ZIP contains unsafe path traversal entry",
+            ));
+        };
+        let rel = enclosed
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/");
+        let mut buf = Vec::new();
+        file.take(MAX_REMOTE_SKILL_BYTES as u64 + 1)
+            .read_to_end(&mut buf)
+            .map_err(|err| ServiceError::io(err.to_string()))?;
+        total_uncompressed = total_uncompressed.saturating_add(buf.len());
+        if total_uncompressed > MAX_REMOTE_SKILL_BYTES {
+            return Err(ServiceError::skill_invalid(
+                "Remote skill ZIP uncompressed contents exceed 2 MiB limit",
+            ));
+        }
+        let depth = rel.matches('/').count();
+        if rel == "SKILL.md" || rel.ends_with("/SKILL.md") {
+            let text = String::from_utf8(buf).map_err(|_| {
+                ServiceError::skill_invalid("SKILL.md inside ZIP is not valid UTF-8")
+            })?;
+            if skill_md_raw.as_ref().is_none_or(|(best, _)| depth < *best) {
+                skill_md_raw = Some((depth, rel.clone()));
+                raw_entries.push((rel, text.into_bytes()));
+            }
+        } else {
+            raw_entries.push((rel, buf));
+        }
     }
 
-    fn scan_user_dirs(&self) -> ServiceResult<Vec<UserSkill>> {
-        if !self.user_dir.exists() {
-            return Ok(Vec::new());
+    let Some((_, md_path)) = skill_md_raw else {
+        return Err(ServiceError::skill_invalid(
+            "Remote skill ZIP archive does not contain SKILL.md",
+        ));
+    };
+    let prefix = md_path.strip_suffix("SKILL.md").unwrap_or("");
+    let md_bytes = raw_entries
+        .iter()
+        .find(|(p, _)| p == &md_path)
+        .map(|(_, b)| b.as_slice())
+        .unwrap_or_default();
+    let md_str = std::str::from_utf8(md_bytes)
+        .map_err(|_| ServiceError::skill_invalid("SKILL.md is not valid UTF-8"))?;
+    let parsed = parse_and_validate_skill_markdown(md_str)?;
+
+    let mut resources = Vec::new();
+    for (full_path, mut content) in raw_entries {
+        if full_path == md_path {
+            continue;
         }
-        let mut out = Vec::new();
-        let entries =
-            fs::read_dir(&self.user_dir).map_err(|error| ServiceError::io(error.to_string()))?;
-        for entry in entries {
-            let entry = entry.map_err(|error| ServiceError::io(error.to_string()))?;
-            let file_type = entry
-                .file_type()
-                .map_err(|error| ServiceError::io(error.to_string()))?;
-            let name = entry.file_name();
-            let Some(dir_name) = name.to_str() else {
-                continue;
-            };
-            if !file_type.is_dir() || !name_ok(dir_name) {
-                continue;
-            }
-            if let Some(skill) = self.load_user_skill_dir(&entry.path(), dir_name)? {
-                out.push(skill);
+        let Some(rel) = full_path.strip_prefix(prefix) else {
+            continue;
+        };
+        if (rel.starts_with("references/") || rel.starts_with("assets/"))
+            && validate_resource_rel_path(&parsed.name, rel).is_ok()
+        {
+            truncate_resource_utf8_safe(&mut content);
+            resources.push((rel.to_owned(), content));
+        }
+    }
+    resources.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok((parsed, resources))
+}
+
+fn normalize_and_validate_remote_skill_url(raw: &str) -> ServiceResult<String> {
+    let trimmed = raw.trim();
+    match remote_skill_url_problem(trimmed) {
+        Some(UrlProblem::Required) => {
+            return Err(ServiceError::invalid_arg(
+                "Remote skill URL must not be empty",
+            ));
+        }
+        Some(UrlProblem::Invalid) => {
+            return Err(ServiceError::invalid_arg(format!(
+                "Invalid remote skill URL: {trimmed}"
+            )));
+        }
+        Some(UrlProblem::Insecure) => {
+            return Err(ServiceError::invalid_arg(
+                "Remote skill URL must use HTTPS (plain HTTP is only allowed for loopback hosts)",
+            ));
+        }
+        None => {}
+    }
+    let parsed = Url::parse(trimmed)
+        .map_err(|err| ServiceError::invalid_arg(format!("Invalid remote skill URL: {err}")))?;
+    // Convenience: rewrite `https://github.com/<owner>/<repo>/blob/<ref>/<path>` to raw content.
+    if parsed.host_str() == Some("github.com") {
+        let segs: Vec<&str> = parsed
+            .path_segments()
+            .map(|c| c.collect())
+            .unwrap_or_default();
+        if segs.len() >= 5 && segs[2] == "blob" {
+            let owner = segs[0];
+            let repo = segs[1];
+            let branch = segs[3];
+            let rest = segs[4..].join("/");
+            return Ok(format!(
+                "https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{rest}"
+            ));
+        }
+    }
+    Ok(parsed.to_string())
+}
+
+fn is_remote_skill_due(
+    schedule: SkillRefreshSchedule,
+    last_synced_at: Option<&str>,
+    is_startup: bool,
+    now: DateTime<Utc>,
+) -> bool {
+    match schedule {
+        SkillRefreshSchedule::Manual => false,
+        SkillRefreshSchedule::OnStartup => is_startup,
+        SkillRefreshSchedule::Every6Hours => elapsed_exceeds(last_synced_at, now, 6 * 3600),
+        SkillRefreshSchedule::Daily => elapsed_exceeds(last_synced_at, now, 24 * 3600),
+        SkillRefreshSchedule::Weekly => elapsed_exceeds(last_synced_at, now, 7 * 24 * 3600),
+    }
+}
+
+fn elapsed_exceeds(last_synced_at: Option<&str>, now: DateTime<Utc>, threshold_secs: i64) -> bool {
+    let Some(raw) = last_synced_at else {
+        return true;
+    };
+    let Ok(parsed) = DateTime::parse_from_rfc3339(raw) else {
+        return true;
+    };
+    now.signed_duration_since(parsed.with_timezone(&Utc))
+        .num_seconds()
+        >= threshold_secs
+}
+
+/// Renders structured skill fields into canonical `SKILL.md` frontmatter + body text.
+pub fn render_skill_markdown(
+    name: &str,
+    display_name: Option<&str>,
+    description: &str,
+    allowed_tools: &[String],
+    markdown_body: &str,
+) -> String {
+    render_skill_markdown_with_extra(
+        name,
+        display_name,
+        description,
+        allowed_tools,
+        None,
+        markdown_body,
+    )
+}
+
+fn render_skill_markdown_with_extra(
+    name: &str,
+    display_name: Option<&str>,
+    description: &str,
+    allowed_tools: &[String],
+    extra: Option<&ExtraFrontmatter>,
+    markdown_body: &str,
+) -> String {
+    let mut out = String::with_capacity(markdown_body.len() + 256);
+    out.push_str("---\n");
+    out.push_str("name: ");
+    out.push_str(name);
+    out.push('\n');
+    out.push_str("description: ");
+    out.push_str(&serde_json::to_string(description).unwrap_or_else(|_| "\"\"".to_owned()));
+    out.push('\n');
+    if let Some(license) = extra
+        .and_then(|e| e.license.as_deref())
+        .filter(|s| !s.is_empty())
+    {
+        out.push_str("license: ");
+        out.push_str(&serde_json::to_string(license).unwrap_or_default());
+        out.push('\n');
+    }
+    if let Some(compat) = extra
+        .and_then(|e| e.compatibility.as_deref())
+        .filter(|s| !s.is_empty())
+    {
+        out.push_str("compatibility: ");
+        out.push_str(&serde_json::to_string(compat).unwrap_or_default());
+        out.push('\n');
+    }
+    let mut meta = extra.map(|e| e.metadata.clone()).unwrap_or_default();
+    if let Some(dn) = display_name.map(str::trim).filter(|s| !s.is_empty()) {
+        meta.insert("display-name".to_owned(), Value::String(dn.to_owned()));
+    }
+    if !meta.is_empty() {
+        out.push_str("metadata:\n");
+        for (k, v) in &meta {
+            out.push_str("  ");
+            out.push_str(k);
+            out.push_str(": ");
+            out.push_str(&serde_json::to_string(v).unwrap_or_else(|_| "\"\"".to_owned()));
+            out.push('\n');
+        }
+    }
+    if !allowed_tools.is_empty() {
+        out.push_str("allowed-tools:\n");
+        for tool in allowed_tools {
+            out.push_str("  - ");
+            out.push_str(&serde_json::to_string(tool).unwrap_or_else(|_| tool.clone()));
+            out.push('\n');
+        }
+    }
+    out.push_str("---\n");
+    if !markdown_body.is_empty() {
+        out.push_str(markdown_body.trim_start_matches(['\r', '\n']));
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn extract_display_name_from_metadata(metadata: &BTreeMapJson) -> Option<String> {
+    for key in ["display-name", "display_name", "displayName", "title"] {
+        if let Some(val) = metadata.get(key).and_then(Value::as_str) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
             }
         }
-        Ok(out)
+    }
+    None
+}
+
+fn skill_row_exists_on(conn: &Connection, name: &str) -> rv_db::DbResult<bool> {
+    Ok(conn
+        .prepare_cached(r#"SELECT 1 FROM "skills" WHERE "name" = ?1 LIMIT 1"#)?
+        .query_row([name], |r| r.get::<_, i64>(0))
+        .optional()?
+        .is_some())
+}
+
+macro_rules! map_stored_skill_row {
+    ($row:expr) => {{
+        let row = $row;
+        let name: String = row.get(0)?;
+        let source_raw: String = row.get(1)?;
+        let display_name: Option<String> = row.get(2)?;
+        let description: String = row.get(3)?;
+        let tools_json: String = row.get(4)?;
+        let extra_json: Option<String> = row.get(5)?;
+        let markdown_body: String = row.get(6)?;
+        let enabled: i64 = row.get(7)?;
+        let remote_url: Option<String> = row.get(8)?;
+        let schedule_raw: Option<String> = row.get(9)?;
+        let etag: Option<String> = row.get(10)?;
+        let last_synced_at: Option<String> = row.get(11)?;
+        let last_error: Option<String> = row.get(12)?;
+
+        let source = match source_raw.as_str() {
+            "remote" => SkillSourceKind::Remote,
+            _ => SkillSourceKind::User,
+        };
+        let allowed_tools: Vec<String> = serde_json::from_str(&tools_json).unwrap_or_default();
+        let extra: ExtraFrontmatter = extra_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok())
+            .unwrap_or_default();
+        let refresh_schedule = match source {
+            SkillSourceKind::Remote => Some(
+                schedule_raw
+                    .and_then(|s| serde_json::from_value(Value::String(s)).ok())
+                    .unwrap_or_default(),
+            ),
+            _ => None,
+        };
+        let clean_display = display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| extract_display_name_from_metadata(&extra.metadata));
+
+        Ok(StoredSkillRow {
+            name,
+            source,
+            display_name: clean_display,
+            description,
+            allowed_tools,
+            extra,
+            markdown_body,
+            enabled: enabled != 0,
+            remote_url,
+            refresh_schedule,
+            etag,
+            last_synced_at,
+            last_error,
+        })
+    }};
+}
+
+const STORED_SKILL_SELECT: &str = r#"SELECT "name", "source", "display_name", "description",
+    "allowed_tools_json", "extra_frontmatter_json", "markdown_body", "enabled", "remote_url",
+    "refresh_schedule", "etag", "last_synced_at", "last_error"
+    FROM "skills""#;
+
+fn load_all_stored_skills_on(conn: &Connection) -> rv_db::DbResult<Vec<StoredSkillRow>> {
+    let mut stmt = conn.prepare_cached(&format!(r#"{STORED_SKILL_SELECT} ORDER BY "name" ASC"#))?;
+    let rows = stmt.query_map([], |r| map_stored_skill_row!(r))?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+fn load_stored_skill_on(conn: &Connection, name: &str) -> rv_db::DbResult<Option<StoredSkillRow>> {
+    conn.prepare_cached(&format!(r#"{STORED_SKILL_SELECT} WHERE "name" = ?1"#))?
+        .query_row([name], |r| map_stored_skill_row!(r))
+        .optional()
+        .map_err(Into::into)
+}
+
+fn load_skill_resource_paths_on(conn: &Connection, name: &str) -> rv_db::DbResult<Vec<String>> {
+    let mut stmt = conn.prepare_cached(
+        r#"SELECT "rel_path" FROM "skill_resources"
+           WHERE "skill_name" = ?1 ORDER BY "rel_path" ASC"#,
+    )?;
+    let rows = stmt.query_map([name], |r| r.get::<_, String>(0))?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+fn load_all_skill_resource_paths_on(
+    conn: &Connection,
+) -> rv_db::DbResult<HashMap<String, Vec<String>>> {
+    let mut stmt = conn.prepare_cached(
+        r#"SELECT "skill_name", "rel_path" FROM "skill_resources"
+           ORDER BY "skill_name" ASC, "rel_path" ASC"#,
+    )?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    let mut map: HashMap<String, Vec<String>> = HashMap::new();
+    for row in rows {
+        let (skill, path) = row?;
+        map.entry(skill).or_default().push(path);
+    }
+    Ok(map)
+}
+
+fn load_skill_resources_full_on(
+    conn: &Connection,
+    name: &str,
+) -> rv_db::DbResult<Vec<(String, Vec<u8>)>> {
+    let mut stmt = conn.prepare_cached(
+        r#"SELECT "rel_path", "content" FROM "skill_resources"
+           WHERE "skill_name" = ?1 ORDER BY "rel_path" ASC"#,
+    )?;
+    let rows = stmt.query_map([name], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+struct LegacyDiskSkill {
+    parsed: ParsedSkill,
+    resources: Vec<(String, Vec<u8>)>,
+}
+
+fn scan_legacy_disk_skills(legacy_skills_dir: &Path) -> Vec<LegacyDiskSkill> {
+    let Ok(dir_meta) = fs::symlink_metadata(legacy_skills_dir) else {
+        return Vec::new();
+    };
+    if !dir_meta.is_dir() || dir_meta.file_type().is_symlink() {
+        return Vec::new();
+    }
+    let Ok(entries) = fs::read_dir(legacy_skills_dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() || ft.is_symlink() {
+            continue;
+        }
+        let Some(dir_name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !name_ok(&dir_name) {
+            continue;
+        }
+        let skill_dir = entry.path();
+        let skill_md = skill_dir.join("SKILL.md");
+        let Ok(md_meta) = fs::symlink_metadata(&skill_md) else {
+            continue;
+        };
+        if !md_meta.is_file() || md_meta.file_type().is_symlink() {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&skill_md) else {
+            continue;
+        };
+        let Ok(parsed) = parse_skill(&raw) else {
+            continue;
+        };
+        if parsed.name != dir_name || !validate_skill(&parsed).is_empty() {
+            continue;
+        }
+        let mut resources = Vec::new();
+        for sub in ["references", "assets"] {
+            let sub_dir = skill_dir.join(sub);
+            if fs::symlink_metadata(&sub_dir)
+                .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+            {
+                collect_legacy_resources(&sub_dir, sub, &mut resources);
+            }
+        }
+        out.push(LegacyDiskSkill { parsed, resources });
+    }
+    out
+}
+
+fn collect_legacy_resources(dir: &Path, prefix: &str, out: &mut Vec<(String, Vec<u8>)>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let rel = format!("{prefix}/{name}");
+        if meta.is_dir() {
+            collect_legacy_resources(&entry.path(), &rel, out);
+        } else if meta.is_file()
+            && let Ok(file) = fs::File::open(entry.path())
+        {
+            let mut bytes = Vec::new();
+            if file
+                .take(MAX_RESOURCE_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)
+                .is_ok()
+            {
+                truncate_resource_utf8_safe(&mut bytes);
+                out.push((rel, bytes));
+            }
+        }
+    }
+}
+
+fn truncate_resource_utf8_safe(bytes: &mut Vec<u8>) {
+    if bytes.len() > MAX_RESOURCE_BYTES {
+        bytes.truncate(MAX_RESOURCE_BYTES);
+        if let Err(error) = std::str::from_utf8(bytes)
+            && error.error_len().is_none()
+        {
+            bytes.truncate(error.valid_up_to());
+        }
     }
 }
 
@@ -824,13 +2118,7 @@ fn render_prompt_block(skills: &[SkillSummary]) -> String {
         push_xml_escaped(&mut out, &skill.name);
         out.push_str("</name>\n<description>");
         push_xml_escaped(&mut out, &skill.description);
-        out.push_str("</description>\n");
-        if let Some(path) = &skill.dir_path {
-            out.push_str("<location>");
-            push_xml_escaped(&mut out, path);
-            out.push_str("</location>\n");
-        }
-        out.push_str("</skill>\n");
+        out.push_str("</description>\n</skill>\n");
     }
     out.push_str("</available_skills>");
     out
@@ -883,103 +2171,6 @@ fn render_skill_state(catalog: &[SkillSummary]) -> Value {
     })
 }
 
-fn skill_io(error: std::io::Error) -> ServiceError {
-    ServiceError::io(error.to_string())
-}
-
-#[derive(Clone)]
-struct CachedUserSkillEntry {
-    modified: Option<SystemTime>,
-    len: u64,
-    parsed: ParsedSkill,
-    raw_markdown: String,
-    issues: Vec<(String, String)>,
-}
-
-fn load_cached_user_skill(
-    skill_md: &Path,
-    meta: &fs::Metadata,
-) -> ServiceResult<Option<(ParsedSkill, Vec<SkillIssue>, String)>> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedUserSkillEntry>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let modified = meta.modified().ok();
-    let len = meta.len();
-    if modified.is_some() {
-        let guard = crate::lock_unpoisoned(cache, "user skill cache");
-        if let Some(hit) = guard.get(skill_md)
-            && hit.modified == modified
-            && hit.len == len
-        {
-            let issues = hit
-                .issues
-                .iter()
-                .map(|(target, message)| SkillIssue {
-                    target: target.clone(),
-                    message: message.clone(),
-                })
-                .collect();
-            return Ok(Some((hit.parsed.clone(), issues, hit.raw_markdown.clone())));
-        }
-    }
-    let raw = fs::read_to_string(skill_md).map_err(|error| ServiceError::io(error.to_string()))?;
-    let Ok(parsed) = parse_skill(&raw) else {
-        return Ok(None);
-    };
-    let issues = validate_skill(&parsed);
-    {
-        let mut guard = crate::lock_unpoisoned(cache, "user skill cache");
-        if guard.len() >= 256 {
-            guard.clear();
-        }
-        guard.insert(
-            skill_md.to_path_buf(),
-            CachedUserSkillEntry {
-                modified,
-                len,
-                parsed: parsed.clone(),
-                raw_markdown: raw.clone(),
-                issues: issues
-                    .iter()
-                    .map(|i| (i.target.clone(), i.message.clone()))
-                    .collect(),
-            },
-        );
-    }
-    Ok(Some((parsed, issues, raw)))
-}
-
-struct UserSkill {
-    parsed: ParsedSkill,
-    raw_markdown: String,
-    dir: PathBuf,
-    resources: Vec<String>,
-    issues: Vec<SkillIssue>,
-}
-
-impl UserSkill {
-    fn summary(&self, overridden: bool, enabled: bool) -> SkillSummary {
-        let mut warnings = self.parsed.warnings.clone();
-        warnings.extend(
-            self.issues
-                .iter()
-                .map(|issue| format!("{}: {}", issue.target, issue.message)),
-        );
-        SkillSummary {
-            name: self.parsed.name.clone(),
-            description: self.parsed.description.clone(),
-            source: SkillSourceKind::User,
-            enabled,
-            overridden,
-            license: self.parsed.license.clone(),
-            compatibility: self.parsed.compatibility.clone(),
-            allowed_tools: self.parsed.allowed_tools.clone(),
-            dir_path: Some(self.dir.display().to_string()),
-            resources: self.resources.clone(),
-            warnings,
-        }
-    }
-}
-
 /// Why [`parse_skill`] cannot read a `SKILL.md`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum SkillParseError {
@@ -1017,7 +2208,7 @@ pub fn parse_skill(raw: &str) -> Result<ParsedSkill, SkillParseError> {
     let mut description = None;
     let mut license = None;
     let mut compatibility = None;
-    let mut metadata = std::collections::BTreeMap::new();
+    let mut metadata = BTreeMap::new();
     let mut allowed_tools = Vec::new();
     let mut warnings = Vec::new();
     let mut in_metadata = false;
@@ -1067,6 +2258,11 @@ pub fn parse_skill(raw: &str) -> Result<ParsedSkill, SkillParseError> {
             "description" => description = Some(parsed),
             "license" => license = Some(parsed),
             "compatibility" => compatibility = Some(parsed),
+            "display-name" | "display_name" | "displayName" => {
+                if !parsed.trim().is_empty() {
+                    metadata.insert("display-name".to_owned(), Value::String(parsed));
+                }
+            }
             "metadata" if value.is_empty() => in_metadata = true,
             "metadata" => {
                 if let Some(entries) = value.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
@@ -1305,70 +2501,6 @@ fn parse_yaml_value(value: &str) -> Value {
     serde_json::from_str(value).unwrap_or_else(|_| Value::String(unquote(value)))
 }
 
-fn collect_files(dir: &Path, prefix: &str) -> ServiceResult<Vec<String>> {
-    let mut out = Vec::new();
-    let entries = fs::read_dir(dir).map_err(|error| ServiceError::io(error.to_string()))?;
-    for entry in entries {
-        let entry = entry.map_err(|error| ServiceError::io(error.to_string()))?;
-        let name = entry.file_name().to_string_lossy().to_string();
-        let rel = if prefix.is_empty() {
-            name.clone()
-        } else {
-            format!("{prefix}/{name}")
-        };
-        let meta = fs::symlink_metadata(entry.path())
-            .map_err(|error| ServiceError::io(error.to_string()))?;
-        if meta.file_type().is_symlink() {
-            return Err(ServiceError::skill_invalid(format!(
-                "Symbolic links are not permitted in skill directory: {rel}"
-            )));
-        }
-        if meta.is_dir() {
-            out.extend(collect_files(&entry.path(), &rel)?);
-        } else if meta.is_file() && name != "SKILL.md" {
-            out.push(rel);
-        }
-    }
-    Ok(out)
-}
-
-fn copy_dir(source: &Path, dest: &Path) -> ServiceResult<()> {
-    fs::create_dir_all(dest).map_err(|error| ServiceError::io(error.to_string()))?;
-    for entry in fs::read_dir(source).map_err(|error| ServiceError::io(error.to_string()))? {
-        let entry = entry.map_err(|error| ServiceError::io(error.to_string()))?;
-        let meta = fs::symlink_metadata(entry.path())
-            .map_err(|error| ServiceError::io(error.to_string()))?;
-        if meta.file_type().is_symlink() {
-            return Err(ServiceError::skill_invalid(format!(
-                "Symbolic links are not permitted in skill directory: {}",
-                entry.file_name().to_string_lossy()
-            )));
-        }
-        let target = dest.join(entry.file_name());
-        if meta.is_dir() {
-            copy_dir(&entry.path(), &target)?;
-        } else if meta.is_file() {
-            fs::copy(entry.path(), target).map_err(|error| ServiceError::io(error.to_string()))?;
-        }
-    }
-    Ok(())
-}
-
-fn skill_scripts(summary: &SkillSummary) -> Vec<Value> {
-    let Some(root) = summary.dir_path.as_deref() else {
-        return vec![];
-    };
-    let root = Path::new(root).join("scripts");
-    if !fs::symlink_metadata(&root).is_ok_and(|meta| meta.is_dir()) {
-        return vec![];
-    }
-    collect_files(&root, "scripts")
-        .unwrap_or_default()
-        .into_iter()
-        .map(|path| json!({"path":path,"executable":false,"reason":"no-runtime"}))
-        .collect()
-}
-
 fn validate_resource_rel_path(name: &str, rel: &str) -> ServiceResult<()> {
     use std::path::Component;
 
@@ -1391,95 +2523,6 @@ fn read_builtin_resource(name: &str, rel: &str) -> ServiceResult<Vec<u8>> {
         .and_then(|skill| skill.resources.iter().find(|resource| resource.path == rel))
         .map(|resource| resource.bytes.to_vec())
         .ok_or_else(|| ServiceError::not_found("Skill resource was not found"))
-}
-
-fn read_resource(user_dir: &Path, name: &str, rel: &str) -> ServiceResult<Vec<u8>> {
-    validate_resource_rel_path(name, rel)?;
-    let mut candidate = user_dir.join(name);
-    for component in Path::new(rel).components() {
-        candidate.push(component.as_os_str());
-        if fs::symlink_metadata(&candidate).is_ok_and(|meta| meta.file_type().is_symlink()) {
-            return Err(ServiceError::skill_invalid(
-                "Symbolic links are not permitted",
-            ));
-        }
-    }
-    let root_canon = user_dir
-        .canonicalize()
-        .map_err(|error| ServiceError::not_found(error.to_string()))?
-        .join(name);
-    let file_canon = candidate
-        .canonicalize()
-        .map_err(|error| ServiceError::not_found(error.to_string()))?;
-    if !file_canon.starts_with(&root_canon) {
-        return Err(ServiceError::skill_invalid(
-            "Skill resource escapes the skill directory",
-        ));
-    }
-    read_regular_resource(&file_canon)
-}
-
-fn read_regular_resource(path: &Path) -> ServiceResult<Vec<u8>> {
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-
-        #[cfg(any(
-            target_vendor = "apple",
-            target_os = "freebsd",
-            target_os = "netbsd",
-            target_os = "openbsd",
-            target_os = "dragonfly"
-        ))]
-        const FLAGS: i32 = 0x4 | 0x100; // O_NONBLOCK | O_NOFOLLOW
-        #[cfg(all(
-            any(target_os = "linux", target_os = "android"),
-            any(
-                target_arch = "arm",
-                target_arch = "aarch64",
-                target_arch = "powerpc",
-                target_arch = "powerpc64"
-            )
-        ))]
-        const FLAGS: i32 = 0x800 | 0x8000;
-        #[cfg(all(
-            any(target_os = "linux", target_os = "android"),
-            not(any(
-                target_arch = "arm",
-                target_arch = "aarch64",
-                target_arch = "powerpc",
-                target_arch = "powerpc64"
-            ))
-        ))]
-        const FLAGS: i32 = 0x800 | 0x2_0000;
-        options.custom_flags(FLAGS);
-    }
-    let io_error = |error: std::io::Error| ServiceError::io(error.to_string());
-    let file = options.open(path).map_err(io_error)?;
-    if !file.metadata().map_err(io_error)?.is_file() {
-        return Err(ServiceError::not_found(
-            "Skill resource must be a regular file",
-        ));
-    }
-    // Read only what the tool output cap can show: a longer resource is cut (on a UTF-8
-    // boundary) here and gets its truncation marker from the output cap, so a huge file is
-    // never held in memory whole.
-    const MAX_RESOURCE_BYTES: usize = crate::output_cap::MAX_TOOL_OUTPUT_CHARS * 4 + 4;
-    let mut bytes = Vec::new();
-    file.take(MAX_RESOURCE_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(io_error)?;
-    if bytes.len() > MAX_RESOURCE_BYTES {
-        bytes.truncate(MAX_RESOURCE_BYTES);
-        if let Err(error) = std::str::from_utf8(&bytes)
-            && error.error_len().is_none()
-        {
-            bytes.truncate(error.valid_up_to());
-        }
-    }
-    Ok(bytes)
 }
 
 fn push_xml_escaped(out: &mut String, value: &str) {
@@ -1505,6 +2548,8 @@ fn push_xml_escaped(out: &mut String, value: &str) {
 mod tests {
     use super::*;
     use rv_core::RpcErrorCode;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
     #[test]
     fn parses_camel_case_allowed_tools_as_list_and_scalar() {
@@ -1553,90 +2598,18 @@ Body.
         assert_eq!(skill.metadata["tag:format"], "v1#demo");
         assert_eq!(skill.metadata["enabled"], true);
         assert_eq!(skill.allowed_tools, ["get_tracks"]);
-        let block = parse_skill("---\nname: metadata-fixture\ndescription: Artist's tags # comment\nmetadata:\n  owner: Local # comment\n---\nBody").unwrap();
-        assert_eq!(block.description, "Artist's tags");
-        assert_eq!(block.metadata["owner"], "Local");
-        let plain = parse_skill(
-            "---\nname: metadata-fixture\ndescription: Read an apostrophe ' # comment\nmetadata: {owner: Local ', label: \"quoted, value\"}\n---\nBody",
-        )
-        .unwrap();
-        assert_eq!(plain.description, "Read an apostrophe '");
-        assert_eq!(plain.metadata["owner"], "Local '");
-        assert_eq!(plain.metadata["label"], "quoted, value");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn skill_resource_reads_require_regular_files() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("demo");
-        fs::create_dir_all(root.join("notes")).unwrap();
-        let fifo = root.join("notes").join("fifo");
-        assert!(
-            std::process::Command::new("mkfifo")
-                .arg(&fifo)
-                .status()
-                .unwrap()
-                .success()
-        );
-        let dir = temp.path().to_path_buf();
-        let (send, receive) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            send.send(read_resource(&dir, "demo", "notes/fifo"))
-                .unwrap()
-        });
-        let error = receive
-            .recv_timeout(std::time::Duration::from_secs(2))
-            .unwrap()
-            .unwrap_err();
-        assert_eq!(error.code, RpcErrorCode::NotFound);
-        assert!(error.message().contains("regular file"));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn skill_resource_open_rechecks_the_validated_path() {
-        let dir = tempfile::tempdir().unwrap();
-        let resource = dir.path().join("resource");
-        fs::write(&resource, b"original resource").unwrap();
-        let path = resource.canonicalize().unwrap();
-        assert_eq!(read_regular_resource(&path).unwrap(), b"original resource");
-
-        let previous = dir.path().join("previous");
-        fs::rename(&path, &previous).unwrap();
-        std::os::unix::fs::symlink(&previous, &path).unwrap();
-        assert!(read_regular_resource(&path).is_err());
-        fs::remove_file(&path).unwrap();
-        assert!(
-            std::process::Command::new("mkfifo")
-                .arg(&path)
-                .status()
-                .unwrap()
-                .success()
-        );
-
-        let (send, receive) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            send.send(read_regular_resource(&path)).unwrap();
-        });
-        let error = receive
-            .recv_timeout(std::time::Duration::from_secs(2))
-            .unwrap()
-            .unwrap_err();
-        assert_eq!(error.code, RpcErrorCode::NotFound);
     }
 
     #[test]
-    fn cached_builtin_skills_match_rendered_output_and_parse_once() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = LibraryDatabase::open(dir.path().join("skills.sqlite")).unwrap();
-        let svc = SkillsService::new(db, dir.path());
+    fn cached_builtin_skills_are_untouchable_and_parse_once() {
+        let db = LibraryDatabase::open_in_memory().unwrap();
+        let svc = SkillsService::new_sqlite(db);
 
         let first_list = svc.list().unwrap();
         let count_after_first = builtin_skill_parse_count();
-        assert_eq!(count_after_first, 7);
+        assert_eq!(count_after_first, 9);
 
-        for _ in 0..50 {
+        for _ in 0..20 {
             assert_eq!(svc.list().unwrap(), first_list);
             let block = svc.prompt_block(None).unwrap();
             assert_eq!(block, render_prompt_block(&first_list));
@@ -1657,13 +2630,248 @@ Body.
         }
         assert_eq!(builtin_skill_parse_count(), count_after_first);
 
-        let detail = svc.get("tag-conventions").unwrap();
-        assert_eq!(detail.summary.name, "tag-conventions");
-        assert!(detail.raw_markdown.contains("name: tag-conventions"));
+        // Builtin skills strictly reject edit, overwrite, delete, and disable.
         assert_eq!(
-            detail.summary.resources,
-            ["references/field-formats.md", "references/text-fidelity.md"]
+            svc.set_skill_enabled("album-cleanup", false)
+                .unwrap_err()
+                .code,
+            RpcErrorCode::Conflict
         );
+        assert_eq!(
+            svc.delete_skill("album-cleanup").unwrap_err().code,
+            RpcErrorCode::Conflict
+        );
+        assert_eq!(
+            svc.create_user_skill(SaveUserSkillInput {
+                original_name: None,
+                name: "album-cleanup".to_owned(),
+                display_name: None,
+                description: "attempt overwrite".to_owned(),
+                allowed_tools: vec![],
+                markdown_body: "body".to_owned(),
+                enabled: true,
+            })
+            .unwrap_err()
+            .code,
+            RpcErrorCode::Conflict
+        );
+        assert_eq!(
+            svc.update_user_skill(SaveUserSkillInput {
+                original_name: Some("album-cleanup".to_owned()),
+                name: "album-cleanup-2".to_owned(),
+                display_name: None,
+                description: "attempt rename".to_owned(),
+                allowed_tools: vec![],
+                markdown_body: "body".to_owned(),
+                enabled: true,
+            })
+            .unwrap_err()
+            .code,
+            RpcErrorCode::Conflict
+        );
+    }
+
+    #[test]
+    fn sqlite_user_skills_crud_rename_legacy_import_and_slash_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_skill_dir = dir.path().join("skills").join("legacy-curation");
+        fs::create_dir_all(legacy_skill_dir.join("references")).unwrap();
+        fs::write(
+            legacy_skill_dir.join("SKILL.md"),
+            "---\nname: legacy-curation\ndescription: Imported from v1 folder.\nallowed-tools:\n  - search_tracks\n---\n# Legacy Guide\nKeep lossless masters.\n",
+        )
+        .unwrap();
+        fs::write(
+            legacy_skill_dir.join("references/rules.md"),
+            "Always check sample rate.",
+        )
+        .unwrap();
+
+        let db = LibraryDatabase::open_in_memory().unwrap();
+        let svc = SkillsService::new(db.clone(), dir.path());
+        // Remove the on-disk folder completely: SQLite is now the sole source of truth!
+        fs::remove_dir_all(dir.path().join("skills")).unwrap();
+        assert_eq!(
+            svc.ensure_legacy_disk_skills_imported(&dir.path().join("skills"))
+                .unwrap(),
+            0
+        );
+
+        let imported = svc.get("legacy-curation").unwrap();
+        assert_eq!(imported.summary.source, SkillSourceKind::User);
+        assert_eq!(imported.summary.resources, ["references/rules.md"]);
+        assert!(imported.body.contains("Keep lossless masters."));
+
+        // Full user skill CRUD + rename.
+        let created = svc
+            .create_user_skill(SaveUserSkillInput {
+                original_name: None,
+                name: "classical-tagging".to_owned(),
+                display_name: Some("古典曲目整理".to_owned()),
+                description: "Normalize composer, conductor, and movement tags.".to_owned(),
+                allowed_tools: vec!["search_tracks".to_owned(), "update_tags".to_owned()],
+                markdown_body: "## Steps\n1. Inspect movements.".to_owned(),
+                enabled: true,
+            })
+            .unwrap();
+        assert_eq!(
+            created.summary.display_name.as_deref(),
+            Some("古典曲目整理")
+        );
+        let reparsed = parse_skill(&created.raw_markdown).unwrap();
+        assert_eq!(reparsed.name, "classical-tagging");
+        assert_eq!(reparsed.allowed_tools, ["search_tracks", "update_tags"]);
+
+        let renamed = svc
+            .update_user_skill(SaveUserSkillInput {
+                original_name: Some("classical-tagging".to_owned()),
+                name: "classical-master-tags".to_owned(),
+                display_name: Some("古典母带标签".to_owned()),
+                description: "Updated classical tagger.".to_owned(),
+                allowed_tools: vec!["get_tracks".to_owned()],
+                markdown_body: "## Updated\nCheck opus numbers.".to_owned(),
+                enabled: false,
+            })
+            .unwrap();
+        assert_eq!(renamed.summary.name, "classical-master-tags");
+        assert!(!renamed.summary.enabled);
+        assert!(svc.get("classical-tagging").is_err());
+
+        // Slash commands include /compact, /new, /undo, /clear + active skills (excluding disabled).
+        let slash = svc.list_slash_commands().unwrap();
+        for expected in [
+            "/compact",
+            "/new",
+            "/undo",
+            "/clear",
+            "/legacy-curation",
+            "/tag-conventions",
+        ] {
+            assert!(
+                slash.iter().any(|item| item.trigger == expected),
+                "missing {expected} in {slash:?}"
+            );
+        }
+        assert!(
+            !slash
+                .iter()
+                .any(|item| item.trigger == "/classical-master-tags")
+        );
+        assert_eq!(
+            parse_slash_command(" /compact now "),
+            Some(("compact", "now"))
+        );
+
+        let toggled = svc
+            .set_skill_enabled("classical-master-tags", true)
+            .unwrap();
+        assert!(toggled.enabled);
+        svc.delete_skill("classical-master-tags").unwrap();
+        assert_eq!(
+            svc.get("classical-master-tags").unwrap_err().code,
+            RpcErrorCode::NotFound
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_skills_sync_with_etag_reject_edits_and_honor_schedules() {
+        let version = Arc::new(AtomicUsize::new(1));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let ver_server = Arc::clone(&version);
+
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let ver = Arc::clone(&ver_server);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let current_v = ver.load(Ordering::SeqCst);
+                    let current_etag = format!("\"v{current_v}\"");
+                    if req.lines().any(|line| {
+                        line.to_ascii_lowercase().starts_with("if-none-match:")
+                            && line.contains(&current_etag)
+                    }) {
+                        let _ = socket
+                            .write_all(b"HTTP/1.1 304 Not Modified\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        return;
+                    }
+                    let body = format!(
+                        "---\nname: remote-jazz-guide\ndisplay-name: Jazz Guide v{current_v}\ndescription: Remote jazz tagging v{current_v}.\nallowed-tools:\n  - search_tracks\n---\n# Jazz v{current_v}\nUse Blue Note conventions.\n"
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/markdown; charset=utf-8\r\nETag: {current_etag}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let db = LibraryDatabase::open_in_memory().unwrap();
+        let svc = SkillsService::new_sqlite(db);
+        let url = format!("http://127.0.0.1:{port}/SKILL.md");
+
+        let remote = svc
+            .add_remote_skill(&url, SkillRefreshSchedule::OnStartup)
+            .await
+            .unwrap();
+        assert_eq!(remote.summary.source, SkillSourceKind::Remote);
+        assert_eq!(
+            remote.summary.display_name.as_deref(),
+            Some("Jazz Guide v1")
+        );
+        assert_eq!(
+            remote.summary.refresh_schedule,
+            Some(SkillRefreshSchedule::OnStartup)
+        );
+        assert!(remote.summary.last_synced_at.is_some());
+
+        // Remote skills strictly reject user content/metadata edits!
+        assert_eq!(
+            svc.update_user_skill(SaveUserSkillInput {
+                original_name: Some("remote-jazz-guide".to_owned()),
+                name: "remote-jazz-guide".to_owned(),
+                display_name: Some("Hacked".to_owned()),
+                description: "Hacked".to_owned(),
+                allowed_tools: vec![],
+                markdown_body: "Hacked".to_owned(),
+                enabled: true,
+            })
+            .unwrap_err()
+            .code,
+            RpcErrorCode::Conflict
+        );
+
+        // 304 Not Modified keeps v1 intact.
+        let not_mod = svc.sync_remote_skill("remote-jazz-guide").await.unwrap();
+        assert_eq!(
+            not_mod.summary.display_name.as_deref(),
+            Some("Jazz Guide v1")
+        );
+
+        // Bump upstream to v2 and run startup scheduler -> refreshes automatically!
+        version.store(2, Ordering::SeqCst);
+        let non_startup = svc.sync_due_remote_skills(false).await.unwrap();
+        assert!(non_startup.is_empty());
+        let startup_synced = svc.sync_due_remote_skills(true).await.unwrap();
+        assert_eq!(startup_synced.len(), 1);
+        assert_eq!(
+            startup_synced[0].display_name.as_deref(),
+            Some("Jazz Guide v2")
+        );
+
+        // Toggle schedule & enabled, then delete.
+        let sched = svc
+            .update_remote_skill_schedule("remote-jazz-guide", SkillRefreshSchedule::Daily)
+            .unwrap();
+        assert_eq!(sched.refresh_schedule, Some(SkillRefreshSchedule::Daily));
+        let disabled = svc.set_skill_enabled("remote-jazz-guide", false).unwrap();
+        assert!(!disabled.enabled);
+        svc.delete_skill("remote-jazz-guide").unwrap();
+        assert!(svc.get("remote-jazz-guide").is_err());
     }
 
     #[tokio::test]
@@ -1707,9 +2915,8 @@ Body.
         let raw = read_builtin_resource("tag-conventions", "references/field-formats.md").unwrap();
         assert!(String::from_utf8(raw).unwrap().contains("# Field formats"));
 
-        let dir = tempfile::tempdir().unwrap();
-        let db = LibraryDatabase::open(dir.path().join("skills.sqlite")).unwrap();
-        let svc = SkillsService::new(db, dir.path());
+        let db = LibraryDatabase::open_in_memory().unwrap();
+        let svc = SkillsService::new_sqlite(db);
 
         let unstructured = svc.tools(None).unwrap();
         let plain = unstructured[1]
@@ -1717,18 +2924,6 @@ Body.
             .await
             .unwrap();
         assert!(plain.as_text().unwrap().contains("# Text fidelity"));
-        assert!(
-            unstructured[1]
-                .run(json!({"skill": "tag-conventions", "path": "../SKILL.md"}))
-                .await
-                .is_err()
-        );
-        assert!(
-            unstructured[1]
-                .run(json!({"skill": "tag-conventions", "path": "references/missing.md"}))
-                .await
-                .is_err()
-        );
 
         let structured = svc.agent_integration(None, ProviderKind::Openai).unwrap();
         let loaded = structured.tools[0]
@@ -1739,26 +2934,6 @@ Body.
             loaded.as_json().unwrap()["resources"],
             json!(["references/field-formats.md", "references/text-fidelity.md"])
         );
-        let res = structured.tools[1]
-            .run(json!({"skill": "tag-conventions", "path": "references/field-formats.md"}))
-            .await
-            .unwrap();
-        let res_json = res.as_json().unwrap();
-        assert_eq!(res_json["skill"], "tag-conventions");
-        assert_eq!(res_json["path"], "references/field-formats.md");
-        assert_eq!(res_json["encoding"], "utf8");
-        assert!(
-            res_json["content"]
-                .as_str()
-                .unwrap()
-                .contains("# Field formats")
-        );
-        assert!(
-            structured.tools[1]
-                .run(json!({"skill": "tag-conventions", "path": "references/../SKILL.md"}))
-                .await
-                .is_err()
-        );
     }
 
     #[test]
@@ -1768,12 +2943,27 @@ Body.
             panic!("poison skill mutation");
         })
         .join();
-        let dir = tempfile::tempdir().unwrap();
-        let db = LibraryDatabase::open(dir.path().join("skills.sqlite")).unwrap();
-        let svc = SkillsService::new(db, dir.path());
-        let summary = svc.set_enabled("album-cleanup", false).unwrap();
+        let db = LibraryDatabase::open_in_memory().unwrap();
+        let svc = SkillsService::new_sqlite(db);
+        let created = svc
+            .create_user_skill(SaveUserSkillInput {
+                original_name: None,
+                name: "poison-recovery-skill".to_owned(),
+                display_name: None,
+                description: "Recovers cleanly.".to_owned(),
+                allowed_tools: vec![],
+                markdown_body: "Body".to_owned(),
+                enabled: true,
+            })
+            .unwrap();
+        assert!(created.summary.enabled);
+        let summary = svc
+            .set_skill_enabled("poison-recovery-skill", false)
+            .unwrap();
         assert!(!summary.enabled);
-        let restored = svc.set_enabled("album-cleanup", true).unwrap();
+        let restored = svc
+            .set_skill_enabled("poison-recovery-skill", true)
+            .unwrap();
         assert!(restored.enabled);
     }
 

@@ -499,12 +499,8 @@ async fn cue_probe_and_transcode_reject_non_regular_inputs_before_launch() {
         source_path: fifo,
         dest_dir: Some(dest.clone()),
         preset_id: rv_core::TranscodePresetId::Flac,
-        stem: None,
-        id3v2_version: None,
-        time_range: None,
-        tag_overrides: None,
-        cancel: None,
         ffmpeg_path: Some(invalid_tool),
+        ..Default::default()
     })
     .await
     .unwrap_err();
@@ -916,5 +912,462 @@ async fn parses_real_multi_file_cue_with_isrc_pregap_and_keys() {
             row.track_key,
             format!("cue:{}#{}", sheet.cue_path, index + 1)
         );
+    }
+}
+
+fn inject_flac_block5_cuesheet(path: &Path, tracks: &[(u8, u64, Option<&str>)], lead_out: u64) {
+    let mut data = fs::read(path).expect("read flac");
+    assert_eq!(&data[..4], b"fLaC");
+    let mut pos = 4_usize;
+    let mut last_hdr;
+    loop {
+        let hdr = data[pos];
+        let is_last = (hdr & 0x80) != 0;
+        let len = ((usize::from(data[pos + 1])) << 16)
+            | ((usize::from(data[pos + 2])) << 8)
+            | usize::from(data[pos + 3]);
+        last_hdr = pos;
+        pos += 4 + len;
+        if is_last {
+            break;
+        }
+    }
+    data[last_hdr] &= 0x7f;
+
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&[0_u8; 128]);
+    payload.extend_from_slice(&88_200_u64.to_be_bytes());
+    payload.push(0x80);
+    payload.extend_from_slice(&[0_u8; 258]);
+    let total_tracks = u8::try_from(tracks.len() + 1).expect("track count");
+    payload.push(total_tracks);
+
+    for &(track_no, sample_offset, isrc) in tracks {
+        payload.extend_from_slice(&sample_offset.to_be_bytes());
+        payload.push(track_no);
+        let mut isrc_buf = [0_u8; 12];
+        if let Some(code) = isrc {
+            let bytes = code.as_bytes();
+            let n = bytes.len().min(12);
+            isrc_buf[..n].copy_from_slice(&bytes[..n]);
+        }
+        payload.extend_from_slice(&isrc_buf);
+        payload.push(0); // audio, no pre-emphasis
+        payload.extend_from_slice(&[0_u8; 13]);
+        payload.push(1); // num_indices
+        payload.extend_from_slice(&0_u64.to_be_bytes()); // INDEX 01 relative offset
+        payload.push(1); // index number
+        payload.extend_from_slice(&[0_u8; 3]);
+    }
+    // Lead-out track (170)
+    payload.extend_from_slice(&lead_out.to_be_bytes());
+    payload.push(170);
+    payload.extend_from_slice(&[0_u8; 12]);
+    payload.push(0);
+    payload.extend_from_slice(&[0_u8; 13]);
+    payload.push(0);
+
+    let len_bytes = payload.len();
+    let block_hdr = [
+        0x80 | 5,
+        ((len_bytes >> 16) & 0xff) as u8,
+        ((len_bytes >> 8) & 0xff) as u8,
+        (len_bytes & 0xff) as u8,
+    ];
+    let mut out = Vec::with_capacity(data.len() + 4 + payload.len());
+    out.extend_from_slice(&data[..pos]);
+    out.extend_from_slice(&block_hdr);
+    out.extend_from_slice(&payload);
+    out.extend_from_slice(&data[pos..]);
+    fs::write(path, out).expect("write flac with block 5");
+}
+
+#[tokio::test]
+async fn embedded_cuesheet_expands_subtracks_inherits_cover_and_yields_to_external_cue() {
+    let scratch = Scratch::new();
+    let root = scratch.path("embedded");
+    fs::create_dir_all(&root).unwrap();
+    let wav = scratch.path("source.wav");
+    write_sine_wav(&wav, 44_100, 3_000);
+    let flac = root.join("Album.flac");
+    super::common::convert(&wav, &flac, &["-c:a", "flac"]);
+
+    let cue_text = [
+        "REM GENRE Ambient",
+        "REM DATE 2025",
+        "PERFORMER \"Embedded Album Artist\"",
+        "TITLE \"Embedded Album\"",
+        "FILE \"CDImage.wav\" WAVE",
+        "  TRACK 01 AUDIO",
+        "    TITLE \"Part One\"",
+        "    INDEX 01 00:00:00",
+        "  TRACK 02 AUDIO",
+        "    TITLE \"Part Two\"",
+        "    PERFORMER \"Guest Performer\"",
+        "    INDEX 01 00:01:00",
+        "  TRACK 03 AUDIO",
+        "    TITLE \"Part Three\"",
+        "    INDEX 01 00:02:00",
+        "",
+    ]
+    .join("\n");
+    let png = png_bytes();
+    write_audio_metadata(
+        &flac,
+        &TaglibWriteOptions {
+            properties: Some(std::collections::BTreeMap::from([(
+                "CUESHEET".into(),
+                vec![cue_text.clone()],
+            )])),
+            pictures: Some(vec![TaglibPictureInput {
+                data: png.clone(),
+                mime_type: Some("image/png".into()),
+                description: Some(String::new()),
+                picture_type: Some("Front Cover".into()),
+            }]),
+            id3v2_version: None,
+        },
+    )
+    .unwrap();
+
+    let db = open_db();
+    let repo = LibraryRepository::new(db.clone());
+    // 1. Scan root with ZERO external `.cue` files on disk.
+    let first = scan_library_root(&db, &root, &ScanOptions::default())
+        .await
+        .unwrap();
+    assert_eq!((first.added, first.updated, first.failed), (3, 0, 0));
+
+    let flac_canon = crate::support::canonicalize(&flac).unwrap();
+    let flac_str = crate::support::path_to_string(&flac_canon);
+    let ids = repo.query_track_ids(&Default::default()).unwrap();
+    let mut rows = repo.get_tracks(&ids).unwrap();
+    rows.sort_by_key(|d| d.row.cue_track_no);
+    assert_eq!(rows.len(), 3);
+    let expected_cover_hash = rv_db::cover_hash(&png);
+    for (idx, detail) in rows.iter().enumerate() {
+        assert_eq!(detail.row.path, flac_str);
+        assert_eq!(detail.row.cue_path.as_deref(), Some(flac_str.as_str()));
+        assert_eq!(detail.row.cue_track_no, Some((idx + 1) as i64));
+        assert!(detail.row.has_cover);
+        assert_eq!(
+            detail.row.cover_hash.as_deref(),
+            Some(expected_cover_hash.as_str())
+        );
+    }
+    assert_eq!(rows[0].row.title.as_deref(), Some("Part One"));
+    assert_eq!(rows[1].row.artist.as_deref(), Some("Guest Performer"));
+    assert_eq!(rows[2].row.artist.as_deref(), Some("Embedded Album Artist"));
+
+    // 2. Incremental rescan with zero `.cue` files on disk skips unchanged embedded-CUE FLAC.
+    let second = scan_library_root(&db, &root, &ScanOptions::default())
+        .await
+        .unwrap();
+    assert_eq!((second.added, second.updated, second.skipped), (0, 0, 1));
+
+    // 3. Removing embedded CUESHEET transitions cleanly to 1 standalone row.
+    write_audio_metadata(
+        &flac,
+        &TaglibWriteOptions {
+            properties: Some(std::collections::BTreeMap::from([(
+                "TITLE".into(),
+                vec!["Whole Album".into()],
+            )])),
+            pictures: None,
+            id3v2_version: None,
+        },
+    )
+    .unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&flac)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(2))
+        .unwrap();
+    let third = scan_library_root(&db, &root, &ScanOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(third.failed, 0);
+    let ids = repo.query_track_ids(&Default::default()).unwrap();
+    assert_eq!(ids.len(), 1);
+    let standalone = &repo.get_tracks(&ids).unwrap()[0];
+    assert_eq!(standalone.track_key, format!("file:{flac_str}"));
+    assert!(standalone.row.cue_path.is_none());
+    assert_eq!(standalone.row.title.as_deref(), Some("Whole Album"));
+
+    // 4. Re-adding embedded CUESHEET suppresses standalone row and expands 3 subtracks.
+    write_audio_metadata(
+        &flac,
+        &TaglibWriteOptions {
+            properties: Some(std::collections::BTreeMap::from([(
+                "CUESHEET".into(),
+                vec![cue_text],
+            )])),
+            pictures: None,
+            id3v2_version: None,
+        },
+    )
+    .unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&flac)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(4))
+        .unwrap();
+    let fourth = scan_library_root(&db, &root, &ScanOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(fourth.failed, 0);
+    let ids = repo.query_track_ids(&Default::default()).unwrap();
+    assert_eq!(ids.len(), 3);
+    assert!(
+        repo.get_tracks(&ids)
+            .unwrap()
+            .iter()
+            .all(|d| d.row.cue_path.as_deref() == Some(flac_str.as_str()))
+    );
+
+    // 5. Adding external `Album.cue` pointing to `Album.flac` wins cleanly with zero duplicates.
+    let ext_cue = root.join("Album.cue");
+    fs::write(
+        &ext_cue,
+        "TITLE \"External Album\"\nFILE \"Album.flac\" WAVE\n  TRACK 01 AUDIO\n    TITLE \"Ext 1\"\n    INDEX 01 00:00:00\n  TRACK 02 AUDIO\n    TITLE \"Ext 2\"\n    INDEX 01 00:01:00\n  TRACK 03 AUDIO\n    TITLE \"Ext 3\"\n    INDEX 01 00:02:00\n",
+    )
+    .unwrap();
+    let ext_cue_canon = crate::support::canonicalize(&ext_cue).unwrap();
+    let ext_cue_str = crate::support::path_to_string(&ext_cue_canon);
+    let fifth = scan_library_root(&db, &root, &ScanOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(fifth.failed, 0);
+    let ids = repo.query_track_ids(&Default::default()).unwrap();
+    assert_eq!(ids.len(), 3);
+    for detail in repo.get_tracks(&ids).unwrap() {
+        assert_eq!(detail.row.cue_path.as_deref(), Some(ext_cue_str.as_str()));
+        assert!(detail.row.title.as_deref().unwrap().starts_with("Ext "));
+    }
+
+    // 6. Malformed embedded CUESHEET logs warning and falls back to standalone track.
+    let bad_flac = root.join("Malformed.flac");
+    super::common::convert(&wav, &bad_flac, &["-c:a", "flac"]);
+    write_audio_metadata(
+        &bad_flac,
+        &TaglibWriteOptions {
+            properties: Some(std::collections::BTreeMap::from([
+                ("TITLE".into(), vec!["Fallback Single".into()]),
+                ("CUESHEET".into(), vec!["TRACK 01 AUDIO\n".into()]),
+            ])),
+            pictures: None,
+            id3v2_version: None,
+        },
+    )
+    .unwrap();
+    let sixth = scan_library_root(&db, &root, &ScanOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(sixth.failed, 0);
+    let bad_str = crate::support::path_to_string(&crate::support::canonicalize(&bad_flac).unwrap());
+    let ids = repo.query_track_ids(&Default::default()).unwrap();
+    let all = repo.get_tracks(&ids).unwrap();
+    let bad_row = all.iter().find(|d| d.row.path == bad_str).unwrap();
+    assert_eq!(bad_row.track_key, format!("file:{bad_str}"));
+    assert!(bad_row.row.cue_path.is_none());
+    assert_eq!(bad_row.row.title.as_deref(), Some("Fallback Single"));
+}
+
+#[tokio::test]
+async fn embedded_flac_block5_binary_cuesheet_expands_fallback_tracks() {
+    let scratch = Scratch::new();
+    let root = scratch.path("block5");
+    fs::create_dir_all(&root).unwrap();
+    let wav = scratch.path("source.wav");
+    write_sine_wav(&wav, 44_100, 2_000);
+    let flac = root.join("Disc.flac");
+    super::common::convert(&wav, &flac, &["-c:a", "flac"]);
+    inject_flac_block5_cuesheet(
+        &flac,
+        &[
+            (1, 0, Some("USRC12300001")),
+            (2, 44_100, Some("USRC12300002")),
+        ],
+        88_200,
+    );
+
+    let parsed = crate::cue::read_flac_binary_cuesheet(&flac)
+        .unwrap()
+        .expect("block 5 present");
+    assert_eq!(parsed.tracks.len(), 2);
+    assert_eq!(parsed.tracks[0].index01_sample, 0);
+    assert_eq!(parsed.tracks[1].index01_sample, 44_100);
+    assert_eq!(parsed.tracks[1].isrc.as_deref(), Some("USRC12300002"));
+
+    let db = open_db();
+    let repo = LibraryRepository::new(db.clone());
+    let report = scan_library_root(&db, &root, &ScanOptions::default())
+        .await
+        .unwrap();
+    assert_eq!((report.added, report.failed), (2, 0));
+
+    let ids = repo.query_track_ids(&Default::default()).unwrap();
+    let mut rows = repo.get_tracks(&ids).unwrap();
+    rows.sort_by_key(|d| d.row.cue_track_no);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].row.title.as_deref(), Some("Track 01"));
+    assert_eq!(rows[1].row.title.as_deref(), Some("Track 02"));
+    assert_eq!(rows[0].row.cue_start_ms, Some(0));
+    assert_eq!(rows[0].row.cue_end_ms, Some(1_000));
+    assert_eq!(rows[1].row.cue_start_ms, Some(1_000));
+    assert_eq!(rows[1].row.cue_end_ms, Some(2_000));
+}
+
+struct Block5TrackSpec<'a> {
+    track_no: u8,
+    sample_offset: u64,
+    track_flags: u8,
+    isrc: Option<&'a str>,
+    indices: &'a [(u8, u64)],
+}
+
+fn inject_flac_block5_custom(path: &Path, tracks: &[Block5TrackSpec<'_>], lead_out: u64) {
+    let mut data = fs::read(path).expect("read flac");
+    assert_eq!(&data[..4], b"fLaC");
+    let mut pos = 4_usize;
+    let mut last_hdr;
+    loop {
+        let hdr = data[pos];
+        let is_last = (hdr & 0x80) != 0;
+        let len = ((usize::from(data[pos + 1])) << 16)
+            | ((usize::from(data[pos + 2])) << 8)
+            | usize::from(data[pos + 3]);
+        last_hdr = pos;
+        pos += 4 + len;
+        if is_last {
+            break;
+        }
+    }
+    data[last_hdr] &= 0x7f;
+
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&[0_u8; 128]);
+    payload.extend_from_slice(&88_200_u64.to_be_bytes());
+    payload.push(0x80);
+    payload.extend_from_slice(&[0_u8; 258]);
+    payload.push(u8::try_from(tracks.len() + 1).expect("track count"));
+
+    for spec in tracks {
+        payload.extend_from_slice(&spec.sample_offset.to_be_bytes());
+        payload.push(spec.track_no);
+        let mut isrc_buf = [0_u8; 12];
+        if let Some(code) = spec.isrc {
+            let bytes = code.as_bytes();
+            let n = bytes.len().min(12);
+            isrc_buf[..n].copy_from_slice(&bytes[..n]);
+        }
+        payload.extend_from_slice(&isrc_buf);
+        payload.push(spec.track_flags);
+        payload.extend_from_slice(&[0_u8; 13]);
+        payload.push(u8::try_from(spec.indices.len()).expect("index count"));
+        for &(index_no, rel_offset) in spec.indices {
+            payload.extend_from_slice(&rel_offset.to_be_bytes());
+            payload.push(index_no);
+            payload.extend_from_slice(&[0_u8; 3]);
+        }
+    }
+    payload.extend_from_slice(&lead_out.to_be_bytes());
+    payload.push(170);
+    payload.extend_from_slice(&[0_u8; 12]);
+    payload.push(0);
+    payload.extend_from_slice(&[0_u8; 13]);
+    payload.push(0);
+
+    let len_bytes = payload.len();
+    let block_hdr = [
+        0x80 | 5,
+        ((len_bytes >> 16) & 0xff) as u8,
+        ((len_bytes >> 8) & 0xff) as u8,
+        (len_bytes & 0xff) as u8,
+    ];
+    let mut out = Vec::with_capacity(data.len() + 4 + payload.len());
+    out.extend_from_slice(&data[..pos]);
+    out.extend_from_slice(&block_hdr);
+    out.extend_from_slice(&payload);
+    out.extend_from_slice(&data[pos..]);
+    fs::write(path, out).expect("write flac with custom block 5");
+}
+
+#[tokio::test]
+async fn embedded_flac_block5_high_rate_pregap_and_data_track_filter() {
+    for sample_rate in [48_000_u32, 96_000_u32] {
+        let scratch = Scratch::new();
+        let root = scratch.path(&format!("block5-{sample_rate}"));
+        fs::create_dir_all(&root).unwrap();
+        let wav = scratch.path("source.wav");
+        write_sine_wav(&wav, sample_rate, 3_000);
+        let flac = root.join("HiRes.flac");
+        super::common::convert(&wav, &flac, &["-c:a", "flac"]);
+
+        let sr = u64::from(sample_rate);
+        let pregap_samples = sr * 3 / 5; // 600 ms = 45 exact CUE frames at 75 fps
+        inject_flac_block5_custom(
+            &flac,
+            &[
+                // Track 1 (audio): INDEX 00 pregap at 0, INDEX 01 at 600 ms.
+                Block5TrackSpec {
+                    track_no: 1,
+                    sample_offset: 0,
+                    track_flags: 0x00,
+                    isrc: Some("JPKI02500001"),
+                    indices: &[(0, 0), (1, pregap_samples)],
+                },
+                // Track 2 (audio): INDEX 00 pregap at 1000 ms, INDEX 01 at 1600 ms.
+                Block5TrackSpec {
+                    track_no: 2,
+                    sample_offset: sr,
+                    track_flags: 0x00,
+                    isrc: Some("JPKI02500002"),
+                    indices: &[(0, 0), (1, pregap_samples)],
+                },
+                // Track 3 (non-audio data track: bit 7 set = 0x80): must be excluded.
+                Block5TrackSpec {
+                    track_no: 3,
+                    sample_offset: sr * 2,
+                    track_flags: 0x80,
+                    isrc: None,
+                    indices: &[(1, 0)],
+                },
+            ],
+            sr * 3,
+        );
+
+        let parsed = crate::cue::read_flac_binary_cuesheet(&flac)
+            .unwrap()
+            .expect("block 5 present");
+        assert_eq!(
+            parsed.tracks.len(),
+            2,
+            "data track 0x80 and lead-out 170 excluded at {sample_rate} Hz"
+        );
+        assert_eq!(parsed.lead_out_samples, Some(sr * 3));
+        assert_eq!(parsed.tracks[0].index01_sample, pregap_samples);
+        assert_eq!(parsed.tracks[1].index01_sample, sr + pregap_samples);
+
+        let db = open_db();
+        let repo = LibraryRepository::new(db.clone());
+        let report = scan_library_root(&db, &root, &ScanOptions::default())
+            .await
+            .unwrap();
+        assert_eq!((report.added, report.failed), (2, 0));
+
+        let ids = repo.query_track_ids(&Default::default()).unwrap();
+        let mut rows = repo.get_tracks(&ids).unwrap();
+        rows.sort_by_key(|d| d.row.cue_track_no);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].row.sample_rate, Some(i64::from(sample_rate)));
+        assert_eq!(rows[0].row.title.as_deref(), Some("Track 01"));
+        assert_eq!(rows[0].row.cue_start_ms, Some(600));
+        assert_eq!(rows[0].row.cue_end_ms, Some(1_600));
+        assert_eq!(rows[1].row.title.as_deref(), Some("Track 02"));
+        assert_eq!(rows[1].row.cue_start_ms, Some(1_600));
+        assert_eq!(rows[1].row.cue_end_ms, Some(3_000));
     }
 }

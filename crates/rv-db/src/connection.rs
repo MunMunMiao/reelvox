@@ -6,6 +6,7 @@
 //! In-memory databases cannot share their pages with a second connection, so their reads
 //! use the writer.
 
+use crate::column_presets_repo::ensure_default_column_preset;
 use crate::library_stats::StatsCache;
 use crate::migrations::{ensure_default_worklist, run_schema_migrations};
 use crate::schema::{DatabaseError, DbResult};
@@ -501,6 +502,7 @@ impl LibraryDatabase {
         let mut conn = conn;
         run_schema_migrations(&mut conn)?;
         let default_worklist_id = ensure_default_worklist(&mut conn)?;
+        let _ = ensure_default_column_preset(&conn)?;
         let last_changes = AtomicU64::new(conn.total_changes());
         let last_schema = AtomicI64::new(main_schema_version(&conn).unwrap_or(0));
         Ok(Self {

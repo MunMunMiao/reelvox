@@ -189,7 +189,13 @@ expected_components() {
     protocol) csv=$FFMPEG_PROTOCOLS ;;
     demuxer)  csv=$FFMPEG_DEMUXERS ;;
     decoder)  csv=$FFMPEG_DECODERS ;;
-    encoder)  csv=$FFMPEG_ENCODERS ;;
+    encoder)
+      csv=$FFMPEG_ENCODERS
+      case "$PLATFORM" in
+        macos-arm64)   csv="$csv,aac_at" ;;
+        windows-amd64) csv="$csv,aac_mf" ;;
+      esac
+      ;;
     muxer)    csv=$FFMPEG_MUXERS ;;
     parser)   csv=$FFMPEG_PARSERS ;;
     filter)   csv=$FFMPEG_FILTERS ;;
@@ -320,7 +326,8 @@ check_pe_binary() {
     lower=$(printf '%s' "$dll" | tr '[:upper:]' '[:lower:]')
     case "$lower" in
       kernel32.dll|user32.dll|advapi32.dll|bcrypt.dll|bcryptprimitives.dll|\
-      ole32.dll|shell32.dll|shlwapi.dll|ws2_32.dll|psapi.dll|ntdll.dll|\
+      ole32.dll|oleaut32.dll|shell32.dll|shlwapi.dll|ws2_32.dll|psapi.dll|ntdll.dll|\
+      mfplat.dll|mfreadwrite.dll|mf.dll|propsys.dll|\
       ucrtbase.dll|vcruntime*.dll|msvcp*.dll|api-ms-win-*.dll|ext-ms-win-*.dll)
         ;;
       *)

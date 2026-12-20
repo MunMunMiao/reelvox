@@ -9,15 +9,14 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Mutex};
 
 use gpui_kit::SharedString;
-use gpui_kit::base::text::{MarkdownExtensions, editor_host::parse_markdown};
-use gpui_kit::component::text::markdown_ast::Node;
+use gpui_kit::base::text::{MarkdownExtensions, editor_host::parse_markdown, markdown_ast::Node};
 use rv_app::is_safe_external_url;
 use rv_core::ChatTurnUsage;
 
 use super::ConversationView;
 use super::message_parts::{
-    ActivityItem, ChatMessage, MessagePart, MessageSegment, ToolCallState, ToolStatus,
-    group_message_parts, plain_assistant_text, result_batch,
+    ActivityItem, ChatMessage, MessagePart, MessageSegment, ToolApprovalState, ToolCallState,
+    ToolStatus, group_message_parts, plain_assistant_text, result_batch,
 };
 
 const MAX_MARKDOWN_REF_CACHE_ENTRIES: usize = 512;
@@ -40,6 +39,9 @@ pub(crate) enum CachedSegment {
     },
     WriteCard {
         call: ToolCallState,
+    },
+    ToolApproval {
+        approval: ToolApprovalState,
     },
     Text {
         id: SharedString,
@@ -68,8 +70,6 @@ pub(crate) enum CachedMessage {
         plain_text: SharedString,
         streaming: bool,
         usage: Option<ChatTurnUsage>,
-        latency_ms: Option<u64>,
-        tps: Option<f64>,
         raw: ChatMessage,
     },
 }
@@ -422,6 +422,9 @@ fn build_cached_message(
                         items: Arc::from(items),
                     },
                     MessageSegment::WriteCard { call, .. } => CachedSegment::WriteCard { call },
+                    MessageSegment::ToolApproval { approval, .. } => {
+                        CachedSegment::ToolApproval { approval }
+                    }
                     MessageSegment::Text { id, content } => {
                         let (code_offsets, links, code_blocks) = cached_markdown_refs(&content);
                         CachedSegment::Text {
@@ -449,8 +452,6 @@ fn build_cached_message(
                 plain_text,
                 streaming,
                 usage,
-                latency_ms,
-                tps,
                 raw,
             })
         }

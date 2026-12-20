@@ -47,10 +47,10 @@ pub(super) fn resolve_strategy_for(
     let model = model
         .filter(|model| !model.trim().is_empty())
         .unwrap_or_else(|| {
-            if provider.id == conversation.provider_id {
+            if provider.id == conversation.provider_id && !conversation.model.trim().is_empty() {
                 conversation.model
             } else {
-                provider.default_model.clone()
+                crate::view_model::first_enabled_model_id(&provider).to_owned()
             }
         });
     let portable = rv_ai::compaction_strategy_key(&provider, &model, CONTEXT_BUDGET);

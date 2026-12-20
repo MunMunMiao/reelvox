@@ -2,7 +2,7 @@
 
 use crate::ids::{
     AttentionReason, FileFailureCode, LibraryView, ListField, MissingField, SearchColumn, SortDir,
-    SortField,
+    SortField, WorklistMode,
 };
 use crate::wire::wire_structs;
 use serde::{Deserialize, Serialize};
@@ -96,8 +96,15 @@ wire_structs! {
         id: i64, path: String, added_at: String, @null last_scan_at: String,
     }
     camel eq pub struct WorklistSummary {
-        id: i64, name: String, position: i64, is_default: bool, track_count: i64,
-        created_at: String, updated_at: String,
+        id: i64,
+        name: String,
+        position: i64,
+        is_default: bool,
+        #[serde(default)] kind: WorklistMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")] watched_root_path: Option<String>,
+        track_count: i64,
+        created_at: String,
+        updated_at: String,
     }
     plain eq pub struct FileFailure { path: String, code: FileFailureCode, message: String }
     camel eq pub struct ScanReport {
@@ -113,7 +120,16 @@ wire_structs! {
     plain eq pub struct PathParams { path: String }
     #[derive(Copy)]
     camel eq pub struct RemovedCount { removed_count: i64 }
-    camel eq pub struct CreateWorklistParams { name: String, @opt insert_at: i64 }
+    camel eq pub struct CreateWorklistParams {
+        name: String,
+        @opt insert_at: i64,
+        @opt watched_root_path: String,
+        @opt column_preset_id: i64,
+    }
+    camel eq pub struct BindWatchedFolderParams {
+        worklist_id: i64,
+        watched_root_path: String,
+    }
     camel eq pub struct RenameWorklistParams { worklist_id: i64, name: String }
     camel eq pub struct ReorderWorklistsParams { ordered_ids: Vec<i64> }
     camel eq pub struct DuplicateWorklistParams { worklist_id: i64, name: String }
@@ -167,5 +183,15 @@ wire_structs! {
         order: Vec<i64>,
         /// Members whose stored position was rewritten.
         repositioned_track_ids: Vec<i64>,
+    }
+}
+
+impl WorklistSummary {
+    /// Whether this playlist is bound to a live watched directory (`监听列表`).
+    ///
+    /// Watched-folder playlists show a leading folder icon on their tab and forbid manual track
+    /// additions, paste, drag-in, or manual track removal.
+    pub fn is_watched_folder(&self) -> bool {
+        self.kind == WorklistMode::WatchedFolder || self.watched_root_path.is_some()
     }
 }

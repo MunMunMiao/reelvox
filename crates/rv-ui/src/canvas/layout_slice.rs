@@ -1,4 +1,4 @@
-//! Thin `rv-ui` adapter over [`rv_ui_kit::components::springboard::SpringboardState`].
+//! Thin `rv-ui` adapter over [`rv_components::springboard::SpringboardState`].
 //!
 //! All grid geometry, comfort-capped tracks, drag/resize/tear-off sessions, and spring motion
 //! live in `rv-ui-kit`. This slice keeps only what the host still needs: the shared viewport
@@ -13,13 +13,13 @@ use gpui_kit::{
     App, AppContext as _, Bounds, Context, Entity, Pixels, Point, SharedString, Size, Subscription,
     px, size,
 };
+use rv_components::springboard::{
+    self, ConstraintsResolver, SpringboardConfig, SpringboardEvent, SpringboardItem,
+    SpringboardState, SpringboardTabMeta, TileConstraints,
+};
 use rv_core::{
     CanvasItem, CanvasResizeMode, CanvasSizePx, MIN_STAGE_HEIGHT, MIN_STAGE_WIDTH,
     MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, TOP_BAR_HEIGHT, TabRecord, WorkspaceState,
-};
-use rv_ui_kit::components::springboard::{
-    self, ConstraintsResolver, SpringboardConfig, SpringboardEvent, SpringboardItem,
-    SpringboardState, SpringboardTabMeta, TileConstraints,
 };
 
 use crate::plugins::{PluginEntryMap, PluginRegistry};
@@ -51,24 +51,27 @@ pub(crate) fn compute_min_window_px(
     resize_mode: CanvasResizeMode,
     in_window_menu_height: f32,
 ) -> (f32, f32) {
-    let base_min_h = MIN_WINDOW_HEIGHT as f32 + in_window_menu_height;
+    let chrome_h =
+        TOP_BAR_HEIGHT as f32 + crate::layout::STATUS_FOOTER_HEIGHT_PX + in_window_menu_height;
+    let base_min_h =
+        MIN_WINDOW_HEIGHT as f32 + crate::layout::STATUS_FOOTER_HEIGHT_PX + in_window_menu_height;
     match resize_mode {
         CanvasResizeMode::FollowNoOverflow => (
             (min_stage_px.width as f32).max(MIN_WINDOW_WIDTH as f32),
-            (min_stage_px.height as f32 + TOP_BAR_HEIGHT as f32 + in_window_menu_height)
-                .max(base_min_h),
+            (min_stage_px.height as f32 + chrome_h).max(base_min_h),
         ),
         CanvasResizeMode::FixedScroll => (MIN_WINDOW_WIDTH as f32, base_min_h),
     }
 }
 
-fn stage_bounds_for(vp_size: Size<Pixels>) -> Bounds<Pixels> {
-    let stage_top = TOP_BAR_HEIGHT as f32 + crate::menu::IN_WINDOW_MENU_HEIGHT;
+fn stage_bounds_for(vp_size: Size<Pixels>, in_window_menu_height: f32) -> Bounds<Pixels> {
+    let stage_top = TOP_BAR_HEIGHT as f32 + in_window_menu_height;
+    let footer_h = crate::layout::STATUS_FOOTER_HEIGHT_PX;
     Bounds {
         origin: Point::new(px(0.), px(stage_top)),
         size: size(
             px(f32::from(vp_size.width).max(1.0)),
-            px((f32::from(vp_size.height) - stage_top).max(1.0)),
+            px((f32::from(vp_size.height) - stage_top - footer_h).max(1.0)),
         ),
     }
 }
@@ -160,6 +163,7 @@ pub struct CanvasLayoutSlice {
     pub(crate) resize_mode: CanvasResizeMode,
     pub(crate) rtl: bool,
     pub(crate) editing: bool,
+    pub(crate) in_window_menu_height: f32,
     pub(crate) pane_sizes: HashMap<String, Size<Pixels>>,
     pub(crate) selected_item_id: Option<String>,
     pub(crate) active: bool,
@@ -177,6 +181,7 @@ impl CanvasLayoutSlice {
         viewport: SharedViewport,
         rtl: bool,
         editing: bool,
+        in_window_menu_height: f32,
         workspace: &WorkspaceState,
         entries: Option<&PluginEntryMap>,
         cx: &mut Context<Self>,
@@ -186,7 +191,7 @@ impl CanvasLayoutSlice {
             .map(|guard| *guard)
             .unwrap_or(FALLBACK_VIEWPORT_SIZE);
         let entries = entries.cloned().unwrap_or_default();
-        let stage_bounds = stage_bounds_for(vp_size);
+        let stage_bounds = stage_bounds_for(vp_size, in_window_menu_height);
         let config = config_for(workspace, rtl, editing);
         let constraints = constraints_for_tabs(&workspace.tabs, &entries);
         let springboard = cx.new(|_| SpringboardState::new(config, constraints.clone()));
@@ -216,11 +221,12 @@ impl CanvasLayoutSlice {
             min_window_px: compute_min_window_px(
                 fallback_fixed,
                 workspace.resize_mode,
-                crate::menu::IN_WINDOW_MENU_HEIGHT,
+                in_window_menu_height,
             ),
             resize_mode: workspace.resize_mode,
             rtl,
             editing,
+            in_window_menu_height,
             pane_sizes: HashMap::new(),
             selected_item_id: None,
             active: false,
@@ -256,13 +262,14 @@ impl CanvasLayoutSlice {
         self.min_window_px = compute_min_window_px(
             self.min_stage_px,
             self.resize_mode,
-            crate::menu::IN_WINDOW_MENU_HEIGHT,
+            self.in_window_menu_height,
         );
     }
 
     pub(crate) fn sync(
         &mut self,
         rtl: bool,
+        in_window_menu_height: f32,
         workspace: &WorkspaceState,
         entries: Option<&PluginEntryMap>,
         cx: &mut Context<Self>,
@@ -271,7 +278,18 @@ impl CanvasLayoutSlice {
             self.entries = entries.clone();
         }
         self.rtl = rtl;
+        self.in_window_menu_height = in_window_menu_height;
         self.resize_mode = workspace.resize_mode;
+        if let Ok(guard) = self.viewport.lock() {
+            let next_bounds = stage_bounds_for(*guard, in_window_menu_height);
+            if self.stage_bounds != next_bounds {
+                self.stage_bounds = next_bounds;
+                let sb = self.springboard.clone();
+                sb.update(cx, |state, _| {
+                    let _ = state.note_stage_bounds_quiet(next_bounds);
+                });
+            }
+        }
         self.layout_epoch = self.layout_epoch.saturating_add(1);
         let config = config_for(workspace, rtl, self.editing);
         let constraints = constraints_for_tabs(&workspace.tabs, &self.entries);
@@ -303,6 +321,7 @@ impl CanvasLayoutSlice {
     pub(crate) fn note_viewport_size(
         &mut self,
         vp_size: Size<Pixels>,
+        in_window_menu_height: f32,
         workspace: &WorkspaceState,
         entries: Option<&PluginEntryMap>,
     ) -> bool {
@@ -312,7 +331,8 @@ impl CanvasLayoutSlice {
         if let Ok(mut guard) = self.viewport.lock() {
             *guard = vp_size;
         }
-        let next_bounds = stage_bounds_for(vp_size);
+        self.in_window_menu_height = in_window_menu_height;
+        let next_bounds = stage_bounds_for(vp_size, in_window_menu_height);
         let changed = self.stage_bounds != next_bounds || self.resize_mode != workspace.resize_mode;
         self.stage_bounds = next_bounds;
         self.resize_mode = workspace.resize_mode;

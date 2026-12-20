@@ -12,7 +12,7 @@ use base64::{alphabet, engine::DecodePaddingMode};
 use rv_core::{
     ApplyEditsResult, CoverEdit, EditBatchDiff, EditBatchDiffItem, EditSource, FieldAction,
     FieldDiff, TagValuePolicy, TrackDetail, TrackEditPlan, UndoBatchResult, UnsavedWarning,
-    is_ecmascript_whitespace, validate_tag_value,
+    VirtualSubtrackLocator, is_ecmascript_whitespace, validate_tag_value,
 };
 use rv_db::{
     DatabaseError, LibraryDatabase, LibraryRepository, NewTrack, OptionalExtension, cover_hash,
@@ -23,8 +23,10 @@ use tokio::sync::OwnedMutexGuard;
 use uuid::Uuid;
 
 use crate::cue::{
-    CueError, CueErrorCode, CueFieldPatch, CueSheet, CueTrackPatch, cue_sheet_to_new_tracks,
-    decode_cue_buffer, parse_cue_sheet_with_taglib, rewrite_cue_text, validate_cue_file_path,
+    CueError, CueErrorCode, CueFieldPatch, CueSheet, CueTrackPatch, EmbeddedCueAudioMeta,
+    cue_sheet_to_new_tracks, decode_cue_buffer, is_embedded_cue_row, parse_cue_sheet_with_taglib,
+    parse_embedded_cue_sheet, read_flac_binary_cuesheet, rewrite_cue_text,
+    synthesize_cue_text_from_flac_block5, validate_cue_file_path,
 };
 use crate::lyrics::{
     SidecarWriteOp, decode_lyrics_bytes, read_sidecar_lrc_bytes, write_sidecar_lrc_atomic,
@@ -258,6 +260,250 @@ pub struct ApplyEditsRequest {
     pub edits: Vec<TrackEditPlan>,
 }
 
+/// Read-only and write-capability flags for a track inspected in the unified
+/// foobar2000-style single/multi-track Properties & Artwork editor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrackEditCapabilities {
+    /// `true` when the track originates from a read-only container or virtual slice
+    /// (`.iso` SACD, `.dff` DSDIFF, external `.cue` virtual track, `shorten`, missing file,
+    /// or OS read-only file).
+    pub is_read_only_source: bool,
+    /// Whether tag fields may be saved for this track (external `.cue` sheets permit CUE-text
+    /// tag writes when writable even though the audio slice itself is a virtual track).
+    pub can_write_tags: bool,
+    /// Whether embedded cover artwork may be written for this track.
+    pub can_write_cover: bool,
+    /// `true` for `.iso` SACD and `.dff` DSDIFF virtual subtracks.
+    pub is_virtual_subtrack: bool,
+    /// `true` for external or embedded `.cue` virtual subtracks.
+    pub is_cue_virtual_track: bool,
+    /// `true` specifically for embedded CUESHEET virtual subtracks.
+    pub is_embedded_cue_track: bool,
+    /// Static reason code when `is_read_only_source` or `!can_write_tags`.
+    pub read_only_reason: Option<&'static str>,
+}
+
+/// Inspects whether `detail` is a read-only `.iso / .dff / CUE` virtual track or a writable
+/// audio file for unified single/multi-track tag and artwork editing.
+pub fn inspect_track_edit_capabilities(detail: &TrackDetail) -> TrackEditCapabilities {
+    let subtrack = VirtualSubtrackLocator::from_track_key(&detail.track_key).map(|(_, loc)| loc);
+    let container = detail.row.container.as_str();
+    let is_sacd_iso =
+        container == "sacd-iso" || matches!(subtrack, Some(VirtualSubtrackLocator::Sacd { .. }));
+    let is_dsdiff =
+        container == "dsdiff" || matches!(subtrack, Some(VirtualSubtrackLocator::DffTrack { .. }));
+    let is_virtual_subtrack = is_sacd_iso || is_dsdiff || subtrack.is_some();
+    let is_embedded_cue_track = detail
+        .row
+        .cue_path
+        .as_deref()
+        .is_some_and(|cp| is_embedded_cue_row(&detail.row.path, Some(cp)))
+        && detail.row.cue_track_no.is_some();
+    let is_external_cue_track = detail.row.cue_path.is_some() && !is_embedded_cue_track;
+    let is_cue_virtual_track = is_embedded_cue_track || is_external_cue_track;
+
+    if is_sacd_iso {
+        return TrackEditCapabilities {
+            is_read_only_source: true,
+            can_write_tags: false,
+            can_write_cover: false,
+            is_virtual_subtrack: true,
+            is_cue_virtual_track: false,
+            is_embedded_cue_track: false,
+            read_only_reason: Some("sacd-iso"),
+        };
+    }
+    if is_dsdiff {
+        return TrackEditCapabilities {
+            is_read_only_source: true,
+            can_write_tags: false,
+            can_write_cover: false,
+            is_virtual_subtrack: true,
+            is_cue_virtual_track: false,
+            is_embedded_cue_track: false,
+            read_only_reason: Some("dsdiff"),
+        };
+    }
+    if container == "shorten" {
+        return TrackEditCapabilities {
+            is_read_only_source: true,
+            can_write_tags: false,
+            can_write_cover: false,
+            is_virtual_subtrack,
+            is_cue_virtual_track,
+            is_embedded_cue_track,
+            read_only_reason: Some("shorten"),
+        };
+    }
+    if detail.row.missing {
+        return TrackEditCapabilities {
+            is_read_only_source: true,
+            can_write_tags: false,
+            can_write_cover: false,
+            is_virtual_subtrack,
+            is_cue_virtual_track,
+            is_embedded_cue_track,
+            read_only_reason: Some("missing"),
+        };
+    }
+    if !detail.row.writable || detail.row.scan_error {
+        return TrackEditCapabilities {
+            is_read_only_source: true,
+            can_write_tags: false,
+            can_write_cover: false,
+            is_virtual_subtrack,
+            is_cue_virtual_track,
+            is_embedded_cue_track,
+            read_only_reason: Some("read-only"),
+        };
+    }
+    if is_external_cue_track {
+        let cue_writable = detail.row.cue_path.as_deref().is_some_and(|cp| {
+            let cue_p = Path::new(cp);
+            if cue_p.exists() {
+                ensure_writable(cue_p, true).is_ok()
+            } else {
+                detail.row.writable
+            }
+        });
+        return TrackEditCapabilities {
+            is_read_only_source: true,
+            can_write_tags: cue_writable,
+            can_write_cover: false,
+            is_virtual_subtrack: false,
+            is_cue_virtual_track: true,
+            is_embedded_cue_track: false,
+            read_only_reason: Some(if cue_writable {
+                "cue-virtual-track"
+            } else {
+                "cue-read-only"
+            }),
+        };
+    }
+
+    let path = Path::new(&detail.row.path);
+    let file_writable = if path.exists() {
+        ensure_writable(path, false).is_ok()
+    } else {
+        detail.row.writable
+    };
+    let supports_cover = container != "w64";
+    TrackEditCapabilities {
+        is_read_only_source: !file_writable,
+        can_write_tags: file_writable,
+        can_write_cover: file_writable && supports_cover,
+        is_virtual_subtrack,
+        is_cue_virtual_track,
+        is_embedded_cue_track,
+        read_only_reason: (!file_writable).then_some("read-only"),
+    }
+}
+
+/// Request for foobar2000-style unified single-track or multi-track tag and artwork editing.
+#[derive(Debug, Clone)]
+pub struct UnifiedMetadataEditRequest {
+    pub taglib: Option<Arc<dyn TaglibExecutor>>,
+    pub track_ids: Vec<i64>,
+    /// Shared field actions across all selected tracks (`FieldAction::Keep` leaves each
+    /// track's existing value untouched, preserving `<multiple values>` fields).
+    pub shared_fields: BTreeMap<String, FieldAction>,
+    /// Optional per-track field overrides (e.g., individual track numbers or titles edited in
+    /// a multi-track Properties table), taking precedence over `shared_fields`.
+    pub per_track_fields: BTreeMap<i64, BTreeMap<String, FieldAction>>,
+    /// Shared cover artwork action (`None` or `Some(CoverEdit::Keep)` preserves existing covers).
+    pub cover: Option<CoverEdit>,
+    /// Optional explicit edit source (`None` auto-selects `UiSingle` for 1 track, `UiBatch` for >1).
+    pub source: Option<EditSource>,
+    pub summary: String,
+    pub data_dir: PathBuf,
+}
+
+/// Expands foobar2000-style unified `shared_fields`, `per_track_fields`, and `cover` into
+/// deduplicated per-track [`TrackEditPlan`] entries.
+pub fn build_unified_track_edit_plans(
+    track_ids: &[i64],
+    shared_fields: &BTreeMap<String, FieldAction>,
+    per_track_fields: &BTreeMap<i64, BTreeMap<String, FieldAction>>,
+    cover: Option<&CoverEdit>,
+) -> Vec<TrackEditPlan> {
+    let mut normalized_shared = BTreeMap::new();
+    for (raw_key, action) in shared_fields {
+        let key = normalize_tag_key(raw_key);
+        if !key.is_empty() && !matches!(action, FieldAction::Keep) {
+            normalized_shared.insert(key, action.clone());
+        }
+    }
+    let effective_cover = cover.filter(|c| !matches!(c, CoverEdit::Keep)).cloned();
+
+    let mut seen = HashSet::with_capacity(track_ids.len());
+    let mut plans = Vec::with_capacity(track_ids.len());
+    for &track_id in track_ids {
+        if !seen.insert(track_id) {
+            continue;
+        }
+        let mut fields = normalized_shared.clone();
+        if let Some(overrides) = per_track_fields.get(&track_id) {
+            for (raw_key, action) in overrides {
+                let key = normalize_tag_key(raw_key);
+                if key.is_empty() {
+                    continue;
+                }
+                if matches!(action, FieldAction::Keep) {
+                    fields.remove(&key);
+                } else {
+                    fields.insert(key, action.clone());
+                }
+            }
+        }
+        plans.push(TrackEditPlan {
+            track_id,
+            fields,
+            cover: effective_cover.clone(),
+        });
+    }
+    plans
+}
+
+/// Applies foobar2000-style unified single-track or multi-track tag & cover edits under the
+/// per-path write gate and atomic undo journal.
+pub async fn apply_unified_metadata_edits(
+    handle: &LibraryDatabase,
+    request: &UnifiedMetadataEditRequest,
+) -> Result<ApplyEditsResult, EditError> {
+    apply_unified_metadata_edits_with_progress(handle, request, None).await
+}
+
+/// Progress-reporting variant of [`apply_unified_metadata_edits`].
+pub async fn apply_unified_metadata_edits_with_progress(
+    handle: &LibraryDatabase,
+    request: &UnifiedMetadataEditRequest,
+    on_progress: Option<Arc<dyn Fn(usize, usize) + Send + Sync>>,
+) -> Result<ApplyEditsResult, EditError> {
+    let edits = build_unified_track_edit_plans(
+        &request.track_ids,
+        &request.shared_fields,
+        &request.per_track_fields,
+        request.cover.as_ref(),
+    );
+    let source = request.source.unwrap_or(if edits.len() <= 1 {
+        EditSource::UiSingle
+    } else {
+        EditSource::UiBatch
+    });
+    apply_track_edits_with_progress(
+        handle,
+        &ApplyEditsRequest {
+            taglib: request.taglib.clone(),
+            source,
+            summary: request.summary.clone(),
+            data_dir: request.data_dir.clone(),
+            edits,
+        },
+        on_progress,
+    )
+    .await
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SidecarLrcSnapshot {
@@ -312,6 +558,25 @@ enum TrackSnapshot {
         #[serde(rename = "rawBase64")]
         raw_base64: String,
         properties: BTreeMap<String, Vec<String>>,
+    },
+    #[serde(rename = "embeddedCue")]
+    EmbeddedCue {
+        path: String,
+        #[serde(rename = "cueTrackNo")]
+        cue_track_no: i64,
+        #[serde(rename = "priorCuesheet")]
+        prior_cuesheet: Option<Vec<String>>,
+        properties: BTreeMap<String, Vec<String>>,
+        #[serde(rename = "hadCover")]
+        had_cover: bool,
+        #[serde(rename = "coverMime")]
+        cover_mime: Option<String>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            rename = "beforePictures"
+        )]
+        before_pictures: Option<Vec<PictureBackupRef>>,
     },
     /// A pure `.lrc` sidecar edit (or a CUE track whose lyrics live only in its sidecar).
     #[serde(rename = "sidecarLrc")]
@@ -528,12 +793,96 @@ pub async fn apply_track_edits_with_progress(
     let mut renamed_cue_sheets = Vec::new();
     let mut loop_error = None;
 
+    let mut embedded_groups: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, (_, detail)) in validated.iter().enumerate() {
+        if is_embedded_cue_row(&detail.row.path, detail.row.cue_path.as_deref())
+            && detail.row.cue_track_no.is_some()
+        {
+            embedded_groups
+                .entry(parallel_path_key(&detail.row.path))
+                .or_default()
+                .push(i);
+        }
+    }
+    let mut processed_embedded_paths = HashSet::new();
+    let mut completed_count = 0usize;
+
     let mut idx = 0usize;
     while idx < validated.len() {
         let (plan, detail) = validated[idx];
         if let Some(cue_path) = &detail.row.cue_path
             && detail.row.cue_track_no.is_some()
         {
+            if is_embedded_cue_row(&detail.row.path, Some(cue_path.as_str())) {
+                let path_key = parallel_path_key(&detail.row.path);
+                if !processed_embedded_paths.insert(path_key.clone()) {
+                    idx += 1;
+                    continue;
+                }
+                let group_indices = &embedded_groups[&path_key];
+                let group_items: Vec<(TrackEditPlan, TrackDetail)> = group_indices
+                    .iter()
+                    .map(|&i| (validated[i].0.clone(), validated[i].1.clone()))
+                    .collect();
+                let group_cover = group_items
+                    .iter()
+                    .rev()
+                    .filter_map(|(p, _)| p.cover.as_ref())
+                    .find(|c| !matches!(c, CoverEdit::Keep))
+                    .cloned();
+                let resolved_cover = match resolve_cover_cached(
+                    &repo,
+                    &mut cover_cache,
+                    group_cover.as_ref(),
+                    &taglib,
+                )
+                .await
+                {
+                    Ok(resolved) => resolved.cloned(),
+                    Err(error) => {
+                        loop_error = Some(error);
+                        break;
+                    }
+                };
+                let (undo_bg, taglib_bg) = (Arc::clone(&undo_covers), Arc::clone(&taglib));
+                let step = edit_off_thread(move || {
+                    apply_embedded_cue_group_sync(
+                        &undo_bg,
+                        &group_items,
+                        resolved_cover.as_ref(),
+                        &taglib_bg,
+                    )
+                })
+                .await;
+                match step {
+                    Ok(applied) => {
+                        if applied.replaced_cover {
+                            let group_ids: HashSet<i64> =
+                                applied.updated_track_ids.iter().copied().collect();
+                            cover_cache.retain(|(c, _)| {
+                                !matches!(c, CoverEdit::CopyFromTrack { source_track_id } if group_ids.contains(source_track_id))
+                            });
+                        }
+                        if let Some(warn) = applied.unsaved_warning {
+                            unsaved_warnings.push(warn);
+                        }
+                        refreshed_rows.extend(applied.refreshed_rows);
+                        recorded.push(applied.recorded);
+                        let group_len = applied.updated_track_ids.len();
+                        updated_track_ids.extend(applied.updated_track_ids);
+                        completed_count += group_len;
+                        idx += 1;
+                        if let Some(report) = &on_progress {
+                            report(completed_count, validated.len());
+                        }
+                        continue;
+                    }
+                    Err(error) => {
+                        loop_error = Some(error);
+                        break;
+                    }
+                }
+            }
             let step = apply_cue_edit(
                 &mut recorded,
                 &mut refreshed_rows,
@@ -548,9 +897,10 @@ pub async fn apply_track_edits_with_progress(
             }
             renamed_cue_sheets.push(PathBuf::from(cue_path));
             updated_track_ids.push(detail.row.id);
+            completed_count += 1;
             idx += 1;
             if let Some(report) = &on_progress {
-                report(idx, validated.len());
+                report(completed_count, validated.len());
             }
             continue;
         }
@@ -604,7 +954,7 @@ pub async fn apply_track_edits_with_progress(
                 Arc::clone(&taglib),
                 on_progress.clone(),
             );
-            let (total_all, base_done) = (validated.len(), idx);
+            let (total_all, base_done) = (validated.len(), completed_count);
             edit_off_thread(move || {
                 let workers = parallel_io_workers(run_jobs.len());
                 Ok(run_parallel_indexed(
@@ -650,6 +1000,7 @@ pub async fn apply_track_edits_with_progress(
                     refreshed_rows.push(applied.refreshed_row);
                     recorded.push(applied.recorded);
                     updated_track_ids.push(track_id);
+                    completed_count += 1;
                 }
                 Err(error) if failed_in_run.is_none() => failed_in_run = Some(error),
                 Err(_) => {}
@@ -920,7 +1271,7 @@ fn sidecar_after_snapshot(path: &Path, op: &SidecarWriteOp) -> Option<SidecarLrc
         SidecarWriteOp::Write(text) => Some(SidecarLrcSnapshot {
             path: path_to_string(path),
             raw_base64: Some(STANDARD.encode(text.as_bytes())),
-            preview_text: Some(text.clone()),
+            preview_text: Some(text.strip_prefix('\u{feff}').unwrap_or(text).to_owned()),
         }),
         SidecarWriteOp::Delete => Some(SidecarLrcSnapshot {
             path: path_to_string(path),
@@ -1045,12 +1396,40 @@ fn record_edits(
 ) -> Result<Option<i64>, EditError> {
     if !refreshed_rows.is_empty() {
         let deduped = dedup_refreshed_rows(refreshed_rows);
-        LibraryRepository::new(handle.clone()).upsert_tracks(&deduped)?;
+        let repo = LibraryRepository::new(handle.clone());
+        repo.upsert_tracks(&deduped)?;
+        prune_obsolete_embedded_cue_keys(&repo, &deduped)?;
     }
     if recorded.is_empty() {
         return Ok(None);
     }
     insert_batch(handle, source, summary, recorded).map(Some)
+}
+
+fn prune_obsolete_embedded_cue_keys(
+    repo: &LibraryRepository,
+    refreshed: &[NewTrack],
+) -> Result<(), EditError> {
+    let mut keep_by_path: HashMap<&str, HashSet<&str>> = HashMap::new();
+    for row in refreshed {
+        if is_embedded_cue_row(&row.path, row.cue_path.as_deref()) {
+            keep_by_path
+                .entry(row.path.as_str())
+                .or_default()
+                .insert(row.track_key.as_str());
+        }
+    }
+    for (path, keep_keys) in keep_by_path {
+        let existing = repo.list_embedded_cue_track_keys(path)?;
+        let obsolete: Vec<String> = existing
+            .into_iter()
+            .filter(|key| !keep_keys.contains(key.as_str()))
+            .collect();
+        if !obsolete.is_empty() {
+            repo.remove_tracks_by_keys(&obsolete)?;
+        }
+    }
+    Ok(())
 }
 
 fn dedup_refreshed_rows(rows: Vec<NewTrack>) -> Vec<NewTrack> {
@@ -1097,6 +1476,11 @@ pub fn get_edit_batch_diff(
                 had_cover,
                 before_pictures,
                 ..
+            }
+            | TrackSnapshot::EmbeddedCue {
+                had_cover,
+                before_pictures,
+                ..
             } => snapshot_cover_changed(
                 *had_cover,
                 row.before_cover_file.as_deref(),
@@ -1106,9 +1490,10 @@ pub fn get_edit_batch_diff(
             _ => false,
         };
         let path = match &before {
-            TrackSnapshot::File { path, .. } => path.clone(),
+            TrackSnapshot::File { path, .. }
+            | TrackSnapshot::EmbeddedCue { path, .. }
+            | TrackSnapshot::SidecarLrc { path, .. } => path.clone(),
             TrackSnapshot::Cue { cue_path, .. } => cue_path.clone(),
-            TrackSnapshot::SidecarLrc { path, .. } => path.clone(),
         };
         let before_props = snapshot_properties(&before);
         let after_props = snapshot_properties(&after);
@@ -1181,7 +1566,9 @@ async fn undo_edit_batch_inner(
                 paths
             }
             TrackSnapshot::Cue { cue_path, .. } => vec![PathBuf::from(cue_path)],
-            TrackSnapshot::SidecarLrc { path, .. } => vec![PathBuf::from(path)],
+            TrackSnapshot::EmbeddedCue { path, .. } | TrackSnapshot::SidecarLrc { path, .. } => {
+                vec![PathBuf::from(path)]
+            }
         })
         .collect::<Vec<_>>();
     let _guards = GLOBAL_WRITE_GATE.acquire_paths(lock_paths).await;
@@ -1373,6 +1760,36 @@ async fn undo_edit_batch_inner(
                     .await?;
                     replaced_paths.push(PathBuf::from(cue_path));
                 }
+                TrackSnapshot::EmbeddedCue {
+                    path,
+                    prior_cuesheet,
+                    had_cover,
+                    cover_mime,
+                    before_pictures,
+                    ..
+                } => {
+                    restore_embedded_cue_snapshot(
+                        EmbeddedCueRestore {
+                            path: &path,
+                            prior_cuesheet: prior_cuesheet.as_deref(),
+                            had_cover,
+                            cover_mime: cover_mime.as_deref(),
+                            before_pictures: before_pictures.as_deref(),
+                            before_cover_file: row.before_cover_file.as_deref(),
+                            after: &after,
+                        },
+                        detail,
+                        &mut all_refreshed_rows,
+                        Arc::clone(&taglib),
+                    )
+                    .await?;
+                    collect_retired_covers(
+                        &mut retired_cover_files,
+                        row.before_cover_file.as_deref(),
+                        before_pictures.as_deref(),
+                    );
+                    replaced_paths.push(PathBuf::from(path));
+                }
                 TrackSnapshot::File {
                     path,
                     properties,
@@ -1437,7 +1854,9 @@ async fn undo_edit_batch_inner(
         edit_off_thread(move || {
             if !all_refreshed_rows.is_empty() {
                 let deduped = dedup_refreshed_rows(all_refreshed_rows);
-                LibraryRepository::new(handle.clone()).upsert_tracks(&deduped)?;
+                let repo = LibraryRepository::new(handle.clone());
+                repo.upsert_tracks(&deduped)?;
+                prune_obsolete_embedded_cue_keys(&repo, &deduped)?;
             }
             if loop_failed {
                 return Ok(());
@@ -1496,7 +1915,21 @@ fn validate_field_values(edits: &[TrackEditPlan]) -> Result<(), EditError> {
 }
 
 fn validate_plan(detail: &TrackDetail, plan: &TrackEditPlan) -> Result<(), EditError> {
-    if let Some(cue_path) = &detail.row.cue_path {
+    if !detail.row.writable
+        || matches!(
+            detail.row.container.as_str(),
+            "shorten" | "sacd-iso" | "dsdiff"
+        )
+        || VirtualSubtrackLocator::from_track_key(&detail.track_key).is_some()
+    {
+        return Err(EditError::unsupported(format!(
+            "Container {} does not support tag writing",
+            detail.row.container
+        )));
+    }
+    if let Some(cue_path) = &detail.row.cue_path
+        && !is_embedded_cue_row(&detail.row.path, Some(cue_path.as_str()))
+    {
         let path = Path::new(cue_path);
         if !path.exists() {
             return Err(EditError::io(format!(
@@ -1512,12 +1945,6 @@ fn validate_plan(detail: &TrackDetail, plan: &TrackEditPlan) -> Result<(), EditE
             ));
         }
         return Ok(());
-    }
-    if !detail.row.writable || detail.row.container == "shorten" {
-        return Err(EditError::unsupported(format!(
-            "Container {} does not support tag writing",
-            detail.row.container
-        )));
     }
     let path = Path::new(&detail.row.path);
     if detail.row.missing || !path.exists() {
@@ -1727,6 +2154,243 @@ struct AppliedFileItem {
     unsaved_warning: Option<UnsavedWarning>,
     refreshed_row: NewTrack,
     replaced_cover: bool,
+}
+
+struct AppliedEmbeddedCueGroup {
+    recorded: RecordedItem,
+    unsaved_warning: Option<UnsavedWarning>,
+    refreshed_rows: Vec<NewTrack>,
+    updated_track_ids: Vec<i64>,
+    replaced_cover: bool,
+}
+
+fn find_cuesheet_property(properties: &BTreeMap<String, Vec<String>>) -> Option<Vec<String>> {
+    properties
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("CUESHEET"))
+        .and_then(|(_, values)| {
+            values
+                .iter()
+                .any(|v| !v.trim_matches(is_ecmascript_whitespace).is_empty())
+                .then(|| values.clone())
+        })
+}
+
+fn replace_cuesheet_property(
+    properties: &BTreeMap<String, Vec<String>>,
+    next_cuesheet: Option<&[String]>,
+) -> BTreeMap<String, Vec<String>> {
+    let mut next = properties.clone();
+    let existing_keys: Vec<String> = next
+        .keys()
+        .filter(|key| key.eq_ignore_ascii_case("CUESHEET"))
+        .cloned()
+        .collect();
+    for key in existing_keys {
+        next.remove(&key);
+    }
+    if let Some(values) = next_cuesheet {
+        next.insert("CUESHEET".to_owned(), values.to_vec());
+    }
+    next
+}
+
+fn embedded_cue_audio_meta(meta: &TaglibMetadata) -> EmbeddedCueAudioMeta {
+    let first_pic = meta.pictures.iter().find(|p| !p.data.is_empty());
+    EmbeddedCueAudioMeta {
+        duration_ms: meta.length_ms.max(0),
+        container: meta.container.clone(),
+        codec: meta.codec.clone(),
+        bitrate: (meta.bitrate > 0).then_some(i64::from(meta.bitrate)),
+        sample_rate: (meta.sample_rate > 0).then_some(i64::from(meta.sample_rate)),
+        channels: (meta.channels > 0).then_some(i64::from(meta.channels)),
+        bit_depth: (meta.bits_per_sample > 0).then_some(i64::from(meta.bits_per_sample)),
+        has_cover: !meta.pictures.is_empty(),
+        cover_hash: first_pic.map(|p| cover_hash(&p.data)),
+    }
+}
+
+fn is_flac_path_or_container(path: &Path, container: &str) -> bool {
+    container.eq_ignore_ascii_case("flac")
+        || path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("flac"))
+}
+
+fn apply_embedded_cue_group_sync(
+    undo_covers: &UndoCoverFiles,
+    group: &[(TrackEditPlan, TrackDetail)],
+    resolved_cover: Option<&SharedPictures>,
+    taglib: &Arc<dyn TaglibExecutor>,
+) -> Result<AppliedEmbeddedCueGroup, EditError> {
+    let first_detail = &group[0].1;
+    let path = PathBuf::from(&first_detail.row.path);
+    let before_meta = taglib.read_metadata(&path).map_err(map_taglib_error)?;
+    let id3v2_version = detect_id3v2_major_version(&path);
+
+    let prior_cuesheet = find_cuesheet_property(&before_meta.properties);
+    let mut updated_cue_text = if let Some(values) = &prior_cuesheet {
+        values
+            .iter()
+            .find(|v| !v.trim_matches(is_ecmascript_whitespace).is_empty())
+            .cloned()
+            .ok_or_else(|| EditError::invalid_input("Embedded CUESHEET property is empty"))?
+    } else if is_flac_path_or_container(&path, &before_meta.container) {
+        let block = read_flac_binary_cuesheet(&path)
+            .map_err(map_cue_error)?
+            .ok_or_else(|| {
+                EditError::invalid_input("FLAC file contains no embedded CUESHEET or Block 5")
+            })?;
+        let file_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("audio.flac");
+        let sample_rate = u32::try_from(before_meta.sample_rate).unwrap_or(44_100);
+        synthesize_cue_text_from_flac_block5(file_name, sample_rate, &block)
+    } else {
+        return Err(EditError::invalid_input(
+            "Audio file contains no embedded CUESHEET",
+        ));
+    };
+
+    for (plan, detail) in group {
+        let track_no = detail
+            .row
+            .cue_track_no
+            .ok_or_else(|| EditError::invalid_input("Missing embedded CUE track number"))?;
+        let patch = build_cue_patch(&plan.fields);
+        updated_cue_text =
+            rewrite_cue_text(&updated_cue_text, track_no, &patch).map_err(map_cue_error)?;
+    }
+
+    let mut refs = Vec::new();
+    let mut acquired_files = Vec::new();
+    if resolved_cover.is_some() {
+        for picture in before_meta.pictures.iter().filter(|p| !p.data.is_empty()) {
+            match undo_covers.backup(&picture.data) {
+                Ok(file) => {
+                    acquired_files.push(file.clone());
+                    refs.push(PictureBackupRef {
+                        file,
+                        mime_type: picture.mime_type.clone(),
+                        description: picture.description.clone(),
+                        picture_type: picture.picture_type.clone(),
+                    });
+                }
+                Err(error) => {
+                    for file in &acquired_files {
+                        undo_covers.release(file);
+                    }
+                    return Err(error);
+                }
+            }
+        }
+    }
+    let before_pictures = (!refs.is_empty()).then_some(refs);
+    let before_primary = before_meta.pictures.iter().find(|p| !p.data.is_empty());
+    let before_cover_file = before_pictures
+        .as_ref()
+        .and_then(|pics| pics.first())
+        .map(|pic| pic.file.clone());
+    let backup_cover_files = before_pictures
+        .as_ref()
+        .map(|pics| {
+            pics.iter()
+                .map(|p| p.file.as_str())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
+    let next_cuesheet_values = vec![updated_cue_text.clone()];
+    let next_properties =
+        replace_cuesheet_property(&before_meta.properties, Some(&next_cuesheet_values));
+    let outcome = match write_file_in_place_sync(
+        &path,
+        &next_properties,
+        resolved_cover.map(|c| c.as_ref()),
+        id3v2_version,
+        taglib,
+    ) {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            for file in &acquired_files {
+                undo_covers.release(file);
+            }
+            return Err(error);
+        }
+    };
+
+    let after_cue_values = find_cuesheet_property(&outcome.after_meta.properties)
+        .unwrap_or_else(|| next_cuesheet_values.clone());
+    let after_cue_text = after_cue_values
+        .first()
+        .cloned()
+        .unwrap_or(updated_cue_text);
+    let audio_meta = embedded_cue_audio_meta(&outcome.after_meta);
+    let final_sheet = parse_embedded_cue_sheet(
+        &path,
+        outcome.file_size,
+        outcome.mtime,
+        &audio_meta,
+        &after_cue_text,
+    )
+    .map_err(map_cue_error)?;
+    let mut refreshed_rows = cue_sheet_to_new_tracks(&final_sheet);
+    let writable = first_detail.row.writable;
+    for row in &mut refreshed_rows {
+        row.writable = writable;
+    }
+
+    let rep_track_no = first_detail.row.cue_track_no.unwrap_or(1);
+    let after_props = refreshed_rows
+        .iter()
+        .find(|row| row.cue_track_no == Some(rep_track_no))
+        .map(|row| row.tags.clone())
+        .unwrap_or_else(|| first_detail.tags.clone());
+    let unsaved_warning = (!outcome.unsaved_fields.is_empty()).then_some(UnsavedWarning {
+        track_id: first_detail.row.id,
+        fields: outcome.unsaved_fields,
+    });
+
+    let recorded = RecordedItem {
+        track_id: first_detail.row.id,
+        before: snapshot_json(&TrackSnapshot::EmbeddedCue {
+            path: first_detail.row.path.clone(),
+            cue_track_no: rep_track_no,
+            prior_cuesheet,
+            properties: first_detail.tags.clone(),
+            had_cover: !before_meta.pictures.is_empty(),
+            cover_mime: before_primary.map(|p| p.mime_type.clone()),
+            before_pictures,
+        })?,
+        after: snapshot_json(&TrackSnapshot::EmbeddedCue {
+            path: first_detail.row.path.clone(),
+            cue_track_no: rep_track_no,
+            prior_cuesheet: Some(after_cue_values),
+            properties: after_props,
+            had_cover: !outcome.after_meta.pictures.is_empty(),
+            cover_mime: outcome
+                .after_meta
+                .pictures
+                .first()
+                .map(|p| p.mime_type.clone()),
+            before_pictures: None,
+        })?,
+        before_cover_file,
+        backup_cover_files,
+    };
+
+    Ok(AppliedEmbeddedCueGroup {
+        recorded,
+        unsaved_warning,
+        refreshed_rows,
+        updated_track_ids: group.iter().map(|(_, detail)| detail.row.id).collect(),
+        replaced_cover: resolved_cover.is_some(),
+    })
 }
 
 fn parallel_path_key(path: &str) -> String {
@@ -2439,11 +3103,13 @@ fn snapshot_cover_changed(
     before_pictures: Option<&[PictureBackupRef]>,
     after: &TrackSnapshot,
 ) -> bool {
-    matches!(
-        after,
-        TrackSnapshot::File { had_cover: after_cover, .. }
-            if had_cover != *after_cover || before_cover_file.is_some() || before_pictures.is_some()
-    )
+    let after_cover = match after {
+        TrackSnapshot::File { had_cover, .. } | TrackSnapshot::EmbeddedCue { had_cover, .. } => {
+            *had_cover
+        }
+        _ => return false,
+    };
+    had_cover != after_cover || before_cover_file.is_some() || before_pictures.is_some()
 }
 
 fn collect_retired_covers(
@@ -2477,7 +3143,9 @@ fn snapshot_properties(snapshot: &TrackSnapshot) -> BTreeMap<String, Vec<String>
             push_sidecar_preview(&mut props, sidecar_lrc.as_ref());
             props
         }
-        TrackSnapshot::Cue { properties, .. } => properties.clone(),
+        TrackSnapshot::Cue { properties, .. } | TrackSnapshot::EmbeddedCue { properties, .. } => {
+            properties.clone()
+        }
         TrackSnapshot::SidecarLrc { preview_text, .. } => {
             let mut props = BTreeMap::new();
             if let Some(preview) = preview_text {
@@ -2605,27 +3273,34 @@ fn read_cached_cover_bytes(
     Ok(bytes)
 }
 
-fn restore_file_snapshot_sync(
-    restore: FileRestore<'_>,
-    detail: Option<&TrackDetail>,
-    taglib: &Arc<dyn TaglibExecutor>,
+struct CoverRestoreParams<'a> {
+    path: &'a str,
+    had_cover: bool,
+    cover_mime: Option<&'a str>,
+    before_pictures: Option<&'a [PictureBackupRef]>,
+    before_cover_file: Option<&'a str>,
+    after: &'a TrackSnapshot,
+}
+
+fn resolve_restore_pictures(
+    params: CoverRestoreParams<'_>,
     cover_cache: Option<&std::sync::Mutex<HashMap<String, Arc<Vec<u8>>>>>,
-) -> Result<Option<NewTrack>, EditError> {
+) -> Result<Option<Vec<TaglibPictureInput>>, EditError> {
     let cover_changed = snapshot_cover_changed(
-        restore.had_cover,
-        restore.before_cover_file,
-        restore.before_pictures,
-        restore.after,
+        params.had_cover,
+        params.before_cover_file,
+        params.before_pictures,
+        params.after,
     );
-    let id3v2_version = detect_id3v2_major_version(Path::new(restore.path));
-    let pictures = if !cover_changed {
-        None
-    } else if let Some(refs) = restore.before_pictures
+    if !cover_changed {
+        return Ok(None);
+    }
+    if let Some(refs) = params.before_pictures
         && !refs.is_empty()
     {
         let mut restored = Vec::with_capacity(refs.len());
         for pic_ref in refs {
-            let bytes = read_cached_cover_bytes(&pic_ref.file, restore.path, true, cover_cache)?;
+            let bytes = read_cached_cover_bytes(&pic_ref.file, params.path, true, cover_cache)?;
             let mime = if !pic_ref.mime_type.is_empty() {
                 pic_ref.mime_type.clone()
             } else {
@@ -2643,30 +3318,50 @@ fn restore_file_snapshot_sync(
                 picture_type: Some(picture_type),
             });
         }
-        Some(restored)
-    } else if let Some(cover_file) = restore.before_cover_file
+        Ok(Some(restored))
+    } else if let Some(cover_file) = params.before_cover_file
         && Path::new(cover_file).exists()
     {
-        let bytes = read_cached_cover_bytes(cover_file, restore.path, false, cover_cache)?;
-        let mime = restore
+        let bytes = read_cached_cover_bytes(cover_file, params.path, false, cover_cache)?;
+        let mime = params
             .cover_mime
             .or_else(|| detect_image_mime(&bytes))
             .unwrap_or("image/png")
             .to_owned();
-        Some(vec![TaglibPictureInput {
+        Ok(Some(vec![TaglibPictureInput {
             data: bytes,
             mime_type: Some(mime),
             description: Some(String::new()),
             picture_type: Some("Front Cover".to_owned()),
-        }])
-    } else if restore.had_cover {
-        return Err(EditError::io(format!(
+        }]))
+    } else if params.had_cover {
+        Err(EditError::io(format!(
             "Missing undo cover backup for {}",
-            restore.path
-        )));
+            params.path
+        )))
     } else {
-        Some(Vec::new())
-    };
+        Ok(Some(Vec::new()))
+    }
+}
+
+fn restore_file_snapshot_sync(
+    restore: FileRestore<'_>,
+    detail: Option<&TrackDetail>,
+    taglib: &Arc<dyn TaglibExecutor>,
+    cover_cache: Option<&std::sync::Mutex<HashMap<String, Arc<Vec<u8>>>>>,
+) -> Result<Option<NewTrack>, EditError> {
+    let id3v2_version = detect_id3v2_major_version(Path::new(restore.path));
+    let pictures = resolve_restore_pictures(
+        CoverRestoreParams {
+            path: restore.path,
+            had_cover: restore.had_cover,
+            cover_mime: restore.cover_mime,
+            before_pictures: restore.before_pictures,
+            before_cover_file: restore.before_cover_file,
+            after: restore.after,
+        },
+        cover_cache,
+    )?;
     let outcome = restore_file_atomically_and_verify_sync(
         Path::new(restore.path),
         restore.properties,
@@ -2683,6 +3378,132 @@ fn restore_file_snapshot_sync(
             outcome.mtime,
         )
     }))
+}
+
+struct EmbeddedCueRestore<'a> {
+    path: &'a str,
+    prior_cuesheet: Option<&'a [String]>,
+    had_cover: bool,
+    cover_mime: Option<&'a str>,
+    before_pictures: Option<&'a [PictureBackupRef]>,
+    before_cover_file: Option<&'a str>,
+    after: &'a TrackSnapshot,
+}
+
+fn restore_embedded_cue_snapshot_sync(
+    restore: EmbeddedCueRestore<'_>,
+    detail: Option<&TrackDetail>,
+    taglib: &Arc<dyn TaglibExecutor>,
+) -> Result<Vec<NewTrack>, EditError> {
+    let target = ordinary_path(PathBuf::from(restore.path));
+    fs::symlink_metadata(&target).map_err(|error| EditError::io(error.to_string()))?;
+    target
+        .metadata()
+        .and_then(require_regular_file)
+        .map_err(|error| EditError::io(error.to_string()))?;
+
+    let pictures = resolve_restore_pictures(
+        CoverRestoreParams {
+            path: restore.path,
+            had_cover: restore.had_cover,
+            cover_mime: restore.cover_mime,
+            before_pictures: restore.before_pictures,
+            before_cover_file: restore.before_cover_file,
+            after: restore.after,
+        },
+        None,
+    )?;
+
+    let current_meta = taglib.read_metadata(&target).map_err(map_taglib_error)?;
+    let restored_props =
+        replace_cuesheet_property(&current_meta.properties, restore.prior_cuesheet);
+    let id3v2_version = detect_id3v2_major_version(&target);
+    let outcome = restore_file_atomically_and_verify_sync(
+        &target,
+        &restored_props,
+        pictures.as_deref(),
+        id3v2_version,
+        taglib,
+    )?;
+
+    let restored_cue_text = find_cuesheet_property(&outcome.after_meta.properties)
+        .and_then(|values| {
+            values
+                .into_iter()
+                .find(|v| !v.trim_matches(is_ecmascript_whitespace).is_empty())
+        })
+        .or_else(|| {
+            if !is_flac_path_or_container(&target, &outcome.after_meta.container) {
+                return None;
+            }
+            read_flac_binary_cuesheet(&target)
+                .ok()
+                .flatten()
+                .map(|block| {
+                    let file_name = target
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("audio.flac");
+                    let sample_rate =
+                        u32::try_from(outcome.after_meta.sample_rate).unwrap_or(44_100);
+                    synthesize_cue_text_from_flac_block5(file_name, sample_rate, &block)
+                })
+        });
+
+    let Some(cue_text) = restored_cue_text else {
+        return Ok(Vec::new());
+    };
+    let audio_meta = embedded_cue_audio_meta(&outcome.after_meta);
+    let sheet = parse_embedded_cue_sheet(
+        &target,
+        outcome.file_size,
+        outcome.mtime,
+        &audio_meta,
+        &cue_text,
+    )
+    .map_err(map_cue_error)?;
+    let mut rows = cue_sheet_to_new_tracks(&sheet);
+    let writable = detail.map_or(outcome.after_meta.container != "shorten", |d| {
+        d.row.writable
+    });
+    for row in &mut rows {
+        row.writable = writable;
+    }
+    Ok(rows)
+}
+
+async fn restore_embedded_cue_snapshot(
+    restore: EmbeddedCueRestore<'_>,
+    detail: Option<&TrackDetail>,
+    refreshed_rows: &mut Vec<NewTrack>,
+    taglib: Arc<dyn TaglibExecutor>,
+) -> Result<(), EditError> {
+    let path = restore.path.to_owned();
+    let prior_cuesheet = restore.prior_cuesheet.map(<[String]>::to_vec);
+    let had_cover = restore.had_cover;
+    let cover_mime = restore.cover_mime.map(str::to_owned);
+    let before_pictures = restore.before_pictures.map(<[PictureBackupRef]>::to_vec);
+    let before_cover_file = restore.before_cover_file.map(str::to_owned);
+    let after = restore.after.clone();
+    let detail = detail.cloned();
+    let rows = edit_off_thread(move || {
+        restore_embedded_cue_snapshot_sync(
+            EmbeddedCueRestore {
+                path: &path,
+                prior_cuesheet: prior_cuesheet.as_deref(),
+                had_cover,
+                cover_mime: cover_mime.as_deref(),
+                before_pictures: before_pictures.as_deref(),
+                before_cover_file: before_cover_file.as_deref(),
+                after: &after,
+            },
+            detail.as_ref(),
+            &taglib,
+        )
+    })
+    .await?;
+    refreshed_rows.extend(rows);
+    Ok(())
 }
 
 async fn restore_file_snapshot(
@@ -2919,4 +3740,208 @@ fn undo_cover_files_keeps_shared_backup_until_all_holders_release() {
     // Second holder also releases: backup is now unreferenced and deleted cleanly.
     covers.release(&second);
     assert!(!Path::new(&second).exists());
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn unified_metadata_edits_and_read_only_virtual_track_capabilities() {
+    use crate::tests::common::{Scratch, dummy_track, open_db, png_bytes, write_sine_wav};
+    use rv_codec::{AudioStreamEncoder, SampleBuffer, open_flac_encoder};
+    use rv_core::{AudioSampleFormat, AudioStreamSpec, SacdAreaKind};
+
+    let scratch = Scratch::new();
+    let db = open_db();
+    let repo = LibraryRepository::new(db.clone());
+
+    let make_flac = |name: &str, title: &str, artist: &str| -> PathBuf {
+        let p = scratch.path(name);
+        let mut enc: Box<dyn AudioStreamEncoder> = open_flac_encoder(
+            &p,
+            AudioStreamSpec {
+                sample_rate: 44_100,
+                channels: 2,
+                bits_per_sample: Some(16),
+                sample_format: AudioSampleFormat::S16,
+            },
+            5,
+        )
+        .unwrap();
+        enc.write_block(&SampleBuffer::S16(vec![0_i16; 4_410 * 2]))
+            .unwrap();
+        enc.finalize().unwrap();
+        let mut row = dummy_track(p.to_str().unwrap());
+        row.container = "flac".to_owned();
+        row.codec = "flac".to_owned();
+        row.title = Some(title.to_owned());
+        row.artist = Some(artist.to_owned());
+        row.writable = true;
+        rv_taglib::write_audio_metadata(
+            &p,
+            &rv_taglib::TaglibWriteOptions {
+                properties: Some(BTreeMap::from([
+                    ("TITLE".to_owned(), vec![title.to_owned()]),
+                    ("ARTIST".to_owned(), vec![artist.to_owned()]),
+                ])),
+                pictures: None,
+                id3v2_version: None,
+            },
+        )
+        .unwrap();
+        repo.upsert_tracks(&[row]).unwrap();
+        p
+    };
+
+    let flac1 = make_flac("t1.flac", "Track One", "Artist A");
+    let flac2 = make_flac("t2.flac", "Track Two", "Artist B");
+
+    let iso_path = scratch.path("disc.iso");
+    fs::write(&iso_path, b"SACD").unwrap();
+    let mut iso_row = dummy_track(iso_path.to_str().unwrap());
+    iso_row.track_key = VirtualSubtrackLocator::Sacd {
+        area: SacdAreaKind::Stereo,
+        track_no: 1,
+    }
+    .format_track_key(iso_path.to_str().unwrap());
+    iso_row.container = "sacd-iso".to_owned();
+    iso_row.codec = "dsd_msbf".to_owned();
+    iso_row.writable = false;
+
+    let dff_path = scratch.path("disc.dff");
+    fs::write(&dff_path, b"FRM8").unwrap();
+    let mut dff_row = dummy_track(dff_path.to_str().unwrap());
+    dff_row.track_key = VirtualSubtrackLocator::DffTrack { track_no: 1 }
+        .format_track_key(dff_path.to_str().unwrap());
+    dff_row.container = "dsdiff".to_owned();
+    dff_row.codec = "dsd_msbf".to_owned();
+    dff_row.writable = false;
+
+    let cue_wav = scratch.path("album.wav");
+    write_sine_wav(&cue_wav, 44_100, 200);
+    let cue_file = scratch.path("album.cue");
+    fs::write(
+        &cue_file,
+        "FILE \"album.wav\" WAVE\n  TRACK 01 AUDIO\n    TITLE \"Cue 1\"\n    INDEX 01 00:00:00\n",
+    )
+    .unwrap();
+    let mut cue_row = dummy_track(cue_wav.to_str().unwrap());
+    cue_row.track_key = format!("cue:{}#1", cue_file.display());
+    cue_row.cue_path = Some(path_to_string(&cue_file));
+    cue_row.cue_track_no = Some(1);
+    cue_row.cue_start_ms = Some(0);
+    cue_row.writable = true;
+
+    repo.upsert_tracks(&[iso_row, dff_row, cue_row]).unwrap();
+
+    let all = repo.get_tracks(&[1, 2, 3, 4, 5]).unwrap();
+    let by_path = |p: &Path, is_cue: bool| {
+        all.iter()
+            .find(|d| d.row.path == path_to_string(p) && d.row.cue_path.is_some() == is_cue)
+            .cloned()
+            .unwrap()
+    };
+
+    let d_flac1 = by_path(&flac1, false);
+    let d_flac2 = by_path(&flac2, false);
+    let d_iso = by_path(&iso_path, false);
+    let d_dff = by_path(&dff_path, false);
+    let d_cue = by_path(&cue_wav, true);
+
+    let cap_flac = inspect_track_edit_capabilities(&d_flac1);
+    assert!(!cap_flac.is_read_only_source);
+    assert!(cap_flac.can_write_tags && cap_flac.can_write_cover);
+
+    let cap_iso = inspect_track_edit_capabilities(&d_iso);
+    assert!(cap_iso.is_read_only_source && cap_iso.is_virtual_subtrack);
+    assert!(!cap_iso.can_write_tags && !cap_iso.can_write_cover);
+    assert_eq!(cap_iso.read_only_reason, Some("sacd-iso"));
+
+    let cap_dff = inspect_track_edit_capabilities(&d_dff);
+    assert!(cap_dff.is_read_only_source && cap_dff.is_virtual_subtrack);
+    assert!(!cap_dff.can_write_tags && !cap_dff.can_write_cover);
+    assert_eq!(cap_dff.read_only_reason, Some("dsdiff"));
+
+    let cap_cue = inspect_track_edit_capabilities(&d_cue);
+    assert!(cap_cue.is_read_only_source && cap_cue.is_cue_virtual_track);
+    assert!(cap_cue.can_write_tags && !cap_cue.can_write_cover);
+
+    // Multi-track unified write: Keep TITLE (<multiple values>), Set ALBUM across both,
+    // per-track override TRACKNUMBER, and SetBase64 cover across both!
+    let cover_png = png_bytes();
+    let res = apply_unified_metadata_edits(
+        &db,
+        &UnifiedMetadataEditRequest {
+            taglib: None,
+            track_ids: vec![d_flac1.row.id, d_flac2.row.id],
+            shared_fields: BTreeMap::from([
+                ("TITLE".to_owned(), FieldAction::Keep),
+                (
+                    "ALBUM".to_owned(),
+                    FieldAction::Set {
+                        values: vec!["Unified Album".to_owned()],
+                    },
+                ),
+            ]),
+            per_track_fields: BTreeMap::from([
+                (
+                    d_flac1.row.id,
+                    BTreeMap::from([(
+                        "TRACKNUMBER".to_owned(),
+                        FieldAction::Set {
+                            values: vec!["1".to_owned()],
+                        },
+                    )]),
+                ),
+                (
+                    d_flac2.row.id,
+                    BTreeMap::from([(
+                        "TRACKNUMBER".to_owned(),
+                        FieldAction::Set {
+                            values: vec!["2".to_owned()],
+                        },
+                    )]),
+                ),
+            ]),
+            cover: Some(CoverEdit::SetBase64 {
+                base64: STANDARD.encode(&cover_png),
+            }),
+            source: None,
+            summary: String::new(),
+            data_dir: scratch.path("undo-data"),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(res.updated_track_ids, vec![d_flac1.row.id, d_flac2.row.id]);
+
+    let updated = repo.get_tracks(&[d_flac1.row.id, d_flac2.row.id]).unwrap();
+    assert_eq!(updated[0].row.title.as_deref(), Some("Track One"));
+    assert_eq!(updated[1].row.title.as_deref(), Some("Track Two"));
+    assert_eq!(updated[0].row.album.as_deref(), Some("Unified Album"));
+    assert_eq!(updated[1].row.album.as_deref(), Some("Unified Album"));
+    assert_eq!(updated[0].row.track_no, Some(1));
+    assert_eq!(updated[1].row.track_no, Some(2));
+    assert!(updated[0].row.has_cover && updated[1].row.has_cover);
+
+    // Read-only .iso / .dff tracks must be rejected by unified metadata edits.
+    let err_iso = apply_unified_metadata_edits(
+        &db,
+        &UnifiedMetadataEditRequest {
+            taglib: None,
+            track_ids: vec![d_iso.row.id],
+            shared_fields: BTreeMap::from([(
+                "ALBUM".to_owned(),
+                FieldAction::Set {
+                    values: vec!["Nope".to_owned()],
+                },
+            )]),
+            per_track_fields: BTreeMap::new(),
+            cover: None,
+            source: None,
+            summary: String::new(),
+            data_dir: scratch.path("undo-data"),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_iso.code, EditErrorCode::Unsupported);
 }

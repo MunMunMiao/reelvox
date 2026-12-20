@@ -1,39 +1,50 @@
-//! FFmpeg transcode presets, single-file transcode, and worklist batch transcode.
+//! FFmpeg & pure-Rust transcode presets, `TranscodePresetConfig` template/conflict/DSP routing,
+//! single-file transcode, and worklist batch transcode.
 
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
 use std::time::Duration;
 
 use rv_core::{
-    TrackDetail, TranscodeOutcome, TranscodeOutcomeStatus, TranscodePreset, TranscodePresetId,
-    TranscodeStartParams, TranscodeTracksResult,
+    DecoderPreferences, DspChainNode, DspPreset, DspProcessorConfig, EncoderPreferences,
+    LoudnessNormMode, TrackDetail, TranscodeConflictPolicy, TranscodeDspSelection,
+    TranscodeMasteringOptions, TranscodeNamingContext, TranscodeOutcome, TranscodeOutcomeStatus,
+    TranscodeOutputDirPolicy, TranscodePreset, TranscodePresetConfig, TranscodePresetId,
+    TranscodeStartParams, TranscodeTargetBitDepth, TranscodeTargetFormat, TranscodeTracksResult,
+    VirtualSubtrackLocator, paths_collide_self_overwrite, render_transcode_relative_path,
 };
-use rv_db::{DatabaseError, LibraryDatabase};
+use rv_db::{DatabaseError, LibraryDatabase, LibraryRepository};
 use rv_taglib::{
     TaglibCallOptions, TaglibErrorKind, TaglibExecutor, TaglibPicture, TaglibPictureInput,
 };
+#[cfg(test)]
 use tokio::io::AsyncReadExt;
-use tokio::process::{Child, Command};
+use tokio::process::Child;
+#[cfg(test)]
+use tokio::process::Command;
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
-use crate::binaries::resolve_ffmpeg_binary;
-use crate::probe::probe_audio_file;
 use crate::scope::{ScopeError, load_tracks_in_worklist};
 use crate::support::{
-    absolute_path, check_readable_file, file_stem_name, path_to_string, positive_i32,
+    absolute_path, canonicalize, check_readable_file, file_stem_name, first_tag, path_to_string,
     rename_to_new_file, require_regular_file, sync_parent_dirs, sync_regular_file,
 };
-
 use crate::taglib_exec::default_taglib_executor;
+
+mod output_locks;
+mod pipeline;
 
 /// Pre-input coarse seek margin (in milliseconds) for long CUE album images so FFmpeg
 /// skips preceding minutes in O(1) while still decoding 2s of pre-roll for sample-accurate
 /// post-`-i` `-ss` / `-to` trimming.
+#[cfg(test)]
 const HYBRID_SEEK_PREROLL_MS: i64 = 2_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,35 +124,65 @@ pub struct TimeRange {
     pub end_ms: Option<i64>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct TranscodeFileRequest {
     pub source_path: PathBuf,
     pub dest_dir: Option<PathBuf>,
     pub preset_id: TranscodePresetId,
+    /// Optional UI v2 user-configurable preset (overrides `preset_id`, `conflict_policy`,
+    /// naming template, output dir policy, and offline DSP preset selection when `Some`).
+    pub preset_config: Option<TranscodePresetConfig>,
+    pub conflict_policy: TranscodeConflictPolicy,
     pub stem: Option<String>,
+    /// Optional relative output path (from [`render_transcode_relative_path`]) including any
+    /// template subdirectories; takes precedence over `stem` when `Some`.
+    pub relative_output_path: Option<PathBuf>,
     pub id3v2_version: Option<i32>,
     pub time_range: Option<TimeRange>,
     pub tag_overrides: Option<BTreeMap<String, Vec<String>>>,
     pub cancel: Option<Arc<AtomicBool>>,
     pub ffmpeg_path: Option<PathBuf>,
+    pub subtrack: Option<VirtualSubtrackLocator>,
+    pub mastering: TranscodeMasteringOptions,
+    pub encoder_preferences: EncoderPreferences,
+    pub decoder_preferences: DecoderPreferences,
+    pub fallback_cover_bytes: Option<Vec<u8>>,
+    pub fallback_cover_mime: Option<String>,
+    /// Explicit ordered 64-bit DSP nodes executed via [`rv_dsp::OfflineDspChain`] when
+    /// `mastering.bake_active_dsp` is `true` (or fallback when `dsp_presets` is empty).
+    pub dsp_nodes: Vec<DspChainNode>,
+    /// Available saved [`DspPreset`] catalog used to resolve `TranscodeDspSelection::Preset`.
+    pub dsp_presets: Vec<DspPreset>,
+    pub integrated_lufs: Option<f32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TranscodeFileOutput {
     pub output_path: PathBuf,
     pub preset_id: TranscodePresetId,
+    pub format: TranscodeTargetFormat,
     pub tags_carried: bool,
     pub cover_carried: bool,
+    pub skipped: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct TranscodeTracksRequest {
     pub taglib: Option<Arc<dyn TaglibExecutor>>,
     pub worklist_id: i64,
     pub track_ids: Vec<i64>,
     pub dest_dir: Option<PathBuf>,
     pub preset_id: TranscodePresetId,
+    pub preset_config: Option<TranscodePresetConfig>,
+    pub conflict_policy: TranscodeConflictPolicy,
     pub cancel: Option<Arc<AtomicBool>>,
+    pub mastering: TranscodeMasteringOptions,
+    pub encoder_preferences: EncoderPreferences,
+    pub decoder_preferences: DecoderPreferences,
+    pub dsp_nodes: Vec<DspChainNode>,
+    pub dsp_presets: Vec<DspPreset>,
+    pub unknown_artist_fallback: Option<String>,
+    pub unknown_album_fallback: Option<String>,
 }
 
 impl From<&TranscodeStartParams> for TranscodeTracksRequest {
@@ -152,9 +193,234 @@ impl From<&TranscodeStartParams> for TranscodeTracksRequest {
             track_ids: params.track_ids.clone(),
             dest_dir: params.dest_dir.as_ref().map(PathBuf::from),
             preset_id: params.preset_id,
+            preset_config: None,
+            conflict_policy: TranscodeConflictPolicy::default(),
             cancel: None,
+            mastering: params.mastering.unwrap_or_default(),
+            encoder_preferences: EncoderPreferences::default(),
+            decoder_preferences: DecoderPreferences::default(),
+            dsp_nodes: Vec::new(),
+            dsp_presets: Vec::new(),
+            unknown_artist_fallback: None,
+            unknown_album_fallback: None,
         }
     }
+}
+
+/// Maps a legacy [`TranscodePresetId`] to [`TranscodeTargetFormat`].
+pub const fn preset_id_to_target_format(id: TranscodePresetId) -> TranscodeTargetFormat {
+    match id {
+        TranscodePresetId::Flac => TranscodeTargetFormat::Flac,
+        TranscodePresetId::Alac => TranscodeTargetFormat::Alac,
+        TranscodePresetId::WavPack => TranscodeTargetFormat::WavPack,
+        TranscodePresetId::Wav => TranscodeTargetFormat::WavRf64,
+        TranscodePresetId::Aiff => TranscodeTargetFormat::Aiff,
+        TranscodePresetId::W64 => TranscodeTargetFormat::Wave64,
+        TranscodePresetId::Dsf => TranscodeTargetFormat::Dsf,
+        TranscodePresetId::Aac256 => TranscodeTargetFormat::Aac,
+        TranscodePresetId::Opus160 => TranscodeTargetFormat::Opus,
+        TranscodePresetId::Mp3Cbr320 | TranscodePresetId::Mp3Vbr0 => TranscodeTargetFormat::Mp3,
+    }
+}
+
+/// Maps a [`TranscodeTargetFormat`] to its closest [`TranscodePresetId`].
+pub const fn target_format_to_preset_id(format: TranscodeTargetFormat) -> TranscodePresetId {
+    match format {
+        TranscodeTargetFormat::Flac => TranscodePresetId::Flac,
+        TranscodeTargetFormat::Alac => TranscodePresetId::Alac,
+        TranscodeTargetFormat::WavPack => TranscodePresetId::WavPack,
+        TranscodeTargetFormat::WavRf64 => TranscodePresetId::Wav,
+        TranscodeTargetFormat::Aiff => TranscodePresetId::Aiff,
+        TranscodeTargetFormat::Wave64 => TranscodePresetId::W64,
+        TranscodeTargetFormat::Dsf => TranscodePresetId::Dsf,
+        TranscodeTargetFormat::Aac => TranscodePresetId::Aac256,
+        TranscodeTargetFormat::Opus => TranscodePresetId::Opus160,
+        TranscodeTargetFormat::Mp3 => TranscodePresetId::Mp3Cbr320,
+    }
+}
+
+/// Resolves the ordered [`DspChainNode`] slice bound to `preset.dsp_selection` against `dsp_presets`.
+pub fn resolve_preset_dsp_nodes<'a>(
+    preset: &TranscodePresetConfig,
+    dsp_presets: &'a [DspPreset],
+) -> Result<&'a [DspChainNode], TranscodeError> {
+    match &preset.dsp_selection {
+        TranscodeDspSelection::Disabled => Ok(&[]),
+        TranscodeDspSelection::Preset { preset_id } => dsp_presets
+            .iter()
+            .find(|p| p.id == *preset_id)
+            .map(|p| p.nodes.as_slice())
+            .ok_or_else(|| {
+                TranscodeError::invalid_input(format!(
+                    "Transcode DSP preset '{preset_id}' was not found"
+                ))
+            }),
+    }
+}
+
+pub(super) fn resolve_request_dsp_nodes(
+    request: &TranscodeFileRequest,
+) -> Result<Vec<DspChainNode>, TranscodeError> {
+    if let Some(cfg) = &request.preset_config {
+        match &cfg.dsp_selection {
+            TranscodeDspSelection::Disabled => Ok(Vec::new()),
+            TranscodeDspSelection::Preset { preset_id } => {
+                if let Some(found) = request.dsp_presets.iter().find(|p| p.id == *preset_id) {
+                    Ok(found.nodes.clone())
+                } else if !request.dsp_nodes.is_empty() && request.dsp_presets.is_empty() {
+                    Ok(request.dsp_nodes.clone())
+                } else {
+                    Err(TranscodeError::invalid_input(format!(
+                        "Transcode DSP preset '{preset_id}' was not found"
+                    )))
+                }
+            }
+        }
+    } else if request.mastering.bake_active_dsp {
+        Ok(request.dsp_nodes.clone())
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+/// Renders the relative output path (including template subdirectories and file extension) for a
+/// [`TrackDetail`] under `preset` using [`rv_core::render_transcode_relative_path`].
+pub fn render_track_transcode_relative_path(
+    track: &TrackDetail,
+    preset: &TranscodePresetConfig,
+    unknown_artist: &str,
+    unknown_album: &str,
+) -> PathBuf {
+    let subtrack = VirtualSubtrackLocator::from_track_key(&track.track_key).map(|(_, loc)| loc);
+    let track_no = track
+        .row
+        .track_no
+        .or(track.row.cue_track_no)
+        .and_then(|n| u32::try_from(n).ok())
+        .or_else(|| match subtrack {
+            Some(
+                VirtualSubtrackLocator::Sacd { track_no, .. }
+                | VirtualSubtrackLocator::DffTrack { track_no },
+            ) => Some(u32::from(track_no)),
+            None => None,
+        });
+    let disc_no = track.row.disc_no.and_then(|n| u32::try_from(n).ok());
+    let year_string = first_tag(&track.tags, "DATE")
+        .map(str::to_owned)
+        .or_else(|| track.row.year.map(|y| y.to_string()));
+    let source_stem = file_stem_name(Path::new(&track.row.path));
+    let sample_rate_hz = preset
+        .target_sample_rate_hz
+        .or_else(|| track.row.sample_rate.and_then(|sr| u32::try_from(sr).ok()));
+    let bit_depth = preset
+        .target_bit_depth
+        .map(|bd| match bd {
+            TranscodeTargetBitDepth::Int16 => 16_u8,
+            TranscodeTargetBitDepth::Int24 => 24_u8,
+            TranscodeTargetBitDepth::Float32 => 32_u8,
+        })
+        .or_else(|| track.row.bit_depth.and_then(|b| u8::try_from(b).ok()));
+
+    let ctx = TranscodeNamingContext {
+        track_no,
+        disc_no,
+        title: track.row.title.as_deref(),
+        artist: track.row.artist.as_deref(),
+        album_artist: track.row.album_artist.as_deref(),
+        album: track.row.album.as_deref(),
+        year_or_date: year_string.as_deref(),
+        genre: track.row.genre.as_deref(),
+        source_filename_stem: &source_stem,
+        format: preset.format,
+        sample_rate_hz,
+        bit_depth,
+        unknown_artist_fallback: unknown_artist,
+        unknown_album_fallback: unknown_album,
+    };
+    render_transcode_relative_path(&preset.naming_template, &ctx)
+}
+
+/// Resolves the base output root directory for `source_abs` according to `explicit_dest_dir` or
+/// `preset.output_dir`.
+pub fn resolve_transcode_base_dir(
+    source_abs: &Path,
+    explicit_dest_dir: Option<&Path>,
+    preset: Option<&TranscodePresetConfig>,
+) -> PathBuf {
+    if let Some(dir) = explicit_dest_dir {
+        return absolute_path(dir);
+    }
+    if let Some(cfg) = preset {
+        return match &cfg.output_dir {
+            TranscodeOutputDirPolicy::SameAsSource => source_abs
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf(),
+            TranscodeOutputDirPolicy::CustomDir { path } => {
+                let trimmed = path.trim();
+                if trimmed.is_empty() {
+                    source_abs
+                        .parent()
+                        .unwrap_or_else(|| Path::new("."))
+                        .join("transcoded")
+                } else {
+                    absolute_path(Path::new(trimmed))
+                }
+            }
+        };
+    }
+    source_abs
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("transcoded")
+}
+
+fn detect_case_sensitive_fs(source_abs: &Path) -> bool {
+    if cfg!(windows) {
+        return false;
+    }
+    let Some(name) = source_abs.file_name().and_then(|n| n.to_str()) else {
+        return !cfg!(target_os = "macos");
+    };
+    let mut toggled = String::with_capacity(name.len());
+    let mut changed = false;
+    for ch in name.chars() {
+        if !changed && ch.is_ascii_alphabetic() {
+            if ch.is_ascii_lowercase() {
+                toggled.push(ch.to_ascii_uppercase());
+            } else {
+                toggled.push(ch.to_ascii_lowercase());
+            }
+            changed = true;
+        } else {
+            toggled.push(ch);
+        }
+    }
+    if !changed {
+        return !cfg!(target_os = "macos");
+    }
+    let alt = source_abs.with_file_name(toggled);
+    match (canonicalize(source_abs), canonicalize(&alt)) {
+        (Ok(a), Ok(b)) => a != b,
+        (Ok(_), Err(_)) => true,
+        _ => !cfg!(target_os = "macos"),
+    }
+}
+
+/// Returns `true` when `dest_candidate` points to the same underlying path as `source_abs`
+/// (honoring case-insensitive filesystems via [`rv_core::paths_collide_self_overwrite`] as well as
+/// canonical symlink resolution when `dest_candidate` already exists).
+pub fn is_self_overwrite_collision(source_abs: &Path, dest_candidate: &Path) -> bool {
+    let case_sensitive = detect_case_sensitive_fs(source_abs);
+    if paths_collide_self_overwrite(source_abs, dest_candidate, case_sensitive) {
+        return true;
+    }
+    if let (Ok(src_canon), Ok(dst_canon)) = (canonicalize(source_abs), canonicalize(dest_candidate))
+        && paths_collide_self_overwrite(&src_canon, &dst_canon, case_sensitive)
+    {
+        return true;
+    }
+    false
 }
 
 pub fn list_transcode_presets() -> &'static [TranscodePreset] {
@@ -216,13 +482,28 @@ pub fn preset_codec_args(
                 vec!["-c:a", "pcm_s16le"]
             }
         }
+        TranscodePresetId::WavPack => vec!["-c:a", "wavpack"],
+        TranscodePresetId::Aiff => {
+            if source_bit_depth.is_some_and(|depth| depth >= 24) {
+                vec!["-c:a", "pcm_s24be"]
+            } else {
+                vec!["-c:a", "pcm_s16be"]
+            }
+        }
+        TranscodePresetId::W64 => {
+            if source_bit_depth.is_some_and(|depth| depth >= 24) {
+                vec!["-c:a", "pcm_s24le"]
+            } else {
+                vec!["-c:a", "pcm_s16le"]
+            }
+        }
+        TranscodePresetId::Dsf => Vec::new(),
     }
 }
 
-struct SourceTagSnapshot {
-    bits_per_sample: Option<i64>,
-    properties: BTreeMap<String, Vec<String>>,
-    pictures: Vec<TaglibPicture>,
+pub(super) struct SourceTagSnapshot {
+    pub(super) properties: BTreeMap<String, Vec<String>>,
+    pub(super) pictures: Vec<TaglibPicture>,
 }
 
 async fn read_source_snapshot(
@@ -235,7 +516,6 @@ async fn read_source_snapshot(
         if carries_cover {
             let meta = taglib.read_metadata(&path).ok()?;
             Some(SourceTagSnapshot {
-                bits_per_sample: positive_i32(meta.bits_per_sample),
                 properties: meta.properties,
                 pictures: meta.pictures,
             })
@@ -244,7 +524,6 @@ async fn read_source_snapshot(
                 .read_tags_and_properties(&path, TaglibCallOptions::default())
                 .ok()?;
             Some(SourceTagSnapshot {
-                bits_per_sample: positive_i32(summary.bits_per_sample),
                 properties: summary.properties,
                 pictures: Vec::new(),
             })
@@ -255,6 +534,7 @@ async fn read_source_snapshot(
     .flatten()
 }
 
+#[cfg(test)]
 pub(crate) fn append_time_range_args(
     pre_input_args: &mut Vec<String>,
     post_input_args: &mut Vec<String>,
@@ -286,15 +566,56 @@ pub(crate) fn append_time_range_args(
     }
 }
 
+fn render_standalone_preset_rel_path(
+    source_abs: &Path,
+    preset: &TranscodePresetConfig,
+    tags: Option<&BTreeMap<String, Vec<String>>>,
+) -> PathBuf {
+    let empty = BTreeMap::new();
+    let props = tags.unwrap_or(&empty);
+    let parse_u32 = |key: &str| -> Option<u32> {
+        first_tag(props, key).and_then(|s| {
+            s.split('/')
+                .next()
+                .and_then(|part| part.trim().parse::<u32>().ok())
+                .filter(|&n| n > 0)
+        })
+    };
+    let stem = file_stem_name(source_abs);
+    let bit_depth = preset.target_bit_depth.map(|bd| match bd {
+        TranscodeTargetBitDepth::Int16 => 16_u8,
+        TranscodeTargetBitDepth::Int24 => 24_u8,
+        TranscodeTargetBitDepth::Float32 => 32_u8,
+    });
+    let ctx = TranscodeNamingContext {
+        track_no: parse_u32("TRACKNUMBER").or_else(|| parse_u32("TRACK")),
+        disc_no: parse_u32("DISCNUMBER").or_else(|| parse_u32("DISC")),
+        title: first_tag(props, "TITLE"),
+        artist: first_tag(props, "ARTIST"),
+        album_artist: first_tag(props, "ALBUMARTIST"),
+        album: first_tag(props, "ALBUM"),
+        year_or_date: first_tag(props, "DATE").or_else(|| first_tag(props, "YEAR")),
+        genre: first_tag(props, "GENRE"),
+        source_filename_stem: &stem,
+        format: preset.format,
+        sample_rate_hz: preset.target_sample_rate_hz,
+        bit_depth,
+        unknown_artist_fallback: "Unknown Artist",
+        unknown_album_fallback: "Unknown Album",
+    };
+    render_transcode_relative_path(&preset.naming_template, &ctx)
+}
+
 pub async fn transcode_file(
     request: &TranscodeFileRequest,
 ) -> Result<TranscodeFileOutput, TranscodeError> {
-    transcode_file_with_taglib(request, default_taglib_executor()).await
+    transcode_file_with_taglib(request, default_taglib_executor(), None).await
 }
 
 async fn transcode_file_with_taglib(
     request: &TranscodeFileRequest,
     taglib: Arc<dyn TaglibExecutor>,
+    db_tags_for_dsp: Option<BTreeMap<String, Vec<String>>>,
 ) -> Result<TranscodeFileOutput, TranscodeError> {
     let source_text = path_to_string(&request.source_path);
     if source_text
@@ -333,89 +654,231 @@ async fn transcode_file_with_taglib(
         return Err(TranscodeError::cancelled("Transcode aborted before launch"));
     }
 
-    let preset = get_transcode_preset(request.preset_id);
-    let dest_dir = match &request.dest_dir {
-        Some(dir) => absolute_path(dir),
-        None => source_abs
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join("transcoded"),
-    };
-    std::fs::create_dir_all(&dest_dir).map_err(|error| TranscodeError::io(error.to_string()))?;
-    let chosen_stem = request
-        .stem
-        .clone()
-        .unwrap_or_else(|| file_stem_name(&source_abs))
-        .trim_matches(rv_core::is_ecmascript_whitespace)
-        .to_owned();
-    if chosen_stem.is_empty() || chosen_stem.contains('/') || chosen_stem.contains('\\') {
-        return Err(TranscodeError::invalid_input(format!(
-            "Invalid output stem: {chosen_stem}"
-        )));
-    }
+    let (target_format, effective_preset_id, extension, copy_tags, carries_cover, conflict_policy) =
+        if let Some(cfg) = &request.preset_config {
+            let preset_id = target_format_to_preset_id(cfg.format);
+            let legacy = get_transcode_preset(preset_id);
+            (
+                cfg.format,
+                preset_id,
+                cfg.format.extension().to_owned(),
+                cfg.copy_tags,
+                cfg.copy_tags && cfg.embed_cover && legacy.carries_cover,
+                cfg.conflict_policy,
+            )
+        } else {
+            let preset = get_transcode_preset(request.preset_id);
+            (
+                preset_id_to_target_format(preset.id),
+                preset.id,
+                preset.extension,
+                true,
+                preset.carries_cover,
+                request.conflict_policy,
+            )
+        };
 
-    // Read source tags & audio properties once via TagLib; avoid spawning ffprobe
-    // for WAV bit depth unless TagLib cannot supply bits_per_sample.
-    let source_snapshot =
-        read_source_snapshot(&source_abs, preset.carries_cover, Arc::clone(&taglib)).await;
-    let mut source_bit_depth = source_snapshot
-        .as_ref()
-        .and_then(|snapshot| snapshot.bits_per_sample);
-    if preset.id == TranscodePresetId::Wav && source_bit_depth.is_none() {
-        source_bit_depth = probe_audio_file(&source_abs, None)
+    let is_sacd_iso = source_abs
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("iso"))
+        || matches!(request.subtrack, Some(VirtualSubtrackLocator::Sacd { .. }));
+
+    let need_upfront_tags = pipeline::should_bake_active_dsp(request)
+        || (request.preset_config.is_some()
+            && request.relative_output_path.is_none()
+            && request.stem.is_none());
+
+    let prefetched_snapshot = if need_upfront_tags {
+        if is_sacd_iso {
+            let source_for_sacd = source_abs.clone();
+            let req_for_sacd = request.clone();
+            tokio::task::spawn_blocking(move || {
+                pipeline::build_sacd_source_snapshot(&source_for_sacd, &req_for_sacd)
+            })
             .await
             .ok()
-            .and_then(|info| info.bit_depth);
+            .flatten()
+        } else {
+            read_source_snapshot(&source_abs, carries_cover, Arc::clone(&taglib)).await
+        }
+    } else {
+        None
+    };
+
+    let merged_upfront_tags = if need_upfront_tags {
+        let mut merged = db_tags_for_dsp.unwrap_or_default();
+        if let Some(snapshot) = &prefetched_snapshot {
+            for (k, v) in &snapshot.properties {
+                merged.insert(k.clone(), v.clone());
+            }
+        }
+        if let Some(overrides) = &request.tag_overrides {
+            for (k, v) in overrides {
+                merged.insert(k.clone(), v.clone());
+            }
+        }
+        Some(merged)
+    } else {
+        None
+    };
+
+    let base_dest_dir = resolve_transcode_base_dir(
+        &source_abs,
+        request.dest_dir.as_deref(),
+        request.preset_config.as_ref(),
+    );
+
+    let (dest_dir, chosen_stem) = if let Some(rel) = &request.relative_output_path {
+        let rel_parent = rel.parent().unwrap_or_else(|| Path::new(""));
+        let stem = rel
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| file_stem_name(&source_abs));
+        (base_dest_dir.join(rel_parent), stem)
+    } else if let Some(explicit_stem) = &request.stem {
+        let trimmed = explicit_stem
+            .trim_matches(rv_core::is_ecmascript_whitespace)
+            .to_owned();
+        if trimmed.is_empty() || trimmed.contains('/') || trimmed.contains('\\') {
+            return Err(TranscodeError::invalid_input(format!(
+                "Invalid output stem: {trimmed}"
+            )));
+        }
+        (base_dest_dir, trimmed)
+    } else if let Some(cfg) = &request.preset_config {
+        let rel = render_standalone_preset_rel_path(&source_abs, cfg, merged_upfront_tags.as_ref());
+        let rel_parent = rel.parent().unwrap_or_else(|| Path::new(""));
+        let stem = rel
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| file_stem_name(&source_abs));
+        (base_dest_dir.join(rel_parent), stem)
+    } else {
+        let stem = file_stem_name(&source_abs)
+            .trim_matches(rv_core::is_ecmascript_whitespace)
+            .to_owned();
+        if stem.is_empty() || stem.contains('/') || stem.contains('\\') {
+            return Err(TranscodeError::invalid_input(format!(
+                "Invalid output stem: {stem}"
+            )));
+        }
+        (base_dest_dir, stem)
+    };
+
+    let direct_candidate = dest_dir.join(format!("{chosen_stem}.{extension}"));
+    match conflict_policy {
+        TranscodeConflictPolicy::Overwrite => {
+            if is_self_overwrite_collision(&source_abs, &direct_candidate) {
+                return Err(TranscodeError::invalid_input(format!(
+                    "Self-overwrite protection: refusing to overwrite source audio file ({})",
+                    path_to_string(&direct_candidate)
+                )));
+            }
+        }
+        TranscodeConflictPolicy::SkipExisting => {
+            if is_self_overwrite_collision(&source_abs, &direct_candidate)
+                || std::fs::symlink_metadata(&direct_candidate).is_ok()
+            {
+                return Ok(TranscodeFileOutput {
+                    output_path: direct_candidate,
+                    preset_id: effective_preset_id,
+                    format: target_format,
+                    tags_carried: false,
+                    cover_carried: false,
+                    skipped: true,
+                });
+            }
+        }
+        TranscodeConflictPolicy::AppendNumber => {}
+    }
+
+    // Open decoder and validate codec/mastering/DSP plan BEFORE reserving or creating temp files
+    // (e.g., so PCM -> DSF fails with InvalidInput and leaves zero temp/reserve files).
+    let prepared = {
+        let source_for_open = source_abs.clone();
+        let req_for_open = request.clone();
+        let dsp_tags_for_open = merged_upfront_tags.clone();
+        tokio::task::spawn_blocking(move || {
+            pipeline::prepare_transcode_pipeline(
+                &source_for_open,
+                &req_for_open,
+                dsp_tags_for_open.as_ref(),
+            )
+        })
+        .await
+        .map_err(|error| TranscodeError::failed(format!("Transcode open failed: {error}")))??
+    };
+
+    std::fs::create_dir_all(&dest_dir).map_err(|error| TranscodeError::io(error.to_string()))?;
+
+    let mut source_snapshot = if !copy_tags {
+        None
+    } else if need_upfront_tags {
+        prefetched_snapshot
+    } else if is_sacd_iso {
+        let source_for_sacd = source_abs.clone();
+        let req_for_sacd = request.clone();
+        tokio::task::spawn_blocking(move || {
+            pipeline::build_sacd_source_snapshot(&source_for_sacd, &req_for_sacd)
+        })
+        .await
+        .ok()
+        .flatten()
+    } else {
+        read_source_snapshot(&source_abs, carries_cover, Arc::clone(&taglib)).await
+    };
+    if copy_tags {
+        if carries_cover {
+            if let Some(snapshot) = &mut source_snapshot {
+                if snapshot.pictures.is_empty() {
+                    snapshot.pictures = pipeline::fallback_pictures(&source_abs, request);
+                }
+            } else if request.tag_overrides.is_some()
+                || request.fallback_cover_bytes.is_some()
+                || !pipeline::fallback_pictures(&source_abs, request).is_empty()
+            {
+                source_snapshot = Some(SourceTagSnapshot {
+                    properties: BTreeMap::new(),
+                    pictures: pipeline::fallback_pictures(&source_abs, request),
+                });
+            }
+        } else if source_snapshot.is_none() && request.tag_overrides.is_some() {
+            source_snapshot = Some(SourceTagSnapshot {
+                properties: BTreeMap::new(),
+                pictures: Vec::new(),
+            });
+        }
     }
 
     let mut suffixes = 0..10_000;
-    let mut output = reserve_transcode_output(
+    let mut output = match reserve_transcode_output_with_policy(
         &dest_dir,
         &chosen_stem,
-        &preset.extension,
+        &extension,
         &source_abs,
+        conflict_policy,
         &mut suffixes,
-    )?;
-    let staged = TemporaryOutput(dest_dir.join(format!(
-        ".{chosen_stem}.rv-tmp-{}.{}",
-        Uuid::new_v4(),
-        preset.extension
-    )));
-    let ffmpeg = match &request.ffmpeg_path {
-        Some(path) => path.clone(),
-        None => resolve_ffmpeg_binary().map_err(|error| TranscodeError::io(error.to_string()))?,
+    )? {
+        ReservationOutcome::Reserved(res) => res,
+        ReservationOutcome::SkipExisting(existing_path) => {
+            return Ok(TranscodeFileOutput {
+                output_path: existing_path,
+                preset_id: effective_preset_id,
+                format: target_format,
+                tags_carried: false,
+                cover_carried: false,
+                skipped: true,
+            });
+        }
     };
 
-    let mut args = vec![
-        "-hide_banner".to_owned(),
-        "-nostdin".to_owned(),
-        "-v".to_owned(),
-        "error".to_owned(),
-        "-y".to_owned(),
-    ];
-    let mut post_input_args = Vec::new();
-    append_time_range_args(&mut args, &mut post_input_args, request.time_range.as_ref());
-    args.push("-i".to_owned());
-    args.push(format!("file:{}", path_to_string(&source_abs)));
-    args.extend(post_input_args);
-    args.extend(
-        ["-vn", "-sn", "-dn", "-map", "0:a:0"]
-            .into_iter()
-            .map(str::to_owned),
-    );
-    if source_snapshot.is_some() {
-        args.extend(["-map_metadata", "-1"].into_iter().map(str::to_owned));
-    }
-    args.extend(
-        preset_codec_args(preset.id, source_bit_depth)
-            .into_iter()
-            .map(str::to_owned),
-    );
-    args.push(path_to_string(&staged.0));
+    let staged = TemporaryOutput(dest_dir.join(format!(
+        ".{chosen_stem}.rv-tmp-{}.{extension}",
+        Uuid::new_v4(),
+    )));
 
-    // ffmpeg holds the staging file open until it exits, so `run_ffmpeg` owns it for the
-    // child's lifetime and hands it back only after the child has been reaped.
-    let staged = run_ffmpeg(&ffmpeg, &args, request.cancel.as_ref(), staged).await?;
+    let staged = pipeline::execute_prepared_pipeline(prepared, request, staged).await?;
     let tmp_path = &staged.0;
 
     let staged_meta = std::fs::symlink_metadata(tmp_path)
@@ -430,10 +893,10 @@ async fn transcode_file_with_taglib(
     }
 
     let (tags_carried, cover_carried) = match source_snapshot {
-        Some(snapshot) => {
-            write_tags_and_cover(snapshot, tmp_path, request, &preset, taglib).await?
+        Some(snapshot) if copy_tags => {
+            write_tags_and_cover(snapshot, tmp_path, request, carries_cover, taglib).await?
         }
-        None => (false, false),
+        _ => (false, false),
     };
     if request
         .cancel
@@ -443,50 +906,88 @@ async fn transcode_file_with_taglib(
         return Err(TranscodeError::cancelled("Transcode aborted"));
     }
 
-    // fsync, publish and directory flush block on the disk (F_FULLFSYNC on macOS), so keep
-    // them off the async worker.
-    let extension = preset.extension.clone();
-    let output_path = tokio::task::spawn_blocking(move || {
-        // Durable atomic publish: fsync the staged file, link it in under a free name, then
-        // flush the directory so the new entry survives a crash.
-        sync_regular_file(&staged.0).map_err(|error| TranscodeError::io(error.to_string()))?;
-        loop {
-            match rename_to_new_file(&staged.0, &output.path) {
-                Ok(()) => break,
-                Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-                    output = reserve_transcode_output(
-                        &dest_dir,
-                        &chosen_stem,
-                        &extension,
-                        &source_abs,
-                        &mut suffixes,
-                    )?;
+    let publish_outcome =
+        tokio::task::spawn_blocking(move || -> Result<(PathBuf, bool), TranscodeError> {
+            sync_regular_file(&staged.0).map_err(|error| TranscodeError::io(error.to_string()))?;
+            match conflict_policy {
+                TranscodeConflictPolicy::Overwrite => {
+                    if is_self_overwrite_collision(&source_abs, &output.path) {
+                        return Err(TranscodeError::invalid_input(
+                            "Self-overwrite protection: refusing to overwrite source audio file",
+                        ));
+                    }
+                    replace_existing_file(&staged.0, &output.path)
+                        .map_err(|error| TranscodeError::io(error.to_string()))?;
+                    sync_parent_dirs([output.path.as_path()]);
+                    Ok((output.path, false))
                 }
-                Err(error) => return Err(TranscodeError::io(error.to_string())),
+                TranscodeConflictPolicy::SkipExisting => {
+                    match rename_to_new_file(&staged.0, &output.path) {
+                        Ok(()) => {
+                            sync_parent_dirs([output.path.as_path()]);
+                            Ok((output.path, false))
+                        }
+                        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                            Ok((output.path, true))
+                        }
+                        Err(error) => Err(TranscodeError::io(error.to_string())),
+                    }
+                }
+                TranscodeConflictPolicy::AppendNumber => {
+                    loop {
+                        match rename_to_new_file(&staged.0, &output.path) {
+                            Ok(()) => break,
+                            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                                output = reserve_transcode_output(
+                                    &dest_dir,
+                                    &chosen_stem,
+                                    &extension,
+                                    &source_abs,
+                                    &mut suffixes,
+                                )?;
+                            }
+                            Err(error) => return Err(TranscodeError::io(error.to_string())),
+                        }
+                    }
+                    sync_parent_dirs([output.path.as_path()]);
+                    Ok((output.path, false))
+                }
             }
-        }
-        sync_parent_dirs([output.path.as_path()]);
-        Ok(output.path)
-    })
-    .await
-    .map_err(|error| TranscodeError::io(format!("Transcode publish failed: {error}")))??;
+        })
+        .await
+        .map_err(|error| TranscodeError::io(format!("Transcode publish failed: {error}")))??;
+
+    let (output_path, skipped) = publish_outcome;
     Ok(TranscodeFileOutput {
         output_path,
-        preset_id: preset.id,
-        tags_carried,
-        cover_carried,
+        preset_id: effective_preset_id,
+        format: target_format,
+        tags_carried: if skipped { false } else { tags_carried },
+        cover_carried: if skipped { false } else { cover_carried },
+        skipped,
     })
 }
 
+fn replace_existing_file(staged: &Path, dest: &Path) -> std::io::Result<()> {
+    match std::fs::rename(staged, dest) {
+        Ok(()) => Ok(()),
+        Err(_err) if cfg!(windows) => {
+            let _ = std::fs::remove_file(dest);
+            std::fs::rename(staged, dest)
+        }
+        Err(err) => Err(err),
+    }
+}
+
 /// A hidden staging or reservation file, unlinked on drop unless it was renamed away first.
-struct TemporaryOutput(PathBuf);
+#[derive(Default)]
+pub(super) struct TemporaryOutput(pub(super) PathBuf);
 
 impl Drop for TemporaryOutput {
     fn drop(&mut self) {
-        // Nothing of ours still has the file open: ffmpeg's staging file is only released
-        // after the child is reaped (see `ReapGuard`), and reservation claims are closed as
-        // soon as they are created. One unlink is enough.
-        remove_released_file(&self.0);
+        if !self.0.as_os_str().is_empty() {
+            remove_released_file(&self.0);
+        }
     }
 }
 
@@ -494,10 +995,6 @@ impl Drop for TemporaryOutput {
 fn remove_released_file(path: &Path) {
     #[cfg(windows)]
     {
-        // Antivirus and search-indexer filters open newly written files to scan them, and some
-        // do so without FILE_SHARE_DELETE, so for a few milliseconds after our handles (and
-        // ffmpeg's) are closed Windows can still refuse the delete. Retry only those two
-        // errors, with a ~60 ms total budget, rather than leak the hidden file.
         const ERROR_ACCESS_DENIED: i32 = 5;
         const ERROR_SHARING_VIOLATION: i32 = 32;
         for delay_ms in [1, 2, 4, 8, 16, 32] {
@@ -508,7 +1005,7 @@ fn remove_released_file(path: &Path) {
                         Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
                     ) =>
                 {
-                    std::thread::sleep(Duration::from_millis(delay_ms));
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
                 }
                 Err(error) if error.kind() != ErrorKind::NotFound => {
                     tracing::warn!(path = %path.display(), %error, "could not remove transcode temporary file");
@@ -548,6 +1045,15 @@ pub struct TranscodeBatchUpdate {
     pub finished_item: bool,
 }
 
+fn nodes_use_loudness(nodes: &[DspChainNode]) -> bool {
+    nodes.iter().filter(|n| n.enabled).any(|node| {
+        matches!(
+            &node.processor,
+            DspProcessorConfig::Loudness(cfg) if cfg.mode != LoudnessNormMode::Off
+        )
+    })
+}
+
 /// Runs up to four workers, reports live progress, and retains published outcomes on cancellation.
 /// Output reservations prevent collisions even when multiple jobs share a destination.
 pub async fn transcode_tracks_with_progress(
@@ -558,17 +1064,48 @@ pub async fn transcode_tracks_with_progress(
     if request.track_ids.is_empty() {
         return Err(TranscodeError::invalid_input("trackIds must not be empty"));
     }
-    let _preset = get_transcode_preset(request.preset_id);
-    let rows = {
+    let resolved_preset_nodes = match &request.preset_config {
+        Some(cfg) => match &cfg.dsp_selection {
+            TranscodeDspSelection::Disabled => &[][..],
+            TranscodeDspSelection::Preset { preset_id } => {
+                if let Some(found) = request.dsp_presets.iter().find(|p| p.id == *preset_id) {
+                    found.nodes.as_slice()
+                } else if !request.dsp_nodes.is_empty() && request.dsp_presets.is_empty() {
+                    request.dsp_nodes.as_slice()
+                } else {
+                    return Err(TranscodeError::invalid_input(format!(
+                        "Transcode DSP preset '{preset_id}' was not found"
+                    )));
+                }
+            }
+        },
+        None if request.mastering.bake_active_dsp => request.dsp_nodes.as_slice(),
+        None => &[][..],
+    };
+    let need_forensics_lufs = nodes_use_loudness(resolved_preset_nodes);
+
+    let (rows, lufs_by_track) = {
         let handle = handle.clone();
         let (worklist_id, track_ids) = (request.worklist_id, request.track_ids.clone());
-        tokio::task::spawn_blocking(move || {
-            load_tracks_in_worklist(&handle, worklist_id, &track_ids).map_err(map_scope)
+        tokio::task::spawn_blocking(move || -> Result<_, TranscodeError> {
+            let rows =
+                load_tracks_in_worklist(&handle, worklist_id, &track_ids).map_err(map_scope)?;
+            let lufs_by_track: BTreeMap<i64, f32> = if need_forensics_lufs {
+                LibraryRepository::new(handle)
+                    .get_track_forensics_batch(&track_ids)
+                    .map_err(TranscodeError::from)?
+                    .into_iter()
+                    .filter_map(|(id, rep)| rep.integrated_lufs.map(|lufs| (id, lufs)))
+                    .collect()
+            } else {
+                BTreeMap::new()
+            };
+            Ok((rows, lufs_by_track))
         })
         .await
         .map_err(|error| TranscodeError::io(format!("Transcode track load failed: {error}")))??
     };
-    transcode_loaded_tracks_with_progress(rows, request, |update| {
+    transcode_loaded_tracks_internal(rows, request, &lufs_by_track, |update| {
         progress(update.processed, update.active_path.clone());
     })
     .await
@@ -578,6 +1115,15 @@ pub async fn transcode_tracks_with_progress(
 pub async fn transcode_loaded_tracks_with_progress(
     rows: Vec<TrackDetail>,
     request: &TranscodeTracksRequest,
+    progress: impl FnMut(&TranscodeBatchUpdate),
+) -> Result<(TranscodeTracksResult, bool), TranscodeError> {
+    transcode_loaded_tracks_internal(rows, request, &BTreeMap::new(), progress).await
+}
+
+async fn transcode_loaded_tracks_internal(
+    rows: Vec<TrackDetail>,
+    request: &TranscodeTracksRequest,
+    lufs_by_track: &BTreeMap<i64, f32>,
     mut progress: impl FnMut(&TranscodeBatchUpdate),
 ) -> Result<(TranscodeTracksResult, bool), TranscodeError> {
     if rows.is_empty() {
@@ -706,7 +1252,9 @@ pub async fn transcode_loaded_tracks_with_progress(
             continue;
         }
         while tasks.len() >= worker_limit {
-            let res = tasks.join_next().await.expect("transcode worker");
+            let Some(res) = tasks.join_next().await else {
+                break;
+            };
             if handle_worker(
                 res,
                 &mut active_paths,
@@ -739,8 +1287,18 @@ pub async fn transcode_loaded_tracks_with_progress(
             finished_item: false,
         });
         let req_clone = worker_request.clone();
+        let cached_lufs = lufs_by_track.get(&track.row.id).copied();
         tasks.spawn(async move {
-            match transcode_one_track(&track, &req_clone).await {
+            match transcode_one_track(&track, &req_clone, cached_lufs).await {
+                Ok(output) if output.skipped => Ok((
+                    index,
+                    outcome(
+                        &track,
+                        Some(path_to_string(&output.output_path)),
+                        TranscodeOutcomeStatus::Skipped,
+                        Some("destination file already exists".to_owned()),
+                    ),
+                )),
                 Ok(output) => Ok((
                     index,
                     outcome(
@@ -764,8 +1322,6 @@ pub async fn transcode_loaded_tracks_with_progress(
         });
     }
 
-    // Drain in-flight workers without `tasks.abort_all()` so each active worker exits through
-    // `ReapGuard::reap` (kill + wait) before its staging and reservation files are unlinked.
     while let Some(res) = tasks.join_next().await {
         if handle_worker(
             res,
@@ -805,7 +1361,7 @@ async fn write_tags_and_cover(
     source_meta: SourceTagSnapshot,
     tmp_path: &Path,
     request: &TranscodeFileRequest,
-    preset: &TranscodePreset,
+    carries_cover: bool,
     taglib: Arc<dyn TaglibExecutor>,
 ) -> Result<(bool, bool), TranscodeError> {
     let mut merged = source_meta.properties;
@@ -814,7 +1370,7 @@ async fn write_tags_and_cover(
             merged.insert(key.clone(), values.clone());
         }
     }
-    let pictures = if preset.carries_cover {
+    let pictures = if carries_cover {
         source_meta
             .pictures
             .into_iter()
@@ -828,7 +1384,7 @@ async fn write_tags_and_cover(
     } else {
         Vec::new()
     };
-    let cover_carried = preset.carries_cover && !pictures.is_empty();
+    let cover_carried = carries_cover && !pictures.is_empty();
     let tmp = tmp_path.to_path_buf();
     let version = request.id3v2_version;
     let pictures_for_write = if pictures.is_empty() {
@@ -858,20 +1414,58 @@ async fn write_tags_and_cover(
 async fn transcode_one_track(
     track: &TrackDetail,
     request: &TranscodeTracksRequest,
+    integrated_lufs: Option<f32>,
 ) -> Result<TranscodeFileOutput, TranscodeError> {
-    let stem = track.row.cue_track_no.map(|number| {
-        let title = track
+    let subtrack = VirtualSubtrackLocator::from_track_key(&track.track_key).map(|(_, loc)| loc);
+    let (relative_output_path, stem) = if let Some(cfg) = &request.preset_config {
+        let unknown_artist = request
+            .unknown_artist_fallback
+            .as_deref()
+            .unwrap_or("Unknown Artist");
+        let unknown_album = request
+            .unknown_album_fallback
+            .as_deref()
+            .unwrap_or("Unknown Album");
+        (
+            Some(render_track_transcode_relative_path(
+                track,
+                cfg,
+                unknown_artist,
+                unknown_album,
+            )),
+            None,
+        )
+    } else {
+        let stem = track
             .row
-            .title
-            .clone()
-            .unwrap_or_else(|| file_stem_name(Path::new(&track.row.path)));
-        format!("{number:02} - {title}").replace(['\\', '/'], "_")
-    });
+            .cue_track_no
+            .or_else(|| {
+                subtrack.map(|loc| {
+                    track.row.track_no.unwrap_or(match loc {
+                        VirtualSubtrackLocator::Sacd { track_no, .. }
+                        | VirtualSubtrackLocator::DffTrack { track_no } => i64::from(track_no),
+                    })
+                })
+            })
+            .map(|number| {
+                let title = track
+                    .row
+                    .title
+                    .clone()
+                    .unwrap_or_else(|| file_stem_name(Path::new(&track.row.path)));
+                format!("{number:02} - {title}").replace(['\\', '/'], "_")
+            });
+        (None, stem)
+    };
+
     let time_range = track.row.cue_start_ms.map(|start| TimeRange {
         start_ms: start,
         end_ms: track.row.cue_end_ms.filter(|end| *end > start),
     });
-    let tag_overrides = track.row.cue_path.as_ref().map(|_| {
+    let needs_virtual_tags = track.row.cue_path.is_some()
+        || subtrack.is_some()
+        || matches!(track.row.container.as_str(), "sacd-iso" | "dsdiff");
+    let tag_overrides = needs_virtual_tags.then(|| {
         let mut tags = track.tags.clone();
         if let Some(title) = &track.row.title {
             tags.insert("TITLE".to_owned(), vec![title.clone()]);
@@ -898,6 +1492,12 @@ async fn transcode_one_track(
         if let Some(track_total) = track.row.track_total {
             tags.insert("TRACKTOTAL".to_owned(), vec![track_total.to_string()]);
         }
+        if let Some(disc_no) = track.row.disc_no {
+            tags.insert("DISCNUMBER".to_owned(), vec![disc_no.to_string()]);
+        }
+        if let Some(disc_total) = track.row.disc_total {
+            tags.insert("DISCTOTAL".to_owned(), vec![disc_total.to_string()]);
+        }
         if let Some(comment) = &track.comment {
             tags.insert("COMMENT".to_owned(), vec![comment.clone()]);
         }
@@ -908,17 +1508,30 @@ async fn transcode_one_track(
             source_path: PathBuf::from(&track.row.path),
             dest_dir: request.dest_dir.clone(),
             preset_id: request.preset_id,
+            preset_config: request.preset_config.clone(),
+            conflict_policy: request.conflict_policy,
             stem,
+            relative_output_path,
             id3v2_version: None,
             time_range,
             tag_overrides,
             cancel: request.cancel.clone(),
             ffmpeg_path: None,
+            subtrack,
+            mastering: request.mastering,
+            encoder_preferences: request.encoder_preferences,
+            decoder_preferences: request.decoder_preferences,
+            fallback_cover_bytes: None,
+            fallback_cover_mime: None,
+            dsp_nodes: request.dsp_nodes.clone(),
+            dsp_presets: request.dsp_presets.clone(),
+            integrated_lufs,
         },
         request
             .taglib
             .clone()
             .unwrap_or_else(default_taglib_executor),
+        (!track.tags.is_empty()).then(|| track.tags.clone()),
     )
     .await
 }
@@ -931,46 +1544,40 @@ async fn transcode_one_track(
 /// normal exit path. If the future driving the child is dropped instead (an aborted task),
 /// `Drop` signals the child and moves both into a runtime task that waits before dropping
 /// `held`; tokio's `kill_on_drop` alone would signal without waiting.
-struct ReapGuard<T: Send + 'static> {
+pub(super) struct ReapGuard<T: Default + Send + 'static> {
     child: Option<Child>,
-    held: Option<T>,
+    held: T,
 }
 
-impl<T: Send + 'static> ReapGuard<T> {
-    fn new(child: Child, held: T) -> Self {
+impl<T: Default + Send + 'static> ReapGuard<T> {
+    pub(super) fn new(child: Child, held: T) -> Self {
         Self {
             child: Some(child),
-            held: Some(held),
+            held,
         }
     }
 
-    fn child(&mut self) -> &mut Child {
-        self.child.as_mut().expect("child is reaped only by `reap`")
+    pub(super) fn child(&mut self) -> Option<&mut Child> {
+        self.child.as_mut()
     }
 
     /// Kills the child unless it already exited, waits for it, and then releases `held`.
-    ///
-    /// The wait is deliberately unbounded: SIGKILL / `TerminateProcess` cannot be ignored, and
-    /// releasing `held` earlier would unlink a file the child may still have open.
-    async fn reap(mut self) -> T {
-        // The child stays in the guard until `wait` returns: if this future is dropped
-        // mid-wait, `Drop` still hands child and `held` to a reaper task together.
+    pub(super) async fn reap(mut self) -> T {
         if let Some(child) = self.child.as_mut() {
-            // Fails harmlessly when the child has already exited.
             let _ = child.start_kill();
             let _ = child.wait().await;
         }
         self.child = None;
-        self.held.take().expect("held value is released once")
+        std::mem::take(&mut self.held)
     }
 }
 
-impl<T: Send + 'static> Drop for ReapGuard<T> {
+impl<T: Default + Send + 'static> Drop for ReapGuard<T> {
     fn drop(&mut self) {
         let Some(mut child) = self.child.take() else {
             return;
         };
-        let held = self.held.take();
+        let held = std::mem::take(&mut self.held);
         let _ = child.start_kill();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
@@ -978,15 +1585,12 @@ impl<T: Send + 'static> Drop for ReapGuard<T> {
                 drop(held);
             });
         }
-        // Outside a runtime (or while it shuts down and drops new tasks) the child cannot be
-        // awaited; it has been signalled, and dropping it hands it to tokio's orphan reaper.
     }
 }
 
 /// Runs ffmpeg to completion and returns `staged` once the child has exited and been reaped.
-///
-/// `staged` is whatever the child may hold open (the staging output file); see [`ReapGuard`].
-async fn run_ffmpeg<T: Send + 'static>(
+#[cfg(test)]
+async fn run_ffmpeg<T: Default + Send + 'static>(
     ffmpeg: &Path,
     args: &[String],
     cancel: Option<&Arc<AtomicBool>>,
@@ -1004,12 +1608,13 @@ async fn run_ffmpeg<T: Send + 'static>(
         .spawn()
         .map_err(|error| TranscodeError::io(format!("Failed to spawn ffmpeg: {error}")))?;
     let mut guard = ReapGuard::new(child, staged);
-    let mut stderr = guard.child().stderr.take().expect("piped stderr");
+    let Some(mut stderr) = guard.child().and_then(|c| c.stderr.take()) else {
+        let _ = guard.reap().await;
+        return Err(TranscodeError::io("ffmpeg missing piped stderr"));
+    };
     let drain = async move {
         let mut buffer = Vec::new();
         let mut chunk = [0_u8; 2048];
-        // Keep reading until EOF. Stopping at 8192 leaves a verbose ffmpeg blocked
-        // on a full stderr pipe while we wait for it to exit.
         loop {
             match stderr.read(&mut chunk).await {
                 Ok(0) | Err(_) => break,
@@ -1024,7 +1629,9 @@ async fn run_ffmpeg<T: Send + 'static>(
         String::from_utf8_lossy(&buffer).into_owned()
     };
     let finished = {
-        let child = guard.child();
+        let Some(child) = guard.child() else {
+            return Err(TranscodeError::failed("ffmpeg child missing before wait"));
+        };
         let finished = async { tokio::join!(child.wait(), drain) };
         tokio::pin!(finished);
         loop {
@@ -1039,8 +1646,6 @@ async fn run_ffmpeg<T: Send + 'static>(
             }
         }
     };
-    // Reap before anything else: on cancel this kills the child (the stderr drain was dropped
-    // with `finished`, so an inherited pipe cannot stall us); otherwise it is a no-op wait.
     let staged = guard.reap().await;
     let Some((status, stderr_text)) = finished else {
         return Err(TranscodeError::cancelled("Transcode aborted"));
@@ -1070,7 +1675,83 @@ struct ReservedOutput {
     _claim: TemporaryOutput,
 }
 
-mod output_locks;
+enum ReservationOutcome {
+    Reserved(ReservedOutput),
+    SkipExisting(PathBuf),
+}
+
+fn reserve_transcode_output_with_policy(
+    dest_dir: &Path,
+    stem: &str,
+    ext: &str,
+    source_abs: &Path,
+    conflict_policy: TranscodeConflictPolicy,
+    suffixes: &mut std::ops::Range<usize>,
+) -> Result<ReservationOutcome, TranscodeError> {
+    match conflict_policy {
+        TranscodeConflictPolicy::AppendNumber => {
+            reserve_transcode_output(dest_dir, stem, ext, source_abs, suffixes)
+                .map(ReservationOutcome::Reserved)
+        }
+        TranscodeConflictPolicy::Overwrite => {
+            let lock = output_locks::output_lock(dest_dir);
+            let _reservation = lock.lock().unwrap_or_else(|error| error.into_inner());
+            let filename = format!("{stem}.{ext}");
+            let candidate = dest_dir.join(&filename);
+            if is_self_overwrite_collision(source_abs, &candidate) {
+                return Err(TranscodeError::invalid_input(format!(
+                    "Self-overwrite protection: refusing to overwrite source audio file ({})",
+                    path_to_string(&candidate)
+                )));
+            }
+            let claim_path = dest_dir.join(format!(".{filename}.{}.rv-reserve", Uuid::new_v4()));
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&claim_path)
+                .map_err(|error| TranscodeError::io(error.to_string()))?;
+            Ok(ReservationOutcome::Reserved(ReservedOutput {
+                path: candidate,
+                _claim: TemporaryOutput(claim_path),
+            }))
+        }
+        TranscodeConflictPolicy::SkipExisting => {
+            let lock = output_locks::output_lock(dest_dir);
+            let _reservation = lock.lock().unwrap_or_else(|error| error.into_inner());
+            let filename = format!("{stem}.{ext}");
+            let candidate = dest_dir.join(&filename);
+            if is_self_overwrite_collision(source_abs, &candidate)
+                || std::fs::symlink_metadata(&candidate).is_ok()
+            {
+                return Ok(ReservationOutcome::SkipExisting(candidate));
+            }
+            let claim_path = dest_dir.join(format!(".{filename}.rv-reserve"));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&claim_path)
+            {
+                Ok(_) => {
+                    let claim = TemporaryOutput(claim_path);
+                    match std::fs::symlink_metadata(&candidate) {
+                        Ok(_) => Ok(ReservationOutcome::SkipExisting(candidate)),
+                        Err(error) if error.kind() == ErrorKind::NotFound => {
+                            Ok(ReservationOutcome::Reserved(ReservedOutput {
+                                path: candidate,
+                                _claim: claim,
+                            }))
+                        }
+                        Err(error) => Err(TranscodeError::io(error.to_string())),
+                    }
+                }
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                    Ok(ReservationOutcome::SkipExisting(candidate))
+                }
+                Err(error) => Err(TranscodeError::io(error.to_string())),
+            }
+        }
+    }
+}
 
 fn reserve_transcode_output(
     dest_dir: &Path,
@@ -1088,10 +1769,9 @@ fn reserve_transcode_output(
             format!("{stem} ({index}).{ext}")
         };
         let candidate = dest_dir.join(&filename);
-        if candidate == source_abs {
+        if candidate == source_abs || is_self_overwrite_collision(source_abs, &candidate) {
             continue;
         }
-        // Reserve a hidden sibling so scans cannot see an incomplete audio file.
         let claim = dest_dir.join(format!(".{filename}.rv-reserve"));
         match std::fs::OpenOptions::new()
             .write(true)
@@ -1100,7 +1780,6 @@ fn reserve_transcode_output(
         {
             Ok(_) => {
                 let claim = TemporaryOutput(claim);
-                // A previous job may have published and released this claim.
                 match std::fs::symlink_metadata(&candidate) {
                     Ok(_) => continue,
                     Err(error) if error.kind() == ErrorKind::NotFound => {}
@@ -1190,6 +1869,19 @@ fn presets() -> &'static [TranscodePreset] {
                 false,
             ),
             (Id::Wav, "wav", "pcm", "wav", None, false, true, false),
+            (
+                Id::WavPack,
+                "wavpack",
+                "wavpack",
+                "wv",
+                None,
+                true,
+                true,
+                true,
+            ),
+            (Id::Dsf, "dsf", "dsd", "dsf", None, false, true, true),
+            (Id::Aiff, "aiff", "pcm", "aiff", None, false, true, true),
+            (Id::W64, "w64", "pcm", "w64", None, false, true, false),
         ]
         .into_iter()
         .map(
@@ -1222,6 +1914,12 @@ fn presets() -> &'static [TranscodePreset] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rv_codec::{AudioStreamEncoder, SampleBuffer, open_wav_rf64_encoder};
+    use rv_core::{
+        AudioSampleFormat, AudioStreamSpec, CrossfeedDspConfig, CrossfeedPreset, DitherMode,
+        GainLimiterConfig, ParametricEqConfig, PeqBandConfig, PeqChannelTarget, PeqFilterKind,
+        TranscodeBitrateMode, TranscodeEncoderChoice,
+    };
 
     #[test]
     fn transcode_publication_uses_collision_suffix_without_overwriting() {
@@ -1327,7 +2025,6 @@ mod tests {
 
     #[cfg(unix)]
     fn process_exists(pid: u32) -> bool {
-        // `kill -0` still succeeds for an unreaped zombie, so failure means reaped.
         std::process::Command::new("/bin/kill")
             .args(["-0", &pid.to_string()])
             .stderr(Stdio::null())
@@ -1349,8 +2046,6 @@ mod tests {
             .unwrap()
             .unwrap_err();
         assert_eq!(error.code, TranscodeErrorCode::Cancelled);
-        // `run_ffmpeg` owned the staging file and released it only after reaping the child,
-        // so it is gone (and the child with it) by the time the call returns.
         assert!(!output.exists());
         #[cfg(unix)]
         assert!(!process_exists(_pid));
@@ -1362,8 +2057,6 @@ mod tests {
         let output = dir.path().join(".song.rv-tmp-test.mp3");
         let cancel = Arc::new(AtomicBool::new(false));
         let (task, _pid) = start_exclusive_writer_fixture(&output, &cancel).await;
-        // Abort instead of raising the flag: `ReapGuard::drop` must still kill and wait for the
-        // child before the staging file is unlinked.
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
         tokio::time::timeout(HANG_GUARD, async {
@@ -1373,7 +2066,6 @@ mod tests {
         })
         .await
         .expect("the reaper task unlinks the staging file");
-        // The file is dropped only after `wait` returned, so the child is already reaped.
         #[cfg(unix)]
         assert!(!process_exists(_pid));
     }
@@ -1394,7 +2086,6 @@ mod tests {
         std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 0);
         let _file = options.open(output).unwrap();
         std::fs::write(output.with_extension("pid"), std::process::id().to_string()).unwrap();
-        // Killed by the parent test; the cap only bounds a fixture orphaned by a failed test.
         std::thread::sleep(HANG_GUARD);
     }
 
@@ -1404,8 +2095,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ready = dir.path().join("ready");
         let release = dir.path().join("release");
-        // The fake ffmpeg exits at once, leaving a background job that keeps the stderr pipe
-        // open until the test releases it (capped at ~30 s so it can never linger).
         let script = format!(
             "(i=0; while [ ! -e '{release}' ] && [ $i -lt 3000 ]; do sleep 0.01; i=$((i+1)); done) &\n\
              : > '{ready}'\n\
@@ -1434,8 +2123,6 @@ mod tests {
         .await
         .expect("fake ffmpeg started its stderr holder");
         cancel.store(true, Ordering::Relaxed);
-        // The holder only lets go once `release` exists, which happens after this returns: a
-        // `run_ffmpeg` that waited for stderr EOF would never finish.
         let result = tokio::time::timeout(HANG_GUARD, task).await;
         std::fs::write(&release, []).unwrap();
         let error = result
@@ -1466,6 +2153,227 @@ mod tests {
         assert_eq!(error.code, TranscodeErrorCode::TranscodeFailed);
         assert_eq!(error.message.len(), 8192);
         assert!(error.message.bytes().all(|byte| byte == b'x'));
+    }
+
+    fn write_test_wav(path: &Path, left_amp: f64, right_amp: f64) {
+        let sr = 44_100_u32;
+        let frames = 4_410_usize;
+        let mut samples = Vec::with_capacity(frames * 2);
+        for f in 0..frames {
+            let s = (std::f64::consts::TAU * 1_000.0 * (f as f64) / f64::from(sr)).sin();
+            samples.push((s * left_amp * 32_767.0).round() as i16);
+            samples.push((s * right_amp * 32_767.0).round() as i16);
+        }
+        let mut enc: Box<dyn AudioStreamEncoder> = open_wav_rf64_encoder(
+            path,
+            AudioStreamSpec {
+                sample_rate: sr,
+                channels: 2,
+                bits_per_sample: Some(16),
+                sample_format: AudioSampleFormat::S16,
+            },
+        )
+        .unwrap();
+        enc.write_block(&SampleBuffer::S16(samples)).unwrap();
+        enc.finalize().unwrap();
+    }
+
+    #[tokio::test]
+    async fn preset_config_supports_naming_template_conflict_policies_self_overwrite_guard_and_offline_dsp_preset()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let src_wav = dir.path().join("source.wav");
+        write_test_wav(&src_wav, 0.5, 0.0);
+
+        let base_flac_preset = || TranscodePresetConfig {
+            id: "flac-test".to_owned(),
+            name: "FLAC Test".to_owned(),
+            show_in_context_menu: true,
+            format: TranscodeTargetFormat::Flac,
+            encoder: TranscodeEncoderChoice::PureRust,
+            bitrate_mode: TranscodeBitrateMode::Cbr,
+            bitrate_kbps: 256,
+            vbr_quality: 2,
+            compression_level: 5,
+            target_sample_rate_hz: None,
+            target_bit_depth: None,
+            dither_mode: DitherMode::Tpdf,
+            dsp_selection: TranscodeDspSelection::Disabled,
+            output_dir: TranscodeOutputDirPolicy::SameAsSource,
+            naming_template: "{track}. {title}".to_owned(),
+            conflict_policy: TranscodeConflictPolicy::AppendNumber,
+            copy_tags: true,
+            embed_cover: true,
+        };
+
+        // 1. Self-overwrite protection refuses Overwrite when output resolves to source file.
+        let self_overwrite_preset = TranscodePresetConfig {
+            id: "self-overwrite".to_owned(),
+            name: "Self Overwrite".to_owned(),
+            format: TranscodeTargetFormat::WavRf64,
+            encoder: TranscodeEncoderChoice::PureRust,
+            output_dir: TranscodeOutputDirPolicy::SameAsSource,
+            naming_template: "{filename}".to_owned(),
+            conflict_policy: TranscodeConflictPolicy::Overwrite,
+            ..base_flac_preset()
+        };
+        let err = transcode_file(&TranscodeFileRequest {
+            source_path: src_wav.clone(),
+            preset_config: Some(self_overwrite_preset),
+            ..Default::default()
+        })
+        .await
+        .expect_err("self-overwrite must be rejected");
+        assert_eq!(err.code, TranscodeErrorCode::InvalidInput);
+        assert!(err.message.contains("Self-overwrite"));
+
+        // 2. Naming template subdirectory expansion + Offline DSP Preset baking.
+        let out_root = dir.path().join("rendered");
+        let dsp_preset = DspPreset {
+            id: "master-chain".to_owned(),
+            name: "Master Chain".to_owned(),
+            nodes: vec![
+                DspChainNode {
+                    id: "peq-1".to_owned(),
+                    enabled: true,
+                    processor: DspProcessorConfig::ParametricEq(ParametricEqConfig {
+                        preamp_db: -3.0,
+                        auto_preamp: false,
+                        bands: vec![PeqBandConfig {
+                            enabled: true,
+                            kind: PeqFilterKind::Peaking,
+                            freq_hz: 1_000.0,
+                            gain_db: 3.0,
+                            q: 1.0,
+                            channel: PeqChannelTarget::StereoLinked,
+                        }],
+                        ..ParametricEqConfig::default()
+                    }),
+                },
+                DspChainNode {
+                    id: "xf-1".to_owned(),
+                    enabled: true,
+                    processor: DspProcessorConfig::Crossfeed(CrossfeedDspConfig {
+                        preset: CrossfeedPreset::JanMeier,
+                        ..CrossfeedDspConfig::default()
+                    }),
+                },
+                DspChainNode {
+                    id: "lim-1".to_owned(),
+                    enabled: true,
+                    processor: DspProcessorConfig::GainLimiter(GainLimiterConfig {
+                        input_gain_db: 0.0,
+                        ceiling_dbtp: -1.0,
+                        oversample_4x: true,
+                    }),
+                },
+            ],
+        };
+
+        let mut flac_preset = base_flac_preset();
+        flac_preset.encoder = TranscodeEncoderChoice::PureRust;
+        flac_preset.output_dir = TranscodeOutputDirPolicy::CustomDir {
+            path: path_to_string(&out_root),
+        };
+        flac_preset.naming_template = "{album_artist}/{album}/{track}. {title}".to_owned();
+        flac_preset.conflict_policy = TranscodeConflictPolicy::SkipExisting;
+        flac_preset.dsp_selection = TranscodeDspSelection::Preset {
+            preset_id: "master-chain".to_owned(),
+        };
+
+        let tag_overrides = BTreeMap::from([
+            ("ALBUMARTIST".to_owned(), vec!["Miles Davis".to_owned()]),
+            ("ALBUM".to_owned(), vec!["Kind of Blue".to_owned()]),
+            ("TRACKNUMBER".to_owned(), vec!["1/5".to_owned()]),
+            ("TITLE".to_owned(), vec!["So What".to_owned()]),
+        ]);
+
+        let first = transcode_file(&TranscodeFileRequest {
+            source_path: src_wav.clone(),
+            preset_config: Some(flac_preset.clone()),
+            tag_overrides: Some(tag_overrides.clone()),
+            dsp_presets: vec![dsp_preset.clone()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert!(!first.skipped);
+        assert_eq!(
+            first.output_path,
+            out_root
+                .join("Miles Davis")
+                .join("Kind of Blue")
+                .join("01. So What.flac")
+        );
+        assert!(first.output_path.is_file());
+
+        // Verify crossfeed baked audio into the Right channel (source Right was silent).
+        let mut dec = rv_codec::DecoderRegistry::open(
+            &rv_codec::LogicalTrackSource::from_path(&first.output_path),
+            &rv_codec::CodecOpenOptions::default(),
+        )
+        .unwrap()
+        .decoder;
+        let mut buf = SampleBuffer::S16(Vec::new());
+        let mut sum_r = 0.0_f64;
+        while dec.read_chunk(&mut buf).unwrap() > 0 {
+            if let SampleBuffer::S16(samples) = &buf {
+                for &[_l, r] in samples.as_chunks::<2>().0 {
+                    let rf = f64::from(r) / 32_768.0;
+                    sum_r += rf * rf;
+                }
+            }
+        }
+        assert!(sum_r > 1e-3, "expected crossfeed energy on Right channel");
+
+        // 3. SkipExisting skips when destination already exists.
+        let second = transcode_file(&TranscodeFileRequest {
+            source_path: src_wav.clone(),
+            preset_config: Some(flac_preset.clone()),
+            tag_overrides: Some(tag_overrides.clone()),
+            dsp_presets: vec![dsp_preset.clone()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert!(second.skipped);
+        assert_eq!(second.output_path, first.output_path);
+
+        // 4. AppendNumber appends ` (1)` when destination already exists.
+        let mut append_preset = flac_preset.clone();
+        append_preset.conflict_policy = TranscodeConflictPolicy::AppendNumber;
+        let third = transcode_file(&TranscodeFileRequest {
+            source_path: src_wav.clone(),
+            preset_config: Some(append_preset),
+            tag_overrides: Some(tag_overrides.clone()),
+            dsp_presets: vec![dsp_preset.clone()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert!(!third.skipped);
+        assert_eq!(
+            third.output_path,
+            out_root
+                .join("Miles Davis")
+                .join("Kind of Blue")
+                .join("01. So What (1).flac")
+        );
+
+        // 5. Overwrite replaces a distinct existing output file cleanly.
+        let mut overwrite_preset = flac_preset;
+        overwrite_preset.conflict_policy = TranscodeConflictPolicy::Overwrite;
+        overwrite_preset.dsp_selection = TranscodeDspSelection::Disabled;
+        let fourth = transcode_file(&TranscodeFileRequest {
+            source_path: src_wav,
+            preset_config: Some(overwrite_preset),
+            tag_overrides: Some(tag_overrides),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert!(!fourth.skipped);
+        assert_eq!(fourth.output_path, first.output_path);
     }
 }
 

@@ -20,6 +20,9 @@ use crate::binaries::{BinaryResolveError, BinaryStamp, file_stamp, resolve_ffpro
 use crate::support::{
     BoundedLru, absolute_path, check_readable_file, parse_js_int, path_to_string,
 };
+use crate::taglib_exec::default_taglib_executor;
+use rv_codec::{CodecErrorCode, probe_rf64_or_w64_header};
+use rv_taglib::TaglibCallOptions;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
@@ -176,6 +179,86 @@ fn normalized_tags<'de, D: Deserializer<'de>>(
     deserializer.deserialize_map(Tags)
 }
 
+/// Pure-Rust header probe for `RF64` / `BW64` and Sony `Wave64` (`.w64`) containers when
+/// `ffprobe` is absent or unavailable.
+///
+/// Returns `Ok(None)` when `file_path` does not carry an `RF64`/`BW64`/`W64` header.
+pub fn probe_rf64_w64_pure_rust(
+    file_path: &Path,
+) -> Result<Option<AudioProbeInfo>, MediaProbeError> {
+    let header = match probe_rf64_or_w64_header(file_path) {
+        Ok(Some(info)) => info,
+        Ok(None) => return Ok(None),
+        Err(err) => {
+            return Err(match err.code {
+                CodecErrorCode::Io => MediaProbeError::io(err.message),
+                _ => MediaProbeError::corrupt(err.message),
+            });
+        }
+    };
+
+    let mut tags = BTreeMap::new();
+    if let Ok(summary) =
+        default_taglib_executor().read_tags_and_properties(file_path, TaglibCallOptions::default())
+    {
+        for (raw_key, values) in summary.properties {
+            let key = raw_key
+                .trim_matches(is_ecmascript_whitespace)
+                .to_uppercase();
+            if key.is_empty() {
+                continue;
+            }
+            let joined = values
+                .into_iter()
+                .filter(|v| !v.is_empty())
+                .collect::<Vec<_>>()
+                .join("; ");
+            if !joined.is_empty() {
+                tags.insert(key, joined);
+            }
+        }
+    }
+
+    let sr = u64::from(header.spec.sample_rate);
+    let duration_ms = if sr > 0 {
+        i64::try_from(
+            (u128::from(header.total_frames) * 1000 + u128::from(sr) / 2) / u128::from(sr),
+        )
+        .unwrap_or(i64::MAX)
+    } else {
+        0
+    };
+    let bits = u64::from(
+        header
+            .spec
+            .bits_per_sample
+            .unwrap_or_else(|| header.spec.sample_format.bits()),
+    );
+    let bps = sr
+        .saturating_mul(u64::from(header.spec.channels))
+        .saturating_mul(bits);
+    let kbps = i64::try_from((bps + 500) / 1000).unwrap_or(0);
+    let bitrate = (kbps > 0).then_some(kbps);
+
+    Ok(Some(AudioProbeInfo {
+        container: header.container.to_owned(),
+        codec: header.codec.to_owned(),
+        duration_ms,
+        bitrate,
+        sample_rate: (header.spec.sample_rate > 0).then_some(i64::from(header.spec.sample_rate)),
+        channels: (header.spec.channels > 0).then_some(i64::from(header.spec.channels)),
+        bit_depth: header.spec.bits_per_sample.map(i64::from),
+        tags,
+    }))
+}
+
+async fn try_rf64_w64_fallback(absolute: &Path) -> Result<Option<AudioProbeInfo>, MediaProbeError> {
+    let target = absolute.to_path_buf();
+    tokio::task::spawn_blocking(move || probe_rf64_w64_pure_rust(&target))
+        .await
+        .map_err(|err| MediaProbeError::internal(format!("RF64/W64 probe task failed: {err}")))?
+}
+
 pub async fn probe_audio_file(
     file_path: &Path,
     ffprobe_path: Option<&Path>,
@@ -193,10 +276,25 @@ pub async fn probe_audio_file(
 
     let owned_binary;
     let binary: &Path = if let Some(path) = ffprobe_path {
+        if !path.is_file()
+            && let Some(fallback) = try_rf64_w64_fallback(&absolute).await?
+        {
+            return Ok(fallback);
+        }
         path
     } else {
-        owned_binary = resolve_ffprobe_binary().map_err(map_resolve_error)?;
-        &owned_binary
+        match resolve_ffprobe_binary() {
+            Ok(resolved) => {
+                owned_binary = resolved;
+                &owned_binary
+            }
+            Err(resolve_err) => {
+                if let Some(fallback) = try_rf64_w64_fallback(&absolute).await? {
+                    return Ok(fallback);
+                }
+                return Err(map_resolve_error(resolve_err));
+            }
+        }
     };
 
     let cache_key =
@@ -219,7 +317,15 @@ pub async fn probe_audio_file(
     }
 
     let target = format!("file:{}", path_to_string(&absolute));
-    let stdout = run_ffprobe(binary, &target).await?;
+    let stdout = match run_ffprobe(binary, &target).await {
+        Ok(out) => out,
+        Err(ffprobe_err) => {
+            if let Ok(Some(fallback)) = try_rf64_w64_fallback(&absolute).await {
+                return Ok(fallback);
+            }
+            return Err(ffprobe_err);
+        }
+    };
     let parsed = parse_ffprobe_output(&stdout)?;
 
     let mut streams = parsed.streams.into_iter();
@@ -340,8 +446,12 @@ async fn run_ffprobe(binary: &Path, target: &str) -> Result<String, MediaProbeEr
         .spawn()
         .map_err(|error| MediaProbeError::corrupt(format!("ffprobe failed: {error}")))?;
 
-    let stdout = child.stdout.take().expect("piped stdout");
-    let stderr = child.stderr.take().expect("piped stderr");
+    let Some(stdout) = child.stdout.take() else {
+        return Err(MediaProbeError::internal("ffprobe missing piped stdout"));
+    };
+    let Some(stderr) = child.stderr.take() else {
+        return Err(MediaProbeError::internal("ffprobe missing piped stderr"));
+    };
     let outcome = tokio::time::timeout(PROBE_TIMEOUT, async {
         tokio::try_join!(
             child.wait(),

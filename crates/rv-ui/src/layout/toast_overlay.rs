@@ -2,7 +2,7 @@
 
 use crate::state::{Modal, WorkbenchState};
 use gpui_kit::{Context, Entity, IntoElement, Render, Window};
-use rv_ui_kit::components::{ToastAction, ToastItem, ToastStack};
+use rv_components::{ToastAction, ToastItem, ToastStack};
 use std::rc::Rc;
 
 #[derive(Debug)]

@@ -2,14 +2,13 @@
 
 use crate::state::WorkbenchState;
 use gpui_kit::base::TestSupportExt;
-use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     Context, Entity, FocusHandle, IntoElement, ParentElement, Render, Styled, Window, div,
 };
-use rv_ui_kit::components::ModalDialog;
-use rv_ui_kit::components::badges::{AlertBanner, AlertTone};
-use rv_ui_kit::components::{MonoButton, MonoButtonVariant};
+use rv_components::badges::{AlertBanner, AlertTone};
+use rv_components::{ModalDialog, ModalFooter, MonoButton, MonoButtonVariant};
+use rv_ui_kit::theme::metrics;
 
 /// Modal shown while [`WorkbenchState::quit_guard_state`] has a request id.
 #[derive(Debug)]
@@ -99,8 +98,8 @@ impl Render for QuitGuardDialog {
         let anyway_view = view;
         let mut modal = ModalDialog::alert("quit-guard-card", theme)
             .open(true)
-            .p_5()
-            .gap_4()
+            .p(metrics::SPACE_20)
+            .gap(metrics::SPACE_16)
             .accessibility_label(title.clone())
             .title(title)
             .description(body)
@@ -122,10 +121,10 @@ impl Render for QuitGuardDialog {
             );
         }
         modal = modal.footer(
-            DialogFooter::new()
+            ModalFooter::new()
                 .child(
                     MonoButton::new("quit-keep", self.state.read(cx).t("shell.quit.cancel"))
-                        .build_base(&theme)
+                        .build(&theme, cx)
                         .track_focus(&self.cancel_focus)
                         .disabled(submitting)
                         .on_click(move |_, _, cx| {
@@ -135,7 +134,7 @@ impl Render for QuitGuardDialog {
                 .child(
                     MonoButton::new("quit-anyway", self.state.read(cx).t("shell.quit.leave"))
                         .variant(MonoButtonVariant::Danger)
-                        .build_base(&theme)
+                        .build(&theme, cx)
                         .disabled(submitting)
                         .on_click(move |_, _, cx| {
                             anyway_view.update(cx, |this, cx| this.respond(true, cx));

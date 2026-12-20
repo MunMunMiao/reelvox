@@ -83,6 +83,27 @@ impl ChatView {
         if text.is_empty() {
             return;
         }
+        if from_composer {
+            match text.as_str() {
+                "/compact" => {
+                    self.execute_slash_command(input_events::SlashCommandKind::Compact, cx);
+                    return;
+                }
+                "/new" => {
+                    self.execute_slash_command(input_events::SlashCommandKind::New, cx);
+                    return;
+                }
+                "/undo" => {
+                    self.execute_slash_command(input_events::SlashCommandKind::Undo, cx);
+                    return;
+                }
+                "/clear" => {
+                    self.execute_slash_command(input_events::SlashCommandKind::Clear, cx);
+                    return;
+                }
+                _ => {}
+            }
+        }
         self.running = self.app().agent_status().running_conversation_ids;
         let streaming = self.is_streaming();
         if streaming || self.conversation.loading_latest || self.conversation.checkpoint_pending {
@@ -114,13 +135,40 @@ impl ChatView {
             return;
         };
         let model = self.effective_model(provider).to_owned();
-        let effort = clamped_effort(provider.kind, &model, self.chat.reasoning_effort);
-        let selected = if self.attach_selected_tracks {
+        let effort = model_effort::effective_effort_for_selection(
+            provider,
+            &model,
+            self.chat.reasoning_effort,
+        );
+        let mut selected = if self.attach_selected_tracks {
             let ids = self.selected_tracks(cx).to_vec();
             (!ids.is_empty()).then_some(ids)
         } else {
             None
         };
+        if self.attach_playing_track
+            && let Some(playing_id) = self.host.services().active_track_id(cx)
+        {
+            let list = selected.get_or_insert_with(Vec::new);
+            if !list.contains(&playing_id) {
+                list.push(playing_id);
+            }
+        }
+        let mut prompt_text = text;
+        if !self.attached_files.is_empty() {
+            let mut appendix = String::new();
+            for file in &self.attached_files {
+                if let Some(snippet) = &file.content_snippet {
+                    appendix.push_str(&format!(
+                        "\n\n---\nFile: {}\n```\n{snippet}\n```",
+                        file.name
+                    ));
+                } else {
+                    appendix.push_str(&format!("\n\n[Attached: {} ({})]", file.name, file.path));
+                }
+            }
+            prompt_text.push_str(&appendix);
+        }
         let skills =
             (!self.chat.attached_skills.is_empty()).then(|| self.chat.attached_skills.clone());
         let conversation_id = self.chat.conversation_id;
@@ -130,11 +178,14 @@ impl ChatView {
             model: Some(model),
             reasoning_effort: effort,
             worklist_id: self.session_worklist().or_else(|| {
-                selected.as_ref()?;
-                self.host.services().active_worklist_id(cx)
+                if selected.is_some() || self.attach_worklist_summary {
+                    self.host.services().active_worklist_id(cx)
+                } else {
+                    None
+                }
             }),
             selected_track_ids: selected,
-            prompt: Some(text),
+            prompt: Some(prompt_text),
             messages: None,
             skill_names: skills,
             max_tokens: Some(CONTEXT_BUDGET),

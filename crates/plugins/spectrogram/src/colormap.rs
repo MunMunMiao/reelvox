@@ -1313,6 +1313,7 @@ mod tests {
             let request = SpectrogramRequest {
                 file_path: wav_path.clone(),
                 ffmpeg_path: None,
+                ffprobe_path: None,
                 source_sample_rate: None,
                 source_channels: None,
                 start_ms: None,
@@ -1321,6 +1322,7 @@ mod tests {
                 fft_size: 1024,
                 window: WindowKind::Hann,
                 max_columns,
+                subtrack: None,
             };
             let cancel = DecodeCancelToken::new();
             let mut builder = ProgressiveSpectrogramBuilder::new();

@@ -4,10 +4,11 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::TestSupportExt;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Entity, IntoElement, ParentElement, SharedString, Styled, div, px,
+    AnyElement, App, Entity, IntoElement, ParentElement, ScrollHandle, SharedString, Styled, div,
+    px,
 };
+use rv_components::{BadgeVariant, EmptyDensity, EmptyState, MonoMenuRow, ScrollArea, StatusBadge};
 use rv_plugin_api::SurfaceKind;
-use rv_ui_kit::components::{BadgeVariant, EmptyDensity, EmptyState, MonoMenuRow, StatusBadge};
 use rv_ui_kit::theme::{MonoTheme, metrics};
 
 use crate::plugins::PluginRegistry;
@@ -23,6 +24,7 @@ pub(crate) struct PalettePopoverContent;
 impl PalettePopoverContent {
     pub(crate) fn render(
         state: &Entity<WorkbenchState>,
+        scroll_handle: ScrollHandle,
         theme: &MonoTheme,
         on_pick: impl Fn(&'static str, &mut gpui_kit::Window, &mut App) + Clone + 'static,
         cx: &App,
@@ -47,14 +49,13 @@ impl PalettePopoverContent {
                 )
                 .into_any_element()
         } else {
-            div()
-                .id("palette-launcher-list")
-                .max_h(PALETTE_LIST_MAX_H)
-                .overflow_y_scroll()
+            ScrollArea::new("palette-launcher-list", scroll_handle)
+                .max_height(PALETTE_LIST_MAX_H)
+                .theme(*theme)
                 .p(metrics::SPACE_4)
                 .flex()
                 .flex_col()
-                .gap_0p5()
+                .gap(metrics::SPACE_2)
                 .children(launchers.into_iter().map(|entry| {
                     let manifest = entry.manifest();
                     let entry_id = manifest.id;
@@ -84,7 +85,6 @@ impl PalettePopoverContent {
                         on_pick(entry_id, window, cx);
                     })
                 }))
-                .test_support()
                 .into_any_element()
         };
 
@@ -94,8 +94,6 @@ impl PalettePopoverContent {
             .max_w(PALETTE_MAX_W)
             .flex()
             .flex_col()
-            .bg(theme.bg_elev)
-            .rounded(metrics::RADIUS_MD)
             .child(list)
             .test_support()
             .into_any_element()

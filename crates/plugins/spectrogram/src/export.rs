@@ -881,7 +881,7 @@ mod tests {
             &config,
             &viewport,
             0.5,
-            ColorThemeId::StudioStone,
+            ColorThemeId::ArchivalStone,
             false,
             "夜曲 · 频谱对比",
         );
@@ -904,7 +904,7 @@ mod tests {
             &config,
             &viewport,
             0.5,
-            ColorThemeId::StudioStone,
+            ColorThemeId::ArchivalStone,
             false,
             "",
         );
@@ -930,7 +930,7 @@ mod tests {
             &config,
             &zoomed,
             0.5,
-            ColorThemeId::StudioStone,
+            ColorThemeId::ArchivalStone,
             false,
             "夜曲 · 频谱对比",
         );
@@ -1098,7 +1098,7 @@ mod tests {
             &with_guides,
             &viewport,
             0.5,
-            ColorThemeId::StudioStone,
+            ColorThemeId::ArchivalStone,
             false,
             "Zoom",
         );
@@ -1107,7 +1107,7 @@ mod tests {
             &without_guides,
             &viewport,
             0.5,
-            ColorThemeId::StudioStone,
+            ColorThemeId::ArchivalStone,
             false,
             "Zoom",
         );
@@ -1165,7 +1165,7 @@ mod tests {
             &config,
             &viewport,
             0.5,
-            ColorThemeId::StudioStone,
+            ColorThemeId::ArchivalStone,
             false,
             "Theme test",
         );
@@ -1174,12 +1174,12 @@ mod tests {
             &config,
             &viewport,
             0.5,
-            ColorThemeId::NordicFjord,
+            ColorThemeId::PrussianTitanium,
             false,
             "Theme test",
         );
-        let expected_stone = rgba8(ThemeTokens::dark(ColorThemeId::StudioStone).bg);
-        let expected_fjord = rgba8(ThemeTokens::dark(ColorThemeId::NordicFjord).bg);
+        let expected_stone = rgba8(ThemeTokens::dark(ColorThemeId::ArchivalStone).bg);
+        let expected_fjord = rgba8(ThemeTokens::dark(ColorThemeId::PrussianTitanium).bg);
         assert_eq!(stone.get_pixel(0, 0).0, expected_stone);
         assert_eq!(fjord.get_pixel(0, 0).0, expected_fjord);
         assert_ne!(stone.get_pixel(0, 0), fjord.get_pixel(0, 0));

@@ -4,23 +4,29 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use rv_ai::{BoxFuture, LibraryToolMediaOps};
-use rv_audio::{CoverCache, PlaybackCache};
+use rv_audio::{AudioPlayer, CoverCache, PlaybackCache};
 use rv_core::{
-    ApplyEditsResult, BackendEvent, EditSource, InvocationMetricsRegistry, LibraryChangeReason,
-    LibraryChangedPayload, MetricOp, ScanReport, TrackEditPlan, TranscodeStartParams,
-    TranscodeTracksResult, UndoBatchResult,
+    ApplyEditsResult, BackendEvent, DspPreset, DspWorkspaceSettings, EditSource,
+    ForensicsQueueChangedPayload, InvocationMetricsRegistry, LibraryChangeReason,
+    LibraryChangedPayload, MetricOp, SacdAreaPreference, ScanReport, TrackEditPlan,
+    TrackForensicsReport, TranscodeConflictPolicy, TranscodeStartParams, TranscodeTracksResult,
+    UndoBatchResult,
 };
-use rv_db::LibraryDatabase;
+use rv_db::{LibraryDatabase, LibraryRepository, SettingsService};
 use rv_media::scope::{ScopeError, load_tracks_in_worklist};
 use rv_media::{
-    ApplyEditsRequest, PartialEditCommit, ScanError, ScanOptions, TranscodeError,
-    TranscodeTracksRequest, apply_track_edits_with_progress, import_library_paths,
-    scan_library_root, transcode_loaded_tracks_with_progress, undo_edit_batch_with_progress,
+    ApplyEditsRequest, ForensicsBatchRequest, PartialEditCommit, ScanError, ScanOptions,
+    TranscodeError, TranscodeTracksRequest, apply_track_edits_with_progress, import_library_paths,
+    run_forensics_batch, scan_library_root, transcode_loaded_tracks_with_progress,
+    undo_edit_batch_with_progress,
 };
 use rv_taglib::TaglibExecutor;
+
+use crate::forensics_queue::SidecarOverrides;
+use crate::service::AppInner;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -159,6 +165,7 @@ impl MediaOperations {
         paths: &[PathBuf],
         worklist_id: Option<i64>,
         full: bool,
+        sacd_area_preference: SacdAreaPreference,
     ) -> Result<ScanReport, ScanError> {
         let operation = if root.is_some() {
             MediaOperation::Scan
@@ -173,6 +180,7 @@ impl MediaOperations {
             taglib: self.taglib_executor(),
             worklist_id,
             full,
+            sacd_area_preference,
             cancel: Some(run.cancel.clone()),
             on_progress: Some(Arc::new(move |progress| {
                 let _ = events.send(MediaProgress {
@@ -234,12 +242,19 @@ impl MediaOperations {
         db: &LibraryDatabase,
         params: &TranscodeStartParams,
     ) -> Result<TranscodeTracksResult, TranscodeError> {
-        let loaded = {
+        if let Some(mastering) = &params.mastering
+            && let Err(error) = crate::validate::validate_transcode_mastering(mastering)
+        {
+            return Err(TranscodeError::invalid_input(error.message));
+        }
+        let (loaded, playback) = {
             // Up to a whole worklist of rows: load them on the blocking pool.
             let (db, worklist_id, track_ids) =
                 (db.clone(), params.worklist_id, params.track_ids.clone());
             tokio::task::spawn_blocking(move || {
-                load_tracks_in_worklist(&db, worklist_id, &track_ids)
+                let loaded = load_tracks_in_worklist(&db, worklist_id, &track_ids);
+                let playback = SettingsService::new(db).get_playback().unwrap_or_default();
+                (loaded, playback)
             })
             .await
             .map_err(|error| TranscodeError::io(format!("Transcode track load failed: {error}")))?
@@ -256,13 +271,28 @@ impl MediaOperations {
             ScopeError::Database(error) => TranscodeError::from(error),
         })?;
         let mut run = self.begin(MediaOperation::Transcode, tracks.len() as i64, true);
+        let mastering = params.mastering.unwrap_or_default();
+        let dsp_nodes = if mastering.bake_active_dsp && playback.dsp.enabled {
+            playback.dsp.nodes
+        } else {
+            Vec::new()
+        };
         let request = TranscodeTracksRequest {
             taglib: self.taglib_executor(),
             worklist_id: params.worklist_id,
             track_ids: params.track_ids.clone(),
             dest_dir: params.dest_dir.as_ref().map(PathBuf::from),
             preset_id: params.preset_id,
+            preset_config: None,
+            conflict_policy: TranscodeConflictPolicy::default(),
             cancel: Some(Arc::clone(&run.cancel)),
+            mastering,
+            encoder_preferences: playback.encoder_preferences,
+            decoder_preferences: playback.decoder_preferences,
+            dsp_nodes,
+            dsp_presets: playback.dsp.presets,
+            unknown_artist_fallback: None,
+            unknown_album_fallback: None,
         };
         let (result, cancelled) =
             transcode_loaded_tracks_with_progress(tracks, &request, |update| {
@@ -368,6 +398,8 @@ pub struct AppMediaOps {
     pub(crate) playback_cache: PlaybackCache,
     pub(crate) emit: Arc<dyn Fn(BackendEvent) + Send + Sync>,
     pub(crate) operations: Arc<MediaOperations>,
+    pub(crate) player: AudioPlayer,
+    pub(crate) app_weak: Arc<OnceLock<Weak<AppInner>>>,
 }
 
 impl AppMediaOps {
@@ -379,6 +411,13 @@ impl AppMediaOps {
             reason,
             track_ids,
         }));
+    }
+
+    fn sidecar_overrides(&self) -> SidecarOverrides {
+        if let Some(app) = self.app_weak.get().and_then(Weak::upgrade) {
+            return crate::AppService::from_inner(app).forensics_sidecar_overrides();
+        }
+        (None, None)
     }
 }
 
@@ -499,11 +538,35 @@ impl LibraryToolMediaOps for AppMediaOps {
         worklist_id: i64,
     ) -> BoxFuture<'a, Result<ScanReport, String>> {
         Box::pin(async move {
+            let db_for_guard = self.db.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::worklist_ops::ensure_mutable_custom_worklist(
+                    &LibraryRepository::new(db_for_guard),
+                    worklist_id,
+                )
+                .map_err(|err| err.message)
+            })
+            .await
+            .map_err(|error| format!("Worklist validation task failed: {error}"))??;
+
             let paths = paths.iter().map(PathBuf::from).collect::<Vec<_>>();
-            self.operations
-                .scan(&self.db, None, &paths, Some(worklist_id), false)
+            let sacd_area_preference = SettingsService::new(self.db.clone())
+                .get()
+                .map(|settings| settings.library.sacd_area_preference)
+                .unwrap_or_default();
+            let report = self
+                .operations
+                .scan(
+                    &self.db,
+                    None,
+                    &paths,
+                    Some(worklist_id),
+                    false,
+                    sacd_area_preference,
+                )
                 .await
-                .map_err(|error| error.to_string())
+                .map_err(|error| error.to_string())?;
+            Ok(report)
         })
     }
 
@@ -516,6 +579,88 @@ impl LibraryToolMediaOps for AppMediaOps {
                 .transcode(&self.db, params)
                 .await
                 .map_err(|error| error.to_string())
+        })
+    }
+
+    fn analyze_audio_forensics<'a>(
+        &'a self,
+        track_ids: &'a [i64],
+        force_reanalyze: bool,
+    ) -> BoxFuture<'a, Result<Vec<TrackForensicsReport>, String>> {
+        Box::pin(async move {
+            let db = self.db.clone();
+            let ids = track_ids.to_vec();
+            let (ffmpeg_path_override, ffprobe_path_override) = self.sidecar_overrides();
+            let metric = self.operations.telemetry.begin_op(MetricOp::MediaForensics);
+            let result = tokio::task::spawn_blocking(move || {
+                let decoder_preferences = SettingsService::new(db.clone())
+                    .get_playback()
+                    .unwrap_or_default()
+                    .decoder_preferences;
+                run_forensics_batch(
+                    &db,
+                    &ForensicsBatchRequest {
+                        track_ids: ids,
+                        force_reanalyze,
+                        concurrency: None,
+                        decoder_preferences,
+                        ffmpeg_path_override,
+                        ffprobe_path_override,
+                        cancel: None,
+                        on_progress: None,
+                    },
+                )
+            })
+            .await
+            .map_err(|error| format!("Forensics task failed: {error}"))
+            .and_then(|res| res);
+            metric.finish_result(&result);
+            if let Ok(reports) = &result {
+                if let Some(active_id) = self.player.state().track_id
+                    && let Some(active_report) = reports.iter().find(|r| r.track_id == active_id)
+                {
+                    self.player
+                        .set_track_r128_lufs(active_id, active_report.integrated_lufs);
+                }
+                (self.emit)(BackendEvent::ForensicsQueueChanged(
+                    ForensicsQueueChangedPayload {},
+                ));
+            }
+            result
+        })
+    }
+
+    fn compare_track_masterings<'a>(
+        &'a self,
+        track_ids: &'a [i64],
+    ) -> BoxFuture<'a, Result<Vec<TrackForensicsReport>, String>> {
+        self.analyze_audio_forensics(track_ids, false)
+    }
+
+    fn get_dsp_chain<'a>(&'a self) -> BoxFuture<'a, Result<DspWorkspaceSettings, String>> {
+        Box::pin(async move {
+            if let Some(app) = self.app_weak.get().and_then(Weak::upgrade) {
+                return Ok(crate::AppService::from_inner(app).dsp_workspace_settings());
+            }
+            SettingsService::new(self.db.clone())
+                .get_playback()
+                .map(|playback| playback.dsp)
+                .map_err(|error| error.message)
+        })
+    }
+
+    fn apply_dsp_preset<'a>(
+        &'a self,
+        preset: DspPreset,
+        activate: bool,
+    ) -> BoxFuture<'a, Result<DspWorkspaceSettings, String>> {
+        Box::pin(async move {
+            let Some(app) = self.app_weak.get().and_then(Weak::upgrade) else {
+                return Err("Application service is unavailable".to_owned());
+            };
+            crate::AppService::from_inner(app)
+                .apply_ai_dsp_preset(preset, activate)
+                .map_err(|error| error.message)
         })
     }
 }

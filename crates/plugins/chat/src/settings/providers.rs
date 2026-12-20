@@ -1,61 +1,78 @@
-//! Providers workbench: list, presets, add form, and detail pane.
+//! 4-level Providers settings page: Level-3 collection list and Level-4 tabbed detail (`接口配置 | 模型列表`).
 
-use rv_ui_kit::components::MonoSwitch;
-use rv_ui_kit::theme::metrics;
 use std::collections::{BTreeMap, HashMap};
 
 use gpui_kit::assets::IconName;
-use gpui_kit::base::{LogicalStyledExt as _, TestSupportExt, TestTextExt};
-use gpui_kit::component::Disableable;
-use gpui_kit::component::button::ButtonRounded;
-use gpui_kit::component::input::{Enter, InputState};
+use gpui_kit::base::input::{Enter, InputState};
+use gpui_kit::base::{LogicalStyledExt as _, TestSupportExt};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, Entity, FocusHandle, Focusable, IntoElement, Role, ScrollHandle, SharedString,
     Window, div, px,
 };
+use rv_components::badges::{AlertBanner, AlertTone, BadgeVariant, StatusBadge};
+use rv_components::empty_state::EmptyDensity;
+use rv_components::{
+    CollectionCard, CollectionToolbar, ControlSize, DetailPageScaffold, EntityListRow, FieldLabel,
+    FormField, Icon, InlineConfirm, LoadingRow, ModalDialog, ModalFooter, ModalHeader, MonoButton,
+    MonoButtonVariant, MonoDropdownSelect, MonoInput, MonoSwitch, MonoToggleChip, SelectOption,
+    StatusDot, SurfaceCard, ToastTone, UnderlineTab,
+};
 use rv_core::{
-    CreateProviderInput, IdParams, Locale, ProviderKind, ProviderSummary, ReasoningEffort,
-    RpcErrorCode, RpcErrorPayload, SetApiKeyParams, UpdateProviderInput,
+    CreateProviderInput, DeleteProviderModelParams, IdParams, Locale, ModelSource, OpenaiApiMode,
+    ProviderKind, ProviderModelEntry, ProviderSummary, ReasoningEffort, RpcErrorCode,
+    RpcErrorPayload, SetApiKeyParams, UpdateProviderInput, UpsertProviderModelInput,
 };
 use rv_i18n::t;
 use rv_plugin_api::PluginHost;
-use rv_ui_kit::components::badges::{
-    AlertBanner, AlertTone, BadgeVariant, MonoTagChip, StatusBadge,
+use rv_plugin_api::settings::{
+    entity_id_suffix, retry_banner, segmented_tabs_control, settings_empty_state,
 };
-use rv_ui_kit::components::empty_state::EmptyDensity;
-use rv_ui_kit::components::{FieldLabel, MonoButton, MonoButtonSize, MonoButtonVariant, ToastTone};
-use rv_ui_kit::theme::MonoTheme;
-use serde_json::{Value, json};
+use rv_ui_kit::theme::{MonoTheme, metrics};
+use serde_json::Value;
 
-/// Width of the provider list pane.
-const LIST_PANE_W: gpui_kit::Pixels = px(264.);
-
+mod list;
+mod modals;
+mod models;
+pub(super) mod ops;
+mod overview;
 pub(super) mod page;
-use page::ProvidersPage;
-mod detail;
-mod ops;
-mod reasoning;
-use detail::provider_detail;
+
+pub(in crate::settings) use modals::{render_add_provider_modal, render_manual_model_modal};
 pub(super) use ops::reload;
 use ops::*;
+use page::ProvidersPage;
 
 use super::provider_helpers::{
-    self, ApiDialect, PROVIDER_PRESETS, ProviderPreset, base_url_placeholder, effective_endpoint,
-    format_provider_error, key_badge_key, kind_label, model_count_label, model_suggestions,
-    pick_api_dialect, reasoning_preview, supports_api_dialect, validate_base_url_input,
+    base_url_placeholder, effective_endpoint, format_provider_error, key_badge_key, kind_label,
+    model_count_label, models_url_placeholder, openai_mode_label, validate_base_url_input,
 };
 use crate::settings::{
-    clear_inputs, clear_masked_input, clear_masked_inputs, debug_non_exhaustive, detail_heading,
-    err_banner, form_action_row, input_field, input_text, labeled_input, list_pane_shell,
-    master_detail_workbench, set_input_text, sync_input_placeholders,
-};
-use rv_plugin_api::settings::{
-    EntityRow, entity_id_suffix, retry_banner, segmented_tabs_control, settings_empty_state,
-    settings_entity_row, settings_loading_row,
+    clear_inputs, clear_masked_input, clear_masked_inputs, debug_non_exhaustive, err_banner,
+    full_width_list_shell, input_field, input_text, labeled_input, labeled_input_required,
+    set_input_text, sync_input_placeholders,
 };
 
-/// Provider master-detail state. API key inputs are always created empty.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    not(feature = "test-support"),
+    expect(
+        unreachable_pub,
+        reason = "Integration tests inspect settings behavior"
+    )
+)]
+pub enum ProviderDetailTab {
+    #[default]
+    Overview,
+    Models,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ProviderProbe {
+    TestConnection,
+    FetchModels,
+}
+
 #[cfg_attr(
     not(feature = "test-support"),
     expect(
@@ -70,42 +87,44 @@ pub struct ProviderPane {
     list_generation: u64,
     pub adding: bool,
     pub selected: Option<i64>,
-    pub editing: bool,
+    pub detail_tab: ProviderDetailTab,
     pub delete_armed: bool,
     pub(super) delete_focus: FocusHandle,
     pub(super) clear_key_focus: FocusHandle,
+    pub(super) add_modal_focus: FocusHandle,
+    pub(super) model_modal_focus: FocusHandle,
     detail_scroll: ScrollHandle,
     pub(super) clear_key_armed: bool,
     pub kind: ProviderKind,
-    pub dialect: ApiDialect,
+    pub add_openai_mode: OpenaiApiMode,
+    pub edit_openai_mode: OpenaiApiMode,
     pub allow_insecure: bool,
-    pub make_default: bool,
     pub error: Option<String>,
-    pub add_errors: [Option<String>; 3],
+    pub add_errors: [Option<String>; 2],
     pub list_error: Option<String>,
     pub test_message: Option<Result<String, String>>,
     probes: HashMap<i64, (u64, ProviderProbe)>,
     generation: u64,
-    pub discovered: Vec<String>,
     pub fetched_empty: bool,
-    pub edit_visible: Vec<String>,
+    pub search: Entity<InputState>,
     pub add_name: Entity<InputState>,
     pub add_url: Entity<InputState>,
-    pub add_model: Entity<InputState>,
     pub add_key: Entity<InputState>,
     pub edit_name: Entity<InputState>,
-    pub edit_url: Entity<InputState>,
-    pub edit_model: Entity<InputState>,
-    pub custom_model: Entity<InputState>,
+    pub edit_api_url: Entity<InputState>,
+    pub edit_models_url: Entity<InputState>,
     pub key: Entity<InputState>,
     pub model_filter: Entity<InputState>,
-    placeholders_for: (Locale, ProviderKind),
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ProviderProbe {
-    TestConnection,
-    FetchModels,
+    pub manual_modal_open: bool,
+    pub manual_original_id: Option<String>,
+    pub manual_is_auto: bool,
+    pub manual_model_id: Entity<InputState>,
+    pub manual_display_name: Entity<InputState>,
+    pub manual_reasoning_enabled: bool,
+    pub manual_efforts: Vec<ReasoningEffort>,
+    pub manual_enabled: bool,
+    pub manual_error: Option<String>,
+    placeholders_for: Option<(Locale, ProviderKind, String)>,
 }
 
 debug_non_exhaustive!(ProviderPane);
@@ -116,7 +135,7 @@ impl ProviderPane {
         window: &mut Window,
         cx: &mut Context<ProvidersPage>,
     ) -> Self {
-        let kind = ProviderKind::Openai;
+        let kind = ProviderKind::Anthropic;
         let text = |key| t(locale, key);
         Self {
             items: Vec::new(),
@@ -125,40 +144,63 @@ impl ProviderPane {
             list_generation: 0,
             adding: false,
             selected: None,
-            editing: false,
+            detail_tab: ProviderDetailTab::Overview,
             delete_armed: false,
             delete_focus: cx.focus_handle(),
             clear_key_focus: cx.focus_handle(),
+            add_modal_focus: cx.focus_handle(),
+            model_modal_focus: cx.focus_handle(),
             detail_scroll: ScrollHandle::new(),
             clear_key_armed: false,
             kind,
-            dialect: ApiDialect::ChatCompletions,
+            add_openai_mode: OpenaiApiMode::Responses,
+            edit_openai_mode: OpenaiApiMode::Responses,
             allow_insecure: false,
-            make_default: false,
             error: None,
             add_errors: Default::default(),
             list_error: None,
             test_message: None,
             probes: HashMap::new(),
             generation: 0,
-            discovered: Vec::new(),
             fetched_empty: false,
-            edit_visible: Vec::new(),
+            search: input_field(text("providers.search.placeholder"), false, window, cx),
             add_name: input_field(text("providers.form.name.placeholder"), false, window, cx),
             add_url: input_field(base_url_placeholder(kind, locale), false, window, cx),
-            add_model: input_field(text("providers.form.model.placeholder"), false, window, cx),
             add_key: input_field(text("providers.form.key.placeholderAdd"), true, window, cx),
             edit_name: input_field(text("providers.form.name.placeholder"), false, window, cx),
-            edit_url: input_field(base_url_placeholder(kind, locale), false, window, cx),
-            edit_model: input_field(text("providers.form.model.placeholder"), false, window, cx),
-            custom_model: input_field(text("providers.models.addPlaceholder"), false, window, cx),
+            edit_api_url: input_field(base_url_placeholder(kind, locale), false, window, cx),
+            edit_models_url: input_field(models_url_placeholder(kind, None), false, window, cx),
             key: input_field(text("providers.form.key.placeholderEdit"), true, window, cx),
-            model_filter: input_field(text("providers.models.sectionTitle"), false, window, cx),
-            placeholders_for: (locale, kind),
+            model_filter: input_field(
+                text("providers.models.searchPlaceholder"),
+                false,
+                window,
+                cx,
+            ),
+            manual_modal_open: false,
+            manual_original_id: None,
+            manual_is_auto: false,
+            manual_model_id: input_field(
+                text("providers.models.addPlaceholder"),
+                false,
+                window,
+                cx,
+            ),
+            manual_display_name: input_field(
+                text("providers.field.displayName"),
+                false,
+                window,
+                cx,
+            ),
+            manual_reasoning_enabled: false,
+            manual_efforts: Vec::new(),
+            manual_enabled: true,
+            manual_error: None,
+            placeholders_for: None,
         }
     }
 
-    fn busy(&self) -> bool {
+    pub(super) fn busy(&self) -> bool {
         self.loading
             || self.saving
             || self
@@ -166,11 +208,11 @@ impl ProviderPane {
                 .is_some_and(|id| self.probes.contains_key(&id))
     }
 
-    fn probe_for(&self, id: i64) -> Option<ProviderProbe> {
+    pub(super) fn probe_for(&self, id: i64) -> Option<ProviderProbe> {
         self.probes.get(&id).map(|&(_, kind)| kind)
     }
 
-    fn finish_probe(&mut self, id: i64, generation: u64) -> bool {
+    pub(super) fn finish_probe(&mut self, id: i64, generation: u64) -> bool {
         if self
             .probes
             .get(&id)
@@ -189,33 +231,55 @@ impl ProviderPane {
         self.error = None;
         self.add_errors = Default::default();
         self.test_message = None;
-        self.discovered.clear();
         self.fetched_empty = false;
+        self.manual_modal_open = false;
+        self.manual_error = None;
+        self.manual_original_id = None;
+        self.manual_is_auto = false;
+        self.manual_reasoning_enabled = false;
     }
 
-    fn matches(&self, id: i64, generation: u64) -> bool {
+    pub(super) fn matches(&self, id: i64, generation: u64) -> bool {
         self.selected == Some(id) && self.generation == generation
     }
 
     pub(super) fn sync_placeholders(&mut self, locale: Locale, window: &mut Window, cx: &mut App) {
-        if self.placeholders_for == (locale, self.kind) {
+        let active_kind = self
+            .selected
+            .and_then(|id| provider_by_id(&self.items, id))
+            .map_or(self.kind, |p| p.kind);
+        let custom_api = input_text(&self.edit_api_url, cx);
+        let key_tuple = (locale, active_kind, custom_api.clone());
+        if self.placeholders_for.as_ref() == Some(&key_tuple) {
             return;
         }
-        self.placeholders_for = (locale, self.kind);
-        let endpoint = base_url_placeholder(self.kind, locale);
+        self.placeholders_for = Some(key_tuple);
+        let add_endpoint = base_url_placeholder(self.kind, locale);
+        let edit_endpoint = base_url_placeholder(active_kind, locale);
+        let edit_models = models_url_placeholder(active_kind, Some(&custom_api));
         let text = |key| t(locale, key);
         sync_input_placeholders(
             [
+                (&self.search, text("providers.search.placeholder")),
                 (&self.add_name, text("providers.form.name.placeholder")),
-                (&self.add_url, endpoint),
-                (&self.add_model, text("providers.form.model.placeholder")),
+                (&self.add_url, add_endpoint),
                 (&self.add_key, text("providers.form.key.placeholderAdd")),
                 (&self.edit_name, text("providers.form.name.placeholder")),
-                (&self.edit_url, endpoint),
-                (&self.edit_model, text("providers.form.model.placeholder")),
-                (&self.custom_model, text("providers.models.addPlaceholder")),
+                (&self.edit_api_url, edit_endpoint),
+                (&self.edit_models_url, edit_models.as_str()),
                 (&self.key, text("providers.form.key.placeholderEdit")),
-                (&self.model_filter, text("providers.models.sectionTitle")),
+                (
+                    &self.model_filter,
+                    text("providers.models.searchPlaceholder"),
+                ),
+                (
+                    &self.manual_model_id,
+                    text("providers.models.addPlaceholder"),
+                ),
+                (
+                    &self.manual_display_name,
+                    text("providers.field.displayName"),
+                ),
             ],
             window,
             cx,
@@ -223,20 +287,11 @@ impl ProviderPane {
     }
 }
 
-fn provider_error(view: &ProvidersPage, error: &RpcErrorPayload, cx: &App) -> String {
+pub(super) fn provider_error(view: &ProvidersPage, error: &RpcErrorPayload, cx: &App) -> String {
     format_provider_error(error, |key| view.host.t(key, cx))
 }
 
-fn stored_dialect(provider: &ProviderSummary) -> ApiDialect {
-    for key in ["api", "apiStyle", "wireApi"] {
-        if let Some(raw) = provider.options.get(key).and_then(Value::as_str) {
-            return pick_api_dialect(Some(raw));
-        }
-    }
-    ApiDialect::ChatCompletions
-}
-
-fn allow_flag(provider: &ProviderSummary) -> bool {
+pub(super) fn allow_flag(provider: &ProviderSummary) -> bool {
     provider
         .options
         .get("allowInsecureHttp")
@@ -244,18 +299,26 @@ fn allow_flag(provider: &ProviderSummary) -> bool {
         .unwrap_or(false)
 }
 
-fn with_options(
-    base: &BTreeMap<String, Value>,
-    kind: ProviderKind,
-    dialect: ApiDialect,
-    allow: bool,
-) -> BTreeMap<String, Value> {
+pub(super) fn with_options(base: &BTreeMap<String, Value>, allow: bool) -> BTreeMap<String, Value> {
     let mut options = base.clone();
     options.insert("allowInsecureHttp".to_owned(), Value::Bool(allow));
-    if supports_api_dialect(kind) {
-        options.insert("api".to_owned(), json!(dialect.as_str()));
-    }
     options
+}
+
+pub(super) fn provider_by_id(items: &[ProviderSummary], id: i64) -> Option<&ProviderSummary> {
+    items.iter().find(|item| item.id == id)
+}
+
+pub(super) fn empty_update(id: i64) -> UpdateProviderInput {
+    UpdateProviderInput {
+        id,
+        name: None,
+        api_url: None,
+        models_url: None,
+        openai_api_mode: None,
+        options: None,
+        enabled: None,
+    }
 }
 
 pub(super) fn begin_add(
@@ -263,46 +326,37 @@ pub(super) fn begin_add(
     window: &mut Window,
     cx: &mut Context<ProvidersPage>,
 ) {
-    view.navigation.clear_reveal();
-    view.providers.reset_view();
-    view.providers
-        .detail_scroll
-        .set_offset(gpui_kit::Point::default());
     view.providers.adding = true;
-    view.providers.selected = None;
-    view.providers.editing = false;
-    view.providers.kind = ProviderKind::OpenaiCompatible;
-    view.providers.dialect = ApiDialect::ChatCompletions;
+    view.providers.add_errors = Default::default();
+    view.providers.error = None;
+    view.providers.kind = ProviderKind::Anthropic;
+    view.providers.add_openai_mode = OpenaiApiMode::Responses;
     view.providers.allow_insecure = false;
-    view.providers.make_default = false;
+    view.providers.placeholders_for = None;
     clear_inputs(
-        [
-            &view.providers.add_name,
-            &view.providers.add_url,
-            &view.providers.add_model,
-            &view.providers.model_filter,
-        ],
+        [&view.providers.add_name, &view.providers.add_url],
         window,
         cx,
     );
-    clear_masked_inputs([&view.providers.add_key, &view.providers.key], window, cx);
+    clear_masked_inputs([&view.providers.add_key], window, cx);
+    view.providers
+        .add_name
+        .update(cx, |input, cx| input.focus(window, cx));
 }
 
-pub(super) fn apply_preset(
+pub(super) fn close_add_modal(
     view: &mut ProvidersPage,
-    preset: &ProviderPreset,
     window: &mut Window,
     cx: &mut Context<ProvidersPage>,
 ) {
-    begin_add(view, window, cx);
-    view.providers.kind = preset.kind;
-    set_input_text(&view.providers.add_name, preset.name, window, cx);
-    set_input_text(&view.providers.add_url, preset.base_url, window, cx);
-    set_input_text(&view.providers.add_model, preset.default_model, window, cx);
-    set_input_text(&view.providers.add_key, "", window, cx);
+    view.providers.adding = false;
+    view.providers.add_errors = Default::default();
+    clear_masked_inputs([&view.providers.add_key], window, cx);
+    view.navigation.focus.focus(window, cx);
+    cx.notify();
 }
 
-fn select_provider(
+pub(super) fn select_provider(
     view: &mut ProvidersPage,
     id: i64,
     window: &mut Window,
@@ -310,564 +364,136 @@ fn select_provider(
 ) {
     view.navigation.clear_reveal();
     let changed = view.providers.selected != Some(id);
-    if changed || view.providers.adding {
-        view.providers.reset_view();
-        set_input_text(&view.providers.model_filter, "", window, cx);
-        set_input_text(&view.providers.add_key, "", window, cx);
-        clear_masked_input(&view.providers.key, window, cx);
-    }
     view.providers.adding = false;
-    view.providers.editing = false;
     if changed {
+        view.providers.reset_view();
+        view.providers.detail_tab = ProviderDetailTab::Overview;
         view.providers
             .detail_scroll
             .set_offset(gpui_kit::Point::default());
+        set_input_text(&view.providers.model_filter, "", window, cx);
+        clear_masked_input(&view.providers.key, window, cx);
+        if let Some(provider) = provider_by_id(&view.providers.items, id).cloned() {
+            seed_overview_fields(&mut view.providers, &provider, window, cx);
+        }
     }
     view.providers.selected = Some(id);
+    view.providers.placeholders_for = None;
 }
 
-fn provider_by_id(items: &[ProviderSummary], id: i64) -> Option<&ProviderSummary> {
-    items.iter().find(|item| item.id == id)
-}
-
-/// Master-detail body for the Providers tab.
-pub(super) fn render(
+pub(super) fn exit_provider_detail(
     view: &mut ProvidersPage,
+    window: &mut Window,
     cx: &mut Context<ProvidersPage>,
-    narrow: bool,
-) -> AnyElement {
+) {
+    view.providers.reset_view();
+    view.providers.selected = None;
+    clear_masked_input(&view.providers.key, window, cx);
+    set_input_text(&view.providers.model_filter, "", window, cx);
+    view.navigation.focus.focus(window, cx);
+    cx.notify();
+}
+
+pub(super) fn seed_overview_fields(
+    pane: &mut ProviderPane,
+    provider: &ProviderSummary,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    pane.edit_openai_mode = provider.openai_api_mode;
+    pane.allow_insecure = allow_flag(provider);
+    set_input_text(&pane.edit_name, &provider.name, window, cx);
+    set_input_text(
+        &pane.edit_api_url,
+        provider.api_url.as_deref().unwrap_or(""),
+        window,
+        cx,
+    );
+    set_input_text(
+        &pane.edit_models_url,
+        provider.models_url.as_deref().unwrap_or(""),
+        window,
+        cx,
+    );
+}
+
+pub(super) fn open_manual_model_modal(
+    view: &mut ProvidersPage,
+    existing: Option<&ProviderModelEntry>,
+    window: &mut Window,
+    cx: &mut Context<ProvidersPage>,
+) {
+    view.providers.manual_modal_open = true;
+    view.providers.manual_error = None;
+    if let Some(entry) = existing {
+        view.providers.manual_original_id = Some(entry.id.clone());
+        view.providers.manual_is_auto = entry.source == ModelSource::AutoFetched;
+        set_input_text(&view.providers.manual_model_id, &entry.id, window, cx);
+        set_input_text(
+            &view.providers.manual_display_name,
+            entry.display_name.as_deref().unwrap_or(""),
+            window,
+            cx,
+        );
+        view.providers.manual_efforts = entry.supported_reasoning_efforts.clone();
+        view.providers.manual_reasoning_enabled = !entry.supported_reasoning_efforts.is_empty();
+        view.providers.manual_enabled = entry.enabled;
+        if view.providers.manual_is_auto {
+            view.providers
+                .manual_display_name
+                .update(cx, |input, cx| input.focus(window, cx));
+        } else {
+            view.providers
+                .manual_model_id
+                .update(cx, |input, cx| input.focus(window, cx));
+        }
+    } else {
+        view.providers.manual_original_id = None;
+        view.providers.manual_is_auto = false;
+        set_input_text(&view.providers.manual_model_id, "", window, cx);
+        set_input_text(&view.providers.manual_display_name, "", window, cx);
+        view.providers.manual_efforts.clear();
+        view.providers.manual_reasoning_enabled = false;
+        view.providers.manual_enabled = true;
+        view.providers
+            .manual_model_id
+            .update(cx, |input, cx| input.focus(window, cx));
+    }
+    cx.notify();
+}
+
+pub(super) fn close_manual_model_modal(
+    view: &mut ProvidersPage,
+    window: &mut Window,
+    cx: &mut Context<ProvidersPage>,
+) {
+    view.providers.manual_modal_open = false;
+    view.providers.manual_error = None;
+    view.providers.manual_original_id = None;
+    view.providers.manual_is_auto = false;
+    view.providers.manual_reasoning_enabled = false;
+    view.navigation.focus.focus(window, cx);
+    cx.notify();
+}
+
+pub(super) fn render(view: &mut ProvidersPage, cx: &mut Context<ProvidersPage>) -> AnyElement {
     let state = view.host.clone();
     let theme = state.services().theme(cx);
     let locale = state.services().locale(cx);
     let text = move |key: &str| rv_i18n::t(locale, key).to_owned();
-    let detail = view.providers.adding || view.providers.selected.is_some();
-    let list_el =
-        (!narrow || !detail).then(|| list_pane(view, &theme, &text, cx, narrow || !detail));
-    let detail_el = detail.then(|| detail_pane(view, &theme, &text, &state, cx));
-    master_detail_workbench(
-        "providers-workbench",
-        narrow,
-        detail,
-        |_| list_el.expect("list pane"),
-        || detail_el.expect("detail pane"),
-        cx,
-    )
-}
 
-fn list_pane(
-    view: &mut ProvidersPage,
-    theme: &MonoTheme,
-    text: &impl Fn(&str) -> String,
-    cx: &mut Context<ProvidersPage>,
-    narrow: bool,
-) -> AnyElement {
-    let items = view.providers.items.clone();
-    let selected = view.providers.selected;
-    let locale = view.host.services().locale(cx);
-    let mut children: Vec<AnyElement> = Vec::new();
-    if view.providers.selected.is_none() && !view.providers.adding {
-        children.push(
-            rv_plugin_api::settings::settings_list_intro(
-                "providers",
-                text("providers.description"),
-                text("providers.form.addTitle"),
-                theme,
-                cx,
-                cx.listener(|view, _, window, cx| {
-                    begin_add(view, window, cx);
-                    cx.notify();
-                }),
-            )
-            .into_any_element(),
-        );
-    }
-    children.push(
-        div()
-            .flex_row_dir(cx)
-            .flex_wrap()
-            .gap_1()
-            .px_4()
-            .pb_3()
-            .border_b(px(1.))
-            .border_color(theme.border)
-            .children(PROVIDER_PRESETS.iter().map(|preset| {
-                let preset = *preset;
-                MonoButton::new(
-                    format!("provider-preset-{}", preset.id),
-                    preset.label.to_owned(),
-                )
-                .size(MonoButtonSize::Xs)
-                .build(theme, cx)
-                .rounded(ButtonRounded::Size(metrics::RADIUS_FULL))
-                .on_click(cx.listener(move |this, _event, window, cx| {
-                    apply_preset(this, &preset, window, cx);
-                    cx.notify();
-                }))
-            }))
-            .into_any_element(),
-    );
-    if let Some(error) = view.providers.list_error.as_ref().or_else(|| {
-        (selected.is_none() && !view.providers.adding)
-            .then_some(view.providers.error.as_ref())
-            .flatten()
-    }) {
-        children.push(
-            retry_banner(
-                "provider-list-error",
-                text("providers.section"),
-                error.clone(),
-                text("settings.retry"),
-                theme,
-                cx,
-                cx.listener(|view, _, _, cx| {
-                    reload(view, cx);
-                    cx.notify();
-                }),
-            )
-            .into_any_element(),
-        );
-    }
-    if view.providers.loading {
-        children.push(settings_loading_row(
-            "providers-loading",
-            text("providers.loading"),
-            theme,
-            cx,
-        ));
-    }
-    if items.is_empty() && !view.providers.loading {
-        children.push(settings_empty_state(
-            "providers-empty",
-            IconName::Cpu,
-            text("providers.empty.title"),
-            "",
-            EmptyDensity::Compact,
-            *theme,
-        ));
-    }
-    for provider in &items {
-        let id = provider.id;
-        let active = selected == Some(id);
-        view.navigation.reveal_row(active, children.len());
-        let badges = provider_badges("provider", provider, theme, locale, cx);
-        let subtitle = if let Some(endpoint) = effective_endpoint(provider) {
-            format!("{} · {endpoint}", provider.default_model)
-        } else {
-            provider.default_model.clone()
+    if let Some(selected_id) = view.providers.selected {
+        let Some(provider) = provider_by_id(&view.providers.items, selected_id).cloned() else {
+            return div()
+                .id("providers-detail-missing")
+                .test_support()
+                .flex_1()
+                .w_full()
+                .min_w(px(0.))
+                .into_any_element();
         };
-        children.push(
-            settings_entity_row(
-                EntityRow {
-                    id: format!("provider-row-{id}").into(),
-                    title: provider.name.clone().into(),
-                    subtitle: subtitle.into(),
-                    selected: active,
-                    icon: None,
-                },
-                theme,
-                cx,
-                badges,
-                enabled_switch(
-                    format!("provider-toggle-{id}"),
-                    provider,
-                    view.providers.loading
-                        || view.providers.saving
-                        || view.providers.probes.contains_key(&id),
-                    text,
-                    theme,
-                    cx,
-                )
-                .accessibility_label(format!(
-                    "{} {}",
-                    text("providers.enabled.toggle"),
-                    provider.name
-                )),
-                cx.listener(move |this, _event, window, cx| {
-                    select_provider(this, id, window, cx);
-                    cx.notify();
-                }),
-            )
-            .into_any_element(),
-        );
+        overview::render_provider_detail(view, &provider, &theme, &text, cx)
+    } else {
+        list::render_provider_list(view, &theme, &text, cx)
     }
-    list_pane_shell(
-        "providers-list",
-        text("providers.list.label"),
-        LIST_PANE_W,
-        narrow,
-        &view.navigation.scroll,
-        children,
-        theme,
-        cx,
-    )
-}
-
-fn provider_badges(
-    prefix: &str,
-    provider: &ProviderSummary,
-    theme: &MonoTheme,
-    locale: Locale,
-    cx: &App,
-) -> impl IntoElement {
-    let id = provider.id;
-    div()
-        .flex_row_dir(cx)
-        .flex_wrap()
-        .gap_1()
-        .child(StatusBadge::new(
-            format!("{prefix}-kind-{id}"),
-            kind_label(provider.kind, locale),
-            BadgeVariant::Neutral,
-            *theme,
-        ))
-        .when(supports_api_dialect(provider.kind), |this| {
-            this.child(StatusBadge::new(
-                format!("{prefix}-dialect-{id}"),
-                t(locale, stored_dialect(provider).label_key()),
-                BadgeVariant::Cue,
-                *theme,
-            ))
-        })
-        .when(provider.is_default, |this| {
-            this.child(StatusBadge::new(
-                format!("{prefix}-default-{id}"),
-                t(locale, "providers.default.badge"),
-                BadgeVariant::Ok,
-                *theme,
-            ))
-        })
-        .child(StatusBadge::new(
-            format!("{prefix}-key-{id}"),
-            t(locale, key_badge_key(provider)),
-            if provider.has_api_key {
-                BadgeVariant::Ok
-            } else {
-                BadgeVariant::Warn
-            },
-            *theme,
-        ))
-}
-
-fn enabled_switch(
-    element_id: String,
-    provider: &ProviderSummary,
-    busy: bool,
-    text: &impl Fn(&str) -> String,
-    theme: &MonoTheme,
-    cx: &Context<ProvidersPage>,
-) -> MonoSwitch {
-    let id = provider.id;
-    MonoSwitch::new(SharedString::from(element_id), *theme)
-        .checked(provider.enabled)
-        .disabled(busy)
-        .accessibility_label(text("providers.enabled.toggle"))
-        .on_click(cx.listener(move |view, checked, _window, cx| {
-            update_provider(
-                view,
-                UpdateProviderInput {
-                    enabled: Some(*checked),
-                    ..empty_update(id)
-                },
-                cx,
-            );
-        }))
-}
-
-fn empty_update(id: i64) -> UpdateProviderInput {
-    UpdateProviderInput {
-        id,
-        name: None,
-        base_url: None,
-        default_model: None,
-        visible_models: None,
-        options: None,
-        enabled: None,
-    }
-}
-
-fn detail_pane(
-    view: &mut ProvidersPage,
-    theme: &MonoTheme,
-    text: &impl Fn(&str) -> String,
-    state: &PluginHost,
-    cx: &mut Context<ProvidersPage>,
-) -> AnyElement {
-    let items = view.providers.items.clone();
-    let adding = view.providers.adding;
-    let selected = view.providers.selected;
-    if adding {
-        return add_form(view, theme, text, state, cx);
-    }
-    let Some(provider) = selected.and_then(|id| provider_by_id(&items, id)).cloned() else {
-        return div()
-            .id("providers-detail-missing")
-            .flex_1()
-            .min_w(px(0.))
-            .test_support()
-            .into_any_element();
-    };
-    provider_detail(view, &provider, theme, text, state, cx)
-}
-
-fn kind_chips(
-    current: ProviderKind,
-    locale: Locale,
-    theme: &MonoTheme,
-    cx: &mut Context<ProvidersPage>,
-) -> AnyElement {
-    let entity = cx.entity().clone();
-    segmented_tabs_control(
-        (
-            "provider-kind-options",
-            t(locale, "providers.protocol.label").to_owned(),
-        ),
-        [
-            ("provider-kind-openai", ProviderKind::Openai),
-            (
-                "provider-kind-openai-compatible",
-                ProviderKind::OpenaiCompatible,
-            ),
-            ("provider-kind-anthropic", ProviderKind::Anthropic),
-            ("provider-kind-gemini", ProviderKind::Gemini),
-            ("provider-kind-ollama", ProviderKind::Ollama),
-        ]
-        .map(|(id, kind)| (id, kind_label(kind, locale).to_owned(), kind)),
-        current,
-        theme,
-        move |kind, cx| {
-            entity.update(cx, |this, cx| {
-                this.providers.kind = kind;
-                this.providers.add_errors[1] = None;
-                cx.notify();
-            })
-        },
-    )
-}
-
-fn dialect_chips(
-    current: ApiDialect,
-    text: &impl Fn(&str) -> String,
-    theme: &MonoTheme,
-    cx: &mut Context<ProvidersPage>,
-) -> AnyElement {
-    let entity = cx.entity().clone();
-    segmented_tabs_control(
-        (
-            "provider-dialect-options",
-            text("providers.form.apiDialect.label"),
-        ),
-        [
-            ("provider-dialect-chat", ApiDialect::ChatCompletions),
-            ("provider-dialect-responses", ApiDialect::Responses),
-        ]
-        .map(|(id, dialect)| (id, text(dialect.label_key()), dialect)),
-        current,
-        theme,
-        move |dialect, cx| {
-            entity.update(cx, |this, cx| {
-                this.providers.dialect = dialect;
-                cx.notify();
-            })
-        },
-    )
-}
-
-fn suggestion_chips(
-    models: impl IntoIterator<Item = String>,
-    target: Entity<InputState>,
-    theme: &MonoTheme,
-    cx: &mut Context<ProvidersPage>,
-) -> impl IntoElement {
-    div()
-        .flex_row_dir(cx)
-        .flex_wrap()
-        .gap_1()
-        .children(models.into_iter().map(|model| {
-            let target = target.clone();
-            MonoButton::new(
-                format!("provider-suggest-{}", entity_id_suffix(model.as_str())),
-                model.clone(),
-            )
-            .variant(MonoButtonVariant::Ghost)
-            .size(MonoButtonSize::Xs)
-            .build(theme, cx)
-            .on_click(cx.listener(move |view, _event, window, cx| {
-                set_input_text(&target, &model, window, cx);
-                if view.providers.adding {
-                    view.providers.add_errors[2] = None;
-                }
-                view.providers.error = None;
-                cx.notify();
-            }))
-        }))
-}
-
-fn add_form(
-    view: &mut ProvidersPage,
-    theme: &MonoTheme,
-    text: &impl Fn(&str) -> String,
-    state: &PluginHost,
-    cx: &mut Context<ProvidersPage>,
-) -> AnyElement {
-    let kind = view.providers.kind;
-    let dialect = view.providers.dialect;
-    let allow = view.providers.allow_insecure;
-    let make_default = view.providers.make_default;
-    let error = view.providers.error.clone();
-    let name = view.providers.add_name.clone();
-    let url = view.providers.add_url.clone();
-    let model = view.providers.add_model.clone();
-    let key = view.providers.add_key.clone();
-    let state = state.clone();
-    let save_state = state.clone();
-    div()
-        .id("provider-add-form")
-        .role(Role::Form)
-        .aria_label(text("providers.form.addTitle"))
-        .capture_action(cx.listener(move |this, action: &Enter, window, cx| {
-            if this.submit_on_enter(action, window, cx) {
-                save_provider(this, &save_state, window, cx);
-                cx.stop_propagation();
-            }
-        }))
-        .flex_1()
-        .min_w(px(0.))
-        .flex()
-        .flex_col()
-        .gap_2()
-        .p(metrics::SPACE_24)
-        .overflow_y_scroll()
-        .child(
-            div()
-                .text_size(metrics::FONT_SIZE_LG)
-                .text_color(theme.fg)
-                .child(text("providers.form.addTitle")),
-        )
-        .child(
-            div()
-                .text_size(metrics::FONT_SIZE_XS)
-                .text_color(theme.fg_2)
-                .child(text("providers.form.description")),
-        )
-        .child(kind_chips(kind, state.services().locale(cx), theme, cx))
-        .child(labeled_input(
-            "provider-add-name",
-            text("providers.form.name.label"),
-            &name,
-            false,
-            Some(("provider-add-name-error", &view.providers.add_errors[0])),
-            theme,
-        ))
-        .child(labeled_input(
-            "provider-add-url",
-            text("providers.form.baseUrl.label"),
-            &url,
-            false,
-            Some(("provider-add-url-error", &view.providers.add_errors[1])),
-            theme,
-        ))
-        .child(
-            div()
-                .text_size(metrics::FONT_SIZE_XS)
-                .text_color(theme.fg_2)
-                .child(match provider_helpers::default_endpoint(kind) {
-                    Some(endpoint) => {
-                        text("providers.form.baseUrl.hintOptional").replace("{endpoint}", endpoint)
-                    }
-                    None => text("providers.form.baseUrl.hintRequired"),
-                }),
-        )
-        .child(labeled_input(
-            "provider-add-model",
-            text("providers.form.model.label"),
-            &model,
-            false,
-            Some(("provider-add-model-error", &view.providers.add_errors[2])),
-            theme,
-        ))
-        .child(suggestion_chips(
-            model_suggestions(kind)
-                .iter()
-                .map(|model| (*model).to_owned()),
-            model.clone(),
-            theme,
-            cx,
-        ))
-        .when(supports_api_dialect(kind), |this| {
-            this.child(FieldLabel::new(
-                text("providers.form.apiDialect.label"),
-                *theme,
-            ))
-            .child(dialect_chips(dialect, text, theme, cx))
-        })
-        .child(
-            MonoSwitch::new("provider-allow-insecure", *theme)
-                .checked(allow)
-                .label(text("providers.form.allowInsecureHttp"))
-                .on_click(cx.listener(|this, checked, _window, cx| {
-                    this.providers.allow_insecure = *checked;
-                    if this.providers.add_errors[1].is_some() {
-                        validate_add_url(this, cx);
-                    }
-                    cx.notify();
-                })),
-        )
-        .child(labeled_input(
-            "provider-add-key",
-            text("providers.form.key.label"),
-            &key,
-            true,
-            None,
-            theme,
-        ))
-        .child(
-            MonoSwitch::new("provider-is-default", *theme)
-                .checked(make_default)
-                .label(text("providers.default.setAction"))
-                .on_click(cx.listener(|this, checked, _window, cx| {
-                    this.providers.make_default = *checked;
-                    cx.notify();
-                })),
-        )
-        .children(
-            error
-                .as_ref()
-                .map(|error| err_banner("provider-add-error", error.clone(), theme)),
-        )
-        .child(form_action_row(
-            (
-                "provider-add-save",
-                text(if view.providers.saving {
-                    "providers.form.saving"
-                } else {
-                    "providers.form.save"
-                }),
-                view.providers.busy(),
-            ),
-            ("provider-add-cancel", text("providers.cancel")),
-            theme,
-            cx,
-            cx.listener(move |this, _event, window, cx| {
-                save_provider(this, &state, window, cx);
-            }),
-            cx.listener(|this, _event, window, cx| {
-                this.providers.adding = false;
-                this.providers.reset_view();
-                clear_masked_input(&this.providers.add_key, window, cx);
-                this.navigation.focus.focus(window, cx);
-                cx.notify();
-            }),
-        ))
-        .test_support()
-        .into_any_element()
-}
-
-pub(super) fn validate_add_url(view: &mut ProvidersPage, cx: &Context<ProvidersPage>) {
-    let raw = input_text(&view.providers.add_url, cx);
-    view.providers.add_errors[1] = validate_base_url_input(
-        view.providers.kind,
-        &raw,
-        view.providers.allow_insecure,
-        |key| view.host.t(key, cx),
-    );
 }

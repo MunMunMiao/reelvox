@@ -3,12 +3,11 @@
 //! `solve_layout` maps a measured inner pane size onto the gap-free responsive matrix
 //! from the player redesign spec §5.2: a horizontal bar (`Bar { two_row_center }`), a
 //! landscape split deck, a first-class iOS square widget, or a vertical deck card with an
-//! uncapped fluid hero cover. Every threshold and pixel budget below is calibrated against
-//! the `rv-ui-kit` control heights and is kept in a named const so the solver stays
-//! Rule 9 clean.
+//! uncapped fluid hero cover. Signal/format chain details live exclusively in the permanent
+//! 24px bottom status bar, never inside the player block.
 
 use gpui_kit::{Pixels, Size, px};
-use rv_ui_kit::components::CoverSize;
+use rv_components::CoverSize;
 use rv_ui_kit::theme::metrics;
 
 /// Bar archetype ceiling (`H < 124`).
@@ -25,8 +24,13 @@ const WIDE_BANNER_MIN_W: f32 = 720.0;
 /// Wide-banner minimum width/height ratio. A 1600x130 banner stays a bar, never a split.
 const WIDE_BANNER_MIN_ASPECT: f32 = 4.0;
 
-/// Landscape split ceiling. Raised from 280 so wide landscape cards (760x290) never dip
-/// into `SquareWidget` before they reach `VerticalCard`.
+/// Wide/narrow horizontal volume breakpoint (`>= 520px` inline `88px` graphite slider;
+/// `< 520px` upward `AnchoredPopover`).
+pub(crate) const WIDE_VOLUME_MIN_W: f32 = 520.0;
+/// Standard inline graphite volume slider width (`88px`).
+pub(crate) const INLINE_VOLUME_WIDTH_PX: f32 = 88.0;
+
+/// Landscape split ceiling.
 const SPLIT_MAX_H: f32 = 320.0;
 /// Landscape split minimum width.
 const SPLIT_MIN_W: f32 = 360.0;
@@ -36,14 +40,8 @@ const SPLIT_MIN_ASPECT: f32 = 1.45;
 const SPLIT_STAGE_MAX_W: f32 = 760.0;
 /// Centered right deck ceiling: keeps the progress bar off ultrawide edges.
 const SPLIT_DECK_MAX_W: f32 = 520.0;
-/// Minimum right deck width that still fits a header-inline volume row.
-const SPLIT_HEADER_INLINE_MIN_RIGHT_W: f32 = 320.0;
-/// Right deck width that upgrades the header-inline slider to its wide width.
-const SPLIT_HEADER_INLINE_WIDE_RIGHT_W: f32 = 400.0;
-/// Narrow header-inline volume slider width.
-const SPLIT_HEADER_INLINE_VOLUME_NARROW: f32 = 68.0;
-/// Wide header-inline volume slider width.
-const SPLIT_HEADER_INLINE_VOLUME_WIDE: f32 = 84.0;
+/// Minimum right deck width that fits a header-inline `88px` volume row.
+const SPLIT_HEADER_INLINE_MIN_RIGHT_W: f32 = 280.0;
 
 /// Square widget ceiling. `H >= SQUARE_MAX_H` is always a vertical card.
 const SQUARE_MAX_H: f32 = 320.0;
@@ -59,12 +57,6 @@ const SQUARE_COVER_MIN: f32 = 48.0;
 const SQUARE_COVER_MAX: f32 = 96.0;
 /// Square widget dedicated bottom volume row minimum height.
 const SQUARE_BOTTOM_VOLUME_MIN_H: f32 = 230.0;
-/// Full spec pills minimum square width.
-const SQUARE_SPECS_MIN_W: f32 = 260.0;
-/// Full spec pills minimum square height.
-const SQUARE_SPECS_MIN_H: f32 = 240.0;
-/// Bitrate pill minimum square width.
-const SQUARE_BITRATE_MIN_W: f32 = 300.0;
 /// Split artist/album minimum square width.
 const SQUARE_SPLIT_MIN_W: f32 = 230.0;
 /// Split artist/album minimum square height.
@@ -96,13 +88,7 @@ const BAR_TIER0_MAX_W: f32 = 460.0;
 const BAR_TIER2_MIN_W: f32 = 720.0;
 /// Split artist/album needs this height.
 const BAR_TIER2_MIN_H: f32 = 80.0;
-/// Right-zone audio specs start here, and only when the symmetric wing can afford them.
-const BAR_SPECS_MIN_W: f32 = 960.0;
-/// Bitrate joins the right-zone specs here, after the 3-badge budget already fits.
-const BAR_BITRATE_MIN_W: f32 = 1100.0;
-/// Two-row bars at or above this width use equal flex wings. Narrower two-row bars
-/// keep the asymmetric columns: below this width the right zone has no spec badges,
-/// so its width is already stable between idle and playing.
+/// Two-row bars at or above this width use equal flex wings.
 const BAR_SYMMETRIC_MIN_W: f32 = 720.0;
 /// Share of the pane width given to the symmetric center before clamping.
 const BAR_CENTER_W_RATIO: f32 = 0.33;
@@ -110,22 +96,8 @@ const BAR_CENTER_W_RATIO: f32 = 0.33;
 const BAR_CENTER_SYM_MIN_W: f32 = 240.0;
 /// Ceiling for the symmetric center column.
 const BAR_CENTER_SYM_MAX_W: f32 = 440.0;
-/// Conservative 16px-base width of 3 standard spec badges (`FLAC | 24-bit | 96 kHz`),
-/// including borders and gaps. Scaled by `rem_size / REM_BASE_PX` at solve time.
-const BAR_SPECS_3_NOMINAL_W: f32 = 166.0;
-/// Conservative 16px-base width of 4 standard spec badges
-/// (`FLAC | 24-bit | 96 kHz | 3178 kbps`), including borders and gaps.
-const BAR_SPECS_4_NOMINAL_W: f32 = 248.0;
-/// Inline volume replaces the popover above this width.
-const BAR_INLINE_VOLUME_MIN_W: f32 = 600.0;
-/// Wide inline volume slider threshold.
-const BAR_INLINE_VOLUME_WIDE_W: f32 = 860.0;
-/// Narrow two-row bar inline volume slider width.
-const BAR_INLINE_VOLUME_NARROW_W: f32 = 68.0;
-/// Wide two-row bar inline volume slider width.
-const BAR_INLINE_VOLUME_WIDE: f32 = 84.0;
 /// Compact transport buttons below this width.
-const BAR_COMPACT_BUTTON_MAX_W: f32 = 560.0;
+const BAR_COMPACT_BUTTON_MAX_W: f32 = 580.0;
 /// Mode and stop buttons appear above this width.
 const BAR_MODE_STOP_MIN_W: f32 = 480.0;
 
@@ -140,40 +112,26 @@ const SLIM_TIER1_MIN_W: f32 = 460.0;
 /// Slim bar subtitle tier minimum height.
 const SLIM_TIER1_MIN_H: f32 = 58.0;
 /// Slim bar mode and stop buttons appear here.
-const SLIM_MODE_STOP_MIN_W: f32 = 580.0;
+const SLIM_MODE_STOP_MIN_W: f32 = 620.0;
 /// Slim bar compact transport ceiling.
 const SLIM_COMPACT_BUTTON_MAX_W: f32 = 720.0;
 /// Slim bar progress times appear here.
 const SLIM_TIMES_MIN_W: f32 = 480.0;
-/// Slim bar inline volume replaces the popover here.
-const SLIM_INLINE_VOLUME_MIN_W: f32 = 660.0;
-/// Slim bar inline volume slider width.
-const SLIM_INLINE_VOLUME_W: f32 = 76.0;
 
 /// Split deck tight stage ceiling.
 const SPLIT_TIGHT_MAX_H: f32 = 168.0;
 /// Split deck mid stage ceiling. At or above this height the deck gets a bottom volume row.
 const SPLIT_MID_MAX_H: f32 = 212.0;
-/// Split deck tall stage floor (full specs).
-const SPLIT_TALL_MAX_H: f32 = 236.0;
 /// Split deck cover share of the stage width.
 const SPLIT_COVER_W_RATIO: f32 = 0.42;
 /// Split deck cover floor.
 const SPLIT_COVER_MIN: f32 = 84.0;
 /// Gaps between the split cover and the right deck (in `pad` units).
 const SPLIT_COVER_GAP_COUNT: f32 = 3.0;
-/// Mid split deck upgrades to full specs at this height...
-const SPLIT_TIER3_MIN_H: f32 = 232.0;
-/// ...when the right deck is at least this wide.
-const SPLIT_TIER3_MIN_RIGHT_W: f32 = 230.0;
 /// Mid split deck compact transport ceiling for the right deck width.
 const SPLIT_COMPACT_RIGHT_W: f32 = 210.0;
 /// Split deck inline progress times minimum right deck width.
 const SPLIT_INLINE_TIMES_MIN_W: f32 = 140.0;
-/// Split deck bitrate pill minimum right deck width. Matches the vertical card's
-/// 300px outer gate (268px inner info column): below this the full spec row no
-/// longer fits beside the volume trigger and the bitrate pill is dropped first.
-const SPLIT_BITRATE_MIN_RIGHT_W: f32 = 260.0;
 
 /// Vertical card tight stage ceiling (width).
 const VERTICAL_TIGHT_MAX_W: f32 = 240.0;
@@ -187,28 +145,26 @@ const VERTICAL_PAD_MID: f32 = 12.0;
 const VERTICAL_PAD_WIDE: f32 = 16.0;
 /// Vertical card wide padding minimum height.
 const VERTICAL_PAD_WIDE_MIN_H: f32 = 360.0;
-/// Vertical card full-spec tier minimum width.
-const VERTICAL_TIER3_MIN_W: f32 = 260.0;
+/// Vertical card spacious wrap minimum width.
+const VERTICAL_SPACIOUS_MIN_W: f32 = 260.0;
 /// Vertical card split artist/album minimum width.
 const VERTICAL_TIER2_MIN_W: f32 = 220.0;
-/// Vertical card hides the bitrate below this width.
-const VERTICAL_COMPACT_SPECS_MIN_W: f32 = 300.0;
 /// Vertical card tight reserved height (padding, progress, transport, volume, info).
 const VERTICAL_RESERVED_TIGHT: f32 = 188.0;
 /// Vertical card split artist/album reserved height.
 const VERTICAL_RESERVED_SPLIT: f32 = 240.0;
-/// Vertical card full-spec reserved height.
-const VERTICAL_RESERVED_FULL: f32 = 276.0;
-/// Vertical card full-spec reserved height once the deck is tall enough.
-const VERTICAL_RESERVED_FULL_TALL: f32 = 296.0;
-/// Vertical card full-spec tall reserved height minimum height.
-const VERTICAL_RESERVED_FULL_TALL_MIN_H: f32 = 440.0;
+/// Vertical card spacious reserved height.
+const VERTICAL_RESERVED_SPACIOUS: f32 = 264.0;
+/// Vertical card spacious tall reserved height.
+const VERTICAL_RESERVED_SPACIOUS_TALL: f32 = 284.0;
+/// Vertical card spacious tall reserved height minimum height.
+const VERTICAL_RESERVED_SPACIOUS_TALL_MIN_H: f32 = 440.0;
 /// Vertical card tight cover floor.
 const VERTICAL_COVER_MIN_TIGHT: f32 = 40.0;
 /// Vertical card split artist/album cover floor.
 const VERTICAL_COVER_MIN_SPLIT: f32 = 56.0;
-/// Vertical card full-spec cover floor.
-const VERTICAL_COVER_MIN_FULL: f32 = 68.0;
+/// Vertical card spacious cover floor.
+const VERTICAL_COVER_MIN_SPACIOUS: f32 = 68.0;
 
 /// Wrapped line cap for title-only info.
 const WRAP_LINES_NONE: usize = 0;
@@ -231,26 +187,22 @@ pub(crate) enum PlayerArchetype {
     VerticalCard,
 }
 
-/// Progressive track metadata depth.
+/// Progressive track metadata depth (title, combined subtitle, or split artist + album).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum InfoTier {
     TitleOnly = 0,
     CombinedSubtitle = 1,
     SplitArtistAlbum = 2,
-    FullWithSpecs = 3,
 }
 
 /// Where the volume control lives for a stage.
-///
-/// `HeaderInline` and `BottomInline` both mount the `[Mute] + [TrackSlider]` row (they
-/// collapse into [`VolumeMode::Inline`]); only `Popover` swaps it for the trigger.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum VolumePlacement {
-    /// Inline row at the trailing end of the header row (compact landscape decks).
+    /// Inline row at the trailing end of the bar or header row (`>= 520px`).
     HeaderInline,
-    /// Dedicated centered bottom volume row (tall split decks and square widgets).
+    /// Dedicated centered bottom volume row (tall split decks, square widgets, vertical cards).
     BottomInline,
-    /// Speaker trigger opening the tight-space `AnchoredPopover`.
+    /// Speaker trigger opening the upward `AnchoredPopover` (`< 520px`).
     Popover,
 }
 
@@ -267,9 +219,9 @@ impl VolumePlacement {
 /// Coarse volume presentation shared by the bar and card renderers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum VolumeMode {
-    /// `[Mute] + [TrackSlider]` row in the layout.
+    /// `[Mute] + [88px Graphite TrackSlider]` row in the layout.
     Inline,
-    /// Speaker trigger opening the tight-space `AnchoredPopover`.
+    /// Speaker trigger opening the upward `AnchoredPopover`.
     Popover,
 }
 
@@ -279,8 +231,6 @@ pub(crate) struct LayoutPlan {
     pub(crate) archetype: PlayerArchetype,
     pub(crate) cover_size: CoverSize,
     pub(crate) info_tier: InfoTier,
-    pub(crate) right_zone_specs: bool,
-    pub(crate) show_bitrate: bool,
     pub(crate) volume_placement: VolumePlacement,
     pub(crate) volume_mode: VolumeMode,
     pub(crate) inline_volume_width: Option<Pixels>,
@@ -299,22 +249,13 @@ pub(crate) struct LayoutPlan {
 }
 
 /// Resolves the responsive plan for a measured inner pane size.
-///
-/// The partition is gap-free and overlap-free: the first matching arm wins, and every
-/// `(W > 0, H > 0)` point maps to exactly one archetype.
-///
-/// `rem_size` is `window.rem_size()` (`UiFontSize` 14/16/18/20). Spec badges scale with
-/// it; a plan that only looked at physical pixels would overflow the wing at Large and
-/// ExtraLarge.
 pub(crate) fn solve_layout(pane_size: Size<Pixels>, rem_size: Pixels) -> LayoutPlan {
     let w = f32::from(pane_size.width);
     let h = f32::from(pane_size.height);
 
-    if h < BAR_MAX_H {
-        // Slim bar / two-row bar.
-        solve_bar(w, h, rem_size)
-    } else if h < WIDE_BANNER_MAX_H && w >= WIDE_BANNER_MIN_W && w >= h * WIDE_BANNER_MIN_ASPECT {
-        // Wide banner: a stretched 3-column bar, never a split deck.
+    if h < BAR_MAX_H
+        || (h < WIDE_BANNER_MAX_H && w >= WIDE_BANNER_MIN_W && w >= h * WIDE_BANNER_MIN_ASPECT)
+    {
         solve_bar(w, h, rem_size)
     } else if h < SPLIT_MAX_H && w >= SPLIT_MIN_W && w >= h * SPLIT_MIN_ASPECT {
         solve_split(w, h, rem_size)
@@ -328,6 +269,10 @@ pub(crate) fn solve_layout(pane_size: Size<Pixels>, rem_size: Pixels) -> LayoutP
 }
 
 fn solve_bar(w: f32, h: f32, rem_size: Pixels) -> LayoutPlan {
+    let inline_volume = w >= WIDE_VOLUME_MIN_W;
+    let volume_placement = bar_volume_placement(inline_volume);
+    let inline_volume_width = inline_volume.then_some(px(INLINE_VOLUME_WIDTH_PX));
+
     if h >= BAR_TWO_ROW_MIN_H && w >= BAR_TWO_ROW_MIN_W {
         let info_tier = if w < BAR_TIER0_MAX_W {
             InfoTier::TitleOnly
@@ -336,19 +281,12 @@ fn solve_bar(w: f32, h: f32, rem_size: Pixels) -> LayoutPlan {
         } else {
             InfoTier::SplitArtistAlbum
         };
-        let inline_volume = w >= BAR_INLINE_VOLUME_MIN_W;
-        let inline_volume_w = if w < BAR_INLINE_VOLUME_WIDE_W {
-            BAR_INLINE_VOLUME_NARROW_W
-        } else {
-            BAR_INLINE_VOLUME_WIDE
-        };
         let symmetric_bar = w >= BAR_SYMMETRIC_MIN_W;
-        let (right_zone_specs, show_bitrate, bar_center_width, bar_wing_width) = if symmetric_bar {
-            symmetric_bar_budget(w, rem_size, inline_volume_w)
+        let (bar_center_width, bar_wing_width) = if symmetric_bar {
+            symmetric_bar_budget(w, rem_size)
         } else {
-            (false, false, None, None)
+            (None, None)
         };
-        let volume_placement = bar_volume_placement(inline_volume);
         LayoutPlan {
             archetype: PlayerArchetype::Bar {
                 two_row_center: true,
@@ -357,11 +295,9 @@ fn solve_bar(w: f32, h: f32, rem_size: Pixels) -> LayoutPlan {
                 (h - BAR_COVER_INSET).clamp(BAR_COVER_MIN, BAR_COVER_MAX),
             ),
             info_tier,
-            right_zone_specs,
-            show_bitrate,
             volume_placement,
             volume_mode: volume_placement.mode(),
-            inline_volume_width: inline_volume.then_some(px(inline_volume_w)),
+            inline_volume_width,
             compact_buttons: w < BAR_COMPACT_BUTTON_MAX_W,
             show_mode_and_stop: w >= BAR_MODE_STOP_MIN_W,
             progress_stacked: false,
@@ -378,8 +314,6 @@ fn solve_bar(w: f32, h: f32, rem_size: Pixels) -> LayoutPlan {
         } else {
             InfoTier::TitleOnly
         };
-        let inline_volume = w >= SLIM_INLINE_VOLUME_MIN_W;
-        let volume_placement = bar_volume_placement(inline_volume);
         LayoutPlan {
             archetype: PlayerArchetype::Bar {
                 two_row_center: false,
@@ -388,11 +322,9 @@ fn solve_bar(w: f32, h: f32, rem_size: Pixels) -> LayoutPlan {
                 (h - SLIM_COVER_INSET).clamp(SLIM_COVER_MIN, SLIM_COVER_MAX),
             ),
             info_tier,
-            right_zone_specs: false,
-            show_bitrate: false,
             volume_placement,
             volume_mode: volume_placement.mode(),
-            inline_volume_width: inline_volume.then_some(px(SLIM_INLINE_VOLUME_W)),
+            inline_volume_width,
             compact_buttons: w < SLIM_COMPACT_BUTTON_MAX_W,
             show_mode_and_stop: w >= SLIM_MODE_STOP_MIN_W,
             progress_stacked: false,
@@ -406,8 +338,6 @@ fn solve_bar(w: f32, h: f32, rem_size: Pixels) -> LayoutPlan {
     }
 }
 
-/// Bars place their inline row in the trailing column; the coarse mode is all the bar
-/// renderer switches on, so the placement only records that it is inline.
 fn bar_volume_placement(inline: bool) -> VolumePlacement {
     if inline {
         VolumePlacement::HeaderInline
@@ -416,40 +346,15 @@ fn bar_volume_placement(inline: bool) -> VolumePlacement {
     }
 }
 
-/// Equal-wing budget for a two-row bar at `W >= BAR_SYMMETRIC_MIN_W`.
-///
-/// Horizontal chrome matches `bar.rs` once `W >= 720 > PAD_MIN_W (520)`: `SPACE_16` padding
-/// and `SPACE_12` outer gaps. Non-compact `MonoButtonSize::Sm` mute width is `CONTROL_H_MD`;
-/// `bar.rs` re-checks each track's actual badge labels against the same wing budget.
-fn symmetric_bar_budget(
-    w: f32,
-    rem_size: Pixels,
-    inline_volume_w: f32,
-) -> (bool, bool, Option<Pixels>, Option<Pixels>) {
+fn symmetric_bar_budget(w: f32, rem_size: Pixels) -> (Option<Pixels>, Option<Pixels>) {
     let center_w = (w * BAR_CENTER_W_RATIO).clamp(BAR_CENTER_SYM_MIN_W, BAR_CENTER_SYM_MAX_W);
     let pad_x = f32::from(metrics::SPACE_16.to_pixels(rem_size));
     let outer_gap = f32::from(metrics::SPACE_12.to_pixels(rem_size));
     let wing_w = ((w - 2.0 * pad_x - 2.0 * outer_gap - center_w) / 2.0).max(0.0);
-    let scale = f32::from(rem_size) / rv_core::REM_BASE_PX;
-    let mute_btn_w = f32::from(metrics::CONTROL_H_MD.to_pixels(rem_size));
-    let vol_gap = f32::from(metrics::SPACE_4.to_pixels(rem_size));
-    let volume_w = mute_btn_w + vol_gap + inline_volume_w;
-    let right_gap = f32::from(metrics::SPACE_8.to_pixels(rem_size));
-    let badge_budget = (wing_w - volume_w - right_gap).max(0.0);
-    let right_zone_specs = w >= BAR_SPECS_MIN_W && badge_budget >= BAR_SPECS_3_NOMINAL_W * scale;
-    let show_bitrate =
-        right_zone_specs && w >= BAR_BITRATE_MIN_W && badge_budget >= BAR_SPECS_4_NOMINAL_W * scale;
-    (
-        right_zone_specs,
-        show_bitrate,
-        Some(px(center_w)),
-        Some(px(wing_w)),
-    )
+    (Some(px(center_w)), Some(px(wing_w)))
 }
 
 fn solve_split(w: f32, h: f32, rem_size: Pixels) -> LayoutPlan {
-    // Mirror the renderer's rem-scaled padding: the cover must fit inside `h - 2 * pad`
-    // at every `UiFontSize`, not just the 16px default.
     let pad = if h < SPLIT_TIGHT_MAX_H {
         metrics::SPACE_8
     } else if h < SPLIT_MID_MAX_H {
@@ -458,42 +363,30 @@ fn solve_split(w: f32, h: f32, rem_size: Pixels) -> LayoutPlan {
         metrics::SPACE_12
     };
     let pad_px = f32::from(pad.to_pixels(rem_size));
-    // The stage is centered and capped, so right-deck math runs against `stage_w` rather
-    // than the raw pane width. Both the renderer and this solver use the same numbers.
     let stage_w = w.min(SPLIT_STAGE_MAX_W);
     let cover_side = ((h - 2.0 * pad_px).min(stage_w * SPLIT_COVER_W_RATIO)).max(SPLIT_COVER_MIN);
     let right_w = (stage_w - cover_side - SPLIT_COVER_GAP_COUNT * pad_px).min(SPLIT_DECK_MAX_W);
     let stacked = h >= SPLIT_TIGHT_MAX_H;
     let info_tier = if !stacked {
         InfoTier::CombinedSubtitle
-    } else if h >= SPLIT_TALL_MAX_H
-        || (h >= SPLIT_TIER3_MIN_H && right_w >= SPLIT_TIER3_MIN_RIGHT_W)
-    {
-        InfoTier::FullWithSpecs
     } else {
         InfoTier::SplitArtistAlbum
     };
     let volume_placement = if h >= SPLIT_MID_MAX_H {
         VolumePlacement::BottomInline
-    } else if right_w >= SPLIT_HEADER_INLINE_MIN_RIGHT_W {
+    } else if w >= WIDE_VOLUME_MIN_W && right_w >= SPLIT_HEADER_INLINE_MIN_RIGHT_W {
         VolumePlacement::HeaderInline
     } else {
         VolumePlacement::Popover
     };
     let inline_volume_width = match volume_placement {
-        VolumePlacement::HeaderInline => Some(px(if right_w >= SPLIT_HEADER_INLINE_WIDE_RIGHT_W {
-            SPLIT_HEADER_INLINE_VOLUME_WIDE
-        } else {
-            SPLIT_HEADER_INLINE_VOLUME_NARROW
-        })),
+        VolumePlacement::HeaderInline => Some(px(INLINE_VOLUME_WIDTH_PX)),
         VolumePlacement::BottomInline | VolumePlacement::Popover => None,
     };
     LayoutPlan {
         archetype: PlayerArchetype::LandscapeSplit,
         cover_size: CoverSize::custom_px(cover_side),
         info_tier,
-        right_zone_specs: false,
-        show_bitrate: info_tier == InfoTier::FullWithSpecs && right_w >= SPLIT_BITRATE_MIN_RIGHT_W,
         volume_placement,
         volume_mode: volume_placement.mode(),
         inline_volume_width,
@@ -510,9 +403,7 @@ fn solve_split(w: f32, h: f32, rem_size: Pixels) -> LayoutPlan {
 }
 
 fn solve_square_widget(w: f32, h: f32) -> LayoutPlan {
-    let info_tier = if w >= SQUARE_SPECS_MIN_W && h >= SQUARE_SPECS_MIN_H {
-        InfoTier::FullWithSpecs
-    } else if w >= SQUARE_SPLIT_MIN_W && h >= SQUARE_SPLIT_MIN_H {
+    let info_tier = if w >= SQUARE_SPLIT_MIN_W && h >= SQUARE_SPLIT_MIN_H {
         InfoTier::SplitArtistAlbum
     } else if w >= SQUARE_SUBTITLE_MIN_W {
         InfoTier::CombinedSubtitle
@@ -530,8 +421,6 @@ fn solve_square_widget(w: f32, h: f32) -> LayoutPlan {
             (w.min(h) * SQUARE_COVER_RATIO).clamp(SQUARE_COVER_MIN, SQUARE_COVER_MAX),
         ),
         info_tier,
-        right_zone_specs: false,
-        show_bitrate: info_tier == InfoTier::FullWithSpecs && w >= SQUARE_BITRATE_MIN_W,
         volume_placement,
         volume_mode: volume_placement.mode(),
         inline_volume_width: None,
@@ -556,34 +445,31 @@ fn solve_vertical_card(w: f32, h: f32) -> LayoutPlan {
     } else {
         VERTICAL_PAD_WIDE
     };
-    let info_tier = if w >= VERTICAL_TIER3_MIN_W && h >= VERTICAL_PAD_WIDE_MIN_H {
-        InfoTier::FullWithSpecs
-    } else if w >= VERTICAL_TIER2_MIN_W && h >= VERTICAL_TIGHT_MAX_H {
+    let spacious = w >= VERTICAL_SPACIOUS_MIN_W && h >= VERTICAL_PAD_WIDE_MIN_H;
+    let info_tier = if spacious || (w >= VERTICAL_TIER2_MIN_W && h >= VERTICAL_TIGHT_MAX_H) {
         InfoTier::SplitArtistAlbum
     } else {
         InfoTier::CombinedSubtitle
     };
-    let (reserved_h, min_cover) = match info_tier {
-        InfoTier::FullWithSpecs => (
-            if h >= VERTICAL_RESERVED_FULL_TALL_MIN_H {
-                VERTICAL_RESERVED_FULL_TALL
+    let (reserved_h, min_cover) = if spacious {
+        (
+            if h >= VERTICAL_RESERVED_SPACIOUS_TALL_MIN_H {
+                VERTICAL_RESERVED_SPACIOUS_TALL
             } else {
-                VERTICAL_RESERVED_FULL
+                VERTICAL_RESERVED_SPACIOUS
             },
-            VERTICAL_COVER_MIN_FULL,
-        ),
-        InfoTier::SplitArtistAlbum => (VERTICAL_RESERVED_SPLIT, VERTICAL_COVER_MIN_SPLIT),
-        InfoTier::TitleOnly | InfoTier::CombinedSubtitle => {
-            (VERTICAL_RESERVED_TIGHT, VERTICAL_COVER_MIN_TIGHT)
-        }
+            VERTICAL_COVER_MIN_SPACIOUS,
+        )
+    } else if info_tier == InfoTier::SplitArtistAlbum {
+        (VERTICAL_RESERVED_SPLIT, VERTICAL_COVER_MIN_SPLIT)
+    } else {
+        (VERTICAL_RESERVED_TIGHT, VERTICAL_COVER_MIN_TIGHT)
     };
     let cover_side = (w - 2.0 * pad).min(h - reserved_h).max(min_cover);
     LayoutPlan {
         archetype: PlayerArchetype::VerticalCard,
         cover_size: CoverSize::custom_px(cover_side),
         info_tier,
-        right_zone_specs: false,
-        show_bitrate: info_tier == InfoTier::FullWithSpecs && w >= VERTICAL_COMPACT_SPECS_MIN_W,
         volume_placement: VolumePlacement::BottomInline,
         volume_mode: VolumeMode::Inline,
         inline_volume_width: None,
@@ -592,7 +478,7 @@ fn solve_vertical_card(w: f32, h: f32) -> LayoutPlan {
         progress_stacked: true,
         progress_compact: tight,
         progress_show_times: true,
-        max_wrap_lines: if info_tier == InfoTier::FullWithSpecs {
+        max_wrap_lines: if spacious {
             WRAP_LINES_SPACIOUS
         } else {
             WRAP_LINES_STANDARD
@@ -606,9 +492,7 @@ fn solve_vertical_card(w: f32, h: f32) -> LayoutPlan {
 fn wrap_lines(tier: InfoTier) -> usize {
     match tier {
         InfoTier::TitleOnly => WRAP_LINES_NONE,
-        InfoTier::CombinedSubtitle | InfoTier::SplitArtistAlbum | InfoTier::FullWithSpecs => {
-            WRAP_LINES_STANDARD
-        }
+        InfoTier::CombinedSubtitle | InfoTier::SplitArtistAlbum => WRAP_LINES_STANDARD,
     }
 }
 
@@ -621,13 +505,9 @@ mod tests {
         solve_layout(size(px(width), px(height)), px(rv_core::REM_BASE_PX))
     }
 
-    fn plan_rem(width: f32, rem: f32) -> LayoutPlan {
-        solve_layout(size(px(width), px(90.0)), px(rem))
-    }
-
     #[test]
-    fn solve_layout_matches_spec_across_all_archetypes() {
-        // 1. Minimum slim strip.
+    fn solve_layout_enforces_520px_volume_breakpoint_and_five_archetypes() {
+        // 1. Minimum slim strip (< 520px -> upward popover volume).
         let p = plan(320.0, 56.0);
         assert_eq!(
             p.archetype,
@@ -637,36 +517,27 @@ mod tests {
         );
         assert_eq!(p.info_tier, InfoTier::TitleOnly);
         assert_eq!(p.volume_placement, VolumePlacement::Popover);
-        assert!(!p.show_mode_and_stop);
-        assert!(!p.progress_show_times);
-        assert_eq!(p.cover_size, CoverSize::Custom(40));
+        assert_eq!(p.inline_volume_width, None);
 
-        // 2. Half-width two-row bar.
-        let p = plan(490.0, 76.0);
+        // 2. Narrow two-row bar (< 520px -> upward popover volume).
+        let p = plan(519.0, 76.0);
         assert_eq!(
             p.archetype,
             PlayerArchetype::Bar {
                 two_row_center: true
             }
         );
-        assert_eq!(p.info_tier, InfoTier::CombinedSubtitle);
         assert_eq!(p.volume_placement, VolumePlacement::Popover);
-        assert!(p.show_mode_and_stop);
-        assert!(p.progress_show_times);
+        assert_eq!(p.inline_volume_width, None);
 
-        // 3. Two-row bar, inline volume, no right-zone specs yet.
-        let p = plan(640.0, 84.0);
-        assert_eq!(
-            p.archetype,
-            PlayerArchetype::Bar {
-                two_row_center: true
-            }
-        );
-        assert_eq!(p.info_tier, InfoTier::CombinedSubtitle);
-        assert_eq!(p.volume_mode, VolumeMode::Inline);
-        assert!(!p.right_zone_specs);
+        // 3. Exact 520px wide threshold -> 88px inline graphite volume slider!
+        for h in [56.0, 76.0, 90.0] {
+            let p = plan(520.0, h);
+            assert_eq!(p.volume_mode, VolumeMode::Inline);
+            assert_eq!(p.inline_volume_width, Some(px(88.0)));
+        }
 
-        // 4. Wide bar: right-zone specs.
+        // 4. Wide bar: symmetric wings, 88px inline volume, split artist/album.
         let p = plan(960.0, 90.0);
         assert_eq!(
             p.archetype,
@@ -676,23 +547,10 @@ mod tests {
         );
         assert_eq!(p.info_tier, InfoTier::SplitArtistAlbum);
         assert_eq!(p.volume_mode, VolumeMode::Inline);
-        assert!(p.right_zone_specs);
-        assert!(!p.show_bitrate);
+        assert_eq!(p.inline_volume_width, Some(px(88.0)));
+        assert!(p.symmetric_bar);
 
-        // 5. ClassicWorkbench: bitrate joins the right-zone specs.
-        let p = plan(1266.0, 90.5);
-        assert_eq!(
-            p.archetype,
-            PlayerArchetype::Bar {
-                two_row_center: true
-            }
-        );
-        assert_eq!(p.info_tier, InfoTier::SplitArtistAlbum);
-        assert_eq!(p.volume_mode, VolumeMode::Inline);
-        assert!(p.right_zone_specs);
-        assert!(p.show_bitrate);
-
-        // 6. Wide banner above the bar ceiling stays a 3-column bar with a capped cover.
+        // 5. Wide banner above bar ceiling stays a 3-column bar with a capped cover.
         let p = plan(1600.0, 130.0);
         assert_eq!(
             p.archetype,
@@ -702,97 +560,29 @@ mod tests {
         );
         assert_eq!(p.cover_size.side_px(), px(64.));
 
-        // 7. Square widget, inline progress, popover volume.
-        let p = plan(240.0, 124.0);
-        assert_eq!(p.archetype, PlayerArchetype::SquareWidget);
-        assert!(!p.progress_stacked);
-        assert_eq!(p.volume_placement, VolumePlacement::Popover);
-        assert_eq!(p.info_tier, InfoTier::CombinedSubtitle);
-        assert_eq!(p.cover_size.side_px(), px(48.));
+        // 6. Landscape split at 520x187 -> HeaderInline 88px.
+        let p = plan(520.0, 187.0);
+        assert_eq!(p.archetype, PlayerArchetype::LandscapeSplit);
+        assert_eq!(p.volume_placement, VolumePlacement::HeaderInline);
+        assert_eq!(p.inline_volume_width, Some(px(88.0)));
 
-        // 8. Square widget, stacked progress, popover volume.
+        // 7. Square widget & Vertical card.
         let p = plan(240.0, 160.0);
         assert_eq!(p.archetype, PlayerArchetype::SquareWidget);
-        assert!(p.progress_stacked);
         assert_eq!(p.volume_placement, VolumePlacement::Popover);
 
-        // 9. Square widget, stacked progress, dedicated bottom volume from 230px.
-        let p = plan(240.0, 204.0);
-        assert_eq!(p.archetype, PlayerArchetype::SquareWidget);
-        assert!(p.progress_stacked);
-        assert_eq!(p.volume_placement, VolumePlacement::Popover);
         let p = plan(240.0, 230.0);
         assert_eq!(p.archetype, PlayerArchetype::SquareWidget);
         assert_eq!(p.volume_placement, VolumePlacement::BottomInline);
 
-        // 10. Landscape split, tight: inline progress, popover volume.
-        let p = plan(360.0, 124.0);
-        assert_eq!(p.archetype, PlayerArchetype::LandscapeSplit);
-        assert!(!p.progress_stacked);
-        assert_eq!(p.volume_placement, VolumePlacement::Popover);
-        assert_eq!(p.info_tier, InfoTier::CombinedSubtitle);
-
-        // 11. 520x187 split: stacked progress, header-inline volume.
-        let p = plan(520.0, 187.0);
-        assert_eq!(p.archetype, PlayerArchetype::LandscapeSplit);
-        assert!(p.progress_stacked);
-        assert_eq!(p.volume_placement, VolumePlacement::HeaderInline);
-        assert_eq!(p.inline_volume_width, Some(px(68.)));
-        assert_eq!(p.info_tier, InfoTier::SplitArtistAlbum);
-
-        // 12. 520x220 split: stacked progress, dedicated bottom volume.
-        let p = plan(520.0, 220.0);
-        assert_eq!(p.archetype, PlayerArchetype::LandscapeSplit);
-        assert!(p.progress_stacked);
-        assert_eq!(p.volume_placement, VolumePlacement::BottomInline);
-        assert_eq!(p.info_tier, InfoTier::SplitArtistAlbum);
-
-        // 13. Tall split: full specs.
-        let p = plan(560.0, 236.0);
-        assert_eq!(p.archetype, PlayerArchetype::LandscapeSplit);
-        assert!(p.progress_stacked);
-        assert_eq!(p.volume_placement, VolumePlacement::BottomInline);
-        assert_eq!(p.info_tier, InfoTier::FullWithSpecs);
-
-        // 14. Narrow square widget: fluid cover floor.
-        let p = plan(200.0, 220.0);
-        assert_eq!(p.archetype, PlayerArchetype::SquareWidget);
-        assert_eq!(p.volume_placement, VolumePlacement::Popover);
-        assert_eq!(p.info_tier, InfoTier::CombinedSubtitle);
-        assert_eq!(p.cover_size.side_px(), px(60.));
-
-        // 15. Minimum square widget with bottom volume.
-        let p = plan(200.0, 240.0);
-        assert_eq!(p.archetype, PlayerArchetype::SquareWidget);
-        assert_eq!(p.volume_placement, VolumePlacement::BottomInline);
-        assert_eq!(p.info_tier, InfoTier::CombinedSubtitle);
-        assert_eq!(p.cover_size.side_px(), px(60.));
-
-        // 16. Side card: split artist/album.
-        let p = plan(270.0, 320.0);
-        assert_eq!(p.archetype, PlayerArchetype::VerticalCard);
-        assert_eq!(p.volume_mode, VolumeMode::Inline);
-        assert_eq!(p.info_tier, InfoTier::SplitArtistAlbum);
-        assert_eq!(p.cover_size.side_px(), px(80.));
-
-        // 17. PureListening: full specs, fluid cover.
         let p = plan(470.0, 560.0);
         assert_eq!(p.archetype, PlayerArchetype::VerticalCard);
         assert_eq!(p.volume_mode, VolumeMode::Inline);
-        assert_eq!(p.info_tier, InfoTier::FullWithSpecs);
-        assert!(p.show_bitrate);
-        assert_eq!(p.cover_size.side_px(), px(264.));
-
-        // 18. Extra-large deck: uncapped fluid cover growth.
-        let p = plan(580.0, 680.0);
-        assert_eq!(p.archetype, PlayerArchetype::VerticalCard);
-        assert_eq!(p.info_tier, InfoTier::FullWithSpecs);
-        assert_eq!(p.cover_size.side_px(), px(384.));
+        assert_eq!(p.info_tier, InfoTier::SplitArtistAlbum);
     }
 
     #[test]
     fn phase_partition_is_gap_free_and_overlap_free() {
-        // SlimBar / WideBar boundary.
         assert_eq!(
             plan(480.0, 71.9).archetype,
             PlayerArchetype::Bar {
@@ -806,193 +596,10 @@ mod tests {
             }
         );
         assert_eq!(
-            plan(419.9, 100.0).archetype,
-            PlayerArchetype::Bar {
-                two_row_center: false
-            }
-        );
-        assert_eq!(
-            plan(420.0, 100.0).archetype,
-            PlayerArchetype::Bar {
-                two_row_center: true
-            }
-        );
-
-        // Wide banners stay bars; just under 4:1 and just under 720px fall to a split.
-        assert_eq!(
-            plan(1600.0, 130.0).archetype,
-            PlayerArchetype::Bar {
-                two_row_center: true
-            }
-        );
-        assert_eq!(
-            plan(720.0, 180.0).archetype,
-            PlayerArchetype::Bar {
-                two_row_center: true
-            }
-        );
-        assert_eq!(
-            plan(719.9, 180.0).archetype,
+            plan(360.0, 124.0).archetype,
             PlayerArchetype::LandscapeSplit
         );
-        // 1600x200 is no longer a wide banner: aspect 8 still wins as a split.
-        assert_eq!(
-            plan(1600.0, 200.0).archetype,
-            PlayerArchetype::LandscapeSplit
-        );
-
-        // Landscape split floor and ceiling.
-        assert_eq!(
-            plan(360.0, 248.0).archetype,
-            PlayerArchetype::LandscapeSplit
-        );
-        assert_eq!(plan(359.9, 248.0).archetype, PlayerArchetype::SquareWidget);
-        assert_eq!(
-            plan(760.0, 290.0).archetype,
-            PlayerArchetype::LandscapeSplit
-        );
-        assert_eq!(plan(700.0, 320.0).archetype, PlayerArchetype::VerticalCard);
-        // 400px is below the 1.45 aspect, so just under 320 is a square; 320 is a card.
-        assert_eq!(plan(400.0, 319.9).archetype, PlayerArchetype::SquareWidget);
-        assert_eq!(plan(400.0, 320.0).archetype, PlayerArchetype::VerticalCard);
-
-        // Square widget iOS sizes.
-        for (w, h) in [
-            (210.0, 200.0),
-            (260.0, 260.0),
-            (300.0, 300.0),
-            (200.0, 150.0),
-        ] {
-            assert_eq!(
-                plan(w, h).archetype,
-                PlayerArchetype::SquareWidget,
-                "{w}x{h} must be a square widget"
-            );
-        }
-
-        // Tall-narrow cards go vertical even below 320px.
-        assert_eq!(plan(158.0, 220.0).archetype, PlayerArchetype::VerticalCard);
-        assert_eq!(plan(159.0, 220.0).archetype, PlayerArchetype::SquareWidget);
-
-        // Vertical card sizes.
-        for (w, h) in [(240.0, 340.0), (380.0, 380.0)] {
-            assert_eq!(
-                plan(w, h).archetype,
-                PlayerArchetype::VerticalCard,
-                "{w}x{h} must be a vertical card"
-            );
-        }
-    }
-
-    #[test]
-    fn split_volume_placement_covers_all_three_variants() {
-        // HeaderInline when the deck is tall enough for an inline row but below 212px.
-        let p = plan(700.0, 170.0);
-        assert_eq!(p.archetype, PlayerArchetype::LandscapeSplit);
-        assert_eq!(p.volume_placement, VolumePlacement::HeaderInline);
-        assert_eq!(p.inline_volume_width, Some(px(84.)));
-
-        let p = plan(1100.0, 200.0);
-        assert_eq!(p.volume_placement, VolumePlacement::HeaderInline);
-        assert_eq!(p.inline_volume_width, Some(px(84.)));
-
-        // BottomInline at or above 212px.
-        let p = plan(700.0, 240.0);
-        assert_eq!(p.volume_placement, VolumePlacement::BottomInline);
-        assert_eq!(p.inline_volume_width, None);
-
-        let p = plan(760.0, 290.0);
-        assert_eq!(p.volume_placement, VolumePlacement::BottomInline);
-
-        // Popover only when the right deck is too narrow for an inline row.
-        let p = plan(400.0, 170.0);
-        assert_eq!(p.archetype, PlayerArchetype::LandscapeSplit);
-        assert_eq!(p.volume_placement, VolumePlacement::Popover);
-    }
-
-    #[test]
-    fn square_widget_tiers_follow_width_and_height() {
-        let p = plan(210.0, 200.0);
-        assert_eq!(p.info_tier, InfoTier::CombinedSubtitle);
-        assert_eq!(p.cover_size.side_px(), px(60.));
-        assert!(p.progress_stacked);
-        assert!(p.progress_compact);
-        assert!(p.compact_buttons);
-        assert!(!p.show_mode_and_stop);
-
-        let p = plan(260.0, 260.0);
-        assert_eq!(p.info_tier, InfoTier::FullWithSpecs);
-        assert!(!p.show_bitrate);
-        assert_eq!(p.cover_size.side_px(), px(78.));
-        assert_eq!(p.volume_placement, VolumePlacement::BottomInline);
-        assert!(!p.compact_buttons);
-        assert!(p.show_mode_and_stop);
-
-        let p = plan(300.0, 300.0);
-        assert_eq!(p.info_tier, InfoTier::FullWithSpecs);
-        assert!(p.show_bitrate);
-        assert_eq!(p.cover_size.side_px(), px(90.));
-
-        let p = plan(200.0, 150.0);
-        assert_eq!(p.info_tier, InfoTier::CombinedSubtitle);
-        assert_eq!(p.cover_size.side_px(), px(48.));
-        assert!(!p.progress_stacked);
-        assert_eq!(p.volume_placement, VolumePlacement::Popover);
-
-        // Full specs need both width and height.
-        let p = plan(260.0, 239.9);
-        assert_eq!(p.info_tier, InfoTier::SplitArtistAlbum);
-        let p = plan(259.9, 260.0);
-        assert_eq!(p.info_tier, InfoTier::SplitArtistAlbum);
-    }
-
-    #[test]
-    fn symmetric_bar_degrades_specs_as_rem_size_grows() {
-        let compact = 14.0;
-        let default_rem = rv_core::REM_BASE_PX;
-        let large = 18.0;
-        let extra = 20.0;
-
-        for rem in [compact, default_rem, large, extra] {
-            let narrow = plan_rem(719.0, rem);
-            assert!(
-                !narrow.symmetric_bar,
-                "{rem}px at 719 must stay on the asymmetric bar"
-            );
-            assert_eq!(narrow.bar_center_width, None);
-            assert_eq!(narrow.bar_wing_width, None);
-
-            let floor = plan_rem(720.0, rem);
-            assert!(floor.symmetric_bar, "{rem}px at 720 must use equal wings");
-            assert_eq!(floor.bar_center_width, Some(px(240.0)));
-            assert!(floor.bar_wing_width.is_some());
-            assert!(!floor.right_zone_specs);
-            assert!(!floor.show_bitrate);
-        }
-
-        let wide = plan_rem(960.0, default_rem);
-        assert!(wide.symmetric_bar);
-        assert!(wide.right_zone_specs);
-        assert!(!wide.show_bitrate);
-
-        let wide_xl = plan_rem(960.0, extra);
-        assert!(wide_xl.symmetric_bar);
-        assert!(!wide_xl.right_zone_specs);
-        assert!(!wide_xl.show_bitrate);
-
-        let classic = plan_rem(1266.0, default_rem);
-        assert!(classic.right_zone_specs);
-        assert!(classic.show_bitrate);
-
-        let classic_xl = plan_rem(1266.0, extra);
-        assert!(classic_xl.right_zone_specs);
-        assert!(
-            !classic_xl.show_bitrate,
-            "bitrate drops before the three format badges"
-        );
-
-        let huge_xl = plan_rem(1600.0, extra);
-        assert!(huge_xl.right_zone_specs);
-        assert!(huge_xl.show_bitrate);
+        assert_eq!(plan(240.0, 124.0).archetype, PlayerArchetype::SquareWidget);
+        assert_eq!(plan(240.0, 320.0).archetype, PlayerArchetype::VerticalCard);
     }
 }

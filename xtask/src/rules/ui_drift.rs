@@ -368,7 +368,7 @@ mod tests {
     fn ceiling_applies_to_kit_and_plugin_sources() {
         let oversized = "fn line() {}\n".repeat(1201);
         for path in [
-            "crates/rv-ui-kit/src/components/huge.rs",
+            "crates/rv-components/src/huge.rs",
             "crates/plugins/demo/src/lib.rs",
         ] {
             let report = report_for(path, &oversized);

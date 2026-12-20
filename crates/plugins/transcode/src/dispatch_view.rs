@@ -1,52 +1,50 @@
-//! Standalone task-creation tool window (`transcode.dispatch`).
+//! Compact task-creation tool window (`transcode.dispatch`).
 //!
-//! Configures format preset and destination folder for the invoked tracks, then
+//! Picks any available [`rv_core::TranscodePresetConfig`], optional output folder override
+//! via native OS folder picker (never a hand-typed path input), and conflict policy, then
 //! enqueues into [`rv_app::AppService::transcode_enqueue`] and closes itself.
 
 use std::fmt;
 use std::path::PathBuf;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::base::{Disableable, LogicalStyledExt, RadioGroup, TestSupportExt};
-use gpui_kit::component::Icon;
-use gpui_kit::component::input::InputState;
+use gpui_kit::base::{LogicalStyledExt as _, RadioGroup, TestSupportExt as _};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, Context, Entity, FocusHandle, IntoElement, ParentElement, Render, SharedString, Styled,
-    Subscription, Window, div, px,
+    App, Context, FocusHandle, FontWeight, IntoElement, ParentElement, Render, ScrollHandle,
+    SharedString, Styled, Subscription, Window, div, px,
 };
 use rv_app::EnqueueTranscodeInput;
-use rv_core::{TrackDetail, TrackIdsParams, TranscodePreset, TranscodePresetId};
-use rv_plugin_api::pane::{
-    fresh_input, observed_text, pane_shell, sync_input, sync_input_placeholder, watch_input,
+use rv_components::{
+    AlertBanner, AlertTone, BadgeVariant, ControlSize, FieldRow, MonoButton, MonoButtonVariant,
+    MonoSegmentedTab, MonoSegmentedTabs, PaneFooter, PaneHeader, PaneHeaderDensity, ScrollArea,
+    SelectableCard, StatusBadge, SurfaceCard, ToastTone,
 };
+use rv_core::{
+    TrackDetail, TrackIdsParams, TranscodeBitrateMode, TranscodeConflictPolicy,
+    TranscodePresetConfig, TranscodePresetId, TranscodeTargetFormat,
+};
+use rv_plugin_api::pane::observed_text;
 use rv_plugin_api::tasks::spawn_blocking;
 use rv_plugin_api::{HostEvent, PluginHost};
-use rv_ui_kit::components::badges::{AlertBanner, AlertTone, BadgeVariant, StatusBadge};
-use rv_ui_kit::components::{
-    MonoButton, MonoButtonSize, MonoButtonVariant, MonoInput, MonoInputSize, SelectableCard,
-    SurfaceCard, ToastTone,
-};
-use rv_ui_kit::format::format_compact_audio_spec;
 use rv_ui_kit::theme::{metrics, mono_font_family, tabular_font_features};
 
-use crate::dedup_positive_ids;
 use crate::state::TranscodeDispatchState;
+use crate::{SETTINGS_PAGE_PRESETS, TRANSCODE_PLUGIN, dedup_positive_ids};
 
 /// Task-dispatch window view for `"transcode.dispatch"`.
 pub struct TranscodeDispatchView {
     host: PluginHost,
     tab_id: SharedString,
     focus: FocusHandle,
-    dest_input: Entity<InputState>,
-    dest_placeholder: String,
+    scroll: ScrollHandle,
     dest_text: String,
-    presets: Vec<TranscodePreset>,
+    available_presets: Vec<TranscodePresetConfig>,
     tracks: Vec<TrackDetail>,
     loaded_ids: Option<Vec<i64>>,
     load_gen: u64,
     error_message: Option<String>,
-    _subs: [Subscription; 2],
+    _host_sub: Subscription,
 }
 
 impl fmt::Debug for TranscodeDispatchView {
@@ -59,28 +57,63 @@ impl fmt::Debug for TranscodeDispatchView {
     }
 }
 
+fn conflict_policy_index(policy: TranscodeConflictPolicy) -> usize {
+    match policy {
+        TranscodeConflictPolicy::AppendNumber => 0,
+        TranscodeConflictPolicy::SkipExisting => 1,
+        TranscodeConflictPolicy::Overwrite => 2,
+    }
+}
+
+fn conflict_policy_from_index(index: usize) -> TranscodeConflictPolicy {
+    match index {
+        1 => TranscodeConflictPolicy::SkipExisting,
+        2 => TranscodeConflictPolicy::Overwrite,
+        _ => TranscodeConflictPolicy::AppendNumber,
+    }
+}
+
+fn builtin_id_matches_config(builtin: TranscodePresetId, cfg: &TranscodePresetConfig) -> bool {
+    use rv_core::TranscodeTargetFormat as F;
+    matches!(
+        (builtin, cfg.format),
+        (TranscodePresetId::Flac, F::Flac)
+            | (TranscodePresetId::Wav, F::WavRf64)
+            | (TranscodePresetId::Aiff, F::Aiff)
+            | (TranscodePresetId::W64, F::Wave64)
+            | (TranscodePresetId::Dsf, F::Dsf)
+            | (TranscodePresetId::WavPack, F::WavPack)
+            | (TranscodePresetId::Alac, F::Alac)
+            | (TranscodePresetId::Aac256, F::Aac)
+            | (TranscodePresetId::Opus160, F::Opus)
+            | (TranscodePresetId::Mp3Cbr320, F::Mp3)
+    )
+}
+
 impl TranscodeDispatchView {
     pub fn new(
         tab_id: SharedString,
         host: PluginHost,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let services = host.services();
-        let presets = services.app(cx).transcode_presets_list();
-        let dest_text = services
+        let available_presets = Self::load_available_presets(&host, cx);
+        let dest_text = host
+            .services()
             .tab(&tab_id, cx)
             .as_ref()
             .map(|record| TranscodeDispatchState::from_record(record, &host, cx))
             .map(|tab| tab.dest_dir)
             .unwrap_or_default();
-        let placeholder = host.t("transcode.dispatch.destinationPlaceholder", cx);
-        let events = services.events(cx);
-        let dest_input = cx.new(|cx| fresh_input(placeholder.clone(), window, cx));
+        let events = host.services().events(cx);
         let host_sub = cx.subscribe(&events, |this: &mut Self, _, event, cx| match event {
             HostEvent::LibraryChanged { .. } => {
                 this.loaded_ids = None;
                 this.load_gen = this.load_gen.wrapping_add(1);
+                cx.notify();
+            }
+            HostEvent::PluginSettingsChanged { plugin } if *plugin == TRANSCODE_PLUGIN => {
+                this.available_presets = Self::load_available_presets(&this.host, cx);
                 cx.notify();
             }
             HostEvent::TabStateChanged { tab_id } if tab_id == &this.tab_id => {
@@ -93,24 +126,28 @@ impl TranscodeDispatchView {
             }
             _ => {}
         });
-        let input_sub = watch_input(&dest_input, &host, cx, |this, cx| {
-            let value = this.dest_input.read(cx).value().to_string();
-            this.set_dest(value, cx);
-        });
         Self {
             host,
             tab_id,
             focus: cx.focus_handle(),
-            dest_input,
-            dest_placeholder: placeholder,
+            scroll: ScrollHandle::new(),
             dest_text,
-            presets,
+            available_presets,
             tracks: Vec::new(),
             loaded_ids: None,
             load_gen: 0,
             error_message: None,
-            _subs: [host_sub, input_sub],
+            _host_sub: host_sub,
         }
+    }
+
+    fn load_available_presets(host: &PluginHost, cx: &App) -> Vec<TranscodePresetConfig> {
+        let app = host.services().app(cx);
+        app.transcode_presets()
+            .unwrap_or_else(|_| TranscodePresetConfig::builtin_defaults())
+            .into_iter()
+            .filter(|preset| app.is_transcode_preset_available(preset))
+            .collect()
     }
 
     fn tab(&self, cx: &mut App) -> TranscodeDispatchState {
@@ -128,7 +165,22 @@ impl TranscodeDispatchView {
         self.host.set_state(&tab, cx);
     }
 
-    /// Update the destination folder path stored on this dispatch window.
+    fn selected_preset<'a>(
+        &'a self,
+        tab: &TranscodeDispatchState,
+    ) -> Option<&'a TranscodePresetConfig> {
+        if let Some(cfg_id) = tab.preset_config_id.as_deref()
+            && let Some(found) = self.available_presets.iter().find(|p| p.id == cfg_id)
+        {
+            return Some(found);
+        }
+        self.available_presets
+            .iter()
+            .find(|p| builtin_id_matches_config(tab.preset_id, p))
+            .or_else(|| self.available_presets.first())
+    }
+
+    /// Update the destination folder override path stored on this dispatch window.
     pub fn set_dest(&mut self, value: String, cx: &mut Context<Self>) {
         if self.dest_text == value {
             return;
@@ -138,15 +190,36 @@ impl TranscodeDispatchView {
         cx.notify();
     }
 
-    /// Select the target encoding preset on this dispatch window.
+    /// Select a built-in preset identifier on this dispatch window.
     pub fn set_preset(&self, preset: TranscodePresetId, cx: &mut Context<Self>) {
-        self.write_tab(cx, |tab| tab.preset_id = preset);
+        let matching_cfg = self
+            .available_presets
+            .iter()
+            .find(|p| builtin_id_matches_config(preset, p))
+            .map(|p| p.id.clone());
+        self.write_tab(cx, |tab| {
+            tab.preset_id = preset;
+            tab.preset_config_id = matching_cfg;
+        });
     }
 
-    fn remove_target(&self, track_id: i64, cx: &mut Context<Self>) {
+    /// Select a user-configured [`TranscodePresetConfig`] by ID.
+    pub fn set_preset_config_id(&self, preset_id: String, cx: &mut Context<Self>) {
+        let conflict = self
+            .available_presets
+            .iter()
+            .find(|p| p.id == preset_id)
+            .map(|p| p.conflict_policy);
         self.write_tab(cx, |tab| {
-            tab.target_track_ids.retain(|id| *id != track_id);
+            tab.preset_config_id = Some(preset_id);
+            if let Some(policy) = conflict {
+                tab.conflict_policy = policy;
+            }
         });
+    }
+
+    pub fn set_conflict_policy(&self, policy: TranscodeConflictPolicy, cx: &mut Context<Self>) {
+        self.write_tab(cx, |tab| tab.conflict_policy = policy);
     }
 
     fn ensure_tracks(&mut self, ids: &[i64], cx: &mut Context<Self>) {
@@ -176,10 +249,8 @@ impl TranscodeDispatchView {
         );
     }
 
-    fn choose_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn choose_folder(&mut self, cx: &mut Context<Self>) {
         if !self.host.services().native_dialogs_enabled(cx) {
-            self.dest_input
-                .update(cx, |input, cx| input.focus(window, cx));
             return;
         }
         spawn_blocking(
@@ -188,7 +259,7 @@ impl TranscodeDispatchView {
             || rfd::FileDialog::new().pick_folder(),
             |this, path, cx| {
                 if let Some(path) = path {
-                    this.set_dest(path.to_string_lossy().to_string(), cx);
+                    this.set_dest(path.to_string_lossy().into_owned(), cx);
                 }
             },
         );
@@ -201,23 +272,24 @@ impl TranscodeDispatchView {
     }
 
     fn start(&mut self, cx: &mut Context<Self>) {
-        if self.presets.is_empty() {
-            return;
-        }
         let tab = self.tab(cx);
         let track_ids = dedup_positive_ids(&tab.target_track_ids);
         if track_ids.is_empty() {
             return;
         }
+        let Some(selected) = self.selected_preset(&tab).cloned() else {
+            return;
+        };
         let dest = rv_core::js_trim(&self.dest_text).to_owned();
         let dest_dir = (!dest.is_empty()).then(|| PathBuf::from(&dest));
         let count = track_ids.len();
-        let input = EnqueueTranscodeInput {
-            preset_id: tab.preset_id,
-            dest_dir,
-            worklist_id: tab.worklist_id.filter(|&id| id > 0),
+        let input = EnqueueTranscodeInput::from_preset(
+            selected,
             track_ids,
-        };
+            tab.worklist_id.filter(|&id| id > 0),
+            dest_dir,
+            Some(tab.conflict_policy),
+        );
         let services = self.host.services();
         match services.app(cx).transcode_enqueue(input) {
             Ok(_) => {
@@ -247,39 +319,52 @@ impl TranscodeDispatchView {
     }
 }
 
+fn format_preset_config_summary(
+    preset: &TranscodePresetConfig,
+    host: &PluginHost,
+    cx: &App,
+) -> String {
+    let fmt = preset.format.upper_token();
+    if preset.format.is_lossy() {
+        match preset.bitrate_mode {
+            TranscodeBitrateMode::Vbr => {
+                format!("{fmt} · VBR V{}", preset.vbr_quality)
+            }
+            TranscodeBitrateMode::Cbr => {
+                format!("{fmt} · {} kbps", preset.bitrate_kbps)
+            }
+        }
+    } else {
+        host.t_args("transcode.presetLossless", &[("codec", fmt)], cx)
+    }
+}
+
 impl Render for TranscodeDispatchView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tab = self.tab(cx);
         self.ensure_tracks(&tab.target_track_ids, cx);
-        if self.dest_input.read(cx).value().as_ref() != tab.dest_dir
-            && tab.dest_dir != self.dest_text
-        {
+        if tab.dest_dir != self.dest_text {
             self.dest_text = tab.dest_dir.clone();
         }
-        sync_input(&self.dest_input, &self.dest_text, window, cx);
-        sync_input_placeholder(
-            &self.dest_input,
-            &mut self.dest_placeholder,
-            self.host.t("transcode.dispatch.destinationPlaceholder", cx),
-            window,
-            cx,
-        );
 
         let tab_id = self.tab_id.clone();
         let services = self.host.services();
         let theme = services.theme(cx);
         let width = services.pane_size(&tab_id, window, cx).width.as_f32();
-        let preset_id = tab.preset_id;
-        let ids = tab.target_track_ids;
+        let ids = tab.target_track_ids.clone();
+        let selected_id = self.selected_preset(&tab).map(|p| p.id.clone());
         let cue = self.tracks.iter().any(|track| track.row.cue_path.is_some());
+        let has_pcm = !self.tracks.is_empty()
+            && self
+                .tracks
+                .iter()
+                .any(|track| !crate::track_is_dsd(&track.row));
 
-        let mut body = div().flex().flex_col().gap_2().pb(metrics::SPACE_16);
-        body = body.child(
-            div()
-                .text_size(metrics::FONT_SIZE_XS)
-                .text_color(theme.fg_2)
-                .child(self.host.t("transcode.dispatch.subtitle", cx)),
-        );
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap(metrics::SPACE_12)
+            .pb(metrics::SPACE_16);
 
         if let Some(error) = &self.error_message {
             body = body.child(
@@ -322,7 +407,7 @@ impl Render for TranscodeDispatchView {
                     .px(metrics::SPACE_10)
                     .py(metrics::SPACE_8)
                     .text_size(metrics::FONT_SIZE_SM)
-                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .font_weight(FontWeight::MEDIUM)
                     .font_features(tabular_font_features())
                     .child(observed_text(summary)),
             );
@@ -341,122 +426,38 @@ impl Render for TranscodeDispatchView {
             );
         }
 
-        for track in &self.tracks {
-            let spec = format_compact_audio_spec(
-                &track.row.container,
-                &track.row.codec,
-                track.row.bit_depth,
-                track.row.sample_rate,
-                track.row.bitrate,
-                track.row.cue_path.is_some(),
-            )
-            .unwrap_or_else(|| track.row.codec.clone());
-            let spec = if services.is_rtl(cx) {
-                format!("{} ← {spec}", preset_id.as_str())
-            } else {
-                format!("{spec} → {}", preset_id.as_str())
-            };
-            let title = track
-                .row
-                .title
-                .clone()
-                .unwrap_or_else(|| self.host.t("transcode.untitled", cx));
-            let id = track.row.id;
-            let pane = cx.entity();
-            let remove_label = self.host.t("transcode.removeTarget", cx);
-            body = body.child(
-                div()
-                    .id(SharedString::from(format!(
-                        "transcode-dispatch-target-{tab_id}-{id}"
-                    )))
-                    .test_support()
-                    .aria_label(SharedString::from(format!("{title} {spec}")))
-                    .flex_row_dir(cx)
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .px_2()
-                    .py(metrics::SPACE_6)
-                    .rounded(metrics::RADIUS_MD)
-                    .hover(|s| s.bg(theme.bg_hover))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .text_size(metrics::FONT_SIZE_SM)
-                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                    .text_color(theme.fg)
-                                    .child(title),
-                            )
-                            .child(
-                                div()
-                                    .text_size(metrics::FONT_SIZE_XS)
-                                    .text_color(theme.fg_2)
-                                    .font_family(mono_font_family(cx))
-                                    .font_features(tabular_font_features())
-                                    .child(observed_text(spec)),
-                            ),
-                    )
-                    .child(
-                        MonoButton::icon_only(
-                            SharedString::from(format!("transcode-dispatch-remove-{tab_id}-{id}")),
-                            IconName::X,
-                            remove_label.clone(),
-                        )
-                        .variant(MonoButtonVariant::Ghost)
-                        .size(MonoButtonSize::Xs)
-                        .build(&theme, cx)
-                        .accessibility_label(remove_label)
-                        .on_click(move |_, _, cx| {
-                            pane.update(cx, |this, cx| this.remove_target(id, cx));
-                        }),
-                    ),
-            );
-        }
-
-        body = body.child(
-            div()
-                .text_size(metrics::FONT_SIZE_XS)
-                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                .text_color(theme.fg_2)
-                .child(self.host.t("transcode.dispatch.presetLabel", cx)),
-        );
-        if self.presets.is_empty() {
-            body = body.child(self.host.t("transcode.noPresets", cx));
-        }
-
-        let cols = preset_grid_cols(width);
-        let mut presets = RadioGroup::new(SharedString::from(format!(
+        let cols: u16 = if width >= 480. { 2 } else { 1 };
+        let mut presets_group = RadioGroup::new(SharedString::from(format!(
             "transcode-dispatch-presets-{tab_id}"
         )))
         .aria_label(self.host.t("transcode.dispatch.presetLabel", cx))
         .grid()
         .grid_cols(cols)
-        .gap_2();
+        .gap(metrics::SPACE_8);
 
-        for (index, preset) in self.presets.iter().enumerate() {
-            let selected = preset.id == preset_id;
-            let specs = format_preset_specs(preset, &self.host, cx);
-            let kind = if preset.lossless {
+        for (index, preset) in self.available_presets.iter().enumerate() {
+            let selected = selected_id.as_deref() == Some(preset.id.as_str());
+            let dsf_blocked = preset.format == TranscodeTargetFormat::Dsf && has_pcm;
+            let specs = if dsf_blocked {
+                self.host.t("transcode.presets.dsfRequiresDsd", cx)
+            } else {
+                format_preset_config_summary(preset, &self.host, cx)
+            };
+            let kind = if !preset.format.is_lossy() {
                 self.host.t("transcode.presetKindLossless", cx)
-            } else if preset.variable_bitrate {
+            } else if preset.bitrate_mode == TranscodeBitrateMode::Vbr {
                 self.host.t("transcode.presetKindVbr", cx)
             } else {
                 self.host.t("transcode.presetKindCbr", cx)
             };
-            let id = preset.id;
+            let cfg_id = preset.id.clone();
+            let fmt_slug = preset.format.as_str();
             let pane = cx.entity();
-            presets = presets.child(
+            let aria_summary = format!("{} {specs}", preset.name);
+
+            presets_group = presets_group.child(
                 SelectableCard::new(
-                    SharedString::from(format!(
-                        "transcode-dispatch-preset-{tab_id}-{}",
-                        preset.id.as_str()
-                    )),
+                    SharedString::from(format!("transcode-dispatch-preset-{tab_id}-{fmt_slug}")),
                     theme,
                 )
                 .col_start(if services.is_rtl(cx) {
@@ -467,19 +468,18 @@ impl Render for TranscodeDispatchView {
                 .row_start((index / usize::from(cols)) as i16 + 1)
                 .text_start(cx)
                 .checked(selected)
-                .set_position(index + 1, self.presets.len())
-                .accessibility_label(SharedString::from(format!(
-                    "{} {specs}",
-                    preset.id.as_str()
-                )))
+                .disabled(dsf_blocked)
+                .set_position(index + 1, self.available_presets.len())
+                .accessibility_label(SharedString::from(aria_summary))
                 .flex_row_dir(cx)
                 .items_center()
                 .justify_between()
-                .gap_2()
+                .gap(metrics::SPACE_8)
                 .p(metrics::SPACE_10)
                 .cursor_pointer()
                 .on_change(move |_, _, cx| {
-                    pane.update(cx, |this, cx| this.set_preset(id, cx));
+                    let next_id = cfg_id.clone();
+                    pane.update(cx, |this, cx| this.set_preset_config_id(next_id, cx));
                 })
                 .child(
                     div()
@@ -490,212 +490,200 @@ impl Render for TranscodeDispatchView {
                         .overflow_hidden()
                         .child(
                             div()
-                                .text_size(metrics::FONT_SIZE_MD)
-                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_size(metrics::FONT_SIZE_SM)
+                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.fg)
-                                .child(preset.id.as_str().to_owned()),
+                                .truncate()
+                                .child(observed_text(preset.name.clone())),
                         )
                         .child(
                             div()
-                                .text_size(metrics::FONT_SIZE_XS)
+                                .text_size(metrics::FONT_SIZE_2XS)
                                 .text_color(theme.fg_2)
-                                .child(specs),
+                                .font_family(mono_font_family(cx))
+                                .truncate()
+                                .child(observed_text(specs)),
                         ),
                 )
-                .child(
-                    div()
-                        .flex_row_dir(cx)
-                        .items_center()
-                        .gap(metrics::SPACE_6)
-                        .flex_shrink_0()
-                        .child(StatusBadge::new(
-                            SharedString::from(format!(
-                                "transcode-dispatch-kind-{tab_id}-{}",
-                                preset.id.as_str()
-                            )),
-                            kind,
-                            if preset.lossless {
-                                BadgeVariant::Ok
-                            } else {
-                                BadgeVariant::Neutral
-                            },
-                            theme,
-                        ))
-                        .when(selected, |row| {
-                            row.child(
-                                Icon::new(IconName::Check)
-                                    .size(metrics::ICON_SIZE_SM)
-                                    .text_color(theme.fg),
-                            )
-                        }),
-                ),
+                .child(StatusBadge::new(
+                    SharedString::from(format!("transcode-dispatch-kind-{tab_id}-{}", preset.id)),
+                    kind,
+                    if !preset.format.is_lossy() {
+                        BadgeVariant::Ok
+                    } else {
+                        BadgeVariant::Neutral
+                    },
+                    theme,
+                )),
             );
         }
 
+        let dest_summary = if self.dest_text.trim().is_empty() {
+            self.host.t("transcode.dispatch.outputSameAsSource", cx)
+        } else {
+            self.host.t_args(
+                "transcode.dispatch.outputCustomDir",
+                &[("path", self.dest_text.as_str())],
+                cx,
+            )
+        };
         let choose_pane = cx.entity();
-        let clear_dir = cx.entity();
-        let dest_label = self.host.t("transcode.dispatch.destinationLabel", cx);
-        body = body
-            .child(presets)
-            .child(
-                div()
-                    .text_size(metrics::FONT_SIZE_XS)
-                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                    .text_color(theme.fg_2)
-                    .child(dest_label.clone()),
-            )
-            .child(
-                MonoInput::new(&self.dest_input, theme)
-                    .size(MonoInputSize::Md)
-                    .id(SharedString::from(format!(
-                        "transcode-dispatch-output-dir-{tab_id}"
-                    )))
-                    .aria_label(SharedString::from(dest_label)),
-            )
-            .child(
-                div()
-                    .text_size(metrics::FONT_SIZE_2XS)
-                    .text_color(theme.fg_3)
-                    .child(self.host.t("transcode.outputHint", cx)),
-            )
-            .child(
-                div()
-                    .flex_row_dir(cx)
-                    .gap_1()
-                    .child(
-                        MonoButton::new(
-                            SharedString::from(format!("transcode-dispatch-choose-{tab_id}")),
-                            self.host.t("transcode.dispatch.chooseFolder", cx),
-                        )
-                        .size(MonoButtonSize::Xs)
-                        .build(&theme, cx)
-                        .icon(Icon::new(IconName::FolderOpen))
-                        .on_click(move |_, window, cx| {
-                            choose_pane.update(cx, |this, cx| this.choose_folder(window, cx));
-                        }),
-                    )
-                    .when(!self.dest_text.is_empty(), |this| {
-                        this.child(
-                            MonoButton::new(
-                                SharedString::from(format!(
-                                    "transcode-dispatch-clear-folder-{tab_id}"
-                                )),
-                                self.host.t("transcode.dispatch.useDefaultFolder", cx),
-                            )
-                            .variant(MonoButtonVariant::Ghost)
-                            .size(MonoButtonSize::Xs)
-                            .build(&theme, cx)
-                            .on_click(move |_, _, cx| {
-                                clear_dir.update(cx, |this, cx| this.set_dest(String::new(), cx));
-                            }),
-                        )
-                    }),
-            );
-
-        let footer = div()
-            .flex_shrink_0()
+        let clear_pane = cx.entity();
+        let folder_controls = div()
             .flex_row_dir(cx)
+            .flex_wrap()
             .items_center()
-            .justify_end()
-            .gap_2()
-            .px(metrics::SPACE_12)
-            .py(metrics::SPACE_8)
-            .bg(theme.bg)
-            .border_t(px(1.))
-            .border_color(theme.border)
+            .gap(metrics::SPACE_8)
             .child(
                 MonoButton::new(
-                    SharedString::from(format!("transcode-dispatch-cancel-{tab_id}")),
-                    self.host.t("transcode.dispatch.cancel", cx),
+                    SharedString::from(format!("transcode-dispatch-choose-{tab_id}")),
+                    self.host.t("transcode.dispatch.chooseFolder", cx),
                 )
                 .variant(MonoButtonVariant::Secondary)
-                .size(MonoButtonSize::Sm)
+                .size(ControlSize::Compact)
+                .icon(IconName::FolderOpen)
                 .build(&theme, cx)
-                .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
+                .on_click(move |_, _, cx| {
+                    choose_pane.update(cx, |this, cx| this.choose_folder(cx));
+                }),
             )
-            .child(
-                MonoButton::new(
-                    SharedString::from(format!("transcode-dispatch-start-{tab_id}")),
-                    self.host.t("transcode.dispatch.start", cx),
+            .when(!self.dest_text.is_empty(), |row| {
+                row.child(
+                    MonoButton::new(
+                        SharedString::from(format!("transcode-dispatch-clear-folder-{tab_id}")),
+                        self.host.t("transcode.dispatch.useDefaultFolder", cx),
+                    )
+                    .variant(MonoButtonVariant::Ghost)
+                    .size(ControlSize::Compact)
+                    .build(&theme, cx)
+                    .on_click(move |_, _, cx| {
+                        clear_pane.update(cx, |this, cx| this.set_dest(String::new(), cx));
+                    }),
                 )
-                .variant(MonoButtonVariant::Primary)
-                .size(MonoButtonSize::Sm)
-                .build(&theme, cx)
-                .disabled(ids.is_empty() || self.presets.is_empty())
-                .on_click(cx.listener(|this, _, _, cx| this.start(cx))),
-            );
+            });
 
-        pane_shell(
-            SharedString::from(format!("transcode-dispatch-scroll-{tab_id}")),
+        let conflict_pane = cx.entity();
+        let conflict_tabs = MonoSegmentedTabs::new(
+            SharedString::from(format!("transcode-dispatch-conflict-{tab_id}")),
             theme,
-            div()
-                .flex_row_dir(cx)
-                .items_center()
-                .gap_1()
-                .child(Icon::new(IconName::RefreshCw).size(metrics::ICON_SIZE_SM))
-                .child(self.host.t("transcode.dispatch.title", cx)),
-            div(),
-            body,
-            cx,
         )
-        .id(SharedString::from(format!(
-            "transcode-dispatch-pane-{tab_id}"
-        )))
-        .test_support()
-        .track_focus(&self.focus)
-        .child(footer)
-    }
-}
+        .size(ControlSize::Compact)
+        .selected_index(conflict_policy_index(tab.conflict_policy))
+        .tabs(vec![
+            MonoSegmentedTab::new(self.host.t("transcode.presets.conflict.appendNumber", cx)),
+            MonoSegmentedTab::new(self.host.t("transcode.presets.conflict.skipExisting", cx)),
+            MonoSegmentedTab::new(self.host.t("transcode.presets.conflict.overwrite", cx)),
+        ])
+        .on_select(move |ix, _, cx| {
+            conflict_pane.update(cx, |this, cx| {
+                this.set_conflict_policy(conflict_policy_from_index(ix), cx);
+            });
+        });
 
-fn format_preset_specs(preset: &TranscodePreset, host: &PluginHost, cx: &App) -> String {
-    let codec = preset.codec.to_uppercase();
-    if preset.lossless {
-        host.t_args("transcode.presetLossless", &[("codec", &codec)], cx)
-    } else if preset.variable_bitrate && preset.bitrate_kbps.is_none() {
-        host.t_args("transcode.presetVbr", &[("codec", &codec)], cx)
-    } else if preset.variable_bitrate {
-        host.t_args(
-            "transcode.presetBitrateVbr",
-            &[
-                ("codec", &codec),
-                (
-                    "bitrate",
-                    &preset.bitrate_kbps.unwrap_or_default().to_string(),
+        body = body.child(presets_group).child(
+            SurfaceCard::subtle(theme)
+                .id(SharedString::from(format!(
+                    "transcode-dispatch-options-{tab_id}"
+                )))
+                .p(metrics::SPACE_12)
+                .flex()
+                .flex_col()
+                .gap(metrics::SPACE_12)
+                .child(
+                    FieldRow::new(
+                        format!("transcode-dispatch-dest-row-{tab_id}"),
+                        self.host.t("transcode.dispatch.destinationLabel", cx),
+                        theme,
+                    )
+                    .hint(Some(dest_summary.into()))
+                    .control(folder_controls),
+                )
+                .child(
+                    FieldRow::new(
+                        format!("transcode-dispatch-conflict-row-{tab_id}"),
+                        self.host.t("transcode.dispatch.conflictPolicy", cx),
+                        theme,
+                    )
+                    .control(conflict_tabs),
                 ),
-            ],
-            cx,
+        );
+
+        let selected_dsf_blocked = self
+            .selected_preset(&tab)
+            .is_some_and(|p| p.format == TranscodeTargetFormat::Dsf && has_pcm);
+        let host_manage = self.host.clone();
+        let footer = PaneFooter::new(
+            SharedString::from(format!("transcode-dispatch-footer-{tab_id}")),
+            theme,
         )
-    } else {
-        host.t_args(
-            "transcode.presetBitrate",
-            &[
-                ("codec", &codec),
-                (
-                    "bitrate",
-                    &preset.bitrate_kbps.unwrap_or_default().to_string(),
-                ),
-            ],
-            cx,
+        .leading(
+            MonoButton::new(
+                SharedString::from(format!("transcode-dispatch-manage-{tab_id}")),
+                self.host.t("transcode.menu.managePresets", cx),
+            )
+            .variant(MonoButtonVariant::Ghost)
+            .size(ControlSize::Compact)
+            .icon(IconName::SlidersHorizontal)
+            .build(&theme, cx)
+            .on_click(move |_, _, cx| {
+                host_manage.services().open_settings_page(
+                    TRANSCODE_PLUGIN,
+                    SETTINGS_PAGE_PRESETS,
+                    cx,
+                );
+            }),
         )
-    }
-}
+        .trailing(
+            MonoButton::new(
+                SharedString::from(format!("transcode-dispatch-cancel-{tab_id}")),
+                self.host.t("transcode.dispatch.cancel", cx),
+            )
+            .variant(MonoButtonVariant::Secondary)
+            .size(ControlSize::Default)
+            .build(&theme, cx)
+            .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
+        )
+        .trailing(
+            MonoButton::new(
+                SharedString::from(format!("transcode-dispatch-start-{tab_id}")),
+                self.host.t("transcode.dispatch.start", cx),
+            )
+            .variant(MonoButtonVariant::Primary)
+            .size(ControlSize::Default)
+            .build(&theme, cx)
+            .disabled(ids.is_empty() || self.available_presets.is_empty() || selected_dsf_blocked)
+            .on_click(cx.listener(|this, _, _, cx| this.start(cx))),
+        );
 
-fn preset_grid_cols(width: f32) -> u16 {
-    match width {
-        width if width >= 540. => 3,
-        width if width >= 320. => 2,
-        _ => 1,
-    }
-}
+        let header = PaneHeader::new(
+            SharedString::from(format!("transcode-dispatch-header-{tab_id}")),
+            theme,
+        )
+        .density(PaneHeaderDensity::Standard)
+        .icon(IconName::RefreshCw)
+        .title(self.host.t("transcode.dispatch.title", cx));
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn preset_grid_uses_compact_breakpoints() {
-        for (width, columns) in [(319., 1), (320., 2), (539., 2), (540., 3)] {
-            assert_eq!(preset_grid_cols(width), columns);
-        }
+        div()
+            .id(SharedString::from(format!(
+                "transcode-dispatch-pane-{tab_id}"
+            )))
+            .test_support()
+            .track_focus(&self.focus)
+            .size_full()
+            .min_h(px(0.))
+            .min_w(px(0.))
+            .bg(theme.bg)
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(
+                ScrollArea::new(
+                    SharedString::from(format!("transcode-dispatch-scroll-{tab_id}")),
+                    self.scroll.clone(),
+                )
+                .p(metrics::SPACE_12)
+                .child(body),
+            )
+            .child(footer)
     }
 }

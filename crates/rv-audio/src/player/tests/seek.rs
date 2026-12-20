@@ -15,7 +15,7 @@ fn native_seek_never_waits_for_the_callback() {
         let player = headless_player();
         let (mut engine, _device) = manual_engine(&player);
         let source = source_for(&wav, 1, 3.0);
-        assert!(engine.start_playback(&source, PlaybackStart::LoadAt(0.25), autoplay, false));
+        assert!(engine.start_playback(&source, PlaybackStart::LoadAt(0.25), autoplay));
         assert_eq!(player.state().current_time, 0.25);
         let (reply, result) = mpsc::channel();
         assert!(!handle_cmd(
@@ -31,7 +31,7 @@ fn native_seek_never_waits_for_the_callback() {
         engine.tick();
         assert_eq!(player.state().current_time, 1.0);
         drop(engine);
-        assert!(player.load_track(source, false));
+        assert!(player.load_track(source));
         assert!(player.seek_if_generation(1.0, player.playback_generation()));
     }
 }
@@ -44,7 +44,6 @@ fn native_seek_refreshes_a_moved_track_while_playing_or_paused() {
         let moved = dir.path().join("moved.wav");
         write_sine(&original, 2.0);
         let player = headless_player();
-        player.set_transcode_fallback(false);
         let (mut engine, _device) = manual_engine(&player);
         let source = source_for(&original, 1, 2.0);
         let mut resolved = source_for(&moved, 1, 2.0);
@@ -58,7 +57,7 @@ fn native_seek_refreshes_a_moved_track_while_playing_or_paused() {
                 Ok(resolved.clone())
             }
         })));
-        assert!(engine.start_playback(&source, PlaybackStart::LoadAt(0.0), autoplay, false));
+        assert!(engine.start_playback(&source, PlaybackStart::LoadAt(0.0), autoplay));
         let generation = player.playback_generation();
         let control = control_of(&engine);
         let status = player.state().status;
@@ -102,7 +101,6 @@ fn native_restart_refreshes_a_moved_track_on_resume_or_repeat_one() {
         let moved = dir.path().join("moved.wav");
         write_sine(&original, 1.0);
         let player = headless_player();
-        player.set_transcode_fallback(false);
         let (mut engine, mut device) = manual_engine(&player);
         let resolved = source_for(&moved, 1, 1.0);
         player.set_track_resolver(Some(Arc::new(move |item| {
@@ -113,7 +111,6 @@ fn native_restart_refreshes_a_moved_track_on_resume_or_repeat_one() {
             &source_for(&original, 1, 1.0),
             PlaybackStart::LoadAt(0.5),
             true,
-            false,
         ));
         let control = control_of(&engine);
         engine.pause();
@@ -160,12 +157,11 @@ fn native_seek_reports_missing_track_when_resolver_cannot_reopen_it() {
     ] {
         write_sine(&original, 1.0);
         let player = headless_player();
-        player.set_transcode_fallback(false);
         let (mut engine, _device) = manual_engine(&player);
         if let Some(resolved) = resolved {
             player.set_track_resolver(Some(Arc::new(move |_| Ok(resolved.clone()))));
         }
-        assert!(engine.start_playback(&source, PlaybackStart::LoadAt(0.0), false, false));
+        assert!(engine.start_playback(&source, PlaybackStart::LoadAt(0.0), false));
         std::fs::rename(&original, &moved).unwrap();
 
         assert!(!engine.seek(0.5));
@@ -191,20 +187,14 @@ fn voice_replacement_switches_without_overlap() {
     let (mut engine, mut device) = manual_engine(&player);
     let (channels, sample_rate) = stereo_48k();
     engine.backend.as_mut().unwrap().device_format = Some((channels, sample_rate));
-    let old = rodio::buffer::SamplesBuffer::new(channels, sample_rate, vec![0.25; 4096]);
-    engine.enqueue(Box::new(old), false, 0.0, true);
+    let old = super::super::bench::SliceBlockSource::new(channels, sample_rate, vec![0.25; 4096]);
+    engine.enqueue_f64(Box::new(old), 0.0, true);
     assert_eq!(device.pull(2), [0.25, 0.25]);
-    assert!(engine.start_playback(
-        &source_for(&wav, 2, 0.04),
-        PlaybackStart::LoadAt(0.0),
-        true,
-        false
-    ));
+    assert!(engine.start_playback(&source_for(&wav, 2, 0.04), PlaybackStart::LoadAt(0.0), true));
     assert_eq!(device.pull(16), [0.5; 16]);
     assert!(engine.start_playback(
         &source_for(&wav, 3, 0.04),
         PlaybackStart::LoadAt(0.0),
-        false,
         false
     ));
     assert_eq!(device.pull(16), [0.0; 16]);
@@ -221,18 +211,26 @@ fn voice_replacement_converts_every_track_to_the_device_format() {
     let (mut engine, mut device) = manual_engine(&player);
     let (channels, sample_rate) = stereo_48k();
     engine.backend.as_mut().unwrap().device_format = Some((channels, sample_rate));
-    let old =
-        rodio::buffer::SamplesBuffer::new(rodio::ChannelCount::MIN, sample_rate, vec![0.25; 4096]);
-    engine.enqueue(Box::new(old), false, 0.0, true);
+    let old = super::super::bench::SliceBlockSource::new(
+        std::num::NonZeroU16::new(1).unwrap(),
+        sample_rate,
+        vec![0.25; 4096],
+    );
+    engine.enqueue_f64(Box::new(old), 0.0, true);
     assert_eq!(device.pull(2), [0.25, 0.25], "mono plays on both channels");
-    assert!(engine.start_playback(
-        &source_for(&wav, 2, 0.09),
-        PlaybackStart::LoadAt(0.0),
-        true,
-        false
-    ));
-    for _ in 0..512 {
-        assert_eq!(device.pull(2), [0.5, -0.25]);
+    assert!(engine.start_playback(&source_for(&wav, 2, 0.09), PlaybackStart::LoadAt(0.0), true));
+    for idx in 0..512 {
+        let frame = device.pull(2);
+        assert!(
+            (frame[0] + 2.0 * frame[1]).abs() < 1.0e-5,
+            "stereo L=-2R violated at frame {idx}: {frame:?}"
+        );
+        if idx >= 256 {
+            assert!(
+                (frame[0] - 0.5).abs() < 1.0e-3 && (frame[1] + 0.25).abs() < 1.0e-3,
+                "Sinc resampler did not settle at frame {idx}: {frame:?}"
+            );
+        }
     }
     let position = control_of(&engine).position();
     assert!((position - 512.0 / 48_000.0).abs() < 3.0 / 44_100.0);
@@ -250,7 +248,7 @@ fn repeated_paused_native_seeks_preserve_stereo_frames_and_time() {
     for (target, frame) in [(0.0, [0.5, -0.25]), (1.0, [-0.5, 0.125])] {
         let player = headless_player();
         let (mut engine, mut device) = manual_engine(&player);
-        assert!(engine.start_playback(&source, PlaybackStart::LoadAt(0.0), false, false));
+        assert!(engine.start_playback(&source, PlaybackStart::LoadAt(0.0), false));
         let generation = player.playback_generation();
         let control = control_of(&engine);
         for _ in 0..2 {
@@ -286,23 +284,33 @@ fn playing_native_seek_restarts_the_resampler_at_a_stereo_boundary() {
     let player = headless_player();
     let (mut engine, mut device) = manual_engine(&player);
     engine.backend.as_mut().unwrap().device_format = Some(stereo_48k());
-    assert!(engine.start_playback(
-        &source_for(&wav, 1, 2.0),
-        PlaybackStart::LoadAt(0.0),
-        true,
-        false,
-    ));
+    assert!(engine.start_playback(&source_for(&wav, 1, 2.0), PlaybackStart::LoadAt(0.0), true,));
 
     let control = control_of(&engine);
-    assert_eq!(device.next(), Some(0.5));
+    let first_l = device.next().unwrap();
+    assert!(first_l > 0.4, "first_l={first_l}");
     assert!(engine.seek(1.0));
     assert_eq!(player.state().current_time, 1.0);
-    assert_eq!(device.next(), Some(-0.25), "the rendered frame completes");
+    let rest_r = device.next().unwrap();
+    assert!(
+        (first_l + 2.0 * rest_r).abs() < 1.0e-5,
+        "the rendered frame did not complete cleanly: [{first_l}, {rest_r}]"
+    );
     assert_eq!(control.position(), 1.0);
-    for _ in 0..16 {
-        assert_eq!(device.pull(2), [-0.5, 0.125]);
+    for idx in 0..512 {
+        let frame = device.pull(2);
+        assert!(
+            (frame[0] + 4.0 * frame[1]).abs() < 1.0e-5,
+            "post-seek stereo L=-4R violated at frame {idx}: {frame:?}"
+        );
+        if idx >= 256 {
+            assert!(
+                (frame[0] + 0.5).abs() < 1.0e-3 && (frame[1] - 0.125).abs() < 1.0e-3,
+                "post-seek Sinc resampler did not settle at frame {idx}: {frame:?}"
+            );
+        }
     }
-    assert_eq!(control.position(), 48_016.0 / 48_000.0);
+    assert_eq!(control.position(), (48_000 + 512) as f64 / 48_000.0);
 }
 
 #[test]
@@ -314,13 +322,14 @@ fn native_seek_prepares_the_new_ring_while_the_callback_keeps_playing() {
     let player = headless_player();
     let (mut engine, device) = manual_engine(&player);
     let device = Rc::new(RefCell::new(device));
-    let old = rodio::buffer::SamplesBuffer::new(
-        rodio::ChannelCount::new(2).unwrap(),
-        rodio::SampleRate::new(48_000).unwrap(),
+    let (channels, sample_rate) = stereo_48k();
+    let old = super::super::bench::SliceBlockSource::new(
+        channels,
+        sample_rate,
         [0.5, -0.25].repeat(4096),
     );
-    engine.enqueue(Box::new(old), false, 0.0, true);
-    engine.mark_loaded(&source, false, PlaybackStart::LoadAt(0.0), true);
+    let meta = engine.enqueue_f64(Box::new(old), 0.0, true);
+    engine.mark_loaded(&source, meta, PlaybackStart::LoadAt(0.0), true);
     let control = control_of(&engine);
     let callback = Rc::clone(&device);
     engine.before_native_seek = Some(Box::new(move || {
@@ -343,13 +352,15 @@ fn native_end_during_seek_reopens_the_track_in_the_same_transport_state() {
         let player = headless_player();
         let (mut engine, device) = manual_engine(&player);
         let device = Rc::new(RefCell::new(device));
-        let one_sample = rodio::buffer::SamplesBuffer::new(
-            rodio::ChannelCount::MIN,
-            rodio::SampleRate::new(48_000).unwrap(),
+        let (channels, sample_rate) = stereo_48k();
+        let one_sample = super::super::bench::SliceBlockSource::new(
+            std::num::NonZeroU16::new(1).unwrap(),
+            sample_rate,
             vec![0.25],
         );
-        engine.enqueue(Box::new(one_sample), false, 0.0, true);
-        engine.mark_loaded(&source, false, PlaybackStart::LoadAt(0.0), true);
+        let _ = channels;
+        let meta = engine.enqueue_f64(Box::new(one_sample), 0.0, true);
+        engine.mark_loaded(&source, meta, PlaybackStart::LoadAt(0.0), true);
         let old = control_of(&engine);
         assert_eq!(device.borrow_mut().next(), Some(0.25));
         if autoplay {
@@ -405,13 +416,14 @@ fn native_seek_position_cannot_cross_repeat_advance_or_load() {
         None,
     ] {
         let player = headless_player();
+        player.set_gapless_enabled(false);
         player.set_queue(vec![queue_item(1), queue_item(2)]);
         player.set_track_resolver(Some(Arc::new({
             let next = next.clone();
             move |_| Ok(next.clone())
         })));
         let (mut engine, mut device) = manual_engine(&player);
-        assert!(engine.start_playback(&first, PlaybackStart::LoadAt(0.0), true, false));
+        assert!(engine.start_playback(&first, PlaybackStart::LoadAt(0.0), true));
         assert!(engine.seek(0.075));
         device.pull(2500);
         assert!(control_of(&engine).ended());
@@ -421,7 +433,7 @@ fn native_seek_position_cannot_cross_repeat_advance_or_load() {
             engine.tick();
         } else {
             engine.stop();
-            assert!(engine.start_playback(&next, PlaybackStart::LoadAt(0.0), true, false));
+            assert!(engine.start_playback(&next, PlaybackStart::LoadAt(0.0), true));
         }
 
         let state = player.state();
@@ -462,7 +474,7 @@ fn native_seek_preserves_stereo_alignment_and_resets_eq_and_rms() {
         let player = headless_player();
         player.set_eq_bands(bands.clone()).unwrap();
         let (mut engine, mut device) = manual_engine(&player);
-        assert!(engine.start_playback(&source, PlaybackStart::LoadAt(0.0), true, false));
+        assert!(engine.start_playback(&source, PlaybackStart::LoadAt(0.0), true));
         device.pull(1025);
         assert!(player.measure_rms() > 0.1);
 
@@ -472,11 +484,11 @@ fn native_seek_preserves_stereo_alignment_and_resets_eq_and_rms() {
         assert!(device.next().unwrap() < 0.0, "finish the old stereo frame");
         let expected =
             build_native_source(&source, 1.25, &bands, Arc::new(AtomicU64::new(0)), false).unwrap();
-        let expected = expected.take(1024).collect::<Vec<_>>();
+        let expected: Vec<f32> = expected.map(|s| s as f32).take(1024).collect();
         let actual = device.pull(1024);
         assert_eq!(actual, expected);
         assert!(actual[0] < 0.0 && actual[1] > 0.0);
-        assert_eq!(player.measure_rms(), crate::dsp::compute_pcm_rms(&expected));
+        assert!((player.measure_rms() - rv_dsp::compute_pcm_rms(&expected)).abs() < 1.0e-6);
     }
 }
 
@@ -489,12 +501,7 @@ fn watch_position_updates_are_throttled_while_state_stays_fresh() {
     let (mut engine, mut device) = manual_engine(&player);
     let mut watch = player.subscribe();
 
-    assert!(engine.start_playback(
-        &source_for(&wav, 1, 2.0),
-        PlaybackStart::LoadAt(0.0),
-        true,
-        false
-    ));
+    assert!(engine.start_playback(&source_for(&wav, 1, 2.0), PlaybackStart::LoadAt(0.0), true));
     watch.borrow_and_update();
 
     let mut watch_events = 0_usize;
@@ -538,12 +545,13 @@ fn pause_and_resume_mid_block_and_near_eof_preserves_every_frame() {
     let expected: Vec<f32> =
         build_native_source(&source, 0.0, &[], Arc::new(AtomicU64::new(0)), false)
             .unwrap()
+            .map(|s| s as f32)
             .collect();
     assert_eq!(expected.len(), frames * 2);
 
     let player = headless_player();
     let (mut engine, mut device) = manual_engine(&player);
-    assert!(engine.start_playback(&source, PlaybackStart::LoadAt(0.0), true, false));
+    assert!(engine.start_playback(&source, PlaybackStart::LoadAt(0.0), true));
     let control = control_of(&engine);
 
     // 1. Five frames, leaving the rest of the DSP block unread.
@@ -582,12 +590,22 @@ fn live_eq_update_transitions_smoothly_during_ffmpeg_playback() {
     let wav = dir.path().join("live_ffmpeg_eq.wav");
     write_sine(&wav, 2.0);
     let player = headless_player();
+    player.set_decoder_preferences(rv_core::DecoderPreferences {
+        uncompressed_pcm: rv_core::DecoderEnginePreference::FfmpegSidecar,
+        ..Default::default()
+    });
     let (mut engine, mut device) = manual_engine(&player);
     let mut source = source_for(&wav, 1, 2.0);
-    // CUE bounds force the FFmpeg PCM streaming path even on WAV.
     source.cue_start_ms = Some(0);
-    assert!(engine.start_playback(&source, PlaybackStart::LoadAt(0.0), true, true));
-    assert!(player.state().is_transcoded);
+    assert!(engine.start_playback(&source, PlaybackStart::LoadAt(0.0), true));
+    assert_eq!(
+        player
+            .state()
+            .signal_path
+            .as_ref()
+            .map(|sp| sp.decoder_backend),
+        Some(rv_core::DecoderBackendId::FfmpegSidecar)
+    );
     assert_live_eq_boost(&player, &mut device);
 }
 
@@ -598,12 +616,7 @@ fn live_eq_update_transitions_smoothly_during_native_playback() {
     write_sine(&wav, 2.0);
     let player = headless_player();
     let (mut engine, mut device) = manual_engine(&player);
-    assert!(engine.start_playback(
-        &source_for(&wav, 1, 2.0),
-        PlaybackStart::LoadAt(0.0),
-        true,
-        false
-    ));
+    assert!(engine.start_playback(&source_for(&wav, 1, 2.0), PlaybackStart::LoadAt(0.0), true));
     assert_live_eq_boost(&player, &mut device);
     assert!(player.telemetry().frames_processed >= 2048);
 }
@@ -611,7 +624,7 @@ fn live_eq_update_transitions_smoothly_during_native_playback() {
 /// +12 dB at 440 Hz mid-stream: no discontinuity at the switch, then a louder steady state.
 fn assert_live_eq_boost(player: &AudioPlayer, device: &mut TestDevice) {
     let before = device.pull(1024);
-    let flat_rms = crate::dsp::compute_pcm_rms(&before);
+    let flat_rms = rv_dsp::compute_pcm_rms(&before);
     let last_sample = *before.last().unwrap();
 
     player
@@ -624,7 +637,7 @@ fn assert_live_eq_boost(player: &AudioPlayer, device: &mut TestDevice) {
 
     let transition = device.pull(1024);
     let steady_boosted = device.pull(2048);
-    let boosted_rms = crate::dsp::compute_pcm_rms(&steady_boosted);
+    let boosted_rms = rv_dsp::compute_pcm_rms(&steady_boosted);
     assert!(
         (transition[0] - last_sample).abs() < 0.15,
         "discontinuous jump at the EQ update: {} -> {}",
@@ -652,7 +665,6 @@ fn load_and_play_at_starts_at_requested_offset() {
         &mut engine,
         Cmd::Load {
             source: Box::new(source),
-            allow_fallback: false,
             autoplay: true,
             start_seconds: 1.0,
             reply,
@@ -676,7 +688,7 @@ fn seek_and_play_if_generation_resumes_paused_track_atomically_and_rejects_stale
     let source = source_for(&wav, 1, 2.0);
     let player = headless_player();
     let (mut engine, mut device) = manual_engine(&player);
-    assert!(engine.start_playback(&source, PlaybackStart::LoadAt(0.0), false, false));
+    assert!(engine.start_playback(&source, PlaybackStart::LoadAt(0.0), false));
     assert_eq!(player.state().status, PlayerStatus::Paused);
     let generation = player.playback_generation();
 
@@ -717,25 +729,34 @@ fn seek_and_play_if_generation_resumes_paused_track_atomically_and_rejects_stale
 
 #[test]
 fn cue_boundary_seek_discards_errors_from_the_stopped_worker() {
+    struct ErrorOnDropSource(Arc<Mutex<Option<String>>>);
+    impl super::super::sources::BlockSource for ErrorOnDropSource {
+        fn channels(&self) -> std::num::NonZeroU16 {
+            std::num::NonZeroU16::new(2).unwrap()
+        }
+        fn sample_rate(&self) -> std::num::NonZeroU32 {
+            std::num::NonZeroU32::new(48_000).unwrap()
+        }
+        fn read_block(&mut self, dst: &mut [f64]) -> usize {
+            dst.fill(0.0);
+            dst.len()
+        }
+    }
+    impl Drop for ErrorOnDropSource {
+        fn drop(&mut self) {
+            *lock_mutex(&self.0) = Some("late decoder error".into());
+        }
+    }
+
     let player = headless_player();
-    let mut engine = OutputEngine::new(Arc::clone(&player.shared), true);
+    let (mut engine, _device) = manual_engine(&player);
     let mut cue = source_for(Path::new("cue.wav"), 1, 1.0);
     cue.cue_start_ms = Some(100);
     cue.cue_end_ms = Some(400);
-    engine.mark_loaded(&cue, true, PlaybackStart::LoadAt(0.0), true);
-    *lock_mutex(&engine.stream_error) = Some("pending decoder error".into());
     let errors = Arc::clone(&engine.stream_error);
-    let cancel = crate::decoder::DecodeCancelToken::new();
-    let worker_cancel = cancel.clone();
-    engine.active_stream = Some(super::super::stream::DecodeWorker {
-        cancel,
-        thread: Some(thread::spawn(move || {
-            while !worker_cancel.is_cancelled() {
-                thread::yield_now();
-            }
-            *lock_mutex(&errors) = Some("late decoder error".into());
-        })),
-    });
+    let meta = engine.enqueue_f64(Box::new(ErrorOnDropSource(errors)), 0.0, false);
+    engine.mark_loaded(&cue, meta, PlaybackStart::LoadAt(0.0), false);
+    *lock_mutex(&engine.stream_error) = Some("pending decoder error".into());
     assert!(engine.seek(0.3));
     engine.tick();
     let snapshot = player.state();
@@ -762,7 +783,7 @@ fn stop_and_fail_close_tap_stream_and_clear_history() {
     let mut snap = AudioTapSnapshot::default();
 
     for fail in [false, true] {
-        assert!(engine.start_playback(&source, PlaybackStart::LoadAt(0.0), true, false));
+        assert!(engine.start_playback(&source, PlaybackStart::LoadAt(0.0), true));
         device.render(&mut [0.0; 128]);
         tap.read_snapshot(TapPoint::PreFader, 64, &mut snap);
         assert_eq!(snap.stream_state, TapStreamState::Active);
@@ -770,7 +791,7 @@ fn stop_and_fail_close_tap_stream_and_clear_history() {
         let before = (snap.voice_id, snap.generation, snap.seq);
         device.render(&mut [0.0; 128]); // Leave a block unread.
         if fail {
-            assert!(!engine.start_playback(&missing, PlaybackStart::LoadAt(0.0), true, false));
+            assert!(!engine.start_playback(&missing, PlaybackStart::LoadAt(0.0), true));
             assert_eq!(player.state().status, PlayerStatus::Error);
         } else {
             engine.stop();
@@ -803,12 +824,7 @@ fn pause_with_zero_grace_immediately_sets_tap_silent() {
     let tap = player.audio_tap();
     let _lease = tap.subscribe();
     let (mut engine, mut device) = manual_engine(&player);
-    assert!(engine.start_playback(
-        &source_for(&wav, 1, 2.0),
-        PlaybackStart::LoadAt(0.0),
-        true,
-        false
-    ));
+    assert!(engine.start_playback(&source_for(&wav, 1, 2.0), PlaybackStart::LoadAt(0.0), true));
     device.render(&mut [0.0; 128]);
     assert_eq!(tap.stream_state(), TapStreamState::Active);
     engine.pause();
@@ -834,7 +850,7 @@ fn seek_preserves_voice_id_on_native_and_reopen_paths_while_new_track_bumps_voic
         tap.read_snapshot(TapPoint::PreFader, 64, &mut snap);
         snap
     };
-    assert!(engine.start_playback(&first, PlaybackStart::LoadAt(0.0), true, false));
+    assert!(engine.start_playback(&first, PlaybackStart::LoadAt(0.0), true));
     device.render(&mut [0.0; 128]);
     let initial = read();
     let control = control_of(&engine);
@@ -853,7 +869,7 @@ fn seek_preserves_voice_id_on_native_and_reopen_paths_while_new_track_bumps_voic
         (&second, PlaybackStart::LoadAt(0.0), false),
     ] {
         device.render(&mut [0.0; 128]); // Leave old audio unread.
-        assert!(engine.start_playback(source, start, true, false));
+        assert!(engine.start_playback(source, start, true));
         let silent = read();
         assert_eq!(silent.stream_state, TapStreamState::Silent);
         assert!(silent.samples.is_empty());
@@ -878,11 +894,14 @@ fn cue_reopen_preserves_voice_and_seeking_to_end_clears_the_tap() {
     cue.cue_start_ms = Some(100);
     cue.cue_end_ms = Some(400);
     let player = headless_player();
+    player.set_decoder_preferences(rv_core::DecoderPreferences {
+        uncompressed_pcm: rv_core::DecoderEnginePreference::FfmpegSidecar,
+        ..Default::default()
+    });
     let tap = player.audio_tap();
     let _lease = tap.subscribe();
     let (mut engine, mut device) = manual_engine(&player);
-    assert!(engine.start_playback(&cue, PlaybackStart::LoadAt(0.0), true, true));
-    lock_mutex(&player.shared.model).fallback = true;
+    assert!(engine.start_playback(&cue, PlaybackStart::LoadAt(0.0), true));
     device.render(&mut [0.0; 128]);
     let mut snap = AudioTapSnapshot::default();
     tap.read_snapshot(TapPoint::PreFader, 64, &mut snap);

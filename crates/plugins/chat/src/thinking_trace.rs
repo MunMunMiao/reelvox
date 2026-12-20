@@ -3,14 +3,10 @@
 use rv_ui_kit::theme::metrics;
 
 use gpui_kit::base::{LogicalStyledExt, TestSupportExt, TestTextExt};
-use gpui_kit::component::shimmer::ShimmerText;
 use gpui_kit::prelude::*;
-use gpui_kit::{
-    Animation, AnimationExt as _, AnyElement, App, Entity, IntoElement, SharedString,
-    StyleRefinement, div,
-};
+use gpui_kit::{AnyElement, App, Entity, IntoElement, SharedString, StyleRefinement, div};
 
-use rv_ui_kit::components::{Disclosure, DisclosureChevron, SurfaceCard};
+use rv_components::{Disclosure, DisclosureChevron, ShimmerText, StatusDot, SurfaceCard};
 
 use super::ChatView;
 use super::message_parts::{ActivityItem, ActivityKind, ToolCallState, ToolStatus, trace_summary};
@@ -89,34 +85,21 @@ pub(crate) fn render_activity(
         .text_ellipsis()
         .flex_row_dir(cx)
         .items_center()
-        .gap_1()
+        .gap(metrics::SPACE_4)
         .when(show_active, |this| {
             this.child(
-                div()
-                    .id(SharedString::from(format!(
-                        "thinking-trace-active-{trace_key}"
-                    )))
-                    .test_support()
-                    .size(metrics::ICON_SIZE_3XS)
-                    .rounded_full()
-                    .bg(theme.fg_2)
-                    .with_animation(
-                        SharedString::from(format!("trace-pulse-{trace_key}")),
-                        Animation::new(rv_ui_kit::motion::dur_pulse()).repeat(),
-                        |this, delta| {
-                            let wave = 1.0 - (delta * 2.0 - 1.0).abs();
-                            this.opacity(0.35 + wave * 0.65)
-                        },
-                    ),
+                StatusDot::new(
+                    SharedString::from(format!("thinking-trace-active-{trace_key}")),
+                    theme.fg_2,
+                )
+                .pulse(true),
             )
         })
         .when(has_failed, |this| {
-            this.child(
-                div()
-                    .size(metrics::ICON_SIZE_3XS)
-                    .rounded_full()
-                    .bg(theme.err),
-            )
+            this.child(StatusDot::new(
+                SharedString::from(format!("thinking-trace-err-{trace_key}")),
+                theme.err,
+            ))
         })
         .child(if show_active {
             div()
@@ -126,10 +109,11 @@ pub(crate) fn render_activity(
                 .test_support()
                 .aria_label(summary.clone())
                 .child(
-                    ShimmerText::new(summary.clone())
-                        .duration(rv_ui_kit::motion::dur_shimmer())
-                        .text_size(metrics::FONT_SIZE_SM)
-                        .text_color(summary_color),
+                    ShimmerText::new(
+                        SharedString::from(format!("trace-shimmer-{trace_key}")),
+                        summary.clone(),
+                    )
+                    .text_size(metrics::FONT_SIZE_SM),
                 )
                 .into_any_element()
         } else {
@@ -166,7 +150,7 @@ pub(crate) fn render_activity(
                 .p(metrics::SPACE_14)
                 .flex()
                 .flex_col()
-                .gap_2();
+                .gap(metrics::SPACE_8);
             for (index, item) in visible.into_iter().enumerate() {
                 body = body.child(
                     div()
@@ -198,7 +182,7 @@ fn render_activity_item(
             div()
                 .flex()
                 .flex_col()
-                .gap_1()
+                .gap(metrics::SPACE_4)
                 .child(
                     div()
                         .text_size(metrics::FONT_SIZE_SM)
@@ -217,7 +201,7 @@ fn render_activity_item(
         ActivityKind::Snapshot { id, kind, content } => div()
             .flex()
             .flex_col()
-            .gap_1()
+            .gap(metrics::SPACE_4)
             .child(
                 div()
                     .text_size(metrics::FONT_SIZE_SM)

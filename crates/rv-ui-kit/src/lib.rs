@@ -1,7 +1,12 @@
 #![forbid(unsafe_code)]
-//! Shared GPUI components and theme for Reelvox.
+//! Headless CDK primitives, archival design tokens, theme, elevation, motion, and icons for Reelvox.
+
+macro_rules! impl_debug_non_exhaustive {
+    ($($tt:tt)*) => { rv_core::impl_debug_non_exhaustive!($($tt)*); };
+}
 
 /// Generates standard fluent `pub fn foo(mut self, ...) -> Self` builder setters inside an `impl`.
+#[macro_export]
 macro_rules! builder_setters {
     () => {};
     ($(#[$meta:meta])* $name:ident : $ty:ty ; $($rest:tt)*) => {
@@ -10,7 +15,7 @@ macro_rules! builder_setters {
             self.$name = value;
             self
         }
-        builder_setters!($($rest)*);
+        $crate::builder_setters!($($rest)*);
     };
     ($(#[$meta:meta])* into $name:ident : $ty:ty ; $($rest:tt)*) => {
         $(#[$meta])*
@@ -18,7 +23,7 @@ macro_rules! builder_setters {
             self.$name = value.into();
             self
         }
-        builder_setters!($($rest)*);
+        $crate::builder_setters!($($rest)*);
     };
     ($(#[$meta:meta])* opt $name:ident : $ty:ty ; $($rest:tt)*) => {
         $(#[$meta])*
@@ -26,7 +31,7 @@ macro_rules! builder_setters {
             self.$name = Some(value);
             self
         }
-        builder_setters!($($rest)*);
+        $crate::builder_setters!($($rest)*);
     };
     ($(#[$meta:meta])* opt_into $name:ident : $ty:ty ; $($rest:tt)*) => {
         $(#[$meta])*
@@ -34,7 +39,7 @@ macro_rules! builder_setters {
             self.$name = Some(value.into());
             self
         }
-        builder_setters!($($rest)*);
+        $crate::builder_setters!($($rest)*);
     };
     ($(#[$meta:meta])* opt_el $name:ident ; $($rest:tt)*) => {
         $(#[$meta])*
@@ -42,7 +47,7 @@ macro_rules! builder_setters {
             self.$name = Some(value.into_any_element());
             self
         }
-        builder_setters!($($rest)*);
+        $crate::builder_setters!($($rest)*);
     };
     ($(#[$meta:meta])* opt_rc $name:ident : ($($arg:ty),*) $(-> $ret:ty)? ; $($rest:tt)*) => {
         $(#[$meta])*
@@ -50,7 +55,7 @@ macro_rules! builder_setters {
             self.$name = Some(std::rc::Rc::new(handler));
             self
         }
-        builder_setters!($($rest)*);
+        $crate::builder_setters!($($rest)*);
     };
     ($(#[$meta:meta])* opt_as $method:ident -> $field:ident : $ty:ty ; $($rest:tt)*) => {
         $(#[$meta])*
@@ -58,7 +63,7 @@ macro_rules! builder_setters {
             self.$field = Some(value);
             self
         }
-        builder_setters!($($rest)*);
+        $crate::builder_setters!($($rest)*);
     };
     ($(#[$meta:meta])* opt_into_as $method:ident -> $field:ident : $ty:ty ; $($rest:tt)*) => {
         $(#[$meta])*
@@ -66,7 +71,7 @@ macro_rules! builder_setters {
             self.$field = Some(value.into());
             self
         }
-        builder_setters!($($rest)*);
+        $crate::builder_setters!($($rest)*);
     };
     ($(#[$meta:meta])* opt_ref_clone $method:ident -> $field:ident : $ty:ty ; $($rest:tt)*) => {
         $(#[$meta])*
@@ -74,7 +79,7 @@ macro_rules! builder_setters {
             self.$field = Some(value.clone());
             self
         }
-        builder_setters!($($rest)*);
+        $crate::builder_setters!($($rest)*);
     };
     ($(#[$meta:meta])* push_into $method:ident -> $field:ident : $ty:ty ; $($rest:tt)*) => {
         $(#[$meta])*
@@ -82,7 +87,7 @@ macro_rules! builder_setters {
             self.$field.push(value.into());
             self
         }
-        builder_setters!($($rest)*);
+        $crate::builder_setters!($($rest)*);
     };
     ($(#[$meta:meta])* into_vec $name:ident : $ty:ty ; $($rest:tt)*) => {
         $(#[$meta])*
@@ -90,7 +95,7 @@ macro_rules! builder_setters {
             self.$name.extend(values.into_iter().map(Into::into));
             self
         }
-        builder_setters!($($rest)*);
+        $crate::builder_setters!($($rest)*);
     };
     ($(#[$meta:meta])* flag $name:ident ; $($rest:tt)*) => {
         $(#[$meta])*
@@ -98,11 +103,12 @@ macro_rules! builder_setters {
             self.$name = true;
             self
         }
-        builder_setters!($($rest)*);
+        $crate::builder_setters!($($rest)*);
     };
 }
 
 /// Forwards fluent builder methods onto `self.$field`.
+#[macro_export]
 macro_rules! delegate_inner {
     ($field:ident;) => {};
     ($field:ident; $(#[$meta:meta])* into $name:ident ( $arg:ident : $ty:ty ) ; $($rest:tt)*) => {
@@ -111,7 +117,7 @@ macro_rules! delegate_inner {
             self.$field = self.$field.$name($arg.into());
             self
         }
-        delegate_inner!($field; $($rest)*);
+        $crate::delegate_inner!($field; $($rest)*);
     };
     ($field:ident; $(#[$meta:meta])* $name:ident ( $($arg:ident : $ty:ty),* ) ; $($rest:tt)*) => {
         $(#[$meta])*
@@ -119,15 +125,12 @@ macro_rules! delegate_inner {
             self.$field = self.$field.$name($($arg),*);
             self
         }
-        delegate_inner!($field; $($rest)*);
+        $crate::delegate_inner!($field; $($rest)*);
     };
 }
 
-macro_rules! impl_debug_non_exhaustive {
-    ($($tt:tt)*) => { rv_core::impl_debug_non_exhaustive!($($tt)*); };
-}
-
 /// Implements `gpui_kit::Styled` delegating to `self.style`.
+#[macro_export]
 macro_rules! impl_styled {
     ($ty:ident) => {
         impl gpui_kit::Styled for $ty {
@@ -139,6 +142,7 @@ macro_rules! impl_styled {
 }
 
 /// Implements `gpui_kit::ParentElement` delegating to `self.children`.
+#[macro_export]
 macro_rules! impl_parent_element {
     ($ty:ident) => {
         impl gpui_kit::ParentElement for $ty {
@@ -150,11 +154,16 @@ macro_rules! impl_parent_element {
 }
 
 pub mod assets;
-pub mod components;
+pub mod cdk;
 pub mod elevation;
 pub mod format;
+pub mod icon;
 pub mod image_zoom;
+pub mod interaction;
 pub mod motion;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 pub mod theme;
+
+pub use icon::{Icon, IconName, IconNameExt, IconNamed, IconSize};
+pub use theme::{MonoTheme, ScrollbarVisibilityMode, ShellTheme, apply_theme_to_gpui, init};

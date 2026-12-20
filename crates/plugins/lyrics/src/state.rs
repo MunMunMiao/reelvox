@@ -1,11 +1,11 @@
-//! Per-tab lyrics state, the editor draft, and the plugin's dirty-tab store.
+//! Per-tab lyrics state, the write-first + tap-sync editor draft, and the plugin's dirty-tab store.
 //!
 //! [`LiveLyricsTabState`] and [`TrackLyricsTabState`] travel with their tabs in
 //! `TabRecord.state` and hold only the subject (`track_id`, `mode` on track tabs) plus
 //! display configuration; switching a font size or an alignment never remounts the view.
-//! [`LyricsDraft`] is the runtime editing buffer: one document at a time, `Synced` or
-//! `Unsynced`, never two parallel drafts. Dirty flags live in a [`TabStore`] so
-//! `PluginEntry::has_unsaved_changes` can answer while the pane is unmounted.
+//! [`LyricsDraft`] is the runtime editing buffer supporting seamless switching between
+//! **`1 · 写词`** (`EditorStep::Write`) and **`2 · 打轴`** (`EditorStep::Sync`). Dirty flags
+//! live in a [`TabStore`] so `PluginEntry::has_unsaved_changes` can answer while unmounted.
 
 // The test-support module re-exports the public state vocabulary; state structs and
 // `LyricsDraft` stay crate-internal. Outside those builds every `pub` item here is
@@ -19,9 +19,10 @@
 )]
 
 use gpui_kit::{App, Rems, SharedString};
+use rv_core::{LrcTimestampPrecision, LyricsSettings};
 use rv_media::lyrics::{
-    LoadedLyrics, LrcDocument, LyricsKind, LyricsPluginSettings, bake_offset_ms, format_lrc,
-    format_plain_text, parse_lyrics, sort_lines_by_time, strip_timestamps,
+    LoadedLyrics, LrcDocument, LyricsKind, bake_offset_ms, format_lrc_with_precision,
+    format_plain_text, has_valid_timestamps, parse_lyrics, sort_lines_by_time,
 };
 use rv_plugin_api::PluginHost;
 use rv_plugin_api::tab_store::{existing_tab_store, tab_store};
@@ -34,8 +35,10 @@ pub const LYRICS_PLUGIN: &str = "lyrics";
 pub(crate) const MIN_OFFSET_MS: i32 = -5000;
 /// Upper bound of the per-tab preview offset.
 pub(crate) const MAX_OFFSET_MS: i32 = 5000;
-/// Step of the preview-offset buttons.
-pub(crate) const OFFSET_STEP_MS: i32 = 100;
+/// Step of the tap-sync timestamp nudge (`±0.10s`).
+pub(crate) const TAP_NUDGE_MS: i64 = 100;
+/// Step of the `•••` overflow menu global timing offset (`±0.5s`).
+pub(crate) const OFFSET_MENU_STEP_MS: i32 = 500;
 
 /// Whether the tab reads lyrics or edits one track.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -46,7 +49,17 @@ pub enum LyricsMode {
     Edit,
 }
 
-/// The synced editor's second-level view.
+/// Active step in the continuous Write-First + Tap-Sync editor (`1 · 写词` vs `2 · 打轴`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EditorStep {
+    #[default]
+    Write,
+    Sync,
+}
+
+/// Legacy subtab enum retained for `test_support` callers.
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SyncedEditorSubTab {
@@ -68,7 +81,10 @@ pub enum LyricsFontSize {
 
 impl LyricsFontSize {
     /// Every choice in display order.
+    #[cfg(any(test, feature = "test-support"))]
     pub const ALL: [Self; 4] = [Self::Sm, Self::Md, Self::Lg, Self::Xl];
+    /// Three-step choices exposed in the `•••` overflow menu (`小 / 标准 / 大`).
+    pub const MENU_CHOICES: [Self; 3] = [Self::Sm, Self::Md, Self::Lg];
 
     /// Primary lyric line size, as a rem token.
     pub fn primary_px(self) -> Rems {
@@ -110,7 +126,7 @@ pub enum LyricsAlign {
     Left,
 }
 
-/// Everything the tab's `⚙` popover edits; persisted per tab.
+/// Per-tab display settings persisted in `TabRecord.state`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct LyricsConfig {
@@ -221,7 +237,29 @@ pub(crate) fn parse_track_run_id(run_id: &str) -> Option<i64> {
         .filter(|&id| id > 0)
 }
 
-/// The editor's one in-memory document.
+/// Collapses excessive blank lines while preserving single stanza breaks and LRC prefixes.
+pub(crate) fn clean_excess_blank_lines(raw: &str) -> String {
+    let mut out_lines: Vec<&str> = Vec::new();
+    let mut prev_blank = true;
+    for raw_line in raw.lines() {
+        let line = raw_line.trim_end_matches([' ', '\t', '\r']);
+        if line.trim().is_empty() {
+            if !prev_blank {
+                out_lines.push("");
+                prev_blank = true;
+            }
+        } else {
+            out_lines.push(line);
+            prev_blank = false;
+        }
+    }
+    while out_lines.last().is_some_and(|last| last.is_empty()) {
+        out_lines.pop();
+    }
+    out_lines.join("\n")
+}
+
+/// The editor's single continuous in-memory document shared by `1 · 写词` and `2 · 打轴`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LyricsDraft {
     pub kind: LyricsKind,
@@ -230,12 +268,16 @@ pub(crate) struct LyricsDraft {
     pub text: String,
     pub doc: LrcDocument,
     pub selected_line: usize,
+    pub precision: LrcTimestampPrecision,
 }
 
 impl LyricsDraft {
-    /// Starts from the loaded document, or an empty synced draft when the track has none.
-    pub(crate) fn from_loaded(loaded: Option<&LoadedLyrics>) -> Self {
-        let (kind, text) = loaded.map_or((LyricsKind::Synced, String::new()), |lyrics| {
+    /// Starts from the loaded document, or an empty write-first draft when the track has none.
+    pub(crate) fn from_loaded(
+        loaded: Option<&LoadedLyrics>,
+        precision: LrcTimestampPrecision,
+    ) -> Self {
+        let (kind, text) = loaded.map_or((LyricsKind::Unsynced, String::new()), |lyrics| {
             (lyrics.kind, lyrics.text.clone())
         });
         Self {
@@ -245,7 +287,27 @@ impl LyricsDraft {
             original_text: text.clone(),
             text,
             selected_line: 0,
+            precision,
         }
+    }
+
+    /// Initial step when entering edit mode: `2 · 打轴` for existing synced LRC, `1 · 写词` otherwise.
+    pub(crate) fn default_step(&self) -> EditorStep {
+        if self.kind == LyricsKind::Synced && !self.doc.lines.is_empty() {
+            EditorStep::Sync
+        } else {
+            EditorStep::Write
+        }
+    }
+
+    /// Updates timestamp formatting precision when `AppSettings.lyrics` reloads.
+    pub(crate) fn set_precision(&mut self, precision: LrcTimestampPrecision) {
+        self.precision = precision;
+    }
+
+    /// Whether any line in the document currently carries a timestamp.
+    pub(crate) fn has_any_timestamps(&self) -> bool {
+        self.doc.lines.iter().any(|line| line.time_ms.is_some())
     }
 
     /// Whether the draft differs from what was loaded in either mode or text.
@@ -253,45 +315,112 @@ impl LyricsDraft {
         self.kind != self.original_kind || self.text != self.original_text
     }
 
-    /// Replaces the raw source text and re-parses the document.
+    /// Replaces the raw source text (from `1 · 写词`), re-parses the document, and infers kind.
     pub(crate) fn set_raw_text(&mut self, next: String) {
+        self.kind = if next.trim().is_empty() {
+            self.original_kind
+        } else if has_valid_timestamps(&next) {
+            LyricsKind::Synced
+        } else {
+            LyricsKind::Unsynced
+        };
         self.text = next;
         self.doc = parse_lyrics(&self.text);
         self.clamp_selected();
     }
 
-    /// Rewrites [`Self::text`] from the current document in the active mode.
+    /// Collapses redundant blank lines in `1 · 写词` while preserving existing timestamps.
+    pub(crate) fn clean_blank_lines(&mut self) -> bool {
+        let cleaned = clean_excess_blank_lines(&self.text);
+        if cleaned == self.text {
+            return false;
+        }
+        self.set_raw_text(cleaned);
+        true
+    }
+
+    /// Rewrites [`Self::text`] from the current document in the active mode and precision.
     pub(crate) fn sync_text_from_doc(&mut self) {
         self.text = match self.kind {
-            LyricsKind::Synced => format_lrc(&self.doc),
+            LyricsKind::Synced => format_lrc_with_precision(&self.doc, self.precision),
             LyricsKind::Unsynced => format_plain_text(&self.doc),
         };
     }
 
-    /// Switches the single mode, dropping or keeping timestamps as required.
+    /// Switches the document kind explicitly, dropping or keeping timestamps as required.
+    #[cfg(test)]
     pub(crate) fn switch_kind(&mut self, next: LyricsKind) {
         if self.kind == next {
             return;
         }
         if next == LyricsKind::Unsynced {
-            strip_timestamps(&mut self.doc);
+            rv_media::lyrics::strip_timestamps(&mut self.doc);
         }
-        // Unsynced -> Synced keeps the plain lines in place with `time_ms = None` so the
-        // tap bench can stamp them; the user may also paste timed LRC into the raw view.
         self.kind = next;
         self.sync_text_from_doc();
         self.clamp_selected();
     }
 
-    /// Stamps the selected line with `time_ms.max(0)` and advances to the next line.
+    /// Stamps the selected line with `time_ms.max(0)`, switches to `Synced`, and advances to next line.
     pub(crate) fn tap_current_line(&mut self, time_ms: i64) -> bool {
         let Some(line) = self.doc.lines.get_mut(self.selected_line) else {
             return false;
         };
         line.time_ms = Some(time_ms.max(0));
+        self.kind = LyricsKind::Synced;
         if self.selected_line + 1 < self.doc.lines.len() {
             self.selected_line += 1;
         }
+        self.sync_text_from_doc();
+        true
+    }
+
+    /// `Backspace` in `2 · 打轴`: clears the current stamp and steps back to the previous line
+    /// (if the current line is untimed right after a `Space` advance, steps back and clears the
+    /// just-stamped previous line).
+    pub(crate) fn backspace_stamp_and_step_back(&mut self) -> bool {
+        if self.doc.lines.is_empty() {
+            return false;
+        }
+        self.clamp_selected();
+        let current_had_time = self.doc.lines[self.selected_line].time_ms.take().is_some();
+        let stepped = if current_had_time {
+            self.selected_line = self.selected_line.saturating_sub(1);
+            true
+        } else if self.selected_line > 0 {
+            self.selected_line -= 1;
+            self.doc.lines[self.selected_line].time_ms = None;
+            true
+        } else {
+            false
+        };
+        if current_had_time || stepped {
+            self.kind = if self.has_any_timestamps() {
+                LyricsKind::Synced
+            } else {
+                LyricsKind::Unsynced
+            };
+            self.sync_text_from_doc();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Updates a single line's lyric text in-place without losing any line's timestamp.
+    pub(crate) fn update_line_text(&mut self, index: usize, next_text: String) -> bool {
+        let Some(line) = self.doc.lines.get_mut(index) else {
+            return false;
+        };
+        if line.text == next_text {
+            return false;
+        }
+        line.text = next_text;
+        self.kind = if self.has_any_timestamps() {
+            LyricsKind::Synced
+        } else {
+            LyricsKind::Unsynced
+        };
         self.sync_text_from_doc();
         true
     }
@@ -305,17 +434,24 @@ impl LyricsDraft {
             return false;
         };
         line.time_ms = Some(time_ms.saturating_add(delta_ms).max(0));
+        self.kind = LyricsKind::Synced;
         self.sync_text_from_doc();
         true
     }
 
-    /// Removes the selected line's timestamp.
+    /// Removes the selected line's timestamp without moving selection.
+    #[cfg(test)]
     pub(crate) fn clear_selected_time(&mut self) -> bool {
         let Some(line) = self.doc.lines.get_mut(self.selected_line) else {
             return false;
         };
         let changed = line.time_ms.take().is_some();
         if changed {
+            self.kind = if self.has_any_timestamps() {
+                LyricsKind::Synced
+            } else {
+                LyricsKind::Unsynced
+            };
             self.sync_text_from_doc();
         }
         changed
@@ -357,7 +493,7 @@ impl LyricsDraft {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SettingsWriteOutcome {
     /// Next queued write to flush immediately, if the user edited again mid-flight.
-    pub next_write: Option<(u64, LyricsPluginSettings)>,
+    pub next_write: Option<(u64, LyricsSettings)>,
     /// Whether this view's effective settings changed (for example due to server normalization).
     pub changed: bool,
     /// Whether `HostEvent::PluginSettingsChanged` should be broadcast to sibling views.
@@ -368,30 +504,26 @@ pub(crate) struct SettingsWriteOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SettingsWriteErrorOutcome {
     /// Newer queued write to attempt before surfacing an error or rolling back.
-    pub next_write: Option<(u64, LyricsPluginSettings)>,
+    pub next_write: Option<(u64, LyricsSettings)>,
     /// Whether the failure belonged to the latest requested value and rolled back to `confirmed`.
     pub rolled_back: bool,
     /// Whether rolling back changed the visible `current()` value.
     pub changed: bool,
 }
 
-/// Coordinates async SQLite reads and single-flight coalesced writes for [`LyricsPluginSettings`].
-///
-/// Tracks the optimistic value shown in the UI (`current`), the last value confirmed persisted
-/// (`confirmed`), a monotonic generation counter that discards stale reads, and at most one
-/// queued follow-up write (`pending_write`) so rapid `A -> B` toggles never race or flicker.
+/// Coordinates async SQLite reads and single-flight coalesced writes for [`LyricsSettings`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LyricsSettingsSync {
-    current: LyricsPluginSettings,
-    confirmed: LyricsPluginSettings,
+    current: LyricsSettings,
+    confirmed: LyricsSettings,
     generation: u64,
     write_active: bool,
-    pending_write: Option<LyricsPluginSettings>,
+    pending_write: Option<LyricsSettings>,
 }
 
 impl LyricsSettingsSync {
     /// The optimistic settings currently displayed and applied by the view.
-    pub(crate) const fn current(&self) -> LyricsPluginSettings {
+    pub(crate) const fn current(&self) -> LyricsSettings {
         self.current
     }
 
@@ -406,7 +538,7 @@ impl LyricsSettingsSync {
 
     /// Applies an async load result if its generation is still current and no write started.
     /// Returns `true` when `current()` changed.
-    pub(crate) fn finish_read(&mut self, generation: u64, loaded: LyricsPluginSettings) -> bool {
+    pub(crate) fn finish_read(&mut self, generation: u64, loaded: LyricsSettings) -> bool {
         if generation != self.generation || self.write_active {
             return false;
         }
@@ -418,10 +550,7 @@ impl LyricsSettingsSync {
 
     /// Records an optimistic local change and returns `(generation, settings)` if a new write
     /// should be dispatched now, or `None` if coalesced behind an active write (or unchanged).
-    pub(crate) fn enqueue_write(
-        &mut self,
-        next: LyricsPluginSettings,
-    ) -> Option<(u64, LyricsPluginSettings)> {
+    pub(crate) fn enqueue_write(&mut self, next: LyricsSettings) -> Option<(u64, LyricsSettings)> {
         if next == self.current {
             return None;
         }
@@ -440,7 +569,7 @@ impl LyricsSettingsSync {
     pub(crate) fn finish_write_ok(
         &mut self,
         generation: u64,
-        persisted: LyricsPluginSettings,
+        persisted: LyricsSettings,
     ) -> SettingsWriteOutcome {
         self.confirmed = persisted;
         if let Some(next) = self.pending_write.take()
@@ -496,8 +625,7 @@ impl LyricsSettingsSync {
     }
 }
 
-/// Marker so this plugin owns its own `TabStore` global (never colliding with another
-/// plugin that happens to store a `bool` per tab).
+/// Marker so this plugin owns its own `TabStore` global.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct LyricsDirty(bool);
 
@@ -538,6 +666,7 @@ pub(crate) fn clear_tab_dirty(tab_id: &str, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rv_core::{LrcFileEncoding, LyricsReadSource, LyricsSaveTarget};
     use rv_media::lyrics::LyricsSourceKind;
 
     fn loaded(kind: LyricsKind, text: &str) -> LoadedLyrics {
@@ -608,7 +737,6 @@ mod tests {
         assert!(json.contains("\"fontSize\":\"lg\""));
         assert!(json.contains("\"align\":\"left\""));
         assert!(json.contains("\"offsetMs\":-300"));
-        assert!(!json.contains("follow"));
         let parsed: TrackLyricsTabState =
             serde_json::from_str(&json).expect("deserialize track state");
         assert_eq!(parsed, track);
@@ -641,168 +769,126 @@ mod tests {
         assert_eq!(LyricsFontSize::Lg.secondary_px(), metrics::FONT_SIZE_MD);
         assert_eq!(LyricsFontSize::Xl.secondary_px(), metrics::FONT_SIZE_LG);
         assert_eq!(LyricsFontSize::ALL.len(), 4);
+        assert_eq!(LyricsFontSize::MENU_CHOICES.len(), 3);
         assert_eq!(LyricsFontSize::Md.label_key(), "lyrics.config.fontMd");
     }
 
     #[test]
-    fn switch_kind_strips_and_restores_lines() {
-        let lyrics = loaded(LyricsKind::Synced, "[00:01.00]A\n[00:02.00]B");
-        let mut draft = LyricsDraft::from_loaded(Some(&lyrics));
-        assert_eq!(draft.doc.lines.len(), 2);
-        assert!(draft.doc.lines.iter().all(|line| line.time_ms.is_some()));
+    fn write_first_draft_supports_scratch_writing_cleaning_tap_backspace_and_inline_edit() {
+        let mut draft = LyricsDraft::from_loaded(None, LrcTimestampPrecision::TwoDigits);
+        assert_eq!(draft.default_step(), EditorStep::Write);
+        assert_eq!(draft.kind, LyricsKind::Unsynced);
         assert!(!draft.is_dirty());
+
+        draft.set_raw_text("\n\nFirst typo  \n\n\n\nSecond line\n\n".into());
+        assert_eq!(draft.kind, LyricsKind::Unsynced);
+        assert!(draft.is_dirty());
+        assert!(draft.clean_blank_lines());
+        assert_eq!(draft.text, "First typo\n\nSecond line");
+
+        // Enter tap-sync and stamp line 0: advances to line 1 and switches to Synced.
+        assert!(draft.tap_current_line(1_250));
+        assert_eq!(draft.kind, LyricsKind::Synced);
+        assert_eq!(draft.doc.lines[0].time_ms, Some(1_250));
+        assert_eq!(draft.selected_line, 1);
+
+        // Backspace right after Space steps back to line 0 and clears its stamp.
+        assert!(draft.backspace_stamp_and_step_back());
+        assert_eq!(draft.selected_line, 0);
+        assert_eq!(draft.doc.lines[0].time_ms, None);
+        assert_eq!(draft.kind, LyricsKind::Unsynced);
+
+        // Stamp lines 0, 1 (blank stanza separator), and 2, then fix line 0 typo inline.
+        assert!(draft.tap_current_line(1_500));
+        assert!(draft.tap_current_line(2_500));
+        assert!(draft.tap_current_line(4_250));
+        assert!(draft.update_line_text(0, "First fixed".into()));
+        assert_eq!(draft.doc.lines[0].time_ms, Some(1_500));
+        assert_eq!(draft.doc.lines[2].time_ms, Some(4_250));
+        assert!(draft.text.contains("[00:01.50]First fixed"));
+        assert!(draft.text.contains("[00:04.25]Second line"));
+    }
+
+    #[test]
+    fn switch_kind_and_three_digit_precision_format_lrc() {
+        let lyrics = loaded(LyricsKind::Synced, "[00:01.00]A\n[00:02.00]B");
+        let mut draft = LyricsDraft::from_loaded(Some(&lyrics), LrcTimestampPrecision::ThreeDigits);
+        assert_eq!(draft.default_step(), EditorStep::Sync);
+        assert!(draft.nudge_selected_ms(105));
+        assert!(draft.text.contains("[00:01.105]A"));
 
         draft.switch_kind(LyricsKind::Unsynced);
         assert_eq!(draft.kind, LyricsKind::Unsynced);
         assert_eq!(draft.text, "A\nB");
-        assert!(draft.doc.lines.iter().all(|line| line.time_ms.is_none()));
-        assert!(draft.is_dirty(), "a mode change is a change");
-
-        draft.switch_kind(LyricsKind::Synced);
-        assert_eq!(draft.kind, LyricsKind::Synced);
-        assert_eq!(draft.doc.lines.len(), 2);
-        assert!(draft.doc.lines.iter().all(|line| line.time_ms.is_none()));
     }
 
     #[test]
-    fn tap_nudge_clear_and_bake_update_the_document() {
-        let lyrics = loaded(LyricsKind::Synced, "[00:01.00]A\n[00:02.00]B");
-        let mut draft = LyricsDraft::from_loaded(Some(&lyrics));
+    fn tap_nudge_clear_bake_and_sort_update_the_document() {
+        let lyrics = loaded(LyricsKind::Synced, "[00:05.00]B\n[00:01.00]A");
+        let mut draft = LyricsDraft::from_loaded(Some(&lyrics), LrcTimestampPrecision::TwoDigits);
 
         assert!(draft.tap_current_line(1_500));
         assert_eq!(draft.doc.lines[0].time_ms, Some(1_500));
         assert_eq!(draft.selected_line, 1);
-        assert!(draft.text.contains("[00:01.50]A"));
 
-        assert!(draft.tap_current_line(2_500));
-        assert_eq!(draft.doc.lines[1].time_ms, Some(2_500));
-        assert_eq!(draft.selected_line, 1, "stays on the last line");
-
-        assert!(draft.nudge_selected_ms(-500));
-        assert_eq!(draft.doc.lines[1].time_ms, Some(2_000));
+        assert!(draft.nudge_selected_ms(-100));
+        assert_eq!(draft.doc.lines[1].time_ms, Some(4_900));
         assert!(draft.nudge_selected_ms(-9_000));
         assert_eq!(draft.doc.lines[1].time_ms, Some(0));
 
         assert!(draft.clear_selected_time());
         assert_eq!(draft.doc.lines[1].time_ms, None);
-        assert!(!draft.clear_selected_time(), "already untimed");
-
-        let lyrics = loaded(LyricsKind::Synced, "[offset:+500]\n[00:01.00]A");
-        let mut draft = LyricsDraft::from_loaded(Some(&lyrics));
-        assert!(draft.bake_offset(0));
-        assert_eq!(draft.doc.offset_ms, 0);
-        assert_eq!(draft.doc.lines[0].time_ms, Some(500));
-        assert!(draft.text.contains("[00:00.50]A"));
-        assert!(!draft.bake_offset(0), "nothing left to bake");
-    }
-
-    #[test]
-    fn sort_and_reset_restore_a_clean_draft() {
-        let lyrics = loaded(LyricsKind::Synced, "[00:05.00]B\n[00:01.00]A");
-        let mut draft = LyricsDraft::from_loaded(Some(&lyrics));
-        assert_eq!(draft.text, lyrics.text, "loaded text is the baseline");
-
-        draft.nudge_selected_ms(100);
-        assert!(draft.is_dirty());
-        draft.sort_by_time();
-        assert_eq!(draft.doc.lines[0].text, "A");
+        assert!(!draft.clear_selected_time());
 
         draft.reset_to_original();
         assert!(!draft.is_dirty());
-        assert_eq!(draft.kind, LyricsKind::Synced);
-        assert_eq!(draft.text, lyrics.text);
+        draft.sort_by_time();
+        assert_eq!(draft.doc.lines[0].text, "A");
 
-        let mut empty = LyricsDraft::from_loaded(None);
-        assert_eq!(empty.kind, LyricsKind::Synced);
-        assert!(empty.text.is_empty());
-        empty.set_raw_text("plain line".into());
-        assert_eq!(empty.doc.lines.len(), 1);
-        assert_eq!(empty.doc.lines[0].time_ms, None);
-        assert!(empty.is_dirty());
+        let offset_lyrics = loaded(LyricsKind::Synced, "[offset:+500]\n[00:01.00]A");
+        let mut offset_draft =
+            LyricsDraft::from_loaded(Some(&offset_lyrics), LrcTimestampPrecision::TwoDigits);
+        assert!(offset_draft.bake_offset(0));
+        assert_eq!(offset_draft.doc.offset_ms, 0);
+        assert_eq!(offset_draft.doc.lines[0].time_ms, Some(500));
     }
 
     #[test]
-    fn settings_sync_discards_stale_read_after_local_write() {
-        use rv_media::lyrics::{LyricsReadSource, LyricsSaveTarget};
-
+    fn settings_sync_discards_stale_read_and_coalesces_writes() {
         let mut sync = LyricsSettingsSync::default();
         let read_gen = sync.begin_read().expect("initial read starts");
 
-        let next = LyricsPluginSettings {
-            read_source: LyricsReadSource::SidecarOnly,
+        let a = LyricsSettings {
+            read_source: LyricsReadSource::ExternalLrcOnly,
             save_target: LyricsSaveTarget::EmbeddedOnly,
+            lrc_encoding: LrcFileEncoding::Utf8WithBom,
+            timestamp_precision: LrcTimestampPrecision::ThreeDigits,
         };
-        let (write_gen, payload) = sync.enqueue_write(next).expect("write dispatches");
-        assert_eq!(payload, next);
-        assert_eq!(sync.current(), next);
-        assert_eq!(
-            sync.begin_read(),
-            None,
-            "reads are suppressed while a write is active"
-        );
-
-        let stale = LyricsPluginSettings {
-            read_source: LyricsReadSource::SidecarFirst,
-            save_target: LyricsSaveTarget::SidecarOnly,
+        let b = LyricsSettings {
+            read_source: LyricsReadSource::LrcFirstThenEmbedded,
+            save_target: LyricsSaveTarget::EmbeddedAndLrc,
+            lrc_encoding: LrcFileEncoding::Utf8NoBom,
+            timestamp_precision: LrcTimestampPrecision::TwoDigits,
         };
-        assert!(
-            !sync.finish_read(read_gen, stale),
-            "stale read must not overwrite pending local edit"
-        );
-        assert_eq!(sync.current(), next);
-
-        let outcome = sync.finish_write_ok(write_gen, next);
-        assert_eq!(outcome.next_write, None);
-        assert!(outcome.broadcast);
-        assert_eq!(sync.current(), next);
-    }
-
-    #[test]
-    fn settings_sync_coalesces_rapid_writes_and_rolls_back_only_latest_error() {
-        use rv_media::lyrics::{LyricsReadSource, LyricsSaveTarget};
-
-        let mut sync = LyricsSettingsSync::default();
-        let a = LyricsPluginSettings {
-            read_source: LyricsReadSource::SidecarFirst,
-            save_target: LyricsSaveTarget::EmbeddedOnly,
-        };
-        let b = LyricsPluginSettings {
-            read_source: LyricsReadSource::SidecarOnly,
-            save_target: LyricsSaveTarget::EmbeddedAndSidecar,
-        };
-        let c = LyricsPluginSettings {
-            read_source: LyricsReadSource::EmbeddedOnly,
-            save_target: LyricsSaveTarget::SidecarOnly,
-        };
-
-        let (gen_a, payload_a) = sync.enqueue_write(a).expect("first write runs");
+        let (gen_a, payload_a) = sync.enqueue_write(a).expect("write dispatches");
         assert_eq!(payload_a, a);
-        assert_eq!(sync.enqueue_write(b), None, "B queues behind active A");
-        assert_eq!(sync.enqueue_write(c), None, "C replaces queued B");
-        assert_eq!(sync.current(), c);
+        assert_eq!(sync.begin_read(), None);
+        assert!(!sync.finish_read(read_gen, b));
+        assert_eq!(sync.current(), a);
 
-        // Even if A fails, newer C is flushed next without rolling back to default.
+        assert_eq!(sync.enqueue_write(b), None, "B queues behind active A");
         let err_a = sync.finish_write_err(gen_a);
         assert!(!err_a.rolled_back);
-        assert!(!err_a.changed);
-        let (gen_c, payload_c) = err_a.next_write.expect("C flushes after A fails");
-        assert_eq!(payload_c, c);
-        assert_eq!(sync.current(), c);
+        let (gen_b, payload_b) = err_a.next_write.expect("B flushes after A fails");
+        assert_eq!(payload_b, b);
+        let ok_b = sync.finish_write_ok(gen_b, b);
+        assert!(ok_b.broadcast);
+        assert_eq!(sync.current(), b);
 
-        // If C succeeds, confirmed becomes C.
-        let ok_c = sync.finish_write_ok(gen_c, c);
-        assert_eq!(ok_c.next_write, None);
-        assert!(ok_c.broadcast);
-        assert_eq!(sync.current(), c);
-
-        // A later write D that fails with nothing queued rolls back to confirmed C.
-        let (gen_d, payload_d) = sync.enqueue_write(a).expect("D runs");
-        assert_eq!(payload_d, a);
-        assert_eq!(sync.current(), a);
-        let err_d = sync.finish_write_err(gen_d);
-        assert_eq!(err_d.next_write, None);
-        assert!(err_d.rolled_back);
-        assert!(err_d.changed);
-        assert_eq!(sync.current(), c, "rolled back to last confirmed value C");
+        let (gen_c, _) = sync.enqueue_write(a).expect("C runs");
+        let err_c = sync.finish_write_err(gen_c);
+        assert!(err_c.rolled_back);
+        assert!(err_c.changed);
+        assert_eq!(sync.current(), b);
     }
 }

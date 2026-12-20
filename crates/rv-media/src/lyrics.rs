@@ -10,7 +10,11 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use rv_core::{FieldAction, RpcErrorCode, RpcErrorPayload};
+use rv_core::{
+    FieldAction, LrcFileEncoding, LrcTimestampPrecision, LyricsReadSource as CoreLyricsReadSource,
+    LyricsSaveTarget as CoreLyricsSaveTarget, LyricsSettings, RpcErrorCode, RpcErrorPayload,
+    SacdAreaKind, VirtualSubtrackLocator,
+};
 use rv_db::{LibraryDatabase, LibraryRepository};
 use rv_taglib::{TaglibCallOptions, TaglibExecutor};
 use serde::{Deserialize, Serialize};
@@ -133,6 +137,48 @@ pub enum LyricsSaveTarget {
     EmbeddedAndSidecar,
 }
 
+impl From<CoreLyricsReadSource> for LyricsReadSource {
+    fn from(value: CoreLyricsReadSource) -> Self {
+        match value {
+            CoreLyricsReadSource::EmbeddedFirstThenLrc => Self::EmbeddedFirst,
+            CoreLyricsReadSource::LrcFirstThenEmbedded => Self::SidecarFirst,
+            CoreLyricsReadSource::EmbeddedOnly => Self::EmbeddedOnly,
+            CoreLyricsReadSource::ExternalLrcOnly => Self::SidecarOnly,
+        }
+    }
+}
+
+impl From<LyricsReadSource> for CoreLyricsReadSource {
+    fn from(value: LyricsReadSource) -> Self {
+        match value {
+            LyricsReadSource::EmbeddedFirst => Self::EmbeddedFirstThenLrc,
+            LyricsReadSource::SidecarFirst => Self::LrcFirstThenEmbedded,
+            LyricsReadSource::EmbeddedOnly => Self::EmbeddedOnly,
+            LyricsReadSource::SidecarOnly => Self::ExternalLrcOnly,
+        }
+    }
+}
+
+impl From<CoreLyricsSaveTarget> for LyricsSaveTarget {
+    fn from(value: CoreLyricsSaveTarget) -> Self {
+        match value {
+            CoreLyricsSaveTarget::EmbeddedAndLrc => Self::EmbeddedAndSidecar,
+            CoreLyricsSaveTarget::EmbeddedOnly => Self::EmbeddedOnly,
+            CoreLyricsSaveTarget::ExternalLrcOnly => Self::SidecarOnly,
+        }
+    }
+}
+
+impl From<LyricsSaveTarget> for CoreLyricsSaveTarget {
+    fn from(value: LyricsSaveTarget) -> Self {
+        match value {
+            LyricsSaveTarget::EmbeddedAndSidecar => Self::EmbeddedAndLrc,
+            LyricsSaveTarget::EmbeddedOnly => Self::EmbeddedOnly,
+            LyricsSaveTarget::SidecarOnly => Self::ExternalLrcOnly,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct LyricsPluginSettings {
@@ -181,6 +227,10 @@ pub struct TrackLyricsSnapshot {
     pub container: String,
     pub codec: String,
     pub is_cue: bool,
+    /// `true` when embedded tags cannot be written (e.g. `.iso` SACD, `.dff` DSDIFF, CUE,
+    /// `shorten`, `.w64`, or OS read-only source).
+    #[serde(default)]
+    pub is_read_only_embedded: bool,
     pub sidecar_path: Option<PathBuf>,
     pub embedded: Option<LoadedLyrics>,
     pub sidecar: Option<LoadedLyrics>,
@@ -206,6 +256,11 @@ impl TrackLyricsSnapshot {
             LyricsReadSource::SidecarOnly => self.sidecar.as_ref(),
         }
     }
+
+    /// Resolves the active lyrics document using [`rv_core::LyricsSettings::read_source`].
+    pub fn resolve_with_settings(&self, settings: &LyricsSettings) -> Option<&LoadedLyrics> {
+        self.resolve(LyricsReadSource::from(settings.read_source))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -214,6 +269,7 @@ pub enum LyricsSaveBlockReason {
     MissingTimestamps,
     SidecarRequiresSynced,
     CueRequiresSynced,
+    ReadOnlyEmbeddedSource,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -594,6 +650,146 @@ fn push_lrc_timestamp(out: &mut String, time_ms: i64) {
     }
 }
 
+/// Serializes an [`LrcDocument`] using explicit 2-digit (`[mm:ss.xx]`) or 3-digit (`[mm:ss.xxx]`)
+/// timestamp precision from [`LrcTimestampPrecision`].
+pub fn format_lrc_with_precision(doc: &LrcDocument, precision: LrcTimestampPrecision) -> String {
+    use std::fmt::Write as _;
+
+    let cap = doc
+        .meta_tags
+        .iter()
+        .map(|(k, v)| k.len() + v.len() + 4)
+        .sum::<usize>()
+        + doc.lines.iter().map(|l| l.text.len() + 14).sum::<usize>()
+        + 24;
+    let mut out = String::with_capacity(cap);
+    for (key, value) in &doc.meta_tags {
+        out.push('[');
+        out.push_str(key);
+        out.push(':');
+        out.push_str(value);
+        out.push_str("]\n");
+    }
+    if doc.offset_ms != 0 {
+        let _ = writeln!(out, "[offset:{:+}]", doc.offset_ms);
+    }
+    for line in &doc.lines {
+        if let Some(time_ms) = line.time_ms {
+            push_lrc_timestamp_with_precision(&mut out, time_ms, precision);
+        }
+        out.push_str(&line.text);
+        out.push('\n');
+    }
+    out
+}
+
+#[inline]
+fn push_lrc_timestamp_with_precision(
+    out: &mut String,
+    time_ms: i64,
+    precision: LrcTimestampPrecision,
+) {
+    use std::fmt::Write as _;
+
+    let time_ms = time_ms.max(0);
+    let minutes = time_ms / 60_000;
+    let seconds = ((time_ms / 1_000) % 60) as usize;
+    let millis = (time_ms % 1_000) as usize;
+    match precision {
+        LrcTimestampPrecision::TwoDigits => {
+            if minutes < 100 {
+                out.push('[');
+                out.push_str(TWO_DIGITS[minutes as usize]);
+                out.push(':');
+                out.push_str(TWO_DIGITS[seconds]);
+                out.push('.');
+                out.push_str(TWO_DIGITS[millis / 10]);
+                out.push(']');
+            } else {
+                let _ = write!(out, "[{minutes:02}:{seconds:02}.{:02}]", millis / 10);
+            }
+        }
+        LrcTimestampPrecision::ThreeDigits => {
+            if minutes < 100 {
+                out.push('[');
+                out.push_str(TWO_DIGITS[minutes as usize]);
+                out.push(':');
+                out.push_str(TWO_DIGITS[seconds]);
+                out.push('.');
+                out.push_str(TWO_DIGITS[millis / 10]);
+                out.push(char::from(b'0' + (millis % 10) as u8));
+                out.push(']');
+            } else {
+                let _ = write!(out, "[{minutes:02}:{seconds:02}.{millis:03}]");
+            }
+        }
+    }
+}
+
+/// Rewrites every leading `[mm:ss...]` timestamp in `raw` to `precision` (`[mm:ss.xx]` or
+/// `[mm:ss.xxx]`), preserving line order, metadata headers, and trailing newline style.
+pub fn rewrite_lrc_timestamps_precision(raw: &str, precision: LrcTimestampPrecision) -> String {
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let had_trailing_newline = raw.ends_with('\n') || raw.ends_with('\r');
+    let mut out = String::with_capacity(raw.len() + 32);
+    let mut first = true;
+    for line in LrcLines::new(raw) {
+        if !first {
+            out.push('\n');
+        }
+        first = false;
+        let mut rest = line;
+        while rest.as_bytes().first() == Some(&b'[') {
+            let after_open = &rest[1..];
+            let Some(close) = after_open.find(']') else {
+                break;
+            };
+            let content = &after_open[..close];
+            if let Some(time_ms) = parse_timestamp_bytes(content.as_bytes()) {
+                push_lrc_timestamp_with_precision(&mut out, time_ms, precision);
+                rest = &after_open[close + 1..];
+                continue;
+            }
+            if is_meta_header_str(content) {
+                out.push('[');
+                out.push_str(content);
+                out.push(']');
+                rest = &after_open[close + 1..];
+                continue;
+            }
+            break;
+        }
+        out.push_str(rest);
+    }
+    if had_trailing_newline && !raw.is_empty() {
+        out.push('\n');
+    }
+    out
+}
+
+/// Encodes `text` as `.lrc` file bytes according to [`LrcFileEncoding`] (`Utf8NoBom` vs
+/// `Utf8WithBom` `[0xEF, 0xBB, 0xBF]`).
+pub fn encode_lrc_bytes(text: &str, encoding: LrcFileEncoding) -> Vec<u8> {
+    let clean = text.strip_prefix('\u{feff}').unwrap_or(text);
+    match encoding {
+        LrcFileEncoding::Utf8NoBom => clean.as_bytes().to_vec(),
+        LrcFileEncoding::Utf8WithBom => {
+            let mut out = Vec::with_capacity(3 + clean.len());
+            out.extend_from_slice(&[0xef, 0xbb, 0xbf]);
+            out.extend_from_slice(clean.as_bytes());
+            out
+        }
+    }
+}
+
+fn encode_sidecar_text(text: &str, encoding: LrcFileEncoding) -> String {
+    let clean = text.strip_prefix('\u{feff}').unwrap_or(text);
+    match encoding {
+        LrcFileEncoding::Utf8NoBom => clean.to_owned(),
+        LrcFileEncoding::Utf8WithBom => format!("\u{feff}{clean}"),
+    }
+}
+
 /// Joins the line texts without timestamps or headers.
 pub fn format_plain_text(doc: &LrcDocument) -> String {
     doc.lines
@@ -694,6 +890,17 @@ pub fn sidecar_lrc_path(
     cue_path: Option<&Path>,
     cue_track_number: Option<i64>,
 ) -> PathBuf {
+    sidecar_lrc_path_for_virtual(audio_path, cue_path, cue_track_number, None)
+}
+
+/// Computes the sidecar `.lrc` path for normal files, CUE virtual tracks, and `.iso / .dff`
+/// virtual subtracks so multi-track disc containers never collide on a single `.lrc` file.
+pub fn sidecar_lrc_path_for_virtual(
+    audio_path: &Path,
+    cue_path: Option<&Path>,
+    cue_track_number: Option<i64>,
+    subtrack: Option<VirtualSubtrackLocator>,
+) -> PathBuf {
     if let (Some(cue_path), Some(track_number)) = (cue_path, cue_track_number) {
         let stem = cue_path
             .file_stem()
@@ -701,6 +908,23 @@ pub fn sidecar_lrc_path(
             .unwrap_or_default();
         let parent = cue_path.parent().unwrap_or_else(|| Path::new(""));
         return parent.join(format!("{stem}.track{track_number:02}.lrc"));
+    }
+    if let Some(subtrack) = subtrack {
+        let stem = audio_path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let parent = audio_path.parent().unwrap_or_else(|| Path::new(""));
+        return match subtrack {
+            VirtualSubtrackLocator::Sacd {
+                area: SacdAreaKind::Multichannel,
+                track_no,
+            } => parent.join(format!("{stem}.mch.track{track_no:02}.lrc")),
+            VirtualSubtrackLocator::Sacd { track_no, .. }
+            | VirtualSubtrackLocator::DffTrack { track_no } => {
+                parent.join(format!("{stem}.track{track_no:02}.lrc"))
+            }
+        };
     }
     audio_path.with_extension("lrc")
 }
@@ -1042,7 +1266,7 @@ fn embedded_label(family: FormatFamily, kind: LyricsKind) -> &'static str {
 }
 
 fn sidecar_badge(snapshot: &TrackLyricsSnapshot) -> String {
-    if snapshot.is_cue {
+    if snapshot.is_cue || snapshot.is_read_only_embedded {
         return snapshot
             .sidecar_path
             .as_deref()
@@ -1212,10 +1436,112 @@ pub fn plan_lyrics_write(
     raw_text: &str,
     save_target: LyricsSaveTarget,
 ) -> LyricsWritePlan {
-    let is_empty = raw_text.trim().is_empty();
+    plan_lyrics_write_internal(
+        snapshot,
+        kind,
+        raw_text,
+        save_target,
+        None,
+        LrcFileEncoding::Utf8NoBom,
+    )
+}
+
+/// Builds a lyrics write plan honoring [`rv_core::LyricsSettings`] (`save_target`,
+/// `timestamp_precision` 2-digit vs 3-digit formatting, and `lrc_encoding` UTF-8 vs UTF-8 BOM).
+pub fn plan_lyrics_write_with_settings(
+    snapshot: &TrackLyricsSnapshot,
+    kind: LyricsKind,
+    raw_text: &str,
+    settings: &LyricsSettings,
+) -> LyricsWritePlan {
+    plan_lyrics_write_internal(
+        snapshot,
+        kind,
+        raw_text,
+        LyricsSaveTarget::from(settings.save_target),
+        Some(settings.timestamp_precision),
+        settings.lrc_encoding,
+    )
+}
+
+fn plan_lyrics_write_internal(
+    snapshot: &TrackLyricsSnapshot,
+    kind: LyricsKind,
+    raw_text: &str,
+    save_target: LyricsSaveTarget,
+    precision: Option<LrcTimestampPrecision>,
+    lrc_encoding: LrcFileEncoding,
+) -> LyricsWritePlan {
+    let clean_raw = raw_text.strip_prefix('\u{feff}').unwrap_or(raw_text);
+    let is_empty = clean_raw.trim().is_empty();
+    let formatted_synced = if !is_empty && kind == LyricsKind::Synced {
+        if let Some(prec) = precision {
+            rewrite_lrc_timestamps_precision(clean_raw, prec)
+        } else {
+            clean_raw.to_owned()
+        }
+    } else {
+        clean_raw.to_owned()
+    };
+    let effective_text = formatted_synced.as_str();
+
     if snapshot.is_cue {
-        return plan_cue_write(snapshot, kind, raw_text, is_empty);
+        let mut plan = plan_cue_write(snapshot, kind, effective_text, is_empty);
+        if let SidecarWriteOp::Write(text) = plan.sidecar_op {
+            plan.sidecar_op = SidecarWriteOp::Write(encode_sidecar_text(&text, lrc_encoding));
+        }
+        return plan;
     }
+
+    if snapshot.is_read_only_embedded {
+        if save_target == LyricsSaveTarget::EmbeddedOnly {
+            return LyricsWritePlan {
+                embedded_fields: BTreeMap::new(),
+                sidecar_op: SidecarWriteOp::Unchanged,
+                target_badge: sidecar_badge(snapshot),
+                can_save: false,
+                block_reason: Some(LyricsSaveBlockReason::ReadOnlyEmbeddedSource),
+            };
+        }
+        // For read-only embedded sources (e.g. `.iso`, `.dff`), `SidecarOnly` and
+        // `EmbeddedAndSidecar` route exclusively to the external `.lrc` sidecar.
+        let badge = sidecar_badge(snapshot);
+        if is_empty {
+            return LyricsWritePlan {
+                embedded_fields: BTreeMap::new(),
+                sidecar_op: SidecarWriteOp::Delete,
+                target_badge: String::new(),
+                can_save: true,
+                block_reason: None,
+            };
+        }
+        if kind == LyricsKind::Unsynced {
+            return LyricsWritePlan {
+                embedded_fields: BTreeMap::new(),
+                sidecar_op: SidecarWriteOp::Unchanged,
+                target_badge: badge,
+                can_save: false,
+                block_reason: Some(LyricsSaveBlockReason::SidecarRequiresSynced),
+            };
+        }
+        if !has_valid_timestamps(effective_text) {
+            return LyricsWritePlan {
+                embedded_fields: BTreeMap::new(),
+                sidecar_op: SidecarWriteOp::Unchanged,
+                target_badge: badge,
+                can_save: false,
+                block_reason: Some(LyricsSaveBlockReason::MissingTimestamps),
+            };
+        }
+        return LyricsWritePlan {
+            embedded_fields: BTreeMap::new(),
+            sidecar_op: SidecarWriteOp::Write(encode_sidecar_text(effective_text, lrc_encoding)),
+            target_badge: badge,
+            can_save: true,
+            block_reason: None,
+        };
+    }
+
     let family = format_family(&snapshot.container, &snapshot.codec);
     let mut plan = LyricsWritePlan {
         embedded_fields: BTreeMap::new(),
@@ -1225,7 +1551,7 @@ pub fn plan_lyrics_write(
         block_reason: None,
     };
     if !is_empty {
-        if kind == LyricsKind::Synced && !has_valid_timestamps(raw_text) {
+        if kind == LyricsKind::Synced && !has_valid_timestamps(effective_text) {
             plan.can_save = false;
             plan.block_reason = Some(LyricsSaveBlockReason::MissingTimestamps);
         }
@@ -1238,14 +1564,29 @@ pub fn plan_lyrics_write(
         save_target,
         LyricsSaveTarget::EmbeddedOnly | LyricsSaveTarget::EmbeddedAndSidecar
     ) {
-        plan.embedded_fields = embedded_fields_for(family, kind, raw_text, is_empty);
+        let mut embedded = embedded_fields_for(family, kind, effective_text, is_empty);
+        if let Some(prec) = precision
+            && kind == LyricsKind::Synced
+            && !is_empty
+            && let Some(FieldAction::Set { values }) = embedded.get_mut("SYNCEDLYRICS")
+        {
+            for val in values.iter_mut() {
+                *val = rewrite_lrc_timestamps_precision(val, prec);
+            }
+        }
+        plan.embedded_fields = embedded;
         for extra_key in &snapshot.extra_embedded_keys {
             plan.embedded_fields
                 .entry(extra_key.clone())
                 .or_insert(FieldAction::Clear);
         }
     }
-    plan.sidecar_op = sidecar_op_for(save_target, kind, raw_text, is_empty);
+    plan.sidecar_op = match sidecar_op_for(save_target, kind, effective_text, is_empty) {
+        SidecarWriteOp::Write(text) => {
+            SidecarWriteOp::Write(encode_sidecar_text(&text, lrc_encoding))
+        }
+        other => other,
+    };
     plan.target_badge = target_badge(snapshot, family, kind, save_target, is_empty);
     plan
 }
@@ -1265,16 +1606,23 @@ fn load_track_lyrics_blocking(
         .next()
         .ok_or_else(|| LyricsError::not_found(format!("Track {track_id} not found")))?;
     let is_cue = detail.row.cue_path.is_some() && detail.row.cue_track_no.is_some();
+    let subtrack = VirtualSubtrackLocator::from_track_key(&detail.track_key).map(|(_, loc)| loc);
+    let is_read_only_container = matches!(
+        detail.row.container.as_str(),
+        "sacd-iso" | "dsdiff" | "shorten" | "w64"
+    ) || subtrack.is_some();
+    let is_read_only_embedded = is_cue || is_read_only_container || !detail.row.writable;
     let audio_path = Path::new(&detail.row.path);
     let cue_path = detail.row.cue_path.as_deref().map(Path::new);
-    let sidecar_path = sidecar_lrc_path(audio_path, cue_path, detail.row.cue_track_no);
+    let sidecar_path =
+        sidecar_lrc_path_for_virtual(audio_path, cue_path, detail.row.cue_track_no, subtrack);
 
     let mut container = detail.row.container.clone();
     let mut codec = detail.row.codec.clone();
     let mut embedded = None;
     let mut extra_embedded_keys = Vec::new();
     let mut audio_error = None;
-    if !is_cue {
+    if !is_cue && !is_read_only_container {
         match taglib.read_tags_and_properties(audio_path, TaglibCallOptions::default()) {
             Ok(summary) => {
                 container = summary.container;
@@ -1284,6 +1632,8 @@ fn load_track_lyrics_blocking(
             }
             Err(error) => audio_error = Some(error.to_string()),
         }
+    } else if !is_cue && !detail.tags.is_empty() {
+        embedded = extract_embedded_lyrics(&container, &codec, &detail.tags);
     }
 
     let sidecar = match read_sidecar_lrc_bytes(&sidecar_path)? {
@@ -1316,6 +1666,7 @@ fn load_track_lyrics_blocking(
         container,
         codec,
         is_cue,
+        is_read_only_embedded,
         sidecar_path: Some(sidecar_path),
         embedded,
         sidecar,
@@ -1355,6 +1706,9 @@ fn block_reason_message(reason: Option<LyricsSaveBlockReason>) -> &'static str {
         }
         Some(LyricsSaveBlockReason::CueRequiresSynced) => {
             "CUE tracks only support synced sidecar .lrc lyrics"
+        }
+        Some(LyricsSaveBlockReason::ReadOnlyEmbeddedSource) => {
+            "This audio source is read-only and cannot store embedded lyrics; save to an external .lrc file instead"
         }
         None => "The lyrics write plan cannot be saved",
     }
@@ -1428,6 +1782,69 @@ pub async fn save_track_lyrics_with_taglib(
     })
 }
 
+/// Plans and applies a track's lyrics write honoring [`rv_core::LyricsSettings`] (`save_target`,
+/// `.lrc` UTF-8 / UTF-8-BOM encoding, and 2-digit / 3-digit timestamp precision).
+pub async fn save_track_lyrics_with_settings(
+    handle: &LibraryDatabase,
+    data_dir: &Path,
+    track_id: i64,
+    kind: LyricsKind,
+    raw_text: &str,
+    settings: &LyricsSettings,
+) -> Result<SaveLyricsResult, LyricsError> {
+    save_track_lyrics_with_settings_and_taglib(
+        handle, data_dir, track_id, kind, raw_text, settings, None,
+    )
+    .await
+}
+
+pub async fn save_track_lyrics_with_settings_and_taglib(
+    handle: &LibraryDatabase,
+    data_dir: &Path,
+    track_id: i64,
+    kind: LyricsKind,
+    raw_text: &str,
+    settings: &LyricsSettings,
+    taglib: Option<Arc<dyn TaglibExecutor>>,
+) -> Result<SaveLyricsResult, LyricsError> {
+    let taglib = taglib.unwrap_or_else(default_taglib_executor);
+    let snapshot =
+        load_track_lyrics_with_taglib(handle, track_id, Some(Arc::clone(&taglib))).await?;
+    let plan = plan_lyrics_write_with_settings(&snapshot, kind, raw_text, settings);
+    if !plan.can_save {
+        return Err(LyricsError::invalid_input(block_reason_message(
+            plan.block_reason,
+        )));
+    }
+    if plan.embedded_fields.is_empty() && matches!(plan.sidecar_op, SidecarWriteOp::Unchanged) {
+        return Err(LyricsError::invalid_input(
+            "The lyrics write plan contains no changes",
+        ));
+    }
+    let sidecar_path = snapshot.sidecar_path.as_deref();
+    if !matches!(plan.sidecar_op, SidecarWriteOp::Unchanged) && sidecar_path.is_none() {
+        return Err(LyricsError::invalid_input(
+            "This track has no sidecar .lrc path",
+        ));
+    }
+    let batch_id = apply_single_track_lyrics_edit(
+        handle,
+        data_dir,
+        track_id,
+        &plan.embedded_fields,
+        sidecar_path,
+        &plan.sidecar_op,
+        taglib,
+    )
+    .await?;
+    Ok(SaveLyricsResult {
+        edit_batch_id: batch_id,
+        target_badge: plan.target_badge,
+        updated_embedded: !plan.embedded_fields.is_empty(),
+        updated_sidecar: !matches!(plan.sidecar_op, SidecarWriteOp::Unchanged),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1445,6 +1862,7 @@ mod tests {
             container: container.to_owned(),
             codec: codec.to_owned(),
             is_cue: false,
+            is_read_only_embedded: false,
             sidecar_path: Some(PathBuf::from("/music/song.lrc")),
             embedded: None,
             sidecar: None,
@@ -1459,6 +1877,7 @@ mod tests {
             container: "flac".to_owned(),
             codec: "flac".to_owned(),
             is_cue: true,
+            is_read_only_embedded: true,
             sidecar_path: Some(PathBuf::from("/music/Album.track01.lrc")),
             embedded: None,
             sidecar: None,
@@ -2672,5 +3091,170 @@ mod tests {
                     || doc.lines.iter().any(|l| l.time_ms.is_some())
             );
         }
+    }
+
+    #[tokio::test]
+    async fn lyrics_settings_enforce_read_priority_save_target_bom_encoding_timestamp_precision_and_readonly_virtual_subtracks()
+     {
+        use rv_codec::{AudioStreamEncoder, SampleBuffer, open_flac_encoder};
+        use rv_core::{AudioSampleFormat, AudioStreamSpec};
+
+        let scratch = Scratch::new();
+        let db = open_db();
+        let repo = LibraryRepository::new(db.clone());
+
+        let flac_path = scratch.path("song.flac");
+        let mut enc: Box<dyn AudioStreamEncoder> = open_flac_encoder(
+            &flac_path,
+            AudioStreamSpec {
+                sample_rate: 44_100,
+                channels: 2,
+                bits_per_sample: Some(16),
+                sample_format: AudioSampleFormat::S16,
+            },
+            5,
+        )
+        .unwrap();
+        enc.write_block(&SampleBuffer::S16(vec![0_i16; 4_410 * 2]))
+            .unwrap();
+        enc.finalize().unwrap();
+        let mut flac_row = dummy_track(flac_path.to_str().unwrap());
+        flac_row.container = "flac".to_owned();
+        flac_row.codec = "flac".to_owned();
+        flac_row.writable = true;
+
+        let iso_path = scratch.path("disc.iso");
+        fs::write(&iso_path, b"SACD").unwrap();
+        let mut iso_row = dummy_track(iso_path.to_str().unwrap());
+        iso_row.track_key = VirtualSubtrackLocator::Sacd {
+            area: SacdAreaKind::Stereo,
+            track_no: 2,
+        }
+        .format_track_key(iso_path.to_str().unwrap());
+        iso_row.container = "sacd-iso".to_owned();
+        iso_row.codec = "dsd_msbf".to_owned();
+        iso_row.writable = false;
+
+        let up = repo.upsert_tracks(&[flac_row, iso_row]).unwrap();
+        let flac_id = up.track_ids_by_key[&format!("file:{}", flac_path.display())];
+        let iso_id = up.track_ids_by_key[&VirtualSubtrackLocator::Sacd {
+            area: SacdAreaKind::Stereo,
+            track_no: 2,
+        }
+        .format_track_key(iso_path.to_str().unwrap())];
+
+        // 1. Save FLAC lyrics with EmbeddedAndLrc + Utf8WithBom + ThreeDigits precision.
+        let settings_3digit_bom = LyricsSettings {
+            read_source: CoreLyricsReadSource::LrcFirstThenEmbedded,
+            save_target: CoreLyricsSaveTarget::EmbeddedAndLrc,
+            lrc_encoding: LrcFileEncoding::Utf8WithBom,
+            timestamp_precision: LrcTimestampPrecision::ThreeDigits,
+        };
+        let save_res = save_track_lyrics_with_settings(
+            &db,
+            &scratch.path("data"),
+            flac_id,
+            LyricsKind::Synced,
+            "[00:01.20]First line\n[00:05.34]Second line",
+            &settings_3digit_bom,
+        )
+        .await
+        .unwrap();
+        assert!(save_res.updated_embedded && save_res.updated_sidecar);
+
+        let lrc_path = scratch.path("song.lrc");
+        let raw_bytes = fs::read(&lrc_path).unwrap();
+        assert!(
+            raw_bytes.starts_with(&[0xef, 0xbb, 0xbf]),
+            "expected UTF-8 BOM prefix on .lrc file"
+        );
+        let decoded_lrc = decode_lyrics_bytes(&raw_bytes).unwrap();
+        assert_eq!(decoded_lrc, "[00:01.200]First line\n[00:05.340]Second line");
+
+        // Embedded FLAC tag must NOT contain UTF-8 BOM, while honoring 3-digit precision.
+        let flac_meta = read_audio_metadata(&flac_path).unwrap();
+        assert_eq!(
+            flac_meta.properties["LYRICS"][0],
+            "[00:01.200]First line\n[00:05.340]Second line"
+        );
+
+        // 2. Save external LRC only with Utf8NoBom + TwoDigits precision -> read priority resolves LRC vs Embedded.
+        let settings_2digit_lrc = LyricsSettings {
+            read_source: CoreLyricsReadSource::LrcFirstThenEmbedded,
+            save_target: CoreLyricsSaveTarget::ExternalLrcOnly,
+            lrc_encoding: LrcFileEncoding::Utf8NoBom,
+            timestamp_precision: LrcTimestampPrecision::TwoDigits,
+        };
+        save_track_lyrics_with_settings(
+            &db,
+            &scratch.path("data"),
+            flac_id,
+            LyricsKind::Synced,
+            "[00:01.239]Sidecar updated",
+            &settings_2digit_lrc,
+        )
+        .await
+        .unwrap();
+        let raw_nobom = fs::read(&lrc_path).unwrap();
+        assert!(!raw_nobom.starts_with(&[0xef, 0xbb, 0xbf]));
+        assert_eq!(
+            std::str::from_utf8(&raw_nobom).unwrap(),
+            "[00:01.23]Sidecar updated"
+        );
+
+        let loaded = load_track_lyrics(&db, flac_id).await.unwrap();
+        assert_eq!(
+            loaded
+                .resolve_with_settings(&settings_2digit_lrc)
+                .map(|l| l.source),
+            Some(LyricsSourceKind::SidecarLrc)
+        );
+        let embedded_first = LyricsSettings {
+            read_source: CoreLyricsReadSource::EmbeddedFirstThenLrc,
+            ..settings_2digit_lrc
+        };
+        assert_eq!(
+            loaded
+                .resolve_with_settings(&embedded_first)
+                .map(|l| l.source),
+            Some(LyricsSourceKind::Embedded)
+        );
+
+        // 3. SACD `.iso` virtual subtrack is read-only for embedded tags (`EmbeddedOnly` rejected),
+        //    while `EmbeddedAndLrc` / `ExternalLrcOnly` saves cleanly to `<stem>.track02.lrc`.
+        let iso_snap = load_track_lyrics(&db, iso_id).await.unwrap();
+        assert!(iso_snap.is_read_only_embedded);
+        assert_eq!(
+            iso_snap.sidecar_path.as_deref(),
+            Some(scratch.path("disc.track02.lrc").as_path())
+        );
+
+        let blocked_embedded = plan_lyrics_write_with_settings(
+            &iso_snap,
+            LyricsKind::Synced,
+            "[00:01.00]SACD line",
+            &LyricsSettings {
+                save_target: CoreLyricsSaveTarget::EmbeddedOnly,
+                ..LyricsSettings::default()
+            },
+        );
+        assert!(!blocked_embedded.can_save);
+        assert_eq!(
+            blocked_embedded.block_reason,
+            Some(LyricsSaveBlockReason::ReadOnlyEmbeddedSource)
+        );
+
+        let iso_saved = save_track_lyrics_with_settings(
+            &db,
+            &scratch.path("data"),
+            iso_id,
+            LyricsKind::Synced,
+            "[00:01.00]SACD sidecar line",
+            &LyricsSettings::default(),
+        )
+        .await
+        .unwrap();
+        assert!(!iso_saved.updated_embedded && iso_saved.updated_sidecar);
+        assert!(scratch.path("disc.track02.lrc").is_file());
     }
 }

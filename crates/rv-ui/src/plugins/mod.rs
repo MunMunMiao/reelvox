@@ -65,7 +65,9 @@ pub(crate) fn builtin_modules() -> Vec<Rc<dyn PluginModule>> {
         rv_plugin_spectrum::module(),
         rv_plugin_oscilloscope::module(),
         rv_plugin_spectrogram::module(),
+        rv_plugin_forensics::module(),
         rv_plugin_lyrics::module(),
+        rv_plugin_dsp::module(),
     ]
 }
 
@@ -135,10 +137,20 @@ impl PluginRegistry {
         self.modules.get(index)
     }
 
-    pub(crate) fn settings_modules(&self) -> impl Iterator<Item = &Rc<dyn PluginModule>> {
-        self.modules
+    pub(crate) fn settings_modules(&self) -> Vec<&Rc<dyn PluginModule>> {
+        let mut modules: Vec<_> = self
+            .modules
             .iter()
             .filter(|module| !module.settings_pages().is_empty())
+            .collect();
+        modules.sort_by_key(|module| match module.id() {
+            "library" => 0usize,
+            "lyrics" => 1,
+            "transcode" => 2,
+            "chat" => 3,
+            _ => 4,
+        });
+        modules
     }
 
     pub(crate) fn all_launchers(&self) -> Vec<&Rc<dyn PluginEntry>> {

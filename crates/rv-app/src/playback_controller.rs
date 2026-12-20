@@ -12,7 +12,8 @@ use std::time::Instant;
 use futures::future::{Either, select};
 use rv_audio::{AudioPlayer, AudioTrackSource, PlayerQueueItem, PlayerStateSnapshot, PlayerStatus};
 use rv_core::{
-    LibraryChangeReason, LibraryQuery, PlaybackClock, PlaybackMode, SettingsPatch, TrackRow,
+    BitPerfectLockReason, LibraryChangeReason, LibraryQuery, PlaybackClock, PlaybackMode,
+    SettingsPatch, TrackDetail, TrackRow,
 };
 use rv_db::{LibraryRepository, SettingsService, TrackQueryOptions};
 use tokio::sync::watch;
@@ -42,8 +43,7 @@ fn next_playback_mode(mode: PlaybackMode) -> PlaybackMode {
     match mode {
         PlaybackMode::Sequential => PlaybackMode::RepeatAll,
         PlaybackMode::RepeatAll => PlaybackMode::RepeatOne,
-        PlaybackMode::RepeatOne => PlaybackMode::Random,
-        PlaybackMode::Random => PlaybackMode::Shuffle,
+        PlaybackMode::RepeatOne => PlaybackMode::Shuffle,
         PlaybackMode::Shuffle => PlaybackMode::Sequential,
     }
 }
@@ -55,6 +55,18 @@ pub struct PlaybackUiSnapshot {
     pub playing_track: Option<TrackRow>,
     pub position_sec: f64,
     pub committed: bool,
+}
+
+impl PlaybackUiSnapshot {
+    /// Returns `true` when hardware gain is locked to `0 dBFS` (`1.0`) for bit-perfect output.
+    pub fn volume_locked(&self) -> bool {
+        self.player_state.volume_locked
+    }
+
+    /// Returns the reason why hardware gain is locked to `0 dBFS`, if locked.
+    pub fn volume_lock_reason(&self) -> Option<BitPerfectLockReason> {
+        self.player_state.volume_lock_reason
+    }
 }
 
 type SerializedReply = Box<dyn FnOnce() + Send>;
@@ -448,7 +460,7 @@ impl PlaybackController {
         );
     }
 
-    /// Cycles [`PlaybackMode`] (`Sequential -> RepeatAll -> RepeatOne -> Random -> Shuffle`) and
+    /// Cycles [`PlaybackMode`] (`Sequential -> RepeatAll -> RepeatOne -> Shuffle`) and
     /// persists the updated mode to `SettingsKey::Playback`.
     pub fn cycle_mode(&self) {
         self.shared.enqueue_command(
@@ -456,6 +468,17 @@ impl PlaybackController {
             |seq, _| PlaybackCommand::CycleMode { seq },
             None,
         );
+    }
+
+    /// Sets temporary playback speed (`0.25..=4.0`) for lyrics tap-sync or audition without
+    /// persisting to SQLite; automatically resets to `1.0` on track transition.
+    pub fn set_playback_speed(&self, speed: f64) {
+        self.shared.player.set_playback_speed(speed);
+    }
+
+    /// Returns the active temporary playback speed multiplier (`1.0` for normal playback).
+    pub fn playback_speed(&self) -> f64 {
+        self.shared.player.playback_speed()
     }
 
     /// Dismisses the active player error banner, if any.
@@ -667,13 +690,29 @@ fn run_command_worker(shared: Arc<ControllerShared>, cmd_rx: Receiver<PlaybackCo
                 finish_command(&shared, seq);
             }
             PlaybackCommand::PreviewVolume { seq, gain } => {
-                lock(&shared.state).previewed_volume = Some(gain);
-                shared.player.set_volume(gain);
+                let player_locked = shared.player.state().volume_locked;
+                let ui_locked = {
+                    let mut internal = lock(&shared.state);
+                    internal.previewed_volume = Some(gain);
+                    internal.snapshot.volume_locked()
+                };
+                // When hardware gain is locked to 0 dBFS, AudioPlayer records `saved_pcm_volume`
+                // without altering the 1.0 hardware gain; skip if only a UI preview lock is active.
+                if player_locked || !ui_locked {
+                    shared.player.set_volume(gain);
+                }
                 finish_command(&shared, seq);
             }
             PlaybackCommand::CommitVolume { seq, gain } => {
-                lock(&shared.state).previewed_volume = None;
-                shared.player.set_volume(gain);
+                let player_locked = shared.player.state().volume_locked;
+                let ui_locked = {
+                    let mut internal = lock(&shared.state);
+                    internal.previewed_volume = None;
+                    internal.snapshot.volume_locked()
+                };
+                if player_locked || !ui_locked {
+                    shared.player.set_volume(gain);
+                }
                 persist_playback_settings(&shared, |playback| {
                     playback.volume = gain;
                 });
@@ -689,7 +728,13 @@ fn run_command_worker(shared: Arc<ControllerShared>, cmd_rx: Receiver<PlaybackCo
                 persist_playback_settings(&shared, |playback| {
                     playback.mode = next_mode;
                 });
-                if let Some(preview_gain) = lock(&shared.state).previewed_volume {
+                let preview_gain = {
+                    let internal = lock(&shared.state);
+                    (!internal.snapshot.volume_locked())
+                        .then_some(internal.previewed_volume)
+                        .flatten()
+                };
+                if let Some(preview_gain) = preview_gain {
                     shared.player.set_volume_preserving_mute(preview_gain);
                 }
                 finish_command(&shared, seq);
@@ -741,15 +786,15 @@ fn ensure_queue(shared: &ControllerShared, requested_query: Option<&LibraryQuery
     }
 }
 
-fn load_track_row(shared: &ControllerShared, track_id: i64) -> Option<TrackRow> {
+fn load_track_detail(shared: &ControllerShared, track_id: i64) -> Option<TrackDetail> {
     let tracks = shared
         .repo
         .get_tracks_with_options(&[track_id], TrackQueryOptions::table())
         .ok()?;
-    let row = tracks.into_iter().next().map(|detail| detail.row);
+    let detail = tracks.into_iter().next();
     let mut internal = lock(&shared.state);
-    if let Some(ref loaded) = row {
-        internal.cached_track = Some(loaded.clone());
+    if let Some(ref loaded) = detail {
+        internal.cached_track = Some(loaded.row.clone());
     } else if internal
         .cached_track
         .as_ref()
@@ -757,15 +802,21 @@ fn load_track_row(shared: &ControllerShared, track_id: i64) -> Option<TrackRow> 
     {
         internal.cached_track = None;
     }
-    row
+    detail
 }
 
-fn allow_transcode_fallback(shared: &ControllerShared) -> bool {
-    shared
-        .settings
-        .get_playback()
-        .map(|settings| settings.transcode_fallback)
-        .unwrap_or(true)
+fn load_track_row(shared: &ControllerShared, track_id: i64) -> Option<TrackRow> {
+    load_track_detail(shared, track_id).map(|detail| detail.row)
+}
+
+fn resolve_track_source(repo: &LibraryRepository, detail: &TrackDetail) -> AudioTrackSource {
+    let mut source = AudioTrackSource::from_track_detail(detail);
+    source.integrated_lufs = repo
+        .get_track_forensics(detail.row.id)
+        .ok()
+        .flatten()
+        .and_then(|report| report.integrated_lufs);
+    source
 }
 
 fn handle_play_or_toggle(
@@ -782,10 +833,9 @@ fn handle_play_or_toggle(
         return;
     }
 
-    if let Some(row) = load_track_row(shared, track_id) {
-        let fallback = allow_transcode_fallback(shared);
-        let source = AudioTrackSource::from_track_row(&row);
-        shared.player.load_and_play_at(source, fallback, 0.0);
+    if let Some(detail) = load_track_detail(shared, track_id) {
+        let source = resolve_track_source(&shared.repo, &detail);
+        shared.player.load_and_play_at(source, 0.0);
     }
 }
 
@@ -802,10 +852,9 @@ fn handle_seek_or_play(shared: &ControllerShared, track_id: i64, seconds: f64) {
     }
 
     ensure_queue(shared, None);
-    if let Some(row) = load_track_row(shared, track_id) {
-        let fallback = allow_transcode_fallback(shared);
-        let source = AudioTrackSource::from_track_row(&row);
-        shared.player.load_and_play_at(source, fallback, seconds);
+    if let Some(detail) = load_track_detail(shared, track_id) {
+        let source = resolve_track_source(&shared.repo, &detail);
+        shared.player.load_and_play_at(source, seconds);
     }
 }
 

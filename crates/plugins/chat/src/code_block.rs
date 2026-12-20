@@ -2,10 +2,10 @@
 
 use super::ChatView;
 use super::transcript_cache::CachedCodeBlock;
-use gpui_kit::component::text::{TextView, TextViewStyle};
+use gpui_kit::base::text::{TextView, TextViewStyle};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, Entity, IntoElement, SharedString, StyleRefinement, div, px};
-use rv_ui_kit::components::CodeCard;
+use rv_components::CodeCard;
 use rv_ui_kit::theme::MonoTheme;
 
 #[derive(Clone)]
@@ -78,13 +78,15 @@ pub(super) fn render_code_block(
             let trimmed = data.lang.trim();
             SharedString::from(format!("```{trimmed}\n{}\n```", data.code))
         });
-    let mut inner = renderer_style.clone();
-    inner.code_block = StyleRefinement::default()
-        .border_0()
-        .bg(gpui_kit::transparent_black())
-        .rounded(px(0.))
-        .text_left()
-        .whitespace_nowrap();
+    let inner = renderer_style.clone().with_code_block(
+        StyleRefinement::default()
+            .p(px(0.))
+            .border_0()
+            .bg(gpui_kit::transparent_black())
+            .rounded(px(0.))
+            .text_left()
+            .whitespace_nowrap(),
+    );
     let copy_id = SharedString::from(id);
     CodeCard::new(
         SharedString::from(format!("chat-code-card-{message_key}-{index}")),

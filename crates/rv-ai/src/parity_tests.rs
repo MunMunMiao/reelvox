@@ -8,10 +8,13 @@ use std::time::Duration;
 
 use rv_core::{
     AgentStreamStartParams, ApplyEditsResult, BackendEvent, CoverEdit, CreateConversationInput,
-    CreateMcpServerInput, CreateProviderInput, FieldAction, LibraryChangeReason, McpAuthKind,
-    McpConnectionState, McpSecretInput, ProviderKind, ReasoningEffort, RpcErrorCode, ScanReport,
-    TrackEditPlan, TranscodeStartParams, TranscodeTracksResult, UndoBatchResult,
-    UpdateMcpServerInput, extract_usage_from_run_finished_chunk,
+    CreateMcpServerInput, CreateProviderInput, DspChainNode, DspPreset, DspProcessorConfig,
+    DspWorkspaceSettings, FieldAction, ForensicsReasonCode, ForensicsVerdict, LibraryChangeReason,
+    McpAuthKind, McpConnectionState, McpSecretInput, ModelSource, OpenaiApiMode,
+    ParametricEqConfig, PeqBandConfig, PeqChannelTarget, PeqFilterKind, ProviderKind,
+    ProviderModelEntry, ReasoningEffort, RpcErrorCode, SaveUserSkillInput, ScanReport,
+    TrackEditPlan, TrackForensicsReport, TranscodeStartParams, TranscodeTracksResult,
+    UndoBatchResult, UpdateMcpServerInput, extract_usage_from_run_finished_chunk,
 };
 use rv_db::{LibraryDatabase, LibraryRepository, NewTrack};
 use rv_secrets::{AesGcmCipher, SecretStore};
@@ -130,6 +133,77 @@ fn sample_track(path: &str, artist: &str) -> NewTrack {
 
 struct RecordingMedia {
     transcodes: Mutex<Vec<TranscodeStartParams>>,
+    dsp: Mutex<DspWorkspaceSettings>,
+}
+
+fn synthetic_forensics_report(track_id: i64, variant: usize) -> TrackForensicsReport {
+    let (verdict, reasons, eff_bits, zero_lsb, bw, dr, clipped, true_peak) = match variant % 3 {
+        0 => (
+            ForensicsVerdict::VerifiedLossless,
+            vec![],
+            Some(24),
+            0,
+            22_000,
+            Some(13),
+            0,
+            -0.3,
+        ),
+        1 => (
+            ForensicsVerdict::PaddedBitDepth,
+            vec![ForensicsReasonCode::LowerBitsZeroPadded],
+            Some(16),
+            8,
+            21_500,
+            Some(11),
+            0,
+            -0.5,
+        ),
+        _ => (
+            ForensicsVerdict::SuspectLossyTranscode,
+            vec![
+                ForensicsReasonCode::BrickwallCutoff,
+                ForensicsReasonCode::SevereClipping,
+            ],
+            Some(16),
+            0,
+            16_000,
+            Some(6),
+            250,
+            1.8,
+        ),
+    };
+    TrackForensicsReport {
+        track_id,
+        file_size: 1_024,
+        file_mtime: 100,
+        verdict,
+        confidence_percent: 95,
+        reasons,
+        sample_rate: 48_000,
+        channels: 2,
+        container_bit_depth: Some(24),
+        effective_bit_depth: eff_bits,
+        zero_lsb_count: zero_lsb,
+        bit_activity_permille: [400; 32],
+        hdcd_packets_detected: 0,
+        effective_bandwidth_hz: bw,
+        rolloff_slope_db_per_khz: -6.0,
+        mdct_hole_ratio_permille: 0,
+        ultrasonic_coherence: None,
+        spectrum_curve_db: vec![-24.0; 64],
+        official_dr: dr,
+        integrated_lufs: Some(-14.0),
+        loudness_range_lu: Some(7.0),
+        sample_peak_dbfs: if clipped > 0 { 0.0 } else { -0.5 },
+        true_peak_dbtp: true_peak,
+        clipped_samples: clipped,
+        intersample_overs: if clipped > 0 { 12 } else { 0 },
+        expected_md5: None,
+        actual_md5: None,
+        md5_valid: Some(true),
+        decode_error: None,
+        analyzed_at: "2026-12-13T00:00:00.000Z".to_owned(),
+    }
 }
 
 impl LibraryToolMediaOps for RecordingMedia {
@@ -189,6 +263,63 @@ impl LibraryToolMediaOps for RecordingMedia {
             })
         })
     }
+    fn analyze_audio_forensics<'a>(
+        &'a self,
+        track_ids: &'a [i64],
+        _force_reanalyze: bool,
+    ) -> BoxFuture<'a, Result<Vec<TrackForensicsReport>, String>> {
+        Box::pin(async move {
+            Ok(track_ids
+                .iter()
+                .enumerate()
+                .map(|(idx, &id)| synthetic_forensics_report(id, idx))
+                .collect())
+        })
+    }
+    fn compare_track_masterings<'a>(
+        &'a self,
+        track_ids: &'a [i64],
+    ) -> BoxFuture<'a, Result<Vec<TrackForensicsReport>, String>> {
+        Box::pin(async move {
+            Ok(track_ids
+                .iter()
+                .enumerate()
+                .map(|(idx, &id)| synthetic_forensics_report(id, idx))
+                .collect())
+        })
+    }
+    fn get_dsp_chain<'a>(&'a self) -> BoxFuture<'a, Result<DspWorkspaceSettings, String>> {
+        Box::pin(async move { Ok(self.dsp.lock().unwrap().clone()) })
+    }
+    fn apply_dsp_preset<'a>(
+        &'a self,
+        preset: DspPreset,
+        enable_dsp: bool,
+    ) -> BoxFuture<'a, Result<DspWorkspaceSettings, String>> {
+        Box::pin(async move {
+            let mut dsp = self.dsp.lock().unwrap();
+            dsp.enabled = enable_dsp;
+            dsp.nodes = preset.nodes.clone();
+            dsp.selected_preset_id = Some(preset.id.clone());
+            if let Some(existing) = dsp.presets.iter_mut().find(|p| p.id == preset.id) {
+                *existing = preset;
+            } else {
+                dsp.presets.push(preset);
+            }
+            Ok(dsp.clone())
+        })
+    }
+}
+
+fn seed_model(kind: ProviderKind, id: &str) -> Option<Vec<ProviderModelEntry>> {
+    Some(vec![ProviderModelEntry {
+        id: id.to_owned(),
+        display_name: None,
+        source: ModelSource::Manual,
+        supported_reasoning_efforts: rv_core::resolve_supported_reasoning_efforts(kind, id)
+            .to_vec(),
+        enabled: true,
+    }])
 }
 
 fn run_tool<'a>(
@@ -212,12 +343,12 @@ async fn provider_edges_headers_and_failures() {
         .create_provider(CreateProviderInput {
             kind: ProviderKind::Openai,
             name: "Same".into(),
-            base_url: Some("https://example.test/v1".into()),
-            default_model: "gpt-4o-mini".into(),
-            visible_models: None,
+            api_url: Some("https://example.test/v1".into()),
+            models_url: None,
+            openai_api_mode: None,
+            models: None,
             options: None,
             enabled: None,
-            is_default: None,
             api_key: Some("sk-one".into()),
         })
         .unwrap();
@@ -225,12 +356,12 @@ async fn provider_edges_headers_and_failures() {
         repo.create_provider(CreateProviderInput {
             kind: ProviderKind::Openai,
             name: "Same".into(),
-            base_url: Some("https://example.test/v1".into()),
-            default_model: "gpt-4o-mini".into(),
-            visible_models: None,
+            api_url: Some("https://example.test/v1".into()),
+            models_url: None,
+            openai_api_mode: None,
+            models: None,
             options: None,
             enabled: Some(false),
-            is_default: None,
             api_key: None,
         })
         .unwrap_err()
@@ -251,12 +382,12 @@ async fn provider_edges_headers_and_failures() {
     let failed = repo.create_provider(CreateProviderInput {
         kind: ProviderKind::Openai,
         name: "Rollback".into(),
-        base_url: Some("https://example.test/v1".into()),
-        default_model: "gpt-4o-mini".into(),
-        visible_models: None,
+        api_url: Some("https://example.test/v1".into()),
+        models_url: None,
+        openai_api_mode: None,
+        models: None,
         options: None,
         enabled: Some(false),
-        is_default: None,
         api_key: Some("sk-roll".into()),
     });
     assert!(failed.is_err());
@@ -313,12 +444,12 @@ async fn provider_edges_headers_and_failures() {
             .create_provider(CreateProviderInput {
                 kind: ProviderKind::Openai,
                 name: format!("Probe-{expected:?}"),
-                base_url: Some(format!("{base}/v1")),
-                default_model: "gpt-4o-mini".into(),
-                visible_models: None,
+                api_url: Some(format!("{base}/v1")),
+                models_url: None,
+                openai_api_mode: None,
+                models: None,
                 options: None,
                 enabled: Some(false),
-                is_default: None,
                 api_key: Some("sk".into()),
             })
             .unwrap();
@@ -334,12 +465,12 @@ async fn provider_edges_headers_and_failures() {
         .create_provider(CreateProviderInput {
             kind: ProviderKind::Openai,
             name: "Slow".into(),
-            base_url: Some(format!("{}/v1", hung.base)),
-            default_model: "gpt-4o-mini".into(),
-            visible_models: None,
+            api_url: Some(format!("{}/v1", hung.base)),
+            models_url: None,
+            openai_api_mode: None,
+            models: None,
             options: None,
             enabled: Some(false),
-            is_default: None,
             api_key: Some("sk".into()),
         })
         .unwrap();
@@ -363,12 +494,12 @@ async fn provider_edges_headers_and_failures() {
         .create_provider(CreateProviderInput {
             kind: ProviderKind::Openai,
             name: "Refused".into(),
-            base_url: Some(refused_base),
-            default_model: "gpt-4o-mini".into(),
-            visible_models: None,
+            api_url: Some(refused_base),
+            models_url: None,
+            openai_api_mode: None,
+            models: None,
             options: Some([("allowInsecureHttp".into(), json!(true))].into()),
             enabled: Some(false),
-            is_default: None,
             api_key: Some("sk".into()),
         })
         .unwrap();
@@ -402,12 +533,12 @@ async fn adapter_dialects_and_reasoning_wire() {
         Some(ReasoningEffort::High)
     );
     assert_eq!(
-        effective_reasoning_effort(ProviderKind::OpenaiCompatible, "deepseek-reasoner", None),
+        effective_reasoning_effort(ProviderKind::Openai, "deepseek-reasoner", None),
         Some(ReasoningEffort::Medium)
     );
     assert_eq!(
         effective_reasoning_effort(
-            ProviderKind::OpenaiCompatible,
+            ProviderKind::Openai,
             "deepseek-reasoner",
             Some(ReasoningEffort::Off)
         ),
@@ -415,11 +546,11 @@ async fn adapter_dialects_and_reasoning_wire() {
     );
     assert_eq!(
         effective_reasoning_effort(
-            ProviderKind::OpenaiCompatible,
-            "my-local-model",
-            Some(ReasoningEffort::High)
+            ProviderKind::Google,
+            "gemini-2.5-pro",
+            Some(ReasoningEffort::Medium)
         ),
-        Some(ReasoningEffort::High)
+        Some(ReasoningEffort::Medium)
     );
 
     let llm = crate::tests::scripted_llm().await;
@@ -429,91 +560,109 @@ async fn adapter_dialects_and_reasoning_wire() {
         db.clone(),
         SecretStore::new(db.connection().clone(), cipher.clone()),
     );
+    let custom_efforts = vec![
+        ReasoningEffort::Low,
+        ReasoningEffort::Medium,
+        ReasoningEffort::High,
+    ];
     let cases = [
         (
             ProviderKind::Openai,
             "o4-mini",
-            json!("chat-completions"),
+            OpenaiApiMode::ChatCompletions,
             Some(ReasoningEffort::High),
             "/v1/chat/completions",
             true,
             false,
+            None,
         ),
         (
             ProviderKind::Openai,
             "gpt-4o-mini",
-            json!("chat-completions"),
+            OpenaiApiMode::ChatCompletions,
             Some(ReasoningEffort::High),
             "/v1/chat/completions",
             false,
             false,
+            None,
         ),
         (
             ProviderKind::Openai,
             "o4-mini",
-            json!("responses"),
+            OpenaiApiMode::Responses,
             Some(ReasoningEffort::High),
             "/v1/responses",
             false,
             true,
+            None,
         ),
         (
-            ProviderKind::OpenaiCompatible,
+            ProviderKind::Openai,
             "deepseek-reasoner",
-            json!("chat-completions"),
+            OpenaiApiMode::ChatCompletions,
             None,
             "/v1/chat/completions",
             true,
             false,
+            None,
         ),
         (
-            ProviderKind::OpenaiCompatible,
+            ProviderKind::Openai,
             "deepseek-reasoner",
-            json!("chat-completions"),
+            OpenaiApiMode::ChatCompletions,
             Some(ReasoningEffort::Off),
             "/v1/chat/completions",
             false,
             false,
+            None,
         ),
         (
-            ProviderKind::OpenaiCompatible,
+            ProviderKind::Openai,
             "my-local-model",
-            json!("chat-completions"),
+            OpenaiApiMode::ChatCompletions,
             Some(ReasoningEffort::High),
             "/v1/chat/completions",
             true,
             false,
+            Some(custom_efforts.clone()),
         ),
         (
-            ProviderKind::OpenaiCompatible,
+            ProviderKind::Openai,
             "my-local-model",
-            json!("responses"),
+            OpenaiApiMode::Responses,
             Some(ReasoningEffort::High),
             "/v1/responses",
             false,
             true,
+            Some(custom_efforts),
         ),
     ];
-    for (index, (kind, model, api, effort, path, effort_field, reasoning_object)) in
-        cases.into_iter().enumerate()
+    for (
+        index,
+        (kind, model, mode, effort, path, effort_field, reasoning_object, manual_efforts),
+    ) in cases.into_iter().enumerate()
     {
+        let models = manual_efforts
+            .map(|efforts| {
+                vec![ProviderModelEntry {
+                    id: model.to_owned(),
+                    display_name: None,
+                    source: ModelSource::Manual,
+                    supported_reasoning_efforts: efforts,
+                    enabled: true,
+                }]
+            })
+            .or_else(|| seed_model(kind, model));
         let provider = repo
             .create_provider(CreateProviderInput {
                 kind,
                 name: format!("Wire{index}"),
-                base_url: Some(format!("{}/v1", llm.base)),
-                default_model: model.into(),
-                visible_models: None,
-                options: Some(
-                    [
-                        ("api".into(), api),
-                        ("apiStyle".into(), json!("responses")),
-                        ("wireApi".into(), json!("responses")),
-                    ]
-                    .into(),
-                ),
+                api_url: Some(format!("{}/v1", llm.base)),
+                models_url: None,
+                openai_api_mode: Some(mode),
+                models,
+                options: None,
                 enabled: Some(index != 0),
-                is_default: None,
                 api_key: Some("sk-wire".into()),
             })
             .unwrap();
@@ -561,12 +710,12 @@ async fn adapter_dialects_and_reasoning_wire() {
         .create_provider(CreateProviderInput {
             kind: ProviderKind::Anthropic,
             name: "Anth".into(),
-            base_url: Some(llm.base.clone()),
-            default_model: "claude-sonnet-4-5".into(),
-            visible_models: None,
+            api_url: Some(llm.base.clone()),
+            models_url: None,
+            openai_api_mode: None,
+            models: None,
             options: None,
             enabled: Some(false),
-            is_default: None,
             api_key: Some("sk-anth".into()),
         })
         .unwrap();
@@ -611,14 +760,14 @@ async fn adapter_dialects_and_reasoning_wire() {
 
     let gemini = repo
         .create_provider(CreateProviderInput {
-            kind: ProviderKind::Gemini,
+            kind: ProviderKind::Google,
             name: "Gem".into(),
-            base_url: Some(llm.base.clone()),
-            default_model: "gemini-2.5-flash".into(),
-            visible_models: None,
+            api_url: Some(llm.base.clone()),
+            models_url: None,
+            openai_api_mode: None,
+            models: None,
             options: None,
             enabled: Some(false),
-            is_default: None,
             api_key: Some("gem-key".into()),
         })
         .unwrap();
@@ -659,16 +808,16 @@ async fn adapter_dialects_and_reasoning_wire() {
     assert!(path.contains("/v1beta/models/"), "{path}");
     assert!(path.contains("streamGenerateContent"), "{path}");
 
-    let ollama = repo
+    let local_openai = repo
         .create_provider(CreateProviderInput {
-            kind: ProviderKind::Ollama,
-            name: "Ol".into(),
-            base_url: Some(format!("{}/api/", llm.base)),
-            default_model: "llama3.2".into(),
-            visible_models: None,
+            kind: ProviderKind::Openai,
+            name: "LocalGateway".into(),
+            api_url: Some(format!("{}/v1", llm.base)),
+            models_url: Some(format!("{}/api/tags", llm.base)),
+            openai_api_mode: Some(OpenaiApiMode::ChatCompletions),
+            models: seed_model(ProviderKind::Openai, "llama3.2"),
             options: None,
             enabled: Some(false),
-            is_default: None,
             api_key: Some("local-probe-key".into()),
         })
         .unwrap();
@@ -678,7 +827,7 @@ async fn adapter_dialects_and_reasoning_wire() {
         .push(json!({"finalText": "ollama"}));
     let ol = ChatPersistence::new(db.clone())
         .create_conversation(CreateConversationInput {
-            provider_id: ollama.id,
+            provider_id: local_openai.id,
             model: Some("llama3.2".into()),
             title: Some("ol".into()),
             worklist_id: None,
@@ -686,35 +835,50 @@ async fn adapter_dialects_and_reasoning_wire() {
         .unwrap();
     let before = llm.requests.lock().unwrap().len();
     let agent = agent_for(&db, &cipher);
-    for (index, authorization) in [Some("authorization: bearer local-probe-key"), None]
-        .into_iter()
-        .enumerate()
-    {
+    for (index, expected_chat_auth, expected_models_auth) in [
+        (
+            0usize,
+            Some("authorization: bearer local-probe-key"),
+            Some("authorization: bearer local-probe-key"),
+        ),
+        (1usize, Some("authorization: bearer local"), None),
+    ] {
         if index == 1 {
-            repo.clear_api_key(ollama.id).unwrap();
+            repo.clear_api_key(local_openai.id).unwrap();
         }
+        llm.scripts
+            .lock()
+            .unwrap()
+            .push(json!({"finalText": "ollama"}));
         agent
             .stream_chat(&format!("ol-{index}"), chat_params(ol.id, "Hi"), |_| {})
             .await
             .unwrap();
         assert_eq!(
-            repo.list_models(ollama.id, Duration::from_secs(2))
+            repo.list_models(local_openai.id, Duration::from_secs(2))
                 .await
                 .unwrap(),
             ["llama3.2"]
         );
         let requests = llm.requests.lock().unwrap();
-        for (offset, expected_path) in ["/api/chat", "/api/tags"].into_iter().enumerate() {
-            let (path, _, headers) = &requests[before + index * 2 + offset];
-            assert_eq!(path, expected_path);
-            let headers = headers.to_ascii_lowercase();
-            assert_eq!(
-                headers
-                    .lines()
-                    .find(|line| line.starts_with("authorization:")),
-                authorization
-            );
-        }
+        let (chat_path, _, chat_headers) = &requests[before + index * 2];
+        assert_eq!(chat_path, "/v1/chat/completions");
+        assert_eq!(
+            chat_headers
+                .to_ascii_lowercase()
+                .lines()
+                .find(|line| line.starts_with("authorization:")),
+            expected_chat_auth
+        );
+        let (models_path, _, models_headers) = &requests[before + index * 2 + 1];
+        assert_eq!(models_path, "/api/tags");
+        assert_eq!(
+            models_headers
+                .to_ascii_lowercase()
+                .lines()
+                .find(|line| line.starts_with("authorization:")),
+            expected_models_auth
+        );
     }
 }
 
@@ -759,46 +923,32 @@ async fn reasoning_payloads_preserve_provider_budgets_levels_and_off() {
             json!("max"),
         ),
         (
-            ProviderKind::Gemini,
+            ProviderKind::Google,
             "gemini-2.5-flash",
             None,
             "/generationConfig/thinkingConfig",
             json!({"includeThoughts":true,"thinkingBudget":24576}),
         ),
         (
-            ProviderKind::Gemini,
+            ProviderKind::Google,
             "gemini-2.5-flash",
             Some(ReasoningEffort::Off),
             "/generationConfig/thinkingConfig",
             json!({"thinkingBudget":0}),
         ),
         (
-            ProviderKind::Gemini,
+            ProviderKind::Google,
             "gemini-3-flash-preview",
             Some(ReasoningEffort::Low),
             "/generationConfig/thinkingConfig",
             json!({"includeThoughts":true,"thinkingLevel":"LOW"}),
         ),
         (
-            ProviderKind::Gemini,
+            ProviderKind::Google,
             "gemini-4-argon",
             None,
             "/generationConfig/thinkingConfig",
             Value::Null,
-        ),
-        (
-            ProviderKind::Ollama,
-            "qwen3",
-            Some(ReasoningEffort::Off),
-            "/think",
-            json!(false),
-        ),
-        (
-            ProviderKind::Ollama,
-            "gpt-oss:20b",
-            None,
-            "/think",
-            json!("medium"),
         ),
         (
             ProviderKind::Openai,
@@ -813,17 +963,16 @@ async fn reasoning_payloads_preserve_provider_budgets_levels_and_off() {
             .create_provider(CreateProviderInput {
                 kind,
                 name: format!("Reasoning {index}"),
-                base_url: Some(if kind == ProviderKind::Openai {
+                api_url: Some(if kind == ProviderKind::Openai {
                     format!("{}/v1", llm.base)
                 } else {
                     llm.base.clone()
                 }),
-                default_model: model.into(),
-                visible_models: None,
-                options: (kind == ProviderKind::Openai)
-                    .then(|| [("api".into(), json!("responses"))].into()),
+                models_url: None,
+                openai_api_mode: (kind == ProviderKind::Openai).then_some(OpenaiApiMode::Responses),
+                models: seed_model(kind, model),
+                options: None,
                 enabled: None,
-                is_default: None,
                 api_key: Some("mock-key".into()),
             })
             .unwrap();
@@ -865,52 +1014,73 @@ async fn reasoning_payloads_preserve_provider_budgets_levels_and_off() {
 }
 
 #[tokio::test]
-async fn model_listing_preserves_ids_and_rejects_malformed_lists() {
+async fn model_listing_deduplicates_ids_and_rejects_malformed_lists() {
     let (db, secrets) = open_db();
     let repo = ProvidersRepository::new(db, secrets);
     for (index, (body, expected)) in [
-        (r#"{"data":[{"id":" spaced "},{"id":" legit"},{"id":" spaced "}],"models":[{"name":"models/gemini"}]}"#, vec![" spaced ", " legit", "gemini"]),
-        (r#"{"data":[{"id":"valid"},{"id":13}]}"#, vec!["fallback"]),
-        (r#"{"data":[{"id":"valid"}],"models":[{"name":null}]}"#, vec!["fallback"]),
-    ].into_iter().enumerate() {
+        (
+            r#"{"data":[{"id":" spaced "},{"id":" legit"},{"id":" spaced "}],"models":[{"name":"models/gemini"}]}"#,
+            vec!["spaced", "legit", "gemini"],
+        ),
+        (r#"{"data":[{"id":"valid"},{"id":13}]}"#, vec!["valid"]),
+        (
+            r#"{"data":[{"id":"valid"}],"models":[{"name":null}]}"#,
+            vec!["valid"],
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let server = status_server(200, body, false).await;
-        let provider = repo.create_provider(CreateProviderInput {
-            kind: ProviderKind::OpenaiCompatible, name: format!("Probe{index}"),
-            base_url: Some(server.base), default_model: "fallback".into(),
-            visible_models: None, options: None, enabled: None, is_default: None, api_key: None,
-        }).unwrap();
-        assert_eq!(repo.list_models(provider.id, Duration::from_secs(3)).await.unwrap(), expected);
-        assert_eq!(repo.test_connection(provider.id).await.unwrap().model_count as usize, expected.len());
+        let provider = repo
+            .create_provider(CreateProviderInput {
+                kind: ProviderKind::Openai,
+                name: format!("Probe{index}"),
+                api_url: Some(server.base),
+                models_url: None,
+                openai_api_mode: None,
+                models: None,
+                options: None,
+                enabled: None,
+                api_key: None,
+            })
+            .unwrap();
+        assert_eq!(
+            repo.list_models(provider.id, Duration::from_secs(3))
+                .await
+                .unwrap(),
+            expected
+        );
+        assert_eq!(
+            repo.test_connection(provider.id).await.unwrap().model_count as usize,
+            expected.len()
+        );
     }
 }
 
 #[tokio::test]
-async fn model_probe_falls_back_when_the_success_body_is_truncated() {
+async fn model_probe_reports_error_when_the_success_body_is_truncated() {
     let server = status_server_with_length(200, r#"{"data":["#, false, 100, "").await;
     let (db, secrets) = open_db();
     let repo = ProvidersRepository::new(db, secrets);
     let provider = repo
         .create_provider(CreateProviderInput {
-            kind: ProviderKind::OpenaiCompatible,
+            kind: ProviderKind::Openai,
             name: "Truncated probe".into(),
-            base_url: Some(server.base),
-            default_model: "fallback".into(),
-            visible_models: None,
+            api_url: Some(server.base),
+            models_url: None,
+            openai_api_mode: None,
+            models: None,
             options: None,
             enabled: None,
-            is_default: None,
             api_key: None,
         })
         .unwrap();
-    assert_eq!(
+    assert!(
         repo.list_models(provider.id, Duration::from_secs(2))
             .await
-            .unwrap(),
-        ["fallback"]
+            .is_err()
     );
-    let test = repo.test_connection(provider.id).await.unwrap();
-    assert!(test.ok);
-    assert_eq!(test.model_count, 1);
 }
 
 fn chat_params(conversation_id: i64, prompt: &str) -> AgentStreamStartParams {
@@ -957,14 +1127,14 @@ async fn scoped_conversation_uses_whole_library_prompt_and_scoped_tools() {
     );
     let provider = providers
         .create_provider(CreateProviderInput {
-            kind: ProviderKind::OpenaiCompatible,
+            kind: ProviderKind::Openai,
             name: "Scoped".into(),
-            base_url: Some(format!("{}/v1", llm.base)),
-            default_model: "gpt-4o-mini".into(),
-            visible_models: None,
+            api_url: Some(format!("{}/v1", llm.base)),
+            models_url: None,
+            openai_api_mode: Some(OpenaiApiMode::ChatCompletions),
+            models: seed_model(ProviderKind::Openai, "gpt-4o-mini"),
             options: None,
             enabled: None,
-            is_default: None,
             api_key: None,
         })
         .unwrap();
@@ -1033,12 +1203,12 @@ async fn ts_rows_replay_block_order_signed_thinking_and_tool_errors() {
         .create_provider(CreateProviderInput {
             kind: ProviderKind::Anthropic,
             name: "TS replay".into(),
-            base_url: Some(llm.base.clone()),
-            default_model: "claude-sonnet-4-5".into(),
-            visible_models: None,
+            api_url: Some(llm.base.clone()),
+            models_url: None,
+            openai_api_mode: None,
+            models: seed_model(ProviderKind::Anthropic, "claude-sonnet-4-5"),
             options: None,
             enabled: None,
-            is_default: None,
             api_key: Some("local-key".into()),
         })
         .unwrap();
@@ -1120,14 +1290,14 @@ fn transcript_conversation(base: &str) -> (AgentService, ChatPersistence, i64) {
     );
     let provider = repo
         .create_provider(CreateProviderInput {
-            kind: ProviderKind::OpenaiCompatible,
+            kind: ProviderKind::Openai,
             name: "Transcript".into(),
-            base_url: Some(format!("{base}/v1")),
-            default_model: "gpt-4o-mini".into(),
-            visible_models: None,
+            api_url: Some(format!("{base}/v1")),
+            models_url: None,
+            openai_api_mode: Some(OpenaiApiMode::ChatCompletions),
+            models: seed_model(ProviderKind::Openai, "gpt-4o-mini"),
             options: None,
             enabled: None,
-            is_default: None,
             api_key: None,
         })
         .unwrap();
@@ -1879,14 +2049,14 @@ async fn agent_applies_a_tanstack_compaction_checkpoint_only_to_its_matching_pre
     );
     let provider = repo
         .create_provider(CreateProviderInput {
-            kind: ProviderKind::OpenaiCompatible,
+            kind: ProviderKind::Openai,
             name: "TS compaction".into(),
-            base_url: Some(format!("{}/v1", llm.base)),
-            default_model: "gpt-4o-mini".into(),
-            visible_models: None,
+            api_url: Some(format!("{}/v1", llm.base)),
+            models_url: None,
+            openai_api_mode: Some(OpenaiApiMode::ChatCompletions),
+            models: seed_model(ProviderKind::Openai, "gpt-4o-mini"),
             options: None,
             enabled: None,
-            is_default: None,
             api_key: None,
         })
         .unwrap();
@@ -1984,14 +2154,14 @@ async fn running_agent_preserves_prompt_text_and_classifies_provider_failures() 
     ] {
         let provider = repo
             .create_provider(CreateProviderInput {
-                kind: ProviderKind::OpenaiCompatible,
+                kind: ProviderKind::Openai,
                 name: format!("{code:?}"),
-                base_url: Some(format!("{base}/v1")),
-                default_model: "gpt-4o-mini".into(),
-                visible_models: None,
+                api_url: Some(format!("{base}/v1")),
+                models_url: None,
+                openai_api_mode: Some(OpenaiApiMode::ChatCompletions),
+                models: seed_model(ProviderKind::Openai, "gpt-4o-mini"),
                 options: None,
                 enabled: None,
-                is_default: None,
                 api_key: None,
             })
             .unwrap();
@@ -2047,12 +2217,12 @@ async fn anthropic_multipart_thinking_and_native_signatures_survive_replay() {
         .create_provider(CreateProviderInput {
             kind: ProviderKind::Anthropic,
             name: "Thinking".into(),
-            base_url: Some(llm.base.clone()),
-            default_model: "claude-sonnet-4-5".into(),
-            visible_models: None,
+            api_url: Some(llm.base.clone()),
+            models_url: None,
+            openai_api_mode: None,
+            models: seed_model(ProviderKind::Anthropic, "claude-sonnet-4-5"),
             options: None,
             enabled: None,
-            is_default: None,
             api_key: Some("loopback-key".into()),
         })
         .unwrap();
@@ -2134,12 +2304,12 @@ async fn anthropic_stream_keeps_interleaved_parts_in_wire_and_history() {
     .create_provider(CreateProviderInput {
         kind: ProviderKind::Anthropic,
         name: "Interleaved parts".into(),
-        base_url: Some(llm.base.clone()),
-        default_model: "claude-sonnet-4-5".into(),
-        visible_models: None,
+        api_url: Some(llm.base.clone()),
+        models_url: None,
+        openai_api_mode: None,
+        models: seed_model(ProviderKind::Anthropic, "claude-sonnet-4-5"),
         options: None,
         enabled: None,
-        is_default: None,
         api_key: Some("loopback-key".into()),
     })
     .unwrap();
@@ -2308,14 +2478,14 @@ async fn concurrent_chats_stay_scoped_and_aborted_runs_release_their_claim() {
     );
     let provider = providers
         .create_provider(CreateProviderInput {
-            kind: ProviderKind::OpenaiCompatible,
+            kind: ProviderKind::Openai,
             name: "Isolated".into(),
-            base_url: Some(format!("{}/v1", llm.base)),
-            default_model: "gpt-4o-mini".into(),
-            visible_models: None,
+            api_url: Some(format!("{}/v1", llm.base)),
+            models_url: None,
+            openai_api_mode: Some(OpenaiApiMode::ChatCompletions),
+            models: seed_model(ProviderKind::Openai, "gpt-4o-mini"),
             options: None,
             enabled: None,
-            is_default: None,
             api_key: None,
         })
         .unwrap();
@@ -2443,6 +2613,7 @@ fn agent_with_skills(
             default_worklist_id: Some(db.default_worklist_id()),
             media: Arc::new(RecordingMedia {
                 transcodes: Mutex::new(Vec::new()),
+                dsp: Mutex::new(DspWorkspaceSettings::default()),
             }),
             emit: Arc::new(|_| {}),
             on_edit: Arc::new(|_| {}),
@@ -2475,6 +2646,7 @@ async fn library_tools_cover_every_name() {
     let receipt_sink = receipts.clone();
     let media = Arc::new(RecordingMedia {
         transcodes: Mutex::new(Vec::new()),
+        dsp: Mutex::new(DspWorkspaceSettings::default()),
     });
     let media_read = media.clone();
     let tools = create_library_tools(LibraryToolsDeps {
@@ -2723,10 +2895,164 @@ async fn library_tools_cover_every_name() {
 }
 
 #[tokio::test]
+async fn library_tools_register_18_tools_9_skills_and_enforce_slot_b_backup_with_anti_clip_preamp()
+{
+    assert_eq!(crate::tool_names().len(), 18);
+    assert_eq!(crate::tool_name::ALL.len(), 18);
+    assert_eq!(crate::tool_name::WRITES.len(), 6);
+    assert!(crate::tool_name::WRITES.contains(&crate::tool_name::APPLY_DSP_PRESET));
+    assert_eq!(crate::builtin_skill_parse_count(), 9);
+
+    let (db, _secrets) = open_db();
+    let repo = LibraryRepository::new(db.clone());
+    let report = repo
+        .upsert_tracks(&[
+            sample_track("/music/ed1.flac", "Artist"),
+            sample_track("/music/ed2.flac", "Artist"),
+            sample_track("/music/ed3.flac", "Artist"),
+        ])
+        .unwrap();
+    let mut ids: Vec<i64> = report.track_ids_by_key.values().copied().collect();
+    ids.sort_unstable();
+
+    let prior_preset = DspPreset {
+        id: "prior-ref".to_owned(),
+        name: "Prior Reference".to_owned(),
+        nodes: vec![DspChainNode {
+            id: "peq-1".to_owned(),
+            enabled: true,
+            processor: DspProcessorConfig::ParametricEq(ParametricEqConfig {
+                curve: rv_core::EqCurvePreset::Custom,
+                auto_preamp: true,
+                preamp_db: -2.0,
+                bands: vec![PeqBandConfig {
+                    enabled: true,
+                    kind: PeqFilterKind::Peaking,
+                    freq_hz: 1_000.0,
+                    gain_db: 1.5,
+                    q: 1.2,
+                    channel: PeqChannelTarget::StereoLinked,
+                }],
+            }),
+        }],
+    };
+    let media = Arc::new(RecordingMedia {
+        transcodes: Mutex::new(Vec::new()),
+        dsp: Mutex::new(DspWorkspaceSettings {
+            enabled: true,
+            nodes: prior_preset.nodes.clone(),
+            selected_preset_id: Some("prior-ref".to_owned()),
+            presets: vec![prior_preset],
+        }),
+    });
+    let tools = create_library_tools(LibraryToolsDeps {
+        db: db.clone(),
+        default_worklist_id: Some(db.default_worklist_id()),
+        media,
+        emit: Arc::new(|_| {}),
+        on_edit: Arc::new(|_| {}),
+    });
+    assert_eq!(tools.len(), 18);
+
+    // Forensics & comparison ranking (pass worst first to prove ranking sorts it).
+    let cmp_in = vec![ids[2], ids[1], ids[0]];
+    let forensics_out = run_tool(
+        &tools,
+        crate::tool_name::ANALYZE_AUDIO_FORENSICS,
+        json!({"trackIds": cmp_in, "forceReanalyze": true}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        forensics_out.as_json().unwrap().as_array().unwrap().len(),
+        3
+    );
+
+    // Snake case is rejected.
+    assert!(
+        run_tool(
+            &tools,
+            crate::tool_name::ANALYZE_AUDIO_FORENSICS,
+            json!({"track_ids": ids}),
+        )
+        .await
+        .is_err()
+    );
+
+    let cmp_out = run_tool(
+        &tools,
+        crate::tool_name::COMPARE_TRACK_MASTERINGS,
+        json!({"trackIds": [ids[2], ids[1], ids[0]]}),
+    )
+    .await
+    .unwrap();
+    let cmp_json = cmp_out.as_json().unwrap();
+    // variant 0 (ids[2]) is VerifiedLossless DR13, variant 1 (ids[1]) is PaddedBitDepth,
+    // variant 2 (ids[0]) is clipped SuspectLossyTranscode.
+    assert_eq!(cmp_json["recommendedTrackId"], ids[2]);
+    let ranked = cmp_json["ranked"].as_array().unwrap();
+    assert_eq!(ranked[0]["trackId"], ids[2]);
+    assert_eq!(ranked[1]["trackId"], ids[1]);
+    assert_eq!(ranked[2]["trackId"], ids[0]);
+
+    let initial_dsp = run_tool(&tools, crate::tool_name::GET_DSP_CHAIN, json!({}))
+        .await
+        .unwrap();
+    assert_eq!(
+        initial_dsp.as_json().unwrap()["presets"][0]["name"],
+        "Prior Reference"
+    );
+
+    // Apply +9.0 dB bass boost even with preampDb=0.0 -> must preserve Prior Reference in presets and set preampDb <= -9.2.
+    let applied = run_tool(
+        &tools,
+        crate::tool_name::APPLY_DSP_PRESET,
+        json!({
+            "preset": {
+                "id": "harman-bass",
+                "name": "Harman Bass Boost",
+                "nodes": [{
+                    "id": "peq-bass",
+                    "enabled": true,
+                    "processor": {
+                        "kind": "parametric-eq",
+                        "curve": "custom",
+                        "preampDb": 0.0,
+                        "autoPreamp": false,
+                        "bands": [{
+                            "enabled": true,
+                            "kind": "low-shelf",
+                            "freqHz": 105.0,
+                            "gainDb": 9.0,
+                            "q": 0.707,
+                            "channel": "stereo-linked"
+                        }]
+                    }
+                }]
+            },
+            "enableDsp": true
+        }),
+    )
+    .await
+    .unwrap();
+    let applied_json = applied.as_json().unwrap();
+    assert_eq!(applied_json["enabled"], true);
+    assert_eq!(applied_json["selectedPresetId"], "harman-bass");
+    assert_eq!(applied_json["presets"][0]["name"], "Prior Reference");
+    assert_eq!(applied_json["presets"][1]["name"], "Harman Bass Boost");
+    let preamp = applied_json["nodes"][0]["processor"]["preampDb"]
+        .as_f64()
+        .unwrap();
+    assert!(
+        preamp <= -9.2,
+        "expected anti-clipping preamp <= -9.2 dB for +9.0 dB boost, got {preamp}"
+    );
+}
+
+#[tokio::test]
 async fn skills_reject_disabled_only_and_traversal() {
-    let dir = tempfile::tempdir().unwrap();
     let (db, _) = open_db();
-    let skills = SkillsService::new(db, dir.path());
+    let skills = SkillsService::new_sqlite(db);
     assert!(
         skills
             .list()
@@ -2734,31 +3060,48 @@ async fn skills_reject_disabled_only_and_traversal() {
             .iter()
             .any(|skill| skill.name == "tag-conventions")
     );
-    skills.set_enabled("album-cleanup", false).unwrap();
-    let err = skills.tools(None).unwrap()[0]
-        .run(json!({"name": "album-cleanup"}))
-        .await
-        .unwrap_err();
-    assert!(err.to_string().contains("disabled") || err.to_string().contains("not allowed"));
-    skills.set_enabled("album-cleanup", true).unwrap();
+    // Built-in skills cannot be disabled.
+    assert_eq!(
+        skills.set_enabled("album-cleanup", false).unwrap_err().code,
+        RpcErrorCode::Conflict
+    );
     let only = skills.tools(Some(&["tag-conventions".into()])).unwrap();
     assert!(only[0].run(json!({"name": "album-cleanup"})).await.is_err());
-    let stage = dir.path().join("bundle");
-    std::fs::create_dir_all(stage.join("notes")).unwrap();
-    std::fs::write(
-        stage.join("SKILL.md"),
-        "---\nname: demo-skill\ndescription: Demo.\nmetadata:\n  owner: cats\n---\nBody.\n",
-    )
-    .unwrap();
-    std::fs::write(stage.join("notes").join("guide.txt"), "guide").unwrap();
-    skills.install(stage.to_str().unwrap(), false).unwrap();
-    assert!(skills.install(stage.to_str().unwrap(), false).is_err());
-    skills.install(stage.to_str().unwrap(), true).unwrap();
+
+    skills
+        .create_user_skill(SaveUserSkillInput {
+            original_name: None,
+            name: "demo-skill".to_owned(),
+            display_name: Some("Demo".to_owned()),
+            description: "Demo.".to_owned(),
+            allowed_tools: vec![],
+            markdown_body: "Body.\n".to_owned(),
+            enabled: true,
+        })
+        .unwrap();
+    skills
+        .set_user_skill_resource("demo-skill", "references/guide.txt", b"guide")
+        .unwrap();
+    assert_eq!(
+        skills
+            .create_user_skill(SaveUserSkillInput {
+                original_name: None,
+                name: "demo-skill".to_owned(),
+                display_name: None,
+                description: "Dup.".to_owned(),
+                allowed_tools: vec![],
+                markdown_body: "Dup.\n".to_owned(),
+                enabled: true,
+            })
+            .unwrap_err()
+            .code,
+        RpcErrorCode::AlreadyExists
+    );
     let tools = skills.tools(None).unwrap();
     let loaded = tools[0].run(json!({"name": "demo-skill"})).await.unwrap();
     assert!(loaded.as_text().unwrap().contains("Body"));
     let resource = tools[1]
-        .run(json!({"name": "demo-skill", "path": "notes/guide.txt"}))
+        .run(json!({"name": "demo-skill", "path": "references/guide.txt"}))
         .await
         .unwrap();
     assert_eq!(resource.as_text().unwrap(), "guide");
@@ -2769,34 +3112,26 @@ async fn skills_reject_disabled_only_and_traversal() {
             .is_err()
     );
     skills.set_enabled("demo-skill", false).unwrap();
+    let err = skills.tools(None).unwrap()[0]
+        .run(json!({"name": "demo-skill"}))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("disabled") || err.to_string().contains("not allowed"));
     assert!(
         skills.tools(None).unwrap()[1]
-            .run(json!({"name": "demo-skill", "path": "notes/guide.txt"}))
+            .run(json!({"name": "demo-skill", "path": "references/guide.txt"}))
             .await
             .is_err()
     );
-    skills.remove("demo-skill").unwrap();
+    skills.delete_skill("demo-skill").unwrap();
     assert!(skills.get("demo-skill").is_err());
-    #[cfg(unix)]
-    {
-        let outside = dir.path().join("outside");
-        std::fs::create_dir_all(&outside).unwrap();
-        std::os::unix::fs::symlink(&outside, stage.join("link")).unwrap();
-        assert_eq!(
-            skills
-                .install(stage.to_str().unwrap(), true)
-                .unwrap_err()
-                .code,
-            RpcErrorCode::SkillInvalid
-        );
-    }
 }
 
 #[tokio::test]
-async fn skill_catalog_embeds_assets_skills_and_supports_user_overrides() {
-    let dir = tempfile::tempdir().unwrap();
+async fn skill_catalog_embeds_assets_skills_and_protects_builtins_while_storing_user_skills_in_sqlite()
+ {
     let (db, _) = open_db();
-    let skills = SkillsService::new(db, dir.path());
+    let skills = SkillsService::new_sqlite(db);
     let catalog = skills.list().unwrap();
     assert_eq!(
         catalog
@@ -2806,6 +3141,8 @@ async fn skill_catalog_embeds_assets_skills_and_supports_user_overrides() {
         [
             "album-cleanup",
             "artist-normalization",
+            "audio-forensics",
+            "headphone-eq-tuning",
             "import-new-music",
             "library-health-check",
             "metadata-lookup",
@@ -2816,7 +3153,7 @@ async fn skill_catalog_embeds_assets_skills_and_supports_user_overrides() {
     assert!(
         catalog
             .iter()
-            .all(|item| item.source == rv_core::SkillSourceKind::Builtin)
+            .all(|item| item.source == rv_core::SkillSourceKind::Builtin && item.enabled)
     );
     for item in &catalog {
         if item.name == "tag-conventions" {
@@ -2840,20 +3177,37 @@ async fn skill_catalog_embeds_assets_skills_and_supports_user_overrides() {
         assert_eq!(detail.raw_markdown, expected_raw);
     }
 
-    let source = dir.path().join("custom");
-    std::fs::create_dir(&source).unwrap();
-    std::fs::write(
-        source.join("SKILL.md"),
-        "---\r\nname: album-cleanup\r\ndescription: Local rules. # comment\r\nallowed-tools: [get_tracks, list_values]\r\n---\r\nLocal body.\r\n",
-    )
-    .unwrap();
-    let installed = skills.install(source.to_str().unwrap(), false).unwrap();
-    assert_eq!(installed.allowed_tools, ["get_tracks", "list_values"]);
-    let path = installed.dir_path.unwrap();
-    skills.install(&path, true).unwrap();
-    let detail = skills.get("album-cleanup").unwrap();
-    assert_eq!(detail.body, "Local body.\r\n");
-    assert_eq!(detail.summary.source, rv_core::SkillSourceKind::User);
+    // Built-in names cannot be overwritten by user skills.
+    assert_eq!(
+        skills
+            .create_user_skill(SaveUserSkillInput {
+                original_name: None,
+                name: "album-cleanup".to_owned(),
+                display_name: None,
+                description: "Attempted override.".to_owned(),
+                allowed_tools: vec![],
+                markdown_body: "Not allowed.".to_owned(),
+                enabled: true,
+            })
+            .unwrap_err()
+            .code,
+        RpcErrorCode::Conflict
+    );
+
+    let created = skills
+        .create_user_skill(SaveUserSkillInput {
+            original_name: None,
+            name: "custom-album-rules".to_owned(),
+            display_name: Some("Custom Album Rules".to_owned()),
+            description: "Local rules.".to_owned(),
+            allowed_tools: vec!["get_tracks".to_owned(), "list_values".to_owned()],
+            markdown_body: "Local body.".to_owned(),
+            enabled: true,
+        })
+        .unwrap();
+    assert_eq!(created.summary.allowed_tools, ["get_tracks", "list_values"]);
+    assert_eq!(created.body, "Local body.");
+    assert_eq!(created.summary.source, rv_core::SkillSourceKind::User);
 
     let integration = skills
         .agent_integration(None, ProviderKind::Anthropic)
@@ -2862,7 +3216,7 @@ async fn skill_catalog_embeds_assets_skills_and_supports_user_overrides() {
     assert!(
         integration
             .instructions
-            .contains("<skill name=\"album-cleanup\">Local rules.</skill>")
+            .contains("<skill name=\"custom-album-rules\">Local rules.</skill>")
     );
     assert!(!integration.instructions.contains("Local body."));
     assert!(
@@ -2885,27 +3239,6 @@ Body"
         )
         .is_err()
     );
-
-    #[cfg(unix)]
-    {
-        let installed = std::path::Path::new(&path);
-        let nested = installed.join("notes");
-        std::fs::create_dir(&nested).unwrap();
-        std::fs::write(nested.join("real.md"), "secret").unwrap();
-        std::os::unix::fs::symlink(nested, installed.join("alias")).unwrap();
-        assert!(
-            integration.tools[1]
-                .run(json!({"skill":"album-cleanup","path":"alias/real.md"}))
-                .await
-                .is_err()
-        );
-        std::fs::remove_file(installed.join("SKILL.md")).unwrap();
-        std::os::unix::fs::symlink(source.join("SKILL.md"), installed.join("SKILL.md")).unwrap();
-        assert_eq!(
-            skills.get("album-cleanup").unwrap().summary.source,
-            rv_core::SkillSourceKind::Builtin
-        );
-    }
 }
 
 #[tokio::test]
@@ -2913,33 +3246,37 @@ async fn skill_activation_and_resource_results_match_agent_wire_shapes() {
     let llm = crate::tests::scripted_llm().await;
     let dir = tempfile::tempdir().unwrap();
     let (db, _) = open_db();
-    let source = dir.path().join("fixture");
-    for name in ["references", "assets", "scripts", "notes"] {
-        std::fs::create_dir_all(source.join(name)).unwrap();
+    let legacy_skill_dir = dir.path().join("skills").join("custom-cleanup");
+    for name in ["references", "assets", "notes"] {
+        std::fs::create_dir_all(legacy_skill_dir.join(name)).unwrap();
     }
-    std::fs::write(source.join("SKILL.md"), "---\nname: album-cleanup\ndescription: Example cleanup. Trigger phrases: fix my tags.\ncompatibility: Local files\n---\nUse the custom workflow.\n").unwrap();
-    std::fs::write(source.join("references/guide.md"), "A local guide.").unwrap();
-    std::fs::write(source.join("assets/detail.bin"), [0x00, 0xff]).unwrap();
-    std::fs::write(source.join("scripts/helper.sh"), "exit 0").unwrap();
-    std::fs::write(source.join("notes/hidden.txt"), "private").unwrap();
+    std::fs::write(
+        legacy_skill_dir.join("SKILL.md"),
+        "---\nname: custom-cleanup\ndescription: Example cleanup. Trigger phrases: fix my tags.\ncompatibility: Local files\n---\nUse the custom workflow.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        legacy_skill_dir.join("references/guide.md"),
+        "A local guide.",
+    )
+    .unwrap();
+    std::fs::write(legacy_skill_dir.join("assets/detail.bin"), [0x00, 0xff]).unwrap();
+    std::fs::write(legacy_skill_dir.join("notes/hidden.txt"), "private").unwrap();
+    // One-time legacy disk folder import brings `custom-cleanup` + `references/*` + `assets/*` into SQLite!
     let skills = SkillsService::new(db.clone(), dir.path());
-    skills.install(source.to_str().unwrap(), false).unwrap();
-    let selected = ["album-cleanup".to_owned()];
+    let selected = ["custom-cleanup".to_owned()];
     let integration = skills
         .agent_integration(Some(&selected), ProviderKind::Openai)
         .unwrap();
     assert!(integration.instructions.contains("## Available skills"));
     let load = &integration.tools[0];
     let read = &integration.tools[1];
-    let args = json!({"name":"album-cleanup"});
+    let args = json!({"name":"custom-cleanup"});
     let loaded = load.run(args.clone()).await.unwrap();
     let loaded = loaded.as_json().unwrap();
     assert_eq!(loaded["content"], "Use the custom workflow.");
     assert_eq!(loaded["compatibility"], "Local files");
-    assert_eq!(
-        loaded["scripts"],
-        json!([{"path":"scripts/helper.sh","executable":false,"reason":"no-runtime"}])
-    );
+    assert_eq!(loaded["scripts"], json!([]));
     assert_eq!(loaded["resources"].as_array().unwrap().len(), 2);
     let repeat = load.run(args).await.unwrap();
     assert!(
@@ -2949,15 +3286,15 @@ async fn skill_activation_and_resource_results_match_agent_wire_shapes() {
             .contains("already loaded")
     );
     let binary = read
-        .run(json!({"skill":"album-cleanup","path":"assets/detail.bin"}))
+        .run(json!({"skill":"custom-cleanup","path":"assets/detail.bin"}))
         .await
         .unwrap();
     assert_eq!(
         binary.as_json().unwrap(),
-        &json!({"skill":"album-cleanup","path":"assets/detail.bin","content":"AP8=","encoding":"base64"})
+        &json!({"skill":"custom-cleanup","path":"assets/detail.bin","content":"AP8=","encoding":"base64"})
     );
     assert!(
-        read.run(json!({"skill":"album-cleanup","path":"notes/hidden.txt"}))
+        read.run(json!({"skill":"custom-cleanup","path":"notes/hidden.txt"}))
             .await
             .is_err()
     );
@@ -2969,14 +3306,14 @@ async fn skill_activation_and_resource_results_match_agent_wire_shapes() {
     );
     let provider = repo
         .create_provider(CreateProviderInput {
-            kind: ProviderKind::OpenaiCompatible,
+            kind: ProviderKind::Openai,
             name: "Skills wire".into(),
-            base_url: Some(format!("{}/v1", llm.base)),
-            default_model: "gpt-4o-mini".into(),
-            visible_models: None,
+            api_url: Some(format!("{}/v1", llm.base)),
+            models_url: None,
+            openai_api_mode: Some(OpenaiApiMode::ChatCompletions),
+            models: seed_model(ProviderKind::Openai, "gpt-4o-mini"),
             options: None,
             enabled: None,
-            is_default: None,
             api_key: None,
         })
         .unwrap();
@@ -2991,8 +3328,8 @@ async fn skill_activation_and_resource_results_match_agent_wire_shapes() {
         .unwrap();
     llm.scripts.lock().unwrap().push(json!({
         "toolCalls":[
-            {"toolName":"load_skill","args":{"name":"album-cleanup"}},
-            {"toolName":"read_skill_resource","args":{"skill":"album-cleanup","path":"references/guide.md"}}
+            {"toolName":"load_skill","args":{"name":"custom-cleanup"}},
+            {"toolName":"read_skill_resource","args":{"skill":"custom-cleanup","path":"references/guide.md"}}
         ],
         "finalText":"Read the workflow."
     }));
@@ -3030,7 +3367,7 @@ async fn skill_activation_and_resource_results_match_agent_wire_shapes() {
         assert!(branch["properties"].get("mime").is_none());
     }
     assert!(chunks.iter().any(|chunk| chunk["name"] == "skills:state"
-        && chunk["value"]["catalog"][0]["name"] == "album-cleanup"
+        && chunk["value"]["catalog"][0]["name"] == "custom-cleanup"
         && chunk["value"]["activated"] == json!([])));
     let stored = store.load_stored_messages(conv.id).unwrap();
     let results: Vec<_> = stored
@@ -3041,7 +3378,7 @@ async fn skill_activation_and_resource_results_match_agent_wire_shapes() {
     assert_eq!(results[0]["content"], "Use the custom workflow.");
     assert_eq!(
         results[1],
-        json!({"skill":"album-cleanup","path":"references/guide.md","content":"A local guide.","encoding":"utf8"})
+        json!({"skill":"custom-cleanup","path":"references/guide.md","content":"A local guide.","encoding":"utf8"})
     );
 }
 
@@ -3051,14 +3388,14 @@ async fn persistence_keeps_rows_and_drops_only_conversation_meta() {
     let repo = ProvidersRepository::new(db.clone(), secrets);
     let provider = repo
         .create_provider(CreateProviderInput {
-            kind: ProviderKind::Ollama,
+            kind: ProviderKind::Openai,
             name: "Local".into(),
-            base_url: None,
-            default_model: "llama3.2".into(),
-            visible_models: None,
+            api_url: Some("http://127.0.0.1:11434/v1".into()),
+            models_url: None,
+            openai_api_mode: Some(OpenaiApiMode::ChatCompletions),
+            models: seed_model(ProviderKind::Openai, "llama3.2"),
             options: None,
             enabled: None,
-            is_default: None,
             api_key: None,
         })
         .unwrap();
@@ -3170,12 +3507,12 @@ async fn agent_multiturn_usage_cancel_and_compact() {
         .create_provider(CreateProviderInput {
             kind: ProviderKind::Openai,
             name: "Agent".into(),
-            base_url: Some(format!("{}/v1", llm.base)),
-            default_model: "gpt-4o-mini".into(),
-            visible_models: None,
-            options: Some([("api".into(), json!("chat-completions"))].into()),
+            api_url: Some(format!("{}/v1", llm.base)),
+            models_url: None,
+            openai_api_mode: Some(OpenaiApiMode::ChatCompletions),
+            models: seed_model(ProviderKind::Openai, "gpt-4o-mini"),
+            options: None,
             enabled: None,
-            is_default: None,
             api_key: Some("sk".into()),
         })
         .unwrap();
@@ -3203,6 +3540,7 @@ async fn agent_multiturn_usage_cancel_and_compact() {
             default_worklist_id: Some(db.default_worklist_id()),
             media: Arc::new(RecordingMedia {
                 transcodes: Mutex::new(Vec::new()),
+                dsp: Mutex::new(DspWorkspaceSettings::default()),
             }),
             emit: Arc::new(|_| {}),
             on_edit: Arc::new(move |receipt: EditReceipt| {
@@ -3524,16 +3862,16 @@ async fn agent_multiturn_usage_cancel_and_compact() {
         .create_provider(CreateProviderInput {
             kind: ProviderKind::Openai,
             name: "Fallback".into(),
-            base_url: Some(format!("{}/v1", llm.base)),
-            default_model: "gpt-4o-mini".into(),
-            visible_models: None,
+            api_url: Some(format!("{}/v1", llm.base)),
+            models_url: None,
+            openai_api_mode: Some(OpenaiApiMode::ChatCompletions),
+            models: seed_model(ProviderKind::Openai, "gpt-4o-mini"),
             options: None,
             enabled: None,
-            is_default: None,
             api_key: Some("sk2".into()),
         })
         .unwrap();
-    assert!(fallback.is_default);
+    assert!(fallback.enabled);
     llm.scripts
         .lock()
         .unwrap()
@@ -3711,6 +4049,7 @@ async fn mcp_streamable_json_sse_and_oauth() {
             enabled: Some(false),
             tool_policy: None,
             auth_kind: None,
+            proxy_override: None,
             client_id: None,
             allow_insecure_http: Some(false),
             secret: None,
@@ -3725,14 +4064,23 @@ async fn mcp_streamable_json_sse_and_oauth() {
             name: "Docs".into(),
             url: format!("{}/mcp", server.base),
             enabled: Some(true),
-            tool_policy: Some([("hidden".into(), false)].into()),
+            tool_policy: Some(
+                [
+                    ("hidden".into(), rv_core::McpToolPolicy::Disabled),
+                    ("ping".into(), rv_core::McpToolPolicy::AlwaysAllow),
+                    ("blank".into(), rv_core::McpToolPolicy::AlwaysAllow),
+                ]
+                .into(),
+            ),
             auth_kind: Some(McpAuthKind::Token),
+            proxy_override: None,
             client_id: None,
             allow_insecure_http: Some(false),
             secret: Some(McpSecretInput {
                 token: Some("access-1".into()),
                 headers: None,
                 client_secret: None,
+                proxy_password: None,
             }),
         })
         .unwrap();
@@ -3740,14 +4088,15 @@ async fn mcp_streamable_json_sse_and_oauth() {
     assert_eq!(status.state, McpConnectionState::Connected);
     let tools = manager.list_tools(Some(json_server.id)).unwrap();
     assert!(
-        tools
-            .iter()
-            .any(|tool| tool.raw_name == "hidden" && !tool.enabled)
+        tools.iter().any(
+            |tool| tool.raw_name == "hidden" && tool.policy == rv_core::McpToolPolicy::Disabled
+        )
     );
     assert!(
         tools
             .iter()
-            .any(|tool| tool.raw_name == "ping" && tool.enabled)
+            .any(|tool| tool.raw_name == "ping"
+                && tool.policy == rv_core::McpToolPolicy::AlwaysAllow)
     );
     assert!(
         tools
@@ -3793,12 +4142,12 @@ async fn mcp_streamable_json_sse_and_oauth() {
     .create_provider(CreateProviderInput {
         kind: ProviderKind::Openai,
         name: "McpAgent".into(),
-        base_url: Some(format!("{}/v1", llm.base)),
-        default_model: "gpt-4o-mini".into(),
-        visible_models: None,
-        options: Some([("api".into(), json!("chat-completions"))].into()),
+        api_url: Some(format!("{}/v1", llm.base)),
+        models_url: None,
+        openai_api_mode: Some(OpenaiApiMode::ChatCompletions),
+        models: seed_model(ProviderKind::Openai, "gpt-4o-mini"),
+        options: None,
         enabled: None,
-        is_default: None,
         api_key: Some("sk".into()),
     })
     .unwrap();
@@ -3835,6 +4184,7 @@ async fn mcp_streamable_json_sse_and_oauth() {
             default_worklist_id: Some(db.default_worklist_id()),
             media: Arc::new(RecordingMedia {
                 transcodes: Mutex::new(Vec::new()),
+                dsp: Mutex::new(DspWorkspaceSettings::default()),
             }),
             emit: Arc::new(|_| {}),
             on_edit: Arc::new(|_| {}),
@@ -3920,12 +4270,14 @@ async fn mcp_streamable_json_sse_and_oauth() {
             enabled: Some(true),
             tool_policy: None,
             auth_kind: Some(McpAuthKind::Headers),
+            proxy_override: None,
             client_id: None,
             allow_insecure_http: None,
             secret: Some(McpSecretInput {
                 token: None,
                 headers: Some([("X-Test".into(), "1".into())].into()),
                 client_secret: None,
+                proxy_password: None,
             }),
         })
         .unwrap();
@@ -3941,6 +4293,7 @@ async fn mcp_streamable_json_sse_and_oauth() {
             enabled: Some(false),
             tool_policy: None,
             auth_kind: None,
+            proxy_override: None,
             client_id: None,
             allow_insecure_http: None,
         })
@@ -3955,6 +4308,7 @@ async fn mcp_streamable_json_sse_and_oauth() {
             enabled: Some(true),
             tool_policy: None,
             auth_kind: Some(McpAuthKind::Oauth),
+            proxy_override: None,
             client_id: None,
             allow_insecure_http: None,
             secret: None,
@@ -4036,12 +4390,14 @@ async fn mcp_streamable_json_sse_and_oauth() {
             enabled: Some(true),
             tool_policy: None,
             auth_kind: Some(McpAuthKind::Oauth),
+            proxy_override: None,
             client_id: Some("pre-client".into()),
             allow_insecure_http: None,
             secret: Some(McpSecretInput {
                 token: None,
                 headers: None,
                 client_secret: Some("pre-secret".into()),
+                proxy_password: None,
             }),
         })
         .unwrap();
@@ -4173,6 +4529,7 @@ async fn mcp_streamable_json_sse_and_oauth() {
             enabled: Some(true),
             tool_policy: None,
             auth_kind: Some(McpAuthKind::Oauth),
+            proxy_override: None,
             client_id: None,
             allow_insecure_http: None,
             secret: None,
@@ -4187,26 +4544,23 @@ async fn mcp_streamable_json_sse_and_oauth() {
     let cancelled = task.await.unwrap();
     assert!(cancelled.is_err());
 
-    let imported = manager
-        .import_servers_from_json(&format!(
-            r#"{{"mcpServers":{{"Imported":{{"url":"{}/mcp","token":"access-1","authKind":"bearer","enabled":true,"allowInsecureHttp":false,"toolPolicy":{{"ping":true}}}}}}}}"#,
-            server.base
-        ))
+    // Visual-only network MCP: verify `McpAuthKind::Auto` discovers OAuth 2.1 on 401 RFC 9728 endpoints!
+    let auto_oauth = manager
+        .create_server(CreateMcpServerInput {
+            name: "AutoOauthProbe".into(),
+            url: format!("{}/mcp", server.base),
+            enabled: Some(true),
+            tool_policy: None,
+            auth_kind: None, // defaults to Auto
+            proxy_override: None,
+            client_id: None,
+            allow_insecure_http: None,
+            secret: None,
+        })
         .unwrap();
-    assert_eq!(imported[0].auth_kind, McpAuthKind::Token);
-    let array = manager
-        .import_servers_from_json(&format!(
-            r#"[{{"name":"ArraySrv","url":"{}/mcp","enabled":true}}]"#,
-            server.base
-        ))
-        .unwrap();
-    assert_eq!(array.len(), 1);
-    assert!(manager.import_servers_from_json("{").is_err());
-    assert!(
-        manager
-            .import_servers_from_json(r#"{"mcpServers":{"Bad":{"url":""}}}"#)
-            .is_err()
-    );
+    let auto_status = manager.connect(auto_oauth.id).await.unwrap();
+    assert_eq!(auto_status.state, McpConnectionState::AuthRequired);
+    assert_eq!(auto_status.negotiated_auth, Some(McpAuthKind::Oauth));
 }
 
 #[tokio::test]
@@ -4224,6 +4578,7 @@ async fn streamable_mcp_resumes_primed_requests_and_accepts_json_batches() {
             enabled: Some(true),
             tool_policy: None,
             auth_kind: Some(McpAuthKind::Headers),
+            proxy_override: None,
             client_id: None,
             allow_insecure_http: None,
             secret: Some(McpSecretInput {
@@ -4338,6 +4693,7 @@ async fn persistent_sse_returns_before_eof() {
             enabled: Some(true),
             tool_policy: None,
             auth_kind: Some(McpAuthKind::None),
+            proxy_override: None,
             client_id: None,
             allow_insecure_http: Some(true),
             secret: None,
@@ -4386,6 +4742,7 @@ async fn connected_mcp_refreshes_expiry_and_401_without_reinitializing() {
             enabled: Some(true),
             tool_policy: None,
             auth_kind: Some(McpAuthKind::Oauth),
+            proxy_override: None,
             client_id: Some("pre-client".into()),
             allow_insecure_http: None,
             secret: None,
@@ -4493,6 +4850,7 @@ async fn mcp_connection_cannot_publish_after_a_concurrent_update_or_delete() {
                 url: format!("{}/mcp", server.base),
                 enabled: None,
                 tool_policy: None,
+                proxy_override: None,
                 client_id: None,
                 allow_insecure_http: None,
                 auth_kind: Some(McpAuthKind::Headers),
@@ -4500,6 +4858,7 @@ async fn mcp_connection_cannot_publish_after_a_concurrent_update_or_delete() {
                     token: None,
                     headers: Some([("X-Test".into(), "1".into())].into()),
                     client_secret: None,
+                    proxy_password: None,
                 }),
             })
             .unwrap();
@@ -4521,6 +4880,7 @@ async fn mcp_connection_cannot_publish_after_a_concurrent_update_or_delete() {
                     enabled: None,
                     tool_policy: None,
                     auth_kind: None,
+                    proxy_override: None,
                     client_id: None,
                     allow_insecure_http: None,
                 })
@@ -4566,6 +4926,7 @@ async fn mcp_delete_rolls_back_both_secret_namespaces_and_catalog_on_failure() {
             url: "http://127.0.0.1:9/mcp".into(),
             enabled: None,
             tool_policy: None,
+            proxy_override: None,
             client_id: None,
             allow_insecure_http: None,
             auth_kind: Some(McpAuthKind::Oauth),
@@ -4636,6 +4997,7 @@ async fn only_oauth_forbiddens_trigger_auth_and_challenged_scopes_override_metad
                 url,
                 enabled: None,
                 tool_policy: None,
+                proxy_override: None,
                 client_id: None,
                 allow_insecure_http: None,
                 auth_kind: Some(auth_kind),
@@ -4731,6 +5093,7 @@ async fn oauth_preserves_query_identity_prefers_bound_metadata_and_leaves_scope_
             url: endpoint.clone(),
             enabled: None,
             tool_policy: None,
+            proxy_override: None,
             client_id: None,
             allow_insecure_http: None,
             auth_kind: Some(McpAuthKind::Oauth),
@@ -4830,6 +5193,7 @@ async fn oauth_resource_issuer_and_stored_credentials_are_bound_to_the_server() 
             url: format!("{}/mcp", server.base),
             enabled: None,
             tool_policy: None,
+            proxy_override: None,
             client_id: None,
             allow_insecure_http: None,
             auth_kind: Some(McpAuthKind::Oauth),
@@ -4884,6 +5248,7 @@ async fn oauth_resource_issuer_and_stored_credentials_are_bound_to_the_server() 
                 enabled: None,
                 tool_policy: None,
                 auth_kind: None,
+                proxy_override: None,
                 client_id: None,
                 allow_insecure_http: None,
             })
@@ -4956,14 +5321,14 @@ async fn agent_saves_a_reusable_ts_checkpoint_when_tools_first_exceed_the_budget
     );
     let provider = repo
         .create_provider(CreateProviderInput {
-            kind: ProviderKind::OpenaiCompatible,
+            kind: ProviderKind::Openai,
             name: "Tool compaction".into(),
-            base_url: Some(format!("{}/v1", llm.base)),
-            default_model: "gpt-4o-mini".into(),
-            visible_models: None,
+            api_url: Some(format!("{}/v1", llm.base)),
+            models_url: None,
+            openai_api_mode: Some(OpenaiApiMode::ChatCompletions),
+            models: seed_model(ProviderKind::Openai, "gpt-4o-mini"),
             options: None,
             enabled: None,
-            is_default: None,
             api_key: None,
         })
         .unwrap();
@@ -5073,14 +5438,14 @@ async fn portable_checkpoint_replays_reasoning_after_parallel_tool_results() {
         SecretStore::new(db.connection().clone(), cipher.clone()),
     )
     .create_provider(CreateProviderInput {
-        kind: ProviderKind::OpenaiCompatible,
+        kind: ProviderKind::Openai,
         name: "Responses replay".into(),
-        base_url: Some(format!("{}/v1", llm.base)),
-        default_model: "gpt-5-mini".into(),
-        visible_models: None,
-        options: Some([("api".into(), json!("responses"))].into()),
+        api_url: Some(format!("{}/v1", llm.base)),
+        models_url: None,
+        openai_api_mode: Some(OpenaiApiMode::Responses),
+        models: seed_model(ProviderKind::Openai, "gpt-5-mini"),
+        options: None,
         enabled: None,
-        is_default: None,
         api_key: None,
     })
     .unwrap();
@@ -5241,12 +5606,12 @@ async fn stream_seq_length_and_context_budget() {
         .create_provider(CreateProviderInput {
             kind: ProviderKind::Openai,
             name: "Budget".into(),
-            base_url: Some(format!("{}/v1", llm.base)),
-            default_model: "gpt-4o-mini".into(),
-            visible_models: None,
-            options: Some([("api".into(), json!("chat-completions"))].into()),
+            api_url: Some(format!("{}/v1", llm.base)),
+            models_url: None,
+            openai_api_mode: Some(OpenaiApiMode::ChatCompletions),
+            models: seed_model(ProviderKind::Openai, "gpt-4o-mini"),
+            options: None,
             enabled: None,
-            is_default: None,
             api_key: Some("sk".into()),
         })
         .unwrap();

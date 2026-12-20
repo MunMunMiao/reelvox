@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Built-in track properties viewer and editor.
+//! Built-in unified foobar2000-style track properties viewer and tag/artwork editor.
 
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -15,26 +15,30 @@ use rv_plugin_api::{
 };
 use uuid::Uuid;
 
-mod batch;
+mod inspector;
+mod legacy_compat;
 mod shared;
-mod single;
 mod state;
-mod view_mode;
 
 #[cfg(test)]
 mod tests;
 
-#[cfg(feature = "test-support")]
-pub use batch::{BatchView, FieldMode, PREVIEW_DEBOUNCE, RuleDraft, rule_error};
-#[cfg(feature = "test-support")]
-pub use single::{SingleView, compute_fields_delta, write_exported_cover};
-#[cfg(feature = "test-support")]
+pub use inspector::PropertiesView;
+pub use legacy_compat::FieldMode;
 pub use state::{
-    BatchSubTab, PROPERTIES_PLUGIN, PersistedTrackDraft, PropertiesMode, PropertiesTabState,
-    SingleSubTab,
+    BatchSubTab, PROPERTIES_PLUGIN, PersistedTrackDraft, PropertiesMode, PropertiesSubTab,
+    PropertiesTabState, SingleSubTab,
 };
-#[cfg(not(feature = "test-support"))]
-use state::{PROPERTIES_PLUGIN, PropertiesMode, PropertiesTabState};
+
+#[cfg(feature = "test-support")]
+pub type SingleView = PropertiesView;
+#[cfg(feature = "test-support")]
+pub type BatchView = PropertiesView;
+
+#[cfg(feature = "test-support")]
+pub use legacy_compat::{
+    PREVIEW_DEBOUNCE, RuleDraft, compute_fields_delta, rule_error, write_exported_cover,
+};
 
 const DEFAULT_WIDTH: Pixels = px(680.);
 const DEFAULT_HEIGHT: Pixels = px(560.);
@@ -44,7 +48,6 @@ const MIN_HEIGHT: Pixels = px(380.);
 #[derive(Debug)]
 struct PropertiesEntry {
     manifest: EntryManifest,
-    // The plugin registry lives for one GPUI application session.
     writer: Uuid,
 }
 
@@ -84,7 +87,7 @@ pub fn module() -> Rc<dyn PluginModule> {
             CommandContribution {
                 id: "edit",
                 label_key: "properties.command.edit",
-                keywords: &["properties", "tags"],
+                keywords: &["properties", "tags", "metadata", "cover"],
                 shortcuts: &[Shortcut {
                     mac: "cmd-e",
                     other: "ctrl-e",
@@ -132,13 +135,8 @@ impl PluginEntry for PropertiesEntry {
             .as_ref()
             .and_then(PropertiesTabState::from_record)
             .unwrap_or_default();
-        if state.track_ids.len() > 1 && state.single_track_id().is_none() {
-            cx.new(|cx| batch::BatchView::new(host, tab_id, state, window, cx))
-                .into()
-        } else {
-            cx.new(|cx| single::SingleView::new(host, tab_id, state, self.writer, window, cx))
-                .into()
-        }
+        cx.new(|cx| PropertiesView::new(host, tab_id, state, self.writer, window, cx))
+            .into()
     }
 
     fn plan_command(
@@ -204,12 +202,9 @@ impl PluginEntry for PropertiesEntry {
         {
             let key = track_set_key(&tab.track_ids);
             let pending = mode == PropertiesMode::View
-                && if tab.single_track_id().is_some() {
-                    self.has_unsaved_changes(existing, cx)
-                        || single::SingleView::write_pending(host, &existing.id, cx)
-                } else {
-                    batch::BatchView::has_live_edits(host, &existing.id, &key, cx)
-                };
+                && (self.has_unsaved_changes(existing, cx)
+                    || PropertiesView::write_pending(host, &existing.id, cx)
+                    || PropertiesView::has_live_edits(host, &existing.id, &key, cx));
             if !pending {
                 tab.mode = mode;
                 host.services()
@@ -220,10 +215,7 @@ impl PluginEntry for PropertiesEntry {
     }
 
     fn has_unsaved_changes(&self, tab: &TabRecord, cx: &App) -> bool {
-        // Single-track edits are written through to the record; batch forms live only in
-        // their tab store. The host asks on render paths, so a record is decoded only when it
-        // carries a draft: batch records can hold thousands of ids.
-        batch::BatchView::has_pending_edits(tab, cx)
+        PropertiesView::has_pending_edits(tab, cx)
             || (tab.state.get("draft").is_some_and(|draft| !draft.is_null())
                 && PropertiesTabState::from_record(tab).is_some_and(|state| {
                     state.bound_draft().is_some_and(|draft| draft.has_edits())
@@ -242,7 +234,7 @@ impl PluginEntry for PropertiesEntry {
         if let Some(prev) = previous
             && self.tab_subject_changed(prev, incoming)
         {
-            single::SingleView::forget_loaded_draft(&incoming.id, cx);
+            PropertiesView::forget_loaded_draft(&incoming.id, cx);
             return false;
         }
         let Some(mut next) = PropertiesTabState::from_record(incoming) else {
@@ -268,7 +260,7 @@ impl PluginEntry for PropertiesEntry {
             .and_then(|tab| tab.selected_version(self.writer))
             != next.selected_version(self.writer)
         {
-            single::SingleView::forget_loaded_draft(&incoming.id, cx);
+            PropertiesView::forget_loaded_draft(&incoming.id, cx);
         }
         changed
     }

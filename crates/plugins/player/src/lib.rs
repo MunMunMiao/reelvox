@@ -4,6 +4,7 @@
 
 mod bar;
 mod card;
+mod cover;
 mod layout;
 mod metadata;
 pub mod progress;
@@ -16,11 +17,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::base::{
-    Disableable as _, ElementExt as _, LogicalStyledExt as _, TestSupportExt as _,
-};
-use gpui_kit::component::button::ButtonRounded;
-use gpui_kit::component::slider::{SliderEvent, SliderState};
+use gpui_kit::base::{ElementExt as _, LogicalStyledExt as _, TestSupportExt as _};
 use gpui_kit::{
     AnyElement, AnyView, App, AppContext as _, Bounds, Context, Div, Entity,
     InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Rems, Render, RenderImage,
@@ -29,14 +26,14 @@ use gpui_kit::{
 };
 use rv_app::{AppService, PlaybackUiSnapshot};
 use rv_audio::PlayerStatus;
+use rv_components::{
+    AlertBanner, AlertTone, BrandMark, ControlSize, CoverArt, CoverSize, MonoButton,
+    MonoButtonVariant, SliderEvent, SliderState,
+};
 use rv_core::{Locale, PlaybackMode};
 use rv_plugin_api::{
-    CoverLoad, EntryManifest, HostEvent, LauncherContribution, PluginCategory, PluginEntry,
-    PluginHost, PluginModule, SelectionScope, SimplePluginModule, SurfaceKind,
-};
-use rv_ui_kit::components::{
-    AlertBanner, AlertTone, BrandMark, CoverArt, CoverSize, MonoButton, MonoButtonSize,
-    MonoButtonVariant, TrackSlider,
+    EntryManifest, HostEvent, LauncherContribution, PluginCategory, PluginEntry, PluginHost,
+    PluginModule, SelectionScope, SimplePluginModule, SurfaceKind,
 };
 use rv_ui_kit::theme::{MonoTheme, metrics};
 
@@ -52,13 +49,12 @@ const SQUARE_MIN_HEIGHT_PX: f32 = 180.;
 const CARD_MIN_WIDTH_PX: f32 = 200.;
 const CARD_MIN_HEIGHT_PX: f32 = 240.;
 /// Monotonic comfort caps for horizontal bar/banner spans. A taller row never stalls in
-/// a dead zone: 4→5→6→7 rows grows 96→128→160→196px, and 8+ rows is fully uncapped.
+/// a dead zone: 3→4→5→6→7 rows grows 68→96→128→160→196px, and 8+ rows is fully uncapped.
+const BAR_CAP_3_ROWS_PX: f32 = 68.;
 const BAR_CAP_4_ROWS_PX: f32 = 96.;
 const BAR_CAP_5_ROWS_PX: f32 = 128.;
 const BAR_CAP_6_ROWS_PX: f32 = 160.;
 const BAR_CAP_7_ROWS_PX: f32 = 196.;
-/// Covers wider than this load the full-resolution image for every large stage.
-const FULL_COVER_MIN_SIDE: Pixels = px(64.);
 
 /// Re-exports used by host integration tests when `test-support` is enabled.
 #[cfg(any(test, feature = "test-support"))]
@@ -93,7 +89,7 @@ impl PlayerEntry {
                     keywords: &["player", "transport", "now playing"],
                 }),
                 surface: SurfaceKind::CanvasBlock {
-                    default_span: (48, 4),
+                    default_span: (48, 3),
                 },
                 min_size: size(px(BAR_MIN_WIDTH_PX), px(BAR_MIN_HEIGHT_PX)),
                 menu_items: Vec::new(),
@@ -123,7 +119,8 @@ impl PluginEntry for PlayerEntry {
             return None;
         }
         match row_span {
-            0..=4 => Some(px(BAR_CAP_4_ROWS_PX)),
+            0..=3 => Some(px(BAR_CAP_3_ROWS_PX)),
+            4 => Some(px(BAR_CAP_4_ROWS_PX)),
             5 => Some(px(BAR_CAP_5_ROWS_PX)),
             6 => Some(px(BAR_CAP_6_ROWS_PX)),
             7 => Some(px(BAR_CAP_7_ROWS_PX)),
@@ -161,9 +158,13 @@ pub(crate) struct PlayerView {
     pending_muted: Option<bool>,
     mute_tooltip_suppressed: bool,
     volume_popover_open: bool,
+    cover_focus: gpui_kit::FocusHandle,
+    cover_cache: cover::PlayerCoverCache,
     /// The last solved volume placement, so a resize can tell whether the inline slider
     /// (header or bottom row) or the popover trigger was unmounted mid-drag.
     last_volume_placement: layout::VolumePlacement,
+    #[cfg(test)]
+    render_count_for_test: usize,
     _volume_sub: Subscription,
     _host_events_sub: Subscription,
     _playback_task: Task<()>,
@@ -201,13 +202,25 @@ impl PlayerView {
             },
         );
         let events = host.services().events(cx);
-        let host_events_sub = cx.subscribe(&events, |_this, _, event: &HostEvent, cx| {
-            if matches!(
-                event,
-                HostEvent::CoversChanged | HostEvent::LibraryChanged { .. }
-            ) {
+        let host_events_sub = cx.subscribe(&events, |this, _, event: &HostEvent, cx| match event {
+            HostEvent::LibraryChanged { .. } => {
+                this.cover_cache.invalidate();
                 cx.notify();
             }
+            HostEvent::CoversChanged => {
+                let state = &this.snapshot.player_state;
+                let services = this.host.services();
+                if this.cover_cache.on_covers_changed(
+                    state.track_id,
+                    state.has_cover,
+                    state.cover_hash.as_deref(),
+                    services,
+                    cx,
+                ) {
+                    cx.notify();
+                }
+            }
+            _ => {}
         });
 
         let playback_task = cx.spawn_in(window, async move |this, cx| {
@@ -244,8 +257,12 @@ impl PlayerView {
             pending_muted: None,
             mute_tooltip_suppressed: false,
             volume_popover_open: false,
+            cover_focus: cx.focus_handle(),
+            cover_cache: cover::PlayerCoverCache::default(),
             last_volume_placement: layout::solve_layout(pane_size, metrics::app_rem_size(cx))
                 .volume_placement,
+            #[cfg(test)]
+            render_count_for_test: 0,
             _volume_sub: volume_sub,
             _host_events_sub: host_events_sub,
             _playback_task: playback_task,
@@ -293,10 +310,22 @@ impl PlayerView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let mut view_changed = cover::player_view_snapshot_changed(&self.snapshot, &snapshot);
         self.snapshot = snapshot;
-        if self.snapshot.committed && !self.volume_dragging {
+        if self.snapshot.volume_locked() {
+            if self.volume_dragging || self.pending_gain.is_some() || self.pending_muted.is_some() {
+                self.volume_dragging = false;
+                self.pending_gain = None;
+                self.pending_muted = None;
+                view_changed = true;
+            }
+        } else if self.snapshot.committed
+            && !self.volume_dragging
+            && (self.pending_gain.is_some() || self.pending_muted.is_some())
+        {
             self.pending_gain = None;
             self.pending_muted = None;
+            view_changed = true;
         }
         let target_volume = shown_volume_percent(
             &self.snapshot.player_state,
@@ -307,9 +336,12 @@ impl PlayerView {
         {
             self.volume
                 .update(cx, |slider, cx| slider.set_value(target_volume, window, cx));
+            view_changed = true;
         }
         self.sync_progress(window, cx);
-        cx.notify();
+        if view_changed {
+            cx.notify();
+        }
     }
 
     fn on_pane_resized(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -345,6 +377,9 @@ impl PlayerView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.snapshot.volume_locked() {
+            return;
+        }
         match event {
             SliderEvent::Change(value) => {
                 let gain = f64::from(value.end()).clamp(0.0, 100.0) / 100.0;
@@ -370,6 +405,9 @@ impl PlayerView {
     }
 
     pub(crate) fn on_mute_clicked(&mut self, cx: &mut Context<Self>) {
+        if self.snapshot.volume_locked() {
+            return;
+        }
         let current_muted = self
             .pending_muted
             .unwrap_or(self.snapshot.player_state.muted);
@@ -421,11 +459,17 @@ impl PlayerView {
 
 impl Render for PlayerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        {
+            self.render_count_for_test += 1;
+        }
         let measured = self.measured_size(window, cx);
         let rem_size = window.rem_size();
         let plan = layout::solve_layout(measured, rem_size);
         let theme = self.host.services().theme(cx);
-        let display = build_display(self, plan.cover_size.side_px() > FULL_COVER_MIN_SIDE, cx);
+        let cover_max_edge_px =
+            cover::display_cover_max_edge_px(plan.cover_size.side_px(), window.scale_factor());
+        let display = build_display(self, cover_max_edge_px, cx);
 
         let layout_ctx = LayoutContext {
             pane_size: measured,
@@ -433,6 +477,7 @@ impl Render for PlayerView {
             display: &display,
             progress: &self.progress,
             volume_slider: &self.volume,
+            volume_dragging: self.volume_dragging,
             mute_tooltip_suppressed: self.mute_tooltip_suppressed,
             volume_popover_open: self.volume_popover_open,
             host: &self.host,
@@ -478,12 +523,13 @@ pub(crate) struct LayoutContext<'a> {
     pub(crate) display: &'a PlayerDisplay,
     pub(crate) progress: &'a Entity<PlaybackProgressView>,
     pub(crate) volume_slider: &'a Entity<SliderState>,
+    pub(crate) volume_dragging: bool,
     pub(crate) mute_tooltip_suppressed: bool,
     pub(crate) volume_popover_open: bool,
     pub(crate) host: &'a PluginHost,
     pub(crate) app: &'a Arc<AppService>,
     pub(crate) theme: MonoTheme,
-    /// `window.rem_size()` from the frame that solved `plan`, so badge budgets match.
+    /// `window.rem_size()` from the frame that solved `plan`, so budgets match.
     pub(crate) rem_size: Pixels,
 }
 
@@ -501,25 +547,26 @@ pub(crate) struct PlayerDisplay {
     pub(crate) year: Option<i64>,
     pub(crate) subtitle: String,
     pub(crate) stopped_label: String,
-    pub(crate) transcode_badge: Option<String>,
-    pub(crate) audio_specs: metadata::AudioSpecs,
+    pub(crate) loading_badge: Option<String>,
+    pub(crate) is_cue: bool,
     pub(crate) has_cover: bool,
     pub(crate) cover_image: Option<Arc<RenderImage>>,
+    pub(crate) cover_focus: Option<gpui_kit::FocusHandle>,
     pub(crate) lightbox_label: String,
     pub(crate) dismiss_label: String,
     pub(crate) mode: PlaybackMode,
     pub(crate) volume_gain: f64,
     pub(crate) muted: bool,
-    pub(crate) active_worklist_id: Option<i64>,
+    pub(crate) volume_locked: bool,
+    pub(crate) volume_lock_reason: Option<rv_core::BitPerfectLockReason>,
     pub(crate) rtl: bool,
     pub(crate) locale: Locale,
 }
 
-fn build_display(view: &PlayerView, prefer_full_cover: bool, cx: &mut App) -> PlayerDisplay {
+fn build_display(view: &mut PlayerView, cover_max_edge_px: u32, cx: &mut App) -> PlayerDisplay {
     let services = view.host.services();
     let locale = services.locale(cx);
     let rtl = services.is_rtl(cx);
-    let active_worklist_id = services.active_worklist_id(cx);
     let state = &view.snapshot.player_state;
     let track_row = view.snapshot.playing_track.as_ref();
 
@@ -558,29 +605,23 @@ fn build_display(view: &PlayerView, prefer_full_cover: bool, cx: &mut App) -> Pl
         _ => artist.clone(),
     };
 
-    let transcode_badge = if state.is_transcoded {
-        Some(rv_i18n::t(locale, "player.transcodingPreview").to_owned())
-    } else if loading {
+    let loading_badge = if loading {
         Some(rv_i18n::t(locale, "player.loading").to_owned())
     } else {
         None
     };
 
-    let cover_image = state.track_id.and_then(|track_id| {
-        if !state.has_cover {
-            return None;
-        }
-        let hash = state.cover_hash.as_deref();
-        if prefer_full_cover {
-            match services.cover_full(track_id, hash, cx) {
-                CoverLoad::Ready(img) => Some(img),
-                CoverLoad::Loading => services.cover_thumbnail(track_id, hash, cx),
-                CoverLoad::Missing => None,
-            }
-        } else {
-            services.cover_thumbnail(track_id, hash, cx)
-        }
-    });
+    let cover_image = view.cover_cache.resolve(
+        state.track_id,
+        state.has_cover,
+        state.cover_hash.as_deref(),
+        cover_max_edge_px,
+        services,
+        cx,
+    );
+
+    let volume_locked = view.snapshot.volume_locked();
+    let volume_lock_reason = view.snapshot.volume_lock_reason();
 
     PlayerDisplay {
         track_id: state.track_id,
@@ -596,16 +637,22 @@ fn build_display(view: &PlayerView, prefer_full_cover: bool, cx: &mut App) -> Pl
         year,
         subtitle,
         stopped_label: rv_i18n::t(locale, "player.stopped").to_owned(),
-        transcode_badge,
-        audio_specs: metadata::extract_audio_specs(state, track_row),
+        loading_badge,
+        is_cue: track_row.is_some_and(|row| row.cue_path.is_some()),
         has_cover: state.has_cover,
         cover_image,
+        cover_focus: Some(view.cover_focus.clone()),
         lightbox_label: rv_i18n::t(locale, "shell.viewer.previewCover").to_owned(),
         dismiss_label: rv_i18n::t(locale, "player.error.dismiss").to_owned(),
         mode: state.mode,
-        volume_gain: view.pending_gain.unwrap_or(state.volume).clamp(0.0, 1.0),
-        muted: view.pending_muted.unwrap_or(state.muted),
-        active_worklist_id,
+        volume_gain: if volume_locked {
+            1.0
+        } else {
+            view.pending_gain.unwrap_or(state.volume).clamp(0.0, 1.0)
+        },
+        muted: !volume_locked && view.pending_muted.unwrap_or(state.muted),
+        volume_locked,
+        volume_lock_reason,
         rtl,
         locale,
     }
@@ -616,7 +663,9 @@ fn shown_volume_percent(
     pending_gain: Option<f64>,
     pending_muted: Option<bool>,
 ) -> f32 {
-    if pending_muted.unwrap_or(state.muted) {
+    if state.volume_locked {
+        100.0
+    } else if pending_muted.unwrap_or(state.muted) {
         0.0
     } else {
         (pending_gain.unwrap_or(state.volume).clamp(0.0, 1.0) * 100.0).round() as f32
@@ -637,6 +686,7 @@ pub(crate) fn render_cover_slot(
             let enable_preview = display.has_cover || display.cover_image.is_some();
             CoverArt::new(track_id, display.cover_image.clone(), cover_size, theme)
                 .label(display.title.clone())
+                .when_some(display.cover_focus.clone(), CoverArt::focus_handle)
                 .on_preview(
                     display.lightbox_label.clone(),
                     enable_preview,
@@ -717,14 +767,14 @@ pub(crate) fn render_transport_controls(
     cx: &App,
 ) -> impl IntoElement {
     let icon_size = if compact_buttons {
-        MonoButtonSize::Xs
+        ControlSize::Compact
     } else {
-        MonoButtonSize::Sm
+        ControlSize::Default
     };
     let play_size = if compact_buttons {
-        MonoButtonSize::Sm
+        ControlSize::Default
     } else {
-        MonoButtonSize::Md
+        ControlSize::Large
     };
 
     let prev_icon = if display.rtl {
@@ -772,8 +822,13 @@ pub(crate) fn render_transport_controls(
             .tooltip(true)
             .focus_ring()
             .on_press(move |_, _| action(app.playback()))
-            .build_base(&theme)
+            .build(&theme, cx)
             .disabled(disabled)
+    };
+    let play_icon_size = if compact_buttons {
+        metrics::ICON_SIZE_SM
+    } else {
+        metrics::ICON_SIZE_MD
     };
     let play_app = Arc::clone(app);
 
@@ -796,15 +851,21 @@ pub(crate) fn render_transport_controls(
             div()
                 .id("player-play-pause-wrap")
                 .test_support()
+                .flex()
+                .items_center()
+                .justify_center()
                 .aria_label(SharedString::from(play_label))
                 .child(
                     MonoButton::icon_only("player-play-pause", play_icon, play_label)
                         .variant(MonoButtonVariant::Primary)
                         .size(play_size)
+                        .icon_size(play_icon_size)
+                        .pill()
+                        .tooltip(true)
+                        .focus_ring()
+                        .on_press(move |_, _| play_app.playback().toggle_play_pause())
                         .build(&theme, cx)
-                        .rounded(ButtonRounded::Size(metrics::RADIUS_FULL))
-                        .disabled(play_disabled)
-                        .on_click(move |_, _, _| play_app.playback().toggle_play_pause()),
+                        .disabled(play_disabled),
                 ),
         )
         .child(ghost_btn(
@@ -838,10 +899,10 @@ pub(crate) struct DeckBudget {
     pub(crate) header_budget: Pixels,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct FittedDeckInfo {
     pub(crate) tier: layout::InfoTier,
     pub(crate) wrap: usize,
-    pub(crate) show_specs_here: bool,
     pub(crate) show_op_inline: bool,
 }
 
@@ -849,6 +910,7 @@ pub(crate) fn compute_deck_budget(
     height: Pixels,
     pad: Rems,
     plan: &layout::LayoutPlan,
+    volume_locked: bool,
     rem_size: Pixels,
 ) -> DeckBudget {
     let pad_px = pad.to_pixels(rem_size);
@@ -866,7 +928,12 @@ pub(crate) fn compute_deck_budget(
     .to_pixels(rem_size);
     let bottom_volume = plan.volume_placement == layout::VolumePlacement::BottomInline;
     let volume_h = if bottom_volume {
-        metrics::CONTROL_H_SM.to_pixels(rem_size)
+        let base = metrics::CONTROL_H_SM.to_pixels(rem_size);
+        if volume_locked {
+            base + volume::locked_bottom_extra_height(rem_size)
+        } else {
+            base
+        }
     } else {
         px(0.)
     };
@@ -904,12 +971,7 @@ pub(crate) fn fit_deck_info(
     let ops_fit = info_w >= metadata::MIN_OP_ROW_WIDTH
         && metadata::has_operational_badges(display)
         && (!check_ops_header || header_budget >= min_ops_header);
-    let specs_planned = plan.info_tier == layout::InfoTier::FullWithSpecs;
-    let badge_rows = if specs_planned {
-        metadata::estimate_spec_badge_rows(display, plan.show_bitrate, info_w, rem_size)
-    } else {
-        usize::from(ops_fit)
-    };
+    let badge_rows = usize::from(ops_fit);
     let (tier, wrap) = metadata::fit_info(
         plan.info_tier,
         badge_rows,
@@ -918,12 +980,10 @@ pub(crate) fn fit_deck_info(
         plan.max_wrap_lines,
         rem_size,
     );
-    let show_specs_here = tier == layout::InfoTier::FullWithSpecs;
     FittedDeckInfo {
         tier,
         wrap,
-        show_specs_here,
-        show_op_inline: ops_fit && !show_specs_here,
+        show_op_inline: ops_fit,
     }
 }
 
@@ -943,10 +1003,7 @@ pub(crate) fn render_info_body(
             title_size,
             centered,
             info.wrap,
-            info.show_specs_here,
-            ctx.plan.show_bitrate,
             info.show_op_inline,
-            ctx.host,
             ctx.theme,
             cx,
         )
@@ -979,11 +1036,14 @@ pub(crate) fn render_centered_bottom_volume(
 ) -> Div {
     div()
         .w_full()
-        .flex()
+        .flex_row_dir(cx)
+        .items_center()
         .justify_center()
+        .gap(metrics::SPACE_4)
         .child(volume::render_inline_volume(
             ctx.display,
             ctx.volume_slider,
+            ctx.volume_dragging,
             ctx.mute_tooltip_suppressed,
             None,
             Some(max_w),
@@ -1011,45 +1071,21 @@ pub(crate) fn render_mode_button(
     MonoButton::icon_only("playback-mode-trigger", icon, title)
         .variant(MonoButtonVariant::Ghost)
         .size(if compact_buttons {
-            MonoButtonSize::Xs
+            ControlSize::Compact
         } else {
-            MonoButtonSize::Sm
+            ControlSize::Default
         })
         .tooltip(true)
         .focus_ring()
         .active_toggle(display.mode != PlaybackMode::Sequential)
+        .theme(theme)
         .on_press(move |_, _| {
             app.playback().cycle_mode();
         })
-        .build_base(&theme)
 }
 
 fn cover_size_px(size: CoverSize) -> Pixels {
     size.side_px()
-}
-
-pub(crate) fn build_volume_slider(
-    display: &PlayerDisplay,
-    volume_slider: &Entity<SliderState>,
-    width: Option<Pixels>,
-    theme: MonoTheme,
-    _cx: &App,
-) -> TrackSlider {
-    let label = rv_i18n::t(display.locale, "player.volume");
-    let slider = TrackSlider::new("player-volume", volume_slider, label, theme);
-    if let Some(width) = width {
-        slider.width(width)
-    } else {
-        slider
-    }
-}
-
-pub(crate) fn volume_icon(muted: bool, volume_gain: f64) -> IconName {
-    if muted || volume_gain <= 0.0 {
-        IconName::VolumeX
-    } else {
-        IconName::Volume2
-    }
 }
 
 fn mode_presentation(mode: PlaybackMode) -> (IconName, &'static str) {
@@ -1057,7 +1093,6 @@ fn mode_presentation(mode: PlaybackMode) -> (IconName, &'static str) {
         PlaybackMode::Sequential => (IconName::ListOrdered, "player.mode.sequential"),
         PlaybackMode::RepeatAll => (IconName::Repeat, "player.mode.repeatAll"),
         PlaybackMode::RepeatOne => (IconName::Repeat1, "player.mode.repeatOne"),
-        PlaybackMode::Random => (IconName::Dices, "player.mode.random"),
         PlaybackMode::Shuffle => (IconName::Shuffle, "player.mode.shuffle"),
     }
 }
@@ -1067,15 +1102,16 @@ mod tests {
     use super::*;
     use gpui_kit::base::LayoutDirection;
     use gpui_kit::base::test_support::texts;
-    use gpui_kit::component::slider::SliderValue;
     use gpui_kit::private::serde_json::Value;
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{
         AnyView, AnyWindowHandle, Global, InputEvent as _, MouseButton, MouseDownEvent,
-        MouseUpEvent, RenderImage, TestAppContext,
+        MouseMoveEvent, MouseUpEvent, RenderImage, TestAppContext,
     };
     use rv_app::{AppService, AppServiceConfig, PlaybackUiSnapshot};
     use rv_audio::{PlayerStateSnapshot, PlayerStatus};
+    use rv_components::ToastTone;
+    use rv_components::TrackSliderValue as SliderValue;
     use rv_core::{
         AddPathsParams, ColorThemeId, LibraryQuery, Locale, PlaybackMode, TabRecord,
         ThemePreference, TrackRow, UiFontSize, WorklistSummary,
@@ -1084,7 +1120,6 @@ mod tests {
         CoverLoad, HostEventBus, HostServices, Invocation, KeepAliveId, KeepAliveKind, MenuContext,
         PlayerSnapshot, PluginHost, ResolvedTrackMenuItem, TabVisibility,
     };
-    use rv_ui_kit::components::ToastTone;
     use rv_ui_kit::theme::MonoTheme;
     use std::cell::RefCell;
     use std::path::Path;
@@ -1193,7 +1228,7 @@ mod tests {
         }
 
         fn theme(&self, _cx: &App) -> MonoTheme {
-            MonoTheme::resolve(ColorThemeId::StudioStone, ThemePreference::Dark, true)
+            MonoTheme::resolve(ColorThemeId::default(), ThemePreference::Dark, true)
         }
 
         fn is_rtl(&self, cx: &App) -> bool {
@@ -1538,7 +1573,7 @@ mod tests {
         assert_eq!(
             manifest.surface,
             SurfaceKind::CanvasBlock {
-                default_span: (48, 4)
+                default_span: (48, 3)
             }
         );
         let launcher = manifest.launcher.as_ref().expect("launcher");
@@ -1555,19 +1590,20 @@ mod tests {
         let plugin = module();
         let entry = plugin.entries().iter().next().expect("player entry");
 
-        let caps: Vec<Option<Pixels>> = (4..=8)
+        let caps: Vec<Option<Pixels>> = (3..=8)
             .map(|rows| entry.preferred_max_height_for_span((48, rows)))
             .collect();
         assert_eq!(
             caps,
             vec![
+                Some(px(68.)),
                 Some(px(96.)),
                 Some(px(128.)),
                 Some(px(160.)),
                 Some(px(196.)),
                 None,
             ],
-            "4->8 rows grows monotonically and uncaps at 8"
+            "3->8 rows grows monotonically and uncaps at 8"
         );
         let heights: Vec<f32> = caps.iter().flatten().map(|cap| f32::from(*cap)).collect();
         for pair in heights.windows(2) {
@@ -1575,8 +1611,9 @@ mod tests {
         }
 
         // Exact double-width spans are banners; one column narrower is not.
+        assert_eq!(entry.preferred_max_height_for_span((6, 3)), Some(px(68.)));
         assert_eq!(entry.preferred_max_height_for_span((8, 4)), Some(px(96.)));
-        for rows in [4, 5, 6, 7, 8] {
+        for rows in [3, 4, 5, 6, 7, 8] {
             assert_eq!(
                 entry.preferred_max_height_for_span((rows * 2 - 1, rows)),
                 None,
@@ -1765,12 +1802,14 @@ mod tests {
             app.playback().snapshot().player_state.status == PlayerStatus::Paused
         });
 
-        // Locate track click forwards track id + active worklist id to host.
+        // Clicking the track title must NOT trigger locate_track (locate button deleted in v2).
         cx.update_window(window, |_, window, cx| {
             window.click("player-title", cx);
+            assert!(window.try_find("player-locate").is_none());
+            assert!(window.try_find("player-signal-path-trigger").is_none());
         })
         .expect("click track title");
-        assert_eq!(host.located.borrow().as_slice(), &[(track_id, Some(1))]);
+        assert!(host.located.borrow().is_empty());
 
         // Volume slider change + release commits new gain to PlaybackController & persisted settings.
         let volume_entity = cx.read(|cx| view.read(cx).volume.clone());
@@ -1787,11 +1826,11 @@ mod tests {
         });
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
-            // No permanent percentage in any responsive stage; the value lives on the
-            // persisted setting and the drag-only readout.
-            assert!(window.try_find("player-volume-percent").is_none());
+            let readout = window.find("player-volume-percent");
+            assert!(readout.visible());
+            assert!(texts(window).iter().any(|run| run.text() == "25%"));
         })
-        .expect("verify no permanent volume label");
+        .expect("verify live volume percentage label");
         let settings = app.get_settings().expect("get settings");
         assert!((settings.playback.volume - 0.25).abs() < 0.02);
 
@@ -1817,7 +1856,9 @@ mod tests {
         cx.run_until_parked();
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
-            assert!(window.try_find("player-volume-percent").is_none());
+            let readout = window.find("player-volume-percent");
+            assert!(readout.visible());
+            assert!(texts(window).iter().any(|run| run.text() == "60%"));
             assert_eq!(
                 window.find("player-mute").label(),
                 Some(rv_i18n::t(Locale::EnUs, "player.mute"))
@@ -2040,7 +2081,6 @@ mod tests {
                 bit_depth: Some(24),
                 sample_rate: Some(96_000),
                 bitrate: Some(2840),
-                is_transcoded: true,
                 duration: 245.0,
                 volume: 0.6,
                 ..PlayerStateSnapshot::default()
@@ -2066,17 +2106,16 @@ mod tests {
         }
     }
 
-    /// A plain high-res FLAC track: four spec pills, no CUE and no transcoding badge.
+    /// A plain high-res FLAC track: four spec pills, no CUE and no loading badge.
     fn plain_flac_snapshot() -> PlaybackUiSnapshot {
         let mut snapshot = fabricated_snapshot(PlayerStatus::Paused, LONG_TITLE);
-        snapshot.player_state.is_transcoded = false;
         if let Some(row) = snapshot.playing_track.as_mut() {
             row.cue_path = None;
         }
         snapshot
     }
 
-    /// Two spec pills only: `MP3` and `44.1 kHz`. No depth, bitrate, CUE or transcode.
+    /// Two spec pills only: `MP3` and `44.1 kHz`. No depth, bitrate, CUE or loading badge.
     fn mp3_snapshot() -> PlaybackUiSnapshot {
         let mut snapshot = fabricated_snapshot(PlayerStatus::Playing, LONG_TITLE);
         snapshot.player_state.container = Some("mp3".into());
@@ -2084,7 +2123,6 @@ mod tests {
         snapshot.player_state.bit_depth = None;
         snapshot.player_state.sample_rate = Some(44_100);
         snapshot.player_state.bitrate = None;
-        snapshot.player_state.is_transcoded = false;
         if let Some(row) = snapshot.playing_track.as_mut() {
             row.container = "mp3".into();
             row.codec = "mp3".into();
@@ -2126,7 +2164,7 @@ mod tests {
     fn apply_player_theme(cx: &mut TestAppContext, locale: Locale, font: UiFontSize) {
         cx.update(|cx| {
             rv_ui_kit::theme::apply_theme_to_gpui(
-                ColorThemeId::StudioStone,
+                ColorThemeId::default(),
                 ThemePreference::Dark,
                 locale,
                 true,
@@ -2256,7 +2294,9 @@ mod tests {
                     );
                     assert_elements_within_viewport(window, &ids);
                     assert_text_runs_non_overlapping(window);
-                    assert!(window.try_find("player-volume-percent").is_none());
+                    if window.try_find("player-volume-inline").is_some() {
+                        assert!(window.find("player-volume-percent").visible());
+                    }
                     let runs = texts(window);
                     assert!(
                         !runs
@@ -2372,7 +2412,7 @@ mod tests {
                         let viewport = window.viewport_size();
                         let vw = f32::from(viewport.width);
                         let right = window.find("player-right").bounds();
-                        let volume = window.find("player-volume").bounds();
+                        let volume = window.find("player-volume-inline").bounds();
                         if locale == Locale::Ar {
                             let right_gap = f32::from(right.origin.x);
                             let volume_gap = f32::from(volume.origin.x);
@@ -2383,7 +2423,7 @@ mod tests {
                             );
                             assert!(
                                 (0.0..=20.0).contains(&volume_gap),
-                                "{pane:?} {locale} playing={playing}: player-volume must hug the \
+                                "{pane:?} {locale} playing={playing}: player-volume-inline must hug the \
                                  mirrored trailing edge inside the viewport, gap {volume_gap}"
                             );
                         } else {
@@ -2396,7 +2436,7 @@ mod tests {
                             );
                             assert!(
                                 (0.0..=20.0).contains(&volume_gap),
-                                "{pane:?} {locale} playing={playing}: player-volume must hug the \
+                                "{pane:?} {locale} playing={playing}: player-volume-inline must hug the \
                                  trailing edge inside the viewport, gap {volume_gap}"
                             );
                         }
@@ -2409,7 +2449,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    async fn standard_flac_specs_stay_visible_in_tight_vertical_and_landscape_decks(
+    async fn signal_and_format_badges_never_render_inside_any_player_archetype(
         cx: &mut TestAppContext,
     ) {
         let (dir, runtime) = init_runtime(cx);
@@ -2418,30 +2458,33 @@ mod tests {
                 .expect("open app service"),
         );
         for pane in [
+            size(px(1266.), px(90.)),
             size(px(260.), px(360.)),
             size(px(520.), px(236.)),
-            size(px(560.), px(236.)),
+            size(px(260.), px(260.)),
         ] {
             let snapshot = plain_flac_snapshot();
             let (_host, window, _view) =
                 open_with_snapshot(Arc::clone(&app), runtime.clone(), pane, snapshot, cx);
             cx.update_window(window, |_, window, cx| {
                 window.render_frame(cx);
-                let mut ids = vec![expected_root(pane)];
-                for id in [
+                let ids = vec![expected_root(pane)];
+                for retired_id in [
                     "player-spec-format",
                     "player-spec-bit-depth",
                     "player-spec-sample-rate",
+                    "player-spec-bitrate",
+                    "player-spec-badges",
+                    "player-signal-path-trigger",
                 ] {
-                    let badge = window.try_find(id).unwrap_or_else(|| {
-                        panic!("{pane:?} must keep the standard FLAC spec pill {id}")
-                    });
-                    assert!(badge.visible(), "{pane:?} {id} must be visible");
-                    ids.push(id);
+                    assert!(
+                        window.try_find(retired_id).is_none(),
+                        "{pane:?} must not render retired format/signal badge {retired_id}"
+                    );
                 }
                 assert_elements_within_viewport(window, &ids);
             })
-            .expect("render tight deck specs");
+            .expect("render clean deck without format badges");
         }
     }
 
@@ -2506,11 +2549,14 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.find("player-volume-popover");
-            let track = window
+            let track_bounds = window
                 .within("player-volume")
                 .find("slider-bar-container")
-                .bounds()
-                .center();
+                .bounds();
+            let track = gpui_kit::point(
+                track_bounds.left() + track_bounds.size.width * 0.2,
+                track_bounds.center().y,
+            );
             window.dispatch_event(
                 MouseDownEvent {
                     button: MouseButton::Left,
@@ -2590,11 +2636,14 @@ mod tests {
             window.render_frame(cx);
             window.find("player-volume");
             assert!(window.try_find("player-volume-trigger").is_none());
-            let track = window
+            let track_bounds = window
                 .within("player-volume")
                 .find("slider-bar-container")
-                .bounds()
-                .center();
+                .bounds();
+            let track = gpui_kit::point(
+                track_bounds.left() + track_bounds.size.width * 0.2,
+                track_bounds.center().y,
+            );
             window.dispatch_event(
                 MouseDownEvent {
                     button: MouseButton::Left,
@@ -2614,10 +2663,10 @@ mod tests {
             "pressing the inline track starts an optimistic volume drag"
         );
 
-        // Cross into the popover stage while the pointer is still down: the inline
+        // Cross into the popover stage (< 520px) while the pointer is still down: the inline
         // slider unmounts, no pointer-up can arrive, and the drag must be cancelled so
         // `TrackSlider`'s keyed drag state cannot leak onto the remounted popover slider.
-        pane.set(size(px(580.), px(84.)));
+        pane.set(size(px(490.), px(84.)));
         cx.update(|cx| {
             harness.update(cx, |_, cx| cx.notify());
         });
@@ -2966,7 +3015,7 @@ mod tests {
                                     );
                                 }
                                 let pad = f32::from(metrics::SPACE_16.to_pixels(rem));
-                                let volume = window.find("player-volume").bounds();
+                                let volume = window.find("player-volume-inline").bounds();
                                 let (right_gap, volume_gap) = if rtl {
                                     (f32::from(right.origin.x), f32::from(volume.origin.x))
                                 } else {
@@ -3006,34 +3055,8 @@ mod tests {
                                 }
                                 assert_elements_within_viewport(window, &ids);
                                 assert_text_runs_non_overlapping(window);
-                                if (width - 1266.0).abs() < 0.1
-                                    && font == UiFontSize::Default
-                                    && *name == "flac"
-                                {
-                                    for id in [
-                                        "player-spec-format",
-                                        "player-spec-bit-depth",
-                                        "player-spec-sample-rate",
-                                        "player-spec-bitrate",
-                                    ] {
-                                        window.find(id);
-                                    }
-                                }
-                                if (width - 1266.0).abs() < 0.1
-                                    && font == UiFontSize::ExtraLarge
-                                    && *name == "flac"
-                                {
-                                    for id in [
-                                        "player-spec-format",
-                                        "player-spec-bit-depth",
-                                        "player-spec-sample-rate",
-                                    ] {
-                                        window.find(id);
-                                    }
-                                    assert!(
-                                        window.try_find("player-spec-bitrate").is_none(),
-                                        "ExtraLarge drops bitrate before the other FLAC badges"
-                                    );
+                                assert!(window.try_find("player-spec-badges").is_none());
+                                if (width - 1266.0).abs() < 0.1 && font == UiFontSize::ExtraLarge {
                                     assert!(
                                         (mid - 633.0).abs() <= 1.0,
                                         "ExtraLarge center {mid} left 633"
@@ -3335,5 +3358,437 @@ mod tests {
             }
         }
         apply_player_theme(cx, Locale::EnUs, UiFontSize::Default);
+    }
+
+    #[gpui_kit::test]
+    fn cover_tier_and_player_view_skip_redundant_renders_and_duplicate_decodes(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::ImageSource;
+        use gpui_kit::base::test_support::sized_image_source;
+        use rv_plugin_api::CoverLoad;
+        use std::collections::HashMap;
+
+        assert_eq!(cover::display_cover_max_edge_px(px(44.), 1.0), 128);
+        assert_eq!(cover::display_cover_max_edge_px(px(56.), 2.0), 128);
+        assert_eq!(cover::display_cover_max_edge_px(px(96.), 2.0), 512);
+        assert_eq!(cover::display_cover_max_edge_px(px(250.), 2.0), 512);
+        assert_eq!(cover::display_cover_max_edge_px(px(300.), 2.0), 1024);
+
+        struct InstrumentedHost {
+            app: Arc<AppService>,
+            runtime: Handle,
+            events: gpui_kit::Entity<HostEventBus>,
+            pane_size: RefCell<Size<Pixels>>,
+            display_calls: RefCell<Vec<(i64, u32)>>,
+            thumb_calls: RefCell<usize>,
+            full_calls: RefCell<usize>,
+            preview_calls: RefCell<usize>,
+            tier_state: RefCell<HashMap<(i64, u32), CoverLoad>>,
+            preview_image: RefCell<Option<Arc<RenderImage>>>,
+        }
+
+        impl HostServices for InstrumentedHost {
+            fn app(&self, _cx: &App) -> Arc<AppService> {
+                Arc::clone(&self.app)
+            }
+            fn tokio(&self, _cx: &App) -> Handle {
+                self.runtime.clone()
+            }
+            fn locale(&self, _cx: &App) -> Locale {
+                Locale::EnUs
+            }
+            fn theme(&self, _cx: &App) -> MonoTheme {
+                MonoTheme::resolve(ColorThemeId::default(), ThemePreference::Dark, true)
+            }
+            fn is_rtl(&self, _cx: &App) -> bool {
+                false
+            }
+            fn pane_size(&self, _tab_id: &str, _window: &Window, _cx: &App) -> Size<Pixels> {
+                *self.pane_size.borrow()
+            }
+            fn cover_thumbnail(
+                &self,
+                _track_id: i64,
+                _cover_hash: Option<&str>,
+                _cx: &mut App,
+            ) -> Option<Arc<RenderImage>> {
+                *self.thumb_calls.borrow_mut() += 1;
+                None
+            }
+            fn cover_full(
+                &self,
+                _track_id: i64,
+                _cover_hash: Option<&str>,
+                _cx: &mut App,
+            ) -> CoverLoad {
+                *self.full_calls.borrow_mut() += 1;
+                CoverLoad::Missing
+            }
+            fn cover_display(
+                &self,
+                track_id: i64,
+                _cover_hash: Option<&str>,
+                max_edge_px: u32,
+                _cx: &mut App,
+            ) -> CoverLoad {
+                self.display_calls
+                    .borrow_mut()
+                    .push((track_id, max_edge_px));
+                match self.tier_state.borrow().get(&(track_id, max_edge_px)) {
+                    Some(CoverLoad::Ready(img)) => CoverLoad::Ready(Arc::clone(img)),
+                    Some(CoverLoad::Loading) => CoverLoad::Loading,
+                    Some(CoverLoad::Missing) | None => CoverLoad::Missing,
+                }
+            }
+            fn peek_cover_display(
+                &self,
+                track_id: i64,
+                _cover_hash: Option<&str>,
+                max_edge_px: u32,
+                _cx: &App,
+            ) -> Option<CoverLoad> {
+                self.tier_state
+                    .borrow()
+                    .get(&(track_id, max_edge_px))
+                    .map(|state| match state {
+                        CoverLoad::Ready(img) => CoverLoad::Ready(Arc::clone(img)),
+                        CoverLoad::Loading => CoverLoad::Loading,
+                        CoverLoad::Missing => CoverLoad::Missing,
+                    })
+            }
+            fn cached_cover_preview(
+                &self,
+                _track_id: i64,
+                _cover_hash: Option<&str>,
+                _max_edge_px: u32,
+                _cx: &App,
+            ) -> Option<Arc<RenderImage>> {
+                *self.preview_calls.borrow_mut() += 1;
+                self.preview_image.borrow().clone()
+            }
+            fn open_cover_lightbox(
+                &self,
+                _track_id: i64,
+                _title: String,
+                _subtitle: Option<String>,
+                _window: &mut Window,
+                _cx: &mut App,
+            ) {
+            }
+            fn events(&self, _cx: &App) -> gpui_kit::Entity<HostEventBus> {
+                self.events.clone()
+            }
+            fn active_worklist_id(&self, _cx: &App) -> Option<i64> {
+                Some(1)
+            }
+            fn worklists(&self, _cx: &App) -> Vec<WorklistSummary> {
+                Vec::new()
+            }
+            fn locate_track(&self, _track_id: i64, _worklist_id: Option<i64>, _cx: &mut App) {}
+
+            unused_services! {
+                fn note_text_editing(&self, _active: bool, _cx: &mut App);
+                fn notify_plugin_settings_changed(&self, _plugin: &'static str, _cx: &mut App);
+                fn tab(&self, _tab_id: &str, _cx: &App) -> Option<TabRecord>;
+                fn set_tab_state(&self, _tab_id: &str, _state: Value, _cx: &mut App);
+                fn set_tab_state_quiet(&self, _tab_id: &str, _state: Value, _cx: &mut App);
+                fn set_tab_state_and_title(&self, _tab_id: &str, _state: Value, _title: Option<String>, _cx: &mut App);
+                fn set_tab_title(&self, _tab_id: &str, _title: Option<String>, _cx: &mut App);
+                fn drafts_changed(&self, _cx: &mut App);
+                fn has_running_tab(&self, _entry_id: &str, _run_id: &str, _cx: &App) -> bool;
+                fn rebind_tab_run_id(&self, _tab_id: &str, _new_run_id: String, _cx: &mut App) -> bool;
+                fn launch_default(&self, _entry_id: &'static str, _cx: &mut App);
+                fn close_tab(&self, _tab_id: &str, _cx: &mut App);
+                fn tab_visibility(&self, _tab_id: &str, _cx: &App) -> TabVisibility;
+                fn acquire_keep_alive(&self, _tab_id: &str, _kind: KeepAliveKind, _ttl: Duration, _cx: &mut App) -> KeepAliveId;
+                fn renew_keep_alive(&self, _id: KeepAliveId, _ttl: Duration, _cx: &mut App) -> bool;
+                fn release_keep_alive(&self, _id: KeepAliveId, _cx: &mut App);
+                fn register_tab_task(&self, _tab_id: &str, _abort: AbortHandle, _cancel: Option<Box<dyn FnOnce() + Send>>, _keep_alive: Option<KeepAliveId>, _cx: &mut App) -> u64;
+                fn unregister_tab_task(&self, _task_id: u64, _cx: &mut App);
+                fn selected_track_ids(&self, _cx: &App) -> Arc<[i64]>;
+                fn active_track_id(&self, _cx: &App) -> Option<i64>;
+                fn cached_track_title(&self, _track_id: i64, _cx: &App) -> Option<String>;
+                fn import_paths_to_worklist(&self, _paths: Vec<String>, _worklist_id: Option<i64>, _cx: &mut App);
+                fn reload_library(&self, _cx: &mut App);
+                fn last_edit_batch_id(&self, _cx: &App) -> Option<i64>;
+                fn set_last_edit_batch_id(&self, _id: Option<i64>, _cx: &mut App);
+                fn reload_after_write(&self, _cx: &mut App);
+                fn modal_open(&self, _cx: &App) -> bool;
+                fn open_settings_page(&self, _plugin: &'static str, _page: &'static str, _cx: &mut App);
+                fn bump_ai_catalog(&self, _cx: &mut App);
+                fn native_dialogs_enabled(&self, _cx: &App) -> bool;
+                fn player(&self, _cx: &App) -> PlayerSnapshot;
+                fn seek_or_play_track(&self, _track_id: i64, _seconds: f64, _cx: &mut App);
+                fn run_plugin_command(&self, _plugin: &'static str, _command: &'static str, _invocation: Invocation, _cx: &mut App);
+                fn push_toast(&self, _message: String, _tone: ToastTone, _cx: &mut App);
+                fn track_menu_items(&self, _ctx: &MenuContext, _cx: &App) -> Vec<ResolvedTrackMenuItem>;
+                fn set_selection(&self, _worklist_id: Option<i64>, _selected_ids: Arc<[i64]>, _active_id: Option<i64>, _cx: &mut App);
+                fn search_query(&self, _cx: &App) -> Option<SharedString>;
+            }
+        }
+
+        let (dir, runtime) = init_runtime(cx);
+        let app = Arc::new(
+            AppService::open(AppServiceConfig::in_memory_for_testing(dir.path())).unwrap(),
+        );
+        let pane = size(px(340.), px(340.));
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        apply_player_theme(cx, Locale::EnUs, UiFontSize::Default);
+        let services = cx.update(|cx| {
+            let events = cx.new(|_| HostEventBus);
+            Rc::new(InstrumentedHost {
+                app: Arc::clone(&app),
+                runtime: runtime.clone(),
+                events,
+                pane_size: RefCell::new(pane),
+                display_calls: RefCell::new(Vec::new()),
+                thumb_calls: RefCell::new(0),
+                full_calls: RefCell::new(0),
+                preview_calls: RefCell::new(0),
+                tier_state: RefCell::new(HashMap::from([((42, 512), CoverLoad::Loading)])),
+                preview_image: RefCell::new(None),
+            })
+        });
+        let host = PluginHost::new(services.clone(), None);
+        let mut initial = fabricated_snapshot(PlayerStatus::Playing, "Cold Track");
+        initial.player_state.track_id = Some(42);
+        initial.player_state.has_cover = true;
+        initial.player_state.cover_hash = Some("hash-42".into());
+        app.playback()
+            .set_preview_for_test(initial.player_state.clone(), initial.playing_track.clone());
+
+        let mut view_handle = None;
+        let (window, _) =
+            rv_ui_kit::test_support::open_test_window(cx, Some(pane), |window, cx| {
+                let view = cx.new(|cx| PlayerView::new("tab-player".into(), host, window, cx));
+                view_handle = Some(view.clone());
+                view
+            });
+        let view = view_handle.expect("player view");
+
+        // Initial render hits cover_display (Loading) and checks cached_cover_preview without
+        // spawning a duplicate cover_thumbnail or cover_full decode.
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        assert_eq!(
+            *services.thumb_calls.borrow(),
+            0,
+            "must not spawn duplicate thumbnail decode"
+        );
+        assert_eq!(
+            *services.full_calls.borrow(),
+            0,
+            "player block must not request unbounded cover_full"
+        );
+        assert!(
+            services.display_calls.borrow().contains(&(42, 512)),
+            "square widget must request the 512 px display tier: {:?}",
+            services.display_calls.borrow()
+        );
+        assert!(*services.preview_calls.borrow() >= 1);
+
+        // Transition display cover Loading -> Ready and emit CoversChanged.
+        let img_512 = cx
+            .update_window(window, |_, window, cx| {
+                let ImageSource::Custom(load) = sized_image_source(512, 512)(&"c512".into()) else {
+                    unreachable!("sized_image_source is synchronous");
+                };
+                load(window, cx).unwrap().unwrap()
+            })
+            .unwrap();
+        services
+            .tier_state
+            .borrow_mut()
+            .insert((42, 512), CoverLoad::Ready(Arc::clone(&img_512)));
+        cx.update(|cx| {
+            services
+                .events
+                .update(cx, |_, cx| cx.emit(HostEvent::CoversChanged));
+        });
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+
+        let renders_after_ready = cx.read(|cx| view.read(cx).render_count_for_test);
+        let calls_after_ready = services.display_calls.borrow().len();
+        let view_notifies = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let _view_obs = cx.update(|cx| {
+            let counter = Arc::clone(&view_notifies);
+            cx.observe(&view, move |_, _| {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            })
+        });
+
+        // 1) 20 unrelated CoversChanged bursts (e.g., library table scrolling) must NOT notify or
+        // re-render PlayerView once settled.
+        for _ in 0..20 {
+            cx.update(|cx| {
+                services
+                    .events
+                    .update(cx, |_, cx| cx.emit(HostEvent::CoversChanged));
+            });
+            cx.run_until_parked();
+        }
+        assert_eq!(
+            view_notifies.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "unrelated CoversChanged bursts must not notify PlayerView once settled"
+        );
+        assert_eq!(
+            cx.read(|cx| view.read(cx).render_count_for_test),
+            renders_after_ready,
+            "unrelated CoversChanged bursts must not re-render PlayerView once settled"
+        );
+        assert_eq!(
+            services.display_calls.borrow().len(),
+            calls_after_ready,
+            "settled PlayerView must not re-query cover_display"
+        );
+
+        // 2) 10 position-only snapshot updates must NOT notify PlayerView (so gpui-fast retains
+        // PlayerView while only PlaybackProgressView repaints) and must never re-query cover_display.
+        for tick in 1..=10 {
+            let mut snap = initial.clone();
+            snap.player_state.current_time = f64::from(tick) * 0.25;
+            snap.position_sec = f64::from(tick) * 0.25;
+            cx.update_window(window, |_, window, cx| {
+                view.update(cx, |this, cx| this.apply_snapshot(snap, window, cx));
+            })
+            .unwrap();
+            cx.run_until_parked();
+        }
+        assert_eq!(
+            view_notifies.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "position-only ticks must not notify PlayerView"
+        );
+        assert_eq!(
+            services.display_calls.borrow().len(),
+            calls_after_ready,
+            "position-only ticks must never trigger extra cover_display lookups"
+        );
+
+        // 3) LibraryChanged invalidates local cover cache and triggers a fresh lookup on next render.
+        cx.update(|cx| {
+            services.events.update(cx, |_, cx| {
+                cx.emit(HostEvent::LibraryChanged { revision: 2 })
+            });
+        });
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        assert!(
+            services.display_calls.borrow().len() > calls_after_ready,
+            "LibraryChanged must invalidate PlayerCoverCache"
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn inline_volume_slider_keeps_dragging_after_first_change_event(cx: &mut TestAppContext) {
+        let (dir, runtime) = init_runtime(cx);
+        let app = Arc::new(
+            AppService::open(AppServiceConfig::in_memory_for_testing(dir.path()))
+                .expect("open app service"),
+        );
+        let snapshot = fabricated_snapshot(PlayerStatus::Paused, LONG_TITLE);
+        let (_host, window, view, _harness, _pane) = open_docked_player_window(
+            Arc::clone(&app),
+            runtime.clone(),
+            size(px(800.), px(400.)),
+            size(px(640.), px(84.)),
+            cx,
+        );
+        cx.update_window(window, |_, window, cx| {
+            view.update(cx, |view, cx| view.apply_snapshot(snapshot, window, cx));
+        })
+        .expect("apply fabricated snapshot");
+        cx.run_until_parked();
+
+        let track_bounds = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                let bounds = window
+                    .within("player-volume")
+                    .find("slider-bar-container")
+                    .bounds();
+                let start =
+                    gpui_kit::point(bounds.left() + bounds.size.width * 0.2, bounds.center().y);
+                window.dispatch_event(
+                    MouseDownEvent {
+                        button: MouseButton::Left,
+                        position: start,
+                        modifiers: window.modifiers(),
+                        click_count: 1,
+                        first_mouse: false,
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                bounds
+            })
+            .expect("press inline volume at 20%");
+        cx.run_until_parked();
+        assert!(
+            cx.read(|cx| view.read(cx).volume_dragging),
+            "pressing inline volume sets volume_dragging"
+        );
+
+        // Render with `volume_dragging == true` so any unstable wrapper remount triggers now.
+        let drag_end = gpui_kit::point(
+            track_bounds.left() + track_bounds.size.width * 0.75,
+            track_bounds.bottom() + px(40.),
+        );
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.dispatch_event(
+                MouseMoveEvent {
+                    position: drag_end,
+                    pressed_button: Some(MouseButton::Left),
+                    modifiers: window.modifiers(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.render_frame(cx);
+        })
+        .expect("drag inline volume continuously");
+        cx.run_until_parked();
+
+        let mid_vol = cx.read(|cx| view.read(cx).volume.read(cx).value().end());
+        assert!(
+            mid_vol >= 65.0,
+            "inline volume drag must keep tracking past 20% after first Change (got {mid_vol})"
+        );
+        assert!(
+            cx.read(|cx| view.read(cx).volume_dragging),
+            "drag remains active until MouseUp"
+        );
+
+        cx.update_window(window, |_, window, cx| {
+            window.dispatch_event(
+                MouseUpEvent {
+                    button: MouseButton::Left,
+                    position: drag_end,
+                    modifiers: window.modifiers(),
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.render_frame(cx);
+        })
+        .expect("release inline volume drag");
+        cx.run_until_parked();
+
+        assert!(
+            !cx.read(|cx| view.read(cx).volume_dragging),
+            "releasing inline volume clears volume_dragging"
+        );
+        assert!(
+            cx.read(|cx| view.read(cx).volume.read(cx).value().end()) >= 65.0,
+            "released volume preserves dragged value"
+        );
     }
 }

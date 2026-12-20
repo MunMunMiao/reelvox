@@ -29,6 +29,8 @@ wire_structs! {
     camel eq pub struct LocateTrackPayload { track_id: i64, @opt worklist_id: i64 }
     #[derive(Default)]
     plain eq pub struct TranscodeQueueChangedPayload {}
+    #[derive(Default)]
+    plain eq pub struct ForensicsQueueChangedPayload {}
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,4 +58,6 @@ pub enum BackendEvent {
     WindowsLocateTrack(LocateTrackPayload),
     #[serde(rename = "transcode:queueChanged")]
     TranscodeQueueChanged(TranscodeQueueChangedPayload),
+    #[serde(rename = "forensics:queueChanged")]
+    ForensicsQueueChanged(ForensicsQueueChangedPayload),
 }

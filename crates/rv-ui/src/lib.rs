@@ -5,6 +5,8 @@ pub mod actions;
 pub mod app;
 pub mod canvas;
 mod cover;
+#[cfg(all(feature = "devtools", feature = "gpui-fast"))]
+mod devtools;
 pub mod dialogs;
 pub mod layout;
 pub mod menu;
@@ -27,11 +29,17 @@ pub const CRATE_NAME: &str = "rv-ui";
 
 pub(crate) use rv_core::impl_debug_non_exhaustive;
 
-/// Install the optional inspector after `gpui_kit::init` and before opening windows.
-pub fn init_devtools(_cx: &mut gpui_kit::App) {
+/// Install the optional inspector after `theme::init` and before opening windows.
+pub fn init_devtools(cx: &mut gpui_kit::App) {
+    #[cfg(all(feature = "devtools", feature = "gpui-fast"))]
+    {
+        use gpui_devtools as _;
+        devtools::init(cx);
+    }
     #[cfg(all(feature = "devtools", not(feature = "gpui-fast")))]
-    // Kit already binds ToggleInspector. Both actions toggle the same window inspector.
-    gpui_devtools::init_with(gpui_devtools::Config::default().key_binding(None), _cx);
+    gpui_devtools::init_with(gpui_devtools::Config::default().key_binding(None), cx);
+    #[cfg(not(feature = "devtools"))]
+    let _ = cx;
 }
 
 #[cfg(test)]

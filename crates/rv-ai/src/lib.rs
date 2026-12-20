@@ -9,18 +9,18 @@ mod error;
 mod library_tools;
 mod loopback;
 mod mcp;
-mod mcp_import;
 mod oauth;
 mod output_cap;
 mod persistence;
 mod providers;
+mod proxy;
 mod skills;
 pub mod tool_name;
 mod url_policy;
 
 pub use adapter::{
-    build_agent, effective_reasoning_effort, generation_options, is_known_anthropic_model,
-    is_known_gemini_model, require_model,
+    build_agent, build_agent_with_client, effective_reasoning_effort, generation_options,
+    is_known_anthropic_model, is_known_gemini_model, require_model,
 };
 pub use agent::{
     AgentService, AgentTelemetrySummary, AgentTurnTelemetry, chat_usage_from_metadata,
@@ -39,12 +39,10 @@ pub use library_tools::{
 };
 pub use loopback::spawn_loopback_get;
 pub use mcp::{
-    McpManager, StreamableHttpTransport, TransportError, normalize_mcp_prefix,
-    sanitize_mcp_description, sanitize_mcp_tool_name, to_json_schema, validate_mcp_url,
-};
-pub use mcp_import::{
-    McpImport, McpImportError, is_valid_mcp_header_name, is_valid_mcp_header_value,
-    parse_mcp_import_json,
+    McpManager, StreamableHttpTransport, TransportError, extract_mcp_tool_inputs,
+    has_read_only_name_prefix, humanize_mcp_tool_name, is_valid_mcp_header_name,
+    is_valid_mcp_header_value, normalize_mcp_prefix, sanitize_mcp_description,
+    sanitize_mcp_tool_name, to_json_schema, validate_mcp_url,
 };
 pub use oauth::{
     AuthorizationServerMetadata, CallbackSession, ClientInformation, McpOAuthProvider, OAuthTokens,
@@ -58,12 +56,24 @@ pub use persistence::{
 };
 pub use providers::{
     ProbeRequest, ProvidersRepository, build_models_probe_request, validate_provider_base_url,
+    validate_provider_url,
+};
+pub use proxy::{
+    DEFAULT_PROXY_PROBE_URL, GLOBAL_PROXY_SECRET_KEY, GLOBAL_PROXY_SECRET_NAMESPACE,
+    MCP_PROXY_SECRET_NAMESPACE, ProxySecretScope, build_client_for_resolved_proxy,
+    build_global_http_client, build_mcp_http_client, clear_global_proxy_password,
+    has_global_proxy_password, load_global_proxy_settings, set_global_proxy_password,
+    should_bypass_proxy, test_proxy_connectivity,
 };
 pub use skills::{
-    BTreeMapJson, ParsedSkill, SkillIssue, SkillParseError, SkillsService,
-    builtin_skill_parse_count, parse_skill, validate_skill,
+    BTreeMapJson, BuiltinSlashCommandId, ChatSlashCommandEntry, ChatSlashCommandKind, ParsedSkill,
+    SkillIssue, SkillParseError, SkillsService, builtin_skill_parse_count, builtin_slash_commands,
+    parse_skill, parse_slash_command, render_skill_markdown, validate_skill,
 };
-pub use url_policy::{UrlProblem, mcp_url_problem, provider_base_url_problem};
+pub use url_policy::{
+    UrlProblem, mcp_url_problem, provider_base_url_problem, provider_optional_url_problem,
+    remote_skill_url_problem,
+};
 
 pub use rv_core::RunUsageAccumulator;
 

@@ -127,11 +127,12 @@ define_str_enum! {
         ImageViewerHide => "image-viewer:hide",
         WindowsLocateTrack => "windows:locateTrack",
         TranscodeQueueChanged => "transcode:queueChanged",
+        ForensicsQueueChanged => "forensics:queueChanged",
     }
 }
 
 /// `gpui-kit` version this workspace is pinned to.
-pub const GPUI_KIT_VERSION: &str = "0.13.0";
+pub const GPUI_KIT_VERSION: &str = "1.0.0";
 /// `rig` version this workspace is pinned to.
 pub const RIG_VERSION: &str = "0.47.2";
 
@@ -191,6 +192,25 @@ impl AppInfo {
             logs_dir: logs_dir.into(),
         }
     }
+
+    /// Human-readable OS and CPU architecture label for UI display
+    /// (e.g. `"macOS (aarch64)"`, `"Windows (x86_64)"`, `"Linux (x86_64)"`),
+    /// leaving the wire `platform` and `arch` fields unchanged.
+    pub fn platform_display(&self) -> String {
+        let os = match self.platform.as_str() {
+            "darwin" => "macOS",
+            "win32" => "Windows",
+            "linux" => "Linux",
+            other => other,
+        };
+        let arch = match self.arch.as_str() {
+            "arm64" => "aarch64",
+            "x64" => "x86_64",
+            "ia32" => "x86",
+            other => other,
+        };
+        format!("{os} ({arch})")
+    }
 }
 
 #[cfg(test)]
@@ -213,5 +233,25 @@ mod tests {
         assert_eq!(info.data_dir, "/data");
         assert_eq!(info.logs_dir, "/logs");
         assert_ne!(info.arch, "aarch64");
+    }
+
+    #[test]
+    fn platform_display_formats_human_readable_os_and_arch() {
+        let mut info = AppInfo::new("1.2.3", "2.3.2", "3.45.1", "/data", "/logs");
+        info.platform = "darwin".into();
+        info.arch = "arm64".into();
+        assert_eq!(info.platform_display(), "macOS (aarch64)");
+
+        info.platform = "win32".into();
+        info.arch = "x64".into();
+        assert_eq!(info.platform_display(), "Windows (x86_64)");
+
+        info.platform = "linux".into();
+        info.arch = "x64".into();
+        assert_eq!(info.platform_display(), "Linux (x86_64)");
+
+        info.platform = "freebsd".into();
+        info.arch = "riscv64".into();
+        assert_eq!(info.platform_display(), "freebsd (riscv64)");
     }
 }

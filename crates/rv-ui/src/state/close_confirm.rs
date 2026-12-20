@@ -2,7 +2,7 @@
 
 use super::*;
 use gpui_kit::App;
-use rv_ui_kit::components::{ConfirmDialog, MonoButtonVariant};
+use rv_components::{ConfirmDialog, MonoButtonVariant};
 use std::rc::Rc;
 
 pub(super) struct PendingTabClose {
@@ -21,6 +21,9 @@ impl WorkbenchState {
     }
 
     pub fn request_close_canvas_group(&mut self, group_id: &str, cx: &mut Context<Self>) {
+        if !self.is_editing_layout() {
+            return;
+        }
         let targets = self
             .workspace
             .items
@@ -34,7 +37,10 @@ impl WorkbenchState {
     }
 
     pub(super) fn request_close_tabs(&mut self, targets: Vec<String>, cx: &mut Context<Self>) {
-        if self.pending_tab_close.is_some() || !self.allows_modal(Modal::CloseDirtyTab) {
+        if !self.is_editing_layout()
+            || self.pending_tab_close.is_some()
+            || !self.allows_modal(Modal::CloseDirtyTab)
+        {
             return;
         }
         let has_dirty = targets.iter().any(|id| self.tab_dirty(id, cx));

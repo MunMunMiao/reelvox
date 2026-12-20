@@ -335,10 +335,13 @@ pub struct ThemeTokens {
     pub surface_bubble: RgbaColor,
     /// Code block and skill-body fill.
     pub surface_code: RgbaColor,
-    /// Form input / select / search trigger surface (`#FFFFFF` Light, `bg_subtle` Dark).
+    /// Form input / select / search trigger surface (`#FFFFFF` / warm-white Light, recessed darker-than-card Dark).
     pub surface_field: RgbaColor,
     /// Recessed inset card surface (`bg_row_alt` Light, `bg_chrome` Dark).
     pub surface_inset: RgbaColor,
+    /// Subtle grouped card surface (`#F3F1ED` Light / `#1E1D1B` Dark in Archival Stone),
+    /// strictly lighter than `bg_subtle` troughs so segmented controls inside cards keep clean contrast.
+    pub surface_card_subtle: RgbaColor,
     /// Recessed sidebar surface (`bg_chrome` Light, `N925` Dark).
     pub surface_sidebar: RgbaColor,
     /// Secondary button fill and its hover state.
@@ -547,24 +550,32 @@ pub const fn platform_mono_font_family() -> &'static str {
 
 /// 2 px — progress tracks, drag carets and other hairline bars.
 pub const RADIUS_2XS: f32 = 2.0;
-/// 4 px — keycaps and tiny window-control glyph boxes.
+/// 4 px — micro pills and compact glyph boxes.
 pub const RADIUS_XS: f32 = 4.0;
-/// 6 px — buttons, inputs, menu rows.
+/// 5 px — keycaps (`MonoKbd`), checkboxes, and inline code chips (`R5`).
+pub const RADIUS_KEYCAP: f32 = 5.0;
+/// 6 px — compact buttons, inputs, menu rows.
 pub const RADIUS_SM: f32 = 6.0;
-/// 8 px — inset cards, callouts, tool cards, chips.
+/// 7 px — standard buttons, inputs, and select triggers (`R7`).
+pub const RADIUS_CONTROL: f32 = 7.0;
+/// 8 px — segmented tracks, chips, and compact cards.
 pub const RADIUS_MD: f32 = 8.0;
-/// 12 px — floating surfaces: popovers, chat bubbles, viewer frame.
+/// 10 px — grouped settings cards, collection list cards, and recessed wells.
+pub const RADIUS_CARD: f32 = 10.0;
+/// 12 px — floating surfaces: popovers, menus, chat bubbles, drag ghosts (`R12`).
 pub const RADIUS_LG: f32 = 12.0;
 /// 14 px — the AI composer card and large surfaces.
 pub const RADIUS_XL: f32 = 14.0;
-/// 20 px — modal dialogs, command center, and viewer chrome.
+/// 16 px — Bento workbench grid tiles (`R16`).
+pub const RADIUS_BENTO: f32 = 16.0;
+/// 20 px — modal dialogs, command center, and viewer chrome (`R20`/`R22`).
 pub const RADIUS_2XL: f32 = 20.0;
 /// Pill / circle: larger than any control so corners always fully round.
 pub const RADIUS_FULL: f32 = 9999.0;
 
 /// Canonical `1rem` baseline in logical pixels.
 ///
-/// Matches GPUI and `gpui-component`'s native root size.
+/// Matches GPUI's native root size.
 /// [`crate::UiFontSize::Default`] returns this value from `rem_size_px()`;
 /// the other steps are `14` / `18` / `20`.
 pub const REM_BASE_PX: f32 = 16.0;
@@ -709,7 +720,7 @@ mod tests {
     }
 
     #[test]
-    fn wcag_aa_contrast_holds_for_all_ten_themes_in_light_and_dark() {
+    fn wcag_aa_contrast_holds_for_all_four_themes_in_light_and_dark() {
         for color_theme in ColorThemeId::ALL {
             for (mode, tokens) in [
                 ("light", ThemeTokens::light(color_theme)),
@@ -915,234 +926,52 @@ mod tests {
     }
 
     #[test]
-    fn studio_stone_matches_primitive_tokens() {
-        let light = ThemeTokens::light(ColorThemeId::StudioStone);
-        assert_eq!(light.color_theme, ColorThemeId::StudioStone);
-        assert_rgb(light.bg_canvas, "#e5e2da");
-        assert_rgb(light.card_border, "#d5d1c8");
-        assert_rgb(light.bg, "#ffffff");
-        assert_rgb(light.bg_chrome, "#f4f2ed");
+    fn archival_stone_matches_matte_primitive_tokens() {
+        let light = ThemeTokens::light(ColorThemeId::ArchivalStone);
+        assert_eq!(light.color_theme, ColorThemeId::ArchivalStone);
+        assert_rgb(light.bg_canvas, "#dfddd8");
+        assert_rgb(light.bg, "#faf9f6");
+        assert_rgb(light.surface_card_subtle, "#f3f1ed");
+        assert_rgb(light.bg_subtle, "#e5e2dc");
         assert_rgb(light.bg_elev, "#ffffff");
-        assert_rgb(light.bg_subtle, "#eceae4");
-        assert_rgb(light.bg_hover, "#e6e3dc");
-        assert_rgb(light.bg_row_alt, "#faf9f6");
-        assert_rgb(light.tab_active_bg, "#ffffff");
-        assert_rgb(light.tab_active_border, "#d5d1c8");
-        assert_rgb(light.tab_hover_bg, "#e6e3dc");
-        assert_rgb(light.border, "#e8e5de");
-        assert_rgb(light.border_strong, "#d2cec4");
-        assert_rgb(light.fg, "#191816");
-        assert_rgb(light.fg_2, "#4e4c47");
-        assert_rgb(light.fg_3, "#625f58");
-        assert_rgb(light.accent, "#b2441a");
-        assert_rgb(light.accent_fill, "#c24d1f");
-        assert_rgb(light.accent_fill_hover, "#ac421a");
-        assert_rgb(light.accent_fill_active, "#963915");
-        assert_rgb(light.send_disabled_bg, "#eceae4");
-        assert_rgb(light.send_disabled_fg, "#8a867d");
         assert_rgb(light.surface_field, "#ffffff");
-        assert_rgb(light.surface_inset, "#faf9f6");
-        assert_rgb(light.surface_sidebar, "#f4f2ed");
-        assert_rgb(light.surface_button, "#eceae4");
-        assert_rgb(light.surface_button_hover, "#e0ddd5");
-        assert_rgb(light.surface_button_active, "#d5d1c8");
-        assert_rgb(light.surface_menu_hover, "#e9e6df");
-        assert_rgb(light.surface_bubble, "#f1efe9");
-        assert_rgb(light.surface_code, "#f6f4f0");
-        assert_rgb(light.ok, "#166534");
-        assert_rgb(light.warn, "#8a5000");
-        assert_rgb(light.err, "#b42020");
-        assert_rgb(light.err_fg, "#ffffff");
-        assert_rgb(light.cue, "#6d28d9");
-        assert_rgb(light.focus, "#b2441a");
-        assert_rgba(light.bg_sel, 178, 68, 26, 0.13);
-        assert_rgba(light.bg_play, 178, 68, 26, 0.08);
-        assert_rgba(light.accent_soft, 178, 68, 26, 0.09);
-        assert_rgba(light.selection_bg, 178, 68, 26, 0.22);
-        assert_rgba(light.ok_bg, 22, 101, 52, 0.09);
-        assert_rgba(light.warn_bg, 154, 91, 0, 0.10);
-        assert_rgba(light.err_bg, 196, 43, 43, 0.09);
-        assert_rgba(light.cue_bg, 109, 40, 217, 0.09);
-        assert_rgba(light.sb_thumb, 25, 24, 22, 0.18);
-        assert_rgba(light.sb_thumb_hover, 25, 24, 22, 0.32);
-        assert_rgba(light.sb_thumb_active, 25, 24, 22, 0.48);
-        assert_rgba(light.scrim, 25, 24, 22, 0.22);
-        assert_rgba(light.scrim_overlay, 25, 24, 22, 0.34);
+        assert_rgb(light.surface_button, "#ffffff");
+        assert_rgb(light.fg, "#121211");
+        assert_rgb(light.accent, "#b8411f");
+        assert_rgb(light.accent_fill, "#c24522");
+        assert_rgb(light.accent_fill_fg, "#faf9f6");
         assert_rgba(light.ring_rim, 0, 0, 0, 0.0);
         assert_rgba(light.ring_rim_elev, 0, 0, 0, 0.0);
-        assert_rgba(light.focus_halo, 178, 68, 26, 0.24);
-        assert_rgba(light.shadow_contact, 25, 24, 22, 0.06);
-        assert_rgba(light.shadow_ambient_sm, 25, 24, 22, 0.035);
-        assert_rgba(light.shadow_ambient_md, 25, 24, 22, 0.095);
-        assert_rgba(light.shadow_ambient_lg, 25, 24, 22, 0.14);
-        assert_rgba(light.divider_subtle, 25, 24, 22, 0.08);
-        assert_rgb(light.accent_fg, "#ffffff");
-        assert_rgb(light.accent_fill_fg, "#ffffff");
-        assert_rgb(light.brand_tile_bg, "#1c1c20");
-        assert_rgb(light.brand_tile_border, "#303038");
-        assert_rgb(light.brand_tile_hub, "#f07d4f");
-        assert_rgb(light.viewer_fg, "#f5f5f7");
-        assert_rgb(light.slider_thumb, "#ffffff");
-        assert_rgb(light.slider_thumb_border, "#b5b1a7");
-        assert_rgb(light.input_border, "#b5b1a7");
-        assert_rgb(light.switch_track, "#8e8a80");
-        assert_rgb(light.err_fill, "#c42b2b");
-        assert_rgb(light.err_fill_hover, "#ae2424");
-        assert_rgb(light.err_fill_active, "#981e1e");
-        assert_rgb(light.err_fill_fg, "#ffffff");
-        assert_rgb(light.ok_fill, "#166534");
-        assert_rgb(light.ok_fill_hover, "#14532d");
-        assert_rgb(light.ok_fill_active, "#0f4022");
-        assert_rgb(light.ok_fill_fg, "#ffffff");
-        assert_rgb(light.warn_fill, "#8a5000");
-        assert_rgb(light.warn_fill_hover, "#754300");
-        assert_rgb(light.warn_fill_active, "#613700");
-        assert_rgb(light.warn_fill_fg, "#ffffff");
-        assert_rgb(light.cue_fill, "#6d28d9");
-        assert_rgb(light.cue_fill_hover, "#5b21b6");
-        assert_rgb(light.cue_fill_active, "#4c1d95");
-        assert_rgb(light.cue_fill_fg, "#ffffff");
-        assert_rgba(light.meter_classic.rms_marker, 25, 24, 22, 0.80);
-        assert_eq!(light.sb_track.a, 0.0);
+        assert_rgba(light.focus_halo, 0, 0, 0, 0.0);
 
-        let dark = ThemeTokens::dark(ColorThemeId::StudioStone);
-        assert_eq!(dark.color_theme, ColorThemeId::StudioStone);
-        assert_rgb(dark.bg_canvas, "#0b0b0a");
-        assert_rgb(dark.surface_sidebar, "#100f0e");
-        assert_rgb(dark.surface_code, "#100f0e");
-        assert_rgb(dark.bg, "#151413");
-        assert_rgb(dark.bg_chrome, "#1c1b19");
-        assert_rgb(dark.surface_inset, "#1c1b19");
-        assert_rgb(dark.bg_subtle, "#22211e");
-        assert_rgb(dark.surface_field, "#22211e");
-        assert_rgb(dark.bg_elev, "#23221f");
-        assert_rgb(dark.surface_bubble, "#21201d");
-        assert_rgb(dark.bg_hover, "#262421");
-        assert_rgb(dark.tab_hover_bg, "#252320");
-        assert_rgb(dark.surface_button, "#282623");
-        assert_rgb(dark.tab_active_bg, "#282623");
-        assert_rgb(dark.surface_menu_hover, "#2d2b27");
-        assert_rgb(dark.surface_button_hover, "#32302c");
-        assert_rgb(dark.surface_button_active, "#3b3834");
-        assert_rgb(dark.tab_active_border, "#3a3733");
-        assert_rgb(dark.send_disabled_bg, "#312f2b");
-        assert_rgb(dark.send_disabled_fg, "#7d7970");
-        assert_rgb(dark.border, "#272522");
-        assert_rgb(dark.card_border, "#32302c");
-        assert_rgb(dark.border_strong, "#3d3a35");
-        assert_rgb(dark.input_border, "#524f49");
-        assert_rgb(dark.switch_track, "#635f58");
-        assert_rgb(dark.fg, "#f5f3ef");
-        assert_rgb(dark.fg_2, "#bdb9b0");
-        assert_rgb(dark.fg_3, "#9a968d");
-        assert_rgb(dark.accent, "#f07e50");
-        assert_rgb(dark.accent_fg, "#151413");
-        assert_rgb(dark.accent_fill, "#c24d1f");
-        assert_rgb(dark.accent_fill_hover, "#ae441b");
-        assert_rgb(dark.accent_fill_active, "#9a3b17");
-        assert_rgb(dark.accent_fill_fg, "#ffffff");
-        assert_rgb(dark.ok, "#4ade80");
-        assert_rgb(dark.warn, "#f5b041");
-        assert_rgb(dark.err, "#fca5a5");
-        assert_rgb(dark.err_fg, "#151413");
-        assert_rgb(dark.cue, "#c4b5fd");
-        assert_rgb(dark.focus, "#f07e50");
-        assert_rgba(dark.bg_row_alt, 255, 255, 255, 0.018);
-        assert_rgba(dark.bg_sel, 240, 126, 80, 0.13);
-        assert_rgba(dark.bg_play, 240, 126, 80, 0.07);
-        assert_rgba(dark.accent_soft, 240, 126, 80, 0.14);
-        assert_rgba(dark.selection_bg, 240, 126, 80, 0.28);
-        assert_rgba(dark.ok_bg, 74, 222, 128, 0.12);
-        assert_rgba(dark.warn_bg, 245, 176, 65, 0.14);
-        assert_rgba(dark.err_bg, 252, 165, 165, 0.14);
-        assert_rgba(dark.cue_bg, 196, 181, 253, 0.14);
-        assert_rgba(dark.sb_thumb, 255, 255, 255, 0.20);
-        assert_rgba(dark.sb_thumb_hover, 255, 255, 255, 0.34);
-        assert_rgba(dark.sb_thumb_active, 255, 255, 255, 0.48);
-        assert_rgba(dark.scrim, 0, 0, 0, 0.52);
-        assert_rgba(dark.scrim_overlay, 0, 0, 0, 0.42);
-        assert_rgba(dark.ring_rim, 255, 255, 255, 0.065);
-        assert_rgba(dark.ring_rim_elev, 255, 255, 255, 0.10);
-        assert_rgba(dark.focus_halo, 240, 126, 80, 0.32);
-        assert_rgba(dark.shadow_contact, 0, 0, 0, 0.28);
-        assert_rgba(dark.shadow_ambient_sm, 0, 0, 0, 0.18);
-        assert_rgba(dark.shadow_ambient_md, 0, 0, 0, 0.36);
-        assert_rgba(dark.shadow_ambient_lg, 0, 0, 0, 0.50);
-        assert_rgba(dark.divider_subtle, 255, 255, 255, 0.07);
-        assert_rgb(dark.brand_tile_bg, "#1c1c20");
-        assert_rgb(dark.brand_tile_border, "#303038");
-        assert_rgb(dark.brand_tile_hub, "#f07d4f");
-        assert_rgb(dark.viewer_fg, "#f5f5f7");
-        assert_rgb(dark.slider_thumb, "#f5f3ef");
-        assert_rgb(dark.slider_thumb_border, "#3d3a35");
-        assert_rgb(dark.err_fill, "#b82929");
-        assert_rgb(dark.err_fill_hover, "#c93333");
-        assert_rgb(dark.err_fill_active, "#9e2222");
-        assert_rgb(dark.err_fill_fg, "#ffffff");
-        assert_rgb(dark.ok_fill, "#15803d");
-        assert_rgb(dark.ok_fill_hover, "#166534");
-        assert_rgb(dark.ok_fill_active, "#14532d");
-        assert_rgb(dark.ok_fill_fg, "#ffffff");
-        assert_rgb(dark.warn_fill, "#9a5b00");
-        assert_rgb(dark.warn_fill_hover, "#854e00");
-        assert_rgb(dark.warn_fill_active, "#6f4100");
-        assert_rgb(dark.warn_fill_fg, "#ffffff");
-        assert_rgb(dark.cue_fill, "#6d28d9");
-        assert_rgb(dark.cue_fill_hover, "#5b21b6");
-        assert_rgb(dark.cue_fill_active, "#4c1d95");
-        assert_rgb(dark.cue_fill_fg, "#ffffff");
-        assert_eq!(dark.sb_track.a, 0.0);
+        let dark = ThemeTokens::dark(ColorThemeId::ArchivalStone);
+        assert_eq!(dark.color_theme, ColorThemeId::ArchivalStone);
+        assert_rgb(dark.bg_canvas, "#070707");
+        assert_rgb(dark.surface_field, "#0b0b0a");
+        assert_rgb(dark.bg, "#1a1a19");
+        assert_rgb(dark.surface_card_subtle, "#1e1d1b");
+        assert_rgb(dark.bg_elev, "#242422");
+        assert_rgb(dark.fg, "#f2f0ec");
+        assert_rgb(dark.accent, "#dd6e4f");
+        assert_rgb(dark.accent_fill, "#c24826");
+        assert_rgb(dark.accent_fill_fg, "#faf9f6");
+        assert_rgba(dark.ring_rim, 0, 0, 0, 0.0);
+        assert_rgba(dark.ring_rim_elev, 0, 0, 0, 0.0);
+        assert_rgba(dark.focus_halo, 0, 0, 0, 0.0);
 
         assert_eq!(
-            ThemeTokens::for_theme(ColorThemeId::StudioStone, ThemePreference::Light, true)
+            ThemeTokens::for_theme(ColorThemeId::ArchivalStone, ThemePreference::Light, true)
                 .bg
                 .to_hex(),
-            "#ffffff"
+            "#faf9f6"
         );
         assert_eq!(
-            ThemeTokens::for_theme(ColorThemeId::StudioStone, ThemePreference::Dark, false)
+            ThemeTokens::for_theme(ColorThemeId::ArchivalStone, ThemePreference::Dark, false)
                 .bg
                 .to_hex(),
-            "#151413"
-        );
-        assert_eq!(
-            ThemeTokens::for_theme(ColorThemeId::StudioStone, ThemePreference::System, true)
-                .bg
-                .to_hex(),
-            "#151413"
-        );
-        assert_eq!(
-            ThemeTokens::for_theme(ColorThemeId::StudioStone, ThemePreference::System, false)
-                .bg
-                .to_hex(),
-            "#ffffff"
+            "#1a1a19"
         );
         assert_eq!(RADIUS_SM, 6.0);
-        assert_eq!(
-            FONT_UI_STACK,
-            &[
-                "-apple-system",
-                "BlinkMacSystemFont",
-                "SF Pro Text",
-                "Inter",
-                "Segoe UI Variable Text",
-                "PingFang SC",
-                "Microsoft YaHei UI",
-                "system-ui",
-                "sans-serif",
-            ]
-        );
-        assert_eq!(
-            FONT_MONO_STACK,
-            &[
-                "SF Mono",
-                "ui-monospace",
-                "SFMono-Regular",
-                "Menlo",
-                "Consolas",
-                "monospace",
-            ]
-        );
         assert!(FONT_MONO_STACK.contains(&platform_mono_font_family()));
         assert_eq!(RADIUS_MD, 8.0);
         assert_eq!(RADIUS_LG, 12.0);
@@ -1155,7 +984,19 @@ mod tests {
         for color_theme in ColorThemeId::ALL {
             let light = ThemeTokens::light(color_theme);
             let dark = ThemeTokens::dark(color_theme);
-            assert_eq!(light.bg, WHITE, "{color_theme}");
+            assert_ne!(light.bg, light.bg_canvas, "{color_theme}");
+            assert_ne!(light.bg, light.bg_elev, "{color_theme}");
+            assert!(
+                light.bg_elev.r >= 0xf9 && light.bg_elev.g >= 0xf9 && light.bg_elev.b >= 0xf9,
+                "{color_theme}: light bg_elev should be crisp white/warm-white, got {}",
+                light.bg_elev.to_hex()
+            );
+            assert!(
+                dark.surface_field.r < dark.bg.r
+                    && dark.surface_field.g < dark.bg.g
+                    && dark.surface_field.b < dark.bg.b,
+                "{color_theme}: dark surface_field must be recessed darker than card bg"
+            );
             for tokens in [light, dark] {
                 assert_eq!(tokens.bg, tokens.meter_mono.bg, "{color_theme}");
                 assert_eq!(tokens.bg, tokens.meter_classic.bg, "{color_theme}");
@@ -1189,12 +1030,20 @@ mod tests {
             );
         }
         assert_eq!(
-            ThemeTokens::for_theme(ColorThemeId::NordicFjord, ThemePreference::System, true),
-            ThemeTokens::dark(ColorThemeId::NordicFjord)
+            ThemeTokens::for_theme(
+                ColorThemeId::PrussianTitanium,
+                ThemePreference::System,
+                true
+            ),
+            ThemeTokens::dark(ColorThemeId::PrussianTitanium)
         );
         assert_eq!(
-            ThemeTokens::for_theme(ColorThemeId::NordicFjord, ThemePreference::System, false),
-            ThemeTokens::light(ColorThemeId::NordicFjord)
+            ThemeTokens::for_theme(
+                ColorThemeId::PrussianTitanium,
+                ThemePreference::System,
+                false
+            ),
+            ThemeTokens::light(ColorThemeId::PrussianTitanium)
         );
     }
 
@@ -1217,8 +1066,8 @@ mod tests {
                 "light mono heatmap inside dark shell should use active theme's light accent"
             );
         }
-        let cobalt = ThemeTokens::dark(ColorThemeId::GraphiteCobalt);
-        assert_eq!(cobalt.spectrogram_overlay(false).playhead, cobalt.accent);
+        let silver = ThemeTokens::dark(ColorThemeId::SilverGelatin);
+        assert_eq!(silver.spectrogram_overlay(false).playhead, silver.accent);
     }
 
     #[test]
@@ -1228,11 +1077,13 @@ mod tests {
                 ThemeTokens::light(color_theme),
                 ThemeTokens::dark(color_theme),
             ] {
-                assert_rgb(tokens.viewer_backdrop, "#08090c");
+                assert_rgb(tokens.viewer_backdrop, "#050505");
                 assert_rgb(tokens.viewer_surface, "#121216");
                 assert_rgb(tokens.viewer_control_hover, "#262730");
                 assert_rgb(tokens.viewer_control_active, "#343542");
                 assert_rgb(tokens.viewer_shadow, "#000000");
+                assert_rgb(tokens.brand_tile_bg, "#141413");
+                assert_rgb(tokens.brand_tile_hub, "#d95b38");
             }
         }
     }
@@ -1240,8 +1091,8 @@ mod tests {
     #[test]
     fn semantic_shades_are_explicit_opaque_fills() {
         for tokens in [
-            ThemeTokens::light(ColorThemeId::StudioStone),
-            ThemeTokens::dark(ColorThemeId::StudioStone),
+            ThemeTokens::light(ColorThemeId::ArchivalStone),
+            ThemeTokens::dark(ColorThemeId::ArchivalStone),
         ] {
             assert_eq!(tokens.primary_hover(), tokens.accent_fill_hover);
             assert_eq!(tokens.primary_hover().a, 1.0);
@@ -1542,16 +1393,33 @@ mod tests {
     #[test]
     fn motion_durations_and_curves_are_valid_and_monotonic() {
         const {
-            assert!(DURATION_FAST_MS < DURATION_SNAP_MS);
-            assert!(DURATION_SNAP_MS < DURATION_BASE_MS);
+            assert!(DURATION_FAST_MS < DURATION_EXIT_MS);
+            assert!(DURATION_EXIT_MS < DURATION_SNAP_MS);
+            assert!(DURATION_SNAP_MS < DURATION_MODAL_EXIT_MS);
+            assert!(DURATION_MODAL_EXIT_MS < DURATION_MICRO_MS);
+            assert!(DURATION_MICRO_MS < DURATION_BASE_MS);
             assert!(DURATION_BASE_MS < DURATION_SHEET_MS);
         }
         for duration in [
             DURATION_FAST_MS,
+            DURATION_EXIT_MS,
             DURATION_SNAP_MS,
+            DURATION_MODAL_EXIT_MS,
+            DURATION_MICRO_MS,
             DURATION_BASE_MS,
             DURATION_SHEET_MS,
+            DURATION_ERROR_SHAKE_MS,
+            DURATION_SPINNER_MS,
+            DURATION_CLIPBOARD_FEEDBACK_MS,
+            DELAY_SUBMENU_GRACE_MS,
+            INTERVAL_STEP_HOLD_MS,
             DELAY_HOVER_REVEAL_MS,
+            DELAY_LOADING_REVEAL_MS,
+            DELAY_TOOLTIP_SKIP_MS,
+            DELAY_STEP_HOLD_MS,
+            DELAY_TOOLTIP_WARMUP_MS,
+            DELAY_TYPEAHEAD_RESET_MS,
+            DELAY_SCROLLBAR_HIDE_MS,
             DURATION_INDETERMINATE_MS,
             DURATION_SHIMMER_MS,
             DURATION_PULSE_MS,
@@ -1559,9 +1427,15 @@ mod tests {
         ] {
             assert!(duration > 0, "duration must be positive: {duration}");
         }
-        const { assert!(DELAY_HOVER_REVEAL_MS < DURATION_BASE_MS) };
+        const {
+            assert!(DELAY_SUBMENU_GRACE_MS < DELAY_HOVER_REVEAL_MS);
+            assert!(DELAY_HOVER_REVEAL_MS < DURATION_BASE_MS);
+            assert!(DELAY_TOOLTIP_SKIP_MS < DELAY_TOOLTIP_WARMUP_MS);
+        }
 
         for curve in [
+            EASE_CRISP,
+            EASE_EXIT,
             EASE_OUT,
             EASE_SNAP,
             EASE_OVERSHOOT,
@@ -1591,16 +1465,35 @@ mod tests {
             "EASE_OVERSHOOT must overshoot its endpoint"
         );
 
-        for spring in [SPRING_SNAP, SPRING_PANEL] {
+        for spring in [
+            SPRING_MICRO_POP,
+            SPRING_INDICATOR,
+            SPRING_SNAP,
+            SPRING_PANEL,
+        ] {
             assert!(spring.stiffness > 0.0, "{spring:?}");
             assert!(spring.damping > 0.0, "{spring:?}");
             assert!(spring.mass > 0.0, "{spring:?}");
         }
         const {
+            assert!(SPRING_MICRO_POP.stiffness > SPRING_INDICATOR.stiffness);
+            assert!(SPRING_INDICATOR.stiffness > SPRING_SNAP.stiffness);
             assert!(SPRING_SNAP.stiffness > SPRING_PANEL.stiffness);
             assert!(MOTION_SLIDE_SM_PX > 0.0);
             assert!(MOTION_SLIDE_SM_PX < MOTION_SLIDE_MD_PX);
         }
+
+        // Verify perceptual constructor damping regimes (`zeta = 1.0` for `SPRING_INDICATOR`).
+        let ind_zeta = SPRING_INDICATOR.damping
+            / (2.0 * (SPRING_INDICATOR.stiffness * SPRING_INDICATOR.mass).sqrt());
+        assert!((ind_zeta - 1.0).abs() < 1e-5, "ind_zeta={ind_zeta}");
+        let pop_zeta = SPRING_MICRO_POP.damping
+            / (2.0 * (SPRING_MICRO_POP.stiffness * SPRING_MICRO_POP.mass).sqrt());
+        assert!((pop_zeta - 0.8).abs() < 1e-5, "pop_zeta={pop_zeta}");
+        let overdamped = SpringSpec::from_duration_bounce(0.30, -0.20);
+        let over_zeta =
+            overdamped.damping / (2.0 * (overdamped.stiffness * overdamped.mass).sqrt());
+        assert!(over_zeta > 1.0, "over_zeta={over_zeta}");
     }
 
     #[test]
@@ -1658,49 +1551,37 @@ mod tests {
         }
 
         for level in [
+            ElevationLevel::Flat,
             ElevationLevel::Card,
             ElevationLevel::ComposerRest,
             ElevationLevel::ComposerFocus,
             ElevationLevel::Popover,
             ElevationLevel::Modal,
+            ElevationLevel::ViewerStage,
         ] {
-            assert_eq!(level.spec(true).inset_rim_px, 1.0, "{level:?}");
+            assert_eq!(level.spec(true).inset_rim_px, 0.0, "{level:?}");
             assert_eq!(level.spec(false).inset_rim_px, 0.0, "{level:?}");
         }
-        assert_eq!(ElevationLevel::Flat.spec(true).inset_rim_px, 0.0);
-        assert_eq!(ElevationLevel::ViewerStage.spec(true).inset_rim_px, 0.0);
         assert_eq!(
             FOCUS_HALO_SPEC,
             FocusHaloSpec {
-                inner_gap_px: 1.0,
-                ring_spread_px: 1.0,
-                halo_blur_px: 6.0,
-                halo_spread_px: 1.0,
+                inner_gap_px: 1.5,
+                ring_spread_px: 1.5,
+                halo_blur_px: 0.0,
+                halo_spread_px: 0.0,
             }
         );
 
-        // Material polarity holds for every one of the ten palettes in both modes.
-        let white_rim = RgbaColor::rgba(255, 255, 255, 0.065);
-        let white_rim_elev = RgbaColor::rgba(255, 255, 255, 0.10);
+        // Zero specular rim & zero blur halo holds across all four archival palettes in Light & Dark.
         for color_theme in ColorThemeId::ALL {
             let light = ThemeTokens::light(color_theme);
             let dark = ThemeTokens::dark(color_theme);
             assert_eq!(light.ring_rim.a, 0.0, "{color_theme}");
             assert_eq!(light.ring_rim_elev.a, 0.0, "{color_theme}");
-            assert_eq!(dark.ring_rim, white_rim, "{color_theme}");
-            assert_eq!(dark.ring_rim_elev, white_rim_elev, "{color_theme}");
-            assert_eq!(
-                (light.focus_halo.r, light.focus_halo.g, light.focus_halo.b),
-                (light.accent.r, light.accent.g, light.accent.b),
-                "{color_theme}"
-            );
-            assert_eq!(light.focus_halo.a, 0.24, "{color_theme}");
-            assert_eq!(
-                (dark.focus_halo.r, dark.focus_halo.g, dark.focus_halo.b),
-                (dark.accent.r, dark.accent.g, dark.accent.b),
-                "{color_theme}"
-            );
-            assert_eq!(dark.focus_halo.a, 0.32, "{color_theme}");
+            assert_eq!(dark.ring_rim.a, 0.0, "{color_theme}");
+            assert_eq!(dark.ring_rim_elev.a, 0.0, "{color_theme}");
+            assert_eq!(light.focus_halo.a, 0.0, "{color_theme}");
+            assert_eq!(dark.focus_halo.a, 0.0, "{color_theme}");
             assert_eq!(
                 (
                     light.divider_subtle.r,

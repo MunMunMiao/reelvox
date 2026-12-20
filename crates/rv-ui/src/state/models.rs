@@ -5,9 +5,11 @@ use super::*;
 /// Settings pages owned by the shell or contributed by a plugin.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsTab {
-    General,
     Appearance,
-    Playback,
+    PlaybackControl,
+    Decoding,
+    OutputDevice,
+    Proxy,
     About,
     Plugin {
         plugin: &'static str,
@@ -16,12 +18,14 @@ pub enum SettingsTab {
 }
 
 impl SettingsTab {
-    /// Stable id used by the settings stub and tests.
+    /// Stable id used by the settings sidebar and tests.
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::General => "general",
             Self::Appearance => "appearance",
-            Self::Playback => "playback",
+            Self::PlaybackControl => "playback-control",
+            Self::Decoding => "decoding",
+            Self::OutputDevice => "output-device",
+            Self::Proxy => "proxy",
             Self::About => "about",
             Self::Plugin { page, .. } => page,
         }
@@ -34,6 +38,7 @@ pub enum ImportDialogMode {
     Folder,
     Files,
     Cue,
+    WatchedFolder,
 }
 
 /// Command palette versus quick-find.

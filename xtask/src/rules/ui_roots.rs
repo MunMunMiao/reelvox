@@ -4,13 +4,22 @@ use std::path::Path;
 use crate::Report;
 use crate::token::{Source, Sources};
 
-pub(crate) const KIT_COMPONENTS_DIR: &str = "crates/rv-ui-kit/src/components";
+pub(crate) const CDK_DIR: &str = "crates/rv-ui-kit/src/cdk";
+pub(crate) const RETIRED_KIT_COMPONENTS_DIR: &str = "crates/rv-ui-kit/src/components";
+pub(crate) const KIT_COMPONENTS_DIR: &str = "crates/rv-components/src";
 pub(crate) const THEME_FILE: &str = "crates/rv-ui-kit/src/theme.rs";
+
+pub(crate) fn is_business_ui_path(rel: &str) -> bool {
+    rel.starts_with("crates/rv-ui/")
+        || rel.starts_with("crates/rv-plugin-api/")
+        || rel.starts_with("crates/plugins/")
+}
 
 pub(crate) fn ui_source_roots(sources: &Sources) -> Vec<String> {
     let mut roots = vec![
         "crates/rv-ui/src".to_owned(),
         "crates/rv-ui-kit/src".to_owned(),
+        "crates/rv-components/src".to_owned(),
     ];
     let plugin_api = "crates/rv-plugin-api/src";
     if sources.root.join(plugin_api).is_dir() {

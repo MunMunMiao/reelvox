@@ -1,0 +1,34 @@
+[package]
+name = "rv-plugin-dsp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+description = "64-bit 8-stage DSP workstation plugin with live Pre/Post RTA, 24-band PEQ, FIR convolver, and bs2b crossfeed."
+
+[features]
+test-support = []
+
+[dependencies]
+gpui-kit.workspace = true
+rfd.workspace = true
+rv-app.workspace = true
+rv-audio.workspace = true
+rv-core.workspace = true
+rv-dsp.workspace = true
+rv-plugin-api.workspace = true
+rv-ui-kit.workspace = true
+rv-components.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }
+rv-app = { workspace = true, features = ["test-support"] }
+rv-ui-kit = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

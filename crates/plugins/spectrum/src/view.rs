@@ -1,26 +1,29 @@
-//! The spectrum tab: live tap reads, header readout, `⚙` configuration and canvas paint.
+//! The spectrum tab: live tap reads, header readout, `•••` cascading menu, and canvas paint.
 
 use std::cell::Cell;
 use std::rc::Rc;
 
-use gpui_kit::TestSupportExt as _;
+use gpui_kit::base::{LogicalStyledExt as _, TestSupportExt as _, TestTextExt as _};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, Context, IntoElement, ParentElement, Render, SharedString, Styled, Subscription, Window,
-    div, px,
+    App, Context, IntoElement, ParentElement, Render, SharedString, Styled, Subscription,
+    WeakEntity, Window, div,
 };
 use rv_audio::TapPoint;
 use rv_audio::analysis::{
-    ChannelMode, FalloffSpeed, FreqScale, LatchResetMode, SpectrumAnalyzer, SpectrumPeakMode,
-    SpectrumSlope, WindowKind, extract_channel_frames, freq_to_note,
+    FalloffSpeed, FreqScale, LatchResetMode, SpectrumAnalyzer, SpectrumPeakMode,
+    extract_channel_frames, freq_to_note,
+};
+use rv_components::{
+    OverflowMenuButton, PaneFooter, PaneHeader, PaneHeaderDensity, PlotCanvas, PlotPoint,
+    StatusDot, StatusDotSize,
 };
 use rv_core::MeterPaletteChoice;
 use rv_plugin_api::PluginHost;
 use rv_plugin_api::realtime::{
-    RealtimeTapDriver, SettingsRows, analyzer_header, meter_palette_swatch, schedule_realtime_frame,
+    AnalyzerMenuBuilder, RealtimeTapDriver, meter_palette_stops, schedule_realtime_frame,
 };
-use rv_ui_kit::components::{BlockSettingsSection, PlotCanvas, PlotPoint};
-use rv_ui_kit::theme::{MeterPalette, MonoTheme, metrics};
+use rv_ui_kit::theme::{MeterPalette, MonoTheme, metrics, mono_font_family};
 
 use crate::render::{self, PaintData};
 use crate::state::{SpectrumDisplayMode, SpectrumState};
@@ -37,11 +40,10 @@ pub struct SpectrumView {
     analyzer: SpectrumAnalyzer,
     hover_point: Option<PlotPoint>,
     plot_size: Rc<Cell<(f32, f32)>>,
-    config_open: bool,
     _events: Subscription,
 }
 
-rv_core::impl_debug_non_exhaustive!(SpectrumView, tab_id, state, config_open);
+rv_core::impl_debug_non_exhaustive!(SpectrumView, tab_id, state);
 
 impl SpectrumView {
     pub(crate) fn new(tab_id: SharedString, host: PluginHost, cx: &mut Context<Self>) -> Self {
@@ -60,7 +62,6 @@ impl SpectrumView {
             analyzer: SpectrumAnalyzer::new(2048),
             hover_point: None,
             plot_size: Rc::new(Cell::new((0.0, 0.0))),
-            config_open: false,
             _events: subscription,
         }
     }
@@ -152,14 +153,6 @@ impl SpectrumView {
         cx.notify();
     }
 
-    fn reset_defaults(&mut self, cx: &mut Context<Self>) {
-        self.state = SpectrumState::default();
-        self.analyzer.reset_peaks();
-        self.driver.invalidate_seq();
-        self.host.set_state(&self.state, cx);
-        cx.notify();
-    }
-
     fn set_hover(&mut self, point: Option<PlotPoint>, cx: &mut Context<Self>) {
         if self.hover_point != point {
             self.hover_point = point;
@@ -239,134 +232,109 @@ impl SpectrumView {
         }
     }
 
-    fn config_sections(&self, theme: MonoTheme, cx: &Context<Self>) -> Vec<BlockSettingsSection> {
-        let tab = self.tab_id.as_ref();
-        let rows = SettingsRows::new(&self.host, cx);
-        let id = |group: &str| format!("spectrum-{tab}-{group}");
-        let opt =
-            |group: &'static str| move |slug: &str| format!("spectrum-{tab}-opt-{group}-{slug}");
+    fn overflow_menu(
+        &self,
+        theme: MonoTheme,
+        view: WeakEntity<Self>,
+        cx: &Context<Self>,
+    ) -> OverflowMenuButton {
+        let host = self.host.clone();
+        let trigger_id = format!("spectrum-{}-config-btn", self.tab_id);
+        let label = self.host.t("spectrum.config.title", cx);
+        OverflowMenuButton::new(trigger_id, label, theme, move |menu, _, cx| {
+            let Some(entity) = view.upgrade() else {
+                return menu;
+            };
+            let (tab, state) = {
+                let this = entity.read(cx);
+                (this.tab_id.to_string(), this.state.clone())
+            };
+            let builder = AnalyzerMenuBuilder::new(&host, view.clone(), cx);
+            let menu_theme = builder.theme();
+            let opt = |group: &'static str| {
+                let tab = tab.clone();
+                move |slug: &str| format!("spectrum-{tab}-opt-{group}-{slug}")
+            };
+            let fft_tab = tab.clone();
 
-        let display_section = rows
-            .section("spectrum.config.sectionDisplay")
-            .row(rows.drill_swatched(
-                (id("palette"), "palette"),
-                "spectrum.config.palette",
-                PALETTE_ENTRIES,
-                self.state.palette,
-                opt("palette"),
-                |c| meter_palette_swatch(c, &theme),
-                |v, c, cx| v.edit(cx, |s| s.palette = c),
+            menu.item(builder.action_item(
+                format!("spectrum-{tab}-reset-peaks"),
+                "spectrum.menu.resetPeaks",
+                None,
+                false,
+                |v, _, cx| v.reset_peaks(cx),
             ))
-            .row(rows.segmented_table(
-                id("mode"),
+            .separator()
+            .submenu(builder.choice_table_submenu(
                 "spectrum.config.display",
                 DISPLAY_ENTRIES,
-                self.state.display_mode,
+                state.display_mode,
                 opt("mode"),
                 |v, m, cx| v.edit(cx, |s| s.display_mode = m),
             ))
-            .row(rows.segmented_inline(
-                id("bands"),
-                "spectrum.config.bands",
-                &crate::state::BAND_CHOICES,
-                self.state.band_count,
-                |b| (format!("spectrum-{tab}-opt-bands-{b}"), b.to_string()),
-                |v, b, cx| v.edit(cx, |s| s.band_count = b),
-            ))
-            .row(rows.switch(
-                format!("spectrum-{tab}-toggle-grid"),
-                "spectrum.config.grid",
-                self.state.show_grid,
-                |v, checked, cx| v.edit(cx, |s| s.show_grid = checked),
-            ));
-
-        let analysis_section = rows
-            .section("spectrum.config.sectionAnalysis")
-            .row(rows.segmented_table(
-                id("tap"),
-                "spectrum.config.tap",
-                TAP_ENTRIES,
-                self.state.tap_point,
-                opt("tap"),
-                |v, t, cx| v.edit(cx, |s| s.tap_point = t),
-            ))
-            .row(rows.drill_table(
-                (id("channels"), "channels"),
-                "spectrum.config.channels",
-                CHANNEL_ENTRIES,
-                self.state.channel_mode,
-                opt("channels"),
-                |v, m, cx| v.edit(cx, |s| s.channel_mode = m),
-            ))
-            .row(rows.segmented_table(
-                id("scale"),
-                "spectrum.config.scale",
-                SCALE_ENTRIES,
-                self.state.freq_scale,
-                opt("scale"),
-                |v, sc, cx| v.edit(cx, |s| s.freq_scale = sc),
-            ))
-            .row(rows.segmented_inline(
-                id("fft"),
+            .submenu(builder.choice_submenu(
                 "spectrum.config.fft",
                 &crate::state::FFT_CHOICES,
-                self.state.fft_size,
-                |n| (format!("spectrum-{tab}-opt-fft-{n}"), n.to_string()),
+                state.fft_size,
+                move |n| (format!("spectrum-{fft_tab}-opt-fft-{n}"), n.to_string()),
                 |v, n, cx| v.edit(cx, |s| s.fft_size = n),
             ))
-            .row(rows.drill_table(
-                (id("window"), "window"),
-                "spectrum.config.window",
-                WINDOW_ENTRIES,
-                self.state.window_kind,
-                opt("window"),
-                |v, w, cx| v.edit(cx, |s| s.window_kind = w),
-            ))
-            .row(rows.segmented_inline(
-                id("range"),
-                "spectrum.config.range",
-                &crate::state::RANGE_CHOICES,
-                self.state.range_db,
-                |r| (format!("spectrum-{tab}-opt-range-{r}"), format!("-{r}")),
-                |v, r, cx| v.edit(cx, |s| s.range_db = r),
-            ))
-            .row(rows.drill_table(
-                (id("slope"), "slope"),
-                "spectrum.config.slope",
-                SLOPE_ENTRIES,
-                self.state.slope,
-                opt("slope"),
-                |v, sl, cx| v.edit(cx, |s| s.slope = sl),
-            ));
-
-        let ballistics_section = rows
-            .section("spectrum.config.sectionBallistics")
-            .row(rows.segmented_table(
-                id("smoothing"),
+            .submenu(builder.choice_table_submenu(
                 "spectrum.config.smoothing",
                 SMOOTHING_ENTRIES,
-                self.state.smoothing,
+                state.smoothing,
                 opt("smoothing"),
                 |v, sm, cx| v.edit(cx, |s| s.smoothing = sm),
             ))
-            .row(rows.drill_table(
-                (id("peak"), "peak"),
-                "spectrum.config.peak",
-                PEAK_ENTRIES,
-                self.state.peak_hold,
-                opt("peak"),
-                |v, p, cx| v.edit(cx, |s| s.peak_hold = p),
+            .submenu(builder.choice_table_submenu(
+                "spectrum.config.tap",
+                TAP_ENTRIES,
+                state.tap_point,
+                opt("tap"),
+                |v, t, cx| v.edit(cx, |s| s.tap_point = t),
             ))
-            .row(rows.drill_table(
-                (id("latchreset"), "latchreset"),
-                "spectrum.config.latchReset",
-                LATCH_RESET_ENTRIES,
-                self.state.latch_reset,
-                opt("latchreset"),
-                |v, l, cx| v.edit(cx, |s| s.latch_reset = l),
-            ));
+            .item(builder.toggle(
+                format!("spectrum-{tab}-toggle-peak"),
+                "spectrum.config.peak",
+                state.peak_hold != SpectrumPeakMode::Off,
+                |v, checked, cx| {
+                    v.edit(cx, |s| {
+                        s.peak_hold = if checked {
+                            SpectrumPeakMode::Decay
+                        } else {
+                            SpectrumPeakMode::Off
+                        };
+                    });
+                },
+            ))
+            .item(builder.toggle(
+                format!("spectrum-{tab}-toggle-grid"),
+                "spectrum.config.grid",
+                state.show_grid,
+                |v, checked, cx| v.edit(cx, |s| s.show_grid = checked),
+            ))
+            .submenu(builder.swatched_table_submenu(
+                "spectrum.config.palette",
+                PALETTE_ENTRIES,
+                state.palette,
+                opt("palette"),
+                move |choice| meter_palette_stops(choice, &menu_theme),
+                |v, c, cx| v.edit(cx, |s| s.palette = c),
+            ))
+        })
+    }
 
-        vec![display_section, analysis_section, ballistics_section]
+    fn footer_summary(&self, cx: &App) -> SharedString {
+        let display_key = DISPLAY_ENTRIES
+            .iter()
+            .find(|(v, _, _)| *v == self.state.display_mode)
+            .map_or("spectrum.display.bars", |(_, _, k)| k);
+        SharedString::from(format!(
+            "{} · -{} dB · FFT {}",
+            self.host.t(display_key, cx),
+            self.state.range_db,
+            self.state.fft_size,
+        ))
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -390,7 +358,7 @@ impl SpectrumView {
     #[cfg(any(test, feature = "test-support"))]
     pub fn is_idle_for_test(&self, cx: &App) -> bool {
         let theme = self.host.services().theme(cx);
-        render::is_idle(&self.paint_data(theme.meter_palette(self.state.palette)))
+        render::is_idle(&self.paint_data(darkroom_meter_palette(self.state.palette, theme)))
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -412,50 +380,68 @@ impl SpectrumView {
     pub fn state_snapshot(&self, _cx: &App) -> SpectrumState {
         self.state.clone()
     }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn reset_defaults_for_test(&mut self, cx: &mut Context<Self>) {
+        self.state = SpectrumState::default();
+        self.analyzer.reset_peaks();
+        self.driver.invalidate_seq();
+        self.host.set_state(&self.state, cx);
+        cx.notify();
+    }
 }
 
 impl Render for SpectrumView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.host.services().theme(cx);
-        let palette = theme.meter_palette(self.state.palette);
+        let palette = darkroom_meter_palette(self.state.palette, theme);
 
         let dt = self.driver.take_dt();
         let keep_animating = self.animation_step(dt);
         schedule_realtime_frame(keep_animating, window);
 
-        let readout = self.readout(cx);
+        let readout = SharedString::from(self.readout(cx));
+        let signal_active = self.driver.snapshot.is_signal_active();
+        let status_color = if signal_active { theme.ok } else { theme.fg_3 };
         let view = cx.entity().downgrade();
-        let rows = SettingsRows::new(&self.host, cx);
-        let mut popover = rows
-            .popover(
-                (
-                    format!("spectrum-{}-config-popover", self.tab_id),
-                    format!("spectrum-{}-config-btn", self.tab_id),
-                ),
-                ("spectrum.config.title", "spectrum.config.title"),
-                self.config_open,
-                theme,
-                |this, open, cx| {
-                    this.config_open = open;
-                    cx.notify();
-                },
+        let overflow = self.overflow_menu(theme, view.clone(), cx);
+        let header = PaneHeader::new(format!("spectrum-{}-header", self.tab_id), theme)
+            .density(PaneHeaderDensity::Compact)
+            .leading(
+                StatusDot::new(format!("spectrum-{}-status-dot", self.tab_id), status_color)
+                    .size(StatusDotSize::Sm),
             )
-            .reset(
-                format!("spectrum-{}-reset", self.tab_id),
-                rows.t("spectrum.config.reset"),
-                rows.action(|this, cx| this.reset_defaults(cx)),
-            );
-        if self.config_open {
-            popover = popover.sections(self.config_sections(theme, cx));
-        }
-        let header = analyzer_header(
-            format!("spectrum-{}-header", self.tab_id),
-            readout.clone(),
-            format!("spectrum-{}-readout", self.tab_id),
-            None,
-            popover.into_any_element(),
-            &theme,
-            cx,
+            .leading(
+                div()
+                    .id(format!("spectrum-{}-readout", self.tab_id))
+                    .test_support()
+                    .min_w_0()
+                    .flex_1()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .font_family(mono_font_family(cx))
+                    .text_size(metrics::FONT_SIZE_XS)
+                    .text_color(theme.fg_2)
+                    .text_start(cx)
+                    .test_text(readout.clone())
+                    .child(readout.clone()),
+            )
+            .trailing(overflow);
+
+        let footer_text = self.footer_summary(cx);
+        let footer = PaneFooter::new(format!("spectrum-{}-footer", self.tab_id), theme).leading(
+            div()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .font_family(mono_font_family(cx))
+                .text_size(metrics::FONT_SIZE_2XS)
+                .text_color(theme.fg_3)
+                .text_start(cx)
+                .test_text(footer_text.clone())
+                .child(footer_text),
         );
 
         let data = self.paint_data(palette);
@@ -468,7 +454,7 @@ impl Render for SpectrumView {
             render::paint(painter, &data, rem_size);
         })
         .bg(palette.bg)
-        .a11y_label(SharedString::from(readout))
+        .a11y_label(readout)
         .on_hover(move |point, _, cx| {
             let _ = hover_view.update(cx, |this, cx| this.set_hover(point, cx));
         })
@@ -487,14 +473,50 @@ impl Render for SpectrumView {
             .text_color(theme.fg)
             .text_size(metrics::FONT_SIZE_XS)
             .child(header)
-            .child(
-                div()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .min_w(px(0.))
-                    .relative()
-                    .child(canvas),
-            )
+            .child(div().flex_1().min_h_0().min_w_0().relative().child(canvas))
+            .child(footer)
+    }
+}
+
+fn darkroom_meter_palette(choice: MeterPaletteChoice, theme: MonoTheme) -> MeterPalette {
+    let mut dark = theme.meter_palette(MeterPaletteChoice::DarkScope);
+    dark.bg = theme.brand_tile_bg;
+    match choice {
+        MeterPaletteChoice::DarkScope => dark,
+        MeterPaletteChoice::Monochrome => MeterPalette {
+            bg: theme.brand_tile_bg,
+            track: dark.track,
+            grid: dark.grid,
+            axis: dark.axis,
+            label: dark.label,
+            level_low: theme.viewer_fg.opacity(0.74),
+            level_mid: theme.accent,
+            level_warn: dark.level_warn,
+            level_clip: dark.level_clip,
+            rms_marker: theme.viewer_fg,
+            peak_cap: theme.accent,
+            series: [
+                theme.accent,
+                theme.viewer_fg.opacity(0.85),
+                dark.series[1],
+                dark.series[0],
+                dark.series[3],
+                dark.series[5],
+            ],
+        },
+        MeterPaletteChoice::Classic => {
+            let classic = theme.meter_palette(MeterPaletteChoice::Classic);
+            MeterPalette {
+                bg: theme.brand_tile_bg,
+                track: dark.track,
+                grid: dark.grid,
+                axis: dark.axis,
+                label: dark.label,
+                rms_marker: dark.rms_marker,
+                peak_cap: dark.peak_cap,
+                ..classic
+            }
+        }
     }
 }
 
@@ -527,61 +549,17 @@ const DISPLAY_ENTRIES: &[(SpectrumDisplayMode, &str, &str)] = &[
         "spectrum.display.curve",
     ),
     (
-        SpectrumDisplayMode::SegmentedLed,
-        "segmentedLed",
-        "spectrum.display.segmentedLed",
+        SpectrumDisplayMode::FilledArea,
+        "filledArea",
+        "spectrum.display.filledArea",
     ),
-];
-const CHANNEL_ENTRIES: &[(ChannelMode, &str, &str)] = &[
-    (ChannelMode::MonoMix, "monoMix", "spectrum.channel.monoMix"),
-    (
-        ChannelMode::StereoLr,
-        "stereoLr",
-        "spectrum.channel.stereoLr",
-    ),
-    (ChannelMode::MidSide, "midSide", "spectrum.channel.midSide"),
-    (ChannelMode::All, "all", "spectrum.channel.all"),
 ];
 const SCALE_ENTRIES: &[(FreqScale, &str, &str)] = &[
     (FreqScale::Log, "log", "spectrum.scale.log"),
     (FreqScale::Linear, "linear", "spectrum.scale.linear"),
 ];
-const WINDOW_ENTRIES: &[(WindowKind, &str, &str)] = &[
-    (WindowKind::Hann, "hann", "spectrum.window.hann"),
-    (
-        WindowKind::BlackmanHarris,
-        "blackmanHarris",
-        "spectrum.window.blackmanHarris",
-    ),
-];
-const SLOPE_ENTRIES: &[(SpectrumSlope, &str, &str)] = &[
-    (SpectrumSlope::Flat0, "flat", "spectrum.slope.flat"),
-    (SpectrumSlope::Pink3, "pink", "spectrum.slope.pink"),
-    (SpectrumSlope::Master4_5, "master", "spectrum.slope.master"),
-];
 const SMOOTHING_ENTRIES: &[(FalloffSpeed, &str, &str)] = &[
     (FalloffSpeed::Fast, "fast", "spectrum.smoothing.fast"),
     (FalloffSpeed::Medium, "medium", "spectrum.smoothing.medium"),
     (FalloffSpeed::Slow, "slow", "spectrum.smoothing.slow"),
-];
-const PEAK_ENTRIES: &[(SpectrumPeakMode, &str, &str)] = &[
-    (SpectrumPeakMode::Off, "off", "spectrum.peak.off"),
-    (SpectrumPeakMode::Decay, "decay", "spectrum.peak.decay"),
-    (
-        SpectrumPeakMode::Infinite,
-        "infinite",
-        "spectrum.peak.infinite",
-    ),
-];
-const LATCH_RESET_ENTRIES: &[(LatchResetMode, &str, &str)] = &[
-    (
-        LatchResetMode::OnTrackChange,
-        "onTrackChange",
-        "spectrum.latchReset.onTrackChange",
-    ),
-    (
-        LatchResetMode::Manual,
-        "manual",
-        "spectrum.latchReset.manual",
-    ),
 ];

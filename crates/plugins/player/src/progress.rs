@@ -4,15 +4,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::base::{LogicalStyledExt as _, TestSupportExt as _};
-use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
     ParentElement as _, Rems, Render, StatefulInteractiveElement as _, Styled as _, Subscription,
     Task, Window, div, prelude::FluentBuilder as _, rems,
 };
 use rv_app::AppService;
+use rv_components::{SliderEvent, SliderState, TrackSlider, TrackSliderTone};
 use rv_plugin_api::PluginHost;
-use rv_ui_kit::components::TrackSlider;
 use rv_ui_kit::theme::{MonoTheme, metrics, tabular_font_features};
 
 const TICK_INTERVAL: Duration = Duration::from_millis(16);
@@ -368,6 +367,7 @@ impl Render for PlaybackProgressView {
         });
 
         let seek_slider = TrackSlider::new("player-seek", &self.seek, seek_label, theme)
+            .tone(TrackSliderTone::Playback)
             .disabled(disabled)
             .hover_track_height(SEEK_HOVER_TRACK_HEIGHT.to_pixels(window.rem_size()))
             .flex_1();

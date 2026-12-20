@@ -18,7 +18,7 @@ use gpui_kit::{
 use crate::actions::{CloseWindow, QuitApp};
 use crate::canvas::{CanvasLayoutSlice, CanvasStageView};
 use crate::dialogs::{ImageViewerWindow, ImportPathDialog, QuitGuardDialog};
-use crate::layout::{CommandCenter, ToastOverlay, TopTitlebar};
+use crate::layout::{CommandCenter, StatusFooter, ToastOverlay, TopTitlebar};
 use crate::settings::SettingsDialogView;
 use crate::state::{Modal, WorkbenchState};
 use crate::welcome::WelcomeWalkthroughView;
@@ -43,8 +43,60 @@ pub(crate) use windows::{
 #[cfg(test)]
 pub(crate) use windows::{image_viewer_window_bounds, shell_window_options};
 
+use std::rc::Rc;
 #[cfg(any(test, feature = "test-support"))]
-use std::{cell::RefCell, collections::HashMap, rc::Rc};
+use std::{cell::RefCell, collections::HashMap};
+
+struct DirtyTabCloseOverlay {
+    state: Entity<WorkbenchState>,
+    last_key: (
+        Option<(usize, bool, bool)>,
+        bool,
+        rv_core::Locale,
+        rv_ui_kit::theme::MonoTheme,
+    ),
+    _sub: Subscription,
+}
+
+impl DirtyTabCloseOverlay {
+    fn key(
+        state: &WorkbenchState,
+    ) -> (
+        Option<(usize, bool, bool)>,
+        bool,
+        rv_core::Locale,
+        rv_ui_kit::theme::MonoTheme,
+    ) {
+        (
+            state.pending_tab_close_key(),
+            state.allows_modal(Modal::CloseDirtyTab),
+            state.locale(),
+            state.mono_theme(),
+        )
+    }
+
+    fn new(state: Entity<WorkbenchState>, cx: &mut Context<Self>) -> Self {
+        let last_key = Self::key(state.read(cx));
+        let _sub = cx.observe(&state, |this, state, cx| {
+            let next = Self::key(state.read(cx));
+            if this.last_key != next {
+                this.last_key = next;
+                cx.notify();
+            }
+        });
+        Self {
+            state,
+            last_key,
+            _sub,
+        }
+    }
+}
+
+impl Render for DirtyTabCloseOverlay {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::state::dirty_tab_close_dialog(self.state.clone(), cx)
+    }
+}
 
 #[derive(Clone, PartialEq)]
 struct RootRenderKey {
@@ -53,8 +105,7 @@ struct RootRenderKey {
     settings_allowed: bool,
     has_toasts: bool,
     is_welcome: bool,
-    pending_tab_close: Option<(usize, bool, bool)>,
-    close_tab_allowed: bool,
+    show_menu_bar: bool,
 }
 
 impl RootRenderKey {
@@ -65,8 +116,7 @@ impl RootRenderKey {
             settings_allowed: state.allows_modal(Modal::Settings),
             has_toasts: state.has_toasts(),
             is_welcome: state.is_welcome_active(),
-            pending_tab_close: state.pending_tab_close_key(),
-            close_tab_allowed: state.allows_modal(Modal::CloseDirtyTab),
+            show_menu_bar: state.app().app_capabilities().uses_in_window_menu_bar(),
         }
     }
 }
@@ -80,6 +130,7 @@ pub struct AppRootView {
     #[cfg(any(test, feature = "test-support"))]
     live_tab_views: Rc<RefCell<HashMap<(WindowId, String), gpui_kit::AnyWeakView>>>,
     titlebar: Entity<TopTitlebar>,
+    status_footer: Entity<StatusFooter>,
     stage: Entity<CanvasStageView>,
     welcome: Entity<WelcomeWalkthroughView>,
     command: Entity<CommandCenter>,
@@ -87,10 +138,12 @@ pub struct AppRootView {
     quit: Entity<QuitGuardDialog>,
     settings: Entity<SettingsDialogView>,
     viewer: Entity<ImageViewerWindow>,
+    dirty_close: Entity<DirtyTabCloseOverlay>,
     toasts: Entity<ToastOverlay>,
     focus: FocusHandle,
     title_locale: rv_core::Locale,
-    last_render_key: Option<RootRenderKey>,
+    last_render_key: RootRenderKey,
+    last_prepaint_viewport: Rc<std::cell::Cell<(f64, f64)>>,
     #[cfg(test)]
     pub(crate) render_count_for_test: usize,
     bounds_save_gen: u64,
@@ -112,6 +165,7 @@ impl AppRootView {
         #[cfg(any(test, feature = "test-support"))]
         let live_tab_views = state.read(cx).tab_runtime.live_views_for_test.clone();
         let titlebar = cx.new(|cx| TopTitlebar::new(state.clone(), cx));
+        let status_footer = cx.new(|cx| StatusFooter::new(state.clone(), cx));
         let stage = cx.new(|cx| CanvasStageView::new(state.clone(), canvas_layout.clone(), cx));
         let welcome = cx.new(|cx| WelcomeWalkthroughView::new(state.clone(), cx));
         let command = cx.new(|cx| CommandCenter::new(state.clone(), window, cx));
@@ -119,6 +173,7 @@ impl AppRootView {
         let quit = cx.new(|cx| QuitGuardDialog::new(state.clone(), window, cx));
         let settings = cx.new(|cx| SettingsDialogView::new(state.clone(), window, cx));
         let viewer = cx.new(|cx| ImageViewerWindow::new(state.clone(), window, cx));
+        let dirty_close = cx.new(|cx| DirtyTabCloseOverlay::new(state.clone(), cx));
         let toasts = cx.new(|_| ToastOverlay::new(state.clone()));
         let focus = cx.focus_handle();
 
@@ -130,12 +185,15 @@ impl AppRootView {
             WindowAppearance::Dark | WindowAppearance::VibrantDark
         );
         let size = window.viewport_size();
-        state.update(cx, |state, cx| {
-            state.note_viewport(
+        let initial_viewport = state.update(cx, |state, cx| {
+            let menu_h = state.in_window_menu_height();
+            let vp = (
                 f64::from(size.width.as_f32()),
-                f64::from(size.height.as_f32() - crate::menu::IN_WINDOW_MENU_HEIGHT),
+                f64::from(size.height.as_f32() - menu_h),
             );
+            state.note_viewport(vp.0, vp.1);
             state.set_system_dark(dark, cx);
+            vp
         });
 
         let _appearance_watch = cx.observe_window_appearance(window, |this, window, cx| {
@@ -159,8 +217,8 @@ impl AppRootView {
                 close_auxiliary_windows(cx);
                 cx.quit();
             }
-            if this.last_render_key.as_ref() != Some(&next) {
-                this.last_render_key = Some(next);
+            if this.last_render_key != next {
+                this.last_render_key = next;
                 cx.notify();
             }
         });
@@ -209,6 +267,8 @@ impl AppRootView {
             move |_window, cx| request_main_window_close(&state, cx)
         });
 
+        let initial_render_key = RootRenderKey::from_state(state.read(cx));
+
         Self {
             state,
             canvas_layout,
@@ -217,6 +277,7 @@ impl AppRootView {
             #[cfg(any(test, feature = "test-support"))]
             live_tab_views,
             titlebar,
+            status_footer,
             stage,
             welcome,
             command,
@@ -224,10 +285,12 @@ impl AppRootView {
             quit,
             settings,
             viewer,
+            dirty_close,
             toasts,
             focus,
             title_locale,
-            last_render_key: None,
+            last_render_key: initial_render_key,
+            last_prepaint_viewport: Rc::new(std::cell::Cell::new(initial_viewport)),
             #[cfg(test)]
             render_count_for_test: 0,
             bounds_save_gen: 0,
@@ -300,17 +363,14 @@ impl Render for AppRootView {
         {
             self.render_count_for_test = self.render_count_for_test.saturating_add(1);
         }
-        let (locale, theme, settings_allowed, has_toasts, is_welcome) = {
-            let snapshot = self.state.read(cx);
-            self.last_render_key = Some(RootRenderKey::from_state(snapshot));
-            (
-                snapshot.locale(),
-                snapshot.mono_theme(),
-                snapshot.allows_modal(Modal::Settings),
-                snapshot.has_toasts(),
-                snapshot.is_welcome_active(),
-            )
-        };
+        let RootRenderKey {
+            locale,
+            theme,
+            settings_allowed,
+            has_toasts,
+            is_welcome,
+            show_menu_bar,
+        } = self.last_render_key.clone();
         if self.title_locale != locale {
             self.title_locale = locale;
             window.set_window_title(rv_i18n::t(locale, "shell.appTitle"));
@@ -322,8 +382,13 @@ impl Render for AppRootView {
             self.stage.clone().into_any_element()
         };
 
-        let is_main = cx.global::<windows::ShellWindows>().main == Some(window.window_handle());
         let prepaint_state = self.state.clone();
+        let last_prepaint_vp = Rc::clone(&self.last_prepaint_viewport);
+        let menu_h = if show_menu_bar {
+            crate::menu::IN_WINDOW_MENU_BAR_HEIGHT_PX
+        } else {
+            0.0
+        };
 
         div()
             .id("app-root")
@@ -338,21 +403,20 @@ impl Render for AppRootView {
             .bg(theme.bg)
             .text_color(theme.fg)
             .on_prepaint(move |bounds, window, cx| {
-                if !is_main {
-                    return;
-                }
                 let width = f64::from(bounds.size.width.as_f32());
-                let height =
-                    f64::from(bounds.size.height.as_f32() - crate::menu::IN_WINDOW_MENU_HEIGHT);
-                if width > 0.0
-                    && height > 0.0
-                    && prepaint_state.read(cx).viewport() != (width, height)
-                {
+                let height = f64::from(bounds.size.height.as_f32() - menu_h);
+                if width > 0.0 && height > 0.0 && last_prepaint_vp.get() != (width, height) {
+                    last_prepaint_vp.set((width, height));
                     let state = prepaint_state.clone();
-                    window.defer(cx, move |_, cx| {
-                        state.update(cx, |state, cx| {
-                            state.note_viewport_and_sync(width, height, cx);
-                        });
+                    window.defer(cx, move |window, cx| {
+                        let is_main = cx
+                            .try_global::<windows::ShellWindows>()
+                            .is_some_and(|w| w.main == Some(window.window_handle()));
+                        if is_main {
+                            state.update(cx, |state, cx| {
+                                state.note_viewport_and_sync(width, height, cx);
+                            });
+                        }
                     });
                 }
             })
@@ -406,18 +470,17 @@ impl Render for AppRootView {
                     }
                 }),
             )
-            .map(|this| {
-                #[cfg(not(target_os = "macos"))]
-                let this = this.child(crate::menu::in_window_menu(window, cx));
-                this
+            .when(show_menu_bar, |this| {
+                this.child(crate::menu::in_window_menu(&self.state, window, cx))
             })
             .child(self.titlebar.clone())
             .child(main_content)
+            .when(!is_welcome, |this| this.child(self.status_footer.clone()))
             .when(!is_welcome, |this| this.child(self.command.clone()))
             .child(self.import.clone())
             .when(settings_allowed, |this| this.child(self.settings.clone()))
             .child(self.viewer.clone())
-            .child(crate::state::dirty_tab_close_dialog(self.state.clone(), cx))
+            .child(self.dirty_close.clone())
             .child(self.quit.clone())
             .when(has_toasts, |this| this.child(self.toasts.clone()))
     }

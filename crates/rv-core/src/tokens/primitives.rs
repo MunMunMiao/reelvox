@@ -22,14 +22,14 @@ const fn with_alpha(c: RgbaColor, a: f32) -> RgbaColor {
 
 pub(super) const WHITE: RgbaColor = hex(0xffffff);
 pub(super) const BLACK: RgbaColor = hex(0x000000);
-pub(super) const VIEWER_BACKDROP: RgbaColor = hex(0x08090c);
+pub(super) const VIEWER_BACKDROP: RgbaColor = hex(0x050505);
 pub(super) const VIEWER_SURFACE: RgbaColor = hex(0x121216);
 pub(super) const VIEWER_CONTROL_HOVER: RgbaColor = hex(0x262730);
 pub(super) const VIEWER_CONTROL_ACTIVE: RgbaColor = hex(0x343542);
 const VIEWER_FG: RgbaColor = hex(0xf5f5f7);
-const BRAND_TILE_BG: RgbaColor = hex(0x1c1c20);
+const BRAND_TILE_BG: RgbaColor = hex(0x141413);
 const BRAND_TILE_BORDER: RgbaColor = hex(0x303038);
-const BRAND_TILE_HUB: RgbaColor = hex(0xf07d4f);
+const BRAND_TILE_HUB: RgbaColor = hex(0xd95b38);
 
 /// Integer-rounded channel interpolation `a * (den - num) / den + b * num / den`.
 pub(super) const fn mix_rgb(a: RgbaColor, b: RgbaColor, num: u16, den: u16) -> RgbaColor {
@@ -62,6 +62,7 @@ pub(super) struct NeutralPrimitives {
     pub(super) code: RgbaColor,
     pub(super) field: RgbaColor,
     pub(super) inset: RgbaColor,
+    pub(super) card_subtle: RgbaColor,
     pub(super) sidebar: RgbaColor,
     pub(super) slider_thumb: RgbaColor,
     pub(super) slider_thumb_border: RgbaColor,
@@ -78,37 +79,67 @@ pub(super) struct NeutralPrimitives {
 }
 
 impl NeutralPrimitives {
-    /// Builds a Light neutral ramp from its 15 primary hex stops:
-    /// `[canvas, chrome, row_alt, subtle, hover, btn_hover, btn_active, border, card_border,
-    ///   border_strong, input_border, switch_track, fg, fg_2, fg_3]`.
-    pub(super) const fn light_ramp(s: [u32; 15]) -> Self {
-        let [canvas, chrome, row_alt, subtle, hover] =
-            [hex(s[0]), hex(s[1]), hex(s[2]), hex(s[3]), hex(s[4])];
-        let [btn_hover, btn_active, border, card_border, border_strong] =
-            [hex(s[5]), hex(s[6]), hex(s[7]), hex(s[8]), hex(s[9])];
-        let [input_border, switch_track, fg, fg_2, fg_3] =
-            [hex(s[10]), hex(s[11]), hex(s[12]), hex(s[13]), hex(s[14])];
+    /// Builds a Light neutral ramp from its 20 primary hex stops:
+    /// `[canvas, card, chrome, elev, row_alt, card_subtle, subtle, hover, btn, btn_hover,
+    ///   btn_active, menu_hover, border, card_border, border_strong, input_border, switch_track,
+    ///   fg, fg_2, fg_3]`.
+    pub(super) const fn light_ramp(s: [u32; 20]) -> Self {
+        let [canvas, card, chrome, elev, row_alt, card_subtle, subtle] = [
+            hex(s[0]),
+            hex(s[1]),
+            hex(s[2]),
+            hex(s[3]),
+            hex(s[4]),
+            hex(s[5]),
+            hex(s[6]),
+        ];
+        let [hover, btn, btn_hover, btn_active, menu_hover, border] = [
+            hex(s[7]),
+            hex(s[8]),
+            hex(s[9]),
+            hex(s[10]),
+            hex(s[11]),
+            hex(s[12]),
+        ];
+        let [
+            card_border,
+            border_strong,
+            input_border,
+            switch_track,
+            fg,
+            fg_2,
+            fg_3,
+        ] = [
+            hex(s[13]),
+            hex(s[14]),
+            hex(s[15]),
+            hex(s[16]),
+            hex(s[17]),
+            hex(s[18]),
+            hex(s[19]),
+        ];
         Self {
             canvas,
-            card: WHITE,
+            card,
             chrome,
-            elev: WHITE,
+            elev,
             row_alt,
             subtle,
             hover,
-            tab_active_bg: WHITE,
+            tab_active_bg: elev,
             tab_active_border: card_border,
             tab_hover: hover,
-            btn: subtle,
+            btn,
             btn_hover,
             btn_active,
-            menu_hover: mix_rgb(subtle, hover, 1, 2),
+            menu_hover,
             bubble: mix_rgb(chrome, subtle, 2, 5),
             code: mix_rgb(row_alt, chrome, 2, 3),
-            field: WHITE,
+            field: btn,
             inset: row_alt,
+            card_subtle,
             sidebar: chrome,
-            slider_thumb: WHITE,
+            slider_thumb: elev,
             slider_thumb_border: input_border,
             send_disabled_bg: subtle,
             send_disabled_fg: mix_rgb(switch_track, fg_3, 1, 10),
@@ -123,26 +154,46 @@ impl NeutralPrimitives {
         }
     }
 
-    /// Builds a Dark neutral ramp from its 19 primary hex stops:
-    /// `[canvas, sidebar, card, chrome, subtle, elev, hover, btn, btn_hover, btn_active,
-    ///   tab_active_border, border, card_border, border_strong, input_border, switch_track,
-    ///   fg, fg_2, fg_3]`.
-    pub(super) const fn dark_ramp(s: [u32; 19]) -> Self {
-        let [canvas, sidebar, card, chrome, subtle, elev] = [
+    /// Builds a Dark neutral ramp from its 22 primary hex stops:
+    /// `[canvas, field, sidebar, chrome, card, card_subtle, subtle, elev, hover, btn, btn_hover,
+    ///   btn_active, menu_hover, tab_active_border, border, card_border, border_strong,
+    ///   input_border, switch_track, fg, fg_2, fg_3]`.
+    pub(super) const fn dark_ramp(s: [u32; 22]) -> Self {
+        let [
+            canvas,
+            field,
+            sidebar,
+            chrome,
+            card,
+            card_subtle,
+            subtle,
+            elev,
+        ] = [
             hex(s[0]),
             hex(s[1]),
             hex(s[2]),
             hex(s[3]),
             hex(s[4]),
             hex(s[5]),
-        ];
-        let [hover, btn, btn_hover, btn_active, tab_active_border, border] = [
             hex(s[6]),
             hex(s[7]),
+        ];
+        let [
+            hover,
+            btn,
+            btn_hover,
+            btn_active,
+            menu_hover,
+            tab_active_border,
+            border,
+        ] = [
             hex(s[8]),
             hex(s[9]),
             hex(s[10]),
             hex(s[11]),
+            hex(s[12]),
+            hex(s[13]),
+            hex(s[14]),
         ];
         let [
             card_border,
@@ -153,13 +204,13 @@ impl NeutralPrimitives {
             fg_2,
             fg_3,
         ] = [
-            hex(s[12]),
-            hex(s[13]),
-            hex(s[14]),
             hex(s[15]),
             hex(s[16]),
             hex(s[17]),
             hex(s[18]),
+            hex(s[19]),
+            hex(s[20]),
+            hex(s[21]),
         ];
         Self {
             canvas,
@@ -175,11 +226,12 @@ impl NeutralPrimitives {
             btn,
             btn_hover,
             btn_active,
-            menu_hover: mix_rgb(btn, btn_hover, 1, 2),
+            menu_hover,
             bubble: mix_rgb(chrome, subtle, 4, 5),
             code: sidebar,
-            field: subtle,
+            field,
             inset: chrome,
+            card_subtle,
             sidebar,
             slider_thumb: fg,
             slider_thumb_border: border_strong,
@@ -205,6 +257,7 @@ pub(super) struct AccentPrimitives {
     pub(super) fill: RgbaColor,
     pub(super) fill_hover: RgbaColor,
     pub(super) fill_active: RgbaColor,
+    pub(super) fill_fg: RgbaColor,
     pub(super) sel_alpha: f32,
     pub(super) play_alpha: f32,
     pub(super) soft_alpha: f32,
@@ -212,13 +265,20 @@ pub(super) struct AccentPrimitives {
 }
 
 impl AccentPrimitives {
-    pub(super) const fn light(accent: u32, fills: [u32; 3], alphas: [f32; 4]) -> Self {
+    pub(super) const fn light(
+        accent: u32,
+        accent_fg: u32,
+        fills: [u32; 3],
+        fill_fg: u32,
+        alphas: [f32; 4],
+    ) -> Self {
         Self {
             accent: hex(accent),
-            accent_fg: WHITE,
+            accent_fg: hex(accent_fg),
             fill: hex(fills[0]),
             fill_hover: hex(fills[1]),
             fill_active: hex(fills[2]),
+            fill_fg: hex(fill_fg),
             sel_alpha: alphas[0],
             play_alpha: alphas[1],
             soft_alpha: alphas[2],
@@ -230,6 +290,7 @@ impl AccentPrimitives {
         accent: u32,
         accent_fg: u32,
         fills: [u32; 3],
+        fill_fg: u32,
         alphas: [f32; 4],
     ) -> Self {
         Self {
@@ -238,6 +299,7 @@ impl AccentPrimitives {
             fill: hex(fills[0]),
             fill_hover: hex(fills[1]),
             fill_active: hex(fills[2]),
+            fill_fg: hex(fill_fg),
             sel_alpha: alphas[0],
             play_alpha: alphas[1],
             soft_alpha: alphas[2],
@@ -283,82 +345,84 @@ struct StatusPrimitives {
 
 impl StatusPrimitives {
     const LIGHT: Self = Self {
-        ok: hex(0x166534),
-        ok_bg: rgba(22, 101, 52, 0.09),
-        warn: hex(0x8a5000),
-        warn_bg: rgba(154, 91, 0, 0.10),
-        err: hex(0xb42020),
-        err_bg: rgba(196, 43, 43, 0.09),
-        cue: hex(0x6d28d9),
-        cue_bg: rgba(109, 40, 217, 0.09),
-        err_fill: hex(0xc42b2b),
-        err_fill_hover: hex(0xae2424),
-        err_fill_active: hex(0x981e1e),
-        ok_fill: hex(0x166534),
-        ok_fill_hover: hex(0x14532d),
-        ok_fill_active: hex(0x0f4022),
-        warn_fill: hex(0x8a5000),
-        warn_fill_hover: hex(0x754300),
-        warn_fill_active: hex(0x613700),
-        cue_fill: hex(0x6d28d9),
-        cue_fill_hover: hex(0x5b21b6),
-        cue_fill_active: hex(0x4c1d95),
+        ok: hex(0x2d6a4f),
+        ok_bg: rgba(45, 106, 79, 0.09),
+        // Mineral ochre-amber darkened from Sketch #A46313 along the same hue so badge labels pass
+        // WCAG AA (>= 4.5:1) over warm archival chrome across all four light palettes.
+        warn: hex(0x89500c),
+        warn_bg: rgba(137, 80, 12, 0.10),
+        err: hex(0xa82e2e),
+        err_bg: rgba(168, 46, 46, 0.09),
+        cue: hex(0x4a488a),
+        cue_bg: rgba(74, 72, 138, 0.09),
+        err_fill: hex(0xa82e2e),
+        err_fill_hover: hex(0x942626),
+        err_fill_active: hex(0x7f1f1f),
+        ok_fill: hex(0x2d6a4f),
+        ok_fill_hover: hex(0x245840),
+        ok_fill_active: hex(0x1c4633),
+        warn_fill: hex(0x89500c),
+        warn_fill_hover: hex(0x744309),
+        warn_fill_active: hex(0x603606),
+        cue_fill: hex(0x4a488a),
+        cue_fill_hover: hex(0x3e3c76),
+        cue_fill_active: hex(0x323062),
         classic_track: rgba(0, 0, 0, 0.07),
         classic_grid: rgba(0, 0, 0, 0.08),
         classic_axis: rgba(0, 0, 0, 0.16),
         classic_label: hex(0x5c5c5c),
-        classic_low: hex(0x166534),
-        classic_mid: hex(0x15803d),
-        classic_warn: hex(0xb87400),
-        classic_clip: hex(0xc93b3b),
+        classic_low: hex(0x2d6a4f),
+        classic_mid: hex(0x1e7a52),
+        classic_warn: hex(0xa46313),
+        classic_clip: hex(0xa82e2e),
         classic_peak_cap: hex(0x101010),
         classic_series: [
-            hex(0x166534),
-            hex(0x6d28d9),
-            hex(0x2563eb),
-            hex(0xb87400),
+            hex(0x2d6a4f),
+            hex(0x4a488a),
+            hex(0x234b73),
+            hex(0xa46313),
             hex(0x0f766e),
-            hex(0xbe185d),
+            hex(0xa82e2e),
         ],
     };
 
     const DARK: Self = Self {
-        ok: hex(0x4ade80),
-        ok_bg: rgba(74, 222, 128, 0.12),
-        warn: hex(0xf5b041),
-        warn_bg: rgba(245, 176, 65, 0.14),
-        err: hex(0xfca5a5),
-        err_bg: rgba(252, 165, 165, 0.14),
-        cue: hex(0xc4b5fd),
-        cue_bg: rgba(196, 181, 253, 0.14),
-        err_fill: hex(0xb82929),
-        err_fill_hover: hex(0xc93333),
-        err_fill_active: hex(0x9e2222),
-        ok_fill: hex(0x15803d),
-        ok_fill_hover: hex(0x166534),
-        ok_fill_active: hex(0x14532d),
-        warn_fill: hex(0x9a5b00),
-        warn_fill_hover: hex(0x854e00),
-        warn_fill_active: hex(0x6f4100),
-        cue_fill: hex(0x6d28d9),
-        cue_fill_hover: hex(0x5b21b6),
-        cue_fill_active: hex(0x4c1d95),
+        ok: hex(0x68a688),
+        ok_bg: rgba(104, 166, 136, 0.12),
+        warn: hex(0xd49b4b),
+        warn_bg: rgba(212, 155, 75, 0.14),
+        err: hex(0xd66868),
+        err_bg: rgba(214, 104, 104, 0.10),
+        cue: hex(0x8f8dd9),
+        cue_bg: rgba(143, 141, 217, 0.14),
+        err_fill: hex(0xa82e2e),
+        err_fill_hover: hex(0xba3535),
+        err_fill_active: hex(0x912626),
+        ok_fill: hex(0x2d6a4f),
+        ok_fill_hover: hex(0x255942),
+        ok_fill_active: hex(0x1d4835),
+        warn_fill: hex(0x89500c),
+        warn_fill_hover: hex(0x75440a),
+        warn_fill_active: hex(0x613707),
+        cue_fill: hex(0x4a488a),
+        cue_fill_hover: hex(0x3e3c76),
+        cue_fill_active: hex(0x323062),
         classic_track: rgba(255, 255, 255, 0.075),
         classic_grid: rgba(255, 255, 255, 0.08),
         classic_axis: rgba(255, 255, 255, 0.16),
         classic_label: hex(0xa3a3a3),
-        classic_low: hex(0x22c55e),
-        classic_mid: hex(0x4ade80),
-        classic_warn: hex(0xeda209),
-        classic_clip: hex(0xeb7a7a),
+        classic_low: hex(0x4f9a75),
+        classic_mid: hex(0x68a688),
+        classic_warn: hex(0xd49b4b),
+        classic_clip: hex(0xd66868),
         classic_peak_cap: hex(0xf2f2f2),
         classic_series: [
-            hex(0x4ade80),
-            hex(0xc084fc),
-            hex(0x60a5fa),
-            hex(0xeda209),
-            hex(0x2dd4bf),
-            hex(0xf472b6),
+            hex(0x68a688),
+            hex(0x8f8dd9),
+            hex(0x73a2cc),
+            hex(0xd49b4b),
+            hex(0x4da6a0),
+            hex(0xd66868),
         ],
     };
 }
@@ -391,7 +455,7 @@ const fn build_tokens(
     let (scrim_base, scrim_a, scrim_ov_a, sh_c, sh_sm, sh_md, sh_lg) = if is_dark {
         (BLACK, 0.52, 0.42, 0.28, 0.18, 0.36, 0.50)
     } else {
-        (n.fg, 0.22, 0.34, 0.06, 0.035, 0.095, 0.14)
+        (n.fg, 0.32, 0.34, 0.06, 0.035, 0.095, 0.14)
     };
     ThemeTokens {
         color_theme,
@@ -424,7 +488,7 @@ const fn build_tokens(
         accent_fill: a.fill,
         accent_fill_hover: a.fill_hover,
         accent_fill_active: a.fill_active,
-        accent_fill_fg: WHITE,
+        accent_fill_fg: a.fill_fg,
         ok: s.ok,
         ok_bg: s.ok_bg,
         warn: s.warn,
@@ -461,6 +525,7 @@ const fn build_tokens(
         surface_code: n.code,
         surface_field: n.field,
         surface_inset: n.inset,
+        surface_card_subtle: n.card_subtle,
         surface_sidebar: n.sidebar,
         surface_button: n.btn,
         surface_button_hover: n.btn_hover,
@@ -468,17 +533,9 @@ const fn build_tokens(
         surface_menu_hover: n.menu_hover,
         scrim: with_alpha(scrim_base, scrim_a),
         scrim_overlay: with_alpha(scrim_base, scrim_ov_a),
-        ring_rim: if is_dark {
-            rgba(255, 255, 255, 0.065)
-        } else {
-            rgba(0, 0, 0, 0.0)
-        },
-        ring_rim_elev: if is_dark {
-            rgba(255, 255, 255, 0.10)
-        } else {
-            rgba(0, 0, 0, 0.0)
-        },
-        focus_halo: with_alpha(a.accent, if is_dark { 0.32 } else { 0.24 }),
+        ring_rim: rgba(0, 0, 0, 0.0),
+        ring_rim_elev: rgba(0, 0, 0, 0.0),
+        focus_halo: rgba(0, 0, 0, 0.0),
         shadow_contact: with_alpha(scrim_base, sh_c),
         shadow_ambient_sm: with_alpha(scrim_base, sh_sm),
         shadow_ambient_md: with_alpha(scrim_base, sh_md),

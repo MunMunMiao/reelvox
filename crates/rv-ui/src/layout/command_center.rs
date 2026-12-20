@@ -5,23 +5,19 @@ use crate::state::{CommandCenterMode, Modal, SettingsTab, WorkbenchState};
 use gpui_kit::Focusable;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{LogicalStyledExt, TestSupportExt};
-use gpui_kit::component::command::CommandState;
-use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::component::{ActiveTheme as _, Icon};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     App, Context, Entity, IntoElement, KeyBinding, NoAction, ParentElement, Render, SharedString,
     Styled, Subscription, Window, div, px,
 };
+use rv_components::MonoKbd;
+use rv_components::{
+    AlertBanner, AlertTone, CommandState, Divider, DividerTone, EmptyDensity, EmptyState, Icon,
+    InputEvent, InputState, ModalDialog, MonoCommand, MonoCommandGroup, MonoCommandItem,
+};
+use rv_components::{ControlSize, MonoButton, MonoButtonVariant, MonoInput};
 use rv_core::{LibraryQuery, LibraryView, MenuAction, TrackRow};
 use rv_plugin_api::PluginCategory;
-use rv_ui_kit::components::MonoKbd;
-use rv_ui_kit::components::{
-    AlertBanner, AlertTone, EmptyDensity, EmptyState, ModalDialog, MonoCommand, MonoCommandGroup,
-    MonoCommandItem,
-};
-use rv_ui_kit::components::{MonoButton, MonoButtonSize, MonoButtonVariant};
-use rv_ui_kit::components::{MonoInput, MonoInputSize};
 use rv_ui_kit::theme::metrics;
 use rv_ui_kit::theme::tabular_font_features;
 
@@ -43,6 +39,7 @@ pub struct CommandCenter {
     synced_query: String,
     synced_placeholder: String,
     was_open: bool,
+    last_loading: bool,
     applying_query: bool,
     _sub: Subscription,
     _state_sub: Subscription,
@@ -55,16 +52,24 @@ impl CommandCenter {
         let input = cx.new(|cx| InputState::new(window, cx));
         let _sub = cx.subscribe(&input, {
             let state = state.clone();
-            move |this, input, event, cx| {
-                if !matches!(event, InputEvent::Change) || this.applying_query {
-                    return;
+            move |this, input, event, cx| match event {
+                InputEvent::Change => {
+                    if this.applying_query {
+                        return;
+                    }
+                    let text = input.read(cx).value().to_string();
+                    if text == this.synced_query {
+                        return;
+                    }
+                    this.synced_query = text.clone();
+                    state.update(cx, |state, cx| state.set_command_center_query(text, cx));
                 }
-                let text = input.read(cx).value().to_string();
-                if text == this.synced_query {
-                    return;
+                InputEvent::PressEnter {
+                    secondary: false, ..
+                } if !input.read(cx).is_composing() => {
+                    this.confirm_selected(cx);
                 }
-                this.synced_query = text.clone();
-                state.update(cx, |state, cx| state.set_command_center_query(text, cx));
+                _ => {}
             }
         });
         let _state_sub = cx.observe(&state, |this, _, cx| this.sync_track_search(cx));
@@ -72,7 +77,7 @@ impl CommandCenter {
         cx.bind_keys([KeyBinding::new(
             "enter",
             NoAction,
-            Some("CommandCenterButton"),
+            Some("Dialog > CommandCenterButton"),
         )]);
         Self {
             state,
@@ -86,6 +91,7 @@ impl CommandCenter {
             synced_query: String::new(),
             synced_placeholder: String::new(),
             was_open: false,
+            last_loading: false,
             applying_query: false,
             _sub,
             _state_sub,
@@ -145,12 +151,12 @@ impl Render for CommandCenter {
         let loading = self.search_key.is_some() && self.track_results.is_none();
         self.command.update(cx, |command, cx| {
             command.set_query(query.clone(), window, cx);
-            if just_opened || command.is_loading() != loading {
-                command.set_loading(loading, window, cx);
-                self.input
-                    .update(cx, |input, cx| input.set_loading(loading, window, cx));
-            }
         });
+        if just_opened || self.last_loading != loading {
+            self.last_loading = loading;
+            self.input
+                .update(cx, |input, cx| input.set_loading(loading, window, cx));
+        }
         let entries = self.entries(cx);
         let mode = self.state.read(cx).command_center_mode();
         let command_label = SharedString::from(self.state.read(cx).t("shell.command.open"));
@@ -166,13 +172,141 @@ impl Render for CommandCenter {
             .and_then(|result| result.as_ref().err())
             .map(ToString::to_string);
         let has_error = error.is_some();
+        let clear = state.clone();
+        let clear_input = input_state.clone();
+        let close = state.clone();
+        let header = div()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .h(SEARCH_ROW_H)
+                    .px(metrics::SPACE_12)
+                    .flex_row_dir(cx)
+                    .items_center()
+                    .gap(metrics::SPACE_8)
+                    .child(
+                        Icon::new(if mode == CommandCenterMode::Command {
+                            IconName::Command
+                        } else {
+                            IconName::Search
+                        })
+                        .size(metrics::ICON_SIZE_MD)
+                        .flex_shrink_0()
+                        .text_color(
+                            if mode == CommandCenterMode::Command {
+                                theme.accent
+                            } else {
+                                theme.fg_3
+                            },
+                        ),
+                    )
+                    .child(
+                        div().flex_1().min_w(px(0.)).child(
+                            MonoInput::new(&input_state, theme)
+                                .size(ControlSize::Default)
+                                .id("command-center-input")
+                                .aria_label(state.read(cx).t("shell.command.open"))
+                                .appearance(false),
+                        ),
+                    )
+                    .when(show_clear, |this| {
+                        let clear_key = clear.clone();
+                        let clear_input_key = clear_input.clone();
+                        this.child(
+                            div()
+                                .key_context("CommandCenterButton")
+                                .on_key_down(move |event, window, cx| {
+                                    if event.keystroke.key == "enter" {
+                                        cx.stop_propagation();
+                                        clear_key.update(cx, |state, cx| {
+                                            state.set_command_center_query(String::new(), cx);
+                                        });
+                                        clear_input_key
+                                            .update(cx, |input, cx| input.focus(window, cx));
+                                    }
+                                })
+                                .child(
+                                    MonoButton::icon_only(
+                                        "command-center-clear",
+                                        IconName::Eraser,
+                                        state.read(cx).t("library.search.clear"),
+                                    )
+                                    .variant(MonoButtonVariant::Ghost)
+                                    .size(ControlSize::Compact)
+                                    .build(&theme, cx)
+                                    .on_click(
+                                        move |_, window, cx| {
+                                            cx.stop_propagation();
+                                            clear.update(cx, |state, cx| {
+                                                state.set_command_center_query(String::new(), cx);
+                                            });
+                                            clear_input
+                                                .update(cx, |input, cx| input.focus(window, cx));
+                                        },
+                                    ),
+                                ),
+                        )
+                    })
+                    .child({
+                        let close_key = close.clone();
+                        div()
+                            .key_context("CommandCenterButton")
+                            .on_key_down(move |event, _, cx| {
+                                if event.keystroke.key == "enter" {
+                                    cx.stop_propagation();
+                                    close_key
+                                        .update(cx, |state, cx| state.close_command_center(cx));
+                                }
+                            })
+                            .child(
+                                MonoButton::icon_only(
+                                    "command-center-close",
+                                    IconName::X,
+                                    state.read(cx).t("shell.close"),
+                                )
+                                .variant(MonoButtonVariant::Ghost)
+                                .build(&theme, cx)
+                                .on_click(move |_, _, cx| {
+                                    close.update(cx, |state, cx| state.close_command_center(cx));
+                                }),
+                            )
+                    }),
+            )
+            .child(Divider::horizontal(theme).tone(DividerTone::Default))
+            .when_some(error.clone(), |this, error| {
+                this.child(
+                    AlertBanner::new(
+                        "command-search-error",
+                        AlertTone::Err,
+                        state.read(cx).t("shell.command.trackSearchError"),
+                        error,
+                        theme,
+                    )
+                    .compact(),
+                )
+            })
+            .when(loading, |this| {
+                let label = state.read(cx).t("shell.command.searchingTracks");
+                this.child(
+                    div()
+                        .id("command-searching")
+                        .role(gpui_kit::Role::Status)
+                        .aria_label(label.clone())
+                        .text_color(theme.fg_3)
+                        .px(metrics::SPACE_8)
+                        .py(metrics::SPACE_4)
+                        .child(label)
+                        .test_support(),
+                )
+            });
         let mut command = MonoCommand::new(&self.command)
             .searchable(false)
             .filterable(false)
             .bordered(false)
             .max_h(RESULTS_MAX_H)
             .empty(move |_, _, _| {
-                div().when(!has_error, |this| {
+                div().when(!has_error && !loading, |this| {
                     this.child(
                         EmptyState::new(
                             "command-empty",
@@ -184,111 +318,6 @@ impl Render for CommandCenter {
                         .density(EmptyDensity::Compact),
                     )
                 })
-            })
-            .header(move |_, _, cx| {
-                let clear = state.clone();
-                let clear_input = input_state.clone();
-                let close = state.clone();
-                div()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .h(SEARCH_ROW_H)
-                            .px_3()
-                            .flex_row_dir(cx)
-                            .items_center()
-                            .gap_2()
-                            .border_b(px(1.))
-                            .border_color(theme.border)
-                            .child(
-                                Icon::new(if mode == CommandCenterMode::Command {
-                                    IconName::Command
-                                } else {
-                                    IconName::Search
-                                })
-                                .size(metrics::ICON_SIZE_MD)
-                                .flex_shrink_0()
-                                .text_color(
-                                    if mode == CommandCenterMode::Command {
-                                        theme.accent
-                                    } else {
-                                        theme.fg_3
-                                    },
-                                ),
-                            )
-                            .child(
-                                div().flex_1().min_w(px(0.)).child(
-                                    MonoInput::new(&input_state, theme)
-                                        .size(MonoInputSize::Md)
-                                        .id("command-center-input")
-                                        .aria_label(state.read(cx).t("shell.command.open"))
-                                        .appearance(false),
-                                ),
-                            )
-                            .when(show_clear, |this| {
-                                this.child(
-                                    MonoButton::icon_only(
-                                        "command-center-clear",
-                                        IconName::Eraser,
-                                        state.read(cx).t("library.search.clear"),
-                                    )
-                                    .variant(MonoButtonVariant::Ghost)
-                                    .size(MonoButtonSize::Xs)
-                                    .build(&theme, cx)
-                                    .key_context("CommandCenterButton")
-                                    .on_click(
-                                        move |_, window, cx| {
-                                            cx.stop_propagation();
-                                            clear.update(cx, |state, cx| {
-                                                state.set_command_center_query(String::new(), cx);
-                                            });
-                                            clear_input
-                                                .update(cx, |input, cx| input.focus(window, cx));
-                                        },
-                                    ),
-                                )
-                            })
-                            .child(
-                                MonoButton::icon_only(
-                                    "command-center-close",
-                                    IconName::X,
-                                    state.read(cx).t("shell.close"),
-                                )
-                                .variant(MonoButtonVariant::Ghost)
-                                .build(&theme, cx)
-                                .key_context("CommandCenterButton")
-                                .on_click(move |_, _, cx| {
-                                    close.update(cx, |state, cx| state.close_command_center(cx));
-                                }),
-                            ),
-                    )
-                    .when_some(error.clone(), |this, error| {
-                        this.child(
-                            AlertBanner::new(
-                                "command-search-error",
-                                AlertTone::Err,
-                                state.read(cx).t("shell.command.trackSearchError"),
-                                error,
-                                theme,
-                            )
-                            .compact(),
-                        )
-                    })
-                    .when(loading, |this| {
-                        let label = state.read(cx).t("shell.command.searchingTracks");
-                        this.child(
-                            div()
-                                .id("command-searching")
-                                .role(gpui_kit::Role::Status)
-                                .aria_label(label.clone())
-                                .text_color(theme.fg_3)
-                                .px_2()
-                                .py_1()
-                                .child(label)
-                                .test_support(),
-                        )
-                    })
             });
         let mut kinds = Vec::new();
         for entries in entries.chunk_by(|left, right| left.group == right.group) {
@@ -311,7 +340,7 @@ impl Render for CommandCenter {
                                     .min_w(px(0.))
                                     .flex_row_dir(cx)
                                     .items_center()
-                                    .gap_2()
+                                    .gap(metrics::SPACE_8)
                                     .text_size(metrics::FONT_SIZE_MD)
                                     .child(
                                         Icon::new(entry.icon)
@@ -366,40 +395,32 @@ impl Render for CommandCenter {
         let modal = ModalDialog::new("command-center-popover", theme)
             .open(true)
             .accessibility_label(command_label.clone())
-            .backdrop_color(cx.theme().overlay)
             .initial_focus(input_focus)
             .width(px(width))
             .max_width(px(width))
             .max_height(PALETTE_MAX_H)
             .radius(rv_core::RADIUS_2XL)
-            .p_0()
-            .gap_0()
+            .p(metrics::SPACE_0)
+            .gap(metrics::SPACE_0)
             .overflow_hidden()
             .on_close(move |_, cx| {
                 close_state.update(cx, |state, cx| state.close_command_center(cx));
             })
             .child(
                 div()
-                    // shortcut: name the wrapper until Command exposes a list label.
                     .id("command-results")
-                    .aria_label(command_label)
+                    .aria_label(command_label.clone())
                     .test_support()
                     .flex()
                     .flex_col()
-                    .child(command),
+                    .child(header)
+                    .child(
+                        command
+                            .list_id("command-list-container")
+                            .list_aria_label(command_label),
+                    ),
             );
-        div()
-            .child(
-                div()
-                    .id("command-center-backdrop")
-                    .test_support()
-                    .absolute()
-                    .bottom(metrics::SPACE_2)
-                    .left(metrics::SPACE_2)
-                    .size(metrics::ICON_SIZE_2XS),
-            )
-            .child(modal)
-            .into_any_element()
+        modal.into_any_element()
     }
 }
 
@@ -461,6 +482,25 @@ impl CommandCenter {
             .unwrap_or_default();
         palette_entries(state, tracks, cx)
     }
+
+    fn confirm_selected(&self, cx: &mut App) {
+        let entries = self.entries(cx);
+        let groups: Vec<Vec<Entry>> = entries
+            .chunk_by(|left, right| left.group == right.group)
+            .map(|slice| slice.to_vec())
+            .collect();
+        let target = self
+            .command
+            .read(cx)
+            .selected_index()
+            .and_then(|idx| groups.get(idx.section).and_then(|g| g.get(idx.row)))
+            .or_else(|| entries.iter().find(|entry| !entry.disabled));
+        if let Some(entry) = target
+            && !entry.disabled
+        {
+            run_kind(&entry.kind, &self.state, cx);
+        }
+    }
 }
 
 fn run_kind(kind: &EntryKind, state: &Entity<WorkbenchState>, cx: &mut App) {
@@ -483,7 +523,7 @@ fn run_kind(kind: &EntryKind, state: &Entity<WorkbenchState>, cx: &mut App) {
             EntryKind::Menu(action) => state.apply_menu_action(*action, cx),
             EntryKind::Settings(tab) => state.open_settings(*tab, cx),
             EntryKind::OpenPlugin(entry_id) => {
-                let _ = state.focus_or_place_canvas_entry(entry_id, cx);
+                let _ = state.open_entry_in_tool_window(entry_id, cx);
             }
             EntryKind::PluginCommand { plugin, command } => {
                 state.run_plugin_command(plugin, command, state.selection_invocation(), None, cx);
@@ -645,7 +685,7 @@ struct CommandRow {
 }
 
 fn command_rows(state: &WorkbenchState, cx: &App) -> Vec<CommandRow> {
-    let mac = rv_core::current_platform() == rv_core::SupportedPlatform::Darwin;
+    let mac = state.app().app_capabilities().platform == rv_core::SupportedPlatform::Darwin;
     let shortcut = |key: &str| format!("{}-{key}", if mac { "cmd" } else { "ctrl" });
     let plain = |key: &str, group: &str, icon: IconName, kind: EntryKind, hint: Option<String>| {
         let label = state.t(key);
@@ -773,21 +813,45 @@ fn command_rows(state: &WorkbenchState, cx: &App) -> Vec<CommandRow> {
             None,
         ),
         (
+            "shell.statusFooter.configureDsp",
+            IconName::SlidersHorizontal,
+            EntryKind::Menu(MenuAction::AudioDspWindow),
+            Some(shortcut("d")),
+        ),
+        (
             "shell.command.settingsGeneral",
             IconName::Settings,
             EntryKind::Menu(MenuAction::SettingsGeneral),
             Some(shortcut(",")),
         ),
         (
-            "shell.command.settingsAppearance",
+            "settings.nav.appearance",
             IconName::Sun,
             EntryKind::Settings(SettingsTab::Appearance),
             None,
         ),
         (
-            "shell.command.settingsPlayback",
-            IconName::Settings,
-            EntryKind::Menu(MenuAction::SettingsPlayback),
+            "settings.nav.playbackControl",
+            IconName::Play,
+            EntryKind::Settings(SettingsTab::PlaybackControl),
+            None,
+        ),
+        (
+            "settings.nav.decoding",
+            IconName::Disc3,
+            EntryKind::Settings(SettingsTab::Decoding),
+            None,
+        ),
+        (
+            "settings.nav.outputDevices",
+            IconName::Volume2,
+            EntryKind::Settings(SettingsTab::OutputDevice),
+            None,
+        ),
+        (
+            "settings.nav.proxy",
+            IconName::Globe,
+            EntryKind::Settings(SettingsTab::Proxy),
             None,
         ),
         (
@@ -842,7 +906,6 @@ fn command_rows(state: &WorkbenchState, cx: &App) -> Vec<CommandRow> {
         ("player.mode.sequential", MenuAction::PlaybackModeSequential),
         ("player.mode.repeatAll", MenuAction::PlaybackModeRepeatAll),
         ("player.mode.repeatOne", MenuAction::PlaybackModeRepeatOne),
-        ("player.mode.random", MenuAction::PlaybackModeRandom),
         ("player.mode.shuffle", MenuAction::PlaybackModeShuffle),
     ] {
         rows.push(option_row(
@@ -886,13 +949,15 @@ fn command_rows(state: &WorkbenchState, cx: &App) -> Vec<CommandRow> {
             disabled: false,
         });
     }
-    rows.push(plain(
+    let mut reset_row = plain(
         "shell.view.resetLayout",
         &panels,
         IconName::RotateCcw,
         EntryKind::Menu(MenuAction::ViewResetLayout),
         None,
-    ));
+    );
+    reset_row.disabled = !state.is_editing_layout();
+    rows.push(reset_row);
     rows
 }
 
@@ -916,7 +981,7 @@ mod tests {
         })
         .unwrap();
         let state = cx.update(|cx| {
-            gpui_kit::init(cx);
+            rv_components::init(cx);
             cx.new(|cx| WorkbenchState::new(app, runtime.handle().clone(), cx))
         });
         cx.on_quit(move || {
@@ -991,27 +1056,43 @@ mod tests {
                 ));
                 assert!(matches!(
                     entries[cover + 6].kind,
-                    EntryKind::OpenPlugin("chat")
+                    EntryKind::OpenPlugin("forensics.inspector")
                 ));
                 assert!(matches!(
                     entries[cover + 7].kind,
+                    EntryKind::OpenPlugin("chat")
+                ));
+                assert!(matches!(
+                    entries[cover + 8].kind,
                     EntryKind::PluginCommand {
                         plugin: "cover-viewer.track",
                         command: "view"
                     }
                 ));
                 assert!(matches!(
-                    entries[cover + 8].kind,
+                    entries[cover + 9].kind,
                     EntryKind::PluginCommand {
                         plugin: "spectrogram.track",
                         command: "inspect"
                     }
                 ));
+                assert!(matches!(
+                    entries[cover + 10].kind,
+                    EntryKind::PluginCommand {
+                        plugin: "forensics.inspector",
+                        command: "audit"
+                    }
+                ));
                 assert_eq!(
-                    entries[cover + 9].label,
+                    entries[cover + 11].label,
                     rv_i18n::t(locale, "shell.layout.editLayout")
                 );
-                assert_eq!(entries[cover + 9].hint, None);
+                assert_eq!(entries[cover + 11].hint, None);
+                assert!(
+                    entries
+                        .iter()
+                        .any(|entry| matches!(entry.kind, EntryKind::OpenPlugin("dsp.studio")))
+                );
                 // Review Focus #5: Command Center disables SelectionScope commands based on selection len.
                 let track_cmd_disabled = |entries: &[Entry], plugin_id: &str, cmd_id: &str| {
                     entries

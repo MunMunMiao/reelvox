@@ -11,36 +11,49 @@ use gpui_kit::{
     Styled, Subscription, Window, div, px, size,
 };
 use rv_core::TabRecord;
+use rv_i18n::t;
+use rv_plugin_api::settings::SettingsPage;
 use rv_plugin_api::{
     EntryManifest, Invocation, LaunchPlan, LauncherContribution, PluginCategory, PluginEntry,
-    PluginHost, PluginModule, ReopenAction, SelectionScope, SimplePluginModule, SurfaceKind,
-    encode_state,
+    PluginHost, PluginModule, ReopenAction, SelectionScope, SettingsPageContribution,
+    SettingsSearchContribution, SurfaceKind, encode_state,
 };
 use serde::{Deserialize, Serialize};
 
+mod settings_page;
 mod state;
 mod table;
+mod worklist_overflow;
 mod worklist_tabs;
 
 #[cfg(test)]
 mod tests;
 
+pub use settings_page::ColumnPresetsSettingsView;
 pub use state::LibraryState;
 pub use table::TrackTableView;
 pub use table::formatting::format_tracks_tsv_localized;
 pub use worklist_tabs::{TrackDragPayload, WorklistTabDragPayload, WorklistTabsBar};
 
-use worklist_tabs::{ClearWorklistDialog, WorklistActionsMenu};
+use worklist_tabs::{ClearWorklistDialog, WorklistActionsMenu, WorklistColumnSettingsDialog};
 
 /// Module & primary entry identifier for the built-in track library plugin.
 pub const ID: &str = "library";
 /// Deterministic singleton `run_id` for the main library canvas block.
 pub const RUN_ID: &str = "main";
+/// Settings page identifier for `播放列表 → 列预设`.
+pub const SETTINGS_PAGE_PRESETS: &str = "presets";
 
 const MIN_WIDTH_PX: f32 = 360.;
 const MIN_HEIGHT_PX: f32 = 220.;
 const DEFAULT_SPAN: (u16, u16) = (32, 28);
 const TABS_BAR_HEIGHT_PX: f32 = rv_core::TABS_BAR_HEIGHT as f32;
+
+const SETTINGS_PAGES: [SettingsPageContribution; 1] = [SettingsPageContribution {
+    id: SETTINGS_PAGE_PRESETS,
+    label_key: "settings.nav.columnPresets",
+    icon: IconName::Columns3,
+}];
 
 /// Persisted tab state for `"library"`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,14 +66,82 @@ pub struct LibraryTabState {
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support {
     pub use crate::{
-        ID, LibraryPluginView, LibraryState, LibraryTabState, RUN_ID, TrackDragPayload,
-        TrackTableView, WorklistTabDragPayload, WorklistTabsBar, format_tracks_tsv_localized,
+        ColumnPresetsSettingsView, ID, LibraryPluginView, LibraryState, LibraryTabState, RUN_ID,
+        SETTINGS_PAGE_PRESETS, TrackDragPayload, TrackTableView, WorklistTabDragPayload,
+        WorklistTabsBar, format_tracks_tsv_localized,
     };
 }
 
-/// Create the built-in library plugin module.
+/// Create the built-in library plugin module (`播放列表`).
 pub fn module() -> Rc<dyn PluginModule> {
-    SimplePluginModule::new(ID, "library.title", vec![Rc::new(LibraryEntry::new())])
+    Rc::new(LibraryPluginModule {
+        entries: vec![Rc::new(LibraryEntry::new())],
+    })
+}
+
+struct LibraryPluginModule {
+    entries: Vec<Rc<dyn PluginEntry>>,
+}
+
+impl PluginModule for LibraryPluginModule {
+    fn id(&self) -> &'static str {
+        ID
+    }
+
+    fn name_key(&self) -> &'static str {
+        "library.name"
+    }
+
+    fn entries(&self) -> &[Rc<dyn PluginEntry>] {
+        &self.entries
+    }
+
+    fn settings_pages(&self) -> &[SettingsPageContribution] {
+        &SETTINGS_PAGES
+    }
+
+    fn settings_page(
+        &self,
+        page_id: &str,
+        host: PluginHost,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<AnyView> {
+        if page_id != SETTINGS_PAGE_PRESETS {
+            return None;
+        }
+        let view = cx.new(|cx| ColumnPresetsSettingsView::new(host, window, cx));
+        let focus = cx.focus_handle();
+        Some(cx.new(|cx| SettingsPage::new(view, focus, cx)).into())
+    }
+
+    fn settings_search_entries(
+        &self,
+        host: &PluginHost,
+        _views: &[(&'static str, AnyView)],
+        cx: &App,
+    ) -> Vec<SettingsSearchContribution> {
+        let locale = host.services().locale(cx);
+        let subtitle = Some(t(locale, "library.name").to_owned());
+        host.services()
+            .app(cx)
+            .list_column_presets_blocking()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|preset| SettingsSearchContribution {
+                page_id: SETTINGS_PAGE_PRESETS,
+                item_id: preset.id.to_string(),
+                title: preset.name,
+                subtitle: subtitle.clone(),
+                keywords: vec![
+                    "column".to_owned(),
+                    "preset".to_owned(),
+                    "columns".to_owned(),
+                    "列预设".to_owned(),
+                ],
+            })
+            .collect()
+    }
 }
 
 struct LibraryEntry(EntryManifest);
@@ -70,7 +151,7 @@ impl LibraryEntry {
         Self(EntryManifest {
             id: ID,
             module_id: ID,
-            name_key: "library.title",
+            name_key: "library.name",
             icon: IconName::Music,
             category: PluginCategory::View,
             selection: SelectionScope::Any,
@@ -227,6 +308,9 @@ impl Render for LibraryPluginView {
             root = root.child(menu);
         }
         if let Some(dialog) = ClearWorklistDialog::render(&self.state, &self.host, cx) {
+            root = root.child(dialog);
+        }
+        if let Some(dialog) = WorklistColumnSettingsDialog::render(&self.state, &self.host, cx) {
             root = root.child(dialog);
         }
 

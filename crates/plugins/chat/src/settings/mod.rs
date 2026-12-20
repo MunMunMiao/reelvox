@@ -1,4 +1,4 @@
-//! The chat plugin's provider, skill, and MCP settings pages.
+//! The chat plugin's 4-level provider, skill, and MCP settings pages.
 
 mod mcp;
 mod mcp_helpers;
@@ -9,23 +9,20 @@ mod skills;
 use std::cell::Cell;
 use std::future::Future;
 
-use gpui_kit::FontWeight;
-use gpui_kit::assets::IconName;
-use gpui_kit::base::{LogicalStyledExt as _, TestSupportExt, TestTextExt};
-use gpui_kit::component::Disableable;
-use gpui_kit::component::input::{Enter, InputEvent, InputState};
+use gpui_kit::base::input::{Enter, InputEvent, InputState};
+use gpui_kit::base::{LogicalStyledExt as _, TestSupportExt};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, AnyView, App, AppContext, ClickEvent, Context, Entity, EntityInputHandler,
-    FocusHandle, Focusable, IntoElement, Pixels, Role, ScrollHandle, SharedString, Subscription,
-    WeakEntity, Window, div, px,
+    AnyElement, AnyView, App, AppContext, Context, Entity, EntityInputHandler, FocusHandle,
+    Focusable, IntoElement, Role, ScrollHandle, SharedString, Subscription, WeakEntity, Window,
+    div, px,
 };
+use rv_components::badges::{AlertBanner, AlertTone};
+use rv_components::{ControlSize, FormField, MonoInput};
 use rv_core::{RpcErrorCode, RpcErrorPayload, SkillSourceKind};
 use rv_plugin_api::settings::SettingsPage;
 use rv_plugin_api::tasks::{spawn_blocking_with_app, spawn_task_with_app};
 use rv_plugin_api::{PluginHost, SettingsSearchContribution};
-use rv_ui_kit::components::badges::{AlertBanner, AlertTone};
-use rv_ui_kit::components::{FieldLabel, MonoButton, MonoButtonVariant, MonoInput, MonoInputSize};
 use rv_ui_kit::theme::{MonoTheme, metrics};
 
 use mcp::page::McpPage;
@@ -33,19 +30,29 @@ use providers::page::ProvidersPage;
 use skills::page::SkillsPage;
 use tokio::task::JoinError;
 
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
+#[cfg_attr(
+    not(feature = "test-support"),
+    expect(
+        unused_imports,
+        unreachable_pub,
+        reason = "Re-exported under test-support for external settings integration tests"
+    )
+)]
 pub(crate) mod test_support {
-    pub use super::mcp::{McpPane, page::McpPage, reload, status_of};
+    pub use super::mcp::{McpDetailTab, McpPane, page::McpPage, reload, status_of};
     pub use super::mcp_helpers::{
-        client_id_placeholder, client_secret_placeholder, import_action, import_placeholder,
-        import_title, parse_claude_cursor_mcp_json, validate_mcp_url_input,
+        AUTH_OPTIONS, McpProxyMode, client_id_placeholder, client_secret_placeholder,
+        validate_mcp_url_input,
     };
     pub use super::provider_helpers::{
-        ApiDialect, PROVIDER_PRESETS, ProviderPreset, ReasoningPreview, base_url_placeholder,
-        base_url_problem, reasoning_preview, validate_base_url_input,
+        ReasoningPreview, base_url_placeholder, base_url_problem, models_url_placeholder,
+        reasoning_preview, validate_base_url_input,
     };
-    pub use super::providers::{ProviderPane, page::ProvidersPage};
-    pub use super::skills::{SkillFilter, SkillsPane, focus_skill, page::SkillsPage};
+    pub use super::providers::{ProviderDetailTab, ProviderPane, page::ProvidersPage};
+    pub use super::skills::{
+        RemoteSkillTab, SkillFilter, SkillsPane, UserSkillTab, focus_skill, page::SkillsPage,
+    };
     pub use rv_ai::UrlProblem;
 }
 
@@ -81,6 +88,8 @@ pub(crate) fn page(
 }
 
 use rv_core::impl_debug_non_exhaustive as debug_non_exhaustive;
+
+type ExitDetailCallback = Box<dyn Fn(&mut Window, &mut App)>;
 
 fn input_field<V: 'static>(
     placeholder: impl Into<SharedString>,
@@ -162,14 +171,6 @@ fn cancel_confirm<V: 'static>(
     was_armed
 }
 
-fn detail_heading(title: impl Into<SharedString>, theme: &MonoTheme) -> impl IntoElement {
-    div()
-        .text_size(metrics::FONT_SIZE_2XL)
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(theme.fg)
-        .child(title.into())
-}
-
 fn info_line(
     label: impl Into<SharedString>,
     value: impl Into<SharedString>,
@@ -178,80 +179,34 @@ fn info_line(
 ) -> impl IntoElement {
     div()
         .flex_row_dir(cx)
-        .gap_2()
+        .flex_wrap()
+        .gap(metrics::SPACE_8)
         .text_size(metrics::FONT_SIZE_SM)
         .child(div().text_color(theme.fg_2).child(label.into()))
         .child(div().text_color(theme.fg).child(value.into()))
 }
 
-fn list_pane_shell(
+fn full_width_list_shell(
     id: &'static str,
     aria_label: String,
-    width: Pixels,
-    narrow: bool,
     scroll: &ScrollHandle,
     rows: Vec<AnyElement>,
-    theme: &MonoTheme,
-    cx: &App,
 ) -> AnyElement {
     div()
         .id(id)
-        .min_w(px(0.))
+        .test_support()
         .role(Role::Group)
         .aria_label(aria_label)
-        .when(narrow, |list| list.flex_1())
-        .when(!narrow, |list| {
-            list.w(width).flex_shrink_0().border_e(px(1.), cx)
-        })
-        .h_full()
+        .flex_1()
+        .w_full()
+        .min_w(px(0.))
+        .min_h(px(0.))
         .flex()
         .flex_col()
         .overflow_y_scroll()
         .track_scroll(scroll)
-        .border_color(theme.border)
         .children(rows)
-        .test_support()
         .into_any_element()
-}
-
-fn add_icon_button(
-    id: &'static str,
-    label: String,
-    theme: &MonoTheme,
-    cx: &App,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> rv_ui_kit::components::BuiltButton {
-    MonoButton::icon_only(id, IconName::Plus, label.clone())
-        .variant(MonoButtonVariant::Ghost)
-        .build(theme, cx)
-        .accessibility_label(label)
-        .on_click(on_click)
-}
-
-fn form_action_row(
-    save: (&'static str, String, bool),
-    cancel: (&'static str, String),
-    theme: &MonoTheme,
-    cx: &App,
-    on_save: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    on_cancel: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    div()
-        .flex_row_dir(cx)
-        .gap_2()
-        .child(
-            MonoButton::new(save.0, save.1)
-                .variant(MonoButtonVariant::Primary)
-                .build(theme, cx)
-                .disabled(save.2)
-                .on_click(on_save),
-        )
-        .child(
-            MonoButton::new(cancel.0, cancel.1)
-                .variant(MonoButtonVariant::Ghost)
-                .build(theme, cx)
-                .on_click(on_cancel),
-        )
 }
 
 fn labeled_input(
@@ -262,31 +217,35 @@ fn labeled_input(
     error: Option<(&'static str, &Option<String>)>,
     theme: &MonoTheme,
 ) -> impl IntoElement {
-    let has_err = error.is_some_and(|(_, msg)| msg.is_some());
-    div()
-        .flex()
-        .flex_col()
-        .gap_2()
-        .child(FieldLabel::new(label.clone(), *theme))
-        .child(
+    labeled_input_required(id, label, input, masked, false, error, theme)
+}
+
+fn labeled_input_required(
+    id: &'static str,
+    label: String,
+    input: &Entity<InputState>,
+    masked: bool,
+    required: bool,
+    error: Option<(&'static str, &Option<String>)>,
+    theme: &MonoTheme,
+) -> impl IntoElement {
+    let err_msg = error.and_then(|(_, msg)| msg.clone());
+    let has_err = err_msg.is_some();
+    let mut field = FormField::new(label.clone(), *theme)
+        .id(format!("{id}-field"))
+        .required(required)
+        .control(
             MonoInput::new(input, *theme)
-                .size(MonoInputSize::Lg)
+                .size(ControlSize::Default)
                 .id(id)
                 .error(has_err)
                 .aria_label(label)
                 .when(masked, MonoInput::mask_toggle),
-        )
-        .children(error.and_then(|(err_id, msg)| {
-            msg.as_ref().map(|err| {
-                div()
-                    .id(err_id)
-                    .test_support()
-                    .text_size(metrics::FONT_SIZE_SM)
-                    .text_color(theme.err)
-                    .child(err.clone().test_text(err.clone()))
-                    .into_any_element()
-            })
-        }))
+        );
+    if let Some(err) = err_msg {
+        field = field.error(err);
+    }
+    field
 }
 
 fn sync_input_placeholders<'a>(
@@ -310,44 +269,17 @@ fn form_field(
     label: String,
     input: &Entity<InputState>,
     masked: bool,
-    hint: Option<String>,
     theme: &MonoTheme,
 ) -> impl IntoElement {
-    div()
-        .flex()
-        .flex_col()
-        .min_w(px(0.))
-        .gap_1()
-        .child(FieldLabel::new(label.clone(), *theme).id(format!("{id}-label")))
-        .child(
+    FormField::new(label.clone(), *theme)
+        .id(format!("{id}-field"))
+        .control(
             MonoInput::new(input, *theme)
-                .size(MonoInputSize::Lg)
+                .size(ControlSize::Default)
                 .id(id)
                 .aria_label(label)
                 .when(masked, MonoInput::mask_toggle),
         )
-        .children(hint.map(|hint| FieldLabel::new(hint, *theme).id(format!("{id}-hint"))))
-}
-
-fn master_detail_workbench(
-    id: &'static str,
-    narrow: bool,
-    detail: bool,
-    list: impl FnOnce(bool) -> AnyElement,
-    pane: impl FnOnce() -> AnyElement,
-    cx: &App,
-) -> AnyElement {
-    div()
-        .id(id)
-        .flex_row_dir(cx)
-        .flex_1()
-        .min_h(px(0.))
-        .when(!narrow || !detail, |body| {
-            body.child(list(narrow || !detail))
-        })
-        .when(detail, |body| body.child(pane()))
-        .test_support()
-        .into_any_element()
 }
 
 pub(crate) fn search_entries(
@@ -394,16 +326,16 @@ pub(crate) fn search_entries(
     if let Some(view) =
         page("providers").and_then(|view| view.clone().downcast::<ProvidersPage>().ok())
     {
+        let locale = host.services().locale(cx);
         entries.extend(view.read(cx).providers.items.iter().map(|provider| {
             SettingsSearchContribution {
                 page_id: "providers",
                 item_id: format!("provider-{}", provider.id),
                 title: provider.name.clone(),
                 subtitle: Some(format!(
-                    "{} {} {}",
-                    provider_helpers::kind_label(provider.kind, host.services().locale(cx)),
-                    provider.default_model,
-                    provider_helpers::effective_endpoint(provider).unwrap_or(""),
+                    "{} · {}",
+                    provider_helpers::kind_label(provider.kind, locale),
+                    provider_helpers::effective_endpoint(provider),
                 )),
                 keywords: vec!["provider".to_owned(), provider.kind.as_str().to_owned()],
             }
@@ -415,9 +347,12 @@ pub(crate) fn search_entries(
             SettingsSearchContribution {
                 page_id: "skills",
                 item_id: format!("skill-{source}-{}", skill.name),
-                title: skill.name.clone(),
+                title: skill
+                    .display_name
+                    .clone()
+                    .unwrap_or_else(|| skill.name.clone()),
                 subtitle: Some(skill.description.clone()),
-                keywords: vec!["skill".to_owned(), source.to_owned()],
+                keywords: vec!["skill".to_owned(), source.to_owned(), skill.name.clone()],
             }
         }));
     }
@@ -464,12 +399,6 @@ impl Navigation {
     fn clear_reveal(&self) {
         self.pending_reveal.set(false);
     }
-
-    fn reveal_row(&self, selected: bool, index: usize) {
-        if selected && self.pending_reveal.replace(false) {
-            self.scroll.scroll_to_item(index);
-        }
-    }
 }
 
 fn focused_input<'a>(
@@ -501,6 +430,8 @@ fn submit_on_enter(
 fn focus_skill_item(item: &str) -> Option<(SkillSourceKind, &str)> {
     if let Some(name) = item.strip_prefix("skill-builtin-") {
         Some((SkillSourceKind::Builtin, name))
+    } else if let Some(name) = item.strip_prefix("skill-remote-") {
+        Some((SkillSourceKind::Remote, name))
     } else {
         item.strip_prefix("skill-user-")
             .map(|name| (SkillSourceKind::User, name))
@@ -542,7 +473,6 @@ fn rpc_completion<V: 'static, T: 'static>(
         });
         let changed = writes_catalog && result.is_ok();
         if view.update(cx, |view, cx| then(view, result, cx)).is_err() && changed {
-            // A write can commit after the settings session has discarded the originating view.
             host.services().bump_ai_catalog(cx);
         }
     }

@@ -56,8 +56,9 @@ async fn cancelling_queued_agent_streams_returns_one_cancelled_end() {
         .dispatch(
             "providers.create",
             json!({
-                "kind":"openai-compatible","name":"Cancel mock","baseUrl":provider.base,
-                "defaultModel":"gpt-4o-mini"
+                "kind":"openai",
+                "name":"Cancel mock",
+                "apiUrl":provider.base
             }),
         )
         .await
@@ -66,7 +67,7 @@ async fn cancelling_queued_agent_streams_returns_one_cancelled_end() {
         .app
         .dispatch(
             "agent.conversationCreate",
-            json!({"providerId":provider["id"]}),
+            json!({"providerId":provider["id"], "model":"gpt-4o-mini"}),
         )
         .await
         .unwrap();
@@ -597,25 +598,17 @@ async fn playable_rpc_advertises_browser_opus_while_native_uses_ffmpeg() {
     );
     assert_eq!(info["mime"], "audio/ogg");
     assert_eq!(audio["mime"], "audio/ogg");
-    assert!(!rv_audio::is_native_rodio_format(
-        &track.container,
-        &track.codec,
-        track.cue_start_ms,
-        track.cue_end_ms,
-    ));
     let player = test.app.audio_player();
     let source = AudioTrackSource::from_track_row(&track);
-    assert!(!player.load_and_play(source.clone(), false));
-    assert_eq!(player.state().status, rv_audio::PlayerStatus::Error);
-    assert!(
+    assert!(player.load_and_play(source));
+    assert_eq!(
         player
             .state()
-            .error_message
-            .unwrap()
-            .contains("fallback is disabled")
+            .signal_path
+            .as_ref()
+            .map(|sp| sp.decoder_backend),
+        Some(rv_core::DecoderBackendId::FfmpegSidecar)
     );
-    assert!(player.load_and_play(source, true));
-    assert!(player.state().is_transcoded);
 
     test.app
         .db()
@@ -664,8 +657,11 @@ async fn playable_rpc_advertises_browser_opus_while_native_uses_ffmpeg() {
 async fn playback_rpc_uses_configured_pcm_cache_and_rejects_nonfiles() {
     let test = open_app();
     let worklist = test.app.db().default_worklist_id();
-    let path = test.dir.path().join("song.wav");
-    write_wav(&path, 700);
+    let seed_wav = test.dir.path().join("seed.wav");
+    let path = test.dir.path().join("song.opus");
+    write_wav(&seed_wav, 700);
+    convert(&seed_wav, &path, &["-c:a", "libopus"]);
+    std::fs::remove_file(&seed_wav).unwrap();
     test.app
         .dispatch(
             "worklists.addPaths",
@@ -687,11 +683,11 @@ async fn playback_rpc_uses_configured_pcm_cache_and_rejects_nonfiles() {
     test.app
         .dispatch(
             "settings.set",
-            json!({"playback":{"volume":1,"transcodeFallback":true,"cacheLimitBytes":65536}}),
+            json!({"playback":{"volume":1,"cacheLimitBytes":131072}}),
         )
         .await
         .unwrap();
-    assert!(test.app.audio_player().load_track(source, true));
+    assert!(test.app.audio_player().load_track(source));
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     loop {
         let cache = test
@@ -700,7 +696,7 @@ async fn playback_rpc_uses_configured_pcm_cache_and_rejects_nonfiles() {
             .await
             .unwrap();
         if cache["files"] == 1 {
-            assert_eq!(cache["limitBytes"], 65_536);
+            assert_eq!(cache["limitBytes"], 131_072);
             assert!(cache["bytes"].as_u64().unwrap() > 0);
             break;
         }
@@ -926,10 +922,9 @@ async fn library_agent_playback_and_shell_flow() {
             json!({
                 "kind": "openai",
                 "name": "Loop",
-                "baseUrl": format!("{}/v1", server.base),
-                "defaultModel": "gpt-4o-mini",
+                "apiUrl": format!("{}/v1", server.base),
                 "apiKey": "sk-test-key-1234",
-                "options": {"api": "chat-completions"}
+                "openaiApiMode": "chat-completions"
             }),
         )
         .await
@@ -938,7 +933,7 @@ async fn library_agent_playback_and_shell_flow() {
         .await
         .unwrap();
     let models = app
-        .dispatch("providers.listModels", json!({"id": provider["id"]}))
+        .dispatch("providers.fetchModels", json!({"id": provider["id"]}))
         .await
         .unwrap();
     assert!(
@@ -946,12 +941,12 @@ async fn library_agent_playback_and_shell_flow() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|model| model == "gpt-4o-mini")
+            .any(|model| model["id"] == "gpt-4o-mini" || model == "gpt-4o-mini")
     );
     let conversation = app
         .dispatch(
             "agent.conversationCreate",
-            json!({"providerId": provider["id"], "title": "Edit"}),
+            json!({"providerId": provider["id"], "model": "gpt-4o-mini", "title": "Edit"}),
         )
         .await
         .unwrap();
@@ -1198,23 +1193,20 @@ async fn library_agent_playback_and_shell_flow() {
     let source = AudioTrackSource::from_track_row(
         &serde_json::from_value(playable_detail[0].clone()).unwrap(),
     );
-    assert!(app.audio_player().load_and_play(source, true));
+    assert!(app.audio_player().load_and_play(source));
     app.audio_player().stop();
 
-    let skill_src = test.dir.path().join("demo-skill-src");
-    std::fs::create_dir_all(&skill_src).unwrap();
-    std::fs::write(
-        skill_src.join("SKILL.md"),
-        "---\nname: demo-skill\ndescription: A demo skill for tests.\n---\n\n# Demo\n",
-    )
-    .unwrap();
     app.dispatch("skills.list", json!({})).await.unwrap();
     app.dispatch("skills.get", json!({"name": "album-cleanup"}))
         .await
         .unwrap();
     app.dispatch(
-        "skills.install",
-        json!({"sourcePath": skill_src, "overwrite": true}),
+        "skills.saveUser",
+        json!({
+            "name": "demo-skill",
+            "description": "A demo skill for tests.",
+            "markdownBody": "# Demo\n"
+        }),
     )
     .await
     .unwrap();
@@ -1362,24 +1354,24 @@ async fn transcode_queue_runs_sequentially_without_worklist_holds_quit_guard_and
         .transcode_enqueue(EnqueueTranscodeInput {
             preset_id: TranscodePresetId::Flac,
             dest_dir: Some(out_dir.clone()),
-            worklist_id: None,
             track_ids: vec![ids[0], ids[1]],
+            ..EnqueueTranscodeInput::default()
         })
         .unwrap();
     let job2 = app
         .transcode_enqueue(EnqueueTranscodeInput {
             preset_id: TranscodePresetId::Flac,
             dest_dir: Some(out_dir.clone()),
-            worklist_id: None,
             track_ids: vec![ids[2]],
+            ..EnqueueTranscodeInput::default()
         })
         .unwrap();
     let job3 = app
         .transcode_enqueue(EnqueueTranscodeInput {
             preset_id: TranscodePresetId::Flac,
             dest_dir: Some(out_dir.clone()),
-            worklist_id: None,
             track_ids: vec![ids[0]],
+            ..EnqueueTranscodeInput::default()
         })
         .unwrap();
 
@@ -1461,8 +1453,8 @@ async fn transcode_queue_runs_sequentially_without_worklist_holds_quit_guard_and
         .transcode_enqueue(EnqueueTranscodeInput {
             preset_id: TranscodePresetId::Flac,
             dest_dir: Some(cancel_out),
-            worklist_id: None,
             track_ids: vec![long_id, ids[0], ids[1]],
+            ..EnqueueTranscodeInput::default()
         })
         .unwrap();
     assert!(app.transcode_cancel(job_cancel));
@@ -1479,5 +1471,1058 @@ async fn transcode_queue_runs_sequentially_without_worklist_holds_quit_guard_and
     assert!(!app.quit_guard().is_active());
     app.transcode_clear_finished();
     assert!(app.transcode_jobs_snapshot().is_empty());
+    app.dispose().await;
+}
+
+fn build_rf64_24bit_pcm(sample_rate: u32, frames: usize) -> Vec<u8> {
+    let channels = 2_u16;
+    let bits = 24_u16;
+    let block_align = channels * 3;
+    let mut data = Vec::with_capacity(frames * usize::from(block_align));
+    for f in 0..frames {
+        let phase = (f as f64 / f64::from(sample_rate)) * 440.0 * std::f64::consts::TAU;
+        let sample = (phase.sin() * 4_000_000.0).round() as i32;
+        let le = sample.to_le_bytes();
+        data.extend_from_slice(&le[0..3]);
+        data.extend_from_slice(&le[0..3]);
+    }
+    let data_size = data.len() as u64;
+    let riff_size = 4 + (8 + 28) + (8 + 16) + (8 + data_size);
+
+    let mut out = Vec::with_capacity(riff_size as usize + 8);
+    out.extend_from_slice(b"RF64");
+    out.extend_from_slice(&u32::MAX.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"ds64");
+    out.extend_from_slice(&28_u32.to_le_bytes());
+    out.extend_from_slice(&riff_size.to_le_bytes());
+    out.extend_from_slice(&data_size.to_le_bytes());
+    out.extend_from_slice(&(frames as u64).to_le_bytes());
+    out.extend_from_slice(&0_u32.to_le_bytes());
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16_u32.to_le_bytes());
+    out.extend_from_slice(&1_u16.to_le_bytes());
+    out.extend_from_slice(&channels.to_le_bytes());
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&(sample_rate * u32::from(block_align)).to_le_bytes());
+    out.extend_from_slice(&block_align.to_le_bytes());
+    out.extend_from_slice(&bits.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&u32::MAX.to_le_bytes());
+    out.extend_from_slice(&data);
+    out
+}
+
+#[tokio::test]
+async fn playback_controller_plays_embedded_cue_flac_and_rf64_with_signal_path() {
+    use std::collections::BTreeMap;
+
+    use rv_core::{DecoderBackendId, LibraryQuery};
+    use rv_db::NewTrack;
+    use rv_taglib::{TaglibWriteOptions, write_audio_metadata};
+
+    let test = open_app();
+    let app = &test.app;
+
+    // 1. Embedded-CUE FLAC scanned via worklists.addPaths (`cue_path == Some(path)`).
+    let seed_wav = test.dir.path().join("cue_seed.wav");
+    let flac = test.dir.path().join("embedded_album.flac");
+    write_wav(&seed_wav, 4_000);
+    convert(&seed_wav, &flac, &["-c:a", "flac"]);
+    std::fs::remove_file(&seed_wav).unwrap();
+
+    let cue_text = [
+        "TITLE \"Embedded Album\"",
+        "PERFORMER \"Embedded Artist\"",
+        "FILE \"embedded_album.flac\" WAVE",
+        "  TRACK 01 AUDIO",
+        "    TITLE \"Opening\"",
+        "    INDEX 01 00:00:00",
+        "  TRACK 02 AUDIO",
+        "    TITLE \"Finale\"",
+        "    INDEX 01 00:02:00",
+        "",
+    ]
+    .join("\n");
+    write_audio_metadata(
+        &flac,
+        &TaglibWriteOptions {
+            properties: Some(BTreeMap::from([("CUESHEET".into(), vec![cue_text])])),
+            ..TaglibWriteOptions::default()
+        },
+    )
+    .unwrap();
+
+    let worklist = app.db().default_worklist_id();
+    app.dispatch(
+        "worklists.addPaths",
+        json!({"worklistId": worklist, "paths": [flac]}),
+    )
+    .await
+    .unwrap();
+
+    let mut rows = app
+        .repo()
+        .query_tracks(&LibraryQuery {
+            worklist_id: Some(worklist),
+            ..LibraryQuery::default()
+        })
+        .unwrap()
+        .rows;
+    rows.sort_by_key(|row| row.cue_track_no);
+    assert_eq!(rows.len(), 2);
+    let subtrack = &rows[1];
+    assert_eq!(subtrack.cue_path.as_deref(), Some(subtrack.path.as_str()));
+    assert_eq!(subtrack.cue_track_no, Some(2));
+
+    let playback = app.playback();
+    let mut rx = playback.subscribe();
+    playback.play_or_toggle_track(subtrack.id, Some(LibraryQuery::default()));
+
+    let cue_snap = tokio::time::timeout(Duration::from_secs(5), async {
+        rx.wait_for(|snap| {
+            snap.committed
+                && snap.player_state.status == rv_audio::PlayerStatus::Playing
+                && snap.player_state.track_id == Some(subtrack.id)
+                && snap
+                    .playing_track
+                    .as_ref()
+                    .is_some_and(|r| r.id == subtrack.id)
+        })
+        .await
+        .unwrap()
+        .clone()
+    })
+    .await
+    .expect("embedded-CUE FLAC snapshot");
+    let cue_sp = cue_snap
+        .player_state
+        .signal_path
+        .expect("embedded-CUE FLAC must populate signal_path");
+    assert_eq!(cue_sp.decoder_backend, DecoderBackendId::Symphonia);
+    assert!(cue_sp.source_summary.contains("FLAC"));
+
+    // 2. Synthesized 24-bit RF64 WAV track played through PlaybackController.
+    let rf64_path = test.dir.path().join("master.rf64");
+    std::fs::write(&rf64_path, build_rf64_24bit_pcm(44_100, 44_100 * 2)).unwrap();
+    let rf64_meta = std::fs::metadata(&rf64_path).unwrap();
+    let rf64_str = rf64_path.to_string_lossy().into_owned();
+    let rf64_row = NewTrack {
+        path: rf64_str.clone(),
+        track_key: format!("file:{rf64_str}"),
+        cue_path: None,
+        cue_track_no: None,
+        cue_start_ms: None,
+        cue_end_ms: None,
+        size: rf64_meta.len() as i64,
+        mtime: 1_700_000_000,
+        container: "rf64".into(),
+        codec: "pcm_s24le".into(),
+        duration_ms: 2_000,
+        bitrate: Some(2_117),
+        sample_rate: Some(44_100),
+        channels: Some(2),
+        bit_depth: Some(24),
+        title: Some("RF64 Master".into()),
+        artist: Some("Studio".into()),
+        album: Some("Masters".into()),
+        album_artist: None,
+        genre: None,
+        year: None,
+        track_no: None,
+        track_total: None,
+        disc_no: None,
+        disc_total: None,
+        comment: None,
+        has_cover: false,
+        cover_hash: None,
+        tags: BTreeMap::new(),
+        writable: false,
+        scan_error: None,
+    };
+    let rf64_id = app
+        .repo()
+        .upsert_tracks(&[rf64_row])
+        .unwrap()
+        .track_ids_by_key[&format!("file:{rf64_str}")];
+
+    playback.play_or_toggle_track(rf64_id, Some(LibraryQuery::default()));
+    let rf64_snap = tokio::time::timeout(Duration::from_secs(5), async {
+        rx.wait_for(|snap| {
+            snap.committed
+                && snap.player_state.status == rv_audio::PlayerStatus::Playing
+                && snap.player_state.track_id == Some(rf64_id)
+                && snap.playing_track.as_ref().is_some_and(|r| r.id == rf64_id)
+        })
+        .await
+        .unwrap()
+        .clone()
+    })
+    .await
+    .expect("RF64 snapshot");
+    let rf64_sp = rf64_snap
+        .player_state
+        .signal_path
+        .expect("RF64 must populate signal_path");
+    assert_eq!(rf64_sp.decoder_backend, DecoderBackendId::Symphonia);
+    assert!(rf64_sp.source_summary.contains("24-bit"));
+
+    playback.stop();
+    app.dispose().await;
+}
+
+mod sacd_iso_fixture {
+    const SECTOR: usize = 2048;
+    const FRAME_BYTES_PER_CHANNEL: usize = 4704;
+    const AREA_2CH_TOC_LSN: usize = 540;
+    const AREA_MC_TOC_LSN: usize = 550;
+    const AREA_TOC_SECTORS: usize = 6;
+    const AUDIO_2CH_LSN: usize = 560;
+    const AUDIO_MC_LSN: usize = 650;
+
+    fn put(img: &mut [u8], at: usize, bytes: &[u8]) {
+        img[at..at + bytes.len()].copy_from_slice(bytes);
+    }
+
+    fn put16(img: &mut [u8], at: usize, v: u16) {
+        put(img, at, &v.to_be_bytes());
+    }
+
+    fn put32(img: &mut [u8], at: usize, v: u32) {
+        put(img, at, &v.to_be_bytes());
+    }
+
+    fn tc(n: u32) -> [u8; 3] {
+        [(n / 4500) as u8, (n / 75 % 60) as u8, (n % 75) as u8]
+    }
+
+    fn pack_plain_sacd_frames(frames: &[(u32, Vec<u8>)]) -> Vec<[u8; SECTOR]> {
+        #[derive(Default)]
+        struct PSector {
+            starts: Vec<usize>,
+            packets: Vec<(bool, usize, usize, usize)>,
+            used: usize,
+        }
+        let mut plan: Vec<PSector> = vec![PSector::default()];
+        for (i, (_, data)) in frames.iter().enumerate() {
+            let mut off = 0;
+            while off < data.len() {
+                let starting = off == 0;
+                let cur = plan.last_mut().unwrap();
+                let need_new = cur.packets.len() == 7 || (starting && cur.starts.len() == 7);
+                let h = 1
+                    + 2 * (cur.packets.len() + 1)
+                    + (cur.starts.len() + usize::from(starting)) * 3;
+                if need_new || h + cur.used >= SECTOR {
+                    plan.push(PSector::default());
+                    continue;
+                }
+                let n = (data.len() - off).min(SECTOR - h - cur.used).min(2047);
+                if starting {
+                    cur.starts.push(i);
+                }
+                cur.packets.push((starting, i, off, n));
+                cur.used += n;
+                off += n;
+            }
+        }
+        plan.into_iter()
+            .filter(|s| !s.packets.is_empty())
+            .map(|s| {
+                let mut out = [0_u8; SECTOR];
+                out[0] = ((s.starts.len() as u8) << 2) | ((s.packets.len() as u8) << 5);
+                let mut at = 1;
+                for &(start, _, _, len) in &s.packets {
+                    let w = (u16::from(start) << 15) | (2 << 11) | len as u16;
+                    put16(&mut out, at, w);
+                    at += 2;
+                }
+                for &i in &s.starts {
+                    put(&mut out, at, &tc(frames[i].0));
+                    at += 3;
+                }
+                for &(_, i, off, len) in &s.packets {
+                    put(&mut out, at, &frames[i].1[off..off + len]);
+                    at += len;
+                }
+                out
+            })
+            .collect()
+    }
+
+    fn write_area_toc(
+        img: &mut [u8],
+        toc_lsn: usize,
+        sig: &[u8; 8],
+        channels: u8,
+        area_cfg: u8,
+        tracks: &[(u32, u32, &str, &str)],
+        audio_start_lsn: usize,
+        audio_sectors: &[[u8; SECTOR]],
+    ) {
+        let a = toc_lsn * SECTOR;
+        put(img, a, sig);
+        img[a + 8] = 1;
+        img[a + 9] = 20;
+        img[a + 20] = 4; // DSD64
+        img[a + 21] = 2; // plain DSD
+        img[a + 32] = channels;
+        img[a + 33] = area_cfg;
+        let playtime: u32 = tracks.iter().map(|t| t.1).sum();
+        put(img, a + 64, &tc(playtime));
+        img[a + 69] = tracks.len() as u8;
+        put32(img, a + 72, audio_start_lsn as u32);
+        put32(
+            img,
+            a + 76,
+            (audio_start_lsn + audio_sectors.len() - 1) as u32,
+        );
+        img[a + 80] = 1;
+        put(img, a + 88, b"en\x02");
+
+        let ttxt = a + SECTOR;
+        put(img, ttxt, b"SACDTTxt");
+        let igl = a + 2 * SECTOR;
+        put(img, igl, b"SACD_IGL");
+        let trl1 = a + 4 * SECTOR;
+        put(img, trl1, b"SACDTRL1");
+        let trl2 = a + 5 * SECTOR;
+        put(img, trl2, b"SACDTRL2");
+
+        let mut text_at = 256;
+        for (i, (start, dur, title, performer)) in tracks.iter().enumerate() {
+            put32(img, trl1 + 8 + 4 * i, audio_start_lsn as u32);
+            put32(img, trl1 + 1028 + 4 * i, 1);
+            put(img, trl2 + 8 + 4 * i, &tc(*start));
+            put(img, trl2 + 1028 + 4 * i, &tc(*dur));
+            put(img, igl + 8 + 12 * i, b"XXAAA2600001");
+            put(img, igl + 3072 + 4 * i, &[1, 0, 0, 11]); // Jazz
+
+            put16(img, ttxt + 8 + 2 * i, text_at as u16);
+            let mut pos = ttxt + text_at;
+            put(img, pos, &[2, 0, 0, 0]);
+            pos += 4;
+            img[pos] = 0x01; // Title
+            img[pos + 1] = 0x20;
+            pos += 2;
+            put(img, pos, title.as_bytes());
+            pos += title.len();
+            img[pos] = 0;
+            pos += 1;
+            img[pos] = 0x02; // Performer
+            img[pos + 1] = 0x20;
+            pos += 2;
+            put(img, pos, performer.as_bytes());
+            pos += performer.len();
+            img[pos] = 0;
+            pos += 1;
+            text_at = pos - ttxt;
+        }
+
+        for (i, sec) in audio_sectors.iter().enumerate() {
+            put(img, (audio_start_lsn + i) * SECTOR, sec);
+        }
+    }
+
+    pub(super) fn build_dual_area_sacd_iso() -> Vec<u8> {
+        let stereo_frames: Vec<(u32, Vec<u8>)> = (0..12)
+            .map(|n| {
+                let data: Vec<u8> = (0..2 * FRAME_BYTES_PER_CHANNEL)
+                    .map(|idx| {
+                        if (idx / 2) % 2 == 0 {
+                            0x69
+                        } else {
+                            ((idx * 17 + n as usize * 31 + 0x5A) & 0xFF) as u8
+                        }
+                    })
+                    .collect();
+                (n, data)
+            })
+            .collect();
+        let mc_frames: Vec<(u32, Vec<u8>)> = (0..4)
+            .map(|n| {
+                let data: Vec<u8> = (0..6 * FRAME_BYTES_PER_CHANNEL)
+                    .map(|idx| ((idx * 13 + n as usize * 29 + 0xA5) & 0xFF) as u8)
+                    .collect();
+                (n, data)
+            })
+            .collect();
+
+        let stereo_sectors = pack_plain_sacd_frames(&stereo_frames);
+        let mc_sectors = pack_plain_sacd_frames(&mc_frames);
+        assert!(AUDIO_2CH_LSN + stereo_sectors.len() <= AUDIO_MC_LSN);
+        let total_sectors = AUDIO_MC_LSN + mc_sectors.len() + 2;
+        let mut img = vec![0_u8; total_sectors * SECTOR];
+
+        let m = 510 * SECTOR;
+        put(&mut img, m, b"SACDMTOC");
+        img[m + 8] = 1;
+        img[m + 9] = 20;
+        put16(&mut img, m + 16, 1);
+        put16(&mut img, m + 18, 1);
+        put(&mut img, m + 24, b"CAT-RV-7");
+        put32(&mut img, m + 64, AREA_2CH_TOC_LSN as u32);
+        put32(&mut img, m + 68, AREA_2CH_TOC_LSN as u32);
+        put32(&mut img, m + 72, AREA_MC_TOC_LSN as u32);
+        put32(&mut img, m + 76, AREA_MC_TOC_LSN as u32);
+        put16(&mut img, m + 84, AREA_TOC_SECTORS as u16);
+        put16(&mut img, m + 86, AREA_TOC_SECTORS as u16);
+        put16(&mut img, m + 120, 2024);
+        img[m + 122] = 6;
+        img[m + 123] = 15;
+        img[m + 128] = 1;
+        put(&mut img, m + 136, b"en\x02");
+
+        let t = m + SECTOR;
+        put(&mut img, t, b"SACDText");
+        put16(&mut img, t + 16, 64);
+        put(&mut img, t + 64, b"Kind of SACD\0");
+        put16(&mut img, t + 18, 80);
+        put(&mut img, t + 80, b"Reelvox Ensemble\0");
+        put(&mut img, m + 9 * SECTOR, b"SACD_Man");
+        let master = img[m..m + 10 * SECTOR].to_vec();
+        for copy in [520, 530] {
+            put(&mut img, copy * SECTOR, &master);
+        }
+
+        write_area_toc(
+            &mut img,
+            AREA_2CH_TOC_LSN,
+            b"TWOCHTOC",
+            2,
+            0,
+            &[
+                (0, 6, "Opening Echo", "Reelvox Ensemble"),
+                (6, 6, "Second Movement", "Reelvox Ensemble"),
+            ],
+            AUDIO_2CH_LSN,
+            &stereo_sectors,
+        );
+        write_area_toc(
+            &mut img,
+            AREA_MC_TOC_LSN,
+            b"MULCHTOC",
+            6,
+            4,
+            &[(0, 4, "Surround Suite", "Reelvox Ensemble")],
+            AUDIO_MC_LSN,
+            &mc_sectors,
+        );
+
+        img
+    }
+}
+
+#[tokio::test]
+async fn sacd_iso_import_resolves_subtracks_for_playback_spectrogram_cover_and_queued_mastering_transcode()
+ {
+    use crate::{EnqueueTranscodeInput, TranscodeJobPhase};
+    use rv_audio::{DecodeCancelToken, PlayerStatus, WindowKind};
+    use rv_core::{
+        DecoderBackendId, DitherMode, FlacEncoderPreference, LibraryQuery, RpcErrorCode,
+        SacdAreaPreference, SettingsPatch, TranscodeMasteringOptions, TranscodePresetId,
+        TranscodeTargetBitDepth,
+    };
+
+    let test = open_app();
+    let app = &test.app;
+
+    let disc_dir = test.dir.path().join("sacd_album");
+    std::fs::create_dir_all(&disc_dir).unwrap();
+    let iso_path = disc_dir.join("kind_of_sacd.iso");
+    std::fs::write(&iso_path, sacd_iso_fixture::build_dual_area_sacd_iso()).unwrap();
+    let cover_path = disc_dir.join("cover.jpg");
+    std::fs::write(&cover_path, TINY_PNG).unwrap();
+
+    // Forward LibrarySettings.sacd_area_preference through add_paths / scan.
+    let worklist = app.db().default_worklist_id();
+    let report = app
+        .dispatch(
+            "worklists.addPaths",
+            json!({"worklistId": worklist, "paths": [iso_path]}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(report["added"].as_i64(), Some(2));
+
+    let mut rows = app
+        .query_tracks(&LibraryQuery {
+            worklist_id: Some(worklist),
+            ..LibraryQuery::default()
+        })
+        .unwrap()
+        .rows;
+    rows.sort_by_key(|r| r.track_no);
+    assert_eq!(rows.len(), 2);
+    let track = &rows[0];
+    assert_eq!(track.container, "sacd-iso");
+    assert_eq!(track.sample_rate, Some(2_822_400));
+    assert_eq!(track.bit_depth, Some(1));
+    assert!(!track.writable);
+    assert!(track.has_cover);
+    assert!(track.cue_path.is_none());
+
+    // Switching sacd_area_preference to ImportBoth and re-importing picks up the 5.1 area too.
+    let mut lib_settings = app.get_settings().unwrap().library;
+    lib_settings.sacd_area_preference = SacdAreaPreference::ImportBoth;
+    app.set_settings(SettingsPatch {
+        library: Some(Some(lib_settings)),
+        ..SettingsPatch::default()
+    })
+    .unwrap();
+    app.dispatch(
+        "worklists.addPaths",
+        json!({"worklistId": worklist, "paths": [iso_path]}),
+    )
+    .await
+    .unwrap();
+    let all_rows = app
+        .query_tracks(&LibraryQuery {
+            worklist_id: Some(worklist),
+            ..LibraryQuery::default()
+        })
+        .unwrap()
+        .rows;
+    assert_eq!(all_rows.len(), 3);
+
+    // 1. Cover resolution returns sibling disc-folder artwork.
+    let cover = app
+        .resolve_cover(track.id)
+        .unwrap()
+        .expect("SACD ISO resolves sibling cover.jpg");
+    assert!(std::path::Path::new(&cover.file_path).is_file());
+
+    // 2. PlaybackController plays the SACD virtual subtrack via ScarletBook.
+    let playback = app.playback();
+    let mut rx = playback.subscribe();
+    playback.play_or_toggle_track(track.id, Some(LibraryQuery::default()));
+    let playing = tokio::time::timeout(Duration::from_secs(5), async {
+        rx.wait_for(|snap| {
+            snap.committed
+                && snap.player_state.status == PlayerStatus::Playing
+                && snap.player_state.track_id == Some(track.id)
+        })
+        .await
+        .unwrap()
+        .clone()
+    })
+    .await
+    .expect("SACD subtrack playing");
+    let sp = playing
+        .player_state
+        .signal_path
+        .expect("SACD playback must report signal_path");
+    assert_eq!(sp.decoder_backend, DecoderBackendId::ScarletBook);
+    playback.stop();
+
+    // 3. Spectrogram analysis forwards VirtualSubtrackLocator for the SACD subtrack.
+    let spec_data = app
+        .analyze_spectrogram(
+            track.id,
+            1024,
+            WindowKind::Hann,
+            DecodeCancelToken::new(),
+            |_| {},
+        )
+        .await
+        .expect("SACD subtrack spectrogram");
+    assert!(spec_data.columns() > 0);
+    assert!(spec_data.stats().sample_rate > 0);
+
+    // 4. Queued mastering transcode rejects invalid sample rates and succeeds on 88.2 kHz / 24-bit FLAC.
+    assert_eq!(
+        app.transcode_enqueue(EnqueueTranscodeInput {
+            preset_id: TranscodePresetId::Flac,
+            track_ids: vec![track.id],
+            mastering: TranscodeMasteringOptions {
+                target_sample_rate_hz: Some(12_345),
+                ..TranscodeMasteringOptions::default()
+            },
+            ..EnqueueTranscodeInput::default()
+        })
+        .unwrap_err()
+        .code,
+        RpcErrorCode::InvalidArgument
+    );
+
+    let mut pb_settings = app.get_settings().unwrap().playback;
+    pb_settings.encoder_preferences.flac_encoder = FlacEncoderPreference::PureRustFlacenc;
+    app.set_settings(SettingsPatch {
+        playback: Some(Some(pb_settings)),
+        ..SettingsPatch::default()
+    })
+    .unwrap();
+
+    let out_dir = test.dir.path().join("sacd_out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let job_id = app
+        .transcode_enqueue(EnqueueTranscodeInput {
+            preset_id: TranscodePresetId::Flac,
+            dest_dir: Some(out_dir.clone()),
+            track_ids: vec![track.id],
+            mastering: TranscodeMasteringOptions {
+                target_sample_rate_hz: Some(88_200),
+                target_bit_depth: Some(TranscodeTargetBitDepth::Int24),
+                dither_mode: Some(DitherMode::Tpdf),
+                dsd_pcm_gain_db: 6,
+                bake_active_dsp: false,
+            },
+            ..EnqueueTranscodeInput::default()
+        })
+        .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let completed = loop {
+        if let Some(job) = app
+            .transcode_jobs_snapshot()
+            .into_iter()
+            .find(|job| job.job_id == job_id)
+        {
+            match job.phase {
+                TranscodeJobPhase::Completed(res) => break res,
+                TranscodeJobPhase::Failed(err) => panic!("SACD transcode failed: {err}"),
+                TranscodeJobPhase::Cancelled => panic!("SACD transcode cancelled"),
+                _ => {}
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "SACD transcode timed out"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(completed.completed, 1);
+    let out_path = std::path::PathBuf::from(
+        completed.outcomes[0]
+            .output_path
+            .as_deref()
+            .expect("output path"),
+    );
+    assert!(out_path.is_file());
+    let meta = read_audio_metadata(&out_path).unwrap();
+    assert_eq!(meta.sample_rate, 88_200);
+    assert_eq!(meta.bits_per_sample, 24);
+    assert_eq!(
+        meta.properties
+            .get("TITLE")
+            .and_then(|v| v.first())
+            .map(String::as_str),
+        Some("Opening Echo")
+    );
+    assert!(
+        !meta.pictures.is_empty(),
+        "transcoded FLAC should embed sibling cover.jpg"
+    );
+
+    app.dispose().await;
+}
+
+fn write_pcm24_wav(path: &std::path::Path, sample_rate: u32, samples_lr: &[[i32; 2]]) {
+    let channels = 2_u16;
+    let bits_per_sample = 24_u16;
+    let block_align = channels * (bits_per_sample / 8);
+    let byte_rate = sample_rate * u32::from(block_align);
+    let data_len = (samples_lr.len() * usize::from(block_align)) as u32;
+
+    let mut body = Vec::with_capacity(44 + data_len as usize);
+    body.extend_from_slice(b"RIFF");
+    body.extend_from_slice(&(36 + data_len).to_le_bytes());
+    body.extend_from_slice(b"WAVE");
+    body.extend_from_slice(b"fmt ");
+    body.extend_from_slice(&16_u32.to_le_bytes());
+    body.extend_from_slice(&1_u16.to_le_bytes());
+    body.extend_from_slice(&channels.to_le_bytes());
+    body.extend_from_slice(&sample_rate.to_le_bytes());
+    body.extend_from_slice(&byte_rate.to_le_bytes());
+    body.extend_from_slice(&block_align.to_le_bytes());
+    body.extend_from_slice(&bits_per_sample.to_le_bytes());
+    body.extend_from_slice(b"data");
+    body.extend_from_slice(&data_len.to_le_bytes());
+    for &[l, r] in samples_lr {
+        let lb = l.to_le_bytes();
+        let rb = r.to_le_bytes();
+        body.extend_from_slice(&lb[..3]);
+        body.extend_from_slice(&rb[..3]);
+    }
+    std::fs::write(path, body).expect("write 24-bit wav");
+}
+
+fn write_pcm16_wav(path: &std::path::Path, sample_rate: u32, samples_lr: &[[i16; 2]]) {
+    let channels = 2_u16;
+    let bits_per_sample = 16_u16;
+    let block_align = channels * (bits_per_sample / 8);
+    let byte_rate = sample_rate * u32::from(block_align);
+    let data_len = (samples_lr.len() * usize::from(block_align)) as u32;
+
+    let mut body = Vec::with_capacity(44 + data_len as usize);
+    body.extend_from_slice(b"RIFF");
+    body.extend_from_slice(&(36 + data_len).to_le_bytes());
+    body.extend_from_slice(b"WAVE");
+    body.extend_from_slice(b"fmt ");
+    body.extend_from_slice(&16_u32.to_le_bytes());
+    body.extend_from_slice(&1_u16.to_le_bytes());
+    body.extend_from_slice(&channels.to_le_bytes());
+    body.extend_from_slice(&sample_rate.to_le_bytes());
+    body.extend_from_slice(&byte_rate.to_le_bytes());
+    body.extend_from_slice(&block_align.to_le_bytes());
+    body.extend_from_slice(&bits_per_sample.to_le_bytes());
+    body.extend_from_slice(b"data");
+    body.extend_from_slice(&data_len.to_le_bytes());
+    for &[l, r] in samples_lr {
+        body.extend_from_slice(&l.to_le_bytes());
+        body.extend_from_slice(&r.to_le_bytes());
+    }
+    std::fs::write(path, body).expect("write 16-bit wav");
+}
+
+#[tokio::test]
+async fn forensics_is_strictly_on_demand_and_never_auto_runs_on_scan_or_import() {
+    use crate::ForensicsJobPhase;
+    use rv_core::BackendEvent;
+
+    let test = open_app();
+    let app = &test.app;
+    let worklist = app.db().default_worklist_id();
+
+    // 1. scan_root must NEVER trigger auto-forensics.
+    let root_dir = test.dir.path().join("library_root");
+    std::fs::create_dir_all(&root_dir).unwrap();
+    let root_wav = root_dir.join("root_track.wav");
+    write_wav(&root_wav, 1_500);
+
+    let scan_report = app
+        .scan_root(&root_dir, Some(worklist), false)
+        .await
+        .unwrap();
+    assert_eq!(scan_report.added, 1);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(
+        app.forensics_jobs_snapshot().is_empty(),
+        "scan_root must never queue background forensics"
+    );
+
+    // 2. Explicit import (worklists.addPaths) must ALSO never auto-queue forensics in v2.
+    let import_dir = test.dir.path().join("explicit_imports");
+    std::fs::create_dir_all(&import_dir).unwrap();
+    let explicit_wav = import_dir.join("explicit_track.wav");
+    write_wav(&explicit_wav, 1_500);
+
+    let add_report = app
+        .dispatch(
+            "worklists.addPaths",
+            json!({"worklistId": worklist, "paths": [explicit_wav]}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(add_report["added"], 1);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(
+        app.forensics_jobs_snapshot().is_empty(),
+        "worklists.addPaths must never auto-queue forensics"
+    );
+
+    let rows_after = app
+        .query_tracks(&rv_core::LibraryQuery {
+            worklist_id: Some(worklist),
+            ..rv_core::LibraryQuery::default()
+        })
+        .unwrap()
+        .rows;
+    let root_id = rows_after
+        .iter()
+        .find(|r| r.path.ends_with("root_track.wav"))
+        .unwrap()
+        .id;
+    let explicit_id = rows_after
+        .iter()
+        .find(|r| r.path.ends_with("explicit_track.wav"))
+        .unwrap()
+        .id;
+    assert!(
+        app.get_track_forensics_batch(&[root_id, explicit_id])
+            .unwrap()
+            .is_empty()
+    );
+
+    // 3. On-demand `enqueue_forensics_audit` runs and emits ForensicsQueueChanged.
+    let mut events = app.subscribe_events();
+    let job_id = app
+        .enqueue_forensics_audit(vec![explicit_id], false)
+        .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let jobs = app.forensics_jobs_snapshot();
+        if let Some(job) = jobs.iter().find(|j| j.job_id == job_id)
+            && matches!(job.phase, ForensicsJobPhase::Completed(_))
+        {
+            assert!(!job.is_auto_import);
+            assert_eq!(job.track_ids, vec![explicit_id]);
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "on-demand forensics job timed out: {:?}",
+            app.forensics_jobs_snapshot()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let mut saw_forensics_event = false;
+    while let Ok(ev) = events.try_recv() {
+        if matches!(ev, BackendEvent::ForensicsQueueChanged(_)) {
+            saw_forensics_event = true;
+        }
+    }
+    assert!(saw_forensics_event);
+
+    let batch = app
+        .get_track_forensics_batch(&[root_id, explicit_id])
+        .unwrap();
+    assert!(!batch.contains_key(&root_id));
+    assert!(batch.contains_key(&explicit_id));
+    assert!(!app.quit_guard().has_active_media_jobs());
+
+    app.dispose().await;
+}
+
+#[tokio::test]
+async fn compare_track_masterings_ranks_verified_dr13_edition_above_padded_24bit_and_clipped_brickwall_transcode()
+ {
+    use rv_core::{
+        DspChainNode, DspPreset, DspProcessorConfig, ForensicsVerdict, ParametricEqConfig,
+        TranscodeMasteringOptions, TranscodePresetId,
+    };
+
+    let test = open_app();
+    let app = &test.app;
+    let worklist = app.db().default_worklist_id();
+    let dir = test.dir.path().join("masterings");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1) Verified DR13 24-bit 48 kHz edition: wideband multi-sine + low-level 24-bit dither + high crest dynamics.
+    let verified_path = dir.join("01_verified_dr13.wav");
+    {
+        let sr = 48_000_usize;
+        let frames = sr * 7; // > 2 x 3s DR blocks
+        let mut samples = Vec::with_capacity(frames);
+        let mut rng = 0x1234_5678_9abc_def0_u64;
+        for i in 0..frames {
+            let t = i as f64 / sr as f64;
+            // Create strong dynamic contrast inside each 3s block: sparse loud peaks (crest ~13-14 dB).
+            let phase_in_sec = i % (sr / 4);
+            let env = if phase_in_sec < sr / 25 { 0.88 } else { 0.09 };
+            let sig = env
+                * (0.45 * (t * 440.0 * std::f64::consts::TAU).sin()
+                    + 0.25 * (t * 3_500.0 * std::f64::consts::TAU).sin()
+                    + 0.15 * (t * 11_000.0 * std::f64::consts::TAU).sin()
+                    + 0.10 * (t * 17_500.0 * std::f64::consts::TAU).sin()
+                    + 0.08 * (t * 21_000.0 * std::f64::consts::TAU).sin());
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let dither = (((rng >> 40) as f64 / 16_777_216.0) - 0.5) * 0.002;
+            let q = ((sig + dither).clamp(-0.99, 0.99) * 8_388_607.0).round() as i32;
+            samples.push([q, q]);
+        }
+        write_pcm24_wav(&verified_path, 48_000, &samples);
+    }
+
+    // 2) Padded 24-bit edition: wideband 16-bit signal zero-padded in bottom 8 LSBs.
+    let padded_path = dir.join("02_padded_24bit.wav");
+    {
+        let sr = 48_000_usize;
+        let frames = sr * 4;
+        let mut samples = Vec::with_capacity(frames);
+        let mut rng = 0xfeed_face_cafe_beef_u64;
+        for i in 0..frames {
+            let t = i as f64 / sr as f64;
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let noise = (((rng >> 40) as f64 / 16_777_216.0) - 0.5) * 0.04;
+            let sig = 0.25 * (t * 440.0 * std::f64::consts::TAU).sin()
+                + 0.15 * (t * 6_000.0 * std::f64::consts::TAU).sin()
+                + 0.10 * (t * 17_000.0 * std::f64::consts::TAU).sin()
+                + 0.08 * (t * 21_500.0 * std::f64::consts::TAU).sin()
+                + noise;
+            let s16 = (sig.clamp(-0.99, 0.99) * 32_767.0).round() as i32;
+            let padded = s16 << 8;
+            samples.push([padded, padded]);
+        }
+        write_pcm24_wav(&padded_path, 48_000, &samples);
+    }
+
+    // 3) Clipped brickwall transcode: 16-bit 44.1 kHz, brickwall-compressed + zero energy >= 16 kHz.
+    let clipped_path = dir.join("03_clipped_brickwall.wav");
+    {
+        let sr = 44_100_usize;
+        let frames = sr * 4;
+        let mut samples = Vec::with_capacity(frames);
+        for i in 0..frames {
+            let t = i as f64 / sr as f64;
+            let sig = if i < 4_000 {
+                // Hard-clipped low-frequency burst (hits +/-32767 without intermodulating HF tones).
+                (1.4 * (t * 440.0 * std::f64::consts::TAU).sin()).clamp(-1.0, 1.0)
+            } else {
+                // Brickwall-limited constant level (low DR) + energy up to 15.7 kHz, sharp cutoff >= 16 kHz.
+                0.70 * (1.8 * (t * 440.0 * std::f64::consts::TAU).sin()).clamp(-1.0, 1.0)
+                    + 0.14 * (t * 15_300.0 * std::f64::consts::TAU).sin()
+                    + 0.14 * (t * 15_700.0 * std::f64::consts::TAU).sin()
+            };
+            let s16 = (sig.clamp(-1.0, 1.0) * 32_767.0).round() as i16;
+            samples.push([s16, s16]);
+        }
+        write_pcm16_wav(&clipped_path, 44_100, &samples);
+    }
+
+    app.dispatch(
+        "worklists.addPaths",
+        json!({
+            "worklistId": worklist,
+            "paths": [clipped_path, padded_path, verified_path]
+        }),
+    )
+    .await
+    .unwrap();
+
+    let rows = app
+        .query_tracks(&rv_core::LibraryQuery {
+            worklist_id: Some(worklist),
+            ..rv_core::LibraryQuery::default()
+        })
+        .unwrap()
+        .rows;
+    let id_for = |suffix: &str| rows.iter().find(|r| r.path.ends_with(suffix)).unwrap().id;
+    let id_verified = id_for("01_verified_dr13.wav");
+    let id_padded = id_for("02_padded_24bit.wav");
+    let id_clipped = id_for("03_clipped_brickwall.wav");
+
+    // Invoke real AI tools backed by AppMediaOps!
+    let media_ops = Arc::new(crate::AppMediaOps {
+        db: app.db().clone(),
+        data_dir: app.data_dir().to_path_buf(),
+        cover_cache: app.cover_cache().clone(),
+        playback_cache: app.playback_cache().clone(),
+        emit: Arc::new(|_| {}),
+        operations: Arc::new(crate::media_ops::MediaOperations::new(
+            app.telemetry().clone(),
+            app.taglib_executor(),
+        )),
+        player: app.audio_player().clone(),
+        app_weak: Arc::new(std::sync::OnceLock::new()),
+    });
+    let tools = rv_ai::create_library_tools(rv_ai::LibraryToolsDeps {
+        db: app.db().clone(),
+        default_worklist_id: Some(worklist),
+        media: media_ops,
+        emit: Arc::new(|_| {}),
+        on_edit: Arc::new(|_| {}),
+    });
+
+    let cmp_tool = tools
+        .iter()
+        .find(|t| t.name().as_str() == rv_ai::tool_name::COMPARE_TRACK_MASTERINGS)
+        .unwrap();
+    let cmp_out = cmp_tool
+        .run(json!({"trackIds": [id_clipped, id_padded, id_verified]}))
+        .await
+        .unwrap();
+    let cmp_json = cmp_out.as_json().unwrap();
+    assert_eq!(cmp_json["recommendedTrackId"], id_verified);
+    let ranked = cmp_json["ranked"].as_array().unwrap();
+    assert_eq!(ranked[0]["trackId"], id_verified);
+    assert_eq!(ranked[1]["trackId"], id_padded);
+    assert_eq!(ranked[2]["trackId"], id_clipped);
+
+    // Also verify cached SQLite verdicts & DR14 + AudioTrackSource.integrated_lufs wiring.
+    let cached = app
+        .get_track_forensics_batch(&[id_verified, id_padded, id_clipped])
+        .unwrap();
+    assert_eq!(
+        cached[&id_verified].verdict,
+        ForensicsVerdict::VerifiedLossless
+    );
+    assert!(
+        cached[&id_verified].official_dr.unwrap_or(0) >= 10,
+        "expected dynamic DR >= 10, got {:?}",
+        cached[&id_verified].official_dr
+    );
+    assert_eq!(cached[&id_padded].verdict, ForensicsVerdict::PaddedBitDepth);
+    assert_eq!(cached[&id_padded].zero_lsb_count, 8);
+    assert_eq!(
+        cached[&id_clipped].verdict,
+        ForensicsVerdict::SuspectLossyTranscode
+    );
+
+    // Check overview & AutoEQ import + DSP bake transcode forwarding!
+    let overview = app.worklist_forensics_overview(Some(worklist)).unwrap();
+    assert_eq!(overview.analyzed_count, 3);
+    assert_eq!(overview.verified_count, 1);
+    assert_eq!(overview.padded_bits_count, 1);
+    assert_eq!(overview.suspect_transcode_count, 1);
+
+    // Test AI apply_dsp_preset through AppService::apply_ai_dsp_preset + baked DSP transcode!
+    let ai_peq = ParametricEqConfig {
+        preamp_db: 0.0,
+        auto_preamp: true,
+        bands: vec![rv_core::PeqBandConfig {
+            enabled: true,
+            kind: rv_core::PeqFilterKind::LowShelf,
+            freq_hz: 105.0,
+            gain_db: 9.0,
+            q: 0.707,
+            channel: rv_core::PeqChannelTarget::StereoLinked,
+        }],
+        ..ParametricEqConfig::default()
+    };
+    let next_ai = DspPreset {
+        id: "ai-vocal".to_owned(),
+        name: "AI Vocal".to_owned(),
+        nodes: vec![DspChainNode {
+            id: "ai-peq".to_owned(),
+            enabled: true,
+            processor: DspProcessorConfig::ParametricEq(ai_peq),
+        }],
+    };
+    let after_ai = app.apply_ai_dsp_preset(next_ai, true).unwrap();
+    assert!(after_ai.enabled);
+    assert_eq!(after_ai.selected_preset_id.as_deref(), Some("ai-vocal"));
+    match &after_ai.nodes[0].processor {
+        DspProcessorConfig::ParametricEq(cfg) => assert!(cfg.preamp_db <= -9.0),
+        other => panic!("expected ParametricEq, got {other:?}"),
+    }
+
+    // Bake active DSP in queued transcode works without error.
+    let bake_dir = dir.join("baked_out");
+    std::fs::create_dir_all(&bake_dir).unwrap();
+    let job_id = app
+        .transcode_enqueue(crate::EnqueueTranscodeInput {
+            preset_id: TranscodePresetId::Wav,
+            dest_dir: Some(bake_dir),
+            track_ids: vec![id_verified],
+            mastering: TranscodeMasteringOptions {
+                bake_active_dsp: true,
+                ..TranscodeMasteringOptions::default()
+            },
+            ..crate::EnqueueTranscodeInput::default()
+        })
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(job) = app
+            .transcode_jobs_snapshot()
+            .into_iter()
+            .find(|j| j.job_id == job_id)
+        {
+            match job.phase {
+                crate::TranscodeJobPhase::Completed(res) => {
+                    assert_eq!(res.completed, 1);
+                    break;
+                }
+                crate::TranscodeJobPhase::Failed(err) => panic!("baked transcode failed: {err}"),
+                _ => {}
+            }
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
     app.dispose().await;
 }

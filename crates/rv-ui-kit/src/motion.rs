@@ -10,13 +10,18 @@ use gpui_kit::base::{
     Easing, Presence, PresenceSample, ReducedMotion, Spring, Transition, TransitionId, spring,
     transition,
 };
-use gpui_kit::{Animation, App, Window};
+use gpui_kit::{Animation, App, Bounds, ElementId, Pixels, Window, point, size};
 use rv_core::{
-    BezierSpec, DELAY_HOVER_REVEAL_MS, DELAY_SPRINGBOARD_MERGE_DWELL_MS,
-    DELAY_SPRINGBOARD_REFLOW_MS, DURATION_BASE_MS, DURATION_FAST_MS, DURATION_INDETERMINATE_MS,
-    DURATION_PULSE_MS, DURATION_REEL_SPIN_MS, DURATION_SHEET_MS, DURATION_SHIMMER_MS,
-    DURATION_SNAP_MS, EASE_OUT, EASE_OVERSHOOT, EASE_SHIMMER, EASE_SNAP, EASE_STANDARD,
-    INTERVAL_SPRINGBOARD_TICK_MS, SPRING_PANEL, SPRING_SNAP, SpringSpec,
+    BezierSpec, DELAY_HOVER_REVEAL_MS, DELAY_LOADING_REVEAL_MS, DELAY_SCROLLBAR_HIDE_MS,
+    DELAY_SPRINGBOARD_MERGE_DWELL_MS, DELAY_SPRINGBOARD_REFLOW_MS, DELAY_STEP_HOLD_MS,
+    DELAY_SUBMENU_GRACE_MS, DELAY_TOOLTIP_SKIP_MS, DELAY_TOOLTIP_WARMUP_MS,
+    DELAY_TYPEAHEAD_RESET_MS, DURATION_BASE_MS, DURATION_CLIPBOARD_FEEDBACK_MS,
+    DURATION_ERROR_SHAKE_MS, DURATION_EXIT_MS, DURATION_FAST_MS, DURATION_INDETERMINATE_MS,
+    DURATION_MICRO_MS, DURATION_MODAL_EXIT_MS, DURATION_PULSE_MS, DURATION_REEL_SPIN_MS,
+    DURATION_SHEET_MS, DURATION_SHIMMER_MS, DURATION_SNAP_MS, DURATION_SPINNER_MS, EASE_CRISP,
+    EASE_EXIT, EASE_OUT, EASE_OVERSHOOT, EASE_SHIMMER, EASE_SNAP, EASE_STANDARD,
+    INTERVAL_SPRINGBOARD_TICK_MS, INTERVAL_STEP_HOLD_MS, SPRING_INDICATOR, SPRING_MICRO_POP,
+    SPRING_PANEL, SPRING_SNAP, SpringSpec,
 };
 
 /// Whether motion should animate at all for the current application preference.
@@ -24,24 +29,84 @@ pub fn should_animate(cx: &App) -> bool {
     !cx.reduce_motion()
 }
 
-/// Press feedback and hover tint changes.
+/// Press feedback and hover tint changes (`60 ms`).
 pub const fn dur_fast() -> Duration {
     Duration::from_millis(DURATION_FAST_MS)
 }
 
-/// Snapping affordances: switches, chips, tiny reveals.
+/// Asymmetric exit for popovers, tooltips, disclosures, and armed confirmations (`100 ms`).
+pub const fn dur_exit() -> Duration {
+    Duration::from_millis(DURATION_EXIT_MS)
+}
+
+/// Snapping affordances: switches, chips, tiny reveals, tooltip switch glide (`120 ms`).
 pub const fn dur_snap() -> Duration {
     Duration::from_millis(DURATION_SNAP_MS)
 }
 
-/// Default enter/exit for popovers, tooltips, and row reveals.
+/// Asymmetric non-blocking modal dialog exit (`140 ms`).
+pub const fn dur_modal_exit() -> Duration {
+    Duration::from_millis(DURATION_MODAL_EXIT_MS)
+}
+
+/// Micro-popover enter and modal backdrop fade (`160 ms`).
+pub const fn dur_micro() -> Duration {
+    Duration::from_millis(DURATION_MICRO_MS)
+}
+
+/// Default enter for modal cards, toasts, and collapsible reveals (`200 ms`).
 pub const fn dur_base() -> Duration {
     Duration::from_millis(DURATION_BASE_MS)
 }
 
-/// Full sheets, dialogs, and disclosure expansion.
+/// Full sheets and drawers (`300 ms`).
 pub const fn dur_sheet() -> Duration {
     Duration::from_millis(DURATION_SHEET_MS)
+}
+
+/// `SafePolygon` fallback timer when pointer stalls inside diagonal submenu corridor (`40 ms`).
+pub const fn dur_submenu_grace() -> Duration {
+    Duration::from_millis(DELAY_SUBMENU_GRACE_MS)
+}
+
+/// Opt-in anti-flicker spinner reveal delay on `MonoButton::loading_delay` (`250 ms`).
+pub const fn dur_loading_delay() -> Duration {
+    Duration::from_millis(DELAY_LOADING_REVEAL_MS)
+}
+
+/// Initial hover dwell before opening a tooltip from idle (`500 ms`).
+pub const fn dur_tooltip_warmup() -> Duration {
+    Duration::from_millis(DELAY_TOOLTIP_WARMUP_MS)
+}
+
+/// Consecutive tooltip switch grace window (`300 ms`).
+pub const fn dur_tooltip_skip() -> Duration {
+    Duration::from_millis(DELAY_TOOLTIP_SKIP_MS)
+}
+
+/// `TypeaheadBuffer` inactivity reset window (`500 ms`).
+pub const fn dur_typeahead_reset() -> Duration {
+    Duration::from_millis(DELAY_TYPEAHEAD_RESET_MS)
+}
+
+/// One-shot damped validation error shake duration (`320 ms`).
+pub const fn dur_error_shake() -> Duration {
+    Duration::from_millis(DURATION_ERROR_SHAKE_MS)
+}
+
+/// `HoldSpinSession` initial press hold before continuous repeat (`400 ms`).
+pub const fn dur_step_hold_delay() -> Duration {
+    Duration::from_millis(DELAY_STEP_HOLD_MS)
+}
+
+/// `HoldSpinSession` continuous repeat interval (`60 ms`).
+pub const fn dur_step_hold_interval() -> Duration {
+    Duration::from_millis(INTERVAL_STEP_HOLD_MS)
+}
+
+/// Overlay scrollbar idle hold before fading out (`800 ms`).
+pub const fn dur_scrollbar_idle() -> Duration {
+    Duration::from_millis(DELAY_SCROLLBAR_HIDE_MS)
 }
 
 /// Hover dwell before a reveal action set appears.
@@ -84,6 +149,30 @@ pub const fn dur_springboard_tick() -> Duration {
     Duration::from_millis(INTERVAL_SPRINGBOARD_TICK_MS)
 }
 
+/// Dynamic ping-pong cycle duration for an overflowing `MarqueeText` label.
+pub fn dur_marquee_cycle(cycle_secs: f32) -> Duration {
+    if cycle_secs.is_finite() && cycle_secs > 0.0 {
+        Duration::from_secs_f32(cycle_secs)
+    } else {
+        Duration::ZERO
+    }
+}
+
+/// Inline green `Check` cooldown after copying to the OS clipboard (`1.2 s`).
+pub const fn dur_clipboard_feedback() -> Duration {
+    Duration::from_millis(DURATION_CLIPBOARD_FEEDBACK_MS)
+}
+
+/// Hover-intent delay before opening a cascading child submenu (`100 ms`).
+pub const fn dur_menu_hover_intent() -> Duration {
+    Duration::from_millis(DELAY_HOVER_REVEAL_MS)
+}
+
+/// Full rotation period of a vector loading spinner (`850 ms`).
+pub const fn dur_spinner() -> Duration {
+    Duration::from_millis(DURATION_SPINNER_MS)
+}
+
 fn easing(spec: BezierSpec) -> Easing {
     Easing::CubicBezier {
         x1: spec.x1,
@@ -91,6 +180,16 @@ fn easing(spec: BezierSpec) -> Easing {
         x2: spec.x2,
         y2: spec.y2,
     }
+}
+
+/// Exponential snap-out curve for popovers, cards, and active states.
+pub fn ease_crisp() -> Easing {
+    easing(EASE_CRISP)
+}
+
+/// Accelerating ease-in curve for exiting overlays.
+pub fn ease_exit() -> Easing {
+    easing(EASE_EXIT)
 }
 
 /// Decelerating ease for elements arriving on screen.
@@ -127,6 +226,21 @@ pub fn transition_fast() -> Transition {
     finish(Transition::new(dur_fast()).easing(ease_out()))
 }
 
+/// Micro-popover enter and modal backdrop transition (`160 ms`, `EASE_CRISP`).
+pub fn transition_micro() -> Transition {
+    finish(Transition::new(dur_micro()).easing(ease_crisp()))
+}
+
+/// Asymmetric exit transition for popovers, tooltips, and disclosures (`100 ms`, `EASE_EXIT`).
+pub fn transition_exit() -> Transition {
+    finish(Transition::new(dur_exit()).easing(ease_exit()))
+}
+
+/// Asymmetric non-blocking exit transition for modal dialogs (`140 ms`, `EASE_EXIT`).
+pub fn transition_modal_exit() -> Transition {
+    finish(Transition::new(dur_modal_exit()).easing(ease_exit()))
+}
+
 /// Snapping transition for switches, chips, and tiny reveals.
 pub fn transition_snap() -> Transition {
     finish(Transition::new(dur_snap()).easing(ease_snap()))
@@ -146,12 +260,26 @@ fn spring_from(spec: SpringSpec) -> Spring {
     let omega0 = (spec.stiffness / spec.mass).sqrt();
     let response = Duration::from_secs_f32(TAU / omega0);
     let damping_ratio = spec.damping / (2.0 * (spec.stiffness * spec.mass).sqrt());
-    Spring::new(response)
-        .try_with_damping(damping_ratio)
-        .expect("rv_core spring constants have finite positive parameters")
+    let base = Spring::new(response);
+    base.try_with_damping(damping_ratio).unwrap_or(base)
 }
 
-/// Stiff, quick spring for switches and toggles.
+/// Critically damped zero-overshoot spring for bounded tracks (`240 ms`, `0..1` scale).
+pub fn spring_indicator() -> Spring {
+    spring_from(SPRING_INDICATOR)
+}
+
+/// Critically damped indicator spring tuned for pixel-space cursors (`epsilon = 0.25 px`).
+pub fn spring_indicator_px() -> Spring {
+    spring_from(SPRING_INDICATOR).with_epsilon(0.25)
+}
+
+/// Restrained single-pop spring (`220 ms`, `+0.20` bounce) strictly for unbounded glyph scales.
+pub fn spring_micro_pop() -> Spring {
+    spring_from(SPRING_MICRO_POP)
+}
+
+/// Stiff, quick spring for legacy snap surfaces.
 pub fn spring_snap() -> Spring {
     spring_from(SPRING_SNAP)
 }
@@ -159,6 +287,30 @@ pub fn spring_snap() -> Spring {
 /// Softer spring for panel and drawer travel.
 pub fn spring_panel() -> Spring {
     spring_from(SPRING_PANEL)
+}
+
+/// Sample a spring over `Bounds<Pixels>` by advancing its four pixel channels in lockstep.
+///
+/// Honors `cx.reduce_motion()` and `policy.with_travel(false)` synchronously with zero pending frames.
+pub fn sample_spring_bounds(
+    id: impl Into<TransitionId>,
+    target: Bounds<Pixels>,
+    policy: Spring,
+    window: &mut Window,
+    cx: &mut App,
+) -> Bounds<Pixels> {
+    let base_id: ElementId = id.into().into();
+    let x = spring((base_id.clone(), "x"), target.origin.x, policy, window, cx);
+    let y = spring((base_id.clone(), "y"), target.origin.y, policy, window, cx);
+    let width = spring(
+        (base_id.clone(), "w"),
+        target.size.width,
+        policy,
+        window,
+        cx,
+    );
+    let height = spring((base_id, "h"), target.size.height, policy, window, cx);
+    Bounds::new(point(x, y), size(width, height))
 }
 
 /// Interpolate a `0.0`/`1.0` target for a boolean state.
@@ -201,9 +353,10 @@ pub fn sample_presence(
 
 /// A one-shot enter animation using a `rv_core` cubic-bezier spec.
 pub fn enter_animation(duration: Duration, spec: BezierSpec) -> Animation {
-    let curve = Easing::cubic_bezier(spec.x1, spec.y1, spec.x2, spec.y2)
-        .expect("rv_core easing control points lie inside the valid range");
-    Animation::new(duration).with_easing(move |t| curve.sample(t))
+    match Easing::cubic_bezier(spec.x1, spec.y1, spec.x2, spec.y2) {
+        Ok(curve) => Animation::new(duration).with_easing(move |t| curve.sample(t)),
+        Err(_) => Animation::new(duration),
+    }
 }
 
 /// Reveal a hover/focus action set: a `100 ms` dwell then `120 ms` snap in, a `60 ms`
@@ -231,7 +384,7 @@ mod tests {
     use std::rc::Rc;
 
     use gpui_kit::base::PresencePhase;
-    use gpui_kit::{Empty, IntoElement, Render, TestAppContext, px, size};
+    use gpui_kit::{AppContext as _, Empty, IntoElement, Render, TestAppContext, px, size};
 
     use super::*;
 
@@ -559,5 +712,158 @@ mod tests {
         assert_eq!(probe.render(cx), 1.0);
         hovered.set(false);
         assert_eq!(probe.render(cx), 0.0);
+    }
+
+    #[gpui_kit::test]
+    fn spring_indicator_px_settles_quickly_without_overshoot_and_honors_reduce_motion(
+        cx: &mut TestAppContext,
+    ) {
+        let target = Rc::new(Cell::new(0.0_f32));
+        let probe = Probe::open(cx, {
+            let target = Rc::clone(&target);
+            move |window, cx| {
+                sample_spring(
+                    ("probe", "indicator-px"),
+                    target.get(),
+                    spring_indicator_px(),
+                    window,
+                    cx,
+                )
+            }
+        });
+        assert_eq!(probe.last(), 0.0);
+
+        // Jump 120 px (typical tab cursor width/offset travel).
+        target.set(120.0);
+        probe.render(cx);
+        let at_80 = probe.advance(cx, 80);
+        assert!(
+            0.0 < at_80 && at_80 < 120.0,
+            "expected forward travel at 80 ms, got {at_80}"
+        );
+        let at_160 = probe.advance(cx, 80);
+        assert!(
+            at_80 < at_160 && at_160 <= 120.0,
+            "critically damped indicator must never overshoot 120.0, got {at_160}"
+        );
+        let settled = probe.advance(cx, 260);
+        assert_eq!(settled, 120.0, "expected 0.25px spring to settle by 420ms");
+        let any_window: gpui_kit::AnyWindowHandle = probe.window.into();
+        cx.update_window(any_window, |_, window, cx| {
+            let _ = window.simulate_next_frame(cx);
+            window.refresh();
+            window.draw(cx).clear(cx);
+            assert_eq!(
+                window.simulate_next_frame(cx),
+                0,
+                "settled spring_indicator_px must request zero pending frames"
+            );
+        })
+        .unwrap();
+
+        // Reduced motion snaps synchronously with zero pending frames.
+        cx.update(|cx| cx.set_reduce_motion(true));
+        target.set(24.0);
+        assert_eq!(probe.render(cx), 24.0);
+        assert_eq!(
+            cx.update_window(any_window, |_, window, cx| window.simulate_next_frame(cx))
+                .unwrap(),
+            0
+        );
+    }
+
+    #[gpui_kit::test]
+    fn sample_spring_bounds_interpolates_snaps_on_no_travel_and_honors_reduce_motion(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::px;
+
+        struct BoundsView {
+            target: Rc<Cell<Bounds<Pixels>>>,
+            travel: Rc<Cell<bool>>,
+            sampled: Rc<Cell<Option<Bounds<Pixels>>>>,
+        }
+
+        impl Render for BoundsView {
+            fn render(
+                &mut self,
+                window: &mut Window,
+                cx: &mut gpui_kit::Context<Self>,
+            ) -> impl IntoElement {
+                let b = sample_spring_bounds(
+                    ("probe", "bounds"),
+                    self.target.get(),
+                    spring_indicator_px().with_travel(self.travel.get()),
+                    window,
+                    cx,
+                );
+                self.sampled.set(Some(b));
+                Empty
+            }
+        }
+
+        let target = Rc::new(Cell::new(Bounds::new(
+            point(px(10.), px(4.)),
+            size(px(60.), px(28.)),
+        )));
+        let travel = Rc::new(Cell::new(true));
+        let sampled = Rc::new(Cell::new(None));
+        let window = cx.open_window(size(px(300.), px(100.)), {
+            let target = Rc::clone(&target);
+            let travel = Rc::clone(&travel);
+            let sampled = Rc::clone(&sampled);
+            move |_, _| BoundsView {
+                target,
+                travel,
+                sampled,
+            }
+        });
+        let any_window: gpui_kit::AnyWindowHandle = window.into();
+        cx.run_until_parked();
+        assert_eq!(sampled.get(), Some(target.get()));
+
+        // Move horizontally and resize width smoothly.
+        let next_rect = Bounds::new(point(px(80.), px(4.)), size(px(90.), px(28.)));
+        target.set(next_rect);
+        cx.update_window(any_window, |_, w, _| w.refresh()).unwrap();
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(80));
+        cx.update_window(any_window, |_, w, _| w.refresh()).unwrap();
+        cx.run_until_parked();
+        let mid = sampled.get().unwrap();
+        assert!(mid.origin.x > px(10.) && mid.origin.x < px(80.), "{mid:?}");
+        assert!(
+            mid.size.width > px(60.) && mid.size.width < px(90.),
+            "{mid:?}"
+        );
+        assert_eq!(mid.origin.y, px(4.));
+        assert_eq!(mid.size.height, px(28.));
+
+        // Snapping via `with_travel(false)` adopts target immediately with 0 pending frames.
+        let snapped_rect = Bounds::new(point(px(160.), px(4.)), size(px(48.), px(28.)));
+        target.set(snapped_rect);
+        travel.set(false);
+        cx.update_window(any_window, |_, w, cx| {
+            let _ = w.simulate_next_frame(cx);
+            w.refresh();
+            w.draw(cx).clear(cx);
+            assert_eq!(sampled.get(), Some(snapped_rect));
+            assert_eq!(w.simulate_next_frame(cx), 0);
+        })
+        .unwrap();
+
+        // Reduced motion also settles synchronously.
+        travel.set(true);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let rm_rect = Bounds::new(point(px(20.), px(4.)), size(px(72.), px(28.)));
+        target.set(rm_rect);
+        cx.update_window(any_window, |_, w, cx| {
+            let _ = w.simulate_next_frame(cx);
+            w.refresh();
+            w.draw(cx).clear(cx);
+            assert_eq!(sampled.get(), Some(rm_rect));
+            assert_eq!(w.simulate_next_frame(cx), 0);
+        })
+        .unwrap();
     }
 }

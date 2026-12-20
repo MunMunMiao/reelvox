@@ -53,7 +53,8 @@ fn classic_bounds(plugin: &str, (col_span, row_span): (u16, u16)) -> ItemSizeBou
     let (min_w, min_h) = spec_min_size(plugin, (col_span, row_span));
     let preferred_max_h = match plugin {
         "player" if col_span >= row_span.saturating_mul(2) => match row_span {
-            0..=4 => Some(96),
+            0..=3 => Some(68),
+            4 => Some(96),
             5 => Some(128),
             6 => Some(160),
             7 => Some(196),
@@ -955,10 +956,10 @@ fn comfort_cap_caps_full_width_player_band_and_donates_surplus_to_elastic_band()
     let (_, player_y, _, player_h) = capped.rect_pixel_bounds(classic.items[2].rect());
 
     assert!(
-        (player_h - 96.0).abs() < 0.5,
-        "capped player height {player_h} must land on its 96px comfort ceiling"
+        (player_h - 68.0).abs() < 0.5,
+        "capped default 3-row player height {player_h} must land on its 68px comfort ceiling"
     );
-    assert!(player_h <= 96.5);
+    assert!(player_h <= 68.5);
     // The library and the lyrics/chat group share the elastic band and grow together.
     assert!((right_y - library_y).abs() < 0.05);
     assert!((right_h - library_h).abs() < 0.05);
@@ -991,7 +992,13 @@ fn comfort_cap_monotonic_across_rows_4_to_8_and_lifts_when_shared_with_uncapped_
         height: 1040,
     };
     let mut heights = Vec::new();
-    for (rows, expected) in [(4u16, 96.0f32), (5, 128.0), (6, 160.0), (7, 196.0)] {
+    for (rows, expected) in [
+        (3u16, 68.0f32),
+        (4, 96.0),
+        (5, 128.0),
+        (6, 160.0),
+        (7, 196.0),
+    ] {
         let workspace = classic_with_player_rows(rows);
         let layout = solve_stage_tracks_bounded(
             &workspace.items,

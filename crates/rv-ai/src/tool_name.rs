@@ -17,9 +17,13 @@ pub const UNDO_EDIT: &str = "undo_edit";
 pub const IMPORT_PATHS: &str = "import_paths";
 pub const REMOVE_FROM_WORKLIST: &str = "remove_from_worklist";
 pub const TRANSCODE_TRACKS: &str = "transcode_tracks";
+pub const ANALYZE_AUDIO_FORENSICS: &str = "analyze_audio_forensics";
+pub const COMPARE_TRACK_MASTERINGS: &str = "compare_track_masterings";
+pub const GET_DSP_CHAIN: &str = "get_dsp_chain";
+pub const APPLY_DSP_PRESET: &str = "apply_dsp_preset";
 
 /// Every built-in library tool, in registration order.
-pub const ALL: [&str; 14] = [
+pub const ALL: [&str; 18] = [
     LIST_WORKLISTS,
     LIBRARY_OVERVIEW,
     SEARCH_TRACKS,
@@ -34,15 +38,20 @@ pub const ALL: [&str; 14] = [
     IMPORT_PATHS,
     REMOVE_FROM_WORKLIST,
     TRANSCODE_TRACKS,
+    ANALYZE_AUDIO_FORENSICS,
+    COMPARE_TRACK_MASTERINGS,
+    GET_DSP_CHAIN,
+    APPLY_DSP_PRESET,
 ];
 
-/// Tools that change the library. The UI renders their results as write receipts.
-pub const WRITES: [&str; 5] = [
+/// Tools that change the library or DSP state. The UI renders their results as write receipts.
+pub const WRITES: [&str; 6] = [
     UPDATE_TAGS,
     SET_COVER,
     TRANSCODE_TRACKS,
     IMPORT_PATHS,
     REMOVE_FROM_WORKLIST,
+    APPLY_DSP_PRESET,
 ];
 
 /// Writes whose result carries an edit batch id that can be diffed and undone.

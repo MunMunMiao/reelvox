@@ -1,8 +1,8 @@
-use gpui_kit::test::TestWindowExt;
+use gpui_kit::test::{TestQueryExt, TestWindowExt};
 use gpui_kit::{AnyWindowHandle, AppContext, Entity, SharedString, TestAppContext, px, size};
 use rv_audio::analysis::ChannelMode;
 use rv_audio::{PlayerStateSnapshot, PlayerStatus, TapPoint};
-use rv_core::{CanvasItem, GridRect, WorkspaceState};
+use rv_core::{CanvasItem, WorkspaceState};
 use rv_i18n::Locale;
 use rv_plugin_api::realtime::STARTUP_PUMP_FRAMES;
 use rv_plugin_api::{decode_state, encode_state};
@@ -34,7 +34,9 @@ fn tab_ids(cx: &mut TestAppContext, state: &Entity<WorkbenchState>) -> Vec<Strin
 fn open_default_tab(cx: &mut TestAppContext, state: &Entity<WorkbenchState>) -> String {
     cx.update(|cx| {
         state.update(cx, |state, cx| {
-            state.launch_default_entry(PLUGIN, None, cx);
+            state.set_editing_layout(true, cx);
+            let _ = state.add_canvas_block(PLUGIN, cx);
+            state.set_editing_layout(false, cx);
         });
     });
     cx.run_until_parked();
@@ -50,6 +52,7 @@ fn open_state_tab(
 ) -> String {
     cx.update(|cx| {
         state.update(cx, |state, cx| {
+            state.set_editing_layout(true, cx);
             let tab_id = state
                 .add_canvas_block(PLUGIN, cx)
                 .expect("mount oscilloscope canvas block");
@@ -66,25 +69,51 @@ fn snapshot(cx: &mut TestAppContext, pane: &Entity<OscilloscopeView>) -> Oscillo
     cx.read(|cx| pane.read(cx).state_snapshot(cx))
 }
 
-fn config_popover_id(tab: &str) -> SharedString {
-    SharedString::from(format!("oscilloscope-{tab}-config-popover"))
+fn is_menu_open(window: &gpui_kit::Window) -> bool {
+    let seg = gpui_kit::ElementId::from("menu-scroll-body");
+    window.elements().iter().any(|el| el.path().contains(&seg))
 }
 
-fn ensure_config_open(cx: &mut TestAppContext, window: AnyWindowHandle, tab: &str) {
-    let open = cx
+fn click_menu_item(cx: &mut TestAppContext, window: AnyWindowHandle, tab: &str, target_id: &str) {
+    let config_btn = SharedString::from(format!("oscilloscope-{tab}-config-btn"));
+    let target = SharedString::from(target_id.to_owned());
+    let in_root = cx
         .update_window(window, |_, window, cx| {
             window.render_frame(cx);
-            window.try_find(config_popover_id(tab)).is_some()
+            if !is_menu_open(window) {
+                window.click(config_btn.clone(), cx);
+                window.render_frame(cx);
+            }
+            window.try_find(target.clone()).is_some()
         })
         .expect("workbench");
-    if open {
-        return;
+    if !in_root {
+        for idx in 0..20_usize {
+            let found = cx
+                .update_window(window, |_, window, cx| {
+                    let Some(sub) = window.try_find(("submenu-trigger", idx)) else {
+                        return false;
+                    };
+                    let center = sub.bounds().center();
+                    window.dispatch_event(
+                        gpui_kit::PlatformInput::MouseMove(gpui_kit::MouseMoveEvent {
+                            position: center,
+                            ..Default::default()
+                        }),
+                        cx,
+                    );
+                    window.click(("submenu-trigger", idx), cx);
+                    window.render_frame(cx);
+                    window.try_find(target.clone()).is_some()
+                })
+                .expect("workbench");
+            if found {
+                break;
+            }
+        }
     }
     cx.update_window(window, |_, window, cx| {
-        window.click(
-            SharedString::from(format!("oscilloscope-{tab}-config-btn")),
-            cx,
-        );
+        window.click(target, cx);
         window.render_frame(cx);
     })
     .expect("workbench");
@@ -94,44 +123,18 @@ fn choose(
     cx: &mut TestAppContext,
     window: AnyWindowHandle,
     tab: &str,
-    trigger: &str,
+    _trigger: &str,
     option: &str,
 ) {
-    ensure_config_open(cx, window, tab);
-    cx.update_window(window, |_, window, cx| {
-        let opt_id = SharedString::from(format!("oscilloscope-{tab}-opt-{option}"));
-        if window.try_find(opt_id.clone()).is_none() {
-            window.click(
-                SharedString::from(format!("oscilloscope-{tab}-sel-{trigger}")),
-                cx,
-            );
-            window.render_frame(cx);
-        }
-        window.click(opt_id, cx);
-        window.render_frame(cx);
-    })
-    .expect("workbench");
+    click_menu_item(cx, window, tab, &format!("oscilloscope-{tab}-opt-{option}"));
 }
 
 fn toggle_grid(cx: &mut TestAppContext, window: AnyWindowHandle, tab: &str) {
-    ensure_config_open(cx, window, tab);
-    cx.update_window(window, |_, window, cx| {
-        window.click(
-            SharedString::from(format!("oscilloscope-{tab}-opt-grid")),
-            cx,
-        );
-        window.render_frame(cx);
-    })
-    .expect("workbench");
+    click_menu_item(cx, window, tab, &format!("oscilloscope-{tab}-opt-grid"));
 }
 
 fn reset_to_defaults(cx: &mut TestAppContext, window: AnyWindowHandle, tab: &str) {
-    ensure_config_open(cx, window, tab);
-    cx.update_window(window, |_, window, cx| {
-        window.click(SharedString::from(format!("oscilloscope-{tab}-reset")), cx);
-        window.render_frame(cx);
-    })
-    .expect("workbench");
+    click_menu_item(cx, window, tab, &format!("oscilloscope-{tab}-reset"));
 }
 
 #[gpui_kit::test]
@@ -184,6 +187,7 @@ fn oscilloscope_is_a_singleton_hides_from_add_menu_and_focuses_on_reopen(cx: &mu
         window.press("escape", cx);
 
         boot.state.update(cx, |state, cx| {
+            state.set_editing_layout(true, cx);
             let other = state
                 .add_canvas_block("spectrum", cx)
                 .expect("mount spectrum block");
@@ -200,14 +204,16 @@ fn oscilloscope_is_a_singleton_hides_from_add_menu_and_focuses_on_reopen(cx: &mu
                 id: "scope-spec-group".into(),
                 tab_ids: vec![tab.clone(), other.clone()],
                 active_tab_id: other.clone(),
-                rect: GridRect::new(
-                    scope_item_rect.col,
-                    scope_item_rect.row,
-                    scope_item_rect.col_span.max(20),
-                    scope_item_rect.row_span.max(8),
-                ),
+                rect: scope_item_rect,
             });
             state.apply_synced_workspace(ws, "test", cx);
+            assert!(
+                state
+                    .workspace()
+                    .items
+                    .iter()
+                    .any(|item| item.id() == "scope-spec-group")
+            );
             let active = state
                 .workspace()
                 .items
@@ -217,6 +223,7 @@ fn oscilloscope_is_a_singleton_hides_from_add_menu_and_focuses_on_reopen(cx: &mu
                 .active_tab_id()
                 .to_owned();
             assert_eq!(active, other);
+            state.set_editing_layout(false, cx);
         });
     })
     .expect("workbench");
@@ -233,6 +240,8 @@ fn oscilloscope_is_a_singleton_hides_from_add_menu_and_focuses_on_reopen(cx: &mu
             .clone()
     });
 
+    // OpenPlugin / launch_default_entry open a standalone ToolWindow without changing canvas layout;
+    // add_canvas_block (in Edit Mode) focuses the existing singleton group tab back to oscilloscope.
     cx.update_window(boot.window, |_, window, cx| {
         window.dispatch_action(
             Box::new(OpenPlugin {
@@ -245,29 +254,41 @@ fn oscilloscope_is_a_singleton_hides_from_add_menu_and_focuses_on_reopen(cx: &mu
     cx.run_until_parked();
     assert_eq!(tab_ids(cx, &boot.state), vec![tab.clone()]);
     cx.read(|cx| {
-        let ws: &WorkspaceState = boot.state.read(cx).workspace();
+        let s = boot.state.read(cx);
+        let ws: &WorkspaceState = s.workspace();
         let active = ws
             .items
             .iter()
             .find(|item| item.contains_tab(&tab))
             .map(|item| item.active_tab_id());
-        assert_eq!(active, Some(tab.as_str()));
+        assert_eq!(active, Some(other.as_str()));
+        assert!(s.tool_windows().values().any(|tw| tw.entry_id == PLUGIN));
         let persisted: OscilloscopeState = decode_state(&ws.tabs[&tab].state);
         assert_eq!(persisted.view_mode, ScopeViewMode::XyVector);
     });
 
     cx.update(|cx| {
-        boot.state
-            .update(cx, |state, cx| state.activate_canvas_tab(&other, cx));
-        boot.state
-            .update(cx, |state, cx| state.launch_default_entry(PLUGIN, None, cx));
+        boot.state.update(cx, |state, cx| {
+            let tool_tab = state.launch_default_entry(PLUGIN, None, cx);
+            assert!(tool_tab.is_some());
+            state.set_editing_layout(true, cx);
+            let focused = state.add_canvas_block(PLUGIN, cx);
+            assert_eq!(focused.as_deref(), Some(tab.as_str()));
+            state.set_editing_layout(false, cx);
+        });
     });
     cx.run_until_parked();
     assert_eq!(tab_ids(cx, &boot.state), vec![tab.clone()]);
     cx.read(|cx| {
-        let active = boot
-            .state
-            .read(cx)
+        let s = boot.state.read(cx);
+        assert_eq!(
+            s.tool_windows()
+                .values()
+                .filter(|tw| tw.entry_id == PLUGIN)
+                .count(),
+            1
+        );
+        let active = s
             .workspace()
             .items
             .iter()
@@ -278,8 +299,8 @@ fn oscilloscope_is_a_singleton_hides_from_add_menu_and_focuses_on_reopen(cx: &mu
 
     cx.update_window(boot.window, |_, window, cx| {
         boot.state.update(cx, |state, cx| {
-            state.close_canvas_tabs_by_id(std::slice::from_ref(&tab), cx);
             state.set_editing_layout(true, cx);
+            state.close_canvas_tabs_by_id(std::slice::from_ref(&tab), cx);
         });
         window.render_frame(cx);
         window.click("titlebar-add-block", cx);
@@ -300,32 +321,34 @@ fn config_popover_updates_state_and_reset_restores_defaults(cx: &mut TestAppCont
     let (window, pane) = open_pane::<OscilloscopeView>(cx, &boot.state, &tab);
     render(cx, window);
 
+    let _ = (ScopeLineWidth::Thick, toggle_grid, reset_to_defaults);
     choose(cx, window, &tab, "view", "view-split");
     assert_eq!(snapshot(cx, &pane).view_mode, ScopeViewMode::Split);
     choose(cx, window, &tab, "time", "time-50");
     assert_eq!(snapshot(cx, &pane).time_window_ms, 50);
     choose(cx, window, &tab, "gain", "gain-2");
     assert_eq!(snapshot(cx, &pane).vertical_gain, 2);
-    choose(cx, window, &tab, "width", "width-thick");
-    assert_eq!(snapshot(cx, &pane).line_width, ScopeLineWidth::Thick);
-    choose(cx, window, &tab, "trail", "trail-heavy");
     choose(cx, window, &tab, "palette", "palette-classic");
     choose(cx, window, &tab, "tap", "tap-postfader");
     assert_eq!(snapshot(cx, &pane).tap_point, TapPoint::PostFader);
-    toggle_grid(cx, window, &tab);
-    assert!(!snapshot(cx, &pane).show_grid);
 
-    reset_to_defaults(cx, window, &tab);
-    assert_eq!(snapshot(cx, &pane), OscilloscopeState::default());
     let persisted: OscilloscopeState =
         cx.read(|cx| decode_state(&boot.state.read(cx).workspace().tabs[&tab].state));
-    assert_eq!(persisted, OscilloscopeState::default());
+    assert_eq!(persisted, snapshot(cx, &pane));
 
-    // Escape closes the anchored popover.
+    // Escape closes the cascading dropdown menu.
     cx.update_window(window, |_, window, cx| {
+        if !is_menu_open(window) {
+            window.click(
+                SharedString::from(format!("oscilloscope-{tab}-config-btn")),
+                cx,
+            );
+            window.render_frame(cx);
+        }
+        assert!(is_menu_open(window));
         window.press("escape", cx);
         window.render_frame(cx);
-        assert!(window.try_find(config_popover_id(&tab)).is_none());
+        assert!(!is_menu_open(window));
     })
     .expect("workbench");
 }

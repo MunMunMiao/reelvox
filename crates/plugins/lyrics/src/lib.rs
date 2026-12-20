@@ -31,8 +31,30 @@ mod viewer;
 pub const LYRICS_LIVE_ENTRY: &str = "lyrics.live";
 /// Entry ID for the single-track lyrics viewer and editor panel.
 pub const LYRICS_TRACK_ENTRY: &str = "lyrics.track";
+/// Alias for the single-track write-first + tap-sync lyrics editor entry.
+pub const LYRICS_EDIT_ENTRY: &str = LYRICS_TRACK_ENTRY;
 
 const LIVE_RUN_ID: &str = "live";
+
+static PENDING_IMPORT_TRACK: std::sync::Mutex<Option<i64>> = std::sync::Mutex::new(None);
+
+pub(crate) fn request_pending_import(track_id: i64) {
+    *PENDING_IMPORT_TRACK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner()) = Some(track_id);
+}
+
+pub(crate) fn take_pending_import(track_id: i64) -> bool {
+    let mut guard = PENDING_IMPORT_TRACK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    if *guard == Some(track_id) {
+        *guard = None;
+        true
+    } else {
+        false
+    }
+}
 
 pub use live_view::LiveLyricsView;
 pub use view::{LyricsView, TrackLyricsView};
@@ -44,11 +66,12 @@ pub mod test_support {
 
     pub use crate::settings_page::{LYRICS_SETTINGS_PAGE_ID, LyricsSettingsPage};
     pub use crate::state::{
-        LYRICS_PLUGIN, LiveLyricsTabState, LyricsAlign, LyricsConfig, LyricsFontSize, LyricsMode,
-        SyncedEditorSubTab, TrackLyricsTabState,
+        EditorStep, LYRICS_PLUGIN, LiveLyricsTabState, LyricsAlign, LyricsConfig, LyricsFontSize,
+        LyricsMode, SyncedEditorSubTab, TrackLyricsTabState,
     };
     pub use crate::{
-        LYRICS_LIVE_ENTRY, LYRICS_TRACK_ENTRY, LiveLyricsView, LyricsView, TrackLyricsView,
+        LYRICS_EDIT_ENTRY, LYRICS_LIVE_ENTRY, LYRICS_TRACK_ENTRY, LiveLyricsView, LyricsView,
+        TrackLyricsView,
     };
 
     pub(crate) static IMPORT_FILE: Mutex<Option<PathBuf>> = Mutex::new(None);
@@ -106,8 +129,8 @@ pub fn module() -> Rc<dyn PluginModule> {
         entries: vec![LiveLyricsEntry::entry(), TrackLyricsEntry::entry()],
         settings_pages: vec![SettingsPageContribution {
             id: settings_page::LYRICS_SETTINGS_PAGE_ID,
-            label_key: "lyrics.settings.pageTitle",
-            icon: IconName::Captions,
+            label_key: "settings.nav.lyricsGeneral",
+            icon: IconName::MicVocal,
         }],
     })
 }
@@ -357,12 +380,12 @@ mod tests {
 
     use gpui_kit::{Entity, Pixels, RenderImage, Size, TestAppContext};
     use rv_app::AppService;
+    use rv_components::ToastTone;
     use rv_core::{Locale, WorklistSummary};
     use rv_plugin_api::{
         CoverLoad, HostEventBus, HostServices, KeepAliveId, KeepAliveKind, MenuContext,
         PlayerSnapshot, ResolvedTrackMenuItem, TabVisibility,
     };
-    use rv_ui_kit::components::ToastTone;
     use rv_ui_kit::theme::MonoTheme;
     use serde_json::Value;
     use tokio::runtime::Handle;
@@ -489,8 +512,9 @@ mod tests {
         );
         assert_eq!(
             lyrics_module.settings_pages()[0].label_key,
-            "lyrics.settings.pageTitle"
+            "settings.nav.lyricsGeneral"
         );
+        assert_eq!(lyrics_module.settings_pages()[0].icon, IconName::MicVocal);
 
         assert_eq!(lyrics_module.entries().len(), 2);
         let live = &lyrics_module.entries()[0];

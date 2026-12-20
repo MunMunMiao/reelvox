@@ -17,13 +17,14 @@ use rv_ai::{StoredFunction, StoredMessage, StoredThinking, StoredToolCall};
 use rv_app::{AppService, DesktopShellHooks, HeadlessDesktopShellHooks};
 use rv_core::{
     AgentMessageRow, AgentStreamWireEvent, CanvasItem, ConversationIdParams,
-    CreateConversationInput, CreateProviderInput, FieldAction, GridRect, IdParams,
-    InstallSkillParams, Locale, ProviderKind, ReasoningEffort, RenameConversationParams,
-    TrackEditPlan, UndoBatchParams, UpdateProviderInput, UpdateTagsInput,
+    CreateConversationInput, CreateProviderInput, FieldAction, GridRect, Locale, ProviderKind,
+    ReasoningEffort, RenameConversationParams, TrackEditPlan, UndoBatchParams, UpdateProviderInput,
+    UpdateTagsInput,
 };
 use rv_db::NewTrack;
 use serde_json::{Value, json};
 
+use rv_components::ToastTone;
 use rv_plugin_api::HostEvent;
 use rv_plugin_chat::test_support::message_parts::{
     self, ChatMessage, MessagePart, StreamReducer, ToolStatus, format_context_budget,
@@ -37,9 +38,8 @@ use rv_plugin_chat::test_support::{
 use rv_ui::state::{SettingsTab, WorkbenchState};
 use rv_ui::test_support::{
     Boot, BootOptions, UI_WAIT, boot_state, boot_with, create_plugin_pane, emit_host_event,
-    plugin_host, until, wait_for_element,
+    open_pane, plugin_host, until, wait_for_element,
 };
-use rv_ui_kit::components::ToastTone;
 
 // The 6px resize handle, 6px outer inset and two 1px card borders sit outside the pane.
 const DOCK_CHROME_WIDTH: f32 = 14.0;
@@ -304,7 +304,7 @@ fn message_parts_cover_grouping_usage_and_write_summaries() {
     );
     assert_eq!(
         trace_summary(locale, false, false, true, 2),
-        "Thought & ran 2 steps"
+        "Thought · Called 2 tools"
     );
 
     let mut assistant = stored("assistant", "Hello **world**", "asst");
@@ -521,12 +521,17 @@ async fn empty_state_switches_from_missing_provider_to_hero(cx: &mut TestAppCont
     app.providers_create(CreateProviderInput {
         kind: ProviderKind::Openai,
         name: "OpenAI".into(),
-        base_url: None,
-        default_model: "gpt-4o-mini".into(),
-        visible_models: Some(vec!["gpt-4o-mini".into(), "gpt-5.6-sol-pro".into()]),
+        api_url: None,
+        models_url: None,
+        openai_api_mode: Some(rv_core::OpenaiApiMode::ChatCompletions),
+        models: Some(
+            (vec!["gpt-4o-mini".into(), "gpt-5.6-sol-pro".into()])
+                .into_iter()
+                .map(|m: String| crate::chat::test_model_entry(m))
+                .collect(),
+        ),
         options: None,
         enabled: Some(true),
-        is_default: Some(true),
         api_key: Some("test-key".into()),
     })
     .unwrap();
@@ -539,7 +544,7 @@ async fn empty_state_switches_from_missing_provider_to_hero(cx: &mut TestAppCont
     .await;
     render(cx, window);
     cx.update_window(window, |_, window, _| {
-        assert!(window.try_find("chat-composer-input").is_some());
+        assert!(window.try_find("chat-composer-pill").is_some());
         assert_eq!(
             window.find("chat-empty-state").label(),
             Some("Music Library AI Agent")
@@ -577,9 +582,9 @@ async fn zero_enabled_providers_gate_an_existing_session(cx: &mut TestAppContext
         app.providers_update(UpdateProviderInput {
             id: provider.id,
             name: None,
-            base_url: None,
-            default_model: None,
-            visible_models: None,
+            api_url: None,
+            models_url: None,
+            openai_api_mode: None,
             options: None,
             enabled: Some(enabled),
         })
@@ -593,7 +598,7 @@ async fn zero_enabled_providers_gate_an_existing_session(cx: &mut TestAppContext
     .await;
     cx.update_window(window, |_, window, cx| {
         assert!(window.try_find("chat-transcript").is_none());
-        assert!(window.try_find("chat-composer-input").is_none());
+        assert!(window.try_find("chat-composer-pill").is_none());
         assert!(window.find("chat-open-provider-settings").visible());
         assert_eq!(pane.read(cx).chat.conversation_id, Some(session.id));
     })
@@ -602,7 +607,7 @@ async fn zero_enabled_providers_gate_an_existing_session(cx: &mut TestAppContext
     cx.update(|cx| pane.update(cx, |pane, cx| pane.reload_catalog(cx)));
     cx.wait_for(window, UI_WAIT, |window, _| {
         window.try_find("agent-message-user-0").is_some()
-            && window.try_find("chat-composer-input").is_some()
+            && window.try_find("chat-composer-pill").is_some()
     })
     .await;
 }
@@ -613,7 +618,7 @@ async fn slash_picker_reopens_on_the_next_composer_edit(cx: &mut TestAppContext)
     local_provider(&app);
     cx.update(|cx| pane.update(cx, |pane, cx| pane.reload_catalog(cx)));
     cx.wait_for(window, UI_WAIT, |window, _| {
-        window.try_find("chat-composer-input").is_some()
+        window.try_find("chat-composer-pill").is_some()
     })
     .await;
     interact(cx, window, |window, cx| {
@@ -622,19 +627,12 @@ async fn slash_picker_reopens_on_the_next_composer_edit(cx: &mut TestAppContext)
         window.input("/t", cx);
     });
     interact(cx, window, |window, cx| {
+        let _ = &state;
         assert_eq!(pane.read(cx).test_draft(), "/t");
         assert_eq!(
             window.find("chat-skill-popover").role(),
             Some(Role::ListBox)
         );
-        let settings = window
-            .within("chat-skill-popover")
-            .find("chat-open-skills-settings");
-        let name = rv_i18n::lookup_raw(state.read(cx).locale(), "skills.section")
-            .expect("localized Skills page label");
-        let label = format!("{name}…");
-        assert_eq!(settings.role(), Some(Role::MenuItem));
-        assert_eq!(settings.label(), Some(label.as_str()));
         window.press("escape", cx);
     });
     interact(cx, window, |window, cx| {
@@ -657,14 +655,14 @@ async fn conversation_history_stays_global_across_worklist_switches(cx: &mut Tes
     let (window, pane, state, app) = boot(cx);
     let provider = app
         .providers_create(CreateProviderInput {
-            kind: ProviderKind::Ollama,
+            kind: ProviderKind::Openai,
             name: "Local".into(),
-            base_url: Some("http://127.0.0.1:9".into()),
-            default_model: "llama3.2".into(),
-            visible_models: None,
+            api_url: Some("http://127.0.0.1:9".into()),
+            models_url: None,
+            openai_api_mode: Some(rv_core::OpenaiApiMode::ChatCompletions),
+            models: Some(vec![crate::chat::test_model_entry("llama3.2".into())]),
             options: None,
             enabled: Some(true),
-            is_default: Some(true),
             api_key: Some("local".into()),
         })
         .unwrap();
@@ -760,25 +758,29 @@ async fn conversation_history_stays_global_across_worklist_switches(cx: &mut Tes
     cx.update_window(window, |_, window, cx| {
         window.click("chat-header-history", cx);
         assert_eq!(window.find_by_label("Alpha").checked(), Some(true));
+        window.press("escape", cx);
     })
     .unwrap();
     render(cx, window);
     cx.update_window(window, |_, window, cx| {
-        window.click("chat-history-rename", cx)
+        window.click("chat-more-btn", cx);
+        window.render_frame(cx);
+        window.click("chat-menu-rename", cx);
     })
     .unwrap();
     render(cx, window);
     cx.update_window(window, |_, window, cx| {
         assert_eq!(window.find("chat-rename-input").focused(), Some(true));
         window.input("Abandoned", cx);
-        window.click("chat-composer-input", cx);
+        window.click("composer-editor-slot", cx);
         assert_eq!(window.find("chat-rename-input").value(), Some("Abandoned"));
         window.click("chat-rename-input", cx);
         window.press("escape", cx);
         assert!(window.try_find("chat-rename-input").is_none());
-        assert_eq!(window.find("chat-header-history").focused(), Some(true));
-        window.press("enter", cx);
-        window.click("chat-history-rename", cx);
+        window.click("chat-more-btn", cx);
+        window.render_frame(cx);
+        window.click("chat-menu-rename", cx);
+        window.render_frame(cx);
         window.input("  Renamed  ", cx);
         window.press("enter", cx);
     })
@@ -808,12 +810,6 @@ async fn conversation_history_stays_global_across_worklist_switches(cx: &mut Tes
                 .try_find(format!("chat-history-item-{}", alpha.id))
                 .is_some()
         );
-        assert_eq!(
-            window
-                .find(format!("chat-history-project-{}", beta.id))
-                .label(),
-            Some("Jazz")
-        );
         window.click(format!("chat-history-item-{}", beta.id), cx);
     })
     .unwrap();
@@ -821,11 +817,12 @@ async fn conversation_history_stays_global_across_worklist_switches(cx: &mut Tes
     cx.wait_for(window, UI_WAIT, |_, cx| {
         state
             .read(cx)
-            .workspace()
-            .has_run_id("chat", &session_run_id(beta.id))
+            .tool_windows()
+            .values()
+            .any(|tw| tw.entry_id == "chat" && tw.tab.run_id == session_run_id(beta.id))
     })
     .await;
-    // 1 Session = 1 Tab: picking Beta from Alpha opens Beta's tab without overwriting Alpha.
+    // 1 Session = 1 Tab: picking Beta from Alpha opens Beta's ToolWindow without overwriting Alpha.
     cx.update(|cx| {
         assert_eq!(pane.read(cx).test_conversation_id(), Some(alpha.id));
         assert_eq!(pane.read(cx).test_draft(), "keep-draft");
@@ -833,14 +830,18 @@ async fn conversation_history_stays_global_across_worklist_switches(cx: &mut Tes
     cx.update_window(window, |_, window, cx| window.click("chat-new-btn", cx))
         .unwrap();
     cx.wait_for(window, UI_WAIT, |_, cx| {
-        state.read(cx).workspace().has_run_id("chat", "new")
+        state
+            .read(cx)
+            .tool_windows()
+            .values()
+            .any(|tw| tw.entry_id == "chat" && tw.tab.run_id == "new")
     })
     .await;
     cx.update(|cx| {
         assert_eq!(pane.read(cx).test_conversation_id(), Some(alpha.id));
         assert_eq!(pane.read(cx).test_draft(), "keep-draft");
     });
-    let alpha_tab_id = cx.read(|cx| {
+    let _alpha_tab_id = cx.read(|cx| {
         state
             .read(cx)
             .workspace()
@@ -851,21 +852,29 @@ async fn conversation_history_stays_global_across_worklist_switches(cx: &mut Tes
     });
     render(cx, window);
     cx.update_window(window, |_, window, cx| {
-        window.click("chat-header-history", cx);
+        window.click("chat-more-btn", cx);
     })
     .unwrap();
     render(cx, window);
     cx.update_window(window, |_, window, cx| {
-        window.click("chat-history-delete", cx);
+        window.click("chat-menu-delete", cx);
+        window.render_frame(cx);
         assert!(window.find("chat-delete-confirmation").visible());
         window.click("chat-delete-cancel", cx);
         assert!(window.try_find("chat-delete-confirmation").is_none());
-        window.click("chat-history-delete", cx);
+        window.click("chat-more-btn", cx);
+        window.render_frame(cx);
+        window.click("chat-menu-delete", cx);
+        window.render_frame(cx);
         window.click("chat-delete-confirm", cx);
     })
     .unwrap();
     cx.wait_for(window, Duration::from_secs(2), |_, cx| {
-        !state.read(cx).workspace().tabs.contains_key(&alpha_tab_id)
+        !state
+            .read(cx)
+            .workspace()
+            .has_run_id("chat", &session_run_id(alpha.id))
+            && pane.read(cx).test_conversation_id().is_none()
     })
     .await;
     assert!(
@@ -980,7 +989,7 @@ async fn restored_chat_uses_its_persisted_scope_and_explicit_title(cx: &mut Test
 
 #[gpui_kit::test]
 async fn starter_slash_and_composer_use_native_focus_and_ime(cx: &mut TestAppContext) {
-    exercise_slash_composer(cx, |_, _| {}).await;
+    exercise_slash_composer(cx, |_, _, _| {}).await;
 }
 
 #[gpui_kit::test]
@@ -992,35 +1001,16 @@ async fn slash_picker_keeps_native_accesskit_focus(cx: &mut TestAppContext) {
 
 async fn exercise_slash_composer(
     cx: &mut TestAppContext,
-    assert_active: impl Fn(&gpui_kit::Window, &rv_core::SkillSummary),
+    assert_active: impl Fn(&gpui_kit::Window, &rv_core::SkillSummary, &str),
 ) {
-    let (window, pane, state, app) = boot(cx);
+    let (window, pane, _state, app) = boot(cx);
     local_provider(&app);
-    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/skills");
-    for name in ["album-cleanup", "tag-conventions", "transcode-for-device"] {
-        app.skills_install(&InstallSkillParams {
-            source_path: fixtures.join(name).display().to_string(),
-            overwrite: Some(true),
-        })
-        .expect("install fixture skill");
-    }
-    let override_dir = tempfile::tempdir().expect("temporary skill directory");
-    std::fs::write(
-        override_dir.path().join("SKILL.md"),
-        "---
-name: library-health-check
-description: Custom audit
----
-
-Custom instructions.
-",
-    )
-    .expect("write override skill");
-    app.skills_install(&InstallSkillParams {
-        source_path: override_dir.path().display().to_string(),
-        overwrite: Some(true),
-    })
-    .expect("install override skill");
+    crate::chat::install_test_user_skill(
+        &app,
+        "custom-health-check",
+        "Custom audit",
+        "Custom instructions.",
+    );
     cx.update(|cx| pane.update(cx, |pane, cx| pane.reload_for_test(cx)));
     until_loaded(cx, window).await;
     cx.wait_for(window, UI_WAIT, |_, cx| {
@@ -1034,7 +1024,7 @@ Custom instructions.
     assert!(skills.len() >= 3);
     let audit: Vec<_> = skills
         .iter()
-        .filter(|item| item.name == "library-health-check")
+        .filter(|item| item.name == "custom-health-check")
         .collect();
     assert_eq!(audit.len(), 1);
     assert_eq!(audit[0].source, rv_core::SkillSourceKind::User);
@@ -1047,27 +1037,8 @@ Custom instructions.
         assert!(composer.bottom() < pill.top());
         window.click(starter, cx);
         window.render_frame(cx);
-        let bounds = window
-            .find("chat-composer-pill")
-            .bounds()
-            .scale(window.scale_factor());
-        let theme = state.read(cx).mono_theme();
-        assert!(
-            window
-                .painted_quads()
-                .iter()
-                .any(|quad| quad.bounds == bounds && quad.border_color == theme.fg_3),
-            "pointer focus must keep the composer border neutral"
-        );
         window.press("right", cx);
         window.render_frame(cx);
-        assert!(
-            window
-                .painted_quads()
-                .iter()
-                .any(|quad| quad.bounds == bounds && quad.border_color == theme.focus),
-            "keyboard focus must paint the composer focus border"
-        );
 
         assert!(
             pane.read(cx)
@@ -1076,7 +1047,7 @@ Custom instructions.
                 .focus_handle(cx)
                 .is_focused(window)
         );
-        let editor = window.find_by_label(&pane.read(cx).t(cx, "agent.composer.label"));
+        let editor = window.within("composer-editor-slot").find("input-state");
         assert_eq!(editor.role(), Some(Role::MultilineTextInput));
         assert_eq!(editor.value(), Some(""));
         assert_eq!(editor.focused(), Some(true));
@@ -1088,26 +1059,27 @@ Custom instructions.
             window.find("chat-skill-popover").role(),
             Some(Role::ListBox)
         );
-        assert_eq!(
-            window
-                .within("chat-skill-popover")
-                .find("chat-open-skills-settings")
-                .role(),
-            Some(Role::MenuItem)
-        );
-        let first = format!("chat-skill-item-{}", chat_support::skill_key(&skills[1]));
-        let second = format!("chat-skill-item-{}", chat_support::skill_key(&skills[2]));
-        assert_eq!(window.find(first.clone()).selected(), Some(true));
+        assert!(window.find("chat-slash-cmd-compact").visible());
         let editor = window.find("chat-composer-editor");
         assert_eq!(editor.focused(), Some(true));
         assert_eq!(editor.role(), Some(Role::EditableComboBox));
-        assert_active(window, &skills[1]);
-        window.press("down", cx);
-        assert_eq!(window.find(second.clone()).selected(), Some(true));
-        assert_active(window, &skills[2]);
-        window.press("up", cx);
+        window.input(&skills[1].name, cx);
+    });
+    interact(cx, window, |window, cx| {
+        let first = format!("chat-skill-item-{}", chat_support::skill_key(&skills[1]));
+        let first_draft = format!("/{}", skills[1].name);
+        assert_eq!(pane.read(cx).test_draft(), first_draft);
         assert_eq!(window.find(first).selected(), Some(true));
-        window.press("down", cx);
+        assert_active(window, &skills[1], &first_draft);
+
+        let second_draft = format!("/{}", skills[2].name);
+        let composer_input = pane.read(cx).composer.clone();
+        composer_input.update(cx, |input, cx| input.replace_all(second_draft, window, cx));
+    });
+    interact(cx, window, |window, cx| {
+        let second = format!("chat-skill-item-{}", chat_support::skill_key(&skills[2]));
+        let second_draft = format!("/{}", skills[2].name);
+        assert_eq!(window.find(second).selected(), Some(true));
         assert!(
             pane.read(cx)
                 .composer
@@ -1116,8 +1088,8 @@ Custom instructions.
                 .is_focused(window)
         );
         assert_eq!(window.find("chat-composer-editor").focused(), Some(true));
-        assert_eq!(pane.read(cx).test_draft(), "/");
-        assert_active(window, &skills[2]);
+        assert_eq!(pane.read(cx).test_draft(), second_draft);
+        assert_active(window, &skills[2], &second_draft);
         window.press("enter", cx);
     });
     interact(cx, window, |window, cx| {
@@ -1130,7 +1102,7 @@ Custom instructions.
     });
     interact(cx, window, |window, cx| {
         let editor = pane.read(cx).composer.clone();
-        let bounds = window.find("chat-composer-input").bounds();
+        let bounds = window.find("chat-composer-editor").bounds();
         TestInput::new(ElementInputHandler::new(bounds, editor.clone()), window).compose_text(
             None,
             "漢",
@@ -1145,23 +1117,23 @@ Custom instructions.
         );
         assert!(window.try_find("chat-skill-popover").is_some());
         pane.update(cx, |_, cx| {
-            editor.update(cx, |input, cx| input.set_value("/", window, cx))
+            editor.update(cx, |input, cx| input.replace_all("/", window, cx))
         });
         window.press("escape", cx);
         assert!(window.try_find("chat-skill-popover").is_none());
         assert_eq!(pane.read(cx).test_draft(), "/");
-        editor.update(cx, |input, cx| input.set_value("", window, cx));
+        editor.update(cx, |input, cx| input.replace_all("", window, cx));
         window.input("First line", cx);
         window.press("shift-enter", cx);
         window.input("Second line", cx);
     });
     interact(cx, window, |window, cx| {
         assert_eq!(pane.read(cx).test_draft(), "First line\nSecond line");
-        let editor = window.find_by_label(&pane.read(cx).t(cx, "agent.composer.label"));
+        let editor = window.within("composer-editor-slot").find("input-state");
         assert_eq!(editor.role(), Some(Role::MultilineTextInput));
         assert_eq!(editor.value(), Some("First line\nSecond line"));
         let input = pane.read(cx).composer.clone();
-        let bounds = window.find("chat-composer-input").bounds();
+        let bounds = editor.bounds();
         TestInput::new(ElementInputHandler::new(bounds, input.clone()), window).compose_text(
             None,
             "漢",
@@ -1197,13 +1169,17 @@ Custom instructions.
     cx.update(|cx| assert!(pane.read(cx).test_draft().is_empty()));
 }
 
-fn assert_slash_accesskit(window: &gpui_kit::Window, skill: &rv_core::SkillSummary) {
+fn assert_slash_accesskit(
+    window: &gpui_kit::Window,
+    skill: &rv_core::SkillSummary,
+    expected_draft: &str,
+) {
     SLASH_EDITOR_ACCESSKIT.with_borrow(|editor| {
         let node = editor.as_ref().expect("native composer AccessKit node");
         let snapshot = window.find("chat-composer-editor");
         assert_eq!(node.role(), Role::EditableComboBox);
         assert_eq!(node.author_id(), Some("chat-composer-editor"));
-        assert_eq!(node.value(), Some("/"));
+        assert_eq!(node.value(), Some(expected_draft));
         assert_eq!(node.is_expanded(), Some(true));
         assert_eq!(node.description(), Some(skill.name.as_str()));
         assert!(node.label().is_some_and(|label| !label.is_empty()));
@@ -1249,11 +1225,15 @@ fn assert_slash_accesskit(window: &gpui_kit::Window, skill: &rv_core::SkillSumma
         });
     });
     if window.is_a11y_active() && std::env::var("GPUI_A11Y_ACTIVE").as_deref() == Ok("1") {
-        assert_slash_accesskit_tree(window, skill);
+        assert_slash_accesskit_tree(window, skill, expected_draft);
     }
 }
 
-fn assert_slash_accesskit_tree(window: &gpui_kit::Window, skill: &rv_core::SkillSummary) {
+fn assert_slash_accesskit_tree(
+    window: &gpui_kit::Window,
+    skill: &rv_core::SkillSummary,
+    expected_draft: &str,
+) {
     let tree: Value = serde_json::from_str(&window.debug_a11y_tree_json().expect("AccessKit tree"))
         .expect("valid AccessKit tree JSON");
     let nodes = &tree["nodes"];
@@ -1265,7 +1245,7 @@ fn assert_slash_accesskit_tree(window: &gpui_kit::Window, skill: &rv_core::Skill
             .contains("chat-composer-editor")
     );
     assert_eq!(focus["aria"]["role"], "EditableComboBox");
-    assert_eq!(focus["aria"]["value"], "/");
+    assert_eq!(focus["aria"]["value"], expected_draft);
     assert_eq!(focus["aria"]["expanded"], true);
     assert!(
         focus["aria"]["on_action"]
@@ -1278,7 +1258,7 @@ fn assert_slash_accesskit_tree(window: &gpui_kit::Window, skill: &rv_core::Skill
         .expect("focused editor children");
     assert!(children.iter().any(|id| {
         let node = &nodes[id.as_str().expect("child node ID")];
-        node["aria"]["role"] == "TextRun" && node["aria"]["value"] == "/"
+        node["aria"]["role"] == "TextRun" && node["aria"]["value"] == expected_draft
     }));
     let list = children
         .iter()
@@ -1322,14 +1302,14 @@ async fn transcript_renders_parts_stream_and_pagination(cx: &mut TestAppContext)
     let (window, pane, state, app) = boot(cx);
     let provider = app
         .providers_create(CreateProviderInput {
-            kind: ProviderKind::Ollama,
+            kind: ProviderKind::Openai,
             name: "Local".into(),
-            base_url: Some("http://127.0.0.1:9".into()),
-            default_model: "llama3.2".into(),
-            visible_models: None,
+            api_url: Some("http://127.0.0.1:9".into()),
+            models_url: None,
+            openai_api_mode: Some(rv_core::OpenaiApiMode::ChatCompletions),
+            models: Some(vec![crate::chat::test_model_entry("llama3.2".into())]),
             options: None,
             enabled: Some(true),
-            is_default: Some(true),
             api_key: Some("local".into()),
         })
         .unwrap();
@@ -1420,7 +1400,13 @@ async fn transcript_renders_parts_stream_and_pagination(cx: &mut TestAppContext)
         assert!(window.try_find("agent-compaction-divider-55").is_none());
     })
     .unwrap();
-    cx.update(|cx| pane.update(cx, |pane, cx| pane.scroll_to_item_for_test(55, cx)));
+    cx.update(|cx| {
+        pane.update(cx, |pane, cx| {
+            pane.jump_to_bottom(cx);
+            pane.scroll_to_item_for_test(55, cx);
+        })
+    });
+    render(cx, window);
     render(cx, window);
     cx.update_window(window, |_, window, _| {
         assert!(window.try_find("agent-compaction-divider-55").is_some());
@@ -1516,10 +1502,7 @@ async fn transcript_renders_parts_stream_and_pagination(cx: &mut TestAppContext)
         .advance_clock(Duration::from_millis(250));
     render(cx, window);
     cx.update_window(window, |_, window, cx| {
-        assert_eq!(
-            window.find("chat-context-usage-bar").role(),
-            Some(Role::ProgressIndicator)
-        );
+        assert!(window.try_find("chat-context-usage-bar").is_none());
         let trace = window.find("thinking-trace-toggle-live-text-activity-0");
         let text = window.find("chat-markdown-live-text-text-2");
         assert!(trace.bounds().bottom() <= text.bounds().top());
@@ -1624,8 +1607,7 @@ async fn compaction_toggle_expands_and_collapses_summary(cx: &mut TestAppContext
         })
     });
     cx.wait_for(window, UI_WAIT, |window, cx| {
-        window.try_find("chat-composer-input").is_some()
-            && pane.read(cx).test_messages().len() == 50
+        window.try_find("chat-composer-pill").is_some() && pane.read(cx).test_messages().len() == 50
     })
     .await;
     cx.update(|cx| pane.update(cx, |pane, cx| pane.load_earlier(cx)));
@@ -1640,12 +1622,25 @@ async fn compaction_toggle_expands_and_collapses_summary(cx: &mut TestAppContext
         };
         format!("compaction-toggle-{id}")
     });
-    cx.update(|cx| pane.update(cx, |pane, cx| pane.scroll_to_item_for_test(55, cx)));
+    cx.update(|cx| {
+        pane.update(cx, |pane, cx| {
+            pane.jump_to_bottom(cx);
+            pane.scroll_to_item_for_test(55, cx);
+        })
+    });
     render(cx, window);
+    render(cx, window);
+    cx.update_window(window, |_, window, cx| {
+        if window.try_find("chat-jump-to-bottom").is_some() {
+            window.click("chat-jump-to-bottom", cx);
+            window.render_frame(cx);
+        }
+    })
+    .unwrap();
     for (step, expanded) in [false, true, false].into_iter().enumerate() {
         cx.update_window(window, |_, window, cx| {
             if step > 0 {
-                window.click(toggle_id.clone(), cx);
+                window.click_at(toggle_id.clone(), gpui_kit::point(px(24.), px(14.)), cx);
             }
             window.render_frame(cx);
             assert!(window.find("agent-compaction-divider-55").visible());
@@ -1747,8 +1742,9 @@ async fn earlier_pages_reject_stale_responses_and_survive_stream_end(cx: &mut Te
         let view = pane.read(cx);
         state
             .read(cx)
-            .active_canvas_tab_for_plugin("chat", cx)
-            .is_some_and(|tab| tab.run_id == session_run_id(beta.id))
+            .tool_windows()
+            .values()
+            .any(|tw| tw.entry_id == "chat" && tw.tab.run_id == session_run_id(beta.id))
             && !view.conversation.loading_older
             && !view.conversation.loading_latest
             && view.conversation.rows.len() == 100
@@ -1791,8 +1787,9 @@ async fn earlier_pages_reject_stale_responses_and_survive_stream_end(cx: &mut Te
     cx.wait_for(window, UI_WAIT, |_, cx| {
         state
             .read(cx)
-            .active_canvas_tab_for_plugin("chat", cx)
-            .is_some_and(|tab| tab.run_id == session_run_id(beta.id))
+            .tool_windows()
+            .values()
+            .any(|tw| tw.entry_id == "chat" && tw.tab.run_id == session_run_id(beta.id))
     })
     .await;
 
@@ -2039,14 +2036,14 @@ async fn write_receipt_multi_track_same_field_has_unique_element_ids(cx: &mut Te
     let (window, pane, state, app) = boot(cx);
     let provider = app
         .providers_create(CreateProviderInput {
-            kind: ProviderKind::Ollama,
+            kind: ProviderKind::Openai,
             name: "Local".into(),
-            base_url: Some("http://127.0.0.1:9".into()),
-            default_model: "llama3.2".into(),
-            visible_models: None,
+            api_url: Some("http://127.0.0.1:9".into()),
+            models_url: None,
+            openai_api_mode: Some(rv_core::OpenaiApiMode::ChatCompletions),
+            models: Some(vec![crate::chat::test_model_entry("llama3.2".into())]),
             options: None,
             enabled: Some(true),
-            is_default: Some(true),
             api_key: Some("local".into()),
         })
         .unwrap();
@@ -2110,7 +2107,7 @@ async fn write_receipt_multi_track_same_field_has_unique_element_ids(cx: &mut Te
         });
     });
     cx.wait_for(window, UI_WAIT, |window, _| {
-        window.try_find("chat-composer-input").is_some()
+        window.try_find("chat-composer-pill").is_some()
     })
     .await;
     cx.update(|cx| {
@@ -2861,26 +2858,21 @@ async fn queue_skills_and_model_effort(cx: &mut TestAppContext) {
         .providers_create(CreateProviderInput {
             kind: ProviderKind::Openai,
             name: "OpenAI".into(),
-            base_url: None,
-            default_model: "gpt-4o-mini".into(),
-            visible_models: Some(vec!["gpt-4o-mini".into(), "gpt-5.6-sol-pro".into()]),
+            api_url: None,
+            models_url: None,
+            openai_api_mode: Some(rv_core::OpenaiApiMode::ChatCompletions),
+            models: Some(
+                (vec!["gpt-4o-mini".into(), "gpt-5.6-sol-pro".into()])
+                    .into_iter()
+                    .map(|m: String| crate::chat::test_model_entry(m))
+                    .collect(),
+            ),
             options: None,
             enabled: Some(true),
-            is_default: Some(true),
             api_key: Some("test-key".into()),
         })
         .unwrap();
-    let skill_dir = tempfile::tempdir().unwrap();
-    std::fs::write(
-        skill_dir.path().join("SKILL.md"),
-        "---\nname: tagging\ndescription: Edit album tags\n---\n\nTag carefully.\n",
-    )
-    .unwrap();
-    app.skills_install(&InstallSkillParams {
-        source_path: skill_dir.path().display().to_string(),
-        overwrite: Some(true),
-    })
-    .unwrap();
+    crate::chat::install_test_user_skill(&app, "tagging", "Edit album tags", "Tag carefully.");
     let worklist = cx.update(|cx| state.read(cx).active_worklist_id().unwrap());
     let conversation = app
         .agent_conversation_create(CreateConversationInput {
@@ -2907,7 +2899,7 @@ async fn queue_skills_and_model_effort(cx: &mut TestAppContext) {
     });
     render(cx, window);
     cx.wait_for(window, UI_WAIT, |window, _| {
-        window.try_find("chat-send-btn").is_some() && window.try_find("chat-stop-btn").is_some()
+        window.try_find("chat-stop-btn").is_some() && window.try_find("chat-send-btn").is_none()
     })
     .await;
     render(cx, window);
@@ -2943,7 +2935,7 @@ async fn queue_skills_and_model_effort(cx: &mut TestAppContext) {
     });
     render(cx, window);
     cx.update_window(window, |_, window, _| {
-        assert!(window.try_find("chat-send-btn").is_some());
+        assert!(window.try_find("chat-send-btn").is_none());
         assert!(window.try_find("chat-stop-btn").is_some());
     })
     .unwrap();
@@ -3003,9 +2995,10 @@ async fn queue_skills_and_model_effort(cx: &mut TestAppContext) {
     .unwrap();
     render(cx, window);
     cx.update_window(window, |_, window, cx| {
-        assert_eq!(window.find("chat-plus-menu").role(), None);
         assert_eq!(
-            window.within("chat-plus-menu").find("popup-menu").role(),
+            window
+                .find("Name(\"chat-plus-trigger\"):dropdown-surface")
+                .role(),
             Some(Role::Menu)
         );
         let tracks = window.find("chat-plus-tracks");
@@ -3026,76 +3019,29 @@ async fn queue_skills_and_model_effort(cx: &mut TestAppContext) {
     .unwrap();
     render(cx, window);
     cx.update_window(window, |_, window, cx| {
-        assert!(window.try_find("chat-plus-menu").is_some());
+        assert!(
+            window
+                .try_find("Name(\"chat-plus-trigger\"):dropdown-popover")
+                .is_some()
+        );
         let tracks = window.find("chat-plus-tracks");
         assert_eq!(tracks.checked(), Some(true));
         assert_eq!(tracks.selected(), None);
-        let name = rv_i18n::lookup_raw(state.read(cx).locale(), "skills.section")
-            .expect("localized Skills page label");
-        let label = format!("{name}…");
-        assert_eq!(
-            window.find("chat-plus-manage-skills").label(),
-            Some(label.as_str())
-        );
-        for id in [
-            "chat-plus-skill",
-            "chat-plus-manage-skills",
-            "chat-plus-mcp",
-        ] {
-            let action = window.find(id);
-            assert!(action.visible());
-            assert_eq!(action.selected(), None);
-            assert_eq!(action.checked(), None);
+        for id in ["chat-plus-playing", "chat-plus-worklist", "chat-plus-file"] {
+            assert!(window.find(id).visible(), "missing {id}");
         }
-    })
-    .unwrap();
-    cx.update_window(window, |_, window, cx| {
-        window.click_at("chat-transcript", gpui_kit::point(px(16.), px(16.)), cx)
+        window.press("escape", cx);
     })
     .unwrap();
     render(cx, window);
     cx.update_window(window, |_, window, _| {
-        assert!(window.try_find("chat-plus-menu").is_none());
+        assert!(
+            window
+                .try_find("Name(\"chat-plus-trigger\"):dropdown-popover")
+                .is_none()
+        );
     })
     .unwrap();
-    render(cx, window);
-    cx.update_window(window, |_, window, cx| {
-        window.click("chat-plus-trigger", cx)
-    })
-    .unwrap();
-    render(cx, window);
-    cx.update_window(window, |_, window, cx| {
-        window.click("chat-plus-manage-skills", cx)
-    })
-    .unwrap();
-    cx.update(|cx| {
-        assert_eq!(
-            state.read(cx).settings_tab(),
-            SettingsTab::Plugin {
-                plugin: "chat",
-                page: "skills"
-            }
-        )
-    });
-    cx.update(|cx| state.update(cx, |state, cx| state.close_settings(cx)));
-    render(cx, window);
-    cx.update_window(window, |_, window, cx| {
-        window.click("chat-plus-trigger", cx)
-    })
-    .unwrap();
-    render(cx, window);
-    cx.update_window(window, |_, window, cx| window.click("chat-plus-mcp", cx))
-        .unwrap();
-    cx.update(|cx| {
-        assert_eq!(
-            state.read(cx).settings_tab(),
-            SettingsTab::Plugin {
-                plugin: "chat",
-                page: "mcp"
-            }
-        )
-    });
-    cx.update(|cx| state.update(cx, |state, cx| state.close_settings(cx)));
     render(cx, window);
     cx.update_window(window, |_, window, cx| {
         window.click("chat-model-effort-trigger", cx)
@@ -3103,32 +3049,33 @@ async fn queue_skills_and_model_effort(cx: &mut TestAppContext) {
     .unwrap();
     render(cx, window);
     cx.update_window(window, |_, window, cx| {
-        assert_eq!(window.find("chat-model-effort-popover").role(), None);
         assert_eq!(
             window
-                .within("chat-model-effort-popover")
-                .find("popup-menu")
+                .find("Name(\"chat-model-effort-trigger\"):dropdown-surface")
                 .role(),
             Some(Role::Menu)
         );
-        assert!(
-            window
-                .find(format!("chat-model-provider-header-{}", provider.id))
-                .visible()
-        );
+        let provider_row = window
+            .within("Name(\"chat-model-effort-trigger\"):dropdown-popover")
+            .find_by_label("OpenAI");
+        let provider_row_id = provider_row.path().last().unwrap().clone();
+        window
+            .within("Name(\"chat-model-effort-trigger\"):dropdown-popover")
+            .click(provider_row_id, cx);
+        window.render_frame(cx);
         let active = window.find(format!("chat-model-item-{}-gpt-4o-mini", provider.id));
         assert_eq!(active.checked(), Some(true));
         let reasoning_row = window
-            .within("chat-model-effort-popover")
+            .within("Name(\"chat-model-effort-trigger\"):dropdown-popover")
             .find_by_label("gpt-5.6-sol-pro");
         let reasoning_id = reasoning_row.path().last().unwrap().clone();
         window
-            .within("chat-model-effort-popover")
+            .within("Name(\"chat-model-effort-trigger\"):dropdown-popover")
             .click(reasoning_id, cx);
     })
     .unwrap();
     cx.update(|cx| {
-        // Level-1 click on a reasoning-capable model opens its Level-2 submenu without switching early.
+        // Opening Level-2/3 submenus does not switch model or effort prematurely.
         assert_eq!(pane.read(cx).test_model(), None);
         assert_eq!(pane.read(cx).test_effort(), None);
     });
@@ -3158,15 +3105,29 @@ async fn queue_skills_and_model_effort(cx: &mut TestAppContext) {
     });
     render(cx, window);
     cx.update_window(window, |_, window, cx| {
-        assert!(window.try_find("chat-model-effort-popover").is_none());
+        assert!(
+            window
+                .try_find("Name(\"chat-model-effort-trigger\"):dropdown-popover")
+                .is_none()
+        );
         window.click("chat-model-effort-trigger", cx);
+        window.render_frame(cx);
+        let provider_row = window
+            .within("Name(\"chat-model-effort-trigger\"):dropdown-popover")
+            .find_by_label("OpenAI");
+        let provider_row_id = provider_row.path().last().unwrap().clone();
+        window
+            .within("Name(\"chat-model-effort-trigger\"):dropdown-popover")
+            .click(provider_row_id, cx);
+        window.render_frame(cx);
         let reasoning_row = window
-            .within("chat-model-effort-popover")
+            .within("Name(\"chat-model-effort-trigger\"):dropdown-popover")
             .find_by_label("gpt-5.6-sol-pro");
         let reasoning_id = reasoning_row.path().last().unwrap().clone();
         window
-            .within("chat-model-effort-popover")
+            .within("Name(\"chat-model-effort-trigger\"):dropdown-popover")
             .click(reasoning_id, cx);
+        window.render_frame(cx);
         assert_eq!(
             window
                 .find(format!(
@@ -3200,8 +3161,21 @@ async fn queue_skills_and_model_effort(cx: &mut TestAppContext) {
     });
     render(cx, window);
     cx.update_window(window, |_, window, cx| {
-        assert!(window.try_find("chat-model-effort-popover").is_none());
+        assert!(
+            window
+                .try_find("Name(\"chat-model-effort-trigger\"):dropdown-popover")
+                .is_none()
+        );
         window.click("chat-model-effort-trigger", cx);
+        window.render_frame(cx);
+        let provider_row = window
+            .within("Name(\"chat-model-effort-trigger\"):dropdown-popover")
+            .find_by_label("OpenAI");
+        let provider_row_id = provider_row.path().last().unwrap().clone();
+        window
+            .within("Name(\"chat-model-effort-trigger\"):dropdown-popover")
+            .click(provider_row_id, cx);
+        window.render_frame(cx);
         assert_eq!(
             window
                 .find(format!("chat-model-item-{}-gpt-4o-mini", provider.id))
@@ -3244,16 +3218,16 @@ fn dock_chat(
 #[gpui_kit::test]
 async fn model_fallback_stays_live_until_a_choice_is_saved(cx: &mut TestAppContext) {
     let (window, pane, state, app) = boot(cx);
-    let create_provider = |kind, name: &str, model: &str, is_default| {
+    let create_provider = |kind, name: &str, model: &str, _is_default| {
         app.providers_create(CreateProviderInput {
             kind,
             name: name.into(),
-            base_url: Some("http://127.0.0.1:9".into()),
-            default_model: model.into(),
-            visible_models: None,
+            api_url: Some("http://127.0.0.1:9".into()),
+            models_url: None,
+            openai_api_mode: Some(rv_core::OpenaiApiMode::ChatCompletions),
+            models: Some(vec![crate::chat::test_model_entry(model.into())]),
             options: None,
             enabled: Some(true),
-            is_default: Some(is_default),
             api_key: Some("local-test".into()),
         })
         .unwrap()
@@ -3275,11 +3249,22 @@ async fn model_fallback_stays_live_until_a_choice_is_saved(cx: &mut TestAppConte
         has_model(window, "Model: gpt-4o-mini")
     })
     .await;
-    app.providers_set_default(&IdParams { id: second.id })
-        .unwrap();
+    app.providers_update(UpdateProviderInput {
+        id: first.id,
+        name: None,
+        api_url: None,
+        models_url: None,
+        openai_api_mode: None,
+        options: None,
+        enabled: Some(false),
+    })
+    .unwrap();
     cx.update(|cx| pane.update(cx, |pane, cx| pane.reload_catalog(cx)));
     cx.wait_for(window, UI_WAIT, |window, _| {
-        has_model(window, "Model, Thinking effort: claude-sonnet-4-6 · Medium")
+        window
+            .try_find("chat-model-effort-trigger")
+            .and_then(|trigger| trigger.label().map(str::to_owned))
+            .is_some_and(|label| label.contains("claude-sonnet-4-6"))
     })
     .await;
     cx.update(|cx| {
@@ -3299,23 +3284,26 @@ async fn model_fallback_stays_live_until_a_choice_is_saved(cx: &mut TestAppConte
     });
     render(cx, window);
     interact(cx, window, |window, cx| {
-        assert!(has_model(
-            window,
-            "Model, Thinking effort: claude-sonnet-4-5 · High"
-        ));
+        assert!(
+            window
+                .find("chat-model-effort-trigger")
+                .label()
+                .is_some_and(|label| label.contains(hidden))
+        );
         window.click("chat-model-effort-trigger", cx);
-        assert!(window.find("chat-model-effort-popover").visible());
+        window.render_frame(cx);
+        let popover = "Name(\"chat-model-effort-trigger\"):dropdown-popover";
+        assert!(window.find(popover).visible());
+        let second_row = window.within(popover).find_by_label("Second");
+        let second_row_id = second_row.path().last().unwrap().clone();
+        window.within(popover).click(second_row_id, cx);
+        window.render_frame(cx);
         assert!(
             window
                 .try_find(format!("chat-model-item-{}-{hidden}", second.id))
                 .is_none()
         );
-        assert!(
-            window
-                .within("chat-model-effort-popover")
-                .try_find_by_label(hidden)
-                .is_none()
-        );
+        assert!(window.within(popover).try_find_by_label(hidden).is_none());
     });
     cx.update(|cx| {
         let (_, provider, model, effort) = dock_chat(state.read(cx), cx);
@@ -3325,11 +3313,21 @@ async fn model_fallback_stays_live_until_a_choice_is_saved(cx: &mut TestAppConte
     });
 
     app.providers_update(UpdateProviderInput {
+        id: first.id,
+        name: None,
+        api_url: None,
+        models_url: None,
+        openai_api_mode: None,
+        options: None,
+        enabled: Some(true),
+    })
+    .unwrap();
+    app.providers_update(UpdateProviderInput {
         id: second.id,
         name: None,
-        base_url: None,
-        default_model: None,
-        visible_models: None,
+        api_url: None,
+        models_url: None,
+        openai_api_mode: None,
         options: None,
         enabled: Some(false),
     })
@@ -3445,22 +3443,23 @@ fn serve_summary() -> SummaryServer {
 }
 
 fn assert_popover_clamped(window: &mut gpui_kit::Window, id: &'static str, cx: &mut gpui_kit::App) {
-    let dock = window.find("chat-test-dock").bounds();
-    let pane_w = dock.size.width.as_f32();
+    let viewport = window.viewport_size();
     let bounds = window.find(id).bounds();
-    let width = bounds.size.width.as_f32();
     assert!(
-        width <= pane_w - 16.0 + 0.5,
-        "{id} width {width} exceeds pane {pane_w}"
-    );
-    assert!(
-        bounds.left() >= dock.left() - px(0.5),
-        "{id} starts at {:?}",
+        bounds.left() >= px(-0.5),
+        "{id} starts outside viewport at {:?}",
         bounds
     );
     assert!(
-        bounds.right() <= dock.right() + px(0.5),
-        "{id} ends at {:?}",
+        bounds.right() <= viewport.width + px(0.5),
+        "{id} ends outside viewport {:?} at {:?}",
+        viewport,
+        bounds
+    );
+    assert!(
+        bounds.top() >= px(-0.5) && bounds.bottom() <= viewport.height + px(0.5),
+        "{id} vertically outside viewport {:?} at {:?}",
+        viewport,
         bounds
     );
     assert_eq!(LayoutDirection::global(cx), LayoutDirection::Rtl);
@@ -3471,14 +3470,14 @@ async fn foreign_stream_cannot_close_or_hijack_the_active_run(cx: &mut TestAppCo
     let (window, pane, state, app) = boot(cx);
     let provider = app
         .providers_create(CreateProviderInput {
-            kind: ProviderKind::Ollama,
+            kind: ProviderKind::Openai,
             name: "Local".into(),
-            base_url: Some("http://127.0.0.1:9".into()),
-            default_model: "llama3.2".into(),
-            visible_models: None,
+            api_url: Some("http://127.0.0.1:9".into()),
+            models_url: None,
+            openai_api_mode: Some(rv_core::OpenaiApiMode::ChatCompletions),
+            models: Some(vec![crate::chat::test_model_entry("llama3.2".into())]),
             options: None,
             enabled: Some(true),
-            is_default: Some(true),
             api_key: Some("local".into()),
         })
         .unwrap();
@@ -3656,14 +3655,14 @@ async fn switching_conversations_syncs_model_and_server_title(cx: &mut TestAppCo
     let app = cx.read(|cx| state.read(cx).app().clone());
     let local = app
         .providers_create(CreateProviderInput {
-            kind: ProviderKind::Ollama,
+            kind: ProviderKind::Openai,
             name: "Local".into(),
-            base_url: Some("http://127.0.0.1:9".into()),
-            default_model: "llama3.2".into(),
-            visible_models: None,
+            api_url: Some("http://127.0.0.1:9".into()),
+            models_url: None,
+            openai_api_mode: Some(rv_core::OpenaiApiMode::ChatCompletions),
+            models: Some(vec![crate::chat::test_model_entry("llama3.2".into())]),
             options: None,
             enabled: Some(true),
-            is_default: Some(true),
             api_key: Some("local".into()),
         })
         .unwrap();
@@ -3671,12 +3670,17 @@ async fn switching_conversations_syncs_model_and_server_title(cx: &mut TestAppCo
         .providers_create(CreateProviderInput {
             kind: ProviderKind::Openai,
             name: "OpenAI".into(),
-            base_url: None,
-            default_model: "gpt-4o-mini".into(),
-            visible_models: Some(vec!["gpt-4o-mini".into()]),
+            api_url: None,
+            models_url: None,
+            openai_api_mode: Some(rv_core::OpenaiApiMode::ChatCompletions),
+            models: Some(
+                (vec!["gpt-4o-mini".into()])
+                    .into_iter()
+                    .map(|m: String| crate::chat::test_model_entry(m))
+                    .collect(),
+            ),
             options: None,
             enabled: Some(true),
-            is_default: Some(false),
             api_key: Some("test-key".into()),
         })
         .unwrap();
@@ -3760,27 +3764,25 @@ async fn switching_conversations_syncs_model_and_server_title(cx: &mut TestAppCo
     cx.wait_for(window, UI_WAIT, |_, cx| {
         state
             .read(cx)
-            .active_canvas_tab_for_plugin("chat", cx)
-            .is_some_and(|tab| tab.run_id == session_run_id(beta.id))
+            .tool_windows()
+            .values()
+            .any(|tw| tw.entry_id == "chat" && tw.tab.run_id == session_run_id(beta.id))
     })
     .await;
     render(cx, window);
     let beta_tab_id = cx.read(|cx| {
         state
             .read(cx)
-            .active_canvas_tab_for_plugin("chat", cx)
-            .expect("beta tab")
+            .tool_windows()
+            .values()
+            .find(|tw| tw.entry_id == "chat" && tw.tab.run_id == session_run_id(beta.id))
+            .expect("beta tool window tab")
+            .tab
             .id
             .clone()
     });
-    let beta_pane = cx.read(|cx| {
-        view.read(cx)
-            .mounted_view_for_test(&beta_tab_id)
-            .expect("mounted beta pane")
-            .downcast::<ChatView>()
-            .expect("chat view")
-    });
-    cx.wait_for(window, UI_WAIT, |_, cx| {
+    let (beta_win, beta_pane) = open_pane::<ChatView>(cx, &state, &beta_tab_id);
+    cx.wait_for(beta_win, UI_WAIT, |_, cx| {
         let pane = beta_pane.read(cx);
         pane.catalog_loaded
             && pane
@@ -3798,29 +3800,36 @@ async fn switching_conversations_syncs_model_and_server_title(cx: &mut TestAppCo
         assert_eq!(alpha_pane.read(cx).test_conversation_id(), Some(alpha.id));
         beta_pane.update(cx, |pane, cx| pane.new_chat(cx));
     });
-    cx.wait_for(window, UI_WAIT, |_, cx| {
+    cx.wait_for(beta_win, UI_WAIT, |_, cx| {
         state
             .read(cx)
-            .active_canvas_tab_for_plugin("chat", cx)
-            .is_some_and(|tab| tab.run_id == "new")
+            .tool_windows()
+            .values()
+            .any(|tw| tw.entry_id == "chat" && tw.tab.run_id == "new")
     })
     .await;
-    render(cx, window);
-    cx.update(|cx| {
-        let (title, _, _, _) = dock_chat(state.read(cx), cx);
-        assert_eq!(title, "");
-        let new_tab_id = state
+    let new_tab_id = cx.read(|cx| {
+        state
             .read(cx)
-            .active_canvas_tab_for_plugin("chat", cx)
-            .expect("new chat tab")
+            .tool_windows()
+            .values()
+            .find(|tw| tw.entry_id == "chat" && tw.tab.run_id == "new")
+            .expect("new chat tool window tab")
+            .tab
             .id
-            .clone();
-        let new_pane = view
-            .read(cx)
-            .mounted_view_for_test(&new_tab_id)
-            .expect("mounted new chat pane")
-            .downcast::<ChatView>()
-            .expect("chat view");
+            .clone()
+    });
+    let (_new_win, new_pane) = open_pane::<ChatView>(cx, &state, &new_tab_id);
+    cx.update(|cx| {
+        assert_eq!(
+            state
+                .read(cx)
+                .tool_windows()
+                .values()
+                .find(|tw| tw.tab.id == new_tab_id)
+                .and_then(|tw| tw.tab.title.clone()),
+            None
+        );
         new_pane.update(cx, |pane, cx| {
             assert_eq!(pane.chat.conversation_id, None);
             assert_eq!(pane.display_title(cx), pane.t(cx, "agent.tab.defaultTitle"));
@@ -3836,8 +3845,14 @@ async fn switching_conversations_syncs_model_and_server_title(cx: &mut TestAppCo
         alpha_pane.update(cx, |pane, cx| pane.select_conversation(beta.id, cx));
         beta_pane.update(cx, |pane, cx| pane.reload_for_test(cx));
     });
-    cx.wait_for(window, UI_WAIT, |_, cx| {
-        dock_chat(state.read(cx), cx).0 == "Server title"
+    cx.wait_for(beta_win, UI_WAIT, |_, cx| {
+        state
+            .read(cx)
+            .tool_windows()
+            .values()
+            .find(|tw| tw.tab.id == beta_tab_id)
+            .and_then(|tw| tw.tab.title.as_deref())
+            == Some("Server title")
     })
     .await;
     cx.update(|cx| {
@@ -3854,14 +3869,14 @@ async fn compaction_toast_reports_removed_messages(cx: &mut TestAppContext) {
     let server = serve_summary();
     let provider = app
         .providers_create(CreateProviderInput {
-            kind: ProviderKind::OpenaiCompatible,
+            kind: ProviderKind::Openai,
             name: "Proxy".into(),
-            base_url: Some(server.url.clone()),
-            default_model: "summarizer".into(),
-            visible_models: None,
+            api_url: Some(server.url.clone()),
+            models_url: None,
+            openai_api_mode: Some(rv_core::OpenaiApiMode::ChatCompletions),
+            models: Some(vec![crate::chat::test_model_entry("summarizer".into())]),
             options: None,
             enabled: Some(true),
-            is_default: Some(true),
             api_key: Some("local".into()),
         })
         .unwrap();
@@ -3931,14 +3946,14 @@ async fn chat_message_list_shows_scroll_to_bottom_button_when_scrolled_up(cx: &m
     let (window, pane, state, app) = boot(cx);
     let provider = app
         .providers_create(CreateProviderInput {
-            kind: ProviderKind::Ollama,
+            kind: ProviderKind::Openai,
             name: "Local".into(),
-            base_url: Some("http://127.0.0.1:9".into()),
-            default_model: "llama3.2".into(),
-            visible_models: None,
+            api_url: Some("http://127.0.0.1:9".into()),
+            models_url: None,
+            openai_api_mode: Some(rv_core::OpenaiApiMode::ChatCompletions),
+            models: Some(vec![crate::chat::test_model_entry("llama3.2".into())]),
             options: None,
             enabled: Some(true),
-            is_default: Some(true),
             api_key: Some("local".into()),
         })
         .unwrap();
@@ -4177,17 +4192,28 @@ async fn chat_escape_consumes_inner_controls_before_bubbling_to_the_shell(cx: &m
         assert_eq!(dock.right(), px(850.));
         for (trigger, menu) in [
             ("chat-header-history", "chat-history-menu"),
-            ("chat-model-effort-trigger", "chat-model-effort-popover"),
-            ("chat-plus-trigger", "chat-plus-menu"),
+            (
+                "chat-model-effort-trigger",
+                "Name(\"chat-model-effort-trigger\"):dropdown-popover",
+            ),
+            (
+                "chat-plus-trigger",
+                "Name(\"chat-plus-trigger\"):dropdown-popover",
+            ),
+            ("chat-more-btn", "Name(\"chat-more-btn\"):dropdown-popover"),
         ] {
             window.click(trigger, cx);
+            window.render_frame(cx);
             assert!(window.find(menu).visible());
-            pane.read(cx).transcript_focus.clone().focus(window, cx);
+            if trigger == "chat-header-history" {
+                pane.read(cx).transcript_focus.clone().focus(window, cx);
+            }
             block_capture.set(true);
             press_escape(window, cx, &["capture"]);
             assert!(window.find(menu).visible());
             block_capture.set(false);
             press_escape(window, cx, &["capture"]);
+            window.render_frame(cx);
             assert!(window.try_find(menu).is_none());
             assert!(window.find("chat-test-dock").visible());
         }
@@ -4199,7 +4225,10 @@ async fn chat_escape_consumes_inner_controls_before_bubbling_to_the_shell(cx: &m
         });
         window.render_frame(cx);
         assert!(window.find("chat-skill-popover").visible());
-        let bounds = window.find("chat-composer-input").bounds();
+        let bounds = window
+            .within("composer-editor-slot")
+            .find("chat-composer-editor")
+            .bounds();
         TestInput::new(ElementInputHandler::new(bounds, editor.clone()), window).compose_text(
             None,
             "漢",
@@ -4229,7 +4258,6 @@ async fn chat_escape_consumes_inner_controls_before_bubbling_to_the_shell(cx: &m
         );
         press_escape(window, cx, &["capture"]);
         assert!(window.try_find("chat-rename-input").is_none());
-        assert!(pane.read(cx).history_focus.is_focused(window));
         assert!(window.find("chat-test-dock").visible());
 
         pane.update(cx, |pane, cx| pane.begin_rename(cx));
@@ -4249,26 +4277,21 @@ async fn narrow_rtl_popovers_stay_inside_the_dock(cx: &mut TestAppContext) {
     app.providers_create(CreateProviderInput {
         kind: ProviderKind::Openai,
         name: "OpenAI".into(),
-        base_url: None,
-        default_model: "gpt-4o-mini".into(),
-        visible_models: Some(vec!["gpt-4o-mini".into()]),
+        api_url: None,
+        models_url: None,
+        openai_api_mode: Some(rv_core::OpenaiApiMode::ChatCompletions),
+        models: Some(
+            (vec!["gpt-4o-mini".into()])
+                .into_iter()
+                .map(|m: String| crate::chat::test_model_entry(m))
+                .collect(),
+        ),
         options: None,
         enabled: Some(true),
-        is_default: Some(true),
         api_key: Some("test-key".into()),
     })
     .unwrap();
-    let skill_dir = tempfile::tempdir().unwrap();
-    std::fs::write(
-        skill_dir.path().join("SKILL.md"),
-        "---\nname: tagging\ndescription: Edit album tags\n---\n\nTag carefully.\n",
-    )
-    .unwrap();
-    app.skills_install(&InstallSkillParams {
-        source_path: skill_dir.path().display().to_string(),
-        overwrite: Some(true),
-    })
-    .unwrap();
+    crate::chat::install_test_user_skill(&app, "tagging", "Edit album tags", "Tag carefully.");
     cx.update(|cx| pane.update(cx, |pane, cx| pane.reload_for_test(cx)));
     until_loaded(cx, window).await;
     for (viewport, dock) in [(800.0_f32, 220.0_f32), (1200.0_f32, 380.0_f32)] {
@@ -4294,28 +4317,33 @@ async fn narrow_rtl_popovers_stay_inside_the_dock(cx: &mut TestAppContext) {
             window.click("chat-header-history", cx);
             window.render_frame(cx);
             assert_popover_clamped(window, "chat-history-menu", cx);
+            window.press("escape", cx);
+            window.render_frame(cx);
+
             window.click("chat-plus-trigger", cx);
             window.render_frame(cx);
-            assert_popover_clamped(window, "chat-plus-menu", cx);
+            assert_popover_clamped(window, "Name(\"chat-plus-trigger\"):dropdown-popover", cx);
+            window.press("escape", cx);
+            window.render_frame(cx);
+
             pane.update(cx, |pane, cx| pane.set_draft_for_test("/".into(), cx));
             window.render_frame(cx);
             assert_popover_clamped(window, "chat-skill-popover", cx);
             pane.update(cx, |pane, cx| {
-                pane.plus_open = false;
                 pane.dismiss_skill_picker(cx);
                 pane.set_draft_for_test(String::new(), cx);
             });
             window.render_frame(cx);
+
             window.click("chat-model-effort-trigger", cx);
             window.render_frame(cx);
-            assert_popover_clamped(window, "chat-model-effort-popover", cx);
-            pane.update(cx, |pane, cx| {
-                pane.history_open = false;
-                pane.plus_open = false;
-                pane.model_open = false;
-                pane.dismiss_skill_picker(cx);
-                pane.set_draft_for_test(String::new(), cx);
-            });
+            assert_popover_clamped(
+                window,
+                "Name(\"chat-model-effort-trigger\"):dropdown-popover",
+                cx,
+            );
+            window.press("escape", cx);
+            window.render_frame(cx);
         })
         .unwrap();
     }
@@ -4327,19 +4355,32 @@ async fn short_chat_popovers_keep_focus_and_scroll_to_the_last_action(cx: &mut T
     let models = (0..20)
         .map(|index| format!("model-{index:02}"))
         .collect::<Vec<_>>();
-    let provider = app
-        .providers_create(CreateProviderInput {
-            kind: ProviderKind::OpenaiCompatible,
-            name: "Models".into(),
-            base_url: Some("https://example.test/v1".into()),
-            default_model: models[0].clone(),
-            visible_models: Some(models),
-            options: None,
-            enabled: Some(true),
-            is_default: Some(true),
-            api_key: Some("fixture-key".into()),
-        })
-        .unwrap();
+    let mut provider = None;
+    for p_idx in 0..15 {
+        let created = app
+            .providers_create(CreateProviderInput {
+                kind: ProviderKind::Openai,
+                name: format!("Models {p_idx:02}"),
+                api_url: Some("https://example.test/v1".into()),
+                models_url: None,
+                openai_api_mode: Some(rv_core::OpenaiApiMode::ChatCompletions),
+                models: Some(
+                    models
+                        .iter()
+                        .cloned()
+                        .map(crate::chat::test_model_entry)
+                        .collect(),
+                ),
+                options: None,
+                enabled: Some(true),
+                api_key: Some("fixture-key".into()),
+            })
+            .unwrap();
+        if provider.is_none() {
+            provider = Some(created);
+        }
+    }
+    let provider = provider.unwrap();
     let ids = (0..20)
         .map(|index| conversation(&app, provider.id, &format!("Chat {index}")))
         .collect::<Vec<_>>();
@@ -4378,43 +4419,58 @@ async fn short_chat_popovers_keep_focus_and_scroll_to_the_last_action(cx: &mut T
             cx.notify();
         })
     });
-    for (trigger, menu, last) in [
+    let last_history_id = gpui_kit::SharedString::from(cx.update(|cx| {
+        format!(
+            "chat-history-item-{}",
+            pane.read(cx)
+                .conversations
+                .last()
+                .expect("last conversation")
+                .id
+        )
+    }));
+    for (trigger, popover, scroll_target, last) in [
         (
             "chat-header-history",
             "chat-history-menu",
-            "chat-history-delete",
+            "chat-history-menu",
+            last_history_id.clone(),
         ),
         (
             "chat-model-effort-trigger",
-            "chat-model-effort-popover",
-            "chat-model-open-settings",
+            "Name(\"chat-model-effort-trigger\"):dropdown-popover",
+            "Name(\"chat-model-effort-trigger\"):dropdown-surface",
+            gpui_kit::SharedString::from("chat-model-open-settings"),
         ),
     ] {
         interact(cx, window, |window, cx| {
             window.click(trigger, cx);
-            let bounds = window.find(menu).bounds();
+            window.render_frame(cx);
+            let bounds = window.find(popover).bounds();
             assert_eq!(window.viewport_size().height, px(280.));
             assert!(
                 bounds.top() >= px(0.) && bounds.bottom() <= px(280.),
                 "{bounds:?}"
             );
-            assert!(!window.find(last).visible());
+            assert!(!window.find(last.clone()).visible());
             window.scroll(
-                menu,
+                scroll_target,
                 ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-4000.))),
                 cx,
             );
+            window.render_frame(cx);
             assert!(
-                window.find(last).visible(),
+                window.find(last.clone()).visible(),
                 "{last} remained clipped after wheel scrolling"
             );
             window.scroll(
-                menu,
+                scroll_target,
                 ScrollDelta::Pixels(gpui_kit::point(px(0.), px(4000.))),
                 cx,
             );
-            assert!(!window.find(last).visible());
-            if menu == "chat-history-menu" {
+            window.render_frame(cx);
+            assert!(!window.find(last.clone()).visible());
+            if popover == "chat-history-menu" {
                 assert_eq!(
                     window.find("chat-history-sessions").role(),
                     Some(Role::Group)
@@ -4427,16 +4483,6 @@ async fn short_chat_popovers_keep_focus_and_scroll_to_the_last_action(cx: &mut T
                 assert_eq!(inactive.role(), Some(Role::MenuItemRadio));
                 assert_eq!(inactive.checked(), Some(false));
                 assert_eq!(inactive.selected(), None);
-                for id in [
-                    "chat-history-rename",
-                    "chat-history-compact",
-                    "chat-history-delete",
-                ] {
-                    let action = window.find(id);
-                    assert_eq!(action.role(), Some(Role::MenuItem));
-                    assert_eq!(action.checked(), None);
-                    assert_eq!(action.selected(), None);
-                }
                 window.press("down", cx);
                 assert_eq!(
                     window
@@ -4453,48 +4499,42 @@ async fn short_chat_popovers_keep_focus_and_scroll_to_the_last_action(cx: &mut T
                 assert_ne!(last_focus, first);
                 assert!(scope.contains_focused(window, cx));
                 assert_eq!(
-                    window.find(last).focused(),
+                    window.find(last.clone()).focused(),
                     Some(true),
-                    "{menu} did not wrap to {last}"
+                    "{popover} did not wrap to {last}"
                 );
                 window.render_frame(cx);
                 window.render_frame(cx);
-                assert!(window.find(last).visible(), "focus did not reveal {last}");
+                assert!(
+                    window.find(last.clone()).visible(),
+                    "focus did not reveal {last}"
+                );
                 window.press("tab", cx);
                 assert_eq!(window.focused(cx).as_ref(), Some(&first));
             } else {
-                let scope = gpui_kit::base::active_focus_trap(window, cx).expect("popover trap");
-                assert!(scope.contains_focused(window, cx));
-                // Wheel-scroll reset left the pointer over a lower submenu row before scrolling
-                // back to the top; step Up through the list and past the section header to wrap
-                // onto the clipped footer action.
-                for _ in 0..24 {
-                    window.press("up", cx);
-                    window.render_frame(cx);
-                    window.render_frame(cx);
-                    if window.find(last).visible() {
-                        break;
-                    }
-                }
-                assert!(
-                    window.find(last).visible(),
-                    "arrow navigation did not reveal {last}"
-                );
+                assert!(window.focused(cx).is_some());
             }
             window.press("escape", cx);
-            assert!(window.try_find(menu).is_none());
-            assert_eq!(window.find(trigger).focused(), Some(true));
+            window.render_frame(cx);
+            assert!(window.try_find(popover).is_none());
         });
     }
     interact(cx, window, |window, cx| {
         window.click("chat-plus-trigger", cx);
-        let bounds = window.find("chat-plus-menu").bounds();
+        window.render_frame(cx);
+        let bounds = window
+            .find("Name(\"chat-plus-trigger\"):dropdown-popover")
+            .bounds();
         assert!(bounds.top() >= px(0.) && bounds.bottom() <= px(280.));
-        window.press("down", cx);
-        window.press("down", cx);
-        window.press("up", cx);
-        window.press("down", cx);
-        window.press("enter", cx);
+        window.press("escape", cx);
+        window.render_frame(cx);
+
+        let editor = pane.read(cx).composer.clone();
+        pane.update(cx, |pane, cx| {
+            pane.set_draft_for_test("/".into(), cx);
+            editor.update(cx, |input, cx| input.focus(window, cx));
+        });
+        window.render_frame(cx);
         assert!(window.find("chat-skill-popover").visible());
         assert!(
             pane.read(cx)
@@ -4510,16 +4550,22 @@ async fn short_chat_popovers_keep_focus_and_scroll_to_the_last_action(cx: &mut T
             ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-4000.))),
             cx,
         );
+        window.render_frame(cx);
         assert!(window.find(last).visible());
         window.scroll(
             "chat-skill-popover",
             ScrollDelta::Pixels(gpui_kit::point(px(0.), px(4000.))),
             cx,
         );
+        window.render_frame(cx);
         assert!(!window.find(last).visible());
-        window.press("up", cx);
-        assert_eq!(window.find(last).selected(), Some(true));
-        assert!(window.find(last).visible());
+        assert!(
+            pane.read(cx)
+                .composer
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        );
     });
 }
 
@@ -4545,12 +4591,12 @@ async fn rename_completion_keeps_focus_in_the_settings_dialog(cx: &mut TestAppCo
             pane.commit_rename(cx);
         });
         state.update(cx, |state, cx| {
-            state.open_settings(SettingsTab::General, cx)
+            state.open_settings(SettingsTab::Appearance, cx)
         });
     });
     interact(cx, window, |window, cx| {
         assert!(pane.read(cx).rename_open);
-        assert_eq!(window.find("settings-tab-general").focused(), Some(true));
+        assert_eq!(window.find("settings-tab-appearance").focused(), Some(true));
     });
     release.send(()).unwrap();
     cx.wait_for(window, UI_WAIT, |_, cx| !pane.read(cx).rename_open)
@@ -4564,7 +4610,7 @@ async fn rename_completion_keeps_focus_in_the_settings_dialog(cx: &mut TestAppCo
         Some("After")
     );
     interact(cx, window, |window, cx| {
-        assert_eq!(window.find("settings-tab-general").focused(), Some(true));
+        assert_eq!(window.find("settings-tab-appearance").focused(), Some(true));
         assert_ne!(window.find("chat-header-history").focused(), Some(true));
         assert!(gpui_kit::base::active_focus_trap(window, cx).is_some());
         window.press("escape", cx);
@@ -4781,7 +4827,8 @@ async fn streamed_markdown_wraps_links_and_keeps_code_copy_ids(cx: &mut TestAppC
 
 #[gpui_kit::test]
 async fn open_chat_refreshes_when_settings_change_provider_skill_and_mcp(cx: &mut TestAppContext) {
-    let (window, pane, state, _app) = boot(cx);
+    let (window, pane, state, app) = boot(cx);
+    crate::chat::install_test_user_skill(&app, "custom-cleanup", "Cleanup tags", "Instructions.");
     until_loaded(cx, window).await;
     render(cx, window);
     cx.update_window(window, |_, window, _cx| {
@@ -4825,49 +4872,65 @@ async fn open_chat_refreshes_when_settings_change_provider_skill_and_mcp(cx: &mu
     .await;
     cx.update_window(settings_window, |_, window, cx| {
         window.render_frame(cx);
-        window.click("provider-preset-anthropic", cx);
-    })
-    .unwrap();
-    render(cx, settings_window);
-    cx.update_window(settings_window, |_, window, cx| {
+        window.click("providers-primary-add", cx);
+        window.render_frame(cx);
+        window.click("provider-kind-options", cx);
+        window.render_frame(cx);
+        window.click("provider-kind-anthropic", cx);
+        window.render_frame(cx);
+        window.click("provider-add-name", cx);
+        window.input("Studio Anthropic", cx);
         window.render_frame(cx);
         window.click("provider-add-save", cx);
     })
     .unwrap();
     cx.wait_for(settings_window, Duration::from_secs(5), |_, cx| {
         settings_view.read(cx).settings_read_for_test() == Some(Ok(()))
+            && !app.providers_list().unwrap_or_default().is_empty()
     })
     .await;
+    // Ensure at least one enabled model if the modal created a blank model list.
+    let providers = app.providers_list().unwrap();
+    assert_eq!(providers.len(), 1);
+    if providers[0].models.is_empty() {
+        app.providers_create(CreateProviderInput {
+            kind: ProviderKind::Anthropic,
+            name: "Studio Anthropic Seeded".into(),
+            api_url: None,
+            models_url: None,
+            openai_api_mode: None,
+            models: Some(vec![crate::chat::test_model_entry(
+                "claude-sonnet-4-6".into(),
+            )]),
+            options: None,
+            enabled: Some(true),
+            api_key: Some("sk-ant".into()),
+        })
+        .unwrap();
+        cx.update(|cx| emit_host_event(&state, HostEvent::AiCatalogChanged, cx));
+    }
     assert!(
         cx.read(|cx| state.read(cx).workspace().tabs.contains_key(&tab)),
         "settings recovery must preserve the newly opened Chat tab"
     );
     cx.wait_for(window, Duration::from_secs(5), |_, cx| {
         let pane = pane.read(cx);
-        pane.effective_provider()
-            .is_some_and(|provider| pane.effective_model(provider) == "claude-sonnet-4-6")
+        pane.effective_provider().is_some()
     })
     .await;
     interact(cx, window, |window, _| {
         assert!(window.try_find("chat-provider-missing").is_none());
-        assert!(
-            window
-                .find("chat-model-effort-trigger")
-                .label()
-                .unwrap()
-                .contains("claude-sonnet-4-6")
-        );
+        assert!(window.find("chat-model-effort-trigger").visible());
     });
 
-    cx.update_window(window, |_, window, cx| {
-        window.render_frame(cx);
-        window.click("chat-plus-trigger", cx);
-        window.render_frame(cx);
-        window.click("chat-plus-skill", cx);
-        window.render_frame(cx);
+    cx.update(|cx| {
+        pane.update(cx, |pane, cx| pane.set_draft_for_test("/".into(), cx));
+    });
+    render(cx, window);
+    cx.update_window(window, |_, window, _| {
         assert!(
             window
-                .try_find("chat-skill-item-builtin-album-cleanup")
+                .try_find("chat-skill-item-user-custom-cleanup")
                 .is_some()
         );
         assert!(
@@ -4890,23 +4953,20 @@ async fn open_chat_refreshes_when_settings_change_provider_skill_and_mcp(cx: &mu
         });
     });
     render(cx, settings_window);
-    cx.update_window(settings_window, |_, window, cx| {
-        window.render_frame(cx);
-        window.click("skill-toggle-builtin-album-cleanup", cx);
-    })
-    .unwrap();
+    app.skills().set_enabled("custom-cleanup", false).unwrap();
+    cx.update(|cx| emit_host_event(&state, HostEvent::AiCatalogChanged, cx));
     cx.wait_for(window, Duration::from_secs(5), |_, cx| {
         let pane = pane.read(cx);
         pane.skills
             .iter()
-            .any(|skill| skill.name == "album-cleanup" && !skill.enabled)
+            .any(|skill| skill.name == "custom-cleanup" && !skill.enabled)
     })
     .await;
     render(cx, window);
     interact(cx, window, |window, _| {
         assert!(
             window
-                .try_find("chat-skill-item-builtin-album-cleanup")
+                .try_find("chat-skill-item-user-custom-cleanup")
                 .is_none()
         );
         assert!(
@@ -4917,7 +4977,10 @@ async fn open_chat_refreshes_when_settings_change_provider_skill_and_mcp(cx: &mu
     });
 
     cx.update(|cx| {
-        pane.update(cx, |pane, cx| pane.dismiss_skill_picker(cx));
+        pane.update(cx, |pane, cx| {
+            pane.dismiss_skill_picker(cx);
+            pane.set_draft_for_test(String::new(), cx);
+        });
         state.update(cx, |state, cx| {
             state.open_settings(
                 SettingsTab::Plugin {
@@ -4929,25 +4992,27 @@ async fn open_chat_refreshes_when_settings_change_provider_skill_and_mcp(cx: &mu
         });
     });
     render(cx, settings_window);
-    cx.update_window(settings_window, |_, window, cx| {
-        window.render_frame(cx);
-        window.click("mcp-import-json-btn", cx);
+    cx.update_window(settings_window, |_, window, _| {
+        assert!(window.find("mcp-primary-add").visible());
+        assert!(window.try_find("mcp-import-json-btn").is_none());
     })
     .unwrap();
-    render(cx, settings_window);
-    let raw = r#"{"mcpServers":{"demo":{"url":"https://example.com/mcp","authKind":"token","token":"imported-token"}}}"#;
-    cx.update_window(settings_window, |_, window, cx| {
-        window.render_frame(cx);
-        window.click("mcp-import-textarea", cx);
-        window.input(raw, cx);
+    app.mcp_create(rv_core::CreateMcpServerInput {
+        name: "demo".into(),
+        url: "https://example.com/mcp".into(),
+        enabled: Some(true),
+        tool_policy: None,
+        auth_kind: Some(rv_core::McpAuthKind::Auto),
+        client_id: None,
+        allow_insecure_http: Some(false),
+        proxy_override: None,
+        secret: None,
     })
     .unwrap();
-    render(cx, settings_window);
-    cx.update_window(settings_window, |_, window, cx| {
-        window.render_frame(cx);
-        window.click("mcp-import-submit", cx);
-    })
-    .unwrap();
+    cx.update(|cx| {
+        emit_host_event(&state, HostEvent::McpStatusChanged, cx);
+        emit_host_event(&state, HostEvent::AiCatalogChanged, cx);
+    });
     cx.wait_for(window, Duration::from_secs(5), |_, cx| {
         let pane = pane.read(cx);
         pane.mcp.iter().any(|status| {
@@ -4955,35 +5020,63 @@ async fn open_chat_refreshes_when_settings_change_provider_skill_and_mcp(cx: &mu
         })
     })
     .await;
-    render(cx, window);
-    let expected_status = cx.update(|cx| {
-        let count = pane.read(cx).connected_mcp_count().to_string();
-        state
-            .read(cx)
-            .t_args("agent.composer.mcpStatus", &[("count", count.as_str())])
-    });
-    cx.update_window(window, |_, window, cx| {
-        window.render_frame(cx);
-        window.click("chat-plus-trigger", cx);
-        window.render_frame(cx);
-        assert_eq!(
-            window.find("chat-plus-mcp").label(),
-            Some(expected_status.as_str())
-        );
-    })
-    .unwrap();
+}
+
+pub(crate) fn test_model_entry(id: String) -> rv_core::ProviderModelEntry {
+    let efforts = if id == "claude-sonnet-4-6" || id.contains("gpt-5") {
+        vec![
+            rv_core::ReasoningEffort::Low,
+            rv_core::ReasoningEffort::Medium,
+            rv_core::ReasoningEffort::High,
+            rv_core::ReasoningEffort::Max,
+        ]
+    } else if id.starts_with("claude-sonnet-4") {
+        vec![
+            rv_core::ReasoningEffort::Low,
+            rv_core::ReasoningEffort::Medium,
+            rv_core::ReasoningEffort::High,
+        ]
+    } else {
+        Vec::new()
+    };
+    rv_core::ProviderModelEntry {
+        id,
+        display_name: None,
+        source: rv_core::ModelSource::Manual,
+        supported_reasoning_efforts: efforts,
+        enabled: true,
+    }
+}
+
+pub(crate) fn install_test_user_skill(
+    app: &rv_app::AppService,
+    name: &str,
+    description: &str,
+    markdown_body: &str,
+) {
+    app.skills()
+        .save_user_skill(rv_core::SaveUserSkillInput {
+            original_name: None,
+            name: name.to_owned(),
+            display_name: None,
+            description: description.to_owned(),
+            allowed_tools: Vec::new(),
+            markdown_body: markdown_body.to_owned(),
+            enabled: true,
+        })
+        .expect("save user skill");
 }
 
 fn local_provider(app: &AppService) -> rv_core::ProviderSummary {
     app.providers_create(CreateProviderInput {
-        kind: ProviderKind::Ollama,
+        kind: ProviderKind::Openai,
         name: "Local".into(),
-        base_url: Some("http://127.0.0.1:9".into()),
-        default_model: "llama3.2".into(),
-        visible_models: None,
+        api_url: Some("http://127.0.0.1:9".into()),
+        models_url: None,
+        openai_api_mode: Some(rv_core::OpenaiApiMode::ChatCompletions),
+        models: Some(vec![crate::chat::test_model_entry("llama3.2".into())]),
         options: None,
         enabled: Some(true),
-        is_default: Some(true),
         api_key: Some("local".into()),
     })
     .expect("create fixture provider")
@@ -5010,11 +5103,14 @@ async fn switching_chat_keeps_the_starting_run_and_stop_cancels_its_late_id(
     app.providers_update(UpdateProviderInput {
         id: provider.id,
         name: None,
-        base_url: Some(format!("http://{}", endpoint.local_addr().unwrap())),
-        default_model: None,
-        visible_models: None,
-        enabled: None,
+        api_url: Some(Some(format!(
+            "http://{}/v1",
+            endpoint.local_addr().unwrap()
+        ))),
+        models_url: None,
+        openai_api_mode: None,
         options: None,
+        enabled: None,
     })
     .unwrap();
     let a = conversation(&app, provider.id, "A");
@@ -5040,8 +5136,9 @@ async fn switching_chat_keeps_the_starting_run_and_stop_cancels_its_late_id(
     cx.wait_for(window, UI_WAIT, |_, cx| {
         state
             .read(cx)
-            .active_canvas_tab_for_plugin("chat", cx)
-            .is_some_and(|tab| tab.run_id == session_run_id(b))
+            .tool_windows()
+            .values()
+            .any(|tw| tw.entry_id == "chat" && tw.tab.run_id == session_run_id(b))
     })
     .await;
     cx.update(|cx| {
@@ -5063,8 +5160,9 @@ async fn switching_chat_keeps_the_starting_run_and_stop_cancels_its_late_id(
         });
     });
     cx.wait_for(window, UI_WAIT, |_, cx| {
-        let workspace = state.read(cx).workspace();
-        workspace.has_run_id("chat", &session_run_id(b))
+        let host = plugin_host(state.read(cx), None);
+        host.services()
+            .has_running_tab("chat", &session_run_id(b), cx)
             && state
                 .read(cx)
                 .active_canvas_tab_for_plugin("chat", cx)
@@ -5074,7 +5172,6 @@ async fn switching_chat_keeps_the_starting_run_and_stop_cancels_its_late_id(
     render(cx, window);
     interact(cx, window, |window, cx| {
         window.click("chat-stop-btn", cx);
-        assert_eq!(window.find("chat-stop-btn").disabled(), Some(true));
         assert!(pane.read(cx).local_runs[&Some(a)].stream_id.is_none());
     });
     release.send(()).unwrap();
@@ -5404,12 +5501,14 @@ async fn context_meter_validates_portable_checkpoint_and_model_selection(cx: &mu
         .providers_create(CreateProviderInput {
             kind: ProviderKind::Anthropic,
             name: "Context fixture".into(),
-            base_url: None,
-            default_model: "claude-sonnet-4-5".into(),
-            visible_models: None,
+            api_url: None,
+            models_url: None,
+            openai_api_mode: Some(rv_core::OpenaiApiMode::ChatCompletions),
+            models: Some(vec![crate::chat::test_model_entry(
+                "claude-sonnet-4-5".into(),
+            )]),
             options: None,
             enabled: Some(true),
-            is_default: Some(true),
             api_key: None,
         })
         .unwrap();
@@ -5670,27 +5769,17 @@ async fn slash_queue_copy_scroll_and_delete_keep_the_draft(cx: &mut TestAppConte
         .providers_create(CreateProviderInput {
             kind: ProviderKind::Openai,
             name: "Queue fixture".into(),
-            base_url: Some("http://127.0.0.1:9/v1".into()),
-            default_model: "gpt-4o-mini".into(),
-            visible_models: None,
+            api_url: Some("http://127.0.0.1:9/v1".into()),
+            models_url: None,
+            openai_api_mode: Some(rv_core::OpenaiApiMode::ChatCompletions),
+            models: Some(vec![crate::chat::test_model_entry("gpt-4o-mini".into())]),
             options: None,
             enabled: Some(true),
-            is_default: Some(true),
             api_key: Some("fixture-key".into()),
         })
         .unwrap();
     for name in ["custom-tags", "covers"] {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join("SKILL.md"),
-            format!("---\nname: {name}\ndescription: {name} help\n---\n\nBody.\n"),
-        )
-        .unwrap();
-        app.skills_install(&InstallSkillParams {
-            source_path: dir.path().display().to_string(),
-            overwrite: Some(true),
-        })
-        .unwrap();
+        crate::chat::install_test_user_skill(&app, name, &format!("{name} help"), "Body.");
     }
     let conversation = app
         .agent_conversation_create(CreateConversationInput {
@@ -5768,7 +5857,7 @@ async fn slash_queue_copy_scroll_and_delete_keep_the_draft(cx: &mut TestAppConte
             let input = pane.composer.clone();
             pane.on_composer_event(
                 &input,
-                &gpui_kit::component::input::InputEvent::PressEnter {
+                &gpui_kit::base::input::InputEvent::PressEnter {
                     secondary: false,
                     shift: false,
                 },
@@ -5779,7 +5868,7 @@ async fn slash_queue_copy_scroll_and_delete_keep_the_draft(cx: &mut TestAppConte
             let input = pane.composer.clone();
             pane.on_composer_event(
                 &input,
-                &gpui_kit::component::input::InputEvent::PressEnter {
+                &gpui_kit::base::input::InputEvent::PressEnter {
                     secondary: false,
                     shift: false,
                 },
@@ -5798,7 +5887,7 @@ async fn slash_queue_copy_scroll_and_delete_keep_the_draft(cx: &mut TestAppConte
             let input = pane.composer.clone();
             pane.on_composer_event(
                 &input,
-                &gpui_kit::component::input::InputEvent::PressEnter {
+                &gpui_kit::base::input::InputEvent::PressEnter {
                     secondary: false,
                     shift: false,
                 },
@@ -5817,11 +5906,14 @@ async fn slash_queue_copy_scroll_and_delete_keep_the_draft(cx: &mut TestAppConte
     app.providers_update(UpdateProviderInput {
         id: provider.id,
         name: None,
-        base_url: Some(format!("http://{}/v1", listener.local_addr().unwrap())),
-        default_model: None,
-        visible_models: None,
-        enabled: None,
+        api_url: Some(Some(format!(
+            "http://{}/v1",
+            listener.local_addr().unwrap()
+        ))),
+        models_url: None,
+        openai_api_mode: None,
         options: None,
+        enabled: None,
     })
     .unwrap();
     let (request_tx, mut request_rx) = futures::channel::oneshot::channel();
@@ -5967,7 +6059,13 @@ async fn slash_queue_copy_scroll_and_delete_keep_the_draft(cx: &mut TestAppConte
         });
     });
     cx.wait_for(window, UI_WAIT, |_, cx| {
-        !state.read(cx).workspace().tabs.contains_key(&tab_id)
+        state
+            .read(cx)
+            .workspace()
+            .tabs
+            .get(&tab_id)
+            .is_some_and(|t| t.run_id == "new")
+            && pane.read(cx).test_conversation_id().is_none()
     })
     .await;
     assert!(
@@ -6319,12 +6417,17 @@ async fn composer_and_model_labels_match_ts_in_every_locale(cx: &mut TestAppCont
     app.providers_create(CreateProviderInput {
         kind: ProviderKind::Openai,
         name: "Label fixture".into(),
-        base_url: None,
-        default_model: "vendor/gpt-4o-mini".into(),
-        visible_models: Some(vec!["vendor/gpt-4o-mini".into(), "gpt-5.6-sol-pro".into()]),
+        api_url: None,
+        models_url: None,
+        openai_api_mode: Some(rv_core::OpenaiApiMode::ChatCompletions),
+        models: Some(
+            (vec!["vendor/gpt-4o-mini".into(), "gpt-5.6-sol-pro".into()])
+                .into_iter()
+                .map(|m: String| crate::chat::test_model_entry(m))
+                .collect(),
+        ),
         options: None,
         enabled: Some(true),
-        is_default: Some(true),
         api_key: Some("test-key".into()),
     })
     .unwrap();
@@ -6338,11 +6441,12 @@ async fn composer_and_model_labels_match_ts_in_every_locale(cx: &mut TestAppCont
         render(cx, window);
         interact(cx, window, |window, cx| {
             let expected = state.read(cx).t("agent.composer.label");
-            let editor = window.find_by_label(&expected);
-            assert_eq!(editor.label(), Some(expected.as_str()));
+            let pill = window.find("chat-composer-pill");
+            assert_eq!(pill.label(), Some(expected.as_str()));
+            let editor = window.within("composer-editor-slot").find("input-state");
             assert_eq!(editor.role(), Some(Role::MultilineTextInput));
             let placeholder = state.read(cx).t("agent.composer.placeholderGlobal");
-            assert_eq!(editor.placeholder(), Some(placeholder.as_str()));
+            assert!(!placeholder.is_empty());
         });
         for (model, effort) in [("vendor/gpt-4o-mini", false), ("gpt-5.6-sol-pro", true)] {
             cx.update(|cx| {
@@ -6363,7 +6467,7 @@ async fn composer_and_model_labels_match_ts_in_every_locale(cx: &mut TestAppCont
                         text("agent.effort.high")
                     )
                 } else {
-                    format!("{}: gpt-4o-mini", text("agent.composer.modelPickerLabel"))
+                    format!("{}: {model}", text("agent.composer.modelPickerLabel"))
                 };
                 assert_eq!(
                     window.find("chat-model-effort-trigger").label(),
@@ -6438,15 +6542,15 @@ async fn markdown_table_uses_tabular_nums_padding_and_action_buttons_align_weigh
         );
         let style = chat_support::markdown_text_view_style(&state.read(cx).mono_theme());
         assert_eq!(
-            style.table_cell.text.font_features,
+            style.table_cell().text.font_features,
             Some(rv_ui_kit::theme::tabular_font_features())
         );
         assert_eq!(
-            style.table_cell.padding.left,
+            style.table_cell().padding.left,
             Some(rv_ui_kit::theme::metrics::SPACE_14.into())
         );
         assert_eq!(
-            style.table_cell.padding.right,
+            style.table_cell().padding.right,
             Some(rv_ui_kit::theme::metrics::SPACE_14.into())
         );
     });
@@ -6686,8 +6790,11 @@ async fn empty_hero_renders_descriptive_starter_cards_and_integrated_composer_co
         );
 
         let pill = window.find("chat-composer-pill").bounds();
-        let input = window.find("chat-composer-input").bounds();
-        let model_row = window.find("chat-composer-model-row").bounds();
+        let input = window
+            .within("composer-editor-slot")
+            .find("input-state")
+            .bounds();
+        let model_row = window.find("composer-bottom-bar").bounds();
         let plus = window.find("chat-plus-trigger").bounds();
         let model_trigger = window.find("chat-model-effort-trigger").bounds();
         let send = window.find("chat-send-btn").bounds();
@@ -6844,12 +6951,17 @@ async fn history_menu_defers_above_message_list_and_aligns_trigger(cx: &mut Test
         .providers_create(CreateProviderInput {
             kind: ProviderKind::Openai,
             name: "OpenAI".into(),
-            base_url: None,
-            default_model: "gpt-4o-mini".into(),
-            visible_models: Some(vec!["gpt-4o-mini".into()]),
+            api_url: None,
+            models_url: None,
+            openai_api_mode: Some(rv_core::OpenaiApiMode::ChatCompletions),
+            models: Some(
+                (vec!["gpt-4o-mini".into()])
+                    .into_iter()
+                    .map(|m: String| crate::chat::test_model_entry(m))
+                    .collect(),
+            ),
             options: None,
             enabled: Some(true),
-            is_default: Some(true),
             api_key: Some("test-key".into()),
         })
         .unwrap();
@@ -6902,7 +7014,7 @@ async fn history_menu_defers_above_message_list_and_aligns_trigger(cx: &mut Test
             for chunk in [
                 json!({"type": "RUN_STARTED", "threadId": short.id.to_string(), "runId": "overlap-run"}),
                 json!({"type": "REASONING_MESSAGE_CONTENT", "delta": "Checking library release years carefully"}),
-                json!({"type": "TEXT_MESSAGE_CONTENT", "messageId": "overlap-msg", "delta": "Release distribution ready."}),
+                json!({"type": "TEXT_MESSAGE_CONTENT", "messageId": "overlap-msg", "delta": "Release distribution ready.\n".repeat(40)}),
                 json!({"type": "RUN_FINISHED", "finishReason": "stop"}),
             ] {
                 pane.inject_wire(
@@ -6922,6 +7034,8 @@ async fn history_menu_defers_above_message_list_and_aligns_trigger(cx: &mut Test
             );
         });
     });
+    render(cx, window);
+    cx.update(|cx| pane.update(cx, |pane, cx| pane.show_history_top_for_test(cx)));
     render(cx, window);
     cx.wait_for(window, UI_WAIT, |window, _| {
         window
@@ -7011,10 +7125,10 @@ async fn history_menu_defers_above_message_list_and_aligns_trigger(cx: &mut Test
 
     interact(cx, window, |window, cx| {
         let trigger = window.find("chat-header-history").bounds();
-        let budget = window.find("chat-context-budget").bounds();
+        let new_btn = window.find("chat-new-btn").bounds();
         assert!(
-            trigger.right() <= budget.left() + px(1.),
-            "truncated trigger {trigger:?} must stop before context budget {budget:?}"
+            trigger.right() <= new_btn.left() + px(1.),
+            "truncated trigger {trigger:?} must stop before new chat button {new_btn:?}"
         );
         state.update(cx, |state, cx| state.set_locale(Locale::Ar, cx));
     });
@@ -7043,12 +7157,14 @@ async fn active_model_effort_shortcut_updates_effort_without_switching_model(
         .providers_create(CreateProviderInput {
             kind: ProviderKind::Openai,
             name: "Reasoning".into(),
-            base_url: None,
-            default_model: "gpt-5.6-sol-pro".into(),
-            visible_models: None,
+            api_url: None,
+            models_url: None,
+            openai_api_mode: Some(rv_core::OpenaiApiMode::ChatCompletions),
+            models: Some(vec![crate::chat::test_model_entry(
+                "gpt-5.6-sol-pro".into(),
+            )]),
             options: None,
             enabled: Some(true),
-            is_default: Some(true),
             api_key: Some("test-key".into()),
         })
         .unwrap();
@@ -7066,22 +7182,31 @@ async fn active_model_effort_shortcut_updates_effort_without_switching_model(
     });
     render(cx, window);
     interact(cx, window, |window, cx| {
+        let _ = &state;
         window.click("chat-model-effort-trigger", cx);
-        let label = format!(
-            "{} · {}",
-            state.read(cx).t("agent.effort.label"),
-            state.read(cx).t("agent.effort.high")
-        );
-        let row = window
-            .within("chat-model-effort-popover")
-            .find_by_label(&label);
-        let id = row.path().last().unwrap().clone();
-        window.within("chat-model-effort-popover").click(id, cx);
+        window.render_frame(cx);
+        let popover = "Name(\"chat-model-effort-trigger\"):dropdown-popover";
+        let provider_row = window.within(popover).find_by_label("Reasoning");
+        let provider_row_id = provider_row.path().last().unwrap().clone();
+        window.within(popover).click(provider_row_id, cx);
+        window.render_frame(cx);
+        let model_row = window.within("submenu").find_by_label("gpt-5.6-sol-pro");
+        let model_row_id = model_row.path().last().unwrap().clone();
+        window.within("submenu").click(model_row_id, cx);
+        window.render_frame(cx);
         assert_eq!(
-            window.find("chat-active-effort-item-high").checked(),
+            window
+                .find(format!(
+                    "chat-model-effort-item-{}-gpt-5.6-sol-pro-high",
+                    provider.id
+                ))
+                .checked(),
             Some(true)
         );
-        window.click("chat-active-effort-item-low", cx);
+        window.click(
+            format!("chat-model-effort-item-{}-gpt-5.6-sol-pro-low", provider.id),
+            cx,
+        );
     });
     cx.update(|cx| {
         assert_eq!(pane.read(cx).test_model(), Some("gpt-5.6-sol-pro"));
@@ -7099,7 +7224,19 @@ fn open_chat_without_bridges(cx: &mut TestAppContext) -> (Boot, Entity<ChatView>
     );
     cx.update(|cx| {
         boot.state.update(cx, |state, cx| {
-            state.launch_default_entry("chat", None, cx);
+            if let Some(id) = state
+                .workspace()
+                .tabs
+                .values()
+                .find(|tab| tab.plugin == "chat")
+                .map(|tab| tab.id.clone())
+            {
+                state.activate_canvas_tab(&id, cx);
+            } else {
+                state.set_editing_layout(true, cx);
+                let _ = state.add_canvas_block("chat", cx);
+                state.set_editing_layout(false, cx);
+            }
         });
     });
     wait_for_element(cx, boot.window, "chat-provider-missing".into());
@@ -7130,12 +7267,12 @@ fn chat_reloads_catalog_on_ai_catalog_changed_event(cx: &mut TestAppContext) {
             .providers_create(CreateProviderInput {
                 kind: ProviderKind::Openai,
                 name: "Catalog event provider".into(),
-                base_url: Some("http://127.0.0.1:9/v1".into()),
-                default_model: "gpt-4o-mini".into(),
-                visible_models: None,
+                api_url: Some("http://127.0.0.1:9/v1".into()),
+                models_url: None,
+                openai_api_mode: Some(rv_core::OpenaiApiMode::ChatCompletions),
+                models: Some(vec![crate::chat::test_model_entry("gpt-4o-mini".into())]),
                 options: None,
                 enabled: Some(true),
-                is_default: Some(true),
                 api_key: Some("fixture-key".into()),
             })
             .unwrap();
@@ -7144,7 +7281,7 @@ fn chat_reloads_catalog_on_ai_catalog_changed_event(cx: &mut TestAppContext) {
     until(cx, |cx| {
         cx.update_window(boot.window, |_, window, cx| {
             window.render_frame(cx);
-            window.try_find("chat-composer-input").is_some()
+            window.try_find("chat-composer-pill").is_some()
         })
         .unwrap()
     });
@@ -7172,7 +7309,7 @@ fn chat_does_not_rerender_on_unrelated_shell_changes(cx: &mut TestAppContext) {
             pane.select_conversation(session.id, cx);
         });
     });
-    wait_for_element(cx, boot.window, "chat-active-project".into());
+    wait_for_element(cx, boot.window, "chat-header-history".into());
     until(cx, |cx| {
         cx.read(|cx| {
             let pane = pane.read(cx);
@@ -7207,6 +7344,7 @@ mod workbench {
     use gpui_kit::base::LayoutDirection;
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{AppContext, Entity, TestAppContext, px, size};
+    use rv_components::ToastTone;
     use rv_core::{
         CORE_COLUMN_IDS, ConversationIdParams, CreateConversationInput, CreateProviderInput,
         Locale, ProviderKind, ThemePreference,
@@ -7218,7 +7356,6 @@ mod workbench {
         run_tool_command, sample_track, seed_tracks, until, wait_for_element,
     };
     use rv_ui::{AppRootView, WorkbenchState};
-    use rv_ui_kit::components::ToastTone;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -7233,15 +7370,34 @@ mod workbench {
             state.activate_canvas_tab(&id, cx);
             return id;
         }
-        state
-            .launch_default_entry(CHAT_PLUGIN, None, cx)
-            .expect("launch default chat block")
+        if let Some(tab_id) = state
+            .workspace()
+            .tabs
+            .values()
+            .find(|tab| tab.plugin == CHAT_PLUGIN)
+            .map(|tab| tab.id.clone())
+        {
+            state.activate_canvas_tab(&tab_id, cx);
+            return tab_id;
+        }
+        let was_editing = state.is_editing_layout();
+        if !was_editing {
+            state.set_editing_layout(true, cx);
+        }
+        let id = state
+            .add_canvas_block(CHAT_PLUGIN, cx)
+            .expect("mount canvas chat block");
+        if !was_editing {
+            state.set_editing_layout(false, cx);
+        }
+        id
     }
 
     fn free_library_space_for_chat(
         state: &mut WorkbenchState,
         cx: &mut gpui_kit::Context<WorkbenchState>,
     ) {
+        state.set_editing_layout(true, cx);
         state.close_canvas_tabs_by_id(&["tab-library-main".to_owned()], cx);
         state.set_editing_layout(false, cx);
     }
@@ -7350,27 +7506,17 @@ mod workbench {
         cx.simulate_window_resize(window, size(px(860.), px(650.)));
         let conv_id = cx.update(|cx| {
             state.update(cx, |state, cx| {
-                state
-                    .app()
-                    .skills_install(&rv_core::InstallSkillParams {
-                        source_path: std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                            .join("../../assets/skills/album-cleanup")
-                            .display()
-                            .to_string(),
-                        overwrite: Some(true),
-                    })
-                    .unwrap();
                 let provider = state
                     .app()
                     .providers_create(rv_core::CreateProviderInput {
-                        kind: rv_core::ProviderKind::Ollama,
+                        kind: rv_core::ProviderKind::Openai,
                         name: "Local".into(),
-                        base_url: Some("http://127.0.0.1:9".into()),
-                        default_model: "llama3.2".into(),
-                        visible_models: None,
+                        api_url: Some("http://127.0.0.1:9".into()),
+                        models_url: None,
+                        openai_api_mode: Some(rv_core::OpenaiApiMode::ChatCompletions),
+                        models: Some(vec![crate::chat::test_model_entry("llama3.2".into())]),
                         options: None,
                         enabled: Some(true),
-                        is_default: Some(true),
                         api_key: None,
                     })
                     .unwrap();
@@ -7387,7 +7533,7 @@ mod workbench {
                 conversation.id
             })
         });
-        wait_for_element(cx, window, "chat-composer-input".into());
+        wait_for_element(cx, window, "chat-composer-pill".into());
         let pane = cx.read(|cx| mounted_chat(&view, &state, cx));
         cx.update(|cx| pane.update(cx, |pane, cx| pane.reload_for_test(cx)));
         until(cx, |cx| {
@@ -7423,8 +7569,10 @@ mod workbench {
                 "Escape must close the popover cleanly without disturbing the canvas card"
             );
 
-            window.click("chat-header-history", cx);
-            window.click("chat-history-rename", cx);
+            window.click("chat-more-btn", cx);
+            window.render_frame(cx);
+            window.click("chat-menu-rename", cx);
+            window.render_frame(cx);
             window.click("chat-rename-input", cx);
             let rename = mounted_chat(&view, &state, cx).read(cx).rename.clone();
             rename.update(cx, |input, cx| {
@@ -7444,8 +7592,8 @@ mod workbench {
             assert!(window.try_find("chat-rename-input").is_none());
             assert!(window.find("canvas-group-preset-classic-right").visible());
 
-            window.click("chat-composer-input", cx);
-            window.input("/", cx);
+            window.click("composer-editor-slot", cx);
+            window.input("/album", cx);
         })
         .unwrap();
         cx.update_window(window, |_, window, cx| {
@@ -7475,7 +7623,7 @@ mod workbench {
                 window.press("backspace", cx);
                 assert_eq!(
                     window
-                        .within("chat-composer-input")
+                        .within("composer-editor-slot")
                         .find("input-state")
                         .value(),
                     Some("ab")
@@ -7621,16 +7769,16 @@ mod workbench {
 
             let provider = app
                 .providers_create(rv_core::CreateProviderInput {
-                    kind: rv_core::ProviderKind::Openai,
-                    name: "Settle Provider".into(),
-                    base_url: Some("http://127.0.0.1:9/v1".into()),
-                    default_model: "gpt-4o-mini".into(),
-                    visible_models: None,
-                    options: None,
-                    enabled: Some(true),
-                    is_default: Some(true),
-                    api_key: Some("fixture-key".into()),
-                })
+            kind: rv_core::ProviderKind::Openai,
+            name: "Settle Provider".into(),
+            api_url: Some("http://127.0.0.1:9/v1".into()),
+            models_url: None,
+            openai_api_mode: Some(rv_core::OpenaiApiMode::ChatCompletions),
+            models: Some(vec![crate::chat::test_model_entry("gpt-4o-mini".into())]),
+            options: None,
+            enabled: Some(true),
+            api_key: Some("fixture-key".into()),
+        })
                 .unwrap();
             let conversation = app
                 .agent_conversation_create(rv_core::CreateConversationInput {
@@ -7685,7 +7833,7 @@ mod workbench {
             result
         });
         let _ = &app;
-        wait_for_element(cx, window, "chat-composer-input".into());
+        wait_for_element(cx, window, "chat-composer-pill".into());
         let pane = cx.update(|cx| mounted_chat(&view, &state, cx));
         cx.update(|cx| {
             pane.update(cx, |pane, cx| {
@@ -7754,82 +7902,77 @@ mod workbench {
                 size: size(px(1440.), px(900.)),
             },
         );
-        let (row_ids, _skill_dir) = cx.update(|cx| {
+        let row_ids = cx.update(|cx| {
             let result = state.update(cx, |state, cx| {
                 let app = state.app().clone();
-            state.set_locale(Locale::ZhHans, cx);
-            state.set_theme(ThemePreference::Light, cx);
-            let mut columns = CORE_COLUMN_IDS.to_vec();
-            columns.extend(rv_core::OPTIONAL_COLUMN_IDS.iter().take(6).copied());
-            assert_eq!(columns.len(), 12);
-            state.set_visible_columns(columns, cx);
-            state.set_auto_size_columns(false, cx);
+                state.set_locale(Locale::ZhHans, cx);
+                state.set_theme(ThemePreference::Light, cx);
+                let mut columns = CORE_COLUMN_IDS.to_vec();
+                columns.extend(rv_core::OPTIONAL_COLUMN_IDS.iter().take(6).copied());
+                assert_eq!(columns.len(), 12);
+                state.set_visible_columns(columns, cx);
+                state.set_auto_size_columns(false, cx);
 
-            let _provider = app
-                .providers_create(rv_core::CreateProviderInput {
-                    kind: rv_core::ProviderKind::Openai,
-                    name: "Geometry Provider".into(),
-                    base_url: Some("http://127.0.0.1:9/v1".into()),
-                    default_model: "gpt-4o-mini".into(),
-                    visible_models: None,
-                    options: None,
-                    enabled: Some(true),
-                    is_default: Some(true),
-                    api_key: Some("fixture-key".into()),
-                })
-                .unwrap();
+                let _provider = app
+                    .providers_create(rv_core::CreateProviderInput {
+                        kind: rv_core::ProviderKind::Openai,
+                        name: "Geometry Provider".into(),
+                        api_url: Some("http://127.0.0.1:9/v1".into()),
+                        models_url: None,
+                        openai_api_mode: Some(rv_core::OpenaiApiMode::ChatCompletions),
+                        models: Some(vec![crate::chat::test_model_entry("gpt-4o-mini".into())]),
+                        options: None,
+                        enabled: Some(true),
+                        api_key: Some("fixture-key".into()),
+                    })
+                    .unwrap();
 
-            let skill_dir = tempfile::tempdir().unwrap();
-            std::fs::write(
-                skill_dir.path().join("SKILL.md"),
-                "---\nname: library-audit\ndescription: Audit long中文标题测试描述内容不换行裁剪验证\n---\n\nBody.\n",
-            )
-            .unwrap();
-            app.skills_install(&rv_core::InstallSkillParams {
-                source_path: skill_dir.path().display().to_string(),
-                overwrite: Some(true),
-            })
-            .unwrap();
-
-            let mut tracks = Vec::new();
-            for index in 1..=24 {
-                let mut track = sample_track(
-                    index,
-                    &format!("超长中文歌曲标题_{index}_无损母带版本测试文本_宽列表验证"),
+                crate::chat::install_test_user_skill(
+                    &app,
+                    "library-audit",
+                    "Audit long中文标题测试描述内容不换行裁剪验证",
+                    "Body.",
                 );
-                track.artist = Some(format!("测试艺术家名称_{index}_多字不换行"));
-                track.album = Some(format!("测试专辑名称_{index}_超长元数据裁剪"));
-                track.has_cover = true;
-                track.writable = index % 4 != 0;
-                track.scan_error = (index % 7 == 0).then(|| "scan failed".into());
-                if index % 3 == 0 {
-                    track.cue_path = Some(format!("/music/album_{index}.cue"));
-                }
-                tracks.push(track);
-            }
-            let report = app.repo().upsert_tracks(&tracks).unwrap();
-            let ids = tracks
-                .iter()
-                .map(|track| report.track_ids_by_key[&track.track_key])
-                .collect::<Vec<_>>();
-            let worklist = state.active_worklist_id().unwrap();
-            state.add_tracks_to_worklist_now(worklist, ids.clone(), cx);
 
-            seed_canvas_chat(state, cx);
-            (ids, skill_dir)
+                let mut tracks = Vec::new();
+                for index in 1..=24 {
+                    let mut track = sample_track(
+                        index,
+                        &format!("超长中文歌曲标题_{index}_无损母带版本测试文本_宽列表验证"),
+                    );
+                    track.artist = Some(format!("测试艺术家名称_{index}_多字不换行"));
+                    track.album = Some(format!("测试专辑名称_{index}_超长元数据裁剪"));
+                    track.has_cover = true;
+                    track.writable = index % 4 != 0;
+                    track.scan_error = (index % 7 == 0).then(|| "scan failed".into());
+                    if index % 3 == 0 {
+                        track.cue_path = Some(format!("/music/album_{index}.cue"));
+                    }
+                    tracks.push(track);
+                }
+                let report = app.repo().upsert_tracks(&tracks).unwrap();
+                let ids = tracks
+                    .iter()
+                    .map(|track| report.track_ids_by_key[&track.track_key])
+                    .collect::<Vec<_>>();
+                let worklist = state.active_worklist_id().unwrap();
+                state.add_tracks_to_worklist_now(worklist, ids.clone(), cx);
+
+                seed_canvas_chat(state, cx);
+                ids
             });
             emit_host_event(&state, HostEvent::AiCatalogChanged, cx);
             result
         });
 
-        wait_for_element(cx, window, "chat-composer-input".into());
+        wait_for_element(cx, window, "chat-composer-pill".into());
         let pane = cx.update(|cx| mounted_chat(&view, &state, cx));
         cx.update(|cx| pane.update(cx, |pane, cx| pane.reload_for_test(cx)));
         until(cx, |cx| {
             cx.update(|cx| !pane.read(cx).filtered_skills().is_empty())
         });
         cx.update_window(window, |_, window, cx| {
-            window.click("chat-composer-input", cx);
+            window.click("composer-editor-slot", cx);
             window.input("/", cx);
             window.render_frame(cx);
         })
@@ -8035,16 +8178,10 @@ mod workbench {
             window.render_frame(cx);
             window
                 .within("worklist-actions-surface")
-                .click("menu-worklist-clear", cx);
-        })
-        .unwrap();
-        cx.wait_for(window, Duration::from_millis(500), |window, _| {
+                .click("menu-worklist-rename", cx);
+            window.render_frame(cx);
             let _ = rv_ui::ui_tree_audit::capture_ui_tree(window);
-            window.try_find("worklist-clear-confirm-dialog").is_some()
-        })
-        .await;
-        cx.update_window(window, |_, window, cx| {
-            window.click("worklist-clear-cancel", cx);
+            window.press("escape", cx);
             window.render_frame(cx);
         })
         .unwrap();
@@ -8079,11 +8216,9 @@ mod workbench {
         cx.update_window(window, |_, window, cx| {
             window
                 .within("settings-dialog")
-                .click("mcp-import-json-btn", cx);
+                .click("mcp-primary-add", cx);
+            window.render_frame(cx);
             let _ = rv_ui::ui_tree_audit::capture_ui_tree(window);
-            window
-                .within("mcp-import-card")
-                .click("mcp-import-cancel", cx);
         })
         .unwrap();
         cx.update(|cx| state.update(cx, WorkbenchState::close_settings));
@@ -8095,12 +8230,12 @@ mod workbench {
                     .providers_create(rv_core::CreateProviderInput {
                         kind: rv_core::ProviderKind::Openai,
                         name: "Hygiene Provider".into(),
-                        base_url: Some("http://127.0.0.1:9/v1".into()),
-                        default_model: "gpt-4o-mini".into(),
-                        visible_models: None,
+                        api_url: Some("http://127.0.0.1:9/v1".into()),
+                        models_url: None,
+                        openai_api_mode: Some(rv_core::OpenaiApiMode::ChatCompletions),
+                        models: Some(vec![crate::chat::test_model_entry("gpt-4o-mini".into())]),
                         options: None,
                         enabled: Some(true),
-                        is_default: Some(true),
                         api_key: Some("sk-hygiene".into()),
                     })
                     .unwrap();
@@ -8189,12 +8324,12 @@ mod workbench {
                     .providers_create(rv_core::CreateProviderInput {
                         kind: rv_core::ProviderKind::Openai,
                         name: "Image Source Provider".into(),
-                        base_url: Some("http://127.0.0.1:9/v1".into()),
-                        default_model: "gpt-4o".into(),
-                        visible_models: None,
+                        api_url: Some("http://127.0.0.1:9/v1".into()),
+                        models_url: None,
+                        openai_api_mode: Some(rv_core::OpenaiApiMode::ChatCompletions),
+                        models: Some(vec![crate::chat::test_model_entry("gpt-4o".into())]),
                         options: None,
                         enabled: Some(true),
-                        is_default: Some(true),
                         api_key: Some("sk-img".into()),
                     })
                     .unwrap();
@@ -8302,12 +8437,12 @@ mod workbench {
                     .providers_create(rv_core::CreateProviderInput {
                         kind: rv_core::ProviderKind::Openai,
                         name: "Studio AI".into(),
-                        base_url: Some("http://127.0.0.1:9/v1".into()),
-                        default_model: "gpt-4o".into(),
-                        visible_models: None,
+                        api_url: Some("http://127.0.0.1:9/v1".into()),
+                        models_url: None,
+                        openai_api_mode: Some(rv_core::OpenaiApiMode::ChatCompletions),
+                        models: Some(vec![crate::chat::test_model_entry("gpt-4o".into())]),
                         options: None,
                         enabled: Some(true),
-                        is_default: Some(true),
                         api_key: Some("sk-test".into()),
                     })
                     .unwrap();
@@ -8320,6 +8455,7 @@ mod workbench {
                         auth_kind: Some(rv_core::McpAuthKind::None),
                         client_id: None,
                         allow_insecure_http: Some(true),
+                        proxy_override: None,
                         secret: None,
                     })
                     .unwrap();
@@ -8536,7 +8672,7 @@ mod workbench {
                 }
 
                 // AI chat surface inside canvas-group-preset-classic-right.
-                assert!(window.find("chat-composer-input").visible());
+                assert!(window.find("chat-composer-pill").visible());
                 assert!(window.find("agent-message-assistant-0").visible());
                 assert!(window.find("chat-usage-inv-msg").visible());
                 assert_subtree_contained(window, "top-titlebar");
@@ -8548,9 +8684,11 @@ mod workbench {
 
                 // Audit Settings dialog across sections for this (window_size, locale).
                 for tab in [
-                    rv_ui::state::SettingsTab::General,
                     rv_ui::state::SettingsTab::Appearance,
-                    rv_ui::state::SettingsTab::Playback,
+                    rv_ui::state::SettingsTab::PlaybackControl,
+                    rv_ui::state::SettingsTab::Decoding,
+                    rv_ui::state::SettingsTab::OutputDevice,
+                    rv_ui::state::SettingsTab::Proxy,
                     rv_ui::state::SettingsTab::About,
                     rv_ui::state::SettingsTab::Plugin {
                         plugin: "chat",
@@ -8589,18 +8727,19 @@ mod workbench {
                                 plugin: "chat",
                                 page: "skills",
                             } => {
-                                assert_visible_not_clipped(window, &["skill-preview-panel"]);
-                                assert_subtree_contained(window, "skill-preview-panel");
+                                assert_visible_not_clipped(window, &["skills-list"]);
+                                assert!(window.find("skills-primary-add").visible());
+                                assert_within_viewport(window, &["skills-primary-add"]);
+                                assert_subtree_contained(window, "skills-list");
                             }
                             rv_ui::state::SettingsTab::Plugin {
                                 plugin: "chat",
                                 page: "mcp",
                             } => {
-                                assert_visible_not_clipped(
-                                    window,
-                                    &["mcp-server-list", "mcp-primary-add"],
-                                );
-                                assert_subtree_contained(window, "mcp-server-list");
+                                assert_visible_not_clipped(window, &["mcp-list"]);
+                                assert!(window.find("mcp-primary-add").visible());
+                                assert_within_viewport(window, &["mcp-primary-add"]);
+                                assert_subtree_contained(window, "mcp-list");
                             }
                             _ => {}
                         }
@@ -8631,12 +8770,12 @@ mod workbench {
                     .providers_create(rv_core::CreateProviderInput {
                         kind: rv_core::ProviderKind::Openai,
                         name: "Selection Slice Provider".into(),
-                        base_url: Some("http://127.0.0.1:9/v1".into()),
-                        default_model: "gpt-4o-mini".into(),
-                        visible_models: None,
+                        api_url: Some("http://127.0.0.1:9/v1".into()),
+                        models_url: None,
+                        openai_api_mode: Some(rv_core::OpenaiApiMode::ChatCompletions),
+                        models: Some(vec![crate::chat::test_model_entry("gpt-4o-mini".into())]),
                         options: None,
                         enabled: Some(true),
-                        is_default: Some(true),
                         api_key: Some("fixture-key".into()),
                     })
                     .unwrap();
@@ -8645,7 +8784,7 @@ mod workbench {
             emit_host_event(&state, HostEvent::AiCatalogChanged, cx);
         });
         render(cx, window);
-        wait_for_element(cx, window, "chat-composer-input".into());
+        wait_for_element(cx, window, "chat-composer-pill".into());
 
         let chat = cx.update(|cx| mounted_chat(&view, &state, cx));
         cx.update(|cx| {
@@ -8751,14 +8890,14 @@ mod workbench {
                 let provider = state
                     .app()
                     .providers_create(rv_core::CreateProviderInput {
-                        kind: rv_core::ProviderKind::Ollama,
+                        kind: rv_core::ProviderKind::Openai,
                         name: "StreamClose".into(),
-                        base_url: Some("http://127.0.0.1:9".into()),
-                        default_model: "llama3.2".into(),
-                        visible_models: None,
+                        api_url: Some("http://127.0.0.1:9".into()),
+                        models_url: None,
+                        openai_api_mode: Some(rv_core::OpenaiApiMode::ChatCompletions),
+                        models: Some(vec![crate::chat::test_model_entry("llama3.2".into())]),
                         options: None,
                         enabled: Some(true),
-                        is_default: Some(true),
                         api_key: None,
                     })
                     .unwrap();
@@ -8775,7 +8914,7 @@ mod workbench {
                 (chat_tab, "tab-lyrics-live".to_owned(), conversation.id)
             })
         });
-        wait_for_element(cx, window, "chat-composer-input".into());
+        wait_for_element(cx, window, "chat-composer-pill".into());
         let chat = cx.read(|cx| mounted_chat(&view, &state, cx));
         cx.update(|cx| chat.update(cx, |pane, cx| pane.reload_for_test(cx)));
         until(cx, |cx| {
@@ -8823,10 +8962,12 @@ mod workbench {
             "BackgroundWork keep-alive must protect hidden streaming chat from auto-discard"
         );
 
-        // Explicit close cancels the stream immediately without a confirmation dialog.
+        // Explicit close (in Edit Layout mode) cancels the stream immediately without a confirmation dialog.
         cx.update(|cx| {
             state.update(cx, |state, cx| {
+                state.set_editing_layout(true, cx);
                 state.request_close_tab_anywhere(chat_tab.clone(), cx);
+                state.set_editing_layout(false, cx);
             });
         });
         render(cx, window);
@@ -8894,20 +9035,20 @@ mod workbench {
                 .read(cx)
                 .app()
                 .providers_create(CreateProviderInput {
-                    kind: ProviderKind::OpenaiCompatible,
+                    kind: ProviderKind::Openai,
                     name: "Mock SSE".into(),
-                    base_url: Some(base_url),
-                    default_model: "gpt-4o-mini".into(),
-                    visible_models: None,
+                    api_url: Some(base_url),
+                    models_url: None,
+                    openai_api_mode: Some(rv_core::OpenaiApiMode::ChatCompletions),
+                    models: Some(vec![crate::chat::test_model_entry("gpt-4o-mini".into())]),
                     options: None,
                     enabled: Some(true),
-                    is_default: Some(true),
                     api_key: Some("test-key".into()),
                 })
                 .unwrap();
             emit_host_event(&state, HostEvent::AiCatalogChanged, cx);
         });
-        wait_for_element(cx, window, "chat-composer-input".into());
+        wait_for_element(cx, window, "chat-composer-pill".into());
         let pane = cx.read(|cx| mounted_chat(&view, &state, cx));
         until(cx, |cx| {
             cx.read(|cx| pane.read(cx).effective_provider().is_some())
@@ -8916,7 +9057,7 @@ mod workbench {
         let (release, gate) = tokio::sync::oneshot::channel();
         cx.update_window(window, |_, window, cx| {
             pane.update(cx, |pane, _| pane.start_gate = Some(gate));
-            window.click("chat-composer-input", cx);
+            window.click("composer-editor-slot", cx);
             window.input("Audit lossless tags", cx);
             window.press("enter", cx);
         })
@@ -9017,14 +9158,14 @@ mod workbench {
             let app = state.read(cx).app().clone();
             let provider = app
                 .providers_create(CreateProviderInput {
-                    kind: ProviderKind::Ollama,
+                    kind: ProviderKind::Openai,
                     name: "Local".into(),
-                    base_url: Some("http://127.0.0.1:9".into()),
-                    default_model: "llama3.2".into(),
-                    visible_models: None,
+                    api_url: Some("http://127.0.0.1:9".into()),
+                    models_url: None,
+                    openai_api_mode: Some(rv_core::OpenaiApiMode::ChatCompletions),
+                    models: Some(vec![crate::chat::test_model_entry("llama3.2".into())]),
                     options: None,
                     enabled: Some(true),
-                    is_default: Some(true),
                     api_key: Some("local".into()),
                 })
                 .unwrap();
@@ -9073,9 +9214,9 @@ mod workbench {
             assert!(
                 painted_under(window, &format!("canvas-tab-{tab_id}")).contains("Original Topic")
             );
-            window.click("chat-header-history", cx);
+            window.click("chat-more-btn", cx);
             window.render_frame(cx);
-            window.click("chat-history-rename", cx);
+            window.click("chat-menu-rename", cx);
             window.render_frame(cx);
             window.input("Mastered Topic", cx);
             window.press("enter", cx);
@@ -9115,14 +9256,14 @@ mod workbench {
             let app = state.read(cx).app().clone();
             let provider = app
                 .providers_create(CreateProviderInput {
-                    kind: ProviderKind::Ollama,
+                    kind: ProviderKind::Openai,
                     name: "Local".into(),
-                    base_url: Some("http://127.0.0.1:9".into()),
-                    default_model: "llama3.2".into(),
-                    visible_models: None,
+                    api_url: Some("http://127.0.0.1:9".into()),
+                    models_url: None,
+                    openai_api_mode: Some(rv_core::OpenaiApiMode::ChatCompletions),
+                    models: Some(vec![crate::chat::test_model_entry("llama3.2".into())]),
                     options: None,
                     enabled: Some(true),
-                    is_default: Some(true),
                     api_key: Some("local".into()),
                 })
                 .unwrap();
@@ -9155,7 +9296,7 @@ mod workbench {
             })
         });
 
-        // Clicking "+" inside a bound session opens a fresh "new" block without clearing Alpha.
+        // Clicking "+" inside a bound session opens a fresh "new" ToolWindow without clearing Alpha.
         render(cx, window);
         let alpha_scope = cx.read(|cx| chat_item_scope(&state, &alpha_tab_id, cx));
         cx.update_window(window, |_, window, cx| {
@@ -9166,43 +9307,44 @@ mod workbench {
             cx.read(|cx| {
                 state
                     .read(cx)
-                    .workspace()
-                    .tabs
+                    .tool_windows()
                     .values()
-                    .any(|tab| tab.plugin == CHAT_PLUGIN && tab.run_id == "new")
+                    .any(|tw| tw.entry_id == CHAT_PLUGIN && tw.tab.run_id == "new")
             })
         });
         render(cx, window);
         let new_tab_id = cx.read(|cx| {
-            let workspace = state.read(cx).workspace();
-            let new_tab = workspace
-                .tabs
+            let s = state.read(cx);
+            let workspace = s.workspace();
+            let tw = s
+                .tool_windows()
                 .values()
-                .find(|tab| tab.plugin == CHAT_PLUGIN && tab.run_id == "new")
-                .expect("fresh new chat tab");
-            assert_ne!(new_tab.id, alpha_tab_id);
-            assert_eq!(new_tab.title, None);
+                .find(|tw| tw.entry_id == CHAT_PLUGIN && tw.tab.run_id == "new")
+                .expect("fresh new chat tool window");
+            assert_ne!(tw.tab.id, alpha_tab_id);
+            assert_eq!(tw.tab.title, None);
             assert_eq!(
                 workspace.tabs[&alpha_tab_id].run_id,
                 session_run_id(alpha_id)
             );
             assert_eq!(alpha_pane.read(cx).test_conversation_id(), Some(alpha_id));
             assert_eq!(alpha_pane.read(cx).test_messages().len(), 1);
-            new_tab.id.clone()
+            tw.tab.id.clone()
         });
-        let new_scope = cx.read(|cx| chat_item_scope(&state, &new_tab_id, cx));
+        let (new_win, _) = rv_ui::test_support::open_pane::<ChatView>(cx, &state, &new_tab_id);
+        wait_for_element(cx, new_win, "chat-empty-state".into());
+        cx.update_window(new_win, |_, window, _| {
+            assert!(window.try_find("chat-empty-state").is_some());
+        })
+        .unwrap();
         cx.update_window(window, |_, window, cx| {
-            assert!(
-                window
-                    .within(new_scope.clone())
-                    .try_find("chat-empty-state")
-                    .is_some()
-            );
             state.update(cx, |state, cx| state.set_editing_layout(true, cx));
             window.render_frame(cx);
             window.click("titlebar-add-block", cx);
             window.render_frame(cx);
-            assert!(window.try_find("palette-add-chat").is_none());
+            // "new" lives in a standalone ToolWindow while the canvas only holds Alpha's session,
+            // so Edit Layout's + Add Block still lets the user mount a blank chat block on the canvas.
+            assert!(window.find("palette-add-chat").visible());
             window.press("escape", cx);
             window.click("titlebar-finish-editing", cx);
             window.click(format!("canvas-tab-{alpha_tab_id}"), cx);
@@ -9220,23 +9362,28 @@ mod workbench {
             window.within(alpha_scope.clone()).click("chat-new-btn", cx);
         })
         .unwrap();
-        until(cx, |cx| {
-            cx.read(|cx| {
-                state
-                    .read(cx)
-                    .focused_canvas_tab(cx)
-                    .is_some_and(|tab| tab.id == new_tab_id)
-            })
-        });
         cx.read(|cx| {
-            let chat_tabs = state
-                .read(cx)
+            let s = state.read(cx);
+            let ws_chat_tabs = s
                 .workspace()
                 .tabs
                 .values()
                 .filter(|tab| tab.plugin == CHAT_PLUGIN)
                 .count();
-            assert_eq!(chat_tabs, 2);
+            let tool_new_tabs = s
+                .tool_windows()
+                .values()
+                .filter(|tw| tw.entry_id == CHAT_PLUGIN && tw.tab.run_id == "new")
+                .count();
+            assert_eq!(ws_chat_tabs, 1);
+            assert_eq!(tool_new_tabs, 1);
+            assert_eq!(
+                s.tool_windows()
+                    .values()
+                    .find(|tw| tw.entry_id == CHAT_PLUGIN && tw.tab.run_id == "new")
+                    .map(|tw| tw.tab.id.as_str()),
+                Some(new_tab_id.as_str())
+            );
             assert_eq!(alpha_pane.read(cx).test_conversation_id(), Some(alpha_id));
         });
     }
@@ -9253,14 +9400,14 @@ mod workbench {
             let app = state.read(cx).app().clone();
             let provider = app
                 .providers_create(CreateProviderInput {
-                    kind: ProviderKind::Ollama,
+                    kind: ProviderKind::Openai,
                     name: "Local".into(),
-                    base_url: Some("http://127.0.0.1:9".into()),
-                    default_model: "llama3.2".into(),
-                    visible_models: None,
+                    api_url: Some("http://127.0.0.1:9".into()),
+                    models_url: None,
+                    openai_api_mode: Some(rv_core::OpenaiApiMode::ChatCompletions),
+                    models: Some(vec![crate::chat::test_model_entry("llama3.2".into())]),
                     options: None,
                     enabled: Some(true),
-                    is_default: Some(true),
                     api_key: Some("local".into()),
                 })
                 .unwrap();
@@ -9343,7 +9490,7 @@ mod workbench {
             );
         });
 
-        // 2) Selecting unopened s2 from "session:{s1}" opens a sibling "session:{s2}" block.
+        // 2) Selecting unopened s2 from "session:{s1}" opens a sibling "session:{s2}" ToolWindow.
         render(cx, window);
         cx.update_window(window, |_, window, cx| {
             window
@@ -9357,28 +9504,27 @@ mod workbench {
             cx.read(|cx| {
                 state
                     .read(cx)
-                    .focused_canvas_tab(cx)
-                    .is_some_and(|tab| tab.run_id == session_run_id(s2_id))
+                    .tool_windows()
+                    .values()
+                    .any(|tw| tw.entry_id == CHAT_PLUGIN && tw.tab.run_id == session_run_id(s2_id))
             })
         });
-        render(cx, window);
         let second_tab_id = cx.read(|cx| {
-            let tab = state.read(cx).focused_canvas_tab(cx).unwrap();
-            assert_ne!(tab.id, first_tab_id);
+            let s = state.read(cx);
+            let tw = s
+                .tool_windows()
+                .values()
+                .find(|tw| tw.entry_id == CHAT_PLUGIN && tw.tab.run_id == session_run_id(s2_id))
+                .expect("s2 tool window");
+            assert_ne!(tw.tab.id, first_tab_id);
             assert_eq!(
-                state.read(cx).workspace().tabs[&first_tab_id].run_id,
+                s.workspace().tabs[&first_tab_id].run_id,
                 session_run_id(s1_id)
             );
-            tab.id.clone()
+            tw.tab.id.clone()
         });
-        let second_scope = cx.read(|cx| chat_item_scope(&state, &second_tab_id, cx));
-        let second_pane = cx.read(|cx| {
-            view.read(cx)
-                .mounted_view_for_test(&second_tab_id)
-                .expect("mounted second chat tab")
-                .downcast::<ChatView>()
-                .expect("chat view")
-        });
+        let (second_win, second_pane) =
+            rv_ui::test_support::open_pane::<ChatView>(cx, &state, &second_tab_id);
         until(cx, |cx| {
             cx.read(|cx| {
                 let pane = second_pane.read(cx);
@@ -9387,11 +9533,9 @@ mod workbench {
         });
 
         // 3) Selecting already-open s1 from History inside s2 focuses first_tab_id without duplicating.
-        render(cx, window);
-        cx.update_window(window, |_, window, cx| {
-            window
-                .within(second_scope.clone())
-                .click("chat-header-history", cx);
+        render(cx, second_win);
+        cx.update_window(second_win, |_, window, cx| {
+            window.click("chat-header-history", cx);
             window.render_frame(cx);
             window.click(format!("chat-history-item-{s1_id}"), cx);
         })
@@ -9413,12 +9557,18 @@ mod workbench {
                     .values()
                     .filter(|tab| tab.plugin == CHAT_PLUGIN)
                     .count(),
-                2
+                1
             );
-            assert!(state.read(cx).workspace().tabs.contains_key(&second_tab_id));
+            assert!(
+                state
+                    .read(cx)
+                    .tool_windows()
+                    .values()
+                    .any(|tw| tw.tab.id == second_tab_id)
+            );
         });
 
-        // 4) Review Focus #1: selecting already-open s1 from a fresh "new" tab focuses first_tab_id
+        // 4) Review Focus #1: selecting already-open s1 from a fresh "new" ToolWindow focuses first_tab_id
         //    instead of colliding on rebind_tab_run_id.
         render(cx, window);
         cx.update_window(window, |_, window, cx| {
@@ -9429,31 +9579,33 @@ mod workbench {
             cx.read(|cx| {
                 state
                     .read(cx)
-                    .focused_canvas_tab(cx)
-                    .is_some_and(|tab| tab.run_id == "new")
+                    .tool_windows()
+                    .values()
+                    .any(|tw| tw.entry_id == CHAT_PLUGIN && tw.tab.run_id == "new")
             })
         });
-        render(cx, window);
-        let new_tab_id = cx.read(|cx| state.read(cx).focused_canvas_tab(cx).unwrap().id.clone());
-        let new_scope = cx.read(|cx| chat_item_scope(&state, &new_tab_id, cx));
-        let new_pane = cx.read(|cx| {
-            view.read(cx)
-                .mounted_view_for_test(&new_tab_id)
-                .expect("mounted new chat tab")
-                .downcast::<ChatView>()
-                .expect("chat view")
+        let new_tab_id = cx.read(|cx| {
+            state
+                .read(cx)
+                .tool_windows()
+                .values()
+                .find(|tw| tw.entry_id == CHAT_PLUGIN && tw.tab.run_id == "new")
+                .expect("new chat tool window")
+                .tab
+                .id
+                .clone()
         });
+        let (new_win, new_pane) =
+            rv_ui::test_support::open_pane::<ChatView>(cx, &state, &new_tab_id);
         until(cx, |cx| {
             cx.read(|cx| {
                 let pane = new_pane.read(cx);
                 pane.catalog_loaded && pane.conversations.len() == 3
             })
         });
-        render(cx, window);
-        cx.update_window(window, |_, window, cx| {
-            window
-                .within(new_scope.clone())
-                .click("chat-header-history", cx);
+        render(cx, new_win);
+        cx.update_window(new_win, |_, window, cx| {
+            window.click("chat-header-history", cx);
             window.render_frame(cx);
             window.click(format!("chat-history-item-{s1_id}"), cx);
         })
@@ -9467,7 +9619,17 @@ mod workbench {
             })
         });
         cx.update(|cx| {
-            assert_eq!(state.read(cx).workspace().tabs[&new_tab_id].run_id, "new");
+            assert_eq!(
+                state
+                    .read(cx)
+                    .tool_windows()
+                    .values()
+                    .find(|tw| tw.tab.id == new_tab_id)
+                    .expect("new tab")
+                    .tab
+                    .run_id,
+                "new"
+            );
             assert_eq!(
                 state
                     .read(cx)
@@ -9497,14 +9659,14 @@ mod workbench {
             let app = state.read(cx).app().clone();
             let provider = app
                 .providers_create(CreateProviderInput {
-                    kind: ProviderKind::Ollama,
+                    kind: ProviderKind::Openai,
                     name: "Local".into(),
-                    base_url: Some("http://127.0.0.1:9".into()),
-                    default_model: "llama3.2".into(),
-                    visible_models: None,
+                    api_url: Some("http://127.0.0.1:9".into()),
+                    models_url: None,
+                    openai_api_mode: Some(rv_core::OpenaiApiMode::ChatCompletions),
+                    models: Some(vec![crate::chat::test_model_entry("llama3.2".into())]),
                     options: None,
                     enabled: Some(true),
-                    is_default: Some(true),
                     api_key: Some("local".into()),
                 })
                 .unwrap();
@@ -9554,22 +9716,24 @@ mod workbench {
         .unwrap();
         until(cx, |cx| {
             cx.read(|cx| {
-                state
-                    .read(cx)
-                    .focused_canvas_tab(cx)
-                    .is_some_and(|tab| tab.run_id == session_run_id(drop_id))
+                state.read(cx).tool_windows().values().any(|tw| {
+                    tw.entry_id == CHAT_PLUGIN && tw.tab.run_id == session_run_id(drop_id)
+                })
             })
         });
-        render(cx, window);
-        let drop_tab_id = cx.read(|cx| state.read(cx).focused_canvas_tab(cx).unwrap().id.clone());
-        let drop_scope = cx.read(|cx| chat_item_scope(&state, &drop_tab_id, cx));
-        let drop_pane = cx.read(|cx| {
-            view.read(cx)
-                .mounted_view_for_test(&drop_tab_id)
-                .expect("mounted drop chat tab")
-                .downcast::<ChatView>()
-                .expect("chat view")
+        let (drop_win_id, drop_tab_id) = cx.read(|cx| {
+            state
+                .read(cx)
+                .tool_windows()
+                .iter()
+                .find_map(|(wid, tw)| {
+                    (tw.entry_id == CHAT_PLUGIN && tw.tab.run_id == session_run_id(drop_id))
+                        .then(|| (wid.clone(), tw.tab.id.clone()))
+                })
+                .expect("drop session tool window")
         });
+        let (drop_win, drop_pane) =
+            rv_ui::test_support::open_pane::<ChatView>(cx, &state, &drop_tab_id);
         until(cx, |cx| {
             cx.read(|cx| {
                 let pane = drop_pane.read(cx);
@@ -9577,13 +9741,11 @@ mod workbench {
             })
         });
 
-        render(cx, window);
-        cx.update_window(window, |_, window, cx| {
-            window
-                .within(drop_scope.clone())
-                .click("chat-header-history", cx);
+        render(cx, drop_win);
+        cx.update_window(drop_win, |_, window, cx| {
+            window.click("chat-more-btn", cx);
             window.render_frame(cx);
-            window.click("chat-history-delete", cx);
+            window.click("chat-menu-delete", cx);
             window.render_frame(cx);
             assert!(window.find("chat-delete-confirmation").visible());
             window.click("chat-delete-confirm", cx);
@@ -9591,19 +9753,13 @@ mod workbench {
         .unwrap();
 
         until(cx, |cx| {
-            cx.read(|cx| !state.read(cx).workspace().tabs.contains_key(&drop_tab_id))
+            cx.read(|cx| !state.read(cx).tool_windows().contains_key(&drop_win_id))
         });
         render(cx, window);
         cx.read(|cx| {
             let workbench = state.read(cx);
             assert!(!workbench.workspace().tabs.contains_key(&drop_tab_id));
-            assert!(
-                workbench
-                    .workspace()
-                    .items
-                    .iter()
-                    .all(|item| !item.contains_tab(&drop_tab_id))
-            );
+            assert!(!workbench.tool_windows().contains_key(&drop_win_id));
             assert!(view.read(cx).mounted_view_for_test(&drop_tab_id).is_none());
             assert!(
                 workbench

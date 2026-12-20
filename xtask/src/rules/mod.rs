@@ -3,6 +3,7 @@ pub(crate) mod contract;
 pub(crate) mod dag;
 pub(crate) mod design_tokens;
 pub(crate) mod i18n;
+pub(crate) mod kit_primitives;
 pub(crate) mod process;
 pub(crate) mod ui_drift;
 pub(crate) mod ui_roots;
@@ -41,7 +42,11 @@ mod tests {
 
         pub(super) fn ui_sources(files: &[(&str, &str)]) -> (Self, Sources) {
             let fixture = Self::new();
-            for path in ["crates/rv-ui/src", "crates/rv-ui-kit/src"] {
+            for path in [
+                "crates/rv-ui/src",
+                "crates/rv-ui-kit/src",
+                "crates/rv-components/src",
+            ] {
                 fs::create_dir_all(fixture.0.join(path)).expect("UI fixture directory");
             }
             for &(path, text) in files {
@@ -64,7 +69,11 @@ mod tests {
         let sources = Sources::read(&fixture.0, &BTreeSet::new());
         assert_eq!(
             ui_source_roots(&sources),
-            ["crates/rv-ui/src", "crates/rv-ui-kit/src"]
+            [
+                "crates/rv-ui/src",
+                "crates/rv-ui-kit/src",
+                "crates/rv-components/src",
+            ]
         );
         for dir in [
             "crates/rv-plugin-api/src",
@@ -82,6 +91,7 @@ mod tests {
             [
                 "crates/rv-ui/src",
                 "crates/rv-ui-kit/src",
+                "crates/rv-components/src",
                 "crates/rv-plugin-api/src",
                 "crates/plugins/demo/src",
                 "crates/plugins/demo-extra/src",
@@ -96,7 +106,8 @@ mod tests {
         let included = [
             "crates/rv-ui/build.rs",
             "crates/rv-ui/examples/playground.rs",
-            "crates/rv-ui-kit/src/components/button.rs",
+            "crates/rv-ui-kit/src/theme.rs",
+            "crates/rv-components/src/button.rs",
             "crates/rv-ui/src/lib.rs",
             "crates/rv-ui/src/test_support/helper.rs",
             "crates/rv-ui/src/tests.rs",
@@ -118,6 +129,7 @@ mod tests {
         let crate_dirs = [
             "crates/rv-ui",
             "crates/rv-ui-kit",
+            "crates/rv-components",
             "crates/rig-sqlite-compat",
             "xtask",
         ]
@@ -132,9 +144,10 @@ mod tests {
         assert_eq!(sources.under("crates/rv-ui").expect("UI files").count(), 6);
         for (dir, expected) in [
             ("crates/rv-ui/src", "crates/rv-ui/src/lib.rs"),
+            ("crates/rv-ui-kit/src", "crates/rv-ui-kit/src/theme.rs"),
             (
-                "crates/rv-ui-kit/src",
-                "crates/rv-ui-kit/src/components/button.rs",
+                "crates/rv-components/src",
+                "crates/rv-components/src/button.rs",
             ),
         ] {
             assert_eq!(
@@ -149,7 +162,7 @@ mod tests {
         for path in included {
             fs::remove_file(fixture.0.join(path)).expect("remove source from disk");
         }
-        for dir in ["crates/rv-ui", "crates/rv-ui-kit"] {
+        for dir in ["crates/rv-ui", "crates/rv-ui-kit", "crates/rv-components"] {
             for (path, source) in sources.under(dir).expect("cached UI files") {
                 assert!(std::ptr::eq(source, &files[path]));
                 assert_eq!(source.excluded_lines.len(), 1);
@@ -167,6 +180,7 @@ mod tests {
             "xtask/src/main.rs",
             "crates/rv-ui/src/lib.rs",
             "crates/rv-ui-kit/src/lib.rs",
+            "crates/rv-components/src/lib.rs",
             "crates/rv-core/src/lib.rs",
         ] {
             fixture.write(path, "#![forbid(unsafe_code)]\n");
@@ -194,7 +208,7 @@ mod tests {
             "crates/rv-ui/tests/probe.rs",
             "crates/rv-ui/examples/probe.rs",
             "crates/rv-ui/build.rs",
-            "crates/rv-ui-kit/src/components/probe.rs",
+            "crates/rv-components/src/probe.rs",
         ] {
             fixture.write(path, scoped);
         }
@@ -210,6 +224,7 @@ mod tests {
                 "xtask",
                 "crates/rv-ui",
                 "crates/rv-ui-kit",
+                "crates/rv-components",
                 "crates/rv-core",
             ]
             .map(|dir| fixture.0.join(dir))
@@ -245,11 +260,8 @@ mod tests {
             ("crates/rv-ui/src/probe.rs".to_owned(), "rule9", 5),
             ("crates/rv-core/src/probe.rs".to_owned(), "rule8", 1),
             ("crates/rv-core/src/probe.rs".to_owned(), "rule8", 2),
-            (
-                "crates/rv-ui-kit/src/components/probe.rs".to_owned(),
-                "rule7",
-                3,
-            ),
+            ("crates/rv-components/src/probe.rs".to_owned(), "rule5", 2),
+            ("crates/rv-components/src/probe.rs".to_owned(), "rule7", 3),
             ("crates/rv-ui/src/cfg.rs".to_owned(), "rule2", 5),
             ("crates/rv-ui/src/cfg.rs".to_owned(), "rule3", 2),
             ("crates/rv-ui/src/cfg.rs".to_owned(), "rule5", 3),
@@ -260,7 +272,7 @@ mod tests {
             "crates/rv-ui/tests/probe.rs",
             "crates/rv-ui/examples/probe.rs",
             "crates/rv-ui/build.rs",
-            "crates/rv-ui-kit/src/components/probe.rs",
+            "crates/rv-components/src/probe.rs",
         ] {
             expected.insert((path.to_owned(), "rule2", 4));
             expected.insert((path.to_owned(), "rule3", 1));

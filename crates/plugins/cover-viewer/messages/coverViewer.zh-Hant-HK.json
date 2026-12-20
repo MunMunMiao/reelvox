@@ -4,10 +4,13 @@
   "coverViewer.empty": "沒有封面",
   "coverViewer.live.name": "即時封面",
   "coverViewer.loading": "正在載入封面…",
+  "coverViewer.menu.actualSize": "原始比例 1:1",
+  "coverViewer.menu.fitWindow": "適應視窗",
+  "coverViewer.menu.openInWindow": "在獨立視窗查看封面",
   "coverViewer.menu.view": "檢視封面",
   "coverViewer.name": "封面檢視器",
   "coverViewer.tab.count": "{count} 首曲目",
-  "coverViewer.tab.following": "♪ 封面",
+  "coverViewer.tab.following": "封面",
   "coverViewer.track.name": "封面檢視",
   "coverViewer.untitled": "無標題"
 }

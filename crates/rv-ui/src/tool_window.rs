@@ -6,8 +6,8 @@ use gpui_kit::{
     App, Context, Entity, FocusHandle, IntoElement, MouseButton, ParentElement, Pixels, Render,
     SharedString, Styled, Subscription, Window, WindowControlArea, div, px,
 };
-use rv_core::{SupportedPlatform, TOP_BAR_HEIGHT, current_platform};
-use rv_ui_kit::components::{ConfirmDialog, MonoButtonVariant};
+use rv_components::{ConfirmDialog, Divider, DividerTone, MonoButtonVariant};
+use rv_core::{SupportedPlatform, TOP_BAR_HEIGHT};
 use rv_ui_kit::theme::metrics;
 
 use crate::actions::CloseWindow;
@@ -152,10 +152,21 @@ impl ToolWindowView {
 
 impl Render for ToolWindowView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (theme, rtl, tab, title, discard_title, discard_body, discard_confirm, discard_cancel) = {
+        let (
+            theme,
+            rtl,
+            mac,
+            tab,
+            title,
+            discard_title,
+            discard_body,
+            discard_confirm,
+            discard_cancel,
+        ) = {
             let workbench = self.state.read(cx);
             let theme = workbench.mono_theme();
             let rtl = workbench.is_rtl();
+            let mac = workbench.app().app_capabilities().platform == SupportedPlatform::Darwin;
             let (tab, title) = resolve_tool_window_title(
                 workbench,
                 &self.window_id,
@@ -173,6 +184,7 @@ impl Render for ToolWindowView {
             (
                 theme,
                 rtl,
+                mac,
                 tab,
                 title,
                 discard_title,
@@ -195,7 +207,6 @@ impl Render for ToolWindowView {
             view_close.update(cx, |this, cx| this.request_close(window, cx));
         });
 
-        let mac = current_platform() == SupportedPlatform::Darwin;
         let mac_traffic = mac && caption.is_none();
         let rtl_traffic = mac_traffic && rtl;
         let leading_traffic_inset = mac_traffic && !rtl;
@@ -204,47 +215,96 @@ impl Render for ToolWindowView {
         let view_confirm = cx.entity().clone();
         let wid = self.window_id.clone();
 
-        let titlebar = div()
-            .id("tool-window-titlebar")
-            .h(TOP_BAR_H)
-            .w_full()
-            .flex_shrink_0()
-            .flex_row_dir(cx)
-            .items_center()
-            .gap_2()
-            .px(metrics::SPACE_10)
-            .when(leading_traffic_inset, |this| {
-                this.ps(LEADING_TRAFFIC_CLEARANCE, cx)
-            })
-            .when(rtl_traffic, |this| this.pl(TRAFFIC_CLEARANCE))
-            .bg(theme.bg_chrome)
-            .border_b(px(1.))
-            .border_color(theme.border)
-            .on_mouse_down(MouseButton::Left, titlebar_mouse_down)
-            .on_mouse_down(MouseButton::Right, titlebar_mouse_down)
-            .child(
-                div()
-                    .id("tool-window-title")
-                    .window_control_area(WindowControlArea::Drag)
-                    .flex_1()
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .min_w(px(0.))
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .whitespace_nowrap()
-                    .text_start(cx)
-                    .text_size(metrics::FONT_SIZE_SM)
-                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                    .text_color(theme.fg)
-                    .aria_label(SharedString::from(title.clone()))
-                    .test_text(SharedString::from(title.clone()))
-                    .child(title)
-                    .test_support(),
-            )
-            .children(caption)
-            .test_support();
+        let is_compact_dsp = self.entry_id == rv_plugin_dsp::WINDOW_ID;
+        let titlebar = if is_compact_dsp {
+            // Standalone DSP already owns its integrated PaneHeader (`DSP` master switch + presets),
+            // so keep a compact 28px chrome drag / traffic-light / CSD caption strip with a subtle
+            // hairline separation (matching standalone Properties window chrome).
+            div()
+                .id("tool-window-titlebar")
+                .h(metrics::MENU_BAR_H)
+                .w_full()
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .bg(theme.bg_chrome)
+                .on_mouse_down(MouseButton::Left, titlebar_mouse_down)
+                .on_mouse_down(MouseButton::Right, titlebar_mouse_down)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .flex_row_dir(cx)
+                        .items_center()
+                        .px(metrics::SPACE_10)
+                        .when(leading_traffic_inset, |this| {
+                            this.ps(LEADING_TRAFFIC_CLEARANCE, cx)
+                        })
+                        .when(rtl_traffic, |this| this.pl(TRAFFIC_CLEARANCE))
+                        .child(
+                            div()
+                                .id("tool-window-title")
+                                .window_control_area(WindowControlArea::Drag)
+                                .flex_1()
+                                .h_full()
+                                .aria_label(SharedString::from(title))
+                                .test_support(),
+                        )
+                        .children(caption),
+                )
+                .child(Divider::horizontal(theme).tone(DividerTone::Subtle))
+                .test_support()
+        } else {
+            div()
+                .id("tool-window-titlebar")
+                .h(TOP_BAR_H)
+                .w_full()
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .bg(theme.bg_chrome)
+                .on_mouse_down(MouseButton::Left, titlebar_mouse_down)
+                .on_mouse_down(MouseButton::Right, titlebar_mouse_down)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .flex_row_dir(cx)
+                        .items_center()
+                        .gap(metrics::SPACE_8)
+                        .px(metrics::SPACE_10)
+                        .when(leading_traffic_inset, |this| {
+                            this.ps(LEADING_TRAFFIC_CLEARANCE, cx)
+                        })
+                        .when(rtl_traffic, |this| this.pl(TRAFFIC_CLEARANCE))
+                        .child(
+                            div()
+                                .id("tool-window-title")
+                                .window_control_area(WindowControlArea::Drag)
+                                .flex_1()
+                                .h_full()
+                                .flex()
+                                .items_center()
+                                .min_w(px(0.))
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .text_start(cx)
+                                .text_size(metrics::FONT_SIZE_SM)
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(theme.fg)
+                                .aria_label(SharedString::from(title.clone()))
+                                .test_text(SharedString::from(title.clone()))
+                                .child(title)
+                                .test_support(),
+                        )
+                        .children(caption),
+                )
+                .child(Divider::horizontal(theme).tone(DividerTone::Default))
+                .test_support()
+        };
 
         div()
             .id(SharedString::from(format!("tool-window-{wid}")))

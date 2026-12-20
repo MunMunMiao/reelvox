@@ -4,8 +4,9 @@ use std::time::Duration;
 
 use gpui_kit::{App, Entity, EventEmitter, Pixels, RenderImage, SharedString, Size, Window};
 use rv_app::{AppService, PlayerStatus};
+use rv_components::ToastTone;
 use rv_core::{Locale, TabRecord, WorklistSummary};
-use rv_ui_kit::{components::ToastTone, theme::MonoTheme};
+use rv_ui_kit::theme::MonoTheme;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use tokio::runtime::Handle;
@@ -99,6 +100,8 @@ pub enum HostEvent {
     },
     CoversChanged,
     TranscodeQueueChanged,
+    ForensicsQueueChanged,
+    DspSettingsChanged,
     SearchQueryChanged,
     MenuAction(rv_core::MenuAction),
     TabStateChanged {
@@ -154,6 +157,48 @@ pub trait HostServices {
         cx: &mut App,
     ) -> Option<Arc<RenderImage>>;
     fn cover_full(&self, track_id: i64, cover_hash: Option<&str>, cx: &mut App) -> CoverLoad;
+    /// Resolve a cover sized for on-screen display up to `max_edge_px` physical pixels.
+    ///
+    /// Hosts serve a bounded display tier (`128`, `512`, or `1024` px) so non-zooming views
+    /// such as the player block avoid decoding and uploading multi-thousand-pixel textures.
+    fn cover_display(
+        &self,
+        track_id: i64,
+        cover_hash: Option<&str>,
+        max_edge_px: u32,
+        cx: &mut App,
+    ) -> CoverLoad {
+        if max_edge_px <= 128 {
+            match self.cover_thumbnail(track_id, cover_hash, cx) {
+                Some(image) => CoverLoad::Ready(image),
+                None => CoverLoad::Loading,
+            }
+        } else {
+            self.cover_full(track_id, cover_hash, cx)
+        }
+    }
+    /// Non-spawning lookup of the exact display tier status (`None` if neither cached nor
+    /// currently decoding). Used to filter `HostEvent::CoversChanged` without extra renders.
+    fn peek_cover_display(
+        &self,
+        _track_id: i64,
+        _cover_hash: Option<&str>,
+        _max_edge_px: u32,
+        _cx: &App,
+    ) -> Option<CoverLoad> {
+        None
+    }
+    /// Non-spawning lookup of the best already-cached cover image at or below `max_edge_px`
+    /// (for instant placeholders while a higher display tier decodes).
+    fn cached_cover_preview(
+        &self,
+        _track_id: i64,
+        _cover_hash: Option<&str>,
+        _max_edge_px: u32,
+        _cx: &App,
+    ) -> Option<Arc<RenderImage>> {
+        None
+    }
     fn open_cover_lightbox(
         &self,
         track_id: i64,
@@ -217,6 +262,16 @@ pub trait HostServices {
     fn reload_after_write(&self, cx: &mut App);
     fn modal_open(&self, cx: &App) -> bool;
     fn open_settings_page(&self, plugin: &'static str, page: &'static str, cx: &mut App);
+    fn open_settings_detail(
+        &self,
+        plugin: &'static str,
+        page: &'static str,
+        _item: Option<&str>,
+        cx: &mut App,
+    ) {
+        self.open_settings_page(plugin, page, cx);
+    }
+    fn open_tool_window_entry(&self, _entry_id: &'static str, _cx: &mut App) {}
     fn bump_ai_catalog(&self, cx: &mut App);
     fn native_dialogs_enabled(&self, cx: &App) -> bool;
     fn player(&self, cx: &App) -> PlayerSnapshot;
@@ -244,6 +299,7 @@ pub trait HostServices {
     fn report_locate_result(&self, _track_id: i64, _found: bool, _cx: &mut App) {}
     fn open_import_files_dialog(&self, _worklist_id: Option<i64>, _cx: &mut App) {}
     fn open_import_folder_dialog(&self, _worklist_id: Option<i64>, _cx: &mut App) {}
+    fn open_watched_folder_dialog(&self, _cx: &mut App) {}
 }
 
 /// A plugin's access to the host, optionally scoped to an existing tab.

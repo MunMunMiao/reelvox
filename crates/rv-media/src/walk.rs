@@ -14,9 +14,10 @@ use crate::support::{absolute_path, canonicalize, mtime_unix_secs, path_to_strin
 
 const MAX_WALK_WORKERS: usize = 8;
 
-pub const SUPPORTED_AUDIO_EXTENSIONS: [&str; 24] = [
+pub const SUPPORTED_AUDIO_EXTENSIONS: [&str; 35] = [
     "mp3", "flac", "m4a", "m4b", "mp4", "alac", "aac", "ogg", "oga", "opus", "wav", "aif", "aiff",
-    "ape", "wv", "mpc", "wma", "asf", "dsf", "dff", "tak", "tta", "shn", "cue",
+    "ape", "wv", "mpc", "wma", "asf", "dsf", "dff", "tak", "tta", "shn", "cue", "iso", "w64",
+    "rf64", "bwf", "caf", "mka", "mlp", "thd", "truehd", "dts", "dtshd",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]

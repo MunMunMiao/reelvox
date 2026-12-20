@@ -1,7 +1,7 @@
 //! Fine-grid (`48x32` / `192x128`) modular canvas layout slice, stage, and block palette.
 //!
 //! Grid geometry, drag/resize/tear-off sessions, and spring motion live in
-//! `rv_ui_kit::components::springboard`; this module is the thin host adapter.
+//! `rv_components::springboard`; this module is the thin host adapter.
 
 pub(crate) mod layout_slice;
 mod palette_popover;

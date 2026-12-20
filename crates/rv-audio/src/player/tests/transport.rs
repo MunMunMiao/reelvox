@@ -8,42 +8,6 @@ use super::*;
 use std::process::Command;
 
 #[test]
-fn native_format_matrix_rejects_cue_and_non_rodio_codecs() {
-    assert!(is_native_rodio_format("mp3", "mp3", None, None));
-    assert!(is_native_rodio_format(" FLAC ", "FLAC", None, None));
-    assert!(is_native_rodio_format("ogg", "vorbis", None, None));
-    assert!(is_native_rodio_format("oga", "vorbis", None, None));
-    assert!(is_native_rodio_format("wav", "pcm", None, None));
-    assert!(is_native_rodio_format("wav", "pcm_u8", None, None));
-    assert!(is_native_rodio_format("wav", "pcm_s16le", None, None));
-    assert!(is_native_rodio_format("wav", "pcm_s24le", None, None));
-    assert!(is_native_rodio_format("wav", "pcm_s32le", None, None));
-    assert!(is_native_rodio_format("wav", "pcm_f32le", None, None));
-    assert!(is_native_rodio_format("m4a", "aac", None, None));
-    assert!(is_native_rodio_format("mp4", "aac", None, None));
-    assert!(is_native_rodio_format("aac", "aac", None, None));
-    assert!(!is_native_rodio_format("wav", "pcm_s16le", Some(0), None));
-    assert!(!is_native_rodio_format(
-        "wav",
-        "pcm_s16le",
-        None,
-        Some(1000)
-    ));
-    assert!(!is_native_rodio_format("m4a", "alac", None, None));
-    assert!(!is_native_rodio_format("ape", "ape", None, None));
-    assert!(!is_native_rodio_format("wv", "wavpack", None, None));
-    assert!(!is_native_rodio_format("wavpack", "wavpack", None, None));
-    assert!(!is_native_rodio_format("wma", "wma", None, None));
-    assert!(!is_native_rodio_format("dsf", "dsd_lsbf", None, None));
-    assert!(!is_native_rodio_format("dff", "dsdiff", None, None));
-    assert!(!is_native_rodio_format("tta", "tta", None, None));
-    assert!(!is_native_rodio_format("shn", "shorten", None, None));
-    assert!(!is_native_rodio_format("mpc", "mpc", None, None));
-    assert!(!is_native_rodio_format("ogg", "opus", None, None));
-    assert!(!is_native_rodio_format("opus", "opus", None, None));
-}
-
-#[test]
 fn track_row_maps_into_a_source() {
     let row = TrackRow {
         id: 7,
@@ -83,13 +47,11 @@ fn track_row_maps_into_a_source() {
     assert_eq!(source.title, "");
     assert_eq!(source.file_path, PathBuf::from("/music/a.flac"));
     assert_eq!(source.cue_start_ms, Some(1000));
+    assert_eq!(source.cue_end_ms, Some(2000));
     assert_eq!(source.replay_gain_db, None);
-    assert!(!is_native_rodio_format(
-        &source.container,
-        &source.codec,
-        source.cue_start_ms,
-        source.cue_end_ms
-    ));
+    let logical = source.to_logical_source();
+    assert_eq!(logical.cue_start_ms, Some(1000));
+    assert_eq!(logical.cue_end_ms, Some(2000));
 }
 
 #[test]
@@ -134,7 +96,8 @@ fn queue_modes_transport_and_reactive_state() {
     let json = serde_json::to_value(player.state()).unwrap();
     assert_eq!(json["status"], "idle");
     assert_eq!(json["trackId"], serde_json::Value::Null);
-    assert_eq!(json["isTranscoded"], false);
+    assert!(json.get("isTranscoded").is_none());
+    assert!(json["signalPath"].is_null());
     assert_eq!(json["mode"], "sequential");
     assert!(json.get("url").is_none());
 
@@ -174,7 +137,7 @@ fn queue_modes_transport_and_reactive_state() {
 
     player.set_mode(PlaybackMode::Sequential);
     player.set_queue(vec![queue_item(1), queue_item(2), queue_item(3)]);
-    assert!(player.load_and_play(source_for(&wav, 2, 8.0), true));
+    assert!(player.load_and_play(source_for(&wav, 2, 8.0)));
     assert!(player.play_next(false));
     assert_eq!(player.state().track_id, Some(3));
     assert!(!player.play_next(false));
@@ -183,7 +146,7 @@ fn queue_modes_transport_and_reactive_state() {
     assert_eq!(player.state().track_id, Some(2));
 
     player.set_mode(PlaybackMode::RepeatAll);
-    assert!(player.load_and_play(source_for(&wav, 3, 8.0), true));
+    assert!(player.load_and_play(source_for(&wav, 3, 8.0)));
     assert!(player.play_next(false));
     assert_eq!(player.state().track_id, Some(1));
     player.set_current_time_for_test(0.2);
@@ -191,15 +154,15 @@ fn queue_modes_transport_and_reactive_state() {
     assert_eq!(player.state().track_id, Some(3));
 
     player.set_mode(PlaybackMode::RepeatOne);
-    assert!(player.load_and_play(source_for(&wav, 2, 8.0), true));
+    assert!(player.load_and_play(source_for(&wav, 2, 8.0)));
     assert!(player.play_next(true));
     assert_eq!(player.state().track_id, Some(2));
     assert!(player.play_next(false));
     assert_eq!(player.state().track_id, Some(3));
 
-    player.set_mode(PlaybackMode::Random);
-    player.set_random_source(|| 0.5);
-    assert!(player.load_and_play(source_for(&wav, 1, 8.0), true));
+    player.set_mode(PlaybackMode::Shuffle);
+    player.set_random_source(|| 0.0);
+    assert!(player.load_and_play(source_for(&wav, 1, 8.0)));
     assert!(player.play_next(false));
     assert_eq!(player.state().track_id, Some(2));
     player.set_current_time_for_test(0.5);
@@ -238,7 +201,7 @@ fn queue_modes_transport_and_reactive_state() {
     assert_eq!(stopped.current_time, 0.0);
     assert!(!player.toggle_play_pause());
 
-    assert!(!player.load_and_play(source_for(&dir.path().join("missing.wav"), 9, 1.0), true));
+    assert!(!player.load_and_play(source_for(&dir.path().join("missing.wav"), 9, 1.0)));
     assert_eq!(player.state().status, PlayerStatus::Error);
     assert!(player.state().error_message.is_some());
     player.dismiss_error();
@@ -261,7 +224,6 @@ fn queue_modes_transport_and_reactive_state() {
             }])
             .is_err()
     );
-    player.set_transcode_fallback(false);
 }
 
 #[test]
@@ -272,7 +234,7 @@ fn seek_if_generation_updates_position_for_current_playback() {
     let player = headless_player();
     assert_eq!(player.playback_generation(), 0);
     assert!(!player.seek_if_generation(1.25, 0));
-    assert!(player.load_track(source_for(&wav, 1, 3.0), false));
+    assert!(player.load_track(source_for(&wav, 1, 3.0)));
 
     let generation = player.playback_generation();
     assert_ne!(generation, 0);
@@ -288,10 +250,10 @@ fn seek_if_generation_rejects_replaced_or_stopped_playback() {
     write_sine(&wav, 3.0);
     let source = source_for(&wav, 1, 3.0);
     let player = headless_player();
-    assert!(player.load_track(source.clone(), false));
+    assert!(player.load_track(source.clone()));
 
     let before_load = player.playback_generation();
-    assert!(player.load_and_play(source, false));
+    assert!(player.load_and_play(source));
     player.pause();
     let reloaded = player.state();
     let before_stop = player.playback_generation();
@@ -314,9 +276,16 @@ fn native_wav_playback_seek_rms_and_natural_advance() {
     let wav = dir.path().join("tone.wav");
     write_sine(&wav, 3.0);
     let player = headless_player();
-    assert!(player.load_and_play(source_for(&wav, 1, 3.0), true));
+    assert!(player.load_and_play(source_for(&wav, 1, 3.0)));
     assert_eq!(player.state().status, PlayerStatus::Playing);
-    assert!(!player.state().is_transcoded);
+    assert_eq!(
+        player
+            .state()
+            .signal_path
+            .as_ref()
+            .map(|sp| sp.decoder_backend),
+        Some(rv_core::DecoderBackendId::Symphonia)
+    );
     assert!(wait_until(
         || player.measure_rms() > 0.01 && player.state().current_time > 0.0,
         Duration::from_secs(2)
@@ -368,19 +337,20 @@ fn native_wav_playback_seek_rms_and_natural_advance() {
             Ok(source_for(&short, item.id, 0.3))
         }
     })));
-    assert!(player.load_and_play(source_for(&short, 1, 0.3), false));
+    assert!(player.load_and_play(source_for(&short, 1, 0.3)));
     assert!(wait_until(
         || player.state().track_id == Some(2),
         Duration::from_secs(3)
     ));
 
     player.stop();
+    player.set_gapless_enabled(false);
     player.set_mode(PlaybackMode::RepeatOne);
     let snapshots = player.subscribe();
     {
         // Hold the lock used by play_next so the restart cannot overwrite the pause.
         let _random = lock_mutex(&player.shared.random);
-        assert!(player.load_and_play(source_for(&short, 1, 0.3), true));
+        assert!(player.load_and_play(source_for(&short, 1, 0.3)));
         assert!(
             wait_until(
                 || {
@@ -414,7 +384,7 @@ fn native_wav_playback_seek_rms_and_natural_advance() {
 }
 
 #[test]
-fn cue_and_non_native_formats_use_ffmpeg_when_fallback_is_enabled() {
+fn symphonia_handles_cue_and_alac_natively_and_opus_uses_ffmpeg_sidecar() {
     let ffmpeg = crate::test_support::ffmpeg();
     let dir = tempfile::tempdir().unwrap();
     let wav = dir.path().join("wide.wav");
@@ -429,7 +399,7 @@ fn cue_and_non_native_formats_use_ffmpeg_when_fallback_is_enabled() {
         .unwrap();
     assert!(status.success(), "opus encode");
     let alac = dir.path().join("tone.m4a");
-    let status = Command::new(ffmpeg)
+    let status = Command::new(&ffmpeg)
         .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
         .arg(&wav)
         .args(["-c:a", "alac"])
@@ -438,43 +408,72 @@ fn cue_and_non_native_formats_use_ffmpeg_when_fallback_is_enabled() {
         .unwrap();
     assert!(status.success(), "alac encode");
 
-    let player = headless_player();
+    // Without ffmpeg_path, Symphonia decodes CUE WAV and ALAC natively, while Opus fails
+    // (proving rv-audio never searches PATH for ffmpeg).
+    let no_ffmpeg_player = AudioPlayer::with_config(AudioPlayerConfig {
+        taglib: None,
+        headless: true,
+        ffmpeg_path: None,
+        ffprobe_path: None,
+    });
     let mut cue = source_for(&wav, 4, 0.4);
     cue.cue_start_ms = Some(100);
     cue.cue_end_ms = Some(500);
     cue.container = "wav".into();
     cue.codec = "pcm_s16le".into();
-    assert!(!player.load_and_play(cue.clone(), false));
-    assert_eq!(player.state().status, PlayerStatus::Error);
     let paused_started = Instant::now();
-    assert!(player.load_track(cue.clone(), true));
+    assert!(no_ffmpeg_player.load_track(cue.clone()));
     let paused_elapsed = paused_started.elapsed();
     assert!(
         paused_elapsed < Duration::from_millis(450),
-        "paused transcode load stalled for {paused_elapsed:?}"
+        "paused cue load stalled for {paused_elapsed:?}"
     );
-    let paused = player.state();
+    let paused = no_ffmpeg_player.state();
     assert_eq!(paused.status, PlayerStatus::Paused);
     assert_eq!(paused.current_time, 0.0);
-    assert!(paused.is_transcoded);
-    let generation = player.playback_generation();
-    assert!(player.seek_if_generation(0.2, generation));
-    assert_eq!(player.state().current_time, 0.2);
-    assert_eq!(player.playback_generation(), generation);
-    assert!(player.load_and_play(cue, true));
-    assert!(player.state().is_transcoded);
+    assert_eq!(
+        paused.signal_path.as_ref().map(|sp| sp.decoder_backend),
+        Some(rv_core::DecoderBackendId::Symphonia)
+    );
+    let generation = no_ffmpeg_player.playback_generation();
+    assert!(no_ffmpeg_player.seek_if_generation(0.2, generation));
+    assert_eq!(no_ffmpeg_player.state().current_time, 0.2);
+    assert_eq!(no_ffmpeg_player.playback_generation(), generation);
+    assert!(no_ffmpeg_player.load_and_play(cue));
     assert!(wait_until(
-        || player.measure_rms() > 0.01,
+        || no_ffmpeg_player.measure_rms() > 0.01,
         Duration::from_secs(2)
     ));
+
+    let mut alac_source = source_for(&alac, 6, 0.8);
+    alac_source.container = "m4a".into();
+    alac_source.codec = "alac".into();
+    assert!(no_ffmpeg_player.load_and_play(alac_source));
+    assert_eq!(
+        no_ffmpeg_player
+            .state()
+            .signal_path
+            .as_ref()
+            .map(|sp| sp.decoder_backend),
+        Some(rv_core::DecoderBackendId::Symphonia)
+    );
 
     let mut opus_source = source_for(&opus, 5, 0.8);
     opus_source.container = "opus".into();
     opus_source.codec = "opus".into();
-    assert!(!player.load_and_play(opus_source.clone(), false));
-    assert_eq!(player.state().status, PlayerStatus::Error);
-    assert!(player.load_and_play(opus_source, true));
-    assert!(player.state().is_transcoded);
+    assert!(!no_ffmpeg_player.load_and_play(opus_source.clone()));
+    assert_eq!(no_ffmpeg_player.state().status, PlayerStatus::Error);
+
+    let player = headless_player();
+    assert!(player.load_and_play(opus_source));
+    assert_eq!(
+        player
+            .state()
+            .signal_path
+            .as_ref()
+            .map(|sp| sp.decoder_backend),
+        Some(rv_core::DecoderBackendId::FfmpegSidecar)
+    );
     assert!(wait_until(
         || player.state().status == PlayerStatus::Playing,
         Duration::from_secs(2)
@@ -484,14 +483,8 @@ fn cue_and_non_native_formats_use_ffmpeg_when_fallback_is_enabled() {
     let after_seek = player.state().current_time;
     assert!(
         after_seek >= 0.30,
-        "transcoded current_time snapped back to {after_seek}"
+        "ffmpeg sidecar current_time snapped back to {after_seek}"
     );
-
-    let mut alac_source = source_for(&alac, 6, 0.8);
-    alac_source.container = "m4a".into();
-    alac_source.codec = "alac".into();
-    assert!(player.load_and_play(alac_source, true));
-    assert!(player.state().is_transcoded);
 }
 
 #[test]
@@ -502,7 +495,7 @@ fn device_open_failure_falls_back_to_headless_playback() {
     FORCE_DEVICE_FAILURE.store(true, Ordering::SeqCst);
     let player = AudioPlayer::new();
     let mut events = player.subscribe();
-    let played = player.load_and_play(source_for(&wav, 1, 0.4), true);
+    let played = player.load_and_play(source_for(&wav, 1, 0.4));
     FORCE_DEVICE_FAILURE.store(false, Ordering::SeqCst);
     assert!(played);
     assert_eq!(player.state().status, PlayerStatus::Playing);
@@ -545,8 +538,15 @@ fn flac_decodes_natively_when_ffmpeg_can_write_it() {
     let mut source = source_for(&flac, 3, 0.4);
     source.container = "flac".into();
     source.codec = "flac".into();
-    assert!(player.load_and_play(source, false));
-    assert!(!player.state().is_transcoded);
+    assert!(player.load_and_play(source));
+    assert_eq!(
+        player
+            .state()
+            .signal_path
+            .as_ref()
+            .map(|sp| sp.decoder_backend),
+        Some(rv_core::DecoderBackendId::Symphonia)
+    );
     assert!(wait_until(
         || player.measure_rms() > 0.01,
         Duration::from_secs(2)
@@ -598,7 +598,7 @@ fn set_volume_preserving_mute_keeps_mute_across_loads() {
     assert_eq!(kept.volume, 0.6);
     assert_eq!(output_gain(&kept), 0.0);
 
-    assert!(player.load_and_play(source_for(&wav, 1, 0.4), true));
+    assert!(player.load_and_play(source_for(&wav, 1, 0.4)));
     let playing = player.state();
     assert_eq!(playing.status, PlayerStatus::Playing);
     assert!(playing.muted);
@@ -610,27 +610,13 @@ fn set_volume_preserving_mute_keeps_mute_across_loads() {
     let audible = player.state();
     assert!(!audible.muted);
     assert_eq!(audible.volume, 0.6);
-    assert_eq!(output_gain(&audible), 0.6_f32);
+    assert_eq!(output_gain(&audible), 0.6_f64);
 
     player.set_volume_preserving_mute(0.0);
     let silenced = player.state();
     assert!(silenced.muted);
     assert_eq!(silenced.volume, 0.0);
     assert_eq!(output_gain(&silenced), 0.0);
-}
-
-#[test]
-fn stream_window_omits_duration_cap_without_cue_end() {
-    let mut source = source_for(Path::new("tone.wav"), 1, 120.0);
-    source.duration_ms = 120_000;
-    source.cue_start_ms = None;
-    source.cue_end_ms = None;
-    assert_eq!(stream_window(&source, 0.0), (None, None));
-    assert_eq!(stream_window(&source, 5.0), (Some(5_000.0), None));
-
-    source.cue_end_ms = Some(90_000);
-    assert_eq!(stream_window(&source, 0.0), (None, Some(90_000.0)));
-    assert_eq!(stream_window(&source, 5.0), (Some(5_000.0), Some(85_000.0)));
 }
 
 #[test]
@@ -643,6 +629,11 @@ fn cue_seek_at_end_stays_paused_and_natural_end_advances() {
     cue.cue_start_ms = Some(100);
     cue.cue_end_ms = Some(400);
     let player = headless_player();
+    player.set_gapless_enabled(false);
+    player.set_decoder_preferences(rv_core::DecoderPreferences {
+        uncompressed_pcm: rv_core::DecoderEnginePreference::FfmpegSidecar,
+        ..Default::default()
+    });
     let cache = PlaybackCache::new(dir.path().join("cached"));
     cache.set_limit(256 * 1024);
     player.set_playback_cache(cache.clone());
@@ -655,7 +646,7 @@ fn cue_seek_at_end_stays_paused_and_natural_end_advances() {
         assert_eq!(before_advance.current_time, 0.0);
         Ok(source_for(&wav, item.id, 1.0))
     })));
-    assert!(player.load_track(cue.clone(), true));
+    assert!(player.load_track(cue.clone()));
     assert!(wait_until(
         || cache.status(256 * 1024).unwrap().files == 1,
         Duration::from_secs(2)
@@ -680,10 +671,17 @@ fn cue_seek_at_end_stays_paused_and_natural_end_advances() {
     ));
 
     cue.cue_end_ms = cue.cue_start_ms;
-    assert_eq!(stream_window(&cue, 0.0), (Some(100.0), None));
-    assert!(player.load_and_play(cue, true));
+    assert!(cue.cue_stop_ms().is_none());
+    assert!(player.load_and_play(cue));
     assert_eq!(player.state().status, PlayerStatus::Playing);
-    assert!(player.state().is_transcoded);
+    assert_eq!(
+        player
+            .state()
+            .signal_path
+            .as_ref()
+            .map(|sp| sp.decoder_backend),
+        Some(rv_core::DecoderBackendId::FfmpegSidecar)
+    );
     player.stop();
     assert_eq!(player.state().status, PlayerStatus::Idle);
     assert_eq!(player.state().queue.len(), 2);
@@ -691,6 +689,7 @@ fn cue_seek_at_end_stays_paused_and_natural_end_advances() {
 
 #[test]
 fn shared_cache_lets_a_second_player_play_during_a_paused_fill() {
+    crate::test_support::ffmpeg();
     let dir = tempfile::tempdir().unwrap();
     let wav = dir.path().join("long.wav");
     write_sine(&wav, 12.0);
@@ -698,15 +697,21 @@ fn shared_cache_lets_a_second_player_play_during_a_paused_fill() {
     source.cue_start_ms = Some(0);
     let cache = PlaybackCache::new(dir.path().join("cache"));
     cache.set_limit(8 * 1024 * 1024);
+    let prefs = rv_core::DecoderPreferences {
+        uncompressed_pcm: rv_core::DecoderEnginePreference::FfmpegSidecar,
+        ..Default::default()
+    };
     let first = headless_player();
     let second = headless_player();
+    first.set_decoder_preferences(prefs);
+    second.set_decoder_preferences(prefs);
     first.set_playback_cache(cache.clone());
     second.set_playback_cache(cache.clone());
 
-    assert!(first.load_track(source.clone(), true));
+    assert!(first.load_track(source.clone()));
     assert_eq!(first.state().status, PlayerStatus::Paused);
     assert_eq!(cache.status(8 * 1024 * 1024).unwrap().files, 0);
-    assert!(second.load_and_play(source, true));
+    assert!(second.load_and_play(source));
     assert!(wait_until(
         || second.measure_rms() > 0.1,
         Duration::from_secs(2)
@@ -721,9 +726,13 @@ fn stopped_paused_stream_releases_backpressured_decoder() {
     let wav = dir.path().join("long.wav");
     write_sine(&wav, 12.0);
     let player = headless_player();
+    player.set_decoder_preferences(rv_core::DecoderPreferences {
+        uncompressed_pcm: rv_core::DecoderEnginePreference::FfmpegSidecar,
+        ..Default::default()
+    });
     let mut source = source_for(&wav, 1, 12.0);
     source.cue_start_ms = Some(0);
-    assert!(player.load_track(source.clone(), true));
+    assert!(player.load_track(source.clone()));
     thread::sleep(Duration::from_millis(100));
     let called = Instant::now();
     player.seek(1.0);
@@ -731,7 +740,7 @@ fn stopped_paused_stream_releases_backpressured_decoder() {
     player.stop();
     assert_eq!(player.state().status, PlayerStatus::Idle);
     assert!(called.elapsed() < Duration::from_secs(2));
-    assert!(player.load_and_play(source, true));
+    assert!(player.load_and_play(source));
     let called = Instant::now();
     drop(player);
     assert!(called.elapsed() < Duration::from_secs(2));
@@ -743,8 +752,8 @@ fn corrupted_native_header_falls_back_to_ffmpeg_and_records_telemetry() {
     let dir = tempfile::tempdir().unwrap();
     let seed_wav = dir.path().join("seed.wav");
     write_sine(&seed_wav, 0.5);
-    // Encode Opus in Ogg container, then mislabel metadata as native WAV/PCM so rodio/Symphonia
-    // rejects the header while FFmpeg decodes it cleanly via transcode fallback!
+    // Encode Opus in Ogg container, then mislabel as `.wav` so Symphonia rejects the header while
+    // FFmpeg decodes it cleanly via auto-fallback!
     let disguised = dir.path().join("corrupted-header.wav");
     let status = Command::new(ffmpeg)
         .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
@@ -758,16 +767,25 @@ fn corrupted_native_header_falls_back_to_ffmpeg_and_records_telemetry() {
     let player = headless_player();
     player.reset_telemetry();
     let src = source_for(&disguised, 77, 0.5);
-    assert!(src.is_native());
 
-    // With fallback disabled, native header rejection surfaces an error.
-    assert!(!player.load_and_play(src.clone(), false));
+    // With auto_fallback disabled, Symphonia rejection surfaces an error.
+    player.set_decoder_preferences(rv_core::DecoderPreferences {
+        auto_fallback: false,
+        ..Default::default()
+    });
+    assert!(!player.load_and_play(src.clone()));
     assert_eq!(player.state().status, PlayerStatus::Error);
     assert_eq!(player.telemetry().decode_errors, 1);
 
-    // With fallback enabled, player recovers seamlessly via FFmpeg PCM stream!
-    assert!(player.load_and_play(src, true));
-    assert!(player.state().is_transcoded);
+    // With auto_fallback enabled, player recovers seamlessly via FFmpeg sidecar!
+    player.set_decoder_preferences(rv_core::DecoderPreferences {
+        auto_fallback: true,
+        ..Default::default()
+    });
+    assert!(player.load_and_play(src));
+    let sp = player.state().signal_path.expect("signal path populated");
+    assert_eq!(sp.decoder_backend, rv_core::DecoderBackendId::FfmpegSidecar);
+    assert!(sp.fallback_engaged);
     assert!(wait_until(
         || player.measure_rms() > 0.01,
         Duration::from_secs(2)
@@ -776,5 +794,126 @@ fn corrupted_native_header_falls_back_to_ffmpeg_and_records_telemetry() {
     assert_eq!(telem.native_fallback_recoveries, 1);
     assert_eq!(telem.ffmpeg_fallback_decodes, 1);
     player.stop();
-    assert_eq!(player.telemetry().ffmpeg_processes_active, 0);
+    assert!(wait_until(
+        || player.telemetry().ffmpeg_processes_active == 0,
+        Duration::from_secs(2)
+    ));
+}
+
+#[test]
+fn idempotent_setters_avoid_redundant_rebuilds_and_list_devices_filters_null() {
+    let dir = tempfile::tempdir().unwrap();
+    let wav = dir.path().join("idem.wav");
+    write_sine(&wav, 2.0);
+    let player = headless_player();
+    assert!(player.load_and_play(source_for(&wav, 1, 2.0)));
+    let generation = player.playback_generation();
+    let mut watch = player.subscribe();
+    watch.borrow_and_update();
+
+    // Calling every setter with its already-active value must be a zero-effect no-op.
+    player.set_resampler_phase(ResamplerPhaseMode::LinearPhase);
+    player.set_dither_mode(rv_dsp::DitherMode::Tpdf);
+    player.set_decoder_preferences(DecoderPreferences::default());
+    player.set_pause_on_device_disconnect(true);
+    player.set_gapless_enabled(true);
+    player.set_output_device(None);
+
+    assert_eq!(player.playback_generation(), generation);
+    assert!(
+        !watch.has_changed().unwrap(),
+        "idempotent setter must not publish or rebuild active stream"
+    );
+
+    // Non-idempotent changes update getters cleanly.
+    player.set_dither_mode(rv_dsp::DitherMode::Shibata);
+    assert_eq!(player.dither_mode(), rv_dsp::DitherMode::Shibata);
+    player.set_resampler_phase(ResamplerPhaseMode::MinimumPhase);
+    assert_eq!(player.resampler_phase(), ResamplerPhaseMode::MinimumPhase);
+    player.set_pause_on_device_disconnect(false);
+    assert!(!player.pause_on_device_disconnect());
+    player.set_gapless_enabled(false);
+    assert!(!player.gapless_enabled());
+
+    for dev in AudioPlayer::list_output_devices() {
+        assert_ne!(dev.name.trim().to_ascii_lowercase(), "null");
+        assert!(!dev.id.is_empty());
+    }
+}
+
+#[test]
+fn signal_path_volume_and_mute_updates_are_bidirectional() {
+    use rv_core::{DecoderBackendId, SignalPathSnapshot};
+
+    let mut snap = PlayerStateSnapshot {
+        status: PlayerStatus::Playing,
+        volume: 1.0,
+        muted: false,
+        signal_path: Some(SignalPathSnapshot {
+            bit_perfect_integer: true,
+            source_summary: "FLAC · 16-bit / 44.1 kHz · 2 ch".to_owned(),
+            decoder_backend: DecoderBackendId::Symphonia,
+            fallback_engaged: false,
+            dts_in_wav_detected: false,
+            internal_precision: "Integer Bypass".to_owned(),
+            channel_mix: None,
+            resampler_active: None,
+            replay_gain_centi_db: None,
+            eq_active_bands: 0,
+            volume_percent: 100,
+            dither_applied: None,
+            output_device_name: "Test DAC".to_owned(),
+            output_format_summary: "CoreAudio Shared · 24-bit Int / 44.1 kHz".to_owned(),
+            output_access_mode: rv_core::OutputAccessMode::Shared,
+            active_transport: rv_core::ActiveTransportKind::Pcm,
+            bit_perfect_lock_reason: None,
+            mqa_info: None,
+            dsd_to_pcm_active: None,
+            exclusive_fallback_reason: None,
+            dsp_suppressed_by_bit_perfect: false,
+            hdcd_expanded: false,
+            deemphasis_applied: false,
+            convolver_ir_name: None,
+            crossfeed_active: None,
+            loudness_gain_centi_db: None,
+            upsample_factor: None,
+            clipping_detected: false,
+        }),
+        ..PlayerStateSnapshot::default()
+    };
+
+    // Lowering volume below 100% drops integer bypass and engages dither on integer output.
+    snap.volume = 0.5;
+    update_snapshot_volume_signal_path(&mut snap, rv_dsp::DitherMode::Tpdf);
+    let sp = snap.signal_path.as_ref().unwrap();
+    assert!(!sp.bit_perfect_integer);
+    assert_eq!(sp.internal_precision, "64-bit Float");
+    assert_eq!(sp.volume_percent, 50);
+    assert_eq!(sp.dither_applied, Some(rv_dsp::DitherMode::Tpdf));
+
+    // Restoring volume to 100% unmuted restores Integer Bypass and clears dither.
+    snap.volume = 1.0;
+    update_snapshot_volume_signal_path(&mut snap, rv_dsp::DitherMode::Tpdf);
+    let sp = snap.signal_path.as_ref().unwrap();
+    assert!(sp.bit_perfect_integer);
+    assert_eq!(sp.internal_precision, "Integer Bypass");
+    assert_eq!(sp.volume_percent, 100);
+    assert_eq!(sp.dither_applied, None);
+
+    // Muting drops bypass and engages dither; unmuting restores bypass cleanly.
+    snap.muted = true;
+    update_snapshot_volume_signal_path(&mut snap, rv_dsp::DitherMode::Shibata);
+    let sp = snap.signal_path.as_ref().unwrap();
+    assert!(!sp.bit_perfect_integer);
+    assert_eq!(sp.internal_precision, "64-bit Float");
+    assert_eq!(sp.volume_percent, 0);
+    assert_eq!(sp.dither_applied, Some(rv_dsp::DitherMode::Shibata));
+
+    snap.muted = false;
+    update_snapshot_volume_signal_path(&mut snap, rv_dsp::DitherMode::Shibata);
+    let sp = snap.signal_path.as_ref().unwrap();
+    assert!(sp.bit_perfect_integer);
+    assert_eq!(sp.internal_precision, "Integer Bypass");
+    assert_eq!(sp.volume_percent, 100);
+    assert_eq!(sp.dither_applied, None);
 }

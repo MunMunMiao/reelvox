@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 pub(crate) const BAND_CHOICES: [u16; 4] = [16, 32, 64, 128];
 
 /// Valid FFT sizes.
-pub(crate) const FFT_CHOICES: [u16; 4] = [1024, 2048, 4096, 8192];
+pub(crate) const FFT_CHOICES: [u16; 3] = [2048, 4096, 8192];
 
 /// Valid display ranges in dB below full scale.
 pub(crate) const RANGE_CHOICES: [i32; 4] = [60, 72, 90, 120];
@@ -24,7 +24,8 @@ pub enum SpectrumDisplayMode {
     #[default]
     Bars,
     Curve,
-    SegmentedLed,
+    #[serde(alias = "area", alias = "segmentedLed")]
+    FilledArea,
 }
 
 /// One spectrum tab's independent configuration, persisted in `TabRecord.state`.
@@ -153,7 +154,7 @@ mod tests {
         }
         .sanitized();
         assert_eq!(tiny.band_count, 16);
-        assert_eq!(tiny.fft_size, 1024);
+        assert_eq!(tiny.fft_size, 2048);
         assert_eq!(tiny.range_db, 60);
     }
 
@@ -167,5 +168,10 @@ mod tests {
             decode_state::<SpectrumState>(&encoded),
             SpectrumState::default()
         );
+
+        let filled: SpectrumState = decode_state(&json!({"displayMode": "filledArea"}));
+        assert_eq!(filled.display_mode, SpectrumDisplayMode::FilledArea);
+        let legacy: SpectrumState = decode_state(&json!({"displayMode": "segmentedLed"}));
+        assert_eq!(legacy.display_mode, SpectrumDisplayMode::FilledArea);
     }
 }

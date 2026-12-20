@@ -221,7 +221,6 @@ async fn playback_controller_drives_queue_seek_volume_mute_and_mode_headlessly()
     for expected in [
         PlaybackMode::RepeatAll,
         PlaybackMode::RepeatOne,
-        PlaybackMode::Random,
         PlaybackMode::Shuffle,
         PlaybackMode::Sequential,
     ] {

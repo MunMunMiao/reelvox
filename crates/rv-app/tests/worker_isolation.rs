@@ -22,7 +22,7 @@ use rv_core::{
     TranscodePresetId, TranscodeStartParams, UndoBatchParams, UpdateTagsInput,
 };
 use rv_media::TranscodeTracksRequest;
-use rv_media::lyrics::{LyricsKind, LyricsSaveTarget};
+use rv_media::lyrics::LyricsKind;
 use rv_taglib::{
     TaglibCallOptions, TaglibErrorKind, TaglibPictureInput, read_audio_metadata,
     write_audio_metadata_parts,
@@ -211,7 +211,7 @@ fn enable_replay_gain(app: &AppService) {
 fn playback_peak(app: &AppService, source: AudioTrackSource) -> f32 {
     let tap = app.transport().audio_tap();
     let _lease = tap.subscribe();
-    assert!(app.transport().load_and_play(source, false));
+    assert!(app.transport().load_and_play(source));
     assert_eq!(app.transport().state().status, PlayerStatus::Playing);
     let mut snapshot = AudioTapSnapshot::default();
     let start = Instant::now();
@@ -366,7 +366,7 @@ async fn taglib_operations_run_in_child_processes() {
         main_row.id,
         LyricsKind::Unsynced,
         "Worker lyrics".into(),
-        LyricsSaveTarget::EmbeddedOnly,
+        Some(rv_app::LyricsSaveTarget::EmbeddedOnly),
     )
     .await
     .expect("save embedded lyrics");
@@ -599,6 +599,7 @@ async fn transcode_tag_write_crash_removes_staged_output() {
         track_ids: vec![row(&app, "source.wav").id],
         preset_id: TranscodePresetId::Flac,
         dest_dir: Some(dest.to_string_lossy().into_owned()),
+        mastering: None,
     };
     let result = app
         .transcode_start(&params)
@@ -694,7 +695,7 @@ async fn dispose_interrupts_playback_read_and_grants_active_write_grace() {
         enable_replay_gain(&app);
         let app = app.clone();
         let source = AudioTrackSource::from_track_row(&row(&app, "hang.wav"));
-        tokio::task::spawn_blocking(move || app.transport().load_and_play(source, false))
+        tokio::task::spawn_blocking(move || app.transport().load_and_play(source))
     };
     let reader_pid = fixture.wait_for_request("tags", "hang.wav").await;
     let write_id = row(&app, "write.wav").id;
@@ -765,6 +766,7 @@ async fn spectrogram_child_matches_in_process_decode_and_fft() {
         &SpectrogramRequest {
             file_path: path,
             ffmpeg_path: None,
+            ffprobe_path: None,
             source_sample_rate: Some(44_100),
             source_channels: Some(2),
             start_ms: None,
@@ -773,6 +775,7 @@ async fn spectrogram_child_matches_in_process_decode_and_fft() {
             fft_size: 512,
             window: WindowKind::Hann,
             max_columns: 1536,
+            subtrack: None,
         },
         &DecodeCancelToken::new(),
         |_| {},
@@ -1003,6 +1006,7 @@ async fn spectrogram_streaming_emits_progressive_snapshots_and_caches_only_compl
         &SpectrogramRequest {
             file_path: path,
             ffmpeg_path: None,
+            ffprobe_path: None,
             source_sample_rate: Some(44_100),
             source_channels: Some(2),
             start_ms: None,
@@ -1011,6 +1015,7 @@ async fn spectrogram_streaming_emits_progressive_snapshots_and_caches_only_compl
             fft_size: 512,
             window: WindowKind::Hann,
             max_columns: 1536,
+            subtrack: None,
         },
         &DecodeCancelToken::new(),
         |_| {},

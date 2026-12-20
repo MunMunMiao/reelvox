@@ -17,6 +17,7 @@ pub struct ChatView {
     pub(super) providers: Vec<ProviderSummary>,
     pub skills: Vec<SkillSummary>,
     pub mcp: Vec<McpServerStatus>,
+    pub(super) mcp_tools: Vec<rv_core::McpToolInfo>,
     pub conversations: Vec<ConversationSummary>,
     pub conversation: ConversationView,
     pub(super) conversations_epoch: u64,
@@ -39,6 +40,9 @@ pub struct ChatView {
     pub(super) error_copied: bool,
     pub(super) queue_seq: u64,
     pub attach_selected_tracks: bool,
+    pub attach_playing_track: bool,
+    pub attach_worklist_summary: bool,
+    pub attached_files: Vec<AttachedFile>,
     pub(super) busy_action: bool,
     pub(super) compacting: bool,
     pub history_open: bool,
@@ -51,7 +55,6 @@ pub struct ChatView {
     pub(super) rename_form_focus: FocusHandle,
     pub(super) model_focus: FocusHandle,
     pub(super) model_menu_focus: FocusHandle,
-    pub(super) model_scroll: ScrollHandle,
     pub(super) plus_focus: FocusHandle,
     pub transcript_focus: FocusHandle,
     pub(super) delete_armed: bool,
@@ -87,7 +90,6 @@ pub struct ChatView {
     pub(super) pane_width: std::rc::Rc<std::cell::Cell<Option<f32>>>,
     pub(super) markdown_image_source: Option<MarkdownImageSource>,
     pub(super) _host_events: Subscription,
-    pub(super) _appearance: Subscription,
     pub(super) _composer_sub: Subscription,
     pub(super) _rename_sub: Subscription,
     pub(super) _composer_ime: Subscription,
@@ -113,4 +115,17 @@ pub(super) enum LocateTrack {
 pub struct QueuedPrompt {
     pub id: u64,
     pub text: String,
+}
+
+/// An image or text file attached to the next prompt from the composer `+` menu.
+#[cfg_attr(
+    not(feature = "test-support"),
+    expect(unreachable_pub, reason = "Inspected by plugin integration tests")
+)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttachedFile {
+    pub name: String,
+    pub path: String,
+    pub content_snippet: Option<String>,
+    pub is_image: bool,
 }

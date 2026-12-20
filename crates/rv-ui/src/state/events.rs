@@ -205,13 +205,17 @@ impl WorkbenchState {
         self.backend_event_revision = self.backend_event_revision.wrapping_add(1);
         match &event {
             BackendEvent::LibraryChanged(payload) => {
-                if payload.track_ids.is_empty() {
-                    self.covers.clear();
-                } else {
-                    self.covers.retain_not_in(&payload.track_ids);
-                }
-                if self.image_viewer.open {
-                    self.viewer_decode_requested = false;
+                // Worklist membership/ordering mutations never alter embedded artwork; keeping the
+                // cover cache warm avoids full-table thumbnail re-decodes when managing worklists.
+                if payload.reason != rv_core::LibraryChangeReason::Worklists {
+                    if payload.track_ids.is_empty() {
+                        self.covers.clear();
+                    } else {
+                        self.covers.retain_not_in(&payload.track_ids);
+                    }
+                    if self.image_viewer.open {
+                        self.viewer_decode_requested = false;
+                    }
                 }
                 if !matches!(
                     payload.reason,
@@ -228,7 +232,15 @@ impl WorkbenchState {
                 self.plugin_services
                     .emit(HostEvent::TranscodeQueueChanged, cx);
             }
+            BackendEvent::ForensicsQueueChanged(_) => {
+                self.sync_quit_guard(cx);
+                self.plugin_services
+                    .emit(HostEvent::ForensicsQueueChanged, cx);
+            }
             BackendEvent::SettingsChanged(payload) => {
+                if payload.keys.contains(&rv_core::SettingsKey::Playback) {
+                    self.plugin_services.emit(HostEvent::DspSettingsChanged, cx);
+                }
                 self.on_settings_changed(payload, cx);
             }
             BackendEvent::WorkspaceChanged(payload) => {
@@ -388,7 +400,7 @@ impl WorkbenchState {
                     cx.notify();
                 });
         }
-        if cx.has_global::<gpui_kit::component::Theme>() {
+        if cx.has_global::<rv_ui_kit::theme::ShellTheme>() {
             let appearance = (
                 self.settings.color_theme,
                 self.settings.theme,
@@ -411,14 +423,17 @@ impl WorkbenchState {
                     self.appearance_applies.0 += 1;
                 }
             }
+            let ms = self.menu_state();
             let menu_inputs = (
-                self.settings.locale,
-                self.settings.theme,
-                self.playback_snapshot.player_state.mode,
-                self.settings.library.columns.clone(),
-                self.is_editing_layout(),
-                self.is_entry_mounted("library"),
-                self.is_welcome_active(),
+                ms.locale,
+                ms.theme,
+                ms.playback_mode,
+                ms.dsp_enabled,
+                ms.platform,
+                ms.editing_layout,
+                ms.library_mounted,
+                ms.active_worklist_is_watched,
+                ms.welcome_active,
             );
             if self.applied_menu.as_ref() != Some(&menu_inputs) {
                 menu::sync_app_menus(self, cx);
@@ -434,10 +449,17 @@ impl WorkbenchState {
     }
 
     pub(crate) fn sync_quit_guard(&self, cx: &App) {
+        let active_forensics = self.app.forensics_jobs_snapshot().iter().any(|job| {
+            matches!(
+                job.phase,
+                rv_app::ForensicsJobPhase::Queued | rv_app::ForensicsJobPhase::Running { .. }
+            )
+        });
         let active = self.has_dirty_tabs(cx)
             || self.active_ai_runs > 0
             || self.tab_runtime.quit_guard_job_count(Instant::now()) > 0
-            || self.active_transcode_summary().is_some();
+            || self.active_transcode_summary().is_some()
+            || active_forensics;
         let _ = self.app.set_quit_guard(active);
     }
 

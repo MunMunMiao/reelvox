@@ -6,7 +6,7 @@
 
 use gpui_kit::{Hsla, Pixels};
 use rv_audio::analysis::{PeakChannelState, PeakHoldMode};
-use rv_ui_kit::components::{PlotPainter, PlotPoint, PlotRect, PlotTextAlign};
+use rv_components::{PlotPainter, PlotPoint, PlotRect, PlotTextAlign};
 use rv_ui_kit::theme::{MeterPalette, metrics};
 
 use crate::state::{MeterBarStyle, MeterOrientation, PeakMeterState};

@@ -1,4 +1,4 @@
-use gpui_kit::test::TestWindowExt;
+use gpui_kit::test::{TestQueryExt, TestWindowExt};
 use gpui_kit::{AppContext, TestAppContext, px, size};
 use rv_audio::{PlayerStateSnapshot, PlayerStatus};
 use rv_core::{CanvasItem, GridRect, LayoutPresetId};
@@ -160,31 +160,41 @@ fn peak_meter_is_a_singleton_hides_from_add_menu_and_absent_from_row_menu(cx: &m
     cx.run_until_parked();
     assert_eq!(peak_tabs(&boot, cx), vec![tab.clone()]);
     cx.read(|cx| {
+        let s = boot.state.read(cx);
         assert_eq!(
-            boot.state
-                .read(cx)
-                .workspace()
+            s.workspace()
                 .items
                 .iter()
                 .find(|item| item.contains_tab(&tab))
                 .map(|item| item.active_tab_id()),
-            Some(tab.as_str())
+            Some(chat_tab.as_str())
         );
+        assert!(s.tool_windows().values().any(|tw| tw.entry_id == PLUGIN));
     });
 
     cx.update(|cx| {
-        boot.state
-            .update(cx, |state, cx| state.activate_canvas_tab(&chat_tab, cx));
-        boot.state
-            .update(cx, |state, cx| state.launch_default_entry(PLUGIN, None, cx));
+        boot.state.update(cx, |state, cx| {
+            let tool_tab = state.launch_default_entry(PLUGIN, None, cx);
+            assert!(tool_tab.is_some());
+            state.set_editing_layout(true, cx);
+            let focused = state.add_canvas_block(PLUGIN, cx);
+            assert_eq!(focused.as_deref(), Some(tab.as_str()));
+            state.set_editing_layout(false, cx);
+        });
     });
     cx.run_until_parked();
     assert_eq!(peak_tabs(&boot, cx), vec![tab.clone()]);
     cx.read(|cx| {
+        let s = boot.state.read(cx);
         assert_eq!(
-            boot.state
-                .read(cx)
-                .workspace()
+            s.tool_windows()
+                .values()
+                .filter(|tw| tw.entry_id == PLUGIN)
+                .count(),
+            1
+        );
+        assert_eq!(
+            s.workspace()
                 .items
                 .iter()
                 .find(|item| item.contains_tab(&tab))
@@ -195,8 +205,8 @@ fn peak_meter_is_a_singleton_hides_from_add_menu_and_absent_from_row_menu(cx: &m
 
     cx.update_window(boot.window, |_, window, cx| {
         boot.state.update(cx, |state, cx| {
-            state.close_canvas_tabs_by_id(std::slice::from_ref(&tab), cx);
             state.set_editing_layout(true, cx);
+            state.close_canvas_tabs_by_id(std::slice::from_ref(&tab), cx);
         });
         window.render_frame(cx);
         window.click("titlebar-add-block", cx);
@@ -231,71 +241,97 @@ fn peak_meter_is_a_singleton_hides_from_add_menu_and_absent_from_row_menu(cx: &m
     .expect("workbench");
 }
 
+fn is_peak_menu_open(window: &gpui_kit::Window) -> bool {
+    let seg = gpui_kit::ElementId::from("menu-scroll-body");
+    window.elements().iter().any(|el| el.path().contains(&seg))
+}
+
+fn click_peak_menu_item(
+    cx: &mut TestAppContext,
+    window: gpui_kit::AnyWindowHandle,
+    tab: &str,
+    target_id: &str,
+) {
+    let config_btn = format!("peak-meter-{tab}-config-btn");
+    let in_root = cx
+        .update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            if !is_peak_menu_open(window) {
+                window.click(config_btn.clone(), cx);
+                window.render_frame(cx);
+            }
+            window.try_find(target_id.to_owned()).is_some()
+        })
+        .expect("workbench");
+    if !in_root {
+        for idx in 0..20_usize {
+            let found = cx
+                .update_window(window, |_, window, cx| {
+                    let Some(sub) = window.try_find(("submenu-trigger", idx)) else {
+                        return false;
+                    };
+                    let center = sub.bounds().center();
+                    window.dispatch_event(
+                        gpui_kit::PlatformInput::MouseMove(gpui_kit::MouseMoveEvent {
+                            position: center,
+                            ..Default::default()
+                        }),
+                        cx,
+                    );
+                    window.click(("submenu-trigger", idx), cx);
+                    window.render_frame(cx);
+                    window.try_find(target_id.to_owned()).is_some()
+                })
+                .expect("workbench");
+            if found {
+                break;
+            }
+        }
+    }
+    cx.update_window(window, |_, window, cx| {
+        window.click(target_id.to_owned(), cx);
+        window.render_frame(cx);
+    })
+    .expect("workbench");
+}
+
 #[gpui_kit::test]
 fn config_popover_updates_tab_state_and_reset_restores_defaults(cx: &mut TestAppContext) {
     let boot = boot(cx);
     open_peak_meter(&boot, cx);
     let tab = peak_tabs(&boot, cx).pop().expect("peak-meter tab");
+    let (pane_win, _pane) = open_pane::<PeakMeterView>(cx, &boot.state, &tab);
     let config_btn = format!("peak-meter-{tab}-config-btn");
-    let popover = format!("peak-meter-{tab}-config-popover");
-    let palette_trigger = format!("peak-meter-{tab}-opt-palette-trigger");
     let palette_dark = format!("peak-meter-{tab}-opt-palette-darkscope");
+    let palette_mono = format!("peak-meter-{tab}-opt-palette-monochrome");
     let range_48 = format!("peak-meter-{tab}-opt-range-48");
-    let latch_trigger = format!("peak-meter-{tab}-opt-latchreset-trigger");
-    let latch_manual = format!("peak-meter-{tab}-opt-latchreset-manual");
-    let reset = format!("peak-meter-{tab}-reset");
+    let range_60 = format!("peak-meter-{tab}-opt-range-60");
+    let show_ticks = format!("peak-meter-{tab}-opt-showticks");
 
-    cx.update_window(boot.window, |_, window, cx| {
+    cx.update_window(pane_win, |_, window, cx| {
         window.render_frame(cx);
         window.click(config_btn.clone(), cx);
         window.render_frame(cx);
-        assert!(window.try_find(popover.clone()).is_some());
-        // Clicking the gear button a second time closes cleanly with zero reopen flicker.
+        assert!(is_peak_menu_open(window));
+        // Clicking the ••• button a second time closes cleanly with zero reopen flicker.
         window.click(config_btn.clone(), cx);
         window.render_frame(cx);
-        assert!(window.try_find(popover.clone()).is_none());
-        window.click(config_btn, cx);
-        window.render_frame(cx);
+        assert!(!is_peak_menu_open(window));
     })
     .expect("workbench");
 
-    cx.update_window(boot.window, |_, window, cx| {
-        window.render_frame(cx);
-        window.click(palette_trigger, cx);
-        window.render_frame(cx);
-        window.click(palette_dark, cx);
-        window.render_frame(cx);
-    })
-    .expect("workbench");
-
-    cx.update_window(boot.window, |_, window, cx| {
-        window.render_frame(cx);
-        // Range is a direct 1-click segmented control on the root view.
-        window.click(range_48, cx);
-        window.render_frame(cx);
-    })
-    .expect("workbench");
-
-    cx.update_window(boot.window, |_, window, cx| {
-        window.render_frame(cx);
-        window.click(latch_trigger, cx);
-        window.render_frame(cx);
-        window.click(latch_manual, cx);
-        window.render_frame(cx);
-    })
-    .expect("workbench");
+    click_peak_menu_item(cx, pane_win, &tab, &palette_dark);
+    click_peak_menu_item(cx, pane_win, &tab, &range_48);
+    click_peak_menu_item(cx, pane_win, &tab, &show_ticks);
 
     let state = tab_state(&boot, cx, &tab);
     assert_eq!(state["palette"], json!("darkScope"));
     assert_eq!(state["rangeDb"], json!(48));
-    assert_eq!(state["latchReset"], json!("manual"));
+    assert_eq!(state["showTicks"], json!(false));
 
-    cx.update_window(boot.window, |_, window, cx| {
-        window.render_frame(cx);
-        window.click(reset, cx);
-        window.render_frame(cx);
-    })
-    .expect("workbench");
+    click_peak_menu_item(cx, pane_win, &tab, &palette_mono);
+    click_peak_menu_item(cx, pane_win, &tab, &range_60);
+    click_peak_menu_item(cx, pane_win, &tab, &show_ticks);
 
     let state = tab_state(&boot, cx, &tab);
     assert_eq!(state["palette"], json!("monochrome"));
@@ -309,6 +345,7 @@ fn injected_clip_signal_latches_and_click_resets_and_settles_to_idle(cx: &mut Te
     let boot = boot(cx);
     let tab = cx.update(|cx| {
         boot.state.update(cx, |state, cx| {
+            state.set_editing_layout(true, cx);
             let tab = state
                 .add_canvas_block(PLUGIN, cx)
                 .expect("mount peak-meter canvas block");
@@ -336,12 +373,8 @@ fn injected_clip_signal_latches_and_click_resets_and_settles_to_idle(cx: &mut Te
         PeakMeterState::default()
     );
 
-    // The header clip badge clears the latch.
-    cx.update_window(window, |_, window, cx| {
-        window.render_frame(cx);
-        window.click(format!("peak-meter-{tab}-clip"), cx);
-    })
-    .expect("dock pane");
+    // The ••• menu `clear-clip` item clears the latch.
+    click_peak_menu_item(cx, window, &tab, &format!("peak-meter-{tab}-clear-clip"));
     assert!(!cx.read(|cx| pane.read(cx).is_clipped()));
 
     // The canvas resets it too.
@@ -386,6 +419,7 @@ fn six_channel_meter_fits_narrow_pane_without_overlap(cx: &mut TestAppContext) {
     );
     let tab = cx.update(|cx| {
         boot.state.update(cx, |state, cx| {
+            state.set_editing_layout(true, cx);
             state.apply_layout_preset(LayoutPresetId::PureListening, cx);
             let tab = state
                 .workspace()
@@ -442,6 +476,7 @@ fn pre_sample_channel_labels_mid_side_mode_and_startup_pump(cx: &mut TestAppCont
     let boot = boot(cx);
     let tab = cx.update(|cx| {
         boot.state.update(cx, |state, cx| {
+            state.set_editing_layout(true, cx);
             let tab = state
                 .add_canvas_block(PLUGIN, cx)
                 .expect("mount peak-meter canvas block");
@@ -460,48 +495,34 @@ fn pre_sample_channel_labels_mid_side_mode_and_startup_pump(cx: &mut TestAppCont
     );
 
     // Switching MonoMix -> All while paused preserves ["M"] -> ["L", "R"], and MidSide is selectable.
-    let config_btn = format!("peak-meter-{tab}-config-btn");
-    let ch_trigger = format!("peak-meter-{tab}-opt-channel-trigger");
-    cx.update_window(window, |_, window, cx| {
-        window.click(config_btn, cx);
-        window.render_frame(cx);
-        window.click(ch_trigger.clone(), cx);
-        window.render_frame(cx);
-        window.click(format!("peak-meter-{tab}-opt-channel-monomix"), cx);
-        window.render_frame(cx);
-    })
-    .expect("dock pane");
+    click_peak_menu_item(
+        cx,
+        window,
+        &tab,
+        &format!("peak-meter-{tab}-opt-channel-monomix"),
+    );
     assert_eq!(
         cx.read(|cx| pane.read(cx).lane_labels_for_test()),
         vec!["M"]
     );
 
-    cx.update_window(window, |_, window, cx| {
-        window.click(ch_trigger.clone(), cx);
-        window.render_frame(cx);
-        window.click(format!("peak-meter-{tab}-opt-channel-all"), cx);
-        window.render_frame(cx);
-    })
-    .expect("dock pane");
+    click_peak_menu_item(
+        cx,
+        window,
+        &tab,
+        &format!("peak-meter-{tab}-opt-channel-all"),
+    );
     assert_eq!(
         cx.read(|cx| pane.read(cx).lane_labels_for_test()),
         vec!["L", "R"]
     );
 
-    cx.update_window(window, |_, window, cx| {
-        window.click(ch_trigger.clone(), cx);
-        window.render_frame(cx);
-        window.click(format!("peak-meter-{tab}-opt-channel-midside"), cx);
-        window.render_frame(cx);
-        assert!(
-            window
-                .find(ch_trigger)
-                .label()
-                .is_some_and(|label| label.contains("Mid / Side")),
-            "drill row accessible label must reflect the selected channel mode"
-        );
-    })
-    .expect("dock pane");
+    click_peak_menu_item(
+        cx,
+        window,
+        &tab,
+        &format!("peak-meter-{tab}-opt-channel-midside"),
+    );
     assert_eq!(tab_state(&boot, cx, &tab)["channelMode"], json!("midSide"));
     assert_eq!(
         cx.read(|cx| pane.read(cx).lane_labels_for_test()),
@@ -569,6 +590,7 @@ fn real_playback_meter_holds_clip_and_peaks_on_pause_and_seek_but_resets_on_next
     };
     let tab = cx.update(|cx| {
         boot.state.update(cx, |state, cx| {
+            state.set_editing_layout(true, cx);
             let tab = state
                 .add_canvas_block(PLUGIN, cx)
                 .expect("mount peak-meter canvas block");
@@ -727,13 +749,10 @@ fn real_playback_meter_holds_clip_and_peaks_on_pause_and_seek_but_resets_on_next
     });
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
-        assert_eq!(
-            painted_under(window, &format!("peak-meter-{tab}-readout")),
-            "L -∞  R -∞ dBFS"
-        );
-        assert_eq!(
-            window.find(format!("peak-meter-{tab}-clip")).label(),
-            Some("-∞ dB")
+        let readout = painted_under(window, &format!("peak-meter-{tab}-readout"));
+        assert!(
+            readout.contains("L -∞") && readout.contains("R -∞"),
+            "settled readout must report -∞ dBFS: {readout}"
         );
     })
     .unwrap();
@@ -758,6 +777,7 @@ fn manual_latch_reset_keeps_infinite_hold_and_clip_across_next_and_stop_until_cl
     };
     let tab = cx.update(|cx| {
         boot.state.update(cx, |state, cx| {
+            state.set_editing_layout(true, cx);
             let tab = state
                 .add_canvas_block(PLUGIN, cx)
                 .expect("mount peak-meter canvas block");

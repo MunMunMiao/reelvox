@@ -13,9 +13,11 @@ use std::sync::{Arc, OnceLock};
 use rig::completion::message::ToolName;
 use rig::tool::{DynamicTool, ToolExecutionError, ToolOutput};
 use rv_core::{
-    ApplyEditsResult, BackendEvent, CoverEdit, FieldAction, LibraryChangeReason,
-    LibraryChangedPayload, LibraryQuery, ListField, ScanReport, TrackDetail, TrackEditPlan,
-    TrackRow, TranscodeStartParams, TranscodeTracksResult, UndoBatchResult, normalize_tag_key,
+    ApplyEditsResult, BackendEvent, CoverEdit, CrossfeedPreset, DspPreset, DspProcessorConfig,
+    DspWorkspaceSettings, FieldAction, ForensicsVerdict, GraphicEqBandCount, LibraryChangeReason,
+    LibraryChangedPayload, LibraryQuery, ListField, MAX_PEQ_BANDS, PeqBandConfig, PeqChannelTarget,
+    PeqFilterKind, ScanReport, TrackDetail, TrackEditPlan, TrackForensicsReport, TrackRow,
+    TranscodeStartParams, TranscodeTracksResult, UndoBatchResult, normalize_tag_key,
 };
 use rv_db::{LibraryDatabase, LibraryRepository};
 
@@ -58,6 +60,25 @@ pub trait LibraryToolMediaOps: Send + Sync {
         &'a self,
         params: &'a TranscodeStartParams,
     ) -> BoxFuture<'a, Result<TranscodeTracksResult, String>>;
+
+    fn analyze_audio_forensics<'a>(
+        &'a self,
+        track_ids: &'a [i64],
+        force_reanalyze: bool,
+    ) -> BoxFuture<'a, Result<Vec<TrackForensicsReport>, String>>;
+
+    fn compare_track_masterings<'a>(
+        &'a self,
+        track_ids: &'a [i64],
+    ) -> BoxFuture<'a, Result<Vec<TrackForensicsReport>, String>>;
+
+    fn get_dsp_chain<'a>(&'a self) -> BoxFuture<'a, Result<DspWorkspaceSettings, String>>;
+
+    fn apply_dsp_preset<'a>(
+        &'a self,
+        preset: DspPreset,
+        enable_dsp: bool,
+    ) -> BoxFuture<'a, Result<DspWorkspaceSettings, String>>;
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -136,9 +157,9 @@ fn empty_object_schema() -> &'static Value {
     SCHEMA.get_or_init(|| json!({"type":"object","properties":{}}))
 }
 
-fn cached_static_specs(agent_wire: bool) -> &'static [StaticToolSpec; 14] {
-    static STANDARD: OnceLock<[StaticToolSpec; 14]> = OnceLock::new();
-    static AGENT_WIRE: OnceLock<[StaticToolSpec; 14]> = OnceLock::new();
+fn cached_static_specs(agent_wire: bool) -> &'static [StaticToolSpec; 18] {
+    static STANDARD: OnceLock<[StaticToolSpec; 18]> = OnceLock::new();
+    static AGENT_WIRE: OnceLock<[StaticToolSpec; 18]> = OnceLock::new();
     let cell = if agent_wire { &AGENT_WIRE } else { &STANDARD };
     cell.get_or_init(|| build_static_specs(agent_wire))
 }
@@ -196,7 +217,7 @@ fn build_library_tools(deps: LibraryToolsDeps, agent_wire: bool) -> Vec<DynamicT
         .collect()
 }
 
-fn build_static_specs(agent_wire: bool) -> [StaticToolSpec; 14] {
+fn build_static_specs(agent_wire: bool) -> [StaticToolSpec; 18] {
     macro_rules! tool {
         ($name:expr, $desc:expr, $schema:expr, |$deps:ident, $args:ident| $body:block) => {
             StaticToolSpec::new($name, $desc, $schema, |$deps, $args| {
@@ -624,6 +645,142 @@ fn build_static_specs(agent_wire: bool) -> [StaticToolSpec; 14] {
                     .await
                     .map_err(ToolExecutionError::other)?;
                 Ok(mutation_output(&result))
+            }
+        ),
+        tool!(
+            tool_name::ANALYZE_AUDIO_FORENSICS,
+            "Audit tracks for lossless integrity, effective bit depth (Bit-Monitor), spectral brickwall/MDCT cutoff, ultrasonic coherence, Official DR14, ITU-R BS.1770-4 LUFS/True Peak, and container MD5.",
+            json!({
+                "type":"object",
+                "properties":{
+                    "trackIds":{"type":"array","minItems":1,"maxItems":500,"items":{"type":"integer","exclusiveMinimum":0}},
+                    "forceReanalyze":{"type":"boolean"}
+                },
+                "required":["trackIds"],
+                "additionalProperties":false
+            }),
+            |deps, args| {
+                reject_snake_case_keys(
+                    &args,
+                    &[
+                        ("track_ids", "trackIds"),
+                        ("force_reanalyze", "forceReanalyze"),
+                    ],
+                )?;
+                let ids = rv_core::dedup_ids(&positive_ids(&args, "trackIds", 1, 500)?);
+                let force = opt_bool(&args, "forceReanalyze");
+                let reports = deps
+                    .media
+                    .analyze_audio_forensics(&ids, force)
+                    .await
+                    .map_err(ToolExecutionError::other)?;
+                Ok(ToolOutput::json(cap_forensics_reports(reports)))
+            }
+        ),
+        tool!(
+            tool_name::COMPARE_TRACK_MASTERINGS,
+            "Analyze (if uncached) and rank multiple mastering editions of a track/album by lossless authenticity, DR14, true peak headroom, bit depth, and MD5.",
+            json!({
+                "type":"object",
+                "properties":{
+                    "trackIds":{"type":"array","minItems":1,"maxItems":100,"items":{"type":"integer","exclusiveMinimum":0}}
+                },
+                "required":["trackIds"],
+                "additionalProperties":false
+            }),
+            |deps, args| {
+                reject_snake_case_keys(&args, &[("track_ids", "trackIds")])?;
+                let ids = rv_core::dedup_ids(&positive_ids(&args, "trackIds", 1, 100)?);
+                let reports = deps
+                    .media
+                    .compare_track_masterings(&ids)
+                    .await
+                    .map_err(ToolExecutionError::other)?;
+                let tracks_by_id: HashMap<i64, TrackDetail> = deps
+                    .repo()
+                    .get_tracks(&ids)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|detail| (detail.row.id, detail))
+                    .collect();
+                Ok(ToolOutput::json(build_mastering_comparison(
+                    reports,
+                    &tracks_by_id,
+                )))
+            }
+        ),
+        StaticToolSpec::empty(
+            tool_name::GET_DSP_CHAIN,
+            "Read the current 64-bit DSP workstation state (activeSlot, upsampleMode, slotA, slotB, presets).",
+            |deps, _| {
+                Box::pin(async move {
+                    let workspace = deps
+                        .media
+                        .get_dsp_chain()
+                        .await
+                        .map_err(ToolExecutionError::other)?;
+                    Ok(ToolOutput::json(
+                        serde_json::to_value(&workspace).unwrap_or(Value::Null),
+                    ))
+                })
+            },
+        ),
+        tool!(
+            tool_name::APPLY_DSP_PRESET,
+            "Save and activate an ordered 64-bit DSP preset across the 10 built-in DSP processors while enforcing anti-clipping negative preamp on any Parametric EQ node.",
+            apply_dsp_preset_schema().clone(),
+            |deps, args| {
+                reject_snake_case_keys(&args, &[("enable_dsp", "enableDsp")])?;
+                let mut raw_preset = args
+                    .get("preset")
+                    .cloned()
+                    .ok_or_else(|| ToolExecutionError::invalid_args("preset object is required"))?;
+                let Some(preset_obj) = raw_preset.as_object_mut() else {
+                    return Err(ToolExecutionError::invalid_args(
+                        "preset must be a JSON object",
+                    ));
+                };
+                if preset_obj
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .is_none_or(|id| id.trim().is_empty())
+                {
+                    preset_obj.insert(
+                        "id".to_owned(),
+                        Value::String(format!("dsp-preset-{}", uuid::Uuid::new_v4())),
+                    );
+                }
+                if let Some(nodes) = preset_obj.get_mut("nodes").and_then(Value::as_array_mut) {
+                    for (idx, node) in nodes.iter_mut().enumerate() {
+                        if let Some(node_obj) = node.as_object_mut()
+                            && node_obj
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .is_none_or(|id| id.trim().is_empty())
+                        {
+                            node_obj.insert(
+                                "id".to_owned(),
+                                Value::String(format!("node-{}", idx + 1)),
+                            );
+                        }
+                    }
+                }
+                let mut preset: DspPreset =
+                    serde_json::from_value(raw_preset).map_err(|error| {
+                        ToolExecutionError::invalid_args(format!("Invalid DSP preset ({error})"))
+                    })?;
+                validate_dsp_preset_for_tool(&preset)?;
+                enforce_safe_anti_clip_preamp(&mut preset);
+                let enable_dsp = args
+                    .get("enableDsp")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let updated = deps
+                    .media
+                    .apply_dsp_preset(preset, enable_dsp)
+                    .await
+                    .map_err(ToolExecutionError::other)?;
+                Ok(mutation_output(&updated))
             }
         ),
     ]
@@ -1640,6 +1797,598 @@ fn set_cover_schema(cover_schema: Value) -> Value {
         },
         "required": ["summary", "trackIds", "cover"],
         "additionalProperties": false
+    })
+}
+
+cached_schema!(
+    apply_dsp_preset_schema,
+    json!({
+        "type": "object",
+        "properties": {
+            "preset": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "name": { "type": "string", "minLength": 1 },
+                    "nodes": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "string" },
+                                "enabled": { "type": "boolean" },
+                                "processor": {
+                                    "type": "object",
+                                    "properties": {
+                                        "kind": string_enum(&[
+                                            "parametric-eq", "graphic-eq", "fir-convolver",
+                                            "resampler", "crossfeed", "loudness",
+                                            "gain-limiter", "dynamic-compressor",
+                                            "stereo-matrix", "pitch-tempo",
+                                        ])
+                                    },
+                                    "required": ["kind"]
+                                }
+                            },
+                            "required": ["processor"]
+                        }
+                    }
+                },
+                "required": ["name", "nodes"]
+            },
+            "enableDsp": { "type": "boolean" }
+        },
+        "required": ["preset"],
+        "additionalProperties": false
+    })
+);
+
+fn validate_dsp_preset_for_tool(preset: &DspPreset) -> Result<(), ToolExecutionError> {
+    if preset.name.trim().is_empty() {
+        return Err(ToolExecutionError::invalid_args(
+            "preset.name must be non-empty",
+        ));
+    }
+    if preset.nodes.len() > 32 {
+        return Err(ToolExecutionError::invalid_args(
+            "preset.nodes cannot exceed 32 DSP processors",
+        ));
+    }
+    for (node_idx, node) in preset.nodes.iter().enumerate() {
+        match &node.processor {
+            DspProcessorConfig::ParametricEq(peq) => {
+                if peq.bands.len() > MAX_PEQ_BANDS {
+                    return Err(ToolExecutionError::invalid_args(format!(
+                        "preset.nodes[{node_idx}].bands cannot exceed {MAX_PEQ_BANDS} bands"
+                    )));
+                }
+                if !peq.preamp_db.is_finite() || !(-36.0..=12.0).contains(&peq.preamp_db) {
+                    return Err(ToolExecutionError::invalid_args(format!(
+                        "preset.nodes[{node_idx}].preampDb must be finite and within -36.0..=12.0"
+                    )));
+                }
+                for (band_idx, band) in peq.bands.iter().enumerate() {
+                    if !band.freq_hz.is_finite() || !(10.0..=96_000.0).contains(&band.freq_hz) {
+                        return Err(ToolExecutionError::invalid_args(format!(
+                            "preset.nodes[{node_idx}].bands[{band_idx}].freqHz must be finite and within 10.0..=96000.0"
+                        )));
+                    }
+                    if !band.gain_db.is_finite() || !(-30.0..=30.0).contains(&band.gain_db) {
+                        return Err(ToolExecutionError::invalid_args(format!(
+                            "preset.nodes[{node_idx}].bands[{band_idx}].gainDb must be finite and within -30.0..=30.0"
+                        )));
+                    }
+                    if !band.q.is_finite() || !(0.05..=50.0).contains(&band.q) {
+                        return Err(ToolExecutionError::invalid_args(format!(
+                            "preset.nodes[{node_idx}].bands[{band_idx}].q must be finite and within 0.05..=50.0"
+                        )));
+                    }
+                }
+            }
+            DspProcessorConfig::GraphicEq(geq) => {
+                if !geq.preamp_db.is_finite() || !(-36.0..=12.0).contains(&geq.preamp_db) {
+                    return Err(ToolExecutionError::invalid_args(format!(
+                        "preset.nodes[{node_idx}].preampDb must be finite and within -36.0..=12.0"
+                    )));
+                }
+                let gains: &[f64] = match geq.band_count {
+                    GraphicEqBandCount::Bands10 => &geq.gains_10_db,
+                    GraphicEqBandCount::Bands31 => &geq.gains_31_db,
+                };
+                if geq.band_count == GraphicEqBandCount::Bands31 && gains.len() != 31 {
+                    return Err(ToolExecutionError::invalid_args(format!(
+                        "preset.nodes[{node_idx}].gains31Db must contain 31 bands"
+                    )));
+                }
+                if gains
+                    .iter()
+                    .any(|g| !g.is_finite() || !(-24.0..=24.0).contains(g))
+                {
+                    return Err(ToolExecutionError::invalid_args(format!(
+                        "preset.nodes[{node_idx}] graphic EQ band gains must be finite and within -24.0..=24.0"
+                    )));
+                }
+            }
+            DspProcessorConfig::FirConvolver(conv) => {
+                if conv.mix_percent > 100 {
+                    return Err(ToolExecutionError::invalid_args(format!(
+                        "preset.nodes[{node_idx}].mixPercent must be within 0..=100"
+                    )));
+                }
+                if !conv.gain_trim_db.is_finite() || !(-36.0..=24.0).contains(&conv.gain_trim_db) {
+                    return Err(ToolExecutionError::invalid_args(format!(
+                        "preset.nodes[{node_idx}].gainTrimDb must be finite and within -36.0..=24.0"
+                    )));
+                }
+            }
+            DspProcessorConfig::Resampler(_) => {}
+            DspProcessorConfig::Crossfeed(cf) => {
+                let effective = cf.effective_preset();
+                if let CrossfeedPreset::Custom {
+                    cutoff_hz,
+                    feed_tenths_db,
+                } = effective
+                    && (!(200..=2_000).contains(&cutoff_hz)
+                        || !(10..=150).contains(&feed_tenths_db))
+                {
+                    return Err(ToolExecutionError::invalid_args(format!(
+                        "preset.nodes[{node_idx}] crossfeed parameters out of range (cutoffHz: 200..=2000, feedTenthsDb: 10..=150)"
+                    )));
+                }
+            }
+            DspProcessorConfig::Loudness(loudness) => {
+                if !(-240..=-140).contains(&loudness.target_lufs_tenths) {
+                    return Err(ToolExecutionError::invalid_args(format!(
+                        "preset.nodes[{node_idx}].targetLufsTenths must be within -240..=-140"
+                    )));
+                }
+                if !loudness.fallback_gain_db.is_finite()
+                    || !(-24.0..=12.0).contains(&loudness.fallback_gain_db)
+                {
+                    return Err(ToolExecutionError::invalid_args(format!(
+                        "preset.nodes[{node_idx}].fallbackGainDb must be finite and within -24.0..=12.0"
+                    )));
+                }
+            }
+            DspProcessorConfig::GainLimiter(lim) => {
+                if !lim.input_gain_db.is_finite() || !(-36.0..=24.0).contains(&lim.input_gain_db) {
+                    return Err(ToolExecutionError::invalid_args(format!(
+                        "preset.nodes[{node_idx}].inputGainDb must be finite and within -36.0..=24.0"
+                    )));
+                }
+                if !lim.ceiling_dbtp.is_finite() || !(-6.0..=-0.1).contains(&lim.ceiling_dbtp) {
+                    return Err(ToolExecutionError::invalid_args(format!(
+                        "preset.nodes[{node_idx}].ceilingDbtp must be finite and within -6.0..=-0.1"
+                    )));
+                }
+            }
+            DspProcessorConfig::DynamicCompressor(comp) => {
+                if !comp.threshold_db.is_finite()
+                    || !(-60.0..=0.0).contains(&comp.threshold_db)
+                    || !comp.ratio.is_finite()
+                    || !(1.0..=20.0).contains(&comp.ratio)
+                    || !comp.attack_ms.is_finite()
+                    || comp.attack_ms <= 0.0
+                    || !comp.release_ms.is_finite()
+                    || comp.release_ms <= 0.0
+                    || !comp.makeup_gain_db.is_finite()
+                    || !(-24.0..=24.0).contains(&comp.makeup_gain_db)
+                {
+                    return Err(ToolExecutionError::invalid_args(format!(
+                        "preset.nodes[{node_idx}] compressor parameters out of range"
+                    )));
+                }
+            }
+            DspProcessorConfig::StereoMatrix(matrix) => {
+                if !(-100..=100).contains(&matrix.balance_percent) || matrix.width_percent > 150 {
+                    return Err(ToolExecutionError::invalid_args(format!(
+                        "preset.nodes[{node_idx}] stereo matrix parameters out of range"
+                    )));
+                }
+            }
+            DspProcessorConfig::PitchTempo(pt) => {
+                if !pt.speed_factor.is_finite()
+                    || !(0.5..=2.0).contains(&pt.speed_factor)
+                    || !(-12..=12).contains(&pt.pitch_semitones)
+                    || !(-50..=50).contains(&pt.fine_cents)
+                {
+                    return Err(ToolExecutionError::invalid_args(format!(
+                        "preset.nodes[{node_idx}] pitch/tempo parameters out of range"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn rbj_mag_squared(
+    band: &PeqBandConfig,
+    sample_rate: f64,
+    cos_w: f64,
+    sin_w: f64,
+    cos_2w: f64,
+    sin_2w: f64,
+) -> f64 {
+    let w0 = std::f64::consts::TAU * band.freq_hz / sample_rate;
+    let cos_w0 = w0.cos();
+    let sin_w0 = w0.sin();
+    let alpha = sin_w0 / (2.0 * band.q);
+    let (b0, b1, b2, a1, a2) = match band.kind {
+        PeqFilterKind::Peaking => {
+            let amp = 10.0_f64.powf(band.gain_db / 40.0);
+            let inv_a0 = 1.0 / (1.0 + alpha / amp);
+            (
+                (1.0 + alpha * amp) * inv_a0,
+                (-2.0 * cos_w0) * inv_a0,
+                (1.0 - alpha * amp) * inv_a0,
+                (-2.0 * cos_w0) * inv_a0,
+                (1.0 - alpha / amp) * inv_a0,
+            )
+        }
+        PeqFilterKind::LowShelf => {
+            let amp = 10.0_f64.powf(band.gain_db / 40.0);
+            let two_sqrt_a_alpha = 2.0 * amp.sqrt() * alpha;
+            let a_plus_1 = amp + 1.0;
+            let a_minus_1 = amp - 1.0;
+            let inv_a0 = 1.0 / (a_plus_1 + a_minus_1 * cos_w0 + two_sqrt_a_alpha);
+            (
+                (amp * (a_plus_1 - a_minus_1 * cos_w0 + two_sqrt_a_alpha)) * inv_a0,
+                (2.0 * amp * (a_minus_1 - a_plus_1 * cos_w0)) * inv_a0,
+                (amp * (a_plus_1 - a_minus_1 * cos_w0 - two_sqrt_a_alpha)) * inv_a0,
+                (-2.0 * (a_minus_1 + a_plus_1 * cos_w0)) * inv_a0,
+                (a_plus_1 + a_minus_1 * cos_w0 - two_sqrt_a_alpha) * inv_a0,
+            )
+        }
+        PeqFilterKind::HighShelf => {
+            let amp = 10.0_f64.powf(band.gain_db / 40.0);
+            let two_sqrt_a_alpha = 2.0 * amp.sqrt() * alpha;
+            let a_plus_1 = amp + 1.0;
+            let a_minus_1 = amp - 1.0;
+            let inv_a0 = 1.0 / (a_plus_1 - a_minus_1 * cos_w0 + two_sqrt_a_alpha);
+            (
+                (amp * (a_plus_1 + a_minus_1 * cos_w0 + two_sqrt_a_alpha)) * inv_a0,
+                (-2.0 * amp * (a_minus_1 + a_plus_1 * cos_w0)) * inv_a0,
+                (amp * (a_plus_1 + a_minus_1 * cos_w0 - two_sqrt_a_alpha)) * inv_a0,
+                (2.0 * (a_minus_1 - a_plus_1 * cos_w0)) * inv_a0,
+                (a_plus_1 - a_minus_1 * cos_w0 - two_sqrt_a_alpha) * inv_a0,
+            )
+        }
+        PeqFilterKind::LowPass => {
+            let inv_a0 = 1.0 / (1.0 + alpha);
+            let one_minus_cos = 1.0 - cos_w0;
+            (
+                (one_minus_cos * 0.5) * inv_a0,
+                one_minus_cos * inv_a0,
+                (one_minus_cos * 0.5) * inv_a0,
+                (-2.0 * cos_w0) * inv_a0,
+                (1.0 - alpha) * inv_a0,
+            )
+        }
+        PeqFilterKind::HighPass => {
+            let inv_a0 = 1.0 / (1.0 + alpha);
+            let one_plus_cos = 1.0 + cos_w0;
+            (
+                (one_plus_cos * 0.5) * inv_a0,
+                (-one_plus_cos) * inv_a0,
+                (one_plus_cos * 0.5) * inv_a0,
+                (-2.0 * cos_w0) * inv_a0,
+                (1.0 - alpha) * inv_a0,
+            )
+        }
+        PeqFilterKind::Notch => {
+            let inv_a0 = 1.0 / (1.0 + alpha);
+            (
+                inv_a0,
+                (-2.0 * cos_w0) * inv_a0,
+                inv_a0,
+                (-2.0 * cos_w0) * inv_a0,
+                (1.0 - alpha) * inv_a0,
+            )
+        }
+        PeqFilterKind::BandPass => {
+            let inv_a0 = 1.0 / (1.0 + alpha);
+            (
+                alpha * inv_a0,
+                0.0,
+                (-alpha) * inv_a0,
+                (-2.0 * cos_w0) * inv_a0,
+                (1.0 - alpha) * inv_a0,
+            )
+        }
+        PeqFilterKind::AllPass => {
+            let inv_a0 = 1.0 / (1.0 + alpha);
+            (
+                (1.0 - alpha) * inv_a0,
+                (-2.0 * cos_w0) * inv_a0,
+                (1.0 + alpha) * inv_a0,
+                (-2.0 * cos_w0) * inv_a0,
+                (1.0 - alpha) * inv_a0,
+            )
+        }
+    };
+    let num_re = b0 + b1 * cos_w + b2 * cos_2w;
+    let num_im = -(b1 * sin_w + b2 * sin_2w);
+    let den_re = 1.0 + a1 * cos_w + a2 * cos_2w;
+    let den_im = -(a1 * sin_w + a2 * sin_2w);
+    let num_sq = num_re.mul_add(num_re, num_im * num_im);
+    let den_sq = den_re.mul_add(den_re, den_im * den_im);
+    if den_sq <= 1.0e-30 {
+        1.0
+    } else {
+        num_sq / den_sq
+    }
+}
+
+fn recommended_anti_clip_preamp_for_rate(bands: &[PeqBandConfig], sample_rate: f64) -> f64 {
+    const SCAN_POINTS: usize = 256;
+    let f_min = 20.0_f64;
+    let f_max = (sample_rate * 0.475).max(f_min);
+    let nyquist = sample_rate * 0.5;
+    let ratio = f_max / f_min;
+    let mut freqs = Vec::with_capacity(SCAN_POINTS + MAX_PEQ_BANDS + 2);
+    for i in 0..SCAN_POINTS {
+        let t = (i as f64) / ((SCAN_POINTS - 1) as f64);
+        freqs.push(f_min * ratio.powf(t));
+    }
+    freqs.push(0.01_f64.min(nyquist * 0.5));
+    freqs.push(sample_rate * 0.499);
+    for band in bands.iter().take(MAX_PEQ_BANDS) {
+        if band.enabled && band.freq_hz.is_finite() && band.freq_hz > 0.0 && band.freq_hz < nyquist
+        {
+            freqs.push(band.freq_hz);
+        }
+    }
+    let mut max_gain_db = 0.0_f64;
+    for freq in freqs {
+        if !freq.is_finite() || freq <= 0.0 || freq >= nyquist {
+            continue;
+        }
+        let w = std::f64::consts::TAU * freq / sample_rate;
+        let (sin_w, cos_w) = w.sin_cos();
+        let (sin_2w, cos_2w) = (2.0 * w).sin_cos();
+        let mut mag_sq_l = 1.0_f64;
+        let mut mag_sq_r = 1.0_f64;
+        for band in bands.iter().take(MAX_PEQ_BANDS) {
+            if !band.enabled
+                || !band.freq_hz.is_finite()
+                || band.freq_hz <= 0.0
+                || band.freq_hz >= nyquist
+            {
+                continue;
+            }
+            if matches!(
+                band.kind,
+                PeqFilterKind::Peaking | PeqFilterKind::LowShelf | PeqFilterKind::HighShelf
+            ) && band.gain_db.abs() <= 1.0e-5
+            {
+                continue;
+            }
+            let h2 = rbj_mag_squared(band, sample_rate, cos_w, sin_w, cos_2w, sin_2w);
+            match band.channel {
+                PeqChannelTarget::StereoLinked => {
+                    mag_sq_l *= h2;
+                    mag_sq_r *= h2;
+                }
+                PeqChannelTarget::LeftOnly => mag_sq_l *= h2,
+                PeqChannelTarget::RightOnly => mag_sq_r *= h2,
+            }
+        }
+        let db_l = 10.0 * mag_sq_l.max(1.0e-30).log10();
+        let db_r = 10.0 * mag_sq_r.max(1.0e-30).log10();
+        if db_l.is_finite() {
+            max_gain_db = max_gain_db.max(db_l);
+        }
+        if db_r.is_finite() {
+            max_gain_db = max_gain_db.max(db_r);
+        }
+    }
+    if max_gain_db > 0.0 {
+        -(max_gain_db + 0.2 + 1.0e-9)
+    } else {
+        0.0
+    }
+}
+
+fn enforce_safe_anti_clip_preamp(preset: &mut DspPreset) {
+    for node in &mut preset.nodes {
+        let DspProcessorConfig::ParametricEq(peq) = &mut node.processor else {
+            continue;
+        };
+        if !node.enabled {
+            continue;
+        }
+        let mut worst_preamp = 0.0_f64;
+        for sr in [44_100.0_f64, 48_000.0, 96_000.0, 192_000.0] {
+            let rate_bands: Vec<PeqBandConfig> = peq
+                .bands
+                .iter()
+                .copied()
+                .filter(|band| band.enabled && band.freq_hz < sr * 0.475)
+                .collect();
+            let candidate = recommended_anti_clip_preamp_for_rate(&rate_bands, sr);
+            if candidate < worst_preamp {
+                worst_preamp = candidate;
+            }
+        }
+        if peq.auto_preamp || (worst_preamp < 0.0 && peq.preamp_db > worst_preamp) {
+            peq.preamp_db = worst_preamp;
+        }
+    }
+}
+
+fn cap_forensics_reports(reports: Vec<TrackForensicsReport>) -> Value {
+    let total = reports.len();
+    let strip_arrays = total > 8;
+    let row_budget = MAX_TOOL_PAYLOAD_BYTES.saturating_sub(2_048);
+    let mut out = Vec::with_capacity(total.min(64));
+    let mut omitted_ids = Vec::new();
+    let mut used_bytes = 2_usize;
+    let mut capped = false;
+
+    for report in reports {
+        let track_id = report.track_id;
+        if capped {
+            omitted_ids.push(track_id);
+            continue;
+        }
+        let mut value = serde_json::to_value(&report).unwrap_or(Value::Null);
+        if strip_arrays && let Some(obj) = value.as_object_mut() {
+            obj.remove("bitActivityPermille");
+            obj.remove("spectrumCurveDb");
+        }
+        let sep = usize::from(!out.is_empty());
+        let item_bytes = serialized_json_bytes(&value) + sep;
+        let limit = if out.is_empty() {
+            MAX_TOOL_PAYLOAD_BYTES
+        } else {
+            row_budget
+        };
+        if used_bytes + item_bytes > limit {
+            if let Some(obj) = value.as_object_mut() {
+                obj.remove("bitActivityPermille");
+                obj.remove("spectrumCurveDb");
+            }
+            let stripped_bytes = serialized_json_bytes(&value) + sep;
+            if !out.is_empty() && used_bytes + stripped_bytes > row_budget {
+                capped = true;
+                omitted_ids.push(track_id);
+                continue;
+            }
+            used_bytes += stripped_bytes;
+        } else {
+            used_bytes += item_bytes;
+        }
+        out.push(value);
+    }
+
+    if omitted_ids.is_empty() {
+        return Value::Array(out);
+    }
+
+    let returned = out.len();
+    json!({
+        "rows": out,
+        "total": total,
+        "returned": returned,
+        "truncated": true,
+        "omittedIds": omitted_ids,
+        "hint": "Forensics reports exceeded 48 KiB context cap; call analyze_audio_forensics with omittedIds in smaller batches."
+    })
+}
+
+fn mastering_rank_key(report: &TrackForensicsReport) -> (i32, bool, u8, bool, u8, u32, i64) {
+    let verdict_tier = match report.verdict {
+        ForensicsVerdict::VerifiedLossless => 4,
+        ForensicsVerdict::PaddedBitDepth => 2,
+        ForensicsVerdict::SuspectUpsampledHiRes => 1,
+        ForensicsVerdict::SuspectLossyTranscode => 0,
+        ForensicsVerdict::CorruptedStream => -1,
+    };
+    let unclipped = report.clipped_samples == 0
+        && report.true_peak_dbtp <= 0.1
+        && !report
+            .reasons
+            .contains(&rv_core::ForensicsReasonCode::SevereClipping);
+    let official_dr = report.official_dr.unwrap_or(0);
+    let md5_ok = report.md5_valid == Some(true);
+    let eff_bits = report.effective_bit_depth.unwrap_or(0);
+    (
+        verdict_tier,
+        unclipped,
+        official_dr,
+        md5_ok,
+        eff_bits,
+        report.effective_bandwidth_hz,
+        -report.track_id,
+    )
+}
+
+fn mastering_score(report: &TrackForensicsReport) -> i32 {
+    let verdict_base = match report.verdict {
+        ForensicsVerdict::VerifiedLossless => 400,
+        ForensicsVerdict::PaddedBitDepth => 200,
+        ForensicsVerdict::SuspectUpsampledHiRes => 100,
+        ForensicsVerdict::SuspectLossyTranscode => 0,
+        ForensicsVerdict::CorruptedStream => -200,
+    };
+    let clipping_adj = if report.clipped_samples == 0
+        && report.true_peak_dbtp <= 0.1
+        && !report
+            .reasons
+            .contains(&rv_core::ForensicsReasonCode::SevereClipping)
+    {
+        50
+    } else if report.clipped_samples == 0 {
+        15
+    } else {
+        -40
+    };
+    let dr_bonus = i32::from(report.official_dr.unwrap_or(0)) * 4;
+    let md5_bonus = if report.md5_valid == Some(true) {
+        15
+    } else {
+        0
+    };
+    let bit_bonus = i32::from(report.effective_bit_depth.unwrap_or(0));
+    verdict_base + clipping_adj + dr_bonus + md5_bonus + bit_bonus
+}
+
+fn build_mastering_comparison(
+    mut reports: Vec<TrackForensicsReport>,
+    tracks_by_id: &HashMap<i64, TrackDetail>,
+) -> Value {
+    reports.sort_by_key(|report| std::cmp::Reverse(mastering_rank_key(report)));
+    let recommended_track_id = reports.first().map(|r| r.track_id);
+    let mut ranked = Vec::with_capacity(reports.len());
+    for (idx, report) in reports.into_iter().enumerate() {
+        let score = mastering_score(&report);
+        let detail = tracks_by_id.get(&report.track_id);
+        let mut entry = json!({
+            "rank": idx + 1,
+            "score": score,
+            "trackId": report.track_id,
+            "verdict": report.verdict,
+            "confidencePercent": report.confidence_percent,
+            "reasons": report.reasons,
+            "sampleRate": report.sample_rate,
+            "channels": report.channels,
+            "containerBitDepth": report.container_bit_depth,
+            "effectiveBitDepth": report.effective_bit_depth,
+            "zeroLsbCount": report.zero_lsb_count,
+            "effectiveBandwidthHz": report.effective_bandwidth_hz,
+            "rolloffSlopeDbPerKhz": report.rolloff_slope_db_per_khz,
+            "mdctHoleRatioPermille": report.mdct_hole_ratio_permille,
+            "ultrasonicCoherence": report.ultrasonic_coherence,
+            "officialDr": report.official_dr,
+            "integratedLufs": report.integrated_lufs,
+            "loudnessRangeLu": report.loudness_range_lu,
+            "samplePeakDbfs": report.sample_peak_dbfs,
+            "truePeakDbtp": report.true_peak_dbtp,
+            "clippedSamples": report.clipped_samples,
+            "intersampleOvers": report.intersample_overs,
+            "md5Valid": report.md5_valid,
+            "decodeError": report.decode_error,
+        });
+        if let Some(detail) = detail
+            && let Some(obj) = entry.as_object_mut()
+        {
+            obj.insert("title".to_owned(), opt_str_json(detail.row.title.clone()));
+            obj.insert("artist".to_owned(), opt_str_json(detail.row.artist.clone()));
+            obj.insert("album".to_owned(), opt_str_json(detail.row.album.clone()));
+            obj.insert("codec".to_owned(), Value::String(detail.row.codec.clone()));
+            obj.insert(
+                "container".to_owned(),
+                Value::String(detail.row.container.clone()),
+            );
+            obj.insert("path".to_owned(), Value::String(detail.row.path.clone()));
+        }
+        ranked.push(entry);
+    }
+    json!({
+        "recommendedTrackId": recommended_track_id,
+        "total": ranked.len(),
+        "ranked": ranked,
     })
 }
 

@@ -1,4 +1,12 @@
 //! Fixture injection for tests and the playground, plus test-only introspection.
+#![cfg_attr(
+    not(feature = "test-support"),
+    expect(
+        unreachable_pub,
+        dead_code,
+        reason = "Fixture helpers are exposed to external rv-ui plugin integration tests via test-support"
+    )
+)]
 
 use super::*;
 use rv_core::ReasoningEffort;
@@ -68,6 +76,12 @@ impl ChatView {
         if let Ok(skills) = app.skills_list() {
             self.skills = skills;
         }
+        if let Ok(mcp) = app.mcp_statuses() {
+            self.mcp = mcp;
+        }
+        if let Ok(mcp_tools) = app.mcp_tools(&rv_core::McpToolsParams { id: None }) {
+            self.mcp_tools = mcp_tools;
+        }
         if let Ok(conversations) =
             app.agent_conversations_list(&ConversationsListParams { worklist_id: None })
         {
@@ -78,11 +92,20 @@ impl ChatView {
             && let Some(default_provider) = self
                 .providers
                 .iter()
-                .find(|provider| provider.is_default && provider.enabled)
+                .find(|provider| {
+                    provider.enabled
+                        && provider
+                            .models
+                            .iter()
+                            .any(|entry| entry.enabled && !entry.id.trim().is_empty())
+                })
                 .or_else(|| self.providers.iter().find(|provider| provider.enabled))
         {
             self.chat.provider_id = Some(default_provider.id);
-            self.chat.model = Some(default_provider.default_model.clone());
+            let model = crate::view_model::first_enabled_model_id(default_provider);
+            if !model.is_empty() {
+                self.chat.model = Some(model.to_owned());
+            }
         }
         cx.notify();
     }

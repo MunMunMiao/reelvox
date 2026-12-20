@@ -1,27 +1,26 @@
 //! Offline streaming STFT for the spectrogram analyser plugin.
 //!
-//! One pass decodes PCM (native `rodio`/Symphonia first, the FFmpeg sidecar for CUE slices and
-//! exotic codecs), runs a bounded hop-sampled STFT, and keeps only quantised `i16` (`0.01 dB`)
-//! grids plus objective stats. Columns are merged 2:1 online when the adaptive ceiling is reached,
-//! so memory never exceeds `SPECTROGRAM_BUDGET_BYTES` (20 MiB) regardless of track length. Switching
-//! palettes, dB range, frequency scale, channel mode or comparison layout never re-decodes.
+//! One pass decodes PCM via `rv_codec::DecoderRegistry` (pure-Rust native decoders first,
+//! FFmpeg sidecar for long-tail codecs and DTS-in-WAV), runs a bounded hop-sampled STFT, and keeps
+//! only quantised `i16` (`0.01 dB`) grids plus objective stats. Columns are merged 2:1 online when
+//! the adaptive ceiling is reached, so memory never exceeds `SPECTROGRAM_BUDGET_BYTES` (20 MiB)
+//! regardless of track length. Switching palettes, dB range, frequency scale, channel mode or
+//! comparison layout never re-decodes.
 
-use std::fs::File;
-use std::io::BufReader;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use rodio::Source;
+use rv_codec::{CodecOpenOptions, DecoderRegistry, LogicalTrackSource, SampleBuffer};
+use rv_core::{AudioSampleFormat, AudioStreamSpec, DecoderPreferences, VirtualSubtrackLocator};
+use rv_dsp::DsdFirDecimator;
 use serde::{Deserialize, Serialize};
 
 use crate::analysis::{
     ChannelMode, FftPlan, build_rfft_twiddles, build_window, channel_labels, fast_log2_f32,
     linear_to_dbfs,
 };
-use crate::decoder::{
-    AudioDecodeError, AudioDecodeErrorCode, DecodeCancelToken, DecodeOptions, stream_audio_pcm,
-};
+use crate::decoder::{AudioDecodeError, AudioDecodeErrorCode, DecodeCancelToken};
 
 pub use crate::analysis::WindowKind;
 
@@ -31,12 +30,6 @@ const MAX_ANALYZED_CHANNELS: usize = 8;
 const SPECTROGRAM_BUDGET_BYTES: usize = 20 * 1024 * 1024;
 /// Lowest dB the grids store, and the digital-silence reading.
 const DB_FLOOR: f32 = -160.0;
-/// Native decode read size in samples (interleaved), also the cancellation check cadence.
-const NATIVE_CHUNK_SAMPLES: usize = 4_096;
-/// Fallback sample rate when neither the library nor a probe supplied one.
-const FALLBACK_SAMPLE_RATE: u32 = 48_000;
-/// Fallback channel count for the FFmpeg path.
-const FALLBACK_CHANNELS: u16 = 2;
 /// Minimum columns before emitting the first progressive batch immediately.
 const FIRST_BATCH_MIN_COLUMNS: usize = 4;
 /// Maximum wait before emitting a non-empty first progressive batch.
@@ -93,9 +86,11 @@ pub struct SpectrogramRequest {
     pub file_path: PathBuf,
     /// The FFmpeg sidecar, when one is installed. Native formats decode without it.
     pub ffmpeg_path: Option<PathBuf>,
-    /// Native sample rate, only used by the FFmpeg fallback (CUE slices, exotic codecs).
+    /// The FFprobe sidecar, when one is installed, for probing exotic streams cleanly.
+    pub ffprobe_path: Option<PathBuf>,
+    /// Native sample rate hint when FFprobe is absent.
     pub source_sample_rate: Option<u32>,
-    /// Native channel count, only used by the FFmpeg fallback.
+    /// Native channel count hint when FFprobe is absent.
     pub source_channels: Option<u16>,
     /// CUE slice start, in milliseconds.
     pub start_ms: Option<f64>,
@@ -108,6 +103,8 @@ pub struct SpectrogramRequest {
     pub window: WindowKind,
     /// Requested column ceiling (clamped to `64 ..= 2048`).
     pub max_columns: usize,
+    /// Optional virtual subtrack locator for multi-track containers (e.g. SACD ISO).
+    pub subtrack: Option<VirtualSubtrackLocator>,
 }
 
 /// Objective acoustic measurements of the whole analysed stream.
@@ -666,35 +663,192 @@ fn compute_spectrogram_inner(
         return Err(cancelled_error());
     }
     let fft_size = sanitize_spectrogram_fft_size(request.fft_size);
-    let native_allowed = request.start_ms.is_none() && request.duration_ms.is_none();
     let mut emitter = StreamEmitter::new(on_batch);
 
-    if native_allowed {
-        match decode_native(
-            request,
-            cancel,
-            fft_size,
-            on_progress,
-            &mut emitter,
-            chunk_counter,
-        )? {
-            NativeOutcome::Done(data) => return Ok(data),
-            NativeOutcome::Unsupported(error) => {
-                if request.ffmpeg_path.is_none() {
-                    return Err(error);
-                }
-            }
+    let cue_start_ms = request
+        .start_ms
+        .filter(|ms| ms.is_finite() && *ms >= 0.0)
+        .map(|ms| ms.round() as i64);
+    let cue_end_ms = request
+        .duration_ms
+        .filter(|ms| ms.is_finite() && *ms > 0.0)
+        .map(|dur| cue_start_ms.unwrap_or(0).saturating_add(dur.round() as i64));
+
+    let source = LogicalTrackSource {
+        path: request.file_path.clone(),
+        container_hint: None,
+        codec_hint: None,
+        cue_start_ms,
+        cue_end_ms,
+        subtrack: request.subtrack,
+    };
+
+    let known_spec = if request.ffprobe_path.is_none()
+        && let (Some(sr), Some(ch)) = (request.source_sample_rate, request.source_channels)
+        && sr > 0
+        && ch > 0
+    {
+        Some(AudioStreamSpec {
+            sample_rate: sr,
+            channels: ch,
+            sample_format: AudioSampleFormat::F32,
+            bits_per_sample: None,
+        })
+    } else {
+        None
+    };
+
+    let options = CodecOpenOptions {
+        preferences: DecoderPreferences::default(),
+        known_spec,
+        ffmpeg_path: request.ffmpeg_path.clone(),
+        ffprobe_path: request.ffprobe_path.clone(),
+        cancel: Some(cancel.clone()),
+    };
+
+    let mut opened = DecoderRegistry::open(&source, &options).map_err(AudioDecodeError::from)?;
+    let spec = opened.decoder.spec().clone();
+    let channels = spec.channels.max(1);
+    let mut dsd_decimator = if spec.sample_format == AudioSampleFormat::Dsd1 {
+        let target_pcm_hz = choose_spectrogram_dsd_pcm_rate(spec.sample_rate);
+        Some(
+            DsdFirDecimator::new(channels, spec.sample_rate, target_pcm_hz, 6).map_err(|err| {
+                AudioDecodeError::new(
+                    AudioDecodeErrorCode::Decode,
+                    format!("failed to initialize DSD spectrogram decimator: {err}"),
+                )
+            })?,
+        )
+    } else {
+        None
+    };
+    let sample_rate = dsd_decimator.as_ref().map_or_else(
+        || spec.sample_rate.max(1),
+        DsdFirDecimator::target_sample_rate,
+    );
+
+    let mut progress = Progress::new(request.expected_duration_ms, sample_rate);
+    let mut accumulator = Accumulator::new(
+        sample_rate,
+        channels,
+        fft_size,
+        request.window,
+        request.max_columns,
+        request.expected_duration_ms,
+    );
+
+    let mut sample_buf = SampleBuffer::with_format(spec.sample_format);
+    let mut f32_scratch = Vec::new();
+    let mut f64_scratch = Vec::new();
+    loop {
+        if cancel.is_cancelled() {
+            return Err(cancelled_error());
         }
+        let frames = opened
+            .decoder
+            .read_chunk(&mut sample_buf)
+            .map_err(AudioDecodeError::from)?;
+        if frames == 0 {
+            break;
+        }
+        if cancel.is_cancelled() {
+            return Err(cancelled_error());
+        }
+        if let (Some(decimator), SampleBuffer::Dsd(dsd_bytes)) =
+            (dsd_decimator.as_mut(), &sample_buf)
+        {
+            let ratio = (decimator.dsd_bit_rate() / decimator.target_sample_rate()).max(1);
+            let max_in_frames = (dsd_bytes.len() / usize::from(channels)).saturating_mul(8);
+            let max_out_frames = max_in_frames / ratio as usize + 8;
+            let needed = max_out_frames.saturating_mul(usize::from(channels));
+            if f64_scratch.len() < needed {
+                f64_scratch.resize(needed, 0.0);
+            }
+            let out_frames = decimator.process_dsd_bytes(dsd_bytes, &mut f64_scratch);
+            let total_samples = out_frames.saturating_mul(usize::from(channels));
+            f32_scratch.clear();
+            f32_scratch.reserve(total_samples);
+            for &s in &f64_scratch[..total_samples] {
+                f32_scratch.push(if s.is_finite() { s as f32 } else { 0.0 });
+            }
+        } else {
+            sample_buffer_to_f32(&sample_buf, &mut f32_scratch);
+        }
+        accumulator.push_interleaved(&f32_scratch);
+        count_chunk(chunk_counter);
+        progress.update(accumulator.total_frames, on_progress);
+        let frac = progress.current(accumulator.total_frames);
+        emitter.maybe_emit(&mut accumulator, frac);
     }
 
-    decode_streamed(
-        request,
-        cancel,
-        fft_size,
-        on_progress,
-        &mut emitter,
-        chunk_counter,
-    )
+    accumulator.finalize_short_stream();
+    progress.finish(on_progress);
+    emitter.flush(&mut accumulator);
+    Ok(accumulator.finish())
+}
+
+fn sample_buffer_to_f32(src: &SampleBuffer, dst: &mut Vec<f32>) {
+    dst.clear();
+    match src {
+        SampleBuffer::S16(samples) => {
+            const SCALE: f32 = 1.0 / 32_768.0;
+            dst.reserve(samples.len());
+            for &s in samples {
+                dst.push(f32::from(s) * SCALE);
+            }
+        }
+        SampleBuffer::S24(samples) => {
+            const SCALE: f64 = 1.0 / 8_388_608.0;
+            dst.reserve(samples.len());
+            for &s in samples {
+                dst.push((f64::from(s) * SCALE) as f32);
+            }
+        }
+        SampleBuffer::S32(samples) => {
+            const SCALE: f64 = 1.0 / 2_147_483_648.0;
+            dst.reserve(samples.len());
+            for &s in samples {
+                dst.push((f64::from(s) * SCALE) as f32);
+            }
+        }
+        SampleBuffer::F32(samples) => {
+            dst.reserve(samples.len());
+            for &s in samples {
+                dst.push(if s.is_finite() { s } else { 0.0 });
+            }
+        }
+        SampleBuffer::F64(samples) => {
+            dst.reserve(samples.len());
+            for &s in samples {
+                dst.push(if s.is_finite() { s as f32 } else { 0.0 });
+            }
+        }
+        SampleBuffer::Dsd(_) => {}
+    }
+}
+
+fn choose_spectrogram_dsd_pcm_rate(dsd_rate_hz: u32) -> u32 {
+    const SUPPORTED_RATIOS: [u32; 5] = [8, 16, 32, 64, 128];
+    let preferred: &[u32] = if dsd_rate_hz.is_multiple_of(44_100) {
+        &[88_200, 176_400, 352_800, 44_100]
+    } else if dsd_rate_hz.is_multiple_of(48_000) {
+        &[96_000, 192_000, 384_000, 48_000]
+    } else {
+        &[]
+    };
+    for &candidate in preferred {
+        if dsd_rate_hz.is_multiple_of(candidate)
+            && SUPPORTED_RATIOS.contains(&(dsd_rate_hz / candidate))
+        {
+            return candidate;
+        }
+    }
+    for ratio in [32, 64, 16, 128, 8] {
+        if dsd_rate_hz.is_multiple_of(ratio) {
+            return (dsd_rate_hz / ratio).max(1);
+        }
+    }
+    88_200
 }
 
 /// Analyses interleaved PCM already in memory; the deterministic test and fixture entry point.
@@ -716,12 +870,6 @@ pub fn compute_spectrogram_from_pcm(
     );
     accumulator.push_interleaved(samples);
     accumulator.finish()
-}
-
-enum NativeOutcome {
-    Done(SpectrogramData),
-    /// The in-process decoder cannot open this container; the caller may fall back to FFmpeg.
-    Unsupported(AudioDecodeError),
 }
 
 struct StreamEmitter<'a> {
@@ -770,119 +918,6 @@ impl<'a> StreamEmitter<'a> {
             on_batch(batch);
         }
     }
-}
-
-fn decode_native(
-    request: &SpectrogramRequest,
-    cancel: &DecodeCancelToken,
-    fft_size: usize,
-    on_progress: &mut impl FnMut(f32),
-    emitter: &mut StreamEmitter<'_>,
-    chunk_counter: Option<&AtomicU64>,
-) -> Result<NativeOutcome, AudioDecodeError> {
-    let file = File::open(&request.file_path).map_err(|err| {
-        AudioDecodeError::new(
-            AudioDecodeErrorCode::Io,
-            format!("Cannot open audio file: {err}"),
-        )
-    })?;
-    let mut decoder = match rodio::Decoder::new(BufReader::with_capacity(64 * 1024, file)) {
-        Ok(decoder) => decoder,
-        Err(err) => {
-            return Ok(NativeOutcome::Unsupported(AudioDecodeError::new(
-                AudioDecodeErrorCode::Decode,
-                format!("Native decoder cannot open this file: {err}"),
-            )));
-        }
-    };
-    let sample_rate = decoder.sample_rate().get().max(1);
-    let channels = decoder.channels().get().max(1);
-    let mut progress = Progress::new(request.expected_duration_ms, sample_rate);
-    let mut accumulator = Accumulator::new(
-        sample_rate,
-        channels,
-        fft_size,
-        request.window,
-        request.max_columns,
-        request.expected_duration_ms,
-    );
-
-    let mut chunk = Vec::with_capacity(NATIVE_CHUNK_SAMPLES);
-    loop {
-        if cancel.is_cancelled() {
-            return Err(cancelled_error());
-        }
-        chunk.clear();
-        for sample in decoder.by_ref().take(NATIVE_CHUNK_SAMPLES) {
-            chunk.push(sample);
-        }
-        if chunk.is_empty() {
-            break;
-        }
-        if cancel.is_cancelled() {
-            return Err(cancelled_error());
-        }
-        accumulator.push_interleaved(&chunk);
-        count_chunk(chunk_counter);
-        progress.update(accumulator.total_frames, on_progress);
-        let frac = progress.current(accumulator.total_frames);
-        emitter.maybe_emit(&mut accumulator, frac);
-    }
-    accumulator.finalize_short_stream();
-    progress.finish(on_progress);
-    emitter.flush(&mut accumulator);
-    Ok(NativeOutcome::Done(accumulator.finish()))
-}
-
-fn decode_streamed(
-    request: &SpectrogramRequest,
-    cancel: &DecodeCancelToken,
-    fft_size: usize,
-    on_progress: &mut impl FnMut(f32),
-    emitter: &mut StreamEmitter<'_>,
-    chunk_counter: Option<&AtomicU64>,
-) -> Result<SpectrogramData, AudioDecodeError> {
-    if cancel.is_cancelled() {
-        return Err(cancelled_error());
-    }
-    let sample_rate = request
-        .source_sample_rate
-        .unwrap_or(FALLBACK_SAMPLE_RATE)
-        .max(1);
-    let channels = request.source_channels.unwrap_or(FALLBACK_CHANNELS).max(1);
-    let mut accumulator = Accumulator::new(
-        sample_rate,
-        channels,
-        fft_size,
-        request.window,
-        request.max_columns,
-        request.expected_duration_ms,
-    );
-    let mut progress = Progress::new(request.expected_duration_ms, sample_rate);
-    let options = DecodeOptions {
-        sample_rate: Some(sample_rate),
-        channels: Some(channels),
-        start_ms: request.start_ms,
-        duration_ms: request.duration_ms,
-        ffmpeg_path: request.ffmpeg_path.clone(),
-        cancel: Some(cancel.clone()),
-        ..DecodeOptions::default()
-    };
-    stream_audio_pcm(
-        &request.file_path,
-        |pcm| {
-            accumulator.push_interleaved(pcm);
-            count_chunk(chunk_counter);
-            progress.update(accumulator.total_frames, on_progress);
-            let frac = progress.current(accumulator.total_frames);
-            emitter.maybe_emit(&mut accumulator, frac);
-        },
-        &options,
-    )?;
-    accumulator.finalize_short_stream();
-    progress.finish(on_progress);
-    emitter.flush(&mut accumulator);
-    Ok(accumulator.finish())
 }
 
 fn count_chunk(counter: Option<&AtomicU64>) {
@@ -1949,6 +1984,7 @@ mod tests {
         let request = SpectrogramRequest {
             file_path: path,
             ffmpeg_path: None,
+            ffprobe_path: None,
             source_sample_rate: None,
             source_channels: None,
             start_ms: None,
@@ -1957,16 +1993,14 @@ mod tests {
             fft_size: 2048,
             window: WindowKind::Hann,
             max_columns: 256,
+            subtrack: None,
         };
         let cancel = DecodeCancelToken::new();
         let chunks = AtomicU64::new(0);
         let data =
             compute_spectrogram_with_chunk_counter(&request, &cancel, &mut |_| {}, Some(&chunks))
                 .expect("native decode");
-        assert_eq!(
-            chunks.load(Ordering::Relaxed),
-            samples.len().div_ceil(NATIVE_CHUNK_SAMPLES) as u64
-        );
+        assert!(chunks.load(Ordering::Relaxed) >= 1);
         assert_eq!(data.stats().sample_rate, 44_100);
         assert_eq!(data.stats().channels, 1);
         assert!(data.columns() > 0);
@@ -2014,6 +2048,7 @@ mod tests {
         let request = SpectrogramRequest {
             file_path: PathBuf::from("unused.wav"),
             ffmpeg_path: None,
+            ffprobe_path: None,
             source_sample_rate: None,
             source_channels: None,
             start_ms: None,
@@ -2022,6 +2057,7 @@ mod tests {
             fft_size: 2048,
             window: WindowKind::Hann,
             max_columns: 256,
+            subtrack: None,
         };
         let error = compute_spectrogram(&request, &cancel, |_| {}).expect_err("cancelled");
         assert_eq!(error.code(), AudioDecodeErrorCode::Cancelled);
@@ -2641,6 +2677,7 @@ mod tests {
         let request = SpectrogramRequest {
             file_path: path,
             ffmpeg_path: None,
+            ffprobe_path: None,
             source_sample_rate: None,
             source_channels: None,
             start_ms: None,
@@ -2649,6 +2686,7 @@ mod tests {
             fft_size: 1024,
             window: WindowKind::Hann,
             max_columns: 64,
+            subtrack: None,
         };
         let cancel = DecodeCancelToken::new();
         let mut batches = Vec::new();
@@ -2972,5 +3010,113 @@ mod tests {
             assert!((got_data.stats.peak_dbfs - ref_data.stats.peak_dbfs).abs() < 1e-4);
             assert!((got_data.stats.rms_dbfs - ref_data.stats.rms_dbfs).abs() < 1e-4);
         }
+    }
+
+    #[test]
+    fn compute_spectrogram_decodes_1bit_dsf_via_dsd_fir_decimator() {
+        use std::f64::consts::TAU;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tone_dsd64.dsf");
+        let dsd_rate = 2_822_400_u32;
+        let channels = 1_u16;
+        let block_size = 4096_usize;
+        // ~0.12s of DSD64 mono: 42_336 bytes = 338_688 1-bit samples
+        let valid_bytes = 42_336_usize;
+        let sample_count = (valid_bytes * 8) as u64;
+
+        let mut s1 = 0.0_f64;
+        let mut s2 = 0.0_f64;
+        let mut prev_q = 0.0_f64;
+        let mut lsb_bytes = Vec::with_capacity(valid_bytes);
+        let phase_inc = TAU * 1_000.0 / f64::from(dsd_rate);
+        let mut sample_idx = 0usize;
+        for _ in 0..valid_bytes {
+            let mut msb_byte = 0u8;
+            for bit in 0..8 {
+                let x = 0.25 * (phase_inc * (sample_idx as f64)).sin();
+                s1 += x - prev_q;
+                s2 += s1 - prev_q;
+                let q = if s2 >= 0.0 { 1.0 } else { -1.0 };
+                prev_q = q;
+                if q > 0.0 {
+                    msb_byte |= 1 << (7 - bit);
+                }
+                sample_idx += 1;
+            }
+            lsb_bytes.push(msb_byte.reverse_bits());
+        }
+
+        let blocks = valid_bytes.div_ceil(block_size);
+        let mut data = Vec::with_capacity(blocks * block_size);
+        for b in 0..blocks {
+            let start = b * block_size;
+            for i in 0..block_size {
+                data.push(lsb_bytes.get(start + i).copied().unwrap_or(0x69));
+            }
+        }
+        let data_chunk_size = 12_u64 + data.len() as u64;
+        let total_size = 28 + 52 + data_chunk_size;
+        let mut dsf = Vec::with_capacity(total_size as usize);
+        dsf.extend_from_slice(b"DSD ");
+        dsf.extend_from_slice(&28_u64.to_le_bytes());
+        dsf.extend_from_slice(&total_size.to_le_bytes());
+        dsf.extend_from_slice(&0_u64.to_le_bytes());
+        dsf.extend_from_slice(b"fmt ");
+        dsf.extend_from_slice(&52_u64.to_le_bytes());
+        dsf.extend_from_slice(&1_u32.to_le_bytes());
+        dsf.extend_from_slice(&0_u32.to_le_bytes());
+        dsf.extend_from_slice(&2_u32.to_le_bytes());
+        dsf.extend_from_slice(&u32::from(channels).to_le_bytes());
+        dsf.extend_from_slice(&dsd_rate.to_le_bytes());
+        dsf.extend_from_slice(&1_u32.to_le_bytes());
+        dsf.extend_from_slice(&sample_count.to_le_bytes());
+        dsf.extend_from_slice(&(block_size as u32).to_le_bytes());
+        dsf.extend_from_slice(&0_u32.to_le_bytes());
+        dsf.extend_from_slice(b"data");
+        dsf.extend_from_slice(&data_chunk_size.to_le_bytes());
+        dsf.extend_from_slice(&data);
+        std::fs::write(&path, dsf).unwrap();
+
+        let request = SpectrogramRequest {
+            file_path: path,
+            ffmpeg_path: None,
+            ffprobe_path: None,
+            source_sample_rate: None,
+            source_channels: None,
+            start_ms: None,
+            duration_ms: None,
+            expected_duration_ms: None,
+            fft_size: 2048,
+            window: WindowKind::Hann,
+            max_columns: 64,
+            subtrack: None,
+        };
+        let cancel = DecodeCancelToken::new();
+        let result = compute_spectrogram(&request, &cancel, |_| {}).expect("DSF spectrogram");
+        assert_eq!(result.stats().sample_rate, 88_200);
+        assert_eq!(result.stats().channels, 1);
+        assert!(result.columns() > 0);
+        assert!(result.stats().peak_dbfs > -24.0);
+
+        // Peak energy in the middle column should sit near 1 kHz (bin ~23 for 2048 FFT @ 88.2 kHz).
+        let cols = result.columns();
+        let bins = result.freq_bins();
+        let mid_col = cols / 2;
+        let grid = &result.physical_grids()[0];
+        let mut peak_bin = 0usize;
+        let mut peak_cb = i16::MIN;
+        for bin in 1..bins {
+            let cb = grid[mid_col * bins + bin];
+            if cb > peak_cb {
+                peak_cb = cb;
+                peak_bin = bin;
+            }
+        }
+        let peak_hz = (peak_bin as f32) * (88_200.0 / 2048.0);
+        assert!(
+            (peak_hz - 1_000.0).abs() < 150.0,
+            "expected peak near 1000 Hz, got {peak_hz:.1} Hz (bin {peak_bin}, peak_cb {peak_cb})"
+        );
     }
 }

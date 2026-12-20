@@ -499,3 +499,125 @@ fn cache_extracts_primary_cover_with_the_injected_taglib() {
     assert_eq!(art.version, cover_hash(&art.bytes));
     assert_eq!(*taglib.cover_calls.lock().unwrap(), [path]);
 }
+
+#[test]
+fn cover_cache_uses_sibling_cover_jpg_for_sacd_iso_and_dff_but_ignores_it_for_mp3_and_flac() {
+    let dir = tempfile::tempdir().unwrap();
+    let album_dir = dir.path().join("sacd_album");
+    fs::create_dir_all(&album_dir).unwrap();
+
+    let cover_bytes = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46];
+    let cover_jpg = album_dir.join("Cover.JPG");
+    fs::write(&cover_jpg, &cover_bytes).unwrap();
+
+    let iso = album_dir.join("disc.iso");
+    fs::write(&iso, b"SACD_STUB").unwrap();
+    let dff = album_dir.join("disc.dff");
+    fs::write(&dff, b"FRM8_STUB").unwrap();
+    let mp3 = album_dir.join("track.mp3");
+    let flac = album_dir.join("track.flac");
+    let seed = dir.path().join("seed.wav");
+    write_pcm_wav(&seed, 44_100, 0.1);
+    let ffmpeg = crate::test_support::ffmpeg();
+    let st_mp3 = Command::new(&ffmpeg)
+        .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+        .arg(&seed)
+        .args(["-c:a", "libmp3lame", "-b:a", "128k"])
+        .arg(&mp3)
+        .status()
+        .unwrap();
+    assert!(st_mp3.success());
+    let st_flac = Command::new(&ffmpeg)
+        .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+        .arg(&seed)
+        .args(["-c:a", "flac"])
+        .arg(&flac)
+        .status()
+        .unwrap();
+    assert!(st_flac.success());
+
+    assert_eq!(
+        find_disc_folder_artwork(&iso),
+        Some((cover_jpg.clone(), "image/jpeg"))
+    );
+    assert_eq!(
+        find_disc_folder_artwork(&dff),
+        Some((cover_jpg, "image/jpeg"))
+    );
+    assert_eq!(find_disc_folder_artwork(&mp3), None);
+    assert_eq!(find_disc_folder_artwork(&flac), None);
+
+    let cache = CoverCache::new(dir.path().join("covers"));
+    let iso_art = cache
+        .get_cover(1, &iso, 9, 100)
+        .unwrap()
+        .expect("ISO should use sibling Cover.JPG");
+    assert_eq!(iso_art.mime, "image/jpeg");
+    assert_eq!(iso_art.bytes, cover_bytes);
+
+    let dff_art = cache
+        .get_cover(2, &dff, 9, 100)
+        .unwrap()
+        .expect("DFF should use sibling Cover.JPG");
+    assert_eq!(dff_art.mime, "image/jpeg");
+    assert_eq!(dff_art.bytes, cover_bytes);
+
+    // MP3 & FLAC without embedded artwork MUST remain None (NoCover preserved).
+    assert!(cache.get_cover(3, &mp3, 10, 100).unwrap().is_none());
+    assert!(cache.get_cover(4, &flac, 42, 100).unwrap().is_none());
+}
+
+#[test]
+fn cover_art_cache_byte_budget_evicts_lru_entries_and_clear_resets_usage() {
+    use crate::CoverArtCache;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cache = CoverArtCache::new(dir.path().join("covers"));
+    assert_eq!(cache.max_bytes(), DEFAULT_COVER_CACHE_MAX_BYTES);
+
+    // Prepare 3 distinct SACD folders with ~4 KiB Cover.jpg files so each has a unique hash & size.
+    let mut isos = Vec::new();
+    for idx in 1..=3_u8 {
+        let folder = dir.path().join(format!("disc_{idx}"));
+        fs::create_dir_all(&folder).unwrap();
+        let mut jpg = vec![0xFF, 0xD8, 0xFF, 0xE0];
+        jpg.extend(std::iter::repeat_n(idx, 4_092));
+        fs::write(folder.join("Cover.jpg"), &jpg).unwrap();
+        let iso = folder.join("disc.iso");
+        fs::write(&iso, b"SACD_STUB").unwrap();
+        isos.push(iso);
+    }
+
+    for (i, iso) in isos.iter().enumerate() {
+        let res = cache
+            .get_cover((i + 1) as i64, iso, 9, 100)
+            .unwrap()
+            .unwrap();
+        assert_eq!(res.bytes.len(), 4_096);
+    }
+    let used_three = cache.used_bytes().unwrap();
+    assert!(
+        used_three >= 12_288,
+        "expected >= 12 KiB on disk, got {used_three}"
+    );
+    assert_eq!(cache.memory_bytes(), 12_288);
+
+    // Shrinking max_bytes to 9 KiB must immediately evict the oldest LRU entry (track 1),
+    // retaining tracks 2 and 3 within budget.
+    cache.set_max_bytes(9_216);
+    assert_eq!(cache.max_bytes(), 9_216);
+    let used_shrunk = cache.used_bytes().unwrap();
+    assert!(
+        used_shrunk <= 9_216,
+        "expected used_bytes <= 9216 after set_max_bytes, got {used_shrunk}"
+    );
+    assert_eq!(cache.memory_bytes(), 8_192);
+
+    // Clearing the cache removes all on-disk and in-memory bytes.
+    cache.clear().unwrap();
+    let status = cache.status().unwrap();
+    assert_eq!(status.entries, 0);
+    assert_eq!(status.bytes, 0);
+    assert_eq!(cache.used_bytes().unwrap(), 0);
+    assert_eq!(cache.memory_bytes(), 0);
+}

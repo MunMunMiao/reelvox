@@ -1,13 +1,14 @@
 use std::collections::HashSet;
 
 use gpui_kit::{App, AppContext as _, Context, Pixels, Point};
+use rv_components::ToastTone;
 use rv_core::{
-    CreateWorklistParams, DuplicateWorklistParams, MoveTracksParams, RenameWorklistParams,
-    ReorderWorklistsParams, RpcErrorCode, RpcErrorPayload, WorklistIdOnlyParams, WorklistSummary,
-    WorklistTracksParams,
+    ColumnWidthMode, CreateWorklistParams, DuplicateWorklistParams, MoveTracksParams,
+    RenameWorklistParams, ReorderWorklistsParams, RpcErrorCode, RpcErrorPayload,
+    SetWorklistColumnsParams, WorklistIdOnlyParams, WorklistSummary, WorklistTracksParams,
+    normalize_visible_columns,
 };
 use rv_i18n::{t, t_args};
-use rv_ui_kit::components::ToastTone;
 
 use super::LibraryState;
 
@@ -49,6 +50,28 @@ impl LibraryState {
         self.clear_confirm_worklist_id
     }
 
+    pub fn column_settings_worklist_id(&self) -> Option<i64> {
+        self.column_settings_worklist_id
+    }
+
+    pub fn open_column_settings_dialog(&mut self, worklist_id: i64, cx: &mut Context<Self>) {
+        if !self.is_valid_worklist_id(worklist_id) {
+            return;
+        }
+        self.worklist_actions_menu = None;
+        if self.active_worklist_id != Some(worklist_id) {
+            self.select_worklist(worklist_id, cx);
+        }
+        self.column_settings_worklist_id = Some(worklist_id);
+        cx.notify();
+    }
+
+    pub fn close_column_settings_dialog(&mut self, cx: &mut Context<Self>) {
+        if self.column_settings_worklist_id.take().is_some() {
+            cx.notify();
+        }
+    }
+
     pub fn worklist_error(&self) -> Option<&str> {
         self.worklist_error.as_deref()
     }
@@ -64,9 +87,113 @@ impl LibraryState {
     }
 
     pub fn set_drop_target_worklist(&mut self, id: Option<i64>, cx: &mut Context<Self>) {
-        if self.drop_target_worklist_id != id {
-            self.drop_target_worklist_id = id;
+        let allowed = id.filter(|&target_id| !self.is_worklist_watched(target_id));
+        if self.drop_target_worklist_id != allowed {
+            self.drop_target_worklist_id = allowed;
             cx.notify();
+        }
+    }
+
+    pub(crate) fn push_watched_locked_toast(&self, cx: &mut Context<Self>) {
+        let locale = self.host.services().locale(cx);
+        self.host.services().push_toast(
+            t(locale, "library.watched.lockedToast").to_owned(),
+            ToastTone::Warn,
+            cx,
+        );
+    }
+
+    pub fn refresh_column_presets_and_override_async(&self, cx: &mut Context<Self>) {
+        let app = self.app.clone();
+        let active_id = self.active_worklist_id;
+        let task = cx.background_spawn(async move {
+            let presets = app.list_column_presets_blocking().unwrap_or_default();
+            let ov = active_id.and_then(|wid| app.get_worklist_columns_blocking(wid).ok());
+            (active_id, presets, ov)
+        });
+        cx.spawn(async move |this, cx| {
+            let (queried_id, presets, ov) = task.await;
+            let _ = this.update(cx, |state, cx| {
+                state.column_presets = presets;
+                if state.active_worklist_id == queried_id {
+                    state.worklist_column_override = ov;
+                }
+                state.recompute_effective_columns();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn select_worklist_column_preset(&mut self, preset_id: i64, cx: &mut Context<Self>) {
+        let Some(worklist_id) = self.column_settings_worklist_id.or(self.active_worklist_id) else {
+            return;
+        };
+        let Some(preset) = self
+            .column_presets
+            .iter()
+            .find(|p| p.id == preset_id)
+            .cloned()
+        else {
+            return;
+        };
+        let cols = normalize_visible_columns(&preset.columns);
+        let width_mode = preset.width_mode;
+        if Some(worklist_id) == self.active_worklist_id {
+            self.effective_columns = cols.clone();
+            self.effective_auto_size = width_mode == ColumnWidthMode::Adaptive;
+            self.settings_revision = self.settings_revision.wrapping_add(1);
+            cx.notify();
+        }
+        let params = SetWorklistColumnsParams {
+            worklist_id,
+            preset_id: Some(preset_id),
+            columns: cols,
+            width_mode,
+        };
+        let app = self.app.clone();
+        let task = cx.background_spawn(async move { app.set_worklist_columns_blocking(&params) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |state, cx| match result {
+                Ok(ov) => {
+                    if state.active_worklist_id == Some(worklist_id) {
+                        state.worklist_column_override = Some(ov);
+                        state.recompute_effective_columns();
+                    }
+                    cx.notify();
+                }
+                Err(err) => state.push_err_toast(err, cx),
+            });
+        })
+        .detach();
+    }
+
+    pub fn refresh_watched_folder(&mut self, worklist_id: i64, cx: &mut Context<Self>) {
+        self.worklist_actions_menu = None;
+        if !self.is_worklist_watched(worklist_id) {
+            return;
+        }
+        let locale = self.host.services().locale(cx);
+        self.spawn_worklist_write(
+            cx,
+            move |app| app.refresh_watched_folder_blocking(worklist_id),
+            move |state, _, rev, cx| {
+                state.host.services().push_toast(
+                    t(locale, "library.watched.refreshedToast").to_owned(),
+                    ToastTone::Ok,
+                    cx,
+                );
+                let force = state.active_worklist_id == Some(worklist_id);
+                state.finish_background_write(rev, force, cx);
+            },
+            Self::push_err_toast,
+        );
+    }
+
+    pub fn refresh_active_watched_folder(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.active_worklist_id {
+            self.refresh_watched_folder(id, cx);
         }
     }
 
@@ -90,12 +217,7 @@ impl LibraryState {
     }
 
     pub(crate) fn reconcile_active_worklist(&mut self, cx: &mut Context<Self>) -> bool {
-        let saved_worklist_id = self
-            .settings
-            .startup
-            .restore_workspace
-            .then_some(self.settings.workspace.active_worklist_id)
-            .flatten();
+        let saved_worklist_id = self.settings.workspace.active_worklist_id;
         let next = super::resolve_active_worklist_id(
             &self.worklists,
             self.active_worklist_id,
@@ -113,6 +235,7 @@ impl LibraryState {
             }
             self.clear_selection_internal(cx);
             self.sync_tab_state(cx);
+            self.refresh_column_presets_and_override_async(cx);
             true
         } else {
             false
@@ -135,6 +258,7 @@ impl LibraryState {
             self.clear_tracks_cache();
             self.tracks_loading = true;
             self.sync_tab_state(cx);
+            self.refresh_column_presets_and_override_async(cx);
             self.reload(cx);
         } else {
             cx.notify();
@@ -186,6 +310,7 @@ impl LibraryState {
         self.clear_selection_internal(cx);
         self.clear_tracks_cache();
         self.sync_tab_state(cx);
+        self.refresh_column_presets_and_override_async(cx);
     }
 
     fn spawn_worklist_write<T: Send + 'static>(
@@ -224,6 +349,8 @@ impl LibraryState {
         let params = CreateWorklistParams {
             name: resolved_name,
             insert_at,
+            watched_root_path: None,
+            column_preset_id: None,
         };
         self.spawn_worklist_write(
             cx,
@@ -365,6 +492,10 @@ impl LibraryState {
         if !self.is_valid_worklist_id(id) {
             return;
         }
+        if self.is_worklist_watched(id) {
+            self.push_watched_locked_toast(cx);
+            return;
+        }
         self.worklist_actions_menu = None;
         self.worklist_error = None;
         self.clear_confirm_worklist_id = Some(id);
@@ -373,6 +504,10 @@ impl LibraryState {
 
     pub fn confirm_clear_worklist(&mut self, id: i64, cx: &mut Context<Self>) {
         self.clear_confirm_worklist_id = None;
+        if self.is_worklist_watched(id) {
+            self.push_watched_locked_toast(cx);
+            return;
+        }
         self.worklist_error = None;
         let params = WorklistIdOnlyParams { worklist_id: id };
         self.spawn_worklist_write(
@@ -400,6 +535,9 @@ impl LibraryState {
 
     pub fn delete_worklist(&mut self, id: i64, cx: &mut Context<Self>) {
         self.worklist_actions_menu = None;
+        if self.column_settings_worklist_id == Some(id) {
+            self.column_settings_worklist_id = None;
+        }
         if self.worklists.len() <= 1 {
             let locale = self.host.services().locale(cx);
             self.host.services().push_toast(
@@ -491,6 +629,10 @@ impl LibraryState {
         if track_ids.is_empty() {
             return;
         }
+        if self.is_worklist_watched(worklist_id) {
+            self.push_watched_locked_toast(cx);
+            return;
+        }
         let params = WorklistTracksParams {
             worklist_id,
             track_ids,
@@ -522,6 +664,8 @@ impl LibraryState {
                 let created = app.create_worklist(&CreateWorklistParams {
                     name,
                     insert_at: None,
+                    watched_root_path: None,
+                    column_preset_id: None,
                 })?;
                 if !track_ids.is_empty() {
                     app.add_tracks(&WorklistTracksParams {
@@ -551,6 +695,10 @@ impl LibraryState {
         cx: &mut Context<Self>,
     ) {
         if track_ids.is_empty() || from_worklist_id == to_worklist_id {
+            return;
+        }
+        if self.is_worklist_watched(from_worklist_id) || self.is_worklist_watched(to_worklist_id) {
+            self.push_watched_locked_toast(cx);
             return;
         }
         let params = MoveTracksParams {
@@ -584,6 +732,10 @@ impl LibraryState {
             return;
         };
         if track_ids.is_empty() {
+            return;
+        }
+        if self.is_worklist_watched(worklist_id) {
+            self.push_watched_locked_toast(cx);
             return;
         }
         self.clear_selection_internal(cx);

@@ -35,6 +35,9 @@ const OVERLAY_LAYER_IDS: &[&str] = &[
     "chat-model-effort-popover",
     "chat-plus-menu",
     "chat-skill-popover",
+    "status-signal-chain-popover",
+    "canvas-palette-popover",
+    "canvas-presets-popover",
 ];
 
 /// Horizontal scroll containers where child width may intentionally exceed the
@@ -63,6 +66,8 @@ const SCROLL_CONTAINER_PREFIXES: &[&str] = &[
     "track-properties-scroll-",
     "multi-properties-scroll-",
     "transcode-scroll-",
+    "status-signal-stage-list",
+    "import-selected-paths-list",
 ];
 
 fn round_px(value: f32) -> f32 {
@@ -293,6 +298,98 @@ pub fn dump_ui_tree_json(window: &Window) -> String {
     UiTreeSnapshot::capture(window).to_json_pretty()
 }
 
+fn hsla_to_hex(color: gpui_kit::Hsla) -> Option<String> {
+    let rgba = gpui_kit::Rgba::from(color);
+    if rgba.a <= 0.004 {
+        return None;
+    }
+    let r = (rgba.r.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let g = (rgba.g.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let b = (rgba.b.clamp(0.0, 1.0) * 255.0).round() as u8;
+    if rgba.a < 0.995 {
+        Some(format!("#{r:02X}{g:02X}{b:02X}@{:.2}", rgba.a))
+    } else {
+        Some(format!("#{r:02X}{g:02X}{b:02X}"))
+    }
+}
+
+/// Computed CSS-like box style of one painted GPUI quad in logical CSS pixels.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PaintedQuadSnapshot {
+    pub bounds: RectSnapshot,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bg: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub border_color: Option<String>,
+    pub border_widths: [f32; 4],
+    pub corner_radii: [f32; 4],
+    pub clip_bounds: RectSnapshot,
+}
+
+/// Complete CSS-like DOM + painted box-model snapshot for 1:1 Sketch diffing.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CssAuditSnapshot {
+    pub viewport: RectSnapshot,
+    pub rem_px: f32,
+    pub scale_factor: f32,
+    pub nodes: Vec<UiNodeSnapshot>,
+    pub quads: Vec<PaintedQuadSnapshot>,
+    pub text_overlap_count: usize,
+}
+
+/// Capture full DOM nodes, painted text runs, and CSS box-model quads from `window`.
+pub fn dump_css_audit_json(window: &Window) -> String {
+    let tree = UiTreeSnapshot::capture(window);
+    let scale = window.scale_factor().max(1.0);
+    let inv = 1.0 / scale;
+    let to_rect = |b: Bounds<gpui_kit::ScaledPixels>| RectSnapshot {
+        x: round_px(b.origin.x.0 * inv),
+        y: round_px(b.origin.y.0 * inv),
+        width: round_px(b.size.width.0 * inv),
+        height: round_px(b.size.height.0 * inv),
+    };
+    let quads = window
+        .painted_quads()
+        .iter()
+        .map(|quad| {
+            let bw = [
+                round_px(quad.border_widths.top.0 * inv),
+                round_px(quad.border_widths.right.0 * inv),
+                round_px(quad.border_widths.bottom.0 * inv),
+                round_px(quad.border_widths.left.0 * inv),
+            ];
+            let has_border = bw.iter().any(|w| *w > 0.0);
+            PaintedQuadSnapshot {
+                bounds: to_rect(quad.bounds),
+                bg: quad.background.as_solid().and_then(hsla_to_hex),
+                border_color: if has_border {
+                    hsla_to_hex(quad.border_color)
+                } else {
+                    None
+                },
+                border_widths: bw,
+                corner_radii: [
+                    round_px(quad.corner_radii.top_left.0 * inv),
+                    round_px(quad.corner_radii.top_right.0 * inv),
+                    round_px(quad.corner_radii.bottom_right.0 * inv),
+                    round_px(quad.corner_radii.bottom_left.0 * inv),
+                ],
+                clip_bounds: to_rect(quad.content_mask.bounds),
+            }
+        })
+        .collect();
+    let text_overlap_count = find_unexpected_text_overlaps(window, None).len();
+    let snapshot = CssAuditSnapshot {
+        viewport: tree.viewport,
+        rem_px: round_px(window.rem_size().as_f32()),
+        scale_factor: round_px(scale),
+        nodes: tree.nodes,
+        quads,
+        text_overlap_count,
+    };
+    serde_json::to_string_pretty(&snapshot).expect("serialize CssAuditSnapshot")
+}
+
 /// Details of two visible painted text runs colliding in the same paint layer.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextOverlapViolation {
@@ -308,6 +405,7 @@ pub struct TextOverlapViolation {
 fn paint_layer(path: &[String]) -> Option<&str> {
     path.iter().rev().map(String::as_str).find(|segment| {
         OVERLAY_LAYER_IDS.contains(segment)
+            || segment.starts_with("canvas-body-shield-")
             || (segment.starts_with("dock-group-") && segment.ends_with("-context-menu"))
     })
 }

@@ -2,6 +2,20 @@
 
 use super::*;
 
+pub(crate) fn first_enabled_model_id(provider: &ProviderSummary) -> &str {
+    provider
+        .models
+        .iter()
+        .find(|entry| entry.enabled && !entry.id.trim().is_empty())
+        .or_else(|| {
+            provider
+                .models
+                .iter()
+                .find(|entry| !entry.id.trim().is_empty())
+        })
+        .map_or("", |entry| entry.id.as_str())
+}
+
 impl ChatView {
     pub(super) fn app(&self) -> Arc<AppService> {
         Arc::clone(&self.app)
@@ -99,14 +113,7 @@ impl ChatView {
         &self.conversations
     }
 
-    pub(crate) fn enabled_skills_count(&self) -> usize {
-        self.effective_skills().count()
-    }
-
-    #[cfg_attr(
-        not(feature = "test-support"),
-        expect(unreachable_pub, reason = "Exposed to chat integration tests")
-    )]
+    #[cfg(feature = "test-support")]
     pub fn connected_mcp_count(&self) -> usize {
         self.mcp
             .iter()
@@ -134,7 +141,14 @@ impl ChatView {
         enabled()
             .find(|provider| Some(provider.id) == self.chat.provider_id)
             .or_else(|| enabled().find(|provider| Some(provider.id) == session_provider))
-            .or_else(|| enabled().find(|provider| provider.is_default))
+            .or_else(|| {
+                enabled().find(|provider| {
+                    provider
+                        .models
+                        .iter()
+                        .any(|entry| entry.enabled && !entry.id.trim().is_empty())
+                })
+            })
             .or_else(|| enabled().next())
     }
 
@@ -143,8 +157,9 @@ impl ChatView {
         expect(unreachable_pub, reason = "Exposed to chat integration tests")
     )]
     pub fn effective_model<'a>(&'a self, provider: &'a ProviderSummary) -> &'a str {
+        let fallback = first_enabled_model_id(provider);
         if self.chat.provider_id.is_some_and(|id| id != provider.id) {
-            return &provider.default_model;
+            return fallback;
         }
         self.chat
             .model
@@ -157,7 +172,22 @@ impl ChatView {
                     })
                     .map(|session| session.model.as_str())
             })
-            .unwrap_or(&provider.default_model)
+            .unwrap_or(fallback)
+    }
+
+    pub(crate) fn effective_model_entry<'a>(
+        &'a self,
+        provider: &'a ProviderSummary,
+    ) -> Option<&'a rv_core::ProviderModelEntry> {
+        let model_id = self.effective_model(provider);
+        provider.models.iter().find(|entry| entry.id == model_id)
+    }
+
+    pub(crate) fn effective_model_label(&self, provider: &ProviderSummary) -> String {
+        if let Some(entry) = self.effective_model_entry(provider) {
+            return entry.effective_label().to_owned();
+        }
+        message_parts::short_model_name(self.effective_model(provider))
     }
 
     pub(super) fn resolve_session_title(&self, title: Option<&str>, cx: &gpui_kit::App) -> String {
@@ -208,10 +238,7 @@ impl ChatView {
         (width - horizontal_inset).clamp(140.0, desired)
     }
 
-    #[cfg_attr(
-        not(feature = "test-support"),
-        expect(unreachable_pub, reason = "Exposed to chat integration tests")
-    )]
+    #[cfg(feature = "test-support")]
     pub fn context_tokens(&self) -> i64 {
         let view = &self.conversation;
         if let Some(context) = &view.context_override
@@ -258,12 +285,14 @@ impl ChatView {
 
     pub(crate) fn can_send(&self) -> bool {
         self.catalog_loaded
-            && self.effective_provider().is_some()
+            && self
+                .effective_provider()
+                .is_some_and(|provider| !self.effective_model(provider).trim().is_empty())
             && !self.chat.draft.trim().is_empty()
             && !self.busy_action
     }
 
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn view_messages(&self) -> Vec<ChatMessage> {
         #[cfg(any(test, feature = "test-support"))]
         {
@@ -335,6 +364,10 @@ impl ChatView {
             .filter(|skill| {
                 query.is_empty()
                     || skill.name.to_lowercase().contains(&query)
+                    || skill
+                        .display_name
+                        .as_deref()
+                        .is_some_and(|dn| dn.to_lowercase().contains(&query))
                     || skill.description.to_lowercase().contains(&query)
             })
             .cloned()
@@ -344,10 +377,19 @@ impl ChatView {
     pub(super) fn effective_skills(&self) -> impl Iterator<Item = &SkillSummary> {
         self.skills.iter().filter(|skill| {
             skill.enabled
-                && (skill.source == rv_core::SkillSourceKind::User
+                && !skill.overridden
+                && (skill.source != rv_core::SkillSourceKind::Builtin
                     || !self.skills.iter().any(|other| {
-                        other.source == rv_core::SkillSourceKind::User && other.name == skill.name
+                        other.source != rv_core::SkillSourceKind::Builtin
+                            && other.name == skill.name
                     }))
         })
+    }
+
+    pub(crate) fn is_mcp_tool_read_only(&self, server_id: i64, raw_name: &str) -> bool {
+        self.mcp_tools
+            .iter()
+            .find(|tool| tool.server_id == server_id && tool.raw_name == raw_name)
+            .is_some_and(|tool| tool.is_read_only)
     }
 }

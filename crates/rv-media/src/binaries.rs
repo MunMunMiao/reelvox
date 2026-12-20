@@ -99,12 +99,21 @@ struct ResolveCacheKey {
 
 type EncoderSet = Arc<HashSet<String>>;
 type EncoderCacheMap = BoundedLru<(PathBuf, BinaryStamp), EncoderSet>;
+type CapabilitiesCacheMap = BoundedLru<(PathBuf, BinaryStamp), Arc<FfmpegCapabilities>>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FfmpegCapabilities {
+    pub encoders: HashSet<String>,
+    pub muxers: HashSet<String>,
+}
 
 static RESOLVED_PATH_CACHE: LazyLock<Mutex<BoundedLru<ResolveCacheKey, PathBuf>>> =
     LazyLock::new(|| Mutex::new(BoundedLru::new(MAX_CACHE_ENTRIES)));
 static VERSION_CACHE: LazyLock<Mutex<BoundedLru<(PathBuf, BinaryStamp), String>>> =
     LazyLock::new(|| Mutex::new(BoundedLru::new(MAX_CACHE_ENTRIES)));
 static ENCODER_CACHE: LazyLock<Mutex<EncoderCacheMap>> =
+    LazyLock::new(|| Mutex::new(BoundedLru::new(MAX_CACHE_ENTRIES)));
+static CAPABILITIES_CACHE: LazyLock<Mutex<CapabilitiesCacheMap>> =
     LazyLock::new(|| Mutex::new(BoundedLru::new(MAX_CACHE_ENTRIES)));
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -379,6 +388,66 @@ pub fn probe_ffmpeg_audio_encoders(ffmpeg_path: Option<&Path>) -> Option<Arc<Has
 
 pub fn ffmpeg_supports_audio_encoder(ffmpeg_path: Option<&Path>, encoder: &str) -> bool {
     probe_ffmpeg_audio_encoders(ffmpeg_path).is_some_and(|encoders| encoders.contains(encoder))
+}
+
+/// Probes and caches both audio encoders (`-encoders`) and muxers (`-muxers`) supported by
+/// `ffmpeg`, keyed by `(PathBuf, BinaryStamp)`.
+pub fn probe_ffmpeg_capabilities(ffmpeg_path: Option<&Path>) -> Option<Arc<FfmpegCapabilities>> {
+    let binary = match ffmpeg_path {
+        Some(path) => path.to_path_buf(),
+        None => resolve_ffmpeg_binary().ok()?,
+    };
+    let stamp = file_stamp(&binary)?;
+    let key = (binary.clone(), stamp);
+    if let Some(cached) = CAPABILITIES_CACHE
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .get(&key)
+        .cloned()
+    {
+        return Some(cached);
+    }
+    let encoder_bytes = read_bounded_command_output(
+        Command::new(&binary).args(["-hide_banner", "-encoders"]),
+        VERSION_TIMEOUT,
+        MAX_ENCODER_OUTPUT,
+    )?;
+    let encoders: HashSet<String> = String::from_utf8_lossy(&encoder_bytes)
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let flags = fields.next()?;
+            let encoder = fields.next()?;
+            (flags.starts_with('A') && encoder != "=").then(|| encoder.to_owned())
+        })
+        .collect();
+    let muxers: HashSet<String> = read_bounded_command_output(
+        Command::new(&binary).args(["-hide_banner", "-muxers"]),
+        VERSION_TIMEOUT,
+        MAX_ENCODER_OUTPUT,
+    )
+    .map(|bytes| {
+        String::from_utf8_lossy(&bytes)
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.split_whitespace();
+                let flags = fields.next()?;
+                let muxer = fields.next()?;
+                let valid_flags = !flags.is_empty()
+                    && flags.bytes().all(|b| b == b'D' || b == b'E')
+                    && flags.contains('E');
+                valid_flags.then(|| muxer.to_owned())
+            })
+            .collect()
+    })
+    .unwrap_or_default();
+
+    let shared = Arc::new(FfmpegCapabilities { encoders, muxers });
+    CAPABILITIES_CACHE
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .insert(key, Arc::clone(&shared));
+    Some(shared)
 }
 
 fn version_for_binary(binary: PathBuf, timeout: Duration) -> Option<String> {

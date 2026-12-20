@@ -1,5 +1,6 @@
 //! Tag edits, batch rules, and transcode contracts.
 
+use crate::audio::DitherMode;
 use crate::ids::{
     BatchEditWarningKind, CaseMode, EditSource, TranscodeOutcomeStatus, TranscodePresetId,
 };
@@ -111,6 +112,36 @@ pub enum BatchRule {
     FilenameExtract { pattern: String },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TranscodeTargetBitDepth {
+    Int16,
+    Int24,
+    Float32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TranscodeMasteringOptions {
+    pub target_sample_rate_hz: Option<u32>,
+    pub target_bit_depth: Option<TranscodeTargetBitDepth>,
+    pub dither_mode: Option<DitherMode>,
+    pub dsd_pcm_gain_db: i8,
+    pub bake_active_dsp: bool,
+}
+
+impl Default for TranscodeMasteringOptions {
+    fn default() -> Self {
+        Self {
+            target_sample_rate_hz: None,
+            target_bit_depth: None,
+            dither_mode: None,
+            dsd_pcm_gain_db: 6,
+            bake_active_dsp: false,
+        }
+    }
+}
+
 wire_structs! {
     camel eq pub struct SelectionCoverSummary {
         kind: SelectionCoverKind, @null sample_track_id: i64, @null preview_url: String,
@@ -171,5 +202,6 @@ wire_structs! {
     }
     camel eq pub struct TranscodeStartParams {
         worklist_id: i64, track_ids: Vec<i64>, preset_id: TranscodePresetId, @opt dest_dir: String,
+        @opt mastering: TranscodeMasteringOptions,
     }
 }

@@ -1,21 +1,20 @@
-//! Rig completion models for each provider kind.
-//!
-//! Model capabilities determine the provider's reasoning fields.
+//! Rig completion models for the three supported provider protocols:
+//! `Anthropic` (Messages), `Openai` (Responses & Chat Completions), and `Google` (Gemini).
 
 use rig::Agent;
 use rig::agent::AgentBuilder;
 use rig::completion::{Effort, GenerationOptions, OnUnsupported, Reasoning};
-use rig::providers::{anthropic, gemini, ollama, openai};
+use rig::providers::{anthropic, gemini, openai};
 use rig::tool::DynamicTool;
 use rv_core::{
-    ProviderKind, ProviderSummary, ReasoningEffort, clamp_reasoning_effort,
+    OpenaiApiMode, ProviderKind, ProviderSummary, ReasoningEffort, clamp_reasoning_effort,
     resolve_default_reasoning_effort, resolve_supported_reasoning_efforts,
 };
 use serde_json::{Value, json};
 
 use crate::error::{ServiceError, ServiceResult};
 use crate::loopback::{is_loopback_url, loopback_reqwest_client};
-use crate::providers::compat_api;
+use crate::providers::openai_mode_from_options;
 
 pub use rv_core::{is_known_anthropic_model, is_known_gemini_model};
 
@@ -25,20 +24,31 @@ pub fn effective_reasoning_effort(
     model: &str,
     requested: Option<ReasoningEffort>,
 ) -> Option<ReasoningEffort> {
-    resolved_effort(kind, model, requested).filter(|effort| *effort != ReasoningEffort::Off)
+    resolved_effort(kind, model, None, requested).filter(|effort| *effort != ReasoningEffort::Off)
 }
 
 fn resolved_effort(
     kind: ProviderKind,
     model: &str,
+    configured_supported: Option<&[ReasoningEffort]>,
     requested: Option<ReasoningEffort>,
 ) -> Option<ReasoningEffort> {
+    let supported =
+        configured_supported.unwrap_or_else(|| resolve_supported_reasoning_efforts(kind, model));
+    if supported.is_empty() {
+        return None;
+    }
     match requested {
-        Some(effort) => clamp_reasoning_effort(
-            resolve_supported_reasoning_efforts(kind, model),
-            Some(effort),
-        ),
-        None => resolve_default_reasoning_effort(kind, model),
+        Some(effort) => clamp_reasoning_effort(supported, Some(effort)),
+        None => {
+            if let Some(default_effort) = resolve_default_reasoning_effort(kind, model) {
+                clamp_reasoning_effort(supported, Some(default_effort))
+            } else if configured_supported.is_some() && !supported.contains(&ReasoningEffort::Off) {
+                clamp_reasoning_effort(supported, Some(ReasoningEffort::Medium))
+            } else {
+                None
+            }
+        }
     }
 }
 
@@ -56,7 +66,8 @@ pub fn generation_options(
 
 fn wire_extras(
     kind: ProviderKind,
-    model: &str,
+    bare_model: &str,
+    has_custom_api_url: bool,
     responses: bool,
     effort: Option<ReasoningEffort>,
 ) -> Option<Value> {
@@ -64,49 +75,50 @@ fn wire_extras(
     let off = effort == ReasoningEffort::Off;
     let level = effort.as_str();
     Some(match kind {
-        ProviderKind::OpenaiCompatible if off => return None,
-        ProviderKind::Openai | ProviderKind::OpenaiCompatible if responses && !off => {
+        ProviderKind::Openai if !responses && off && has_custom_api_url => return None,
+        ProviderKind::Openai if responses && !off => {
             json!({"reasoning": {"effort": level, "summary": "auto"}})
         }
         ProviderKind::Openai if responses => json!({"reasoning": {"effort": "none"}}),
-        ProviderKind::Openai | ProviderKind::OpenaiCompatible => {
+        ProviderKind::Openai => {
             json!({"reasoning_effort": if off { "none" } else { level }})
         }
         ProviderKind::Anthropic if off => json!({"thinking": {"type": "disabled"}}),
-        ProviderKind::Anthropic if model == "claude-opus-4-5" => {
+        ProviderKind::Anthropic if bare_model == "claude-opus-4-5" => {
             json!({"output_config": {"effort": level}})
         }
-        ProviderKind::Anthropic => match anthropic_budget(effort, model) {
+        ProviderKind::Anthropic => match anthropic_budget(effort, bare_model) {
             Some(budget) => json!({"thinking": {"type": "enabled", "budget_tokens": budget}}),
             None => json!({
                 "thinking": {"type": "adaptive", "display": "summarized"},
                 "output_config": {"effort": level},
             }),
         },
-        ProviderKind::Gemini => {
+        ProviderKind::Google => {
             let config = if off {
                 json!({"thinkingBudget": 0})
-            } else if model.starts_with("gemini-2.5-") {
+            } else if bare_model.starts_with("gemini-2.5-") {
                 let budget = match effort {
-                    ReasoningEffort::Minimal if model.ends_with("-lite") => 512,
+                    ReasoningEffort::Minimal if bare_model.ends_with("-lite") => 512,
                     ReasoningEffort::Minimal => 128,
-                    ReasoningEffort::Low => 2048,
-                    ReasoningEffort::Medium => 8192,
-                    _ if model == "gemini-2.5-pro" => 32_768,
+                    ReasoningEffort::Low => 2_048,
+                    ReasoningEffort::Medium => 8_192,
+                    _ if bare_model == "gemini-2.5-pro" => 32_768,
                     _ => 24_576,
                 };
                 json!({"thinkingBudget": budget, "includeThoughts": true})
             } else {
-                json!({"thinkingLevel": level.to_ascii_uppercase(), "includeThoughts": true})
+                let gemini_level = match effort {
+                    ReasoningEffort::Minimal => "MINIMAL",
+                    ReasoningEffort::Low => "LOW",
+                    ReasoningEffort::Medium => "MEDIUM",
+                    ReasoningEffort::High | ReasoningEffort::Xhigh | ReasoningEffort::Max => "HIGH",
+                    ReasoningEffort::Off => "MINIMAL",
+                };
+                json!({"thinkingLevel": gemini_level, "includeThoughts": true})
             };
             json!({"generationConfig": {"thinkingConfig": config}})
         }
-        ProviderKind::Ollama
-            if matches!(model, "gpt-oss:latest" | "gpt-oss:20b" | "gpt-oss:120b") =>
-        {
-            json!({"think": level})
-        }
-        ProviderKind::Ollama => json!({"think": !off}),
     })
 }
 
@@ -143,21 +155,22 @@ pub fn require_model(model: &str) -> ServiceResult<String> {
     Ok(model)
 }
 
-fn normalized_base(base_url: &str, fallback: &str) -> String {
-    let trimmed = base_url.trim().trim_end_matches('/').to_owned();
-    if trimmed.is_empty() {
-        fallback.to_owned()
+pub(crate) fn effective_openai_mode(provider: &ProviderSummary) -> OpenaiApiMode {
+    if provider.openai_api_mode == OpenaiApiMode::ChatCompletions {
+        OpenaiApiMode::ChatCompletions
+    } else if let Some(from_opt) = openai_mode_from_options(&provider.options) {
+        from_opt
     } else {
-        trimmed
+        provider.openai_api_mode
     }
 }
 
-/// Loopback base URLs use a `.no_proxy()` reqwest client. External URLs keep
-/// Rig's shared client so the user's proxy still applies.
 macro_rules! connect_rig {
-    ($config:expr, $base:expr) => {{
+    ($config:expr, $target_url:expr, $http_client:expr) => {{
         let config = $config;
-        if is_loopback_url($base) {
+        if let Some(client) = $http_client.clone() {
+            config.connect(rig::http_client::ReqwestClient::from(client))
+        } else if is_loopback_url($target_url) {
             config.connect(rig::http_client::ReqwestClient::from(
                 loopback_reqwest_client(),
             ))
@@ -167,7 +180,7 @@ macro_rules! connect_rig {
     }};
 }
 
-/// Build a tool-capable agent for one provider call.
+/// Build a tool-capable agent for one provider call using the default HTTP client policy.
 pub fn build_agent(
     provider: &ProviderSummary,
     api_key: &str,
@@ -177,18 +190,70 @@ pub fn build_agent(
     tools: Vec<DynamicTool>,
     max_tokens: Option<u64>,
 ) -> ServiceResult<Agent> {
+    build_agent_with_client(
+        provider,
+        api_key,
+        model,
+        requested_effort,
+        preamble,
+        tools,
+        max_tokens,
+        None,
+    )
+}
+
+/// Build a tool-capable agent for one provider call with an explicit proxy-configured `reqwest::Client`.
+pub fn build_agent_with_client(
+    provider: &ProviderSummary,
+    api_key: &str,
+    model: &str,
+    requested_effort: Option<ReasoningEffort>,
+    preamble: &str,
+    tools: Vec<DynamicTool>,
+    max_tokens: Option<u64>,
+    http_client: Option<reqwest::Client>,
+) -> ServiceResult<Agent> {
     let model = require_model(model)?;
-    validate_catalog(provider.kind, &model)?;
-    let effort = resolved_effort(provider.kind, &model, requested_effort);
-    let responses = compat_api(&provider.options) == "responses";
-    let extras = wire_extras(provider.kind, &model, responses, effort);
+    let bare_model = if provider.kind == ProviderKind::Google {
+        model.strip_prefix("models/").unwrap_or(&model).to_owned()
+    } else {
+        model.clone()
+    };
+    validate_catalog(provider, &bare_model)?;
+
+    let catalog_entry = provider
+        .models
+        .iter()
+        .find(|entry| entry.id == bare_model || entry.id == model);
+    let configured_efforts =
+        catalog_entry.map(|entry| entry.supported_reasoning_efforts.as_slice());
+
+    let effort = resolved_effort(
+        provider.kind,
+        &bare_model,
+        configured_efforts,
+        requested_effort,
+    );
+    let responses = effective_openai_mode(provider) == OpenaiApiMode::Responses;
+    let custom_base = provider
+        .api_url
+        .as_deref()
+        .map(|s| s.trim().trim_end_matches('/'))
+        .filter(|s| !s.is_empty());
+    let extras = wire_extras(
+        provider.kind,
+        &bare_model,
+        custom_base.is_some(),
+        responses,
+        effort,
+    );
     let max_tokens = if provider.kind == ProviderKind::Anthropic {
-        let cap = max_tokens.unwrap_or(match model.as_str() {
+        let cap = max_tokens.unwrap_or(match bare_model.as_str() {
             "claude-opus-4-5" => 32_000,
             "claude-sonnet-4-5" | "claude-sonnet-4-6" | "claude-haiku-4-5" => 64_000,
             _ => 128_000,
         });
-        let budget = effort.and_then(|effort| anthropic_budget(effort, &model));
+        let budget = effort.and_then(|effort| anthropic_budget(effort, &bare_model));
         Some(budget.map_or(cap, |budget| cap.max(budget + 1)))
     } else {
         max_tokens
@@ -206,73 +271,64 @@ pub fn build_agent(
         }
         builder.build()
     };
+
+    let target_url = custom_base.unwrap_or_else(|| provider.kind.default_api_url());
     match provider.kind {
         ProviderKind::Openai => {
-            let base = provider.base_url.trim().trim_end_matches('/').to_owned();
-            let mut config = openai::OpenAIConfig::new(api_key);
-            if !base.is_empty() {
-                config = config.with_base_url(&base);
-            }
-            let client = connect_rig!(config, &base);
-            if responses {
-                Ok(finish(AgentBuilder::new(client.responses(model))))
-            } else {
-                Ok(finish(AgentBuilder::new(client.chat(model))))
-            }
-        }
-        ProviderKind::OpenaiCompatible => {
             let key = if api_key.is_empty() { "local" } else { api_key };
-            let base = normalized_base(&provider.base_url, "https://api.openai.com/v1");
-            let client = connect_rig!(openai::OpenAIConfig::new(key).with_base_url(&base), &base);
+            let mut config = openai::OpenAIConfig::new(key);
+            if let Some(base) = custom_base {
+                config = config.with_base_url(base);
+            }
+            let client = connect_rig!(config, target_url, http_client);
             if responses {
-                Ok(finish(AgentBuilder::new(client.responses(model))))
+                Ok(finish(AgentBuilder::new(client.responses(bare_model))))
             } else {
-                Ok(finish(AgentBuilder::new(client.chat(model))))
+                Ok(finish(AgentBuilder::new(client.chat(bare_model))))
             }
         }
         ProviderKind::Anthropic => {
-            let base = provider.base_url.trim().trim_end_matches('/').to_owned();
             let mut config = anthropic::AnthropicConfig::new(api_key);
-            if !base.is_empty() {
-                config = config.with_base_url(&base);
+            if let Some(base) = custom_base {
+                config = config.with_base_url(base);
             }
             Ok(finish(AgentBuilder::new(
-                connect_rig!(config, &base).completion(model),
+                connect_rig!(config, target_url, http_client).completion(bare_model),
             )))
         }
-        ProviderKind::Gemini => {
-            let base = provider.base_url.trim().trim_end_matches('/').to_owned();
+        ProviderKind::Google => {
             let mut config = gemini::GeminiConfig::new(api_key);
-            if !base.is_empty() {
-                config = config.with_base_url(&base);
+            if let Some(base) = custom_base {
+                config = config.with_base_url(base);
             }
             Ok(finish(AgentBuilder::new(
-                connect_rig!(config, &base).completion(model),
-            )))
-        }
-        ProviderKind::Ollama => {
-            let base = normalized_base(&provider.base_url, "http://127.0.0.1:11434");
-            let base = base.strip_suffix("/api").unwrap_or(&base);
-            let config = ollama::OllamaConfig::new()
-                .with_base_url(base)
-                .with_api_key(api_key);
-            Ok(finish(AgentBuilder::new(
-                connect_rig!(config, base).native_completion(model),
+                connect_rig!(config, target_url, http_client).completion(bare_model),
             )))
         }
     }
 }
 
-fn validate_catalog(kind: ProviderKind, model: &str) -> ServiceResult<()> {
-    match kind {
-        ProviderKind::Anthropic if !is_known_anthropic_model(model) => {
+fn validate_catalog(provider: &ProviderSummary, bare_model: &str) -> ServiceResult<()> {
+    // Any model explicitly registered on this provider (via fetch_provider_models or manual CRUD)
+    // is valid to invoke, even if it is newer than the built-in static reasoning table.
+    if provider
+        .models
+        .iter()
+        .any(|entry| entry.id == bare_model || entry.id.strip_prefix("models/") == Some(bare_model))
+    {
+        return Ok(());
+    }
+    match provider.kind {
+        ProviderKind::Anthropic if !is_known_anthropic_model(bare_model) => {
             Err(ServiceError::invalid_arg(format!(
-                "Model \"{model}\" is not in Anthropic supported models catalog; use openai-compatible for custom proxies"
+                "Model \"{bare_model}\" is not in Anthropic supported models catalog; add it to provider models first"
             )))
         }
-        ProviderKind::Gemini if !is_known_gemini_model(model) => Err(ServiceError::invalid_arg(
-            format!("Model \"{model}\" is not in Gemini supported models catalog"),
-        )),
+        ProviderKind::Google if !is_known_gemini_model(bare_model) => {
+            Err(ServiceError::invalid_arg(format!(
+                "Model \"{bare_model}\" is not in Google Gemini supported models catalog; add it to provider models first"
+            )))
+        }
         _ => Ok(()),
     }
 }

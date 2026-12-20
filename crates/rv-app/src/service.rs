@@ -1,4 +1,4 @@
-//! Process-wide application service: database, playback, agent, telemetry, and shell.
+//! Process-wide application service: database, capabilities, playback, agent, telemetry, and shell.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -14,23 +14,28 @@ use rv_audio::{
     AudioPlayer, AudioPlayerConfig, AudioTrackSource, CoverCache, PlaybackCache, TrackResolveError,
 };
 use rv_core::{
-    AgentStreamStartParams, AgentStreamWireEvent, AppInfo, BackendEvent, CacheStatus,
-    ImageViewerHidePayload, ImageViewerShowPayload, InvocationMetricsRegistry, LibraryChangeReason,
-    LibraryChangedPayload, LocateTrackPayload, MetricOp, PlayableInfo, QuitGuardState,
-    QuitRequestedPayload, ResolvedAudio, ResolvedCover, RpcErrorCode, RpcErrorPayload, SettingsKey,
-    TelemetrySnapshot, TrackDetail, WorkspaceChangedPayload,
+    AgentStreamStartParams, AgentStreamWireEvent, AppCapabilities, AppInfo,
+    AudioOutputCapabilities, BackendEvent, CacheStatus, ImageViewerHidePayload,
+    ImageViewerShowPayload, InvocationMetricsRegistry, LibraryChangeReason, LibraryChangedPayload,
+    LocateTrackPayload, MetricOp, PlayableInfo, QuitGuardState, QuitRequestedPayload,
+    ResolvedAudio, ResolvedCover, RpcErrorCode, RpcErrorPayload, SettingsKey, SkillRefreshSchedule,
+    SkillSourceKind, SupportedPlatform, TelemetrySnapshot, TrackDetail, TranscodeConflictPolicy,
+    TranscodePresetConfig, TranscodeTargetFormat, WindowDecorationsMode, WorklistSummary,
+    WorkspaceChangedPayload,
 };
 use rv_db::{
-    LibraryDatabase, LibraryRepository, SettingsService, SettingsUpdateResult, TrackQueryOptions,
+    ColumnPresetsService, LibraryDatabase, LibraryRepository, SettingsService,
+    SettingsUpdateResult, TrackQueryOptions,
 };
-use rv_media::ToolVersions;
+use rv_media::{ToolVersions, WatchedFolderWatcher};
 use rv_secrets::{AesGcmCipher, AppLogger, OsKeyringCipher, SecretCipher, SecretStore};
 use rv_taglib::TaglibExecutor;
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
-use crate::error::{internal_error, map_domain_error_to_rpc, not_found, rpc};
+use crate::error::{internal_error, invalid_argument, map_domain_error_to_rpc, not_found, rpc};
+use crate::forensics_queue::{ForensicsQueueService, SidecarOverrides};
 use crate::library_session::LibrarySession;
 use crate::logging::{init_tracing, write_frontend_log};
 use crate::media_ops::{AppMediaOps, MediaOperations, MediaProgress};
@@ -54,6 +59,43 @@ pub fn desktop_secret_cipher() -> Arc<dyn SecretCipher> {
     Arc::new(OsKeyringCipher::new())
 }
 
+/// Pure Wayland Client-Side Decorations (CSD) vs Server-Side Decorations (SSD) detector.
+///
+/// On Linux, Wayland sessions (`WAYLAND_DISPLAY` non-empty or `XDG_SESSION_TYPE=wayland`)
+/// default to `WindowDecorationsMode::Client` unless overridden by runtime compositor negotiation,
+/// whereas X11, macOS, and Windows default to `WindowDecorationsMode::Server`.
+pub fn detect_window_decorations_mode_from_env(
+    platform: SupportedPlatform,
+    wayland_display: Option<&str>,
+    xdg_session_type: Option<&str>,
+) -> WindowDecorationsMode {
+    match platform {
+        SupportedPlatform::Linux => {
+            let has_wayland_display = wayland_display.is_some_and(|val| !val.trim().is_empty());
+            let is_wayland_session =
+                xdg_session_type.is_some_and(|val| val.trim().eq_ignore_ascii_case("wayland"));
+            let is_explicit_x11 =
+                xdg_session_type.is_some_and(|val| val.trim().eq_ignore_ascii_case("x11"));
+            if has_wayland_display || (is_wayland_session && !is_explicit_x11) {
+                WindowDecorationsMode::Client
+            } else {
+                WindowDecorationsMode::Server
+            }
+        }
+        SupportedPlatform::Darwin | SupportedPlatform::Win32 => WindowDecorationsMode::Server,
+    }
+}
+
+fn detect_host_window_decorations_mode(platform: SupportedPlatform) -> WindowDecorationsMode {
+    let wayland_display = std::env::var("WAYLAND_DISPLAY").ok();
+    let xdg_session_type = std::env::var("XDG_SESSION_TYPE").ok();
+    detect_window_decorations_mode_from_env(
+        platform,
+        wayland_display.as_deref(),
+        xdg_session_type.as_deref(),
+    )
+}
+
 /// How [`AppService::open`] wires the process.
 pub struct AppServiceConfig {
     pub db_path: Option<PathBuf>,
@@ -63,6 +105,7 @@ pub struct AppServiceConfig {
     pub app_version: String,
     pub secret_cipher: Option<Arc<dyn SecretCipher>>,
     pub shell_hooks: Option<Arc<dyn DesktopShellHooks>>,
+    pub capabilities_override: Option<AppCapabilities>,
     pub headless_audio: bool,
     pub worker_mode: WorkerMode,
     pub worker_executable: Option<WorkerExecutable>,
@@ -76,6 +119,7 @@ rv_core::impl_debug_non_exhaustive!(
     logs_dir,
     diagnostics_dir,
     app_version,
+    capabilities_override,
     headless_audio,
     worker_mode,
     worker_pool_config
@@ -92,6 +136,7 @@ impl AppServiceConfig {
             app_version: env!("CARGO_PKG_VERSION").to_owned(),
             secret_cipher: None,
             shell_hooks: None,
+            capabilities_override: None,
             headless_audio: false,
             worker_mode: WorkerMode::Subprocess,
             worker_executable: None,
@@ -341,27 +386,23 @@ pub(crate) struct SettingsGuardState {
 pub(crate) struct AppInner {
     db: LibraryDatabase,
     repo: LibraryRepository,
+    column_presets: ColumnPresetsService,
     settings: SettingsService,
     /// Serializes settings reads and writes; holds the settings revision and a
     /// `db.data_revision()`-keyed parsed snapshot cache.
     settings_lock: Mutex<SettingsGuardState>,
-    #[cfg_attr(
-        not(any(test, feature = "test-support")),
-        expect(
-            dead_code,
-            reason = "read only through the test-only `secrets` engine handle"
-        )
-    )]
     secrets: SecretStore,
     logger: AppLogger,
     cover_cache: CoverCache,
     playback_cache: PlaybackCache,
     workers: WorkerSupervisor,
     media_operations: Arc<MediaOperations>,
+    watched_folder_watcher: Mutex<Option<WatchedFolderWatcher>>,
     transport: PlayerTransport,
     playback: PlaybackController,
     library_session: LibrarySession,
     transcode_queue: TranscodeQueueService,
+    forensics_queue: ForensicsQueueService,
     /// Bounded LRU of analyzed spectrograms keyed by track, file stamp and FFT settings.
     spectrogram_cache: Mutex<SpectrogramCache>,
     providers: ProvidersRepository,
@@ -371,6 +412,9 @@ pub(crate) struct AppInner {
     agent: Arc<AgentService>,
     quit_guard: QuitGuard,
     shell: Arc<dyn DesktopShellHooks>,
+    capabilities_override: Mutex<Option<AppCapabilities>>,
+    capabilities_cache: Mutex<Option<AppCapabilities>>,
+    window_decorations_override: Mutex<Option<WindowDecorationsMode>>,
     data_dir: PathBuf,
     logs_dir: PathBuf,
     diagnostics_dir: PathBuf,
@@ -435,7 +479,9 @@ engine_handles! {
     shared {
         db: LibraryDatabase = db;
         repo: LibraryRepository = repo;
+        column_presets: ColumnPresetsService = column_presets;
         settings_service: SettingsService = settings;
+        secrets: SecretStore = secrets;
         logger: AppLogger = logger;
         cover_cache: CoverCache = cover_cache;
         providers: ProvidersRepository = providers;
@@ -445,7 +491,6 @@ engine_handles! {
         agent: AgentService = agent;
     }
     test_only {
-        secrets: SecretStore = secrets;
         playback_cache: PlaybackCache = playback_cache;
         quit_guard: QuitGuard = quit_guard;
     }
@@ -511,6 +556,7 @@ impl AppService {
         let secrets =
             SecretStore::with_telemetry(db.connection().clone(), cipher, Arc::clone(&telemetry));
         let repo = LibraryRepository::new(db.clone());
+        let column_presets = ColumnPresetsService::new(db.clone());
         let settings = SettingsService::new(db.clone());
         let logger = AppLogger::new(&logs_dir);
         let cover_dir = data_dir.join("cache/covers");
@@ -519,16 +565,17 @@ impl AppService {
             None => CoverCache::new(cover_dir),
         };
         let playback_cache = PlaybackCache::new(data_dir.join("cache/playback"));
-        // The FFmpeg sidecar is looked up once, in rv-media's documented order, and the player
-        // keeps that path for every transcoded track.
+        // The FFmpeg/ffprobe sidecars are looked up once, in rv-media's documented order, and
+        // injected into the player for sidecar decoding and stream probing.
         let audio = AudioPlayer::with_config(AudioPlayerConfig {
             taglib: workers.taglib_executor(),
             headless: config.headless_audio,
             ffmpeg_path: rv_media::resolve_ffmpeg_binary().ok(),
+            ffprobe_path: rv_media::resolve_ffprobe_binary().ok(),
         });
         audio.set_playback_cache(playback_cache.clone());
         let playback = rpc(settings.get_playback())?;
-        sync_playback_settings(&audio, &playback_cache, &playback);
+        sync_playback_settings(&audio, &playback_cache, &cover_cache, &playback);
         let resolver_repo = repo.clone();
         audio.set_track_resolver(Some(Arc::new(move |item| {
             let tracks = resolver_repo
@@ -538,7 +585,13 @@ impl AppService {
                 .into_iter()
                 .next()
                 .ok_or(TrackResolveError::NotFound(item.id))?;
-            Ok(AudioTrackSource::from_track_row(&detail.row))
+            let mut source = AudioTrackSource::from_track_detail(&detail);
+            source.integrated_lufs = resolver_repo
+                .get_track_forensics(item.id)
+                .ok()
+                .flatten()
+                .and_then(|report| report.integrated_lufs);
+            Ok(source)
         })));
 
         let (event_tx, _) = broadcast::channel(1024);
@@ -569,18 +622,6 @@ impl AppService {
             Arc::clone(&telemetry),
             workers.taglib_executor(),
         ));
-        let media = Arc::new(AppMediaOps {
-            db: db.clone(),
-            data_dir: data_dir.clone(),
-            cover_cache: cover_cache.clone(),
-            playback_cache: playback_cache.clone(),
-            emit: Arc::clone(&emit),
-            operations: media_operations.clone(),
-        });
-        let agent_playback_cache = playback_cache.clone();
-        let providers = ProvidersRepository::new(db.clone(), secrets.clone());
-        let skills = SkillsService::new(db.clone(), &data_dir);
-        let persistence = ChatPersistence::new(db.clone());
         let quit_guard = QuitGuard::new();
         let transcode_queue = TranscodeQueueService::new(
             db.clone(),
@@ -589,6 +630,36 @@ impl AppService {
             Arc::clone(&emit),
             quit_guard.clone(),
         );
+        let app_weak_slot: Arc<OnceLock<Weak<AppInner>>> = Arc::new(OnceLock::new());
+        let forensics_app_weak = Arc::clone(&app_weak_slot);
+        let forensics_queue = ForensicsQueueService::new(
+            db.clone(),
+            Arc::clone(&telemetry),
+            Arc::clone(&emit),
+            quit_guard.clone(),
+            audio.clone(),
+            Arc::new(move || {
+                forensics_app_weak
+                    .get()
+                    .and_then(Weak::upgrade)
+                    .map(|inner| AppService::from_inner(inner).forensics_sidecar_overrides())
+                    .unwrap_or((None, None))
+            }),
+        );
+        let media = Arc::new(AppMediaOps {
+            db: db.clone(),
+            data_dir: data_dir.clone(),
+            cover_cache: cover_cache.clone(),
+            playback_cache: playback_cache.clone(),
+            emit: Arc::clone(&emit),
+            operations: media_operations.clone(),
+            player: audio.clone(),
+            app_weak: Arc::clone(&app_weak_slot),
+        });
+        let agent_playback_cache = playback_cache.clone();
+        let providers = ProvidersRepository::new(db.clone(), secrets.clone());
+        let skills = SkillsService::with_secrets(db.clone(), secrets.clone(), Some(&data_dir));
+        let persistence = ChatPersistence::new(db.clone());
         let agent = Arc::new(AgentService::new(
             db.clone(),
             providers.clone(),
@@ -606,12 +677,24 @@ impl AppService {
                 }),
             },
         ));
-        // Reset startup bootstrap queries so user/test snapshots begin clean from open().
-        telemetry.reset();
-        Ok(Self {
+
+        let has_watched_worklists = repo
+            .list_worklists()
+            .is_ok_and(|list| list.iter().any(WorklistSummary::is_watched_folder));
+        let startup_remote_skills_due = tokio::runtime::Handle::try_current().is_ok()
+            && skills.list().is_ok_and(|list| {
+                list.iter().any(|skill| {
+                    skill.enabled
+                        && skill.source == SkillSourceKind::Remote
+                        && skill.refresh_schedule != Some(SkillRefreshSchedule::Manual)
+                })
+            });
+
+        let service = Self {
             inner: Arc::new_cyclic(|weak| AppInner {
                 db,
                 repo: repo.clone(),
+                column_presets,
                 settings: settings.clone(),
                 settings_lock: Mutex::new(SettingsGuardState {
                     revision: 0,
@@ -623,9 +706,11 @@ impl AppService {
                 playback_cache,
                 workers,
                 media_operations,
+                watched_folder_watcher: Mutex::new(None),
                 playback: PlaybackController::new(Weak::clone(weak), audio.clone(), repo, settings),
                 library_session: LibrarySession::new(Weak::clone(weak)),
                 transcode_queue,
+                forensics_queue,
                 transport: PlayerTransport::new(audio),
                 spectrogram_cache: Mutex::new(SpectrogramCache::default()),
                 providers,
@@ -635,23 +720,178 @@ impl AppService {
                 agent,
                 quit_guard,
                 shell,
+                capabilities_override: Mutex::new(config.capabilities_override),
+                capabilities_cache: Mutex::new(None),
+                window_decorations_override: Mutex::new(None),
                 data_dir,
                 logs_dir,
                 diagnostics_dir,
                 app_version: config.app_version,
-                telemetry,
+                telemetry: Arc::clone(&telemetry),
                 event_batcher,
                 event_tx,
                 stream_tx,
                 tool_versions: OnceLock::new(),
                 stream_tasks: Mutex::new(HashMap::new()),
             }),
-        })
+        };
+        let _ = app_weak_slot.set(Arc::downgrade(&service.inner));
+        if has_watched_worklists {
+            let _ = service.reconcile_all_watched_folders_blocking();
+            service.sync_watched_folder_watcher();
+        }
+        // Reset startup bootstrap queries so user/test snapshots begin clean from open().
+        telemetry.reset();
+        if startup_remote_skills_due && let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let skills_for_sync = service.skills().clone();
+            runtime.spawn(async move {
+                let _ = skills_for_sync.sync_due_remote_skills(true).await;
+            });
+        }
+        Ok(service)
     }
 
-    /// The transport controls the UI drives (queue, load, play/pause, seek, volume).
+    // -------------------------------------------------------------------------
+    // Cross-Platform AppCapabilities & Wayland CSD
+    // -------------------------------------------------------------------------
+
+    /// Returns cached (or overridden) host OS, window decorations, media codec, audio output,
+    /// and secret-storage capabilities for platform-aware UI pruning.
+    pub fn app_capabilities(&self) -> AppCapabilities {
+        if let Some(overridden) =
+            lock_unpoisoned(&self.inner.capabilities_override, "capabilities override").clone()
+        {
+            return overridden;
+        }
+        if let Some(cached) =
+            lock_unpoisoned(&self.inner.capabilities_cache, "capabilities cache").clone()
+        {
+            return cached;
+        }
+        self.refresh_app_capabilities()
+    }
+
+    /// Re-probes host media sidecars, audio output devices, and secret backend capabilities,
+    /// updating the in-memory capability cache (unless an explicit test override is installed).
+    pub fn refresh_app_capabilities(&self) -> AppCapabilities {
+        if let Some(overridden) =
+            lock_unpoisoned(&self.inner.capabilities_override, "capabilities override").clone()
+        {
+            return overridden;
+        }
+        let probed = self.probe_host_capabilities();
+        *lock_unpoisoned(&self.inner.capabilities_cache, "capabilities cache") =
+            Some(probed.clone());
+        probed
+    }
+
+    /// Updates the runtime window decorations mode (e.g. after GPUI compositor negotiation)
+    /// and invalidates the cached [`AppCapabilities`].
+    pub fn set_window_decorations_mode(&self, mode: Option<WindowDecorationsMode>) {
+        *lock_unpoisoned(
+            &self.inner.window_decorations_override,
+            "window decorations override",
+        ) = mode;
+        *lock_unpoisoned(&self.inner.capabilities_cache, "capabilities cache") = None;
+    }
+
+    /// Installs or clears a deterministic [`AppCapabilities`] override for cross-platform UI tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_app_capabilities_override(&self, capabilities: Option<AppCapabilities>) {
+        *lock_unpoisoned(&self.inner.capabilities_override, "capabilities override") = capabilities;
+        *lock_unpoisoned(&self.inner.capabilities_cache, "capabilities cache") = None;
+    }
+
+    fn probe_host_capabilities(&self) -> AppCapabilities {
+        let platform = current_supported_platform();
+        let arch = std::env::consts::ARCH.to_owned();
+        let window_decorations = lock_unpoisoned(
+            &self.inner.window_decorations_override,
+            "window decorations override",
+        )
+        .unwrap_or_else(|| detect_host_window_decorations_mode(platform));
+        let ffmpeg = rv_media::resolve_ffmpeg_binary().ok();
+        let ffprobe = rv_media::resolve_ffprobe_binary().ok();
+        let media_codecs = rv_codec::probe_media_codec_capabilities(
+            platform,
+            ffprobe.as_deref(),
+            ffmpeg.as_deref(),
+        );
+        let devices = AudioPlayer::list_output_devices();
+        let audio_output = AudioOutputCapabilities {
+            supports_wasapi_transport_choice: platform == SupportedPlatform::Win32,
+            supports_native_dsd_platform: platform == SupportedPlatform::Win32,
+            devices,
+        };
+        let secrets = self.inner.secrets.probe_secret_backend_capabilities();
+        AppCapabilities {
+            platform,
+            arch,
+            window_decorations,
+            audio_output,
+            media_codecs,
+            secrets,
+        }
+    }
+
+    pub(crate) fn forensics_sidecar_overrides(&self) -> SidecarOverrides {
+        let Some(overridden) =
+            lock_unpoisoned(&self.inner.capabilities_override, "capabilities override").clone()
+        else {
+            return (None, None);
+        };
+        let ffmpeg = (!overridden.media_codecs.ffmpeg_present).then_some(None);
+        let ffprobe = (!overridden.media_codecs.ffprobe_present).then_some(None);
+        (ffmpeg, ffprobe)
+    }
+
+    pub(crate) fn sync_watched_folder_watcher(&self) {
+        let has_watched = self
+            .inner
+            .repo
+            .list_worklists()
+            .is_ok_and(|list| list.iter().any(WorklistSummary::is_watched_folder));
+        let mut guard =
+            lock_unpoisoned(&self.inner.watched_folder_watcher, "watched folder watcher");
+        if has_watched {
+            if let Some(existing) = guard.as_ref() {
+                existing.refresh_watches();
+                return;
+            }
+            let sacd_area_preference = self
+                .get_settings()
+                .map(|s| s.library.sacd_area_preference)
+                .unwrap_or_default();
+            let weak = Arc::downgrade(&self.inner);
+            let on_synced: Arc<dyn Fn(rv_media::WatchedFolderSyncEvent) + Send + Sync> =
+                Arc::new(move |_event| {
+                    if let Some(inner) = weak.upgrade() {
+                        AppService::from_inner(inner)
+                            .library_changed(LibraryChangeReason::Scan, Vec::new());
+                    }
+                });
+            let cfg = rv_media::WatchedFolderConfig {
+                sacd_area_preference,
+                on_synced: Some(on_synced),
+                ..rv_media::WatchedFolderConfig::default()
+            };
+            if let Ok(watcher) = WatchedFolderWatcher::start(self.inner.db.clone(), cfg) {
+                *guard = Some(watcher);
+            }
+        } else if let Some(mut watcher) = guard.take() {
+            drop(guard);
+            watcher.stop();
+        }
+    }
+
+    /// The transport controls the UI drives (queue, load, play/pause, seek, speed, volume).
     pub fn transport(&self) -> &PlayerTransport {
         &self.inner.transport
+    }
+
+    /// Physical audio output devices available on the host, excluding virtual `"null"` sinks.
+    pub fn list_audio_output_devices(&self) -> Vec<rv_core::AudioOutputDeviceInfo> {
+        AudioPlayer::list_output_devices()
     }
 
     /// Headless playback coordinator synchronized with [`Self::transport`] and settings.
@@ -667,6 +907,121 @@ impl AppService {
     /// Enqueues a background batch transcode job independent of any open UI pane.
     pub fn transcode_enqueue(&self, input: EnqueueTranscodeInput) -> Result<u64, RpcErrorPayload> {
         self.inner.transcode_queue.enqueue(input)
+    }
+
+    /// Returns all persisted [`TranscodePresetConfig`] entries from `AppSettings.transcode_presets`.
+    pub fn transcode_presets(&self) -> Result<Vec<TranscodePresetConfig>, RpcErrorPayload> {
+        Ok(self.get_settings()?.transcode_presets)
+    }
+
+    /// Returns persisted [`TranscodePresetConfig`] entries flagged with `show_in_context_menu`.
+    pub fn context_menu_transcode_presets(
+        &self,
+    ) -> Result<Vec<TranscodePresetConfig>, RpcErrorPayload> {
+        Ok(self
+            .transcode_presets()?
+            .into_iter()
+            .filter(|preset| preset.show_in_context_menu)
+            .collect())
+    }
+
+    /// Returns `true` when `preset`'s target output format is supported by pure-Rust encoders
+    /// (`FLAC`, `WAV`, `AIFF`) or the currently available external `ffmpeg` encoder.
+    pub fn is_transcode_preset_available(&self, preset: &TranscodePresetConfig) -> bool {
+        let codecs = self.app_capabilities().media_codecs;
+        let has_enc =
+            |name: &str| codecs.ffmpeg_present && codecs.ffmpeg_encoders.iter().any(|e| e == name);
+        match preset.format {
+            TranscodeTargetFormat::Flac => codecs.pure_rust_flac_encoder || has_enc("flac"),
+            TranscodeTargetFormat::WavRf64
+            | TranscodeTargetFormat::Aiff
+            | TranscodeTargetFormat::Wave64 => codecs.pure_rust_pcm_encoder,
+            TranscodeTargetFormat::Dsf => codecs.pure_rust_dsf_encoder,
+            TranscodeTargetFormat::Alac => has_enc("alac"),
+            TranscodeTargetFormat::WavPack => has_enc("wavpack"),
+            TranscodeTargetFormat::Aac => {
+                codecs.platform_aac_encoder.is_some()
+                    || has_enc("aac")
+                    || has_enc("aac_at")
+                    || has_enc("libfdk_aac")
+            }
+            TranscodeTargetFormat::Opus => has_enc("libopus") || has_enc("opus"),
+            TranscodeTargetFormat::Mp3 => has_enc("libmp3lame") || has_enc("mp3_mf"),
+        }
+    }
+
+    /// Looks up `preset_id` in `AppSettings.transcode_presets` and enqueues a batch transcode job.
+    pub fn transcode_enqueue_preset(
+        &self,
+        preset_id: &str,
+        track_ids: Vec<i64>,
+        worklist_id: Option<i64>,
+        dest_dir_override: Option<PathBuf>,
+        conflict_policy: TranscodeConflictPolicy,
+    ) -> Result<u64, RpcErrorPayload> {
+        let preset = self
+            .transcode_presets()?
+            .into_iter()
+            .find(|p| p.id == preset_id)
+            .ok_or_else(|| not_found(format!("Transcode preset '{preset_id}' not found"), None))?;
+        self.transcode_enqueue(EnqueueTranscodeInput::from_preset(
+            preset,
+            track_ids,
+            worklist_id,
+            dest_dir_override,
+            Some(conflict_policy),
+        ))
+    }
+
+    /// Renders a live relative output path preview for `track_id` using `template` and `preset`
+    /// across all 13 template variables (`{artist}`, `{album}`, `{track_no}`, `{title}`, etc.).
+    pub fn render_track_transcode_relative_path(
+        &self,
+        track_id: i64,
+        template: &str,
+        preset: &TranscodePresetConfig,
+    ) -> Result<PathBuf, RpcErrorPayload> {
+        if template.trim().is_empty() {
+            return Err(invalid_argument("namingTemplate: must not be empty"));
+        }
+        let detail = self.track_detail(track_id)?;
+        let mut overridden = preset.clone();
+        overridden.naming_template = template.to_owned();
+        Ok(rv_media::render_track_transcode_relative_path(
+            &detail,
+            &overridden,
+            "Unknown Artist",
+            "Unknown Album",
+        ))
+    }
+
+    /// Returns `true` when rendering `preset` into `dest_dir` (or the source track's parent folder)
+    /// would collide with `track_id`'s own source audio file on disk.
+    pub fn would_transcode_self_overwrite(
+        &self,
+        track_id: i64,
+        dest_dir: Option<&Path>,
+        preset: &TranscodePresetConfig,
+    ) -> Result<bool, RpcErrorPayload> {
+        let detail = self.track_detail(track_id)?;
+        let source_path = Path::new(&detail.row.path);
+        let base_dir = dest_dir
+            .map(Path::to_path_buf)
+            .or_else(|| crate::transcode_queue::output_dir_from_policy(&preset.output_dir))
+            .or_else(|| source_path.parent().map(Path::to_path_buf))
+            .unwrap_or_else(|| PathBuf::from("."));
+        let rel = rv_media::render_track_transcode_relative_path(
+            &detail,
+            preset,
+            "Unknown Artist",
+            "Unknown Album",
+        );
+        let candidate = base_dir.join(rel);
+        let source_norm =
+            std::fs::canonicalize(source_path).unwrap_or_else(|_| source_path.to_path_buf());
+        let candidate_norm =
+            std::fs::canonicalize(&candidate).unwrap_or_else(|_| absolutize(&candidate));
+        Ok(source_norm == candidate_norm)
     }
 
     /// Returns a point-in-time snapshot of all queued, running, and retained finished transcode jobs.
@@ -754,6 +1109,10 @@ impl AppService {
         &self.inner.media_operations
     }
 
+    pub(crate) fn forensics_queue(&self) -> &ForensicsQueueService {
+        &self.inner.forensics_queue
+    }
+
     pub(crate) fn taglib_executor(&self) -> Option<Arc<dyn TaglibExecutor>> {
         self.media_operations().taglib_executor()
     }
@@ -783,9 +1142,20 @@ impl AppService {
         full: bool,
     ) -> Result<rv_core::ScanReport, RpcErrorPayload> {
         let span = self.inner.telemetry.begin_op(MetricOp::ServiceScanRoot);
+        let sacd_area_preference = self
+            .get_settings()
+            .map(|settings| settings.library.sacd_area_preference)
+            .unwrap_or_default();
         let result = self
             .media_operations()
-            .scan(self.db(), Some(root), &[], worklist_id, full)
+            .scan(
+                self.db(),
+                Some(root),
+                &[],
+                worklist_id,
+                full,
+                sacd_area_preference,
+            )
             .await
             .map_err(map_domain_error_to_rpc);
         if result.is_ok() {
@@ -904,6 +1274,23 @@ impl AppService {
         info
     }
 
+    /// Runtime encoders and muxers supported by the resolved `ffmpeg` binary, if present.
+    pub fn ffmpeg_capabilities(&self) -> Option<Arc<rv_media::FfmpegCapabilities>> {
+        rv_media::probe_ffmpeg_capabilities(None)
+    }
+
+    /// Returns `true` when the resolved `ffmpeg` binary advertises audio encoder `name`.
+    pub fn has_ffmpeg_encoder(&self, name: &str) -> bool {
+        self.ffmpeg_capabilities()
+            .is_some_and(|caps| caps.encoders.contains(name))
+    }
+
+    /// Returns `true` when the resolved `ffmpeg` binary advertises output muxer `name`.
+    pub fn has_ffmpeg_muxer(&self, name: &str) -> bool {
+        self.ffmpeg_capabilities()
+            .is_some_and(|caps| caps.muxers.contains(name))
+    }
+
     pub fn selection_summary(
         &self,
         track_ids: &[i64],
@@ -972,8 +1359,14 @@ impl AppService {
     }
 
     pub async fn dispose(&self) {
+        if let Some(mut watcher) =
+            lock_unpoisoned(&self.inner.watched_folder_watcher, "watched folder watcher").take()
+        {
+            watcher.stop();
+        }
         self.inner.media_operations.cancel_all();
         self.inner.transcode_queue.dispose().await;
+        self.inner.forensics_queue.dispose().await;
         let mut tasks = std::mem::take(&mut *lock_map(&self.inner.stream_tasks));
         for task in tasks.values() {
             task.cancel.store(true, Ordering::SeqCst);
@@ -1045,6 +1438,10 @@ impl AppService {
             .unwrap_or_else(|poison| poison.into_inner())
     }
 
+    pub(crate) fn invalidate_settings_cache(&self) {
+        self.lock_settings().cached = None;
+    }
+
     /// Runs a settings write under the settings lock and, once it committed, bumps the settings
     /// revision and refreshes the revision-keyed snapshot cache.
     pub(crate) fn update_settings(
@@ -1059,6 +1456,7 @@ impl AppService {
             sync_playback_settings(
                 self.audio_player(),
                 &self.inner.playback_cache,
+                &self.inner.cover_cache,
                 &updated.settings.playback,
             );
         }
@@ -1184,6 +1582,7 @@ impl AppService {
             })
     }
 
+    /// Status of the decoded PCM playback cache (`playback.cacheStatus`).
     pub fn playback_cache_status(&self) -> Result<CacheStatus, RpcErrorPayload> {
         self.inner
             .telemetry
@@ -1196,6 +1595,7 @@ impl AppService {
             })
     }
 
+    /// Clears the decoded PCM playback cache (`playback.cacheClear`) without touching extracted cover art.
     pub fn playback_cache_clear(&self) -> Result<CacheStatus, RpcErrorPayload> {
         self.inner
             .telemetry
@@ -1206,6 +1606,55 @@ impl AppService {
                     .clear(limit)
                     .map_err(map_domain_error_to_rpc)
             })
+    }
+
+    /// Alias of [`Self::playback_cache_clear`] paired with [`Self::clear_cover_cache`].
+    pub fn clear_playback_cache(&self) -> Result<CacheStatus, RpcErrorPayload> {
+        self.playback_cache_clear()
+    }
+
+    /// Status of the extracted cover-art cache (`playback.coverCacheStatus`), independent of playback PCM cache.
+    pub fn cover_art_cache_status(&self) -> Result<CacheStatus, RpcErrorPayload> {
+        let limit = self
+            .get_settings()?
+            .playback
+            .cover_cache_limit_bytes
+            .unwrap_or(0)
+            .max(0);
+        let status = self
+            .inner
+            .cover_cache
+            .status()
+            .map_err(map_domain_error_to_rpc)?;
+        Ok(CacheStatus {
+            bytes: i64::try_from(status.bytes).unwrap_or(i64::MAX),
+            files: i64::try_from(status.entries).unwrap_or(i64::MAX),
+            limit_bytes: limit,
+        })
+    }
+
+    /// Clears only the extracted cover-art cache (`playback.coverCacheClear`) without touching playback PCM cache.
+    pub fn clear_cover_cache(&self) -> Result<CacheStatus, RpcErrorPayload> {
+        let limit = self
+            .get_settings()?
+            .playback
+            .cover_cache_limit_bytes
+            .unwrap_or(0)
+            .max(0);
+        self.inner
+            .cover_cache
+            .clear()
+            .map_err(map_domain_error_to_rpc)?;
+        let status = self
+            .inner
+            .cover_cache
+            .status()
+            .map_err(map_domain_error_to_rpc)?;
+        Ok(CacheStatus {
+            bytes: i64::try_from(status.bytes).unwrap_or(i64::MAX),
+            files: i64::try_from(status.entries).unwrap_or(i64::MAX),
+            limit_bytes: limit,
+        })
     }
 
     pub(crate) fn emit_workspace(&self, workspace: rv_core::WorkspaceState, sender: &str) {
@@ -1263,14 +1712,56 @@ impl AppService {
     }
 }
 
+fn current_supported_platform() -> SupportedPlatform {
+    #[cfg(target_os = "macos")]
+    {
+        SupportedPlatform::Darwin
+    }
+    #[cfg(target_os = "windows")]
+    {
+        SupportedPlatform::Win32
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        SupportedPlatform::Linux
+    }
+}
+
+fn cover_cache_budget_bytes(limit: Option<i64>) -> u64 {
+    match limit {
+        Some(bytes) => u64::try_from(bytes.max(0)).unwrap_or(0),
+        None => u64::MAX,
+    }
+}
+
 fn sync_playback_settings(
     player: &AudioPlayer,
-    cache: &PlaybackCache,
+    playback_cache: &PlaybackCache,
+    cover_cache: &CoverCache,
     playback: &rv_core::PlaybackSettings,
 ) {
-    cache.set_limit(playback.cache_limit_bytes.unwrap_or(0));
+    playback_cache.set_limit(playback.cache_limit_bytes.unwrap_or(0));
+    cover_cache.set_max_bytes(cover_cache_budget_bytes(playback.cover_cache_limit_bytes));
+    player.set_output_device(playback.output_device_id.clone());
+    player.set_pause_on_device_disconnect(playback.pause_on_device_disconnect);
+    player.set_seamless_playback(playback.seamless);
+    player.set_resampler_phase(playback.resampler_phase);
+    player.set_dither_mode(playback.dither_mode);
+    player.set_decoder_preferences(playback.decoder_preferences);
+    player.set_output_access_mode(playback.output_access_mode);
+    player.set_hardware_buffer_duration(playback.hardware_buffer_duration);
+    player.set_exclusive_release_policy(playback.exclusive_release_policy);
+    player.set_wasapi_exclusive_transport(playback.wasapi_exclusive_transport);
+    player.set_max_hardware_sample_rate(playback.max_hardware_sample_rate);
+    player.set_max_hardware_bit_depth(playback.max_hardware_bit_depth);
+    player.set_dsd_transport_mode(playback.dsd_transport_mode);
+    player.set_dsd_to_pcm_gain(playback.dsd_to_pcm_gain_db);
+    player.set_volume_control_mode(playback.volume_control_mode);
+    player.set_dac_rate_switch_delay_ms(playback.dac_rate_switch_delay_ms);
+    player.set_multichannel_policy(playback.multichannel_policy);
+    player.set_mqa_passthrough(playback.mqa_passthrough);
+    player.set_dsp_workspace(playback.dsp.clone());
     player.set_volume_preserving_mute(playback.volume);
-    player.set_transcode_fallback(playback.transcode_fallback);
     player.set_mode(playback.mode);
 }
 
@@ -1443,8 +1934,6 @@ mod event_batcher_tests {
         let mut rx = app.subscribe_events();
         app.reset_telemetry();
 
-        // 4 batching threads * 100 + 4 unbatched emitter threads * 100 = 800 unique locate events
-        // (< 1024 channel capacity so broadcast receiver never lags, testing pure batcher synchronization).
         let batch_threads = 4_i64;
         let emit_threads = 4_i64;
         let per_thread = 100_i64;

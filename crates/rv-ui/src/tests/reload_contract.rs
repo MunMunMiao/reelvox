@@ -229,6 +229,8 @@ fn settings_writes_apply_once_and_workspace_persists_after_a_pause(cx: &mut Test
         let state = state.read(cx);
         (state.app().clone(), state.workspace().resize_mode)
     });
+    cx.update(|cx| state.update(cx, |state, cx| state.set_editing_layout(true, cx)));
+    let (theme_editing, menu_editing) = applies(cx);
     for _ in 0..3 {
         cx.update(|cx| state.update(cx, |state, cx| state.toggle_canvas_resize_mode(cx)));
     }
@@ -250,7 +252,7 @@ fn settings_writes_apply_once_and_workspace_persists_after_a_pause(cx: &mut Test
         app.get_settings().unwrap().workspace.resize_mode,
         stored_mode
     );
-    assert_eq!(applies(cx), (theme_before + 1, menu_before + 1));
+    assert_eq!(applies(cx), (theme_editing, menu_editing));
 }
 
 /// Production modules reach SQLite only through `AppService` methods: no raw connections,

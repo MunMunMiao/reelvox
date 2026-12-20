@@ -15,9 +15,8 @@ async fn transcode_queue_validates_inputs_handles_missing_tracks_and_clears_fini
     assert_eq!(
         app.transcode_enqueue(EnqueueTranscodeInput {
             preset_id: TranscodePresetId::Flac,
-            dest_dir: None,
-            worklist_id: None,
             track_ids: Vec::new(),
+            ..EnqueueTranscodeInput::default()
         })
         .unwrap_err()
         .code,
@@ -26,9 +25,9 @@ async fn transcode_queue_validates_inputs_handles_missing_tracks_and_clears_fini
     assert_eq!(
         app.transcode_enqueue(EnqueueTranscodeInput {
             preset_id: TranscodePresetId::Flac,
-            dest_dir: None,
             worklist_id: Some(0),
             track_ids: vec![1],
+            ..EnqueueTranscodeInput::default()
         })
         .unwrap_err()
         .code,
@@ -38,8 +37,8 @@ async fn transcode_queue_validates_inputs_handles_missing_tracks_and_clears_fini
         app.transcode_enqueue(EnqueueTranscodeInput {
             preset_id: TranscodePresetId::Flac,
             dest_dir: Some(PathBuf::from("")),
-            worklist_id: None,
             track_ids: vec![1],
+            ..EnqueueTranscodeInput::default()
         })
         .unwrap_err()
         .code,
@@ -52,9 +51,8 @@ async fn transcode_queue_validates_inputs_handles_missing_tracks_and_clears_fini
     let job_id = app
         .transcode_enqueue(EnqueueTranscodeInput {
             preset_id: TranscodePresetId::Flac,
-            dest_dir: None,
-            worklist_id: None,
             track_ids: vec![888_888],
+            ..EnqueueTranscodeInput::default()
         })
         .unwrap();
 

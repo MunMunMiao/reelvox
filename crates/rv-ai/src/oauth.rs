@@ -225,6 +225,11 @@ impl<'a> McpOAuthProvider<'a> {
         self
     }
 
+    pub(crate) fn with_http_client(mut self, client: reqwest::Client) -> Self {
+        self.http = client;
+        self
+    }
+
     pub(crate) fn flight_key(&self) -> OAuthFlightKey {
         OAuthFlightKey {
             scope_id: self.scope_id,

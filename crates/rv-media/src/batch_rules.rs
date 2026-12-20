@@ -13,7 +13,7 @@ use regex::Regex;
 use rv_core::{
     ApplyEditsResult, BatchEditPreview, BatchEditRequest, BatchEditWarning, BatchEditWarningKind,
     BatchRule, CaseMode, CoverEdit, EditBatchDiffItem, EditSource, FieldAction, TrackDetail,
-    TrackEditPlan, is_ecmascript_whitespace,
+    TrackEditPlan, VirtualSubtrackLocator, is_ecmascript_whitespace,
 };
 use rv_taglib::TaglibExecutor;
 
@@ -202,7 +202,12 @@ pub async fn apply_batch_edit_with_progress(
                     plan_fields.insert(key, FieldAction::Set { values: after });
                 }
             }
-            let cover = if item.track.row.cue_path.is_none() {
+            let is_external_cue = item.track.row.cue_path.is_some()
+                && !crate::cue::is_embedded_cue_row(
+                    &item.track.row.path,
+                    item.track.row.cue_path.as_deref(),
+                );
+            let cover = if !is_external_cue {
                 request.cover.clone()
             } else {
                 None
@@ -330,7 +335,10 @@ fn preview_item(
             BatchEditWarningKind::ShortenReadonly,
             "Shorten (.shn) is read-only",
         ));
-    } else if !item.track.row.writable {
+    } else if !item.track.row.writable
+        || matches!(item.track.row.container.as_str(), "sacd-iso" | "dsdiff")
+        || VirtualSubtrackLocator::from_track_key(&item.track.track_key).is_some()
+    {
         warnings.push(warning(
             track_id,
             BatchEditWarningKind::Readonly,
@@ -345,8 +353,14 @@ fn preview_item(
         ));
     }
     let raw_diffs = diff_property_maps(&item.before, &item.after);
-    if item.track.row.cue_path.is_some() {
-        if cover_changed_requested {
+    let is_cue = item.track.row.cue_path.is_some();
+    let is_external_cue = is_cue
+        && !crate::cue::is_embedded_cue_row(
+            &item.track.row.path,
+            item.track.row.cue_path.as_deref(),
+        );
+    if is_cue {
+        if is_external_cue && cover_changed_requested {
             warnings.push(warning(
                 track_id,
                 BatchEditWarningKind::CueCoverUnsupported,
@@ -364,7 +378,7 @@ fn preview_item(
             ));
         }
     }
-    let diffs = if item.track.row.cue_path.is_some() {
+    let diffs = if is_cue {
         raw_diffs
             .into_iter()
             .filter(|diff| CUE_WRITABLE_KEYS.contains(&diff.key.as_str()))
@@ -377,7 +391,7 @@ fn preview_item(
         title: edited_title(&item.before, &item.after),
         path: item.track.row.path,
         diffs,
-        cover_changed: cover_changed_requested && item.track.row.cue_path.is_none(),
+        cover_changed: cover_changed_requested && !is_external_cue,
     }
 }
 
